@@ -138,7 +138,7 @@ pub const ALWAYS_LOAD_META_KEY: &str = "anthropic/alwaysLoad";
 pub const CORE_TOOLS: &[&str] = &[
     "workspace_read_file", "workspace_read_files", "workspace_edit_file", "workspace_multi_edit", "workspace_replace_lines",
     "workspace_write_file", "workspace_find", "workspace_search", "workspace_git", "ducky_terminal_open", "ducky_terminal_run",
-    "ducky_ask_user", "ducky_plan_update_node", "ducky_rename_self", "view_image",
+    "ducky_ask_user", "ducky_plan_update_node", "ducky_rename_self", "view_image", "ducky_call_tool", "ducky_get_tools",
 ];
 
 /// `mark_always_load`: the always-load flag in each `tools/list` row named in `names`;

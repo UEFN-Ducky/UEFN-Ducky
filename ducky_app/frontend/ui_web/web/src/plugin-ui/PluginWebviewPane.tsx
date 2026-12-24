@@ -16,7 +16,7 @@ import {
   type HeaderMenuHost,
 } from "./bridge";
 import { usePluginThemePush } from "./pluginTheme";
-import { reloadIframe, useReloadOnPluginUpdate } from "./pluginReload";
+import { pageBuild, reloadIframe, useReloadOnPluginUpdate } from "./pluginReload";
 import { isBridgeRequest, parsePluginUiTabId, type PluginUiPanel } from "./types";
 import { usePluginContributions } from "../hooks/usePluginContributions";
 import { installPanelPushBus, subscribePanelPush } from "../hooks/usePanelPushBus";
@@ -135,7 +135,7 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
     isDucktactoeBoardTab(parsed.pluginId, parsed.panelId);
 
   usePluginThemePush(iframeRef, src);
-  useReloadOnPluginUpdate(iframeRef, panel?.version);
+  useReloadOnPluginUpdate(iframeRef, pageBuild(panel));
 
   // Data switched between Local and a shared space: the plugin restarted on the other copy,
   // so the panel loads again too (nothing of the old copy stays on screen).

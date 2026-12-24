@@ -16,7 +16,52 @@ only through the UEFN Ducky Store: the Ducky Account plugin's publishing tools b
 compiled and upload it. Every Store download carries a license, baked in at build time,
 free ones too. See `plugin_publishing`.
 
+### The fast loop (every change, every plugin)
+
+1. **Find:** `ducky_plugin_search(id, pattern)` gives `path:line: text`; read just those parts,
+   all in one call: `ducky_plugin_read_file(id, paths=["backend/__init__.py:40-90", "ui/app.js:1-60"])`.
+2. **Change, install and try in one call:**
+
+```
+ducky_plugin_apply(id="notes", changes=[
+  {"path": "backend/__init__.py", "old_string": "…", "new_string": "…"},
+  {"path": "ui/app.js", "edits": [{"old_string": "…", "new_string": "…"}, …]},
+  {"path": "ui/new.js", "content": "…"}],
+  calls=[{"name": "notes_move", "arguments": {"note": "a", "to": 2}}])
+```
+
+   Every change is saved or none. The draft is checked and installed, an open tab shows the new
+   files at once, and the answers of `calls` come back with it. Put everything one feature needs
+   (backend, panel, skill text) in **one** apply; never one call per edit, never validate and
+   install by hand after it.
+3. **At the end, once:** `ducky_plugin_test(id)`, then `ducky_plugin_errors(id, since)`.
+
+**A new function is one declaration.** Tool, panel call and workflow node come with it, and
+`plugin.json` gets its node, its starter workflow and its tool lists by itself:
+
+```python
+@api.action(label="Move a note")            # read=True: Plan mode may call it
+def move(note: str, to: int = 1) -> dict:   # destructive=True: asks the person first
+    """Move a note to another place in its list."""
+    if to < 1:
+        raise ValueError("Places start at 1.")   # the caller gets {"ok": false, "error": …}
+    …
+    return {"ok": True, "note": note, "to": to}
+```
+
+In the plugin `notes` that is the tool `notes_move`, the node `notes.move` and, in a panel,
+`await DuckyKit.rpc("move", {note, to})`, which throws the error text. The types make the
+settings: `int` a number, `bool` a switch, `Literal["a", "b"]` a picker, `dict` / `list` JSON.
+`node=False` or `rpc=False` leaves one out. Older plugins keep `@api.tool()`,
+`register_panel_rpc` and `register_pipeline_node`; both ways work side by side, so change a
+function to `@api.action` when you touch it (and delete its hand-written node row).
+
+**A new plugin** starts working: `ducky_plugin_scaffold(id, label, description, data_sharing,
+panel=true)` writes list, save and delete with Revert, and a tab that uses them.
+
 ### Load the reference you need
+
+Only what the change touches. A changed text, number or function needs none of these.
 
 | Need | `skill_read_subskill("ducky", …)` |
 |---|---|
@@ -34,19 +79,18 @@ free ones too. See `plugin_publishing`.
 
 ### HARD rules (do all of them or the plugin is not done)
 
-0. **Read every reference before the first file.** A new plugin, or a change that adds a
-   panel, data, a tool or a node: load `plugin_data`, `plugin_look`, `plugin_testing`,
-   `plugin_known_problems` and `plugin_platforms` (plus the `plugin_examples_*` that matches) in the same turn,
-   before `ducky_plugin_scaffold` or any write. Then `ducky_plugin_reference` for the live
-   `api.*` list. Never build from memory: every rule below points at one of them, and a
-   plugin that misses one is not done.
+0. **Read what the work touches, once, before the first write.** A new plugin: `plugin_data`,
+   `plugin_look`, `plugin_known_problems` and the `plugin_examples_*` that matches, all in one
+   turn. A change: only the row it touches (a panel: `plugin_look`; new data: `plugin_data`;
+   publishing: `plugin_publishing` and `plugin_platforms`). An `api.*` call you don't know is in
+   `ducky_plugin_reference`; never guess one.
 1. **Census first.** `ducky_plugin_list` lists `drafts` and `installed`. Reuse a
    matching id; empty → `ducky_plugin_scaffold`. Never glob, shell, PowerShell,
    IDE-Read or `workspace_write_file` into AppData `ai_plugins` / `uefn_plugins`.
-2. **Edit only with** `ducky_plugin_edit_file` (change part of a file) /
-   `ducky_plugin_write_file` (new files) / `ducky_plugin_read_file` (pass
-   `start_line`/`end_line` for big files: read the part you change, not the whole file) /
-   `ducky_plugin_move_file` / `ducky_plugin_delete_file` / `ducky_plugin_list(id=…)`.
+2. **Edit only with** `ducky_plugin_apply` (the fast loop above); find with
+   `ducky_plugin_search`, read the parts you change with `ducky_plugin_read_file(paths=[…])`,
+   list with `ducky_plugin_list(id=…)`. `ducky_plugin_write_file` / `_edit_file` / `_move_file` /
+   `_delete_file` do one file without installing.
    Development evidence and check scripts live under `tests/` (never shipped), and no
    file may hold a personal path such as `C:/Users/<name>`: validate warns, publishing refuses.
 3. **Blend with Ducky's tools.** Before writing a feature, search for it:
@@ -56,14 +100,14 @@ free ones too. See `plugin_publishing`.
    it. It runs under the same approval rules the agent has. `ducky_store_get(slug)` reads
    one Store plugin; installing or updating one (`ducky_store_install` /
    `ducky_store_update`) is the user's call: ask first.
-4. **Every user action is an MCP tool and a workflow node.** `@api.tool()` for each
-   action (list / get / create / update / delete, not a lone ping). Pass
+4. **Every user action is an MCP tool and a workflow node.** One `@api.action` function per
+   action (list / get / create / update / delete, not a lone ping) makes the tool, the panel
+   call and the node; `@api.tool()` alone only for what no person does. Pass
    `listener=True` only when the tool cannot start without the UEFN editor (`api.listener`
    or a UEFN tool): Ducky refuses those while UEFN is closed; every other tool always runs. Panel buttons call
-   `plugin.call` RPCs that run the **same** functions. Each action also has a workflow
-   node (`contributes.automations.nodes` + `@api.register_pipeline_node`) and a
-   template that uses it (`start.chat` → `pipeline.agent` → your node →
-   `pipeline.finish`). Themes too. Every `api.data` doc a person would ask for by name
+   `DuckyKit.rpc(name, params)`, which runs the **same** function. One template uses a node
+   (`start.chat` → `pipeline.agent` → your node → `pipeline.finish`); with `@api.action` it is
+   written for you. Themes need an action and a node too. Every `api.data` doc a person would ask for by name
    has a `name` field, so `ducky_find` finds it (see "Make the person's things findable").
 5. **Always Ducky's look.** Every panel page links the UI kit
    (`<script src="../../_kit/ducky.js"></script>`) and colors only with Appearance
@@ -111,9 +155,9 @@ free ones too. See `plugin_publishing`.
    (`from . import store`), keep data as `.json` next to the module or in `assets/`.
    `listener/` code runs in UEFN's Python and Blender code runs in Blender. See
    `plugin_publishing`.
-10. **Test after every change** (`plugin_testing`): `ducky_plugin_validate(id)` →
-    `ducky_plugin_test(id)` → `ducky_plugin_errors(id)`. Fix and repeat until all three
-    are clean before you say it works.
+10. **Try each change, test once at the end** (`plugin_testing`): `ducky_plugin_apply` checks
+    every change and runs the tools in `calls`. When the work is done, `ducky_plugin_test(id)` →
+    `ducky_plugin_errors(id)`; fix and repeat until both are clean before you say it works.
     **No restarts, ever:** an install, update, enable or `ducky_plugin_test` shows the plugin's
     tabs and header button live. Check it yourself with
     `ducky_ui_list_targets(query="header.button.<plugin id>")` after installing. A button or tab
@@ -183,22 +227,22 @@ free ones too. See `plugin_publishing`.
 0. Load the references (rule 0) and ask, in one `ducky_ask_user`: Team or Local only
    (rule 8), the icon (rule 14), and anything else only the person can decide.
 1. `ducky_plugin_list`: reuse an existing draft or id, or
-2. `ducky_plugin_scaffold(id, label, description, data_sharing)`: writes `plugin.json`
-   (tools, one node, a template graph, the team answer from rule 8),
-   `backend/__init__.py` and `skills/<id>/SKILL.md`.
-3. `ducky_plugin_write_file` until every file below is right; `ducky_plugin_vendor`
-   for any library the panel needs (rule 12); `ducky_plugin_set_icon` (rule 14).
-4. `ducky_plugin_validate(id)`: every error says how to fix it.
-5. `ducky_plugin_install(id)`, then `ducky_store_set_enabled(id, true)`. If it answers
-   `needs_trust`, **stop**: the user confirms the plugin once.
+2. `ducky_plugin_scaffold(id, label, description, data_sharing, panel)`: a draft that works:
+   `plugin.json` (with the team answer from rule 8), `backend/__init__.py`,
+   `skills/<id>/SKILL.md` and, with `panel=true`, a tab.
+3. `ducky_plugin_vendor` for any library the panel needs (rule 12); `ducky_plugin_set_icon`
+   (rule 14).
+4. `ducky_plugin_apply(id, changes)` with every file of the first version: it saves, checks
+   (every error says how to fix it) and installs.
+5. `ducky_store_set_enabled(id, true)`, once. If it answers `needs_trust`, **stop**: the user
+   confirms the plugin once. From then on each apply is live.
 6. `ducky_plugin_test(id)`: reinstalls, calls each tool with sample input, runs each
    node, opens each panel and checks the UI files, all on a throwaway copy of the
    plugin's data (docs, files, sensitive docs, cache and prefs). If it answers
    `needs_trust` ("confirm once to test this plugin"), **stop** until the user
    confirms once, then test again.
 7. `ducky_plugin_errors(id)`: load errors, panel errors, tool and node exceptions.
-8. Iterate on the **draft** → validate → test again. Reinstall reloads it; never send
-   the user to the Store for updates.
+8. Fix with `ducky_plugin_apply`, then test again. Never send the user to the Store for updates.
 9. Go through rule 15 line by line and `plugin_known_problems` before you say it's done;
    your reply says whether it is for the team or Local only, and what teammates get.
 
@@ -247,7 +291,8 @@ Store build refuses a plugin without it (rule 8). Optional `data_locks`, `data_l
 
 | Call | Use |
 |---|---|
-| `@api.tool(name=None, intent=None, listener=False, visible=None)` | MCP tool. Docstring = description. `listener=True` only if it needs the UEFN editor open. Return a dict. `visible=fn` (answers from memory, no network): agents are shown the tool only while `fn()` is true, for a paid service only some accounts have. |
+| `@api.action(name=None, label="", read=False, destructive=False, listener=False, node=True, rpc=True)` | One function as an MCP tool, a panel call and a workflow node (the fast loop, above). Start here. |
+| `@api.tool(name=None, intent=None, listener=False, visible=None)` | MCP tool alone. Docstring = description. `listener=True` only if it needs the UEFN editor open. Return a dict. `visible=fn` (answers from memory, no network): agents are shown the tool only while `fn()` is true, for a paid service only some accounts have. |
 | `@api.register_pipeline_node("<id>.<node>")` | Workflow node handler `fn(ctx) -> dict` (alias `register_automation_node`). |
 | `api.register_panel_rpc(name, fn)` | Panel `plugin.call` target. `fn` is called with **keyword** arguments: `fn(**params)`. |
 | `api.call_tool(name, arguments=None)` | Call any Ducky MCP tool in-process, with the same approvals as the agent; returns the parsed result, raises `ValueError` on failure. |
@@ -446,7 +491,8 @@ Your plugin gets this with no code. What you do:
 ### The panel bridge
 
 Panels are sandboxed iframes that talk to the host with `postMessage` on channel
-`uefn-plugin-ui` (helper in the example below).
+`uefn-plugin-ui`. The kit does it: `DuckyKit.rpc(name, params)` for your own actions,
+`DuckyKit.call(method, params)` for the methods below, `DuckyKit.onEvent(fn)` for pushes.
 
 | Method | Params → result |
 |---|---|
@@ -490,55 +536,22 @@ page also reports its uncaught errors, rejected promises and `console.error` to
 
 ### A complete tab plugin
 
-**`plugin.json`**
+`ducky_plugin_scaffold("card_shop", "Card Shop", "Cards for the island's shop.", data_sharing=true,
+panel=true)` writes all of this; rename `item` to the domain and add actions. Nothing else is
+needed: no node rows, no templates, no bridge code.
+
+**`plugin.json`** (the empty lists fill themselves from the code)
 
 ```json
 {
-  "id": "card_shop",
-  "kind": "plugin",
-  "version": "1.0.0",
-  "label": "Card Shop",
-  "description": "Cards for the island's shop: list, add, edit, remove.",
-  "min_app_version": "1.0.0",
-  "default_enabled": false,
-  "data_sharing": true,
-  "secret_keys": [],
+  "id": "card_shop", "kind": "plugin", "version": "1.0.0",
+  "label": "Card Shop", "description": "Cards for the island's shop.",
+  "min_app_version": "1.0.0", "default_enabled": false, "data_sharing": true, "secret_keys": [],
   "contributes": {
-    "agent.tools": {
-      "category": "card_shop",
-      "intent_pattern": "\\b(card shop|shop cards?)\\b",
-      "plan_tools": ["card_shop_list"],
-      "destructive_tools": ["card_shop_delete"]
-    },
+    "agent.tools": { "category": "card_shop", "intent_pattern": "\\b(card shop|shop cards?)\\b" },
     "ui.panels": [{ "id": "main", "title": "Card Shop", "icon": "duck", "entry": "ui/index.html" }],
     "header.buttons": [{ "id": "main", "title": "Card Shop", "icon": "duck", "action": "panel:main", "order": 50 }],
-    "automations": {
-      "nodes": [
-        { "id": "card_shop.list", "label": "List cards", "group": "Card Shop",
-          "config_fields": [{ "id": "rarity", "label": "Rarity", "type": "string" }],
-          "outputs": [{ "id": "items", "label": "Cards", "type": "json" }, { "id": "count", "label": "Count", "type": "number" }] },
-        { "id": "card_shop.save", "label": "Save card", "group": "Card Shop",
-          "inputs": [{ "id": "card", "label": "Card", "type": "json", "required": true }],
-          "outputs": [{ "id": "item", "label": "Card", "type": "json" }] }
-      ],
-      "templates": [{
-        "id": "card-shop-list", "label": "List shop cards", "category": "Card Shop",
-        "description": "Chat start → Agent → List cards → Finish.",
-        "graph": {
-          "nodes": [
-            { "id": "s", "type": "start.chat", "x": 0, "y": 0, "config": {} },
-            { "id": "a", "type": "pipeline.agent", "x": 200, "y": 0, "config": {} },
-            { "id": "n", "type": "card_shop.list", "x": 400, "y": 0, "config": {} },
-            { "id": "f", "type": "pipeline.finish", "x": 600, "y": 0, "config": {} }
-          ],
-          "edges": [
-            { "source": "s", "target": "a", "kind": "main" },
-            { "source": "a", "target": "n", "kind": "main" },
-            { "source": "n", "target": "f", "kind": "main" }
-          ]
-        }
-      }]
-    }
+    "automations": { "nodes": [], "templates": [] }
   },
   "backend": { "entry": "backend", "register": "register" }
 }
@@ -554,154 +567,70 @@ import re
 
 def register(api) -> None:
     data = api.data
-    pid = api.plugin_id
 
-    def _key(card_id: str) -> str:
-        return re.sub(r"[^a-z0-9_-]+", "-", str(card_id or "").strip().lower()).strip("-")
+    def key_of(card_id: str) -> str:
+        key = re.sub(r"[^a-z0-9_-]+", "-", str(card_id or "").strip().lower()).strip("-")
+        if not key:
+            raise ValueError("Give the card an id (its name works).")
+        return key
 
-    def _record(command: str, card_id: str, before, inverse: list) -> None:
-        api.changeset.record(command=command, kind="card", ident=card_id, facet="record",
-                             before=before, inverse=inverse, slot=f"{pid}://card/{card_id}/record")
+    def note(command: str, key: str, before, undo: dict) -> None:
+        api.changeset.record(command=command, kind="card", ident=key, facet="record", before=before,
+                             inverse=[undo], slot=f"card_shop://card/{key}/record")
 
+    @api.action(name="list", label="List cards", read=True)
     def list_cards(rarity: str = "") -> dict:
-        rows = list(data.items("card.").values())
-        items = [r for r in rows if not rarity or r.get("rarity") == rarity]
-        return {"ok": True, "items": items, "count": len(items)}
+        """List the shop's cards, all of them or only one rarity."""
+        rows = [c for c in data.items("card.").values() if not rarity or c.get("rarity") == rarity]
+        return {"ok": True, "items": rows, "count": len(rows)}
 
-    def save_card(card_id: str, fields: dict | None = None) -> dict:
-        cid = _key(card_id)
-        if not cid:
-            return {"ok": False, "error": "Give the card an id (its name works)."}
-        before = data.get(f"card.{cid}")
-        doc = {**(before or {}), **(fields or {}), "id": cid}
-        data.put(f"card.{cid}", doc)
-        undo = ({"command": "card_shop_save", "params": {"card_id": cid, "fields": before}} if before
-                else {"command": "card_shop_delete", "params": {"card_id": cid}})
-        _record("card_shop_save", cid, before, [undo])
+    @api.action(label="Save card")
+    def save(card_id: str = "", fields: dict | None = None) -> dict:
+        """Create or update one card (fields: name, rarity, price)."""
+        key = key_of(card_id)
+        before = data.get(f"card.{key}")
+        doc = {"name": card_id.strip(), **(before or {}), **(fields or {}), "id": key}
+        data.put(f"card.{key}", doc)
+        note("card_shop_save", key, before,
+             {"command": "card_shop_save", "params": {"card_id": key, "fields": before}} if before
+             else {"command": "card_shop_delete", "params": {"card_id": key}})
         return {"ok": True, "item": doc}
 
-    def delete_card(card_id: str) -> dict:
-        cid = _key(card_id)
-        before = data.get(f"card.{cid}") if cid else None
+    @api.action(label="Delete card", destructive=True)
+    def delete(card_id: str = "") -> dict:
+        """Remove one card by its id; Revert in Changes brings it back."""
+        key = key_of(card_id)
+        before = data.get(f"card.{key}")
         if before is None:
-            return {"ok": False, "error": f"No card {cid or card_id!r}."}
-        data.delete(f"card.{cid}")
-        _record("card_shop_delete", cid, before,
-                [{"command": "card_shop_save", "params": {"card_id": cid, "fields": before}}])
-        return {"ok": True, "id": cid}
-
-    @api.tool(intent=r"\b(card shop|shop cards?)\b", listener=False)
-    def card_shop_list(rarity: str = "") -> dict:
-        """List the shop's cards, optionally only one rarity."""
-        return list_cards(rarity)
-
-    @api.tool(intent=r"\b(card shop|shop cards?)\b", listener=False)
-    def card_shop_save(card_id: str, fields: dict | None = None) -> dict:
-        """Create or update one card (fields: name, rarity, price, …)."""
-        return save_card(card_id, fields)
-
-    @api.tool(intent=r"\b(card shop|shop cards?)\b", listener=False)
-    def card_shop_delete(card_id: str) -> dict:
-        """Remove one card by id."""
-        return delete_card(card_id)
-
-    @api.register_pipeline_node("card_shop.list")
-    def node_list(ctx: dict) -> dict:
-        return list_cards(str((ctx.get("config") or {}).get("rarity") or ""))
-
-    @api.register_pipeline_node("card_shop.save")
-    def node_save(ctx: dict) -> dict:
-        card = (ctx.get("inputs") or {}).get("card") or {}
-        return save_card(str(card.get("id") or ""), card)
-
-    api.register_panel_rpc("list", lambda rarity="": list_cards(rarity))
-    api.register_panel_rpc("save", lambda card_id="", fields=None: save_card(card_id, fields))
-    api.register_panel_rpc("delete", lambda card_id="": delete_card(card_id))
+            raise ValueError(f"No card {key!r}.")
+        data.delete(f"card.{key}")
+        note("card_shop_delete", key, before, {"command": "card_shop_save", "params": {"card_id": key, "fields": before}})
+        return {"ok": True, "id": key}
 ```
 
-**`ui/index.html`**
+**`ui/index.html`** (the script part; the scaffold's page has the rest)
 
 ```html
-<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <script src="../../_kit/ducky.js"></script>
-  <style>
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
-  </style>
-</head>
+<script src="../../_kit/ducky.js"></script>
 <body class="dk-page dk-stack">
-  <div class="dk-row">
-    <input class="dk-input" id="name" placeholder="Card name" aria-label="Card name">
-    <button class="dk-btn dk-btn--primary" id="add">Add card</button>
-  </div>
-  <div id="view"><div class="dk-loading">Loading cards…</div></div>
+  <div id="view"><div class="dk-loading">Loading</div></div>
   <script>
-    const CHANNEL = "uefn-plugin-ui";
-    function call(method, params = {}) {
-      const id = crypto.randomUUID();
-      return new Promise((resolve, reject) => {
-        function onMsg(ev) {
-          const d = ev.data;
-          if (!d || d.channel !== CHANNEL || d.id !== id) return;
-          window.removeEventListener("message", onMsg);
-          d.ok ? resolve(d.result) : reject(new Error(d.error || "bridge error"));
-        }
-        window.addEventListener("message", onMsg);
-        parent.postMessage({ channel: CHANNEL, id, method, params }, "*");
-      });
-    }
-    const rpc = (method, params = {}) => call("plugin.call", { method, params });
-    const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-
+    const { rpc, esc, onEvent } = DuckyKit, view = document.getElementById("view");
     async function load() {
-      const view = document.getElementById("view");
       try {
-        const out = await rpc("list");
-        view.innerHTML = out.items.length
-          ? `<div class="grid">${out.items.map((c) => `<div class="dk-card"><div class="dk-card__title">${esc(c.name || c.id)}</div><span class="dk-muted">${esc(c.rarity || "common")}</span></div>`).join("")}</div>`
-          : '<div class="dk-empty"><div class="dk-empty__title">No cards yet</div>Add one above or ask Ducky to make a set.</div>';
+        const { items } = await rpc("list");
+        view.innerHTML = items.length
+          ? items.map((c) => `<div class="dk-card" data-live-id="card-${esc(c.id)}"><div class="dk-card__title">${esc(c.name)}</div></div>`).join("")
+          : '<div class="dk-empty"><div class="dk-empty__title">No cards yet</div>Ask Ducky to make a set</div>';
       } catch (err) {
-        view.innerHTML = `<div class="dk-error"><div class="dk-error__title">Couldn't load cards</div>${esc(err.message)}</div>`;
+        view.innerHTML = `<div class="dk-error"><div class="dk-error__title">Couldn't load the cards</div>${esc(err.message)}</div>`;
       }
     }
-    document.getElementById("add").onclick = async () => {
-      const input = document.getElementById("name");
-      const name = input.value.trim();
-      if (!name) return input.focus();
-      const out = await rpc("save", { card_id: name, fields: { name } }).catch((err) => ({ ok: false, error: err.message }));
-      if (out.ok === false) {
-        document.getElementById("view").insertAdjacentHTML("afterbegin", `<div class="dk-error">${esc(out.error)}</div>`);
-        return;
-      }
-      input.value = "";
-      load();
-    };
-    window.addEventListener("message", (ev) => {
-      const e = ev.data?.channel === CHANNEL ? ev.data.event : null;
-      if (e?.type === "plugin_scope_changed") load();
-    });
+    onEvent((e) => { if (e.type === "plugin_scope_changed") load(); });
     load();
   </script>
 </body>
-</html>
 ```
 
-**`skills/card_shop/SKILL.md`**
-
-```markdown
----
-name: card_shop
-description: "Card Shop: the island shop's cards. List, add, edit and remove them with card_shop_* tools."
----
-
-# Card Shop
-
-- `card_shop_list(rarity?)`: every card, or one rarity.
-- `card_shop_save(card_id, fields)`: create or update a card (name, rarity, price).
-- `card_shop_delete(card_id)`: remove a card. Revert in Changes undoes it.
-- Workflow nodes `card_shop.list` and `card_shop.save` do the same in workflows.
-```
-
-Rename `card_shop` / `card` to the domain. Add `get` when records are large.
+**`skills/card_shop/SKILL.md`**: front matter `name` and a one-line `description`, then one line
+per tool: what it does and when to use it.

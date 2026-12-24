@@ -185,12 +185,17 @@ def test_backend_rules_name_the_fix(tmp_path: Path) -> None:
 
 
 def test_the_scaffold_shape_passes(tmp_path: Path) -> None:
-    from backend.tools.panel.panel_ai_plugins import _minimal_manifest, _register_stub, _skill_stub
+    from backend.tools.panel.panel_ai_plugins import PLUGIN_STUBS, _minimal_manifest, _register_stub, _skill_stub
+    from backend.uefn_plugins.plugin_host import plugin_actions
 
-    manifest = _minimal_manifest("demo", "Demo", "")
+    manifest = {**_minimal_manifest("demo", "Demo", "")}
+    manifest["contributes"]["ui.panels"] = [{"id": "main", "entry": "ui/index.html"}]
+    _write(tmp_path, "ui/index.html", (PLUGIN_STUBS / "panel.html").read_text(encoding="utf-8"))
     _write(tmp_path, "plugin.json", json.dumps(manifest))
     _write(tmp_path, "backend/__init__.py", _register_stub("demo"))
     _write(tmp_path, "skills/demo/SKILL.md", _skill_stub("demo", "Demo"))
+    manifest = plugin_actions.synced(manifest, plugin_actions.read_actions(tmp_path, "demo"), "demo")
+    assert [n["id"] for n in manifest["contributes"]["automations"]["nodes"]] == ["demo.list", "demo.save", "demo.delete"]
     assert lint_draft(tmp_path, manifest, "demo") == []
 
 

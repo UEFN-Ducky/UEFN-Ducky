@@ -17,7 +17,7 @@ import {
   shouldForwardPluginPush,
 } from "./bridge";
 import { usePluginThemePush } from "./pluginTheme";
-import { useReloadOnPluginUpdate } from "./pluginReload";
+import { pageBuild, useReloadOnPluginUpdate } from "./pluginReload";
 import { isBridgeRequest, type PluginUiPanel } from "./types";
 import { usePluginContributions } from "../hooks/usePluginContributions";
 import { installPanelPushBus, subscribePanelPush } from "../hooks/usePanelPushBus";
@@ -52,7 +52,7 @@ export function PluginFilePane({ pluginId, panelId, relativePath }: Props) {
   const { src } = usePluginPage(pid, panel?.entry, panel?.version, `?${new URLSearchParams({ file: relativePath })}`);
 
   usePluginThemePush(iframeRef, src);
-  useReloadOnPluginUpdate(iframeRef, panel?.version);
+  useReloadOnPluginUpdate(iframeRef, pageBuild(panel));
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {

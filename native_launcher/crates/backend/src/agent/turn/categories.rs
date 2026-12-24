@@ -122,7 +122,7 @@ const PANEL: &[&str] = &[
     "ducky_update_plan_template", "ducky_instantiate_plan_template", "ducky_delete_plan", "ducky_move_plan",
     "ducky_delete_plan_template", "ducky_settings_schema", "ducky_settings_get",
     "ducky_appearance_get", "ducky_skills_list_packs", "ducky_mcp_list_plugins", "ducky_profile_list", "ducky_profile_get",
-    "ducky_plugin_list", "ducky_plugin_read_file", "ducky_plugin_reference", "ducky_plugin_errors", "ducky_verse_template_list",
+    "ducky_plugin_list", "ducky_plugin_read_file", "ducky_plugin_search", "ducky_plugin_reference", "ducky_plugin_errors", "ducky_verse_template_list",
     "ducky_verse_template_get", "ducky_find_tools",
     // delegation
     "ducky_list_duckies", "ducky_spawn_chat", "ducky_send_chat_message", "ducky_recycle_subagent", "ducky_recycle_member",

@@ -24,7 +24,7 @@ vi.mock("../hooks/usePanelPushBus", () => ({
 }));
 vi.mock("./usePluginPage", () => ({ usePluginPage: () => ({ src: host.src, linked: false }) }));
 vi.mock("./pluginTheme", () => ({ usePluginThemePush: () => {} }));
-vi.mock("./pluginReload", () => ({ reloadIframe: () => {}, useReloadOnPluginUpdate: () => {} }));
+vi.mock("./pluginReload", () => ({ pageBuild: () => undefined, reloadIframe: () => {}, useReloadOnPluginUpdate: () => {} }));
 vi.mock("./PluginScopeBar", () => ({ PluginScopeBar: () => null }));
 vi.mock("./DucktactoeChatPopup", () => ({ DucktactoeChatPopup: () => null }));
 vi.mock("./PluginChatDock", () => ({ PluginChatDock: () => null, useDock: () => null }));

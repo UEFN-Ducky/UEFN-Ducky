@@ -6,7 +6,7 @@ import { BRIDGE_CHANNEL, PLUGIN_UI_SANDBOX } from "./constants";
 import { usePluginPage } from "./usePluginPage";
 import { handleBridgeRequest, shouldForwardPluginPush } from "./bridge";
 import { usePluginThemePush } from "./pluginTheme";
-import { useReloadOnPluginUpdate } from "./pluginReload";
+import { pageBuild, useReloadOnPluginUpdate } from "./pluginReload";
 import { isBridgeRequest } from "./types";
 import { usePluginContributions } from "../hooks/usePluginContributions";
 import { installPanelPushBus, subscribePanelPush } from "../hooks/usePanelPushBus";
@@ -31,7 +31,7 @@ export function PluginSettingsEmbed({ pluginId, panelId }: Props) {
   const tabId = `settings-plugin:${pid}:${panelId}`;
 
   usePluginThemePush(iframeRef, src);
-  useReloadOnPluginUpdate(iframeRef, panel?.version);
+  useReloadOnPluginUpdate(iframeRef, pageBuild(panel));
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {

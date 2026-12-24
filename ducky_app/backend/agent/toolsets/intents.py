@@ -416,6 +416,8 @@ _PANEL_UI_TOOLS = frozenset(
         "ducky_store_remove",
         # AI-made desktop plugins (shared AppData drafts → install source=ai).
         "ducky_plugin_scaffold",
+        "ducky_plugin_apply",
+        "ducky_plugin_search",
         "ducky_plugin_list",
         "ducky_plugin_write_file",
         "ducky_plugin_edit_file",

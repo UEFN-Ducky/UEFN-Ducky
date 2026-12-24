@@ -455,6 +455,36 @@ class _PluginApi:
             return decorator(fn)
         return decorator
 
+    def action(
+        self,
+        fn: Callable[..., Any] | None = None,
+        *,
+        name: str | None = None,
+        label: str = "",
+        read: bool = False,
+        destructive: bool = False,
+        listener: bool = False,
+        node: bool = True,
+        rpc: bool = True,
+    ) -> Any:
+        """One function becomes an MCP tool, a panel call and a workflow node: ``@api.action``.
+
+        ``def save(item_id: str, fields: dict | None = None)`` in the plugin ``notes`` is the tool
+        ``notes_save``, the panel's ``DuckyKit.rpc("save", {...})`` and the node ``notes.save``.
+        The docstring is the tool's description. Raise ``ValueError`` for wrong input: the caller
+        gets ``{"ok": false, "error": ...}``. ``plugin.json`` needs no entry: its node rows are
+        written from the code. ``read=True`` lets Plan mode call it, ``destructive=True`` asks the
+        person first; ``node=False`` / ``rpc=False`` leave one out. Give these as plain values.
+        """
+        from backend.uefn_plugins.plugin_host import plugin_actions
+
+        del label, read, destructive  # read from the source into plugin.json (plugin_actions.synced)
+
+        def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            return plugin_actions.register(self, func, name=name, listener=listener, node=node, rpc=rpc)
+
+        return decorator(fn) if fn is not None else decorator
+
     def register_tts(self, synthesize_fn: Any) -> None:
         """Register ``synthesize(text, voice_id) -> {audio_base64, mime}`` for this plugin."""
         register_tts_synthesizer(self.plugin_id, synthesize_fn)

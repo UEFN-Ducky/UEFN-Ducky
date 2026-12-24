@@ -43,6 +43,12 @@ def merge_ui_panels(
     """Parse ``contributes.ui.panels`` into contribution rows (empty if none/invalid)."""
     from backend.uefn_plugins.plugin_version import format_plugin_version
 
+    # Each install writes plugin.json again: an open page of a draft installed again under the
+    # same version loads its new files by this.
+    try:
+        build = str((plugin_root / "plugin.json").stat().st_mtime_ns)
+    except OSError:
+        build = ""
     raw = contributes.get("ui.panels") or contributes.get("ui_panels") or []
     if not isinstance(raw, list):
         return []
@@ -65,5 +71,7 @@ def merge_ui_panels(
         }
         if version is not None:
             row["version"] = format_plugin_version(version)
+        if build:
+            row["build"] = build
         out.append(row)
     return out

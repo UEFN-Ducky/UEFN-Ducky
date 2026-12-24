@@ -2,7 +2,7 @@
 import { render } from "@testing-library/react";
 import { useRef } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { useReloadOnPluginUpdate } from "./pluginReload";
+import { pageBuild, useReloadOnPluginUpdate } from "./pluginReload";
 
 function Page({ version }: { version?: string }) {
   const ref = useRef<HTMLIFrameElement>(null);
@@ -27,5 +27,20 @@ describe("useReloadOnPluginUpdate", () => {
     rerender(<Page version="1.1.4" />);
     expect(reloads()).toHaveLength(1);
     unmount();
+  });
+
+  it("loads a draft installed again under the same version, also past the moment it is off the list", () => {
+    const version = (build: string) => pageBuild({ version: "1.0.0", build });
+    const { container, rerender } = render(<Page version={version("1")} />);
+    const set = vi.spyOn(container.querySelector("iframe")!, "setAttribute");
+    const reloads = () => set.mock.calls.filter(([name]) => name === "src").length;
+
+    rerender(<Page version={pageBuild(undefined)} />);
+    expect(reloads()).toBe(0);
+    rerender(<Page version={version("1")} />);
+    expect(reloads()).toBe(0);
+    rerender(<Page version={pageBuild(undefined)} />);
+    rerender(<Page version={version("2")} />);
+    expect(reloads()).toBe(1);
   });
 });

@@ -30,6 +30,9 @@ CORE_TOOLS: tuple[str, ...] = (
     "ducky_plan_update_node",
     "ducky_rename_self",
     "view_image",
+    # Any other tool with arguments an agent already knows runs through this one, unloaded.
+    "ducky_call_tool",
+    "ducky_get_tools",
 )
 
 

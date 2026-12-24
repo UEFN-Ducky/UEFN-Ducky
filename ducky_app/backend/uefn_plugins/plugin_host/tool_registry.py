@@ -543,6 +543,7 @@ _LAZY_SAFE_API = frozenset(
         "log",
         "is_enabled",
         "tool",
+        "action",
         "register_automation_node",
         "register_pipeline_node",
         "local_dir",

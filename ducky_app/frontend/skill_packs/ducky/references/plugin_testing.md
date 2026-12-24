@@ -1,5 +1,5 @@
 ---
-description: "Testing plugins: validate, test and errors after every change, what each check does, and how to write tools and nodes that pass"
+description: "Testing plugins: try each change with ducky_plugin_apply, test and errors once at the end, what each check does, and how to write tools and nodes that pass"
 metadata:
   order: 4
   label: "Plugins: testing and errors"
@@ -9,16 +9,19 @@ metadata:
 
 # Testing plugins
 
-A plugin is done only when all three are clean. Run them **after every change**:
+**While you work:** `ducky_plugin_apply(id, changes, calls)` validates and installs every
+change, and runs the tools you name in `calls` on the real plugin. Each problem names the
+file and line and says how to fix it; an install that fails leaves the running plugin alone.
 
-1. `ducky_plugin_validate(id)`: manifest, Python syntax and the plugin rules. Every
-   problem names the file and line and says how to fix it.
-2. `ducky_plugin_test(id)`: installs the draft and exercises it end to end.
-3. `ducky_plugin_errors(id, since)`: everything that went wrong at run time.
+**When the work is done, once:**
 
-Fix the draft and run them again until validate has no errors, the test report says
-`"ok": true`, and errors since the test started (`errors_since` in the report) is
-empty. Don't tell the user it works before that.
+1. `ducky_plugin_test(id)`: installs the draft and exercises it end to end. `checks` lists what
+   failed, was skipped or has advice; `passed_checks` only names the rest.
+2. `ducky_plugin_errors(id, since)`: everything that went wrong at run time.
+
+Fix and run them again until the report says `"ok": true` and errors since the test started
+(`errors_since` in the report) is empty. Don't tell the user it works before that.
+`ducky_plugin_validate(id)` alone lists the warnings (what the Store would refuse).
 
 ## What validate checks
 
@@ -29,7 +32,8 @@ empty. Don't tell the user it works before that.
 - Every panel RPC has an MCP tool: RPC `save` needs a tool named `save` or
   `<something>_save` (`card_shop_save`).
 - At least one workflow node is declared, every declared node has a
-  `register_pipeline_node` handler, and a template uses one of them.
+  `register_pipeline_node` handler, and a template uses one of them. `@api.action` functions
+  bring all of that: validate writes their rows into `plugin.json` first.
 - The backend never reads `.py` source or loads `.py` files by path.
 - UI files (`.html`, `.css`, `.js` outside `backend/` and `skills/`): no color
   literals, no `var(--x)` the app doesn't set (unless the plugin defines `--x`), and
@@ -59,8 +63,9 @@ empty. Don't tell the user it works before that.
 
 So write tools and nodes that:
 
-- **Never raise on empty or bad input.** Return
-  `{"ok": False, "error": "<what to give>"}` instead.
+- **Never crash on empty or bad input.** In an `@api.action` function raise
+  `ValueError("<what to give>")`; a plain `@api.tool()` or node returns
+  `{"ok": False, "error": "<what to give>"}`.
 - Give optional arguments defaults (`kind: str = ""`), but **no default that acts
   outside the plugin's data**: the throwaway copy covers only the plugin's own data, so
   a tool that switches the theme, fires a hook, writes project files or calls UEFN must

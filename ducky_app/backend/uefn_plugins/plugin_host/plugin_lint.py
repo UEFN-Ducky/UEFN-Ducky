@@ -34,7 +34,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from backend.uefn_plugins.plugin_host import one_module
+from backend.uefn_plugins.plugin_host import one_module, plugin_actions
 
 UI_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs"})
 _SKIP_PARTS = frozenset({"backend", "skills", "scripts", "deploy", ".git", "__pycache__", ".venv", "node_modules"})
@@ -524,7 +524,8 @@ def _own_file_facts(tree: ast.AST) -> tuple[dict[int, set[str]], set[int]]:
 class _Backend:
     """What a plugin's backend registers, read from its source (never imported)."""
 
-    def __init__(self) -> None:
+    def __init__(self, plugin_id: str = "") -> None:
+        self.plugin_id = plugin_id  # names what @api.action registers
         self.tools: set[str] = set()
         self.tool_docs: dict[str, str] = {}  # tool name -> first docstring line ('' when none)
         self.func_docs: dict[str, str] = {}  # function name -> first docstring line
@@ -549,6 +550,7 @@ class _Backend:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.func_docs[node.name] = (ast.get_docstring(node) or "").strip().split("\n", 1)[0].strip()
+                self._action(node)
                 for deco in node.decorator_list:
                     target = deco.func if isinstance(deco, ast.Call) else deco
                     if _call_name(target) == "tool":
@@ -577,6 +579,23 @@ class _Backend:
             self._source_read(rel, node, name, joins, py_names.get(id(node), set()), id(node) in by_own_file)
             if _writes_file(node, name) and getattr(node, "lineno", 0) not in cache_lines:
                 self.file_writes.append((rel, getattr(node, "lineno", 0)))
+
+    def _action(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """``@api.action``: its tool, panel call and node."""
+        deco = plugin_actions.declared(fn)
+        if deco is None:
+            return
+        opts = plugin_actions.options(deco)
+        try:
+            tool, rpc, node = plugin_actions.names(self.plugin_id, str(opts.get("name") or fn.name))
+        except ValueError:
+            return  # register() refuses it with the reason
+        self.tools.add(tool)
+        self.tool_docs[tool] = self.func_docs[fn.name]
+        if opts.get("rpc") is not False:
+            self.rpcs.add(rpc)
+        if opts.get("node") is not False:
+            self.nodes.add(node)
 
     def _source_read(self, rel: str, call: ast.Call, name: str, joins: bool = False,
                      py_names: Iterable[str] = (), by_own_file: bool = False) -> None:
@@ -673,8 +692,8 @@ def _local_cache_writes(tree: ast.AST) -> set[int]:
     return lines
 
 
-def scan_backend(root: Path, *, skip_tests: bool = False) -> _Backend:
-    found = _Backend()
+def scan_backend(root: Path, *, skip_tests: bool = False, plugin_id: str = "") -> _Backend:
+    found = _Backend(plugin_id or root.name)  # a draft's folder is its id
     backend = root / "backend"
     if not backend.is_dir():
         return found
@@ -712,7 +731,7 @@ def _types_in(node: Any) -> set[str]:
 
 def check_backend(root: Path, manifest: dict[str, Any], plugin_id: str) -> list[str]:
     """Tools for panel RPCs, a handled workflow node and its template, no source reads."""
-    found = scan_backend(root)
+    found = scan_backend(root, plugin_id=plugin_id)
     fn = plugin_id.replace("-", "_")
     issues: list[str] = []
     for rpc in sorted(found.rpcs):
@@ -720,7 +739,7 @@ def check_backend(root: Path, manifest: dict[str, Any], plugin_id: str) -> list[
         if not any(tool == want or tool.endswith(f"_{want}") for tool in found.tools):
             issues.append(
                 f"Panel RPC {rpc!r} has no MCP tool. Add @api.tool() def {fn}_{want}(...) that calls the same "
-                "function as the panel, so a chat can do everything the panel can."
+                f"function as the panel, so a chat can do everything the panel can (@api.action def {want} makes both)."
             )
     contributes = manifest.get("contributes") if isinstance(manifest.get("contributes"), dict) else {}
     automations = contributes.get("automations") if isinstance(contributes.get("automations"), dict) else {}
@@ -732,7 +751,8 @@ def check_backend(root: Path, manifest: dict[str, Any], plugin_id: str) -> list[
     if not declared:
         issues.append(
             f"Add a workflow node: contributes.automations.nodes [{{\"id\": \"{plugin_id}.run\", ...}}] and "
-            f"@api.register_pipeline_node(\"{plugin_id}.run\") calling the same functions as your tools."
+            f"@api.register_pipeline_node(\"{plugin_id}.run\") calling the same functions as your tools, or declare "
+            "the function with @api.action: the node and its row come with it."
         )
     for node_id in sorted(declared - found.nodes):
         issues.append(

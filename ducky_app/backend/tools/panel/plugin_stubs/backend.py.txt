@@ -1,0 +1,54 @@
+"""What this plugin does. Each @api.action function is a tool for chats, a call for the
+panel (DuckyKit.rpc) and a workflow node; plugin.json needs no entry for it.
+
+Data goes through api.data (never a folder you pick): one JSON doc per record, named, files
+via api.data.put_file. Raise ValueError for wrong input: the caller gets the text.
+"""
+
+from __future__ import annotations
+
+import re
+
+
+def register(api) -> None:
+    data = api.data
+
+    def key_of(item_id: str) -> str:
+        key = re.sub(r"[^a-z0-9_-]+", "-", str(item_id or "").strip().lower()).strip("-")
+        if not key:
+            raise ValueError("Give item_id (letters, numbers, - or _).")
+        return key
+
+    def note(command: str, key: str, before, undo: dict) -> None:
+        """Revert in Changes takes the change back with `undo`."""
+        api.changeset.record(command=command, kind="item", ident=key, facet="record", before=before,
+                             inverse=[undo], slot=f"<PID>://item/{key}/record")
+
+    @api.action(name="list", label="List records", read=True)
+    def list_items(kind: str = "") -> dict:
+        """List the records this plugin keeps, all of them or one kind."""
+        rows = [v for v in data.items("item.").values() if not kind or v.get("kind") == kind]
+        return {"ok": True, "items": rows}
+
+    @api.action(name="save", label="Save a record")
+    def save_item(item_id: str = "", fields: dict | None = None) -> dict:
+        """Create or update one record; fields it already has stay unless given."""
+        key = key_of(item_id)
+        before = data.get(f"item.{key}")
+        doc = {"name": str(item_id).strip(), **(before or {}), **(fields or {}), "id": key}
+        data.put(f"item.{key}", doc)
+        undo = {"command": "<FN>_save", "params": {"item_id": key, "fields": before}} if before else {
+            "command": "<FN>_delete", "params": {"item_id": key}}
+        note("<FN>_save", key, before, undo)
+        return {"ok": True, "item": doc}
+
+    @api.action(name="delete", label="Delete a record", destructive=True)
+    def delete_item(item_id: str = "") -> dict:
+        """Remove one record by its id; Revert in Changes brings it back."""
+        key = key_of(item_id)
+        before = data.get(f"item.{key}")
+        if before is None:
+            raise ValueError(f"No record {key!r}.")
+        data.delete(f"item.{key}")
+        note("<FN>_delete", key, before, {"command": "<FN>_save", "params": {"item_id": key, "fields": before}})
+        return {"ok": True, "id": key}

@@ -40,6 +40,9 @@ const MAX_FILE_CHARS: usize = 512 * 1024;
 /// A bigger file read without a line range comes back as its outline and first lines.
 const OUTLINE_OVER_CHARS: usize = 48 * 1024;
 const HEAD_LINES: usize = 150;
+/// What an apply shows of one tried tool's answer.
+const CALL_CHARS: usize = 2_000;
+const TOOL_TRIES: usize = 20;
 /// `backend.workspace.paths.HASH_HEX_CHARS`.
 const HASH_HEX_CHARS: usize = 16;
 /// `ducky_plugin_reference`'s recipe: the shipped skill `ducky/ai_plugins`.
@@ -89,6 +92,8 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_plugin_read_file", read_file),
         tool!("ducky_plugin_write_file", write_file),
         tool!("ducky_plugin_edit_file", edit_file),
+        tool!("ducky_plugin_apply", apply),
+        tool!("ducky_plugin_search", search),
         tool!("ducky_plugin_move_file", move_file),
         tool!("ducky_plugin_delete_file", delete_file),
         tool!("ducky_plugin_delete_draft", delete_draft),
@@ -216,8 +221,6 @@ fn sort_key(rel: &str) -> Vec<String> {
 fn minimal_manifest(pid: &str, label: &str, description: &str) -> Value {
     let label = Some(label.trim().to_string()).filter(|l| !l.is_empty()).unwrap_or_else(|| title(&pid.replace(['_', '-'], " ")));
     let description = Some(description.trim().to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| label.clone());
-    let node = |id: &str, kind: &str, x: i64| json!({"id": id, "type": kind, "x": x, "y": 0, "config": {}});
-    let edge = |source: &str, target: &str| json!({"source": source, "target": target, "kind": "main"});
     json!({
         "id": pid,
         "kind": "plugin",
@@ -229,18 +232,8 @@ fn minimal_manifest(pid: &str, label: &str, description: &str) -> Value {
         "secret_keys": [],
         "contributes": {
             "agent.tools": {"category": pid, "intent_pattern": format!(r"\\b{pid}\\b")},
-            "automations": {
-                "nodes": [{"id": format!("{pid}.run"), "label": label, "group": label}],
-                "templates": [{
-                    "id": format!("{pid}-run"),
-                    "label": format!("Run {label}"),
-                    "description": format!("Chat start → Agent → {label} → Finish."),
-                    "graph": {
-                        "nodes": [node("s", "start.chat", 0), node("a", "pipeline.agent", 160), node("n", &format!("{pid}.run"), 320), node("f", "pipeline.finish", 480)],
-                        "edges": [edge("s", "a"), edge("a", "n"), edge("n", "f")],
-                    },
-                }],
-            },
+            // Written from the backend's @api.action declarations at every validate and install.
+            "automations": {"nodes": [], "templates": []},
         },
         "backend": {"entry": "backend", "register": "register"},
     })
@@ -250,67 +243,24 @@ fn skill_stub(pid: &str, label: &str) -> String {
     let func = pid.replace('-', "_");
     let safe = label.replace('"', "'");
     format!(
-        "---\nname: {pid}\ndescription: \"{safe}: list and update its records with the {func}_* tools.\"\nkeywords: \"{safe}, {func}, records\"\n---\n\n\
-         # {label}\n\n## Tools\n\n- `{func}_list(kind?)` lists the records.\n- `{func}_upsert(item_id, fields)` creates or updates one.\n\
-         - Workflow node `{pid}.run` does what `{func}_list` does.\n\n\
+        "---\nname: {pid}\ndescription: \"{safe}: list, save and delete its records with the {func}_* tools.\"\nkeywords: \"{safe}, {func}, records\"\n---\n\n\
+         # {label}\n\n## Tools\n\n- `{func}_list(kind?)` lists the records.\n- `{func}_save(item_id, fields)` creates or updates one.\n\
+         - `{func}_delete(item_id)` removes one. Revert in Changes brings it back.\n\
+         - Workflow nodes `{pid}.list`, `{pid}.save` and `{pid}.delete` do the same.\n\n\
          Describe each tool here as you add it, and when a chat should use it. Keep one topic per\n\
          `##` section: skill search points agents at a single section by its heading.\n"
     )
 }
 
-const REGISTER_STUB: &str = r#""""AI-made UEFN desktop plugin — MCP tools required.
-
-Data goes through api.data (never a folder you pick): one JSON doc per record,
-files via api.data.put_file. The host keeps it per account and scope.
-Tools that don't talk to the UEFN editor pass listener=False, so they work while
-UEFN is closed. Panel RPCs get the panel's params as keyword arguments.
-"""
-
-from __future__ import annotations
-
-import re
-
-
-def register(api) -> None:
-    data = api.data
-
-    @api.tool(intent=r"\b<PID>\b", listener=False)
-    def <FN>_list(kind: str = "") -> dict:
-        """List records this plugin manages (one doc per record: key "item.<id>")."""
-        items = data.items("item.")
-        rows = [v for v in items.values() if not kind or v.get("kind") == kind]
-        return {"ok": True, "items": rows}
-
-    @api.tool(intent=r"\b<PID>\b", listener=False)
-    def <FN>_upsert(item_id: str, fields: dict | None = None) -> dict:
-        """Create or update one record. Add get/delete for the domain."""
-        key = re.sub(r"[^a-z0-9_-]+", "-", str(item_id or "").strip().lower()).strip("-")
-        if not key:
-            return {"ok": False, "error": "Give item_id (letters, numbers, - or _)."}
-        doc = {**(data.get(f"item.{key}") or {}), **(fields or {}), "id": key}
-        try:
-            data.put(f"item.{key}", doc)
-        except PermissionError as exc:  # a read-only or locked shared copy
-            return {"ok": False, "error": str(exc)}
-        return {"ok": True, "item": doc}
-
-    @api.register_pipeline_node("<PID>.run")
-    def <FN>_run(ctx: dict) -> dict:
-        """Pipeline/automation node — same helper as the list tool."""
-        cfg = ctx.get("config") or {}
-        return <FN>_list(str(cfg.get("kind") or ""))
-
-    # The host calls fn(**params) with what the panel sent: name each param.
-    api.register_panel_rpc("list", lambda kind="": <FN>_list(str(kind or "")))
-    api.register_panel_rpc("upsert", lambda item_id="", fields=None: <FN>_upsert(item_id, fields))
-    api.log("<PID> tools registered")
-"#;
+/// What a new draft starts with, shared with Python's `scaffold_ai_plugin`.
+const REGISTER_STUB: &str = include_str!("../../../../../ducky_app/backend/tools/panel/plugin_stubs/backend.py.txt");
+const PANEL_STUB: &str = include_str!("../../../../../ducky_app/backend/tools/panel/plugin_stubs/panel.html");
 
 fn register_stub(pid: &str) -> String {
-    REGISTER_STUB.replace("<PID>", pid).replace("<FN>", &pid.replace('-', "_"))
+    REGISTER_STUB.replace("\r\n", "\n").replace("<PID>", pid).replace("<FN>", &pid.replace('-', "_"))
 }
 
-fn scaffold_draft(data: &Path, raw_id: &str, label: &str, description: &str, sharing: Option<bool>) -> Value {
+fn scaffold_draft(data: &Path, raw_id: &str, label: &str, description: &str, sharing: Option<bool>, panel: bool) -> Value {
     let pid = match normalize_plugin_id(raw_id) {
         Ok(pid) => pid,
         Err(message) => return fail(message),
@@ -329,10 +279,19 @@ fn scaffold_draft(data: &Path, raw_id: &str, label: &str, description: &str, sha
     if let Some(sharing) = sharing {
         manifest["data_sharing"] = json!(sharing);
     }
+    if panel {
+        let label = manifest["label"].clone();
+        manifest["contributes"]["ui.panels"] = json!([{"id": "main", "title": label, "icon": "duck", "entry": "ui/index.html"}]);
+        manifest["contributes"]["header.buttons"] = json!([{"id": "main", "title": label, "icon": "duck", "action": "panel:main", "order": 50}]);
+    }
     let skill = root.join("skills").join(&pid);
     let written = (|| -> std::io::Result<()> {
         fs::create_dir_all(root.join("backend"))?;
         fs::create_dir_all(&skill)?;
+        if panel {
+            fs::create_dir_all(root.join("ui"))?;
+            write_text(&root.join("ui").join("index.html"), &PANEL_STUB.replace("\r\n", "\n"))?;
+        }
         write_text(&root.join(PLUGIN_MANIFEST), &(dumps_indent2(&manifest) + "\n"))?;
         write_text(&root.join("backend").join("__init__.py"), &register_stub(&pid))?;
         write_text(&skill.join("SKILL.md"), &skill_stub(&pid, &pystr(&manifest["label"])))
@@ -347,7 +306,8 @@ async fn scaffold(args: &Value, who: &Value) -> Out {
     let api = app()?;
     let (id, label, description) = (arg_str(args, "id"), arg_str(args, "label"), arg_str(args, "description"));
     let sharing = args.get("data_sharing").filter(|v| !v.is_null()).map(truthy);
-    let made = on_disk(move |data| scaffold_draft(data, &id, &label, &description, sharing)).await?;
+    let panel = arg_bool(args, "panel");
+    let made = on_disk(move |data| scaffold_draft(data, &id, &label, &description, sharing, panel)).await?;
     // `note_draft_creator`: a swarm seat's draft is its group's (the trust its install gets).
     let group = arg_str(who, "group_id").trim().to_string();
     if truthy(&made["ok"]) && !group.is_empty() {
@@ -681,8 +641,35 @@ fn read_draft_file(data: &Path, me: &Me, raw_id: &str, path: &str, start: i64, e
     out
 }
 
+/// `ui/app.js:120-180` as (path, first line, last line); a plain path is the whole file.
+fn with_lines(asked: &str) -> (&str, i64, i64) {
+    let ranged = || {
+        let (path, lines) = asked.rsplit_once(':')?;
+        let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
+        Some((path, first.trim().parse().ok()?, last.trim().parse().ok()?))
+    };
+    ranged().unwrap_or((asked, 0, 0))
+}
+
 async fn read_file(args: &Value, who: &Value) -> Out {
     let me = me(who);
+    let paths: Vec<String> = args["paths"].as_array().into_iter().flatten().map(pystr).filter(|p| !p.trim().is_empty()).collect();
+    if !paths.is_empty() {
+        let id = arg_str(args, "id");
+        return on_disk(move |data| {
+            let files = paths.iter().map(|asked| {
+                let (path, start, end) = with_lines(asked);
+                let mut row = read_draft_file(data, &me, &id, path, start, end);
+                row["path"] = json!(path);
+                if let Some(row) = row.as_object_mut() {
+                    row.remove("id");
+                }
+                row
+            });
+            json!({"ok": true, "files": files.collect::<Vec<_>>()})
+        })
+        .await;
+    }
     let (id, path) = (arg_str(args, "id"), arg_str(args, "path"));
     let (start, end) = (arg_int(args, "start_line")?, arg_int(args, "end_line")?);
     on_disk(move |data| read_draft_file(data, &me, &id, &path, start, end)).await
@@ -734,6 +721,238 @@ async fn edit_file(args: &Value, who: &Value) -> Out {
     let [id, path, old, new] = ["id", "path", "old_string", "new_string"].map(|name| arg_str(args, name));
     let replace_all = arg_bool(args, "replace_all");
     on_disk(move |data| edit_draft_file(data, &me, &id, &path, &old, &new, replace_all)).await
+}
+
+// --------------------------------------------------------------------------- many changes at once
+
+/// One file of an apply: its text before and as the changes leave it (None: no file).
+struct Planned {
+    rel: String,
+    target: PathBuf,
+    before: Option<String>,
+    after: Option<String>,
+    /// A whole new text was given over a file that was there: the caller must have read it.
+    replaced: bool,
+}
+
+fn planned<'a>(files: &'a mut Vec<Planned>, root: &Path, path: &str) -> Result<&'a mut Planned, String> {
+    let (target, rel) = jailed(root, path)?;
+    if let Some(at) = files.iter().position(|file| file.rel == rel) {
+        return Ok(&mut files[at]);
+    }
+    let before = match read_text(&target) {
+        Some(Ok(text)) => Some(text),
+        Some(Err(())) => return Err("not UTF-8 text".into()),
+        None => None,
+    };
+    files.push(Planned { rel, target, after: before.clone(), before, replaced: false });
+    Ok(files.last_mut().expect("just pushed"))
+}
+
+/// One exact replacement, as [`edit_draft_file`] makes it.
+fn replaced(text: &str, edit: &Value) -> Result<String, String> {
+    let (old, new) = (arg_str(edit, "old_string"), arg_str(edit, "new_string"));
+    if old.is_empty() {
+        return Err("old_string is empty: give content for a new file".into());
+    }
+    let start: String = old.trim_start().lines().next().unwrap_or_default().chars().take(60).collect();
+    match text.matches(&old).count() {
+        0 => Err(format!("old_string was not found (it starts {start:?}): copy it from the file exactly")),
+        n if n > 1 && !arg_bool(edit, "replace_all") => Err(format!("old_string is there {n} times (it starts {start:?}): add lines around it, or replace_all")),
+        _ => Ok(text.replace(&old, &new)),
+    }
+}
+
+/// One entry of `changes` on the texts so far.
+fn plan_change(files: &mut Vec<Planned>, root: &Path, change: &Value) -> Result<(), String> {
+    let path = arg_str(change, "path");
+    let to = arg_str(change, "to");
+    let fixed = |path: &str| jailed(root, path).is_ok_and(|(_, rel)| rel == PLUGIN_MANIFEST);
+    if (arg_bool(change, "delete") || !to.is_empty()) && (fixed(&path) || fixed(&to)) {
+        return Err("plugin.json stays where it is: edit it instead".into());
+    }
+    let file = planned(files, root, &path)?;
+    if arg_bool(change, "delete") {
+        return file.after.take().map(|_| ()).ok_or_else(|| "file not found".into());
+    }
+    if !to.is_empty() {
+        let text = file.after.take().ok_or("file not found")?;
+        let dest = planned(files, root, &to)?;
+        if dest.after.is_some() {
+            return Err(format!("{to} already exists"));
+        }
+        dest.after = Some(text);
+        return Ok(());
+    }
+    if let Some(content) = change.get("content").filter(|c| !c.is_null()) {
+        file.replaced = file.before.is_some();
+        // A JSON file may be given as the object itself.
+        file.after = Some(if content.is_string() { pystr(content) } else { dumps_indent2(content) });
+        return Ok(());
+    }
+    let one = [change.clone()];
+    let edits = match change["edits"].as_array() {
+        Some(edits) => edits.as_slice(),
+        None if change.get("old_string").is_some() => &one,
+        None => return Err("give content, old_string and new_string, edits, to or delete".into()),
+    };
+    let mut text = file.after.clone().ok_or("file not found: give content to create it")?;
+    for edit in edits {
+        text = replaced(&text, edit)?;
+    }
+    file.after = Some(text);
+    Ok(())
+}
+
+/// Put back what an apply wrote before one of its files could not be saved.
+fn put_back(done: &[&Planned]) {
+    for file in done {
+        let _ = match &file.before {
+            Some(text) => write_text(&file.target, text),
+            None => fs::remove_file(&file.target),
+        };
+    }
+}
+
+/// Every change or none: the texts are worked out first, then written.
+fn apply_changes(data: &Path, me: &Me, raw_id: &str, changes: &[Value]) -> Value {
+    let pid = match normalize_plugin_id(raw_id) {
+        Ok(pid) => pid,
+        Err(message) => return fail(message),
+    };
+    let root = data.join(DRAFTS).join(&pid);
+    if !root.is_dir() {
+        return fail(format!("draft not found: {pid} — call ducky_plugin_scaffold first"));
+    }
+    let mut files = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (n, change) in changes.iter().enumerate() {
+        if let Err(why) = plan_change(&mut files, &root, change) {
+            errors.push(format!("change {} ({}): {why}", n + 1, arg_str(change, "path")));
+        }
+    }
+    for file in files.iter().filter(|file| file.replaced) {
+        let key = lock_key(&file.target);
+        let found = content_hash(file.before.as_deref().unwrap_or_default());
+        if let Some((why, who)) = stale_reason(&found, seen(&me.conv, &key).as_deref(), &last_writer(data, &key), &me.conv, now()) {
+            errors.push(format!("{}: {} {why}. Read it again, then change it with edits on top of theirs.", file.rel, pystr(&who["name"])));
+        }
+    }
+    if !errors.is_empty() {
+        return json!({"ok": false, "id": pid, "error": "Nothing was saved.", "errors": errors});
+    }
+    let mut done: Vec<&Planned> = Vec::new();
+    for file in files.iter().filter(|file| file.before != file.after) {
+        let out = match &file.after {
+            // Exactly over the text it was worked out from: a save in between is refused.
+            Some(text) => write_draft_file(data, me, &pid, &file.rel, text, None, Some(&file.before.as_deref().map(content_hash).unwrap_or_default())),
+            None => fs::remove_file(&file.target).map_or_else(|err| fail(err.to_string()), |()| json!({"ok": true})),
+        };
+        if !truthy(&out["ok"]) {
+            put_back(&done);
+            return json!({"ok": false, "id": pid, "error": format!("Nothing was saved. {}: {}", file.rel, pystr(&out["error"]))});
+        }
+        done.push(file);
+    }
+    json!({"ok": true, "id": pid, "saved": done.iter().map(|file| file.rel.clone()).collect::<Vec<_>>()})
+}
+
+/// A called tool's answer, short enough for a reply.
+fn brief(answer: &Value) -> Value {
+    let body = answer["content"][0]["text"].as_str().unwrap_or_default();
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) if body.len() <= CALL_CHARS => value,
+        _ if body.chars().count() > CALL_CHARS => json!(body.chars().take(CALL_CHARS).collect::<String>() + "…"),
+        _ => json!(body),
+    }
+}
+
+/// Save, install, and try the tools named in `calls`: the whole round of one change.
+async fn apply(args: &Value, who: &Value) -> Out {
+    let me = me(who);
+    let id = arg_str(args, "id");
+    let changes = args["changes"].as_array().cloned().unwrap_or_default();
+    let mut out = on_disk(move |data| apply_changes(data, &me, &id, &changes)).await?;
+    if !truthy(&out["ok"]) || args["install"] == false {
+        return Ok(out);
+    }
+    let put = install(args, who).await?;
+    out["installed"] = json!(truthy(&put["ok"]));
+    if !truthy(&put["ok"]) {
+        out["ok"] = json!(false);
+        out["errors"] = put.get("errors").cloned().unwrap_or_else(|| json!([pystr(&put["error"])]));
+        out["hint"] = json!("The draft has your changes; the installed plugin runs on as it was. Fix these and apply again.");
+        return Ok(out);
+    }
+    if put["enabled"] == false {
+        out["hint"] = json!("The plugin is off: ducky_store_set_enabled(id, true).");
+    }
+    if let Some(warnings) = put["warnings"].as_array().filter(|w| !w.is_empty()) {
+        out["warnings"] = json!(format!("{}, ducky_plugin_validate lists them", warnings.len()));
+    }
+    if truthy(&put["load_errors"]) {
+        out["ok"] = json!(false);
+        out["load_errors"] = put["load_errors"].clone();
+        return Ok(out);
+    }
+    let mut answers = Vec::new();
+    for call in args["calls"].as_array().into_iter().flatten() {
+        let asked = json!({"name": call["name"], "arguments": call.get("arguments").cloned().unwrap_or_else(|| json!({}))});
+        let mut result = brief(&crate::mcp::dispatch::ducky_call_tool(asked.clone(), who.clone()).await);
+        // A plugin in a host of its own registers there a moment after the install answered.
+        for _ in 0..TOOL_TRIES {
+            if result["fail"] != "not_found" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            result = brief(&crate::mcp::dispatch::ducky_call_tool(asked.clone(), who.clone()).await);
+        }
+        answers.push(json!({"name": call["name"], "result": result}));
+    }
+    if !answers.is_empty() {
+        out["calls"] = json!(answers);
+    }
+    Ok(out)
+}
+
+/// Lines of a draft's text files that hold `pattern`, as `path:line: text`.
+fn search_draft(data: &Path, raw_id: &str, pattern: &str, regex: bool, under: &str, limit: usize) -> Value {
+    let listed = draft_files(data, raw_id);
+    if !truthy(&listed["ok"]) {
+        return listed;
+    }
+    if pattern.is_empty() {
+        return fail("Give a pattern.");
+    }
+    let source = if regex { pattern.to_string() } else { regex::escape(pattern) };
+    let finder = match regex::RegexBuilder::new(&source).case_insensitive(true).build() {
+        Ok(finder) => finder,
+        Err(err) => return fail(format!("bad pattern: {err}")),
+    };
+    let root = PathBuf::from(pystr(&listed["path"]));
+    let under = under.replace('\\', "/");
+    let (mut hits, mut total) = (Vec::new(), 0);
+    for rel in listed["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let library = rel.contains("/vendor/") || rel.contains(".min.");
+        if !rel.starts_with(&under) || (library && under.is_empty()) {
+            continue;
+        }
+        let Some(Ok(text)) = read_text(&root.join(rel)) else { continue };
+        for (n, line) in text.lines().enumerate().filter(|(_, line)| finder.is_match(line)) {
+            total += 1;
+            if hits.len() < limit {
+                hits.push(format!("{rel}:{}: {}", n + 1, line.trim().chars().take(240).collect::<String>()));
+            }
+        }
+    }
+    json!({"ok": true, "total": total, "matches": hits})
+}
+
+async fn search(args: &Value, _who: &Value) -> Out {
+    let [id, pattern, path] = ["id", "pattern", "path"].map(|name| arg_str(args, name));
+    let limit = Some(arg_int(args, "limit")?).filter(|limit| *limit > 0).unwrap_or(60).min(500) as usize;
+    let regex = arg_bool(args, "regex");
+    on_disk(move |data| search_draft(data, &id, &pattern, regex, &path, limit)).await
 }
 
 // --------------------------------------------------------------------------- move, delete
@@ -999,23 +1218,26 @@ mod tests {
     #[test]
     fn a_draft_is_scaffolded_once_and_its_files_listed() {
         let dir = temp();
-        let made = scaffold_draft(&dir.0, "my-tool", "", "", Some(true));
+        let made = scaffold_draft(&dir.0, "my-tool", "", "", Some(true), false);
         assert_eq!(made["ok"], true, "{made}");
         assert_eq!(made["manifest"]["label"], "My Tool");
         assert_eq!(made["manifest"]["data_sharing"], true);
         assert_eq!(made["manifest"]["contributes"]["agent.tools"]["intent_pattern"], r"\\bmy-tool\\b");
         let stub = fs::read_to_string(dir.0.join("ai_plugins/my-tool/backend/__init__.py")).unwrap();
-        assert!(stub.contains("def my_tool_list(") && stub.contains(r#"intent=r"\bmy-tool\b""#));
-        assert_eq!(scaffold_draft(&dir.0, "my-tool", "", "", None)["ok"], false);
+        assert!(stub.contains("@api.action(name=\"list\"") && stub.contains("my_tool_save") && stub.contains("my-tool://item") && !stub.contains('<'));
+        assert_eq!(scaffold_draft(&dir.0, "my-tool", "", "", None, false)["ok"], false);
         let listed = draft_files(&dir.0, "my-tool");
         assert_eq!(listed["files"], json!(["backend/__init__.py", "plugin.json", "skills/my-tool/SKILL.md"]));
         assert_eq!(draft_rows(&dir.0)[0]["label"], "My Tool");
+        let tab = scaffold_draft(&dir.0, "tab", "", "", None, true);
+        assert_eq!(tab["manifest"]["contributes"]["ui.panels"][0]["entry"], "ui/index.html");
+        assert!(fs::read_to_string(dir.0.join("ai_plugins/tab/ui/index.html")).unwrap().contains("_kit/ducky.js"));
     }
 
     #[test]
     fn a_stale_write_is_refused_and_an_edit_lands_on_the_newest() {
         let dir = temp();
-        scaffold_draft(&dir.0, "p", "", "", None);
+        scaffold_draft(&dir.0, "p", "", "", None, false);
         let (a, b) = (agent("a"), agent("b"));
         assert_eq!(write_draft_file(&dir.0, &a, "p", "x.py", "one", Some(MAX_FILE_CHARS), None)["ok"], true);
         // b never read it: a's version is not b's to overwrite.
@@ -1036,9 +1258,61 @@ mod tests {
     }
 
     #[test]
+    fn an_apply_changes_every_file_or_none() {
+        let dir = temp();
+        scaffold_draft(&dir.0, "p", "", "", None, false);
+        let root = dir.0.join("ai_plugins/p");
+        let read = |rel: &str| fs::read_to_string(root.join(rel)).map(|t| t.replace("\r\n", "\n")).ok();
+        let (a, b) = (agent("a"), agent("b"));
+        let made = apply_changes(&dir.0, &a, "p", &[json!({"path": "ui/a.js", "content": "one two two"}), json!({"path": "ui/b.json", "content": {"x": 1}})]);
+        assert_eq!(made["saved"], json!(["ui/a.js", "ui/b.json"]), "{made}");
+        assert_eq!(read("ui/b.json").unwrap(), "{\n  \"x\": 1\n}\n");
+        // One bad edit: the good ones are not saved either, and every problem is named.
+        let bad = apply_changes(&dir.0, &a, "p", &[
+            json!({"path": "ui/a.js", "old_string": "one", "new_string": "1"}),
+            json!({"path": "ui/a.js", "old_string": "two", "new_string": "2"}),
+            json!({"path": "ui/none.js", "edits": [{"old_string": "x", "new_string": "y"}]}),
+            json!({"path": "../out.js", "content": "x"}),
+            json!({"path": "plugin.json", "delete": true}),
+        ]);
+        assert_eq!((bad["ok"].clone(), bad["errors"].as_array().unwrap().len()), (json!(false), 4), "{bad}");
+        assert_eq!(read("ui/a.js").unwrap(), "one two two\n");
+        // Later changes see the earlier ones; a file moves with its new text.
+        let more = apply_changes(&dir.0, &a, "p", &[
+            json!({"path": "ui/a.js", "edits": [{"old_string": "one", "new_string": "three"}, {"old_string": "two", "new_string": "2", "replace_all": true}]}),
+            json!({"path": "ui/a.js", "to": "ui/c.js"}),
+            json!({"path": "ui/b.json", "delete": true}),
+        ]);
+        assert_eq!(more["ok"], true, "{more}");
+        assert_eq!((read("ui/a.js"), read("ui/b.json"), read("ui/c.js")), (None, None, Some("three 2 2\n".into())));
+        // b never read it: a whole new text is refused, an edit lands.
+        assert!(pystr(&apply_changes(&dir.0, &b, "p", &[json!({"path": "ui/c.js", "content": "mine"})])["errors"]).contains("seat a"));
+        assert_eq!(apply_changes(&dir.0, &b, "p", &[json!({"path": "ui/c.js", "old_string": "three", "new_string": "3"})])["ok"], true);
+        // A file that can't be saved puts the ones before it back.
+        let half = apply_changes(&dir.0, &b, "p", &[json!({"path": "ui/c.js", "old_string": "3", "new_string": "4"}), json!({"path": "k.pem", "content": "x"})]);
+        assert!(pystr(&half["error"]).starts_with("Nothing was saved. k.pem"), "{half}");
+        assert_eq!(read("ui/c.js").unwrap(), "3 2 2\n");
+    }
+
+    #[test]
+    fn a_draft_is_searched_and_read_in_parts() {
+        let dir = temp();
+        scaffold_draft(&dir.0, "p", "", "", None, true);
+        let found = search_draft(&dir.0, "p", "KEY_OF(", false, "", 2);
+        assert_eq!((found["total"].as_i64(), found["matches"].as_array().map(Vec::len)), (Some(3), Some(2)), "{found}");
+        assert!(pystr(&found["matches"][0]).starts_with("backend/__init__.py:"));
+        assert_eq!(search_draft(&dir.0, "p", r"^\s+def \w+_item", true, "backend", 60)["total"], 3);
+        assert_eq!(search_draft(&dir.0, "p", "key_of", false, "ui/", 60)["total"], 0);
+        assert_eq!(search_draft(&dir.0, "p", "(", true, "", 60)["ok"], false);
+        assert_eq!(with_lines("ui/app.js:12-40"), ("ui/app.js", 12, 40));
+        assert_eq!(with_lines("ui/app.js:7"), ("ui/app.js", 7, 7));
+        assert_eq!(with_lines("ui/app.js"), ("ui/app.js", 0, 0));
+    }
+
+    #[test]
     fn move_and_delete_keep_the_manifest() {
         let dir = temp();
-        scaffold_draft(&dir.0, "p", "", "", None);
+        scaffold_draft(&dir.0, "p", "", "", None, false);
         assert_eq!(move_draft_file(&dir.0, "p", "plugin.json", "x.json")["error"], "plugin.json stays where it is: edit it instead");
         assert_eq!(move_draft_file(&dir.0, "p", "skills", "skills/inner")["error"], "a folder can't move inside itself");
         assert_eq!(move_draft_file(&dir.0, "p", "skills", "tests/skills")["to"], "tests/skills");

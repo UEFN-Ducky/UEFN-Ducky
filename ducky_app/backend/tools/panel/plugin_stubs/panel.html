@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script src="../../_kit/ducky.js"></script>
+  <style>
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; }
+  </style>
+</head>
+<body class="dk-page dk-stack" data-live-view="list">
+  <form class="dk-row" id="add">
+    <input class="dk-input" id="name" placeholder="Name" aria-label="Name">
+    <button class="dk-btn dk-btn--primary">Add</button>
+  </form>
+  <div id="message" role="alert"></div>
+  <div id="view"><div class="dk-loading">Loading</div></div>
+  <script>
+    const { rpc, esc, onEvent } = DuckyKit, $ = (id) => document.getElementById(id);
+    const say = (text) => { $("message").innerHTML = text ? `<div class="dk-error">${esc(text)}</div>` : ""; };
+
+    async function load() {
+      try {
+        const { items } = await rpc("list");
+        $("view").innerHTML = items.length
+          ? `<div class="grid">${items.map((i) => `<div class="dk-card" data-live-id="item-${esc(i.id)}"><div class="dk-card__title">${esc(i.name || i.id)}</div><button class="dk-btn dk-btn--ghost" data-delete="${esc(i.id)}">Delete</button></div>`).join("")}</div>`
+          : '<div class="dk-empty"><div class="dk-empty__title">Nothing here yet</div>Add one above or ask Ducky to</div>';
+      } catch (err) {
+        $("view").innerHTML = `<div class="dk-error"><div class="dk-error__title">Couldn't load the list</div>${esc(err.message)}</div>`;
+      }
+    }
+    const change = (method, params) => rpc(method, params).then(() => { say(""); return load(); }, (err) => say(err.message));
+
+    $("add").onsubmit = (e) => {
+      e.preventDefault();
+      const name = $("name").value.trim();
+      if (!name) return $("name").focus();
+      $("name").value = "";
+      change("save", { item_id: name, fields: { name } });
+    };
+    $("view").onclick = (e) => { const b = e.target.closest("[data-delete]"); if (b) change("delete", { item_id: b.dataset.delete }); };
+    // A teammate's change, or the data switched to another copy.
+    onEvent((e) => { if (e.type === "plugin_scope_changed") load(); });
+    load();
+  </script>
+</body>
+</html>

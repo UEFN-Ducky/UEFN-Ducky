@@ -743,7 +743,40 @@ JS = """\
     build(opts.options);
     return { el: el, get value() { return v; }, set: function (nv) { pick(nv, false); }, setOptions: build };
   }
-  window.DuckyKit = { slider: slider, segmented: segmented, toggle: toggle, chip: chip, choices: choices, dropdown: dropdown };
+  // ---- the bridge. call("prefs.get", {id: "tab"}) asks the host; rpc("list", {...}) runs the
+  // plugin's own action and throws its {ok: false} error; onEvent(fn) hears every push.
+  var waits = {}, listeners = [], asked = 0;
+  window.addEventListener("message", function (ev) {
+    var d = ev.data, w = d && d.channel === CHANNEL && d.id && waits[d.id];
+    if (w) {
+      delete waits[d.id];
+      if (d.ok) w[0](d.result);
+      else w[1](new Error(d.error || "Ducky didn't answer"));
+    } else if (d && d.channel === CHANNEL && d.event) {
+      listeners.forEach(function (fn) { fn(d.event); });
+    }
+  });
+  function call(method, params) {
+    return new Promise(function (resolve, reject) {
+      var id = "dk-" + (++asked) + "-" + Math.random().toString(36).slice(2);
+      waits[id] = [resolve, reject];
+      parent.postMessage({ channel: CHANNEL, id: id, method: method, params: params || {} }, "*");
+    });
+  }
+  function rpc(method, params) {
+    return call("plugin.call", { method: method, params: params || {} }).then(function (out) {
+      if (out && out.ok === false) throw new Error(out.error || "That didn't work");
+      return out;
+    });
+  }
+  function onEvent(fn) { listeners.push(fn); }
+  function esc(text) {
+    return String(text == null ? "" : text).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; });
+  }
+  window.DuckyKit = {
+    slider: slider, segmented: segmented, toggle: toggle, chip: chip, choices: choices, dropdown: dropdown,
+    call: call, rpc: rpc, onEvent: onEvent, esc: esc
+  };
 })();
 """
 

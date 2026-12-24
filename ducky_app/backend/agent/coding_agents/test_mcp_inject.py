@@ -113,7 +113,7 @@ def test_core_tools_load_up_front_and_the_rest_stay_deferred() -> None:
     from backend.bridge.shared_mcp import _snapshot_tools, _tool_row
     from backend.server import mcp
 
-    assert len(CORE_TOOLS) == 15
+    assert len(CORE_TOOLS) == 17
     # Dedicated stdio (FastMCP tools/list) and the shared daemon both carry the flag.
     listed = {t.name: t for t in asyncio.run(mcp.list_tools())}
     rows = {row["name"]: row for row in (_tool_row(t) for t in _snapshot_tools(mcp))}
@@ -185,7 +185,8 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # answer them instead of putting the same card back up.
 # +109 (Dec 13 2026, S3.10b): a team member commits in its worktree and pushes from a terminal
 # in the project folder (`git push origin <commit>:main`), in the team rules and the hard rules.
-PROMPT_CEILING_CHARS = {"island": 35_498, "folder": 29_008}
+# +17 (Dec 24 2026): ducky_call_tool and ducky_get_tools load up front, so they are named there.
+PROMPT_CEILING_CHARS = {"island": 35_515, "folder": 29_025}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])

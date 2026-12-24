@@ -113,7 +113,12 @@ def test_a_name_finds_its_schema_built_in_or_nested(rig) -> None:
     _, answer, _, _ = rig
     contract = json.loads((Path(__file__).parents[2] / "backend/tools/tool_contract.json").read_text(encoding="utf-8"))
     row = answer("ducky_get_tools", name="workspace_read_file")
-    assert row["name"] == "workspace_read_file" and row["inputSchema"] == contract["workspace_read_file"]["input"]
+    # The schema as tools/list sends it: every argument, no titles, no `pretty`.
+    want = contract["workspace_read_file"]["input"]
+    assert row["name"] == "workspace_read_file" and set(row["inputSchema"]["properties"]) == set(want["properties"]) - {"pretty"}
+    assert "title" not in json.dumps(row["inputSchema"])
+    both = answer("ducky_get_tools", name="workspace_read_file, workspace_find, zzqx_none")["tools"]
+    assert [t["name"] for t in both] == ["workspace_read_file", "workspace_find", "zzqx_none"] and both[2]["found"] is False
     assert row["hint"] == "Call with ducky_call_tool(name, arguments). Always pass arguments."
     assert row["connection_state"] == "unknown" and "revision" in row
     assert answer("ducky_get_tools", name="mcp__uefn__workspace_read_file")["name"] == "workspace_read_file"
@@ -136,7 +141,13 @@ def test_a_pattern_pages_with_next_offset(rig) -> None:
     assert first["count"] == 2 and first["offset"] == 0 and first["next_offset"] == 2 and first["total"] > 2
     second = answer("ducky_get_tools", pattern="workspace file", limit=2, offset=2)
     assert {m["name"] for m in first["matches"]}.isdisjoint(m["name"] for m in second["matches"])
-    assert first["hint"].startswith("Invoke a discovered tool only if allowed")
+    assert first["hint"].startswith("Call one with ducky_call_tool(name, arguments)")
+    # A search row is short: the full schema comes by name.
+    assert set(first["matches"][0]) == {"name", "description", "arguments"}
+    drafts = answer("ducky_get_tools", pattern="ducky_plugin", limit=30)
+    assert [m["name"] for m in drafts["matches"][:18]] == sorted(m["name"] for m in drafts["matches"][:18])
+    assert drafts["matches"][0]["name"] == "ducky_plugin_apply" and drafts["matches"][0]["arguments"].startswith("id: string, ")
+    assert len(json.dumps(drafts)) < 16_000
     none = answer("ducky_get_tools", pattern="zzqx nothing matches this")
     assert none["total"] == 0 and none["next_offset"] is None and none["hint"].startswith("No match in the current catalog")
     assert answer("ducky_get_tools", pattern="thing")["matches"][0]["name"] == "fk__get_thing"

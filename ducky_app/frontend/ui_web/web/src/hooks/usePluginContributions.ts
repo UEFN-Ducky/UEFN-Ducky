@@ -62,6 +62,8 @@ export type PluginUiPanel = {
   entry: string;
   plugin_id?: string;
   version?: number;
+  /** The install these files came from; a new one reloads an open page. */
+  build?: string;
 };
 
 export type PluginSettingsProperty = {

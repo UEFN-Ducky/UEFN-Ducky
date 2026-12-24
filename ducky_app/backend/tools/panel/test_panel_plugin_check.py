@@ -165,6 +165,16 @@ def test_a_write_that_reaches_the_users_data_fails_the_test(tmp_path, monkeypatc
         db.reset_for_tests()
 
 
+def test_the_report_shows_what_needs_a_look_and_only_names_the_rest() -> None:
+    out = check._report("p", time.time(), [
+        {"check": "tool p_list", "status": "pass", "result": "x" * 300}, {"check": "tool p_save", "status": "pass"},
+        {"check": "tool p_drop", "status": "skip"}, {"check": "node p.x", "status": "fail", "detail": "boom"},
+        {"check": "search", "status": "pass", "reword": [{"item": "p_list"}]}])
+    assert (out["ok"], out["passed"], out["skipped"], out["failed"]) == (False, 3, 1, ["node p.x"])
+    assert [c["check"] for c in out["checks"]] == ["tool p_drop", "node p.x", "search"]
+    assert out["passed_checks"] == "tool p_list, tool p_save"
+
+
 def test_findable_data_names_the_doc_kinds_without_a_name(monkeypatch: pytest.MonkeyPatch) -> None:
     # Oct 26 2026: ducky_find matches a doc by its name/title/label; a kind without one is
     # found only by its key (project.mvbtpazj), so the test says which kinds to name.

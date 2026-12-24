@@ -49,7 +49,8 @@ const INDEX_WAIT: Duration = Duration::from_secs(3);
 const EMPTY_HINT: &str = "Pass name= or pattern= ? empty catalog dumps stall the IDE. Then invoke only if allowed in the current mode.";
 const CALL_HINT: &str = "Call with ducky_call_tool(name, arguments). Always pass arguments.";
 const UNAVAILABLE_HINT: &str = "Known tool is currently unavailable; wait for provider recovery before calling. ";
-const PAGE_HINT: &str = "Invoke a discovered tool only if allowed in the current mode and available. Use next_offset for more matches.";
+const PAGE_HINT: &str = "Call one with ducky_call_tool(name, arguments) if it is allowed and available. ? marks an optional argument; \
+                         name=\"a, b\" gives those tools' full schemas. Use next_offset for more matches.";
 const CLOSE_HINT: &str = "Pick one of close_matches, or search with pattern= instead. ";
 const MISS_HINT: &str = "No match in the current catalog is not proof that a tool does not exist. Check the provider's \
                          catalog/connection state, including registration and policy filtering. Report the observed \
@@ -417,6 +418,64 @@ fn words(text: &str) -> BTreeSet<String> {
     WORDS.find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).collect()
 }
 
+/// What a tool whose name starts with the query scores.
+const NAMED: i32 = 800;
+
+/// A query that is (the start of) a tool's name, not words: `ducky_plugin`.
+fn by_name(query: &str) -> bool {
+    query.contains('_') && !query.contains(char::is_whitespace)
+}
+
+/// A search row's first line of help.
+const ABOUT_CHARS: usize = 220;
+
+/// An argument's type in a word: `text`, `[object]`, `a|b`.
+fn type_word(schema: &Value) -> String {
+    if let Some(picks) = schema["enum"].as_array() {
+        return picks.iter().map(pystr).collect::<Vec<_>>().join("|");
+    }
+    if let Some(any) = schema["anyOf"].as_array() {
+        let kinds: Vec<String> = any.iter().map(type_word).filter(|kind| kind != "null").collect();
+        return kinds.join("|");
+    }
+    match schema["type"].as_str() {
+        Some("array") => format!("[{}]", type_word(&schema["items"])),
+        Some(kind) => kind.to_string(),
+        None => "any".into(),
+    }
+}
+
+/// A tool's arguments in one line, the required ones first: `id: string, path: string, limit?: integer = 50`.
+fn signature(schema: &Value) -> String {
+    let required: HashSet<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut args: Vec<(bool, String)> = schema["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| *name != "pretty")
+        .map(|(name, spec)| {
+            let must = required.contains(name.as_str());
+            let default = spec.get("default").filter(|d| truthy(d)).map(|d| format!(" = {d}")).unwrap_or_default();
+            (!must, format!("{name}{}: {}{default}", if must { "" } else { "?" }, type_word(spec)))
+        })
+        .collect();
+    args.sort_by_key(|(optional, _)| *optional);
+    args.into_iter().map(|(_, arg)| arg).collect::<Vec<_>>().join(", ")
+}
+
+/// A search's row: enough to pick the tool and call it. [`describe`] has everything.
+fn short_row(tool: &Value, mode: &str, catalog: &Catalog) -> Value {
+    let full = describe(tool, mode, catalog);
+    let help = pystr(&full["description"]);
+    let about = help.trim().split("\n\n").next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut = if about.chars().count() > ABOUT_CHARS { about.chars().take(ABOUT_CHARS).collect::<String>() + "…" } else { about };
+    let mut row = json!({"name": full["name"], "description": cut, "arguments": signature(&full["inputSchema"])});
+    if full["connection_state"] == "unavailable" || full.get("allowed") == Some(&json!(false)) {
+        row["unavailable"] = full["hint"].clone();
+    }
+    row
+}
+
 /// `search_tool_catalog`'s order: the name itself, the name it means, every word in the
 /// name, every word anywhere. [`hits_first`] puts the search index's hits before it.
 fn ranked(tools: &Tools, catalog: &Catalog, query: &str) -> Vec<String> {
@@ -432,6 +491,8 @@ fn ranked(tools: &Tools, catalog: &Catalog, query: &str) -> Vec<String> {
             1000
         } else if resolved.as_deref() == Some(name) || aliases.contains(&query) {
             900
+        } else if by_name(query) && name.starts_with(query) {
+            NAMED
         } else if !tokens.is_empty() && tokens.is_subset(&words(name)) {
             700
         } else if !tokens.is_empty() && tokens.is_subset(&anywhere) {
@@ -534,6 +595,12 @@ fn describe(tool: &Value, mode: &str, catalog: &Catalog) -> Value {
     row
 }
 
+/// A described tool with its schema as `tools/list` sends it: no titles, no `pretty`.
+fn lean(mut row: Value) -> Value {
+    row["inputSchema"] = super::plugin_gate::lean_schema(&row["inputSchema"], false);
+    row
+}
+
 /// `_discovery_cached_connections`: Epic's state from a probe answer under 5 s old; nothing
 /// is probed for it. ponytail: Python also listed its plugin connections' cache, which this
 /// process has no counterpart of.
@@ -608,10 +675,19 @@ pub async fn ducky_get_tools(args: Value, who: Value) -> Value {
     }
     let catalog = tools.catalog();
     let mode = mode_of(&who).await;
+    if n.contains(',') {
+        // Several tools' full schemas in one answer.
+        let rows = n.split(',').map(str::trim).filter(|one| !one.is_empty()).take(20).map(|one| {
+            let canonical = if catalog.contains_key(one) { Some(one.to_string()) } else { resolve_invented_tool_name(one, &catalog) };
+            let row = canonical.as_deref().and_then(|c| tools.row(c));
+            row.map_or_else(|| json!({"name": one, "found": false, "close_matches": close(&tools, &catalog, one, 3)}), |row| lean(describe(row, &mode, &catalog)))
+        });
+        return text(tool_json(&json!({"tools": rows.collect::<Vec<_>>(), "revision": revision}), pretty));
+    }
     if !n.is_empty() {
         let canonical = if catalog.contains_key(&n) { Some(n.clone()) } else { resolve_invented_tool_name(&n, &catalog) };
         if let Some(row) = canonical.as_deref().and_then(|c| tools.row(c)) {
-            let mut found = describe(row, &mode, &catalog);
+            let mut found = lean(describe(row, &mode, &catalog));
             found["revision"] = json!(revision);
             return text(tool_json(&found, pretty));
         }
@@ -623,10 +699,13 @@ pub async fn ducky_get_tools(args: Value, who: Value) -> Value {
         }
         return text(tool_json(&miss, pretty));
     }
-    let names = hits_first(index_hits(&tools, &p, 50).await, ranked(&tools, &catalog, &p));
+    let by_words = ranked(&tools, &catalog, &p);
+    // The start of a name asks for the tools named so: they come before what the index finds.
+    let named: Vec<String> = by_words.iter().filter(|name| by_name(&p) && name.starts_with(&p)).cloned().collect();
+    let names = hits_first(named, hits_first(index_hits(&tools, &p, 50).await, by_words));
     let page: Vec<&String> = names.iter().skip(offset).take(limit).collect();
     let end = offset + page.len();
-    let matches: Vec<Value> = page.iter().filter_map(|name| tools.row(name)).map(|row| describe(row, &mode, &catalog)).collect();
+    let matches: Vec<Value> = page.iter().filter_map(|name| tools.row(name)).map(|row| short_row(row, &mode, &catalog)).collect();
     let mut out = json!({
         "pattern": p, "revision": revision, "total": names.len(), "count": page.len(), "offset": offset,
         "next_offset": if end < names.len() { json!(end) } else { Value::Null }, "matches": matches,
@@ -868,6 +947,28 @@ mod tests {
         assert_eq!(ranked(&tools, &catalog, "file"), vec!["file_outline", "workspace_read_file"]);
         assert_eq!(ranked(&tools, &catalog, "does find"), vec!["workspace_find"]);
         assert!(ranked(&tools, &catalog, "nothing").is_empty());
+    }
+
+    #[test]
+    fn the_start_of_a_name_finds_the_tools_named_so_first() {
+        let (tools, catalog) = catalog_of(&["ducky_mcp_set_plugin", "ducky_plugin_test", "ducky_plugin_apply"]);
+        assert_eq!(ranked(&tools, &catalog, "ducky_plugin"), vec!["ducky_plugin_apply", "ducky_plugin_test", "ducky_mcp_set_plugin"]);
+        assert!(!by_name("plugin") && !by_name("test a ducky_plugin"));
+    }
+
+    #[test]
+    fn a_search_row_has_the_first_lines_and_the_arguments_in_one_line() {
+        let schema = json!({"required": ["id"], "properties": {
+            "changes": {"anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}], "default": null},
+            "id": {"type": "string"}, "limit": {"type": "integer", "default": 50}, "pretty": {"type": "boolean"}, "way": {"enum": ["in", "out"], "type": "string"}}});
+        let tool = json!({"name": "x", "description": "Does x\nand y.\n\nMore about it.", "inputSchema": schema});
+        let row = short_row(&tool, "agent", &Catalog::default());
+        let (args, about) = (pystr(&row["arguments"]), pystr(&row["description"]));
+        assert!(args.starts_with("id: string, ") && !args.contains("pretty"), "{args}");
+        for part in ["changes?: [object]", "limit?: integer = 50", "way?: in|out"] {
+            assert!(args.contains(part), "{args}");
+        }
+        assert_eq!((about.as_str(), row.as_object().unwrap().len()), ("Does x and y.", 3));
     }
 
     #[test]

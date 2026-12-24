@@ -68,6 +68,11 @@ form.append(height.el);
 height.set(90);  // loading a record: no onChange
 ```
 
+The kit is the bridge too, so no page writes its own: `await DuckyKit.rpc("save", {…})` runs the
+plugin's action and throws its error text, `DuckyKit.call("prefs.get", {id: "tab"})` asks the
+host, `DuckyKit.onEvent(fn)` hears every push (`plugin_scope_changed`, `panel.visibility`),
+`DuckyKit.esc(text)` makes text safe for HTML.
+
 `window.DuckyKit` exists once `ducky.js` has run: build controls from a `type="module"` script
 or after `DOMContentLoaded`. Live editing already treats them as controls (`role="slider"`,
 `"switch"`, `"radio"`), so teammates see them held.

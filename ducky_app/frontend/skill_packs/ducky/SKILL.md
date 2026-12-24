@@ -240,7 +240,7 @@ rules and a complete plugin, and says which of these to load next:
 | `plugin_data` | The plugin stores anything; Local or one shared space; `sensitive` |
 | `plugin_publishing` | Sharing through the Store, licenses, what compiles |
 | `plugin_platforms` | Code that runs on Windows and Linux, a build for each platform, Linux build fixes |
-| `plugin_testing` | After every change: validate, test, errors |
+| `plugin_testing` | Trying each change, the test at the end, reading errors |
 | `plugin_known_problems` | Before you say it's done |
 | `plugin_examples_ui` | Dashboard tab, dock, file editor, theme |
 | `plugin_examples_tools` | Tools only, workflow nodes and templates, settings and secrets, connection checks, shared data |
@@ -252,18 +252,19 @@ wants kept: files, notes, JSON, by name and folder, synced with Your team. "Save
 storage" → `ducky_storage_put`; read with `ducky_storage_list` / `ducky_storage_get`. Plugins
 use `api.storage` (`plugin_data` § General storage).
 
-**HARD:** before any plugin file, load every plugin reference above that applies (at
-least `plugin_data`, `plugin_look`, `plugin_testing`, `plugin_known_problems`,
-`plugin_platforms`) and
+**HARD:** `ai_plugins` starts with the fast loop: every change is one `ducky_plugin_apply`
+(many files, installed and tried at once), every new function one `@api.action`. Load only
+the references the work touches (a new plugin: `plugin_data`, `plugin_look`,
+`plugin_known_problems`), once, and for a new plugin
 **always ask the person Team or Local only** (`ducky_ask_user`, never your own guess).
 A team plugin is multiplayer and source-control ready the moment you finish it:
 `ai_plugins` rule 15 is the checklist.
 
 The rules every plugin follows: `ducky_plugin_list` first and never glob or shell
 AppData; search `ducky_find_tools` and reuse tools with `api.call_tool`; an
-`@api.tool()` and a workflow node for every user action; the UI kit and Appearance
-variables only (never color literals); data only through `api.data`; validate, test
-and read errors after every change; share only through the Store (the publishing
+`@api.action` for every user action (tool, panel call and workflow node in one); the UI kit
+and Appearance variables only (never color literals); data only through `api.data`; test
+and read errors before you say it's done; share only through the Store (the publishing
 tools come with the Ducky Account plugin; `plugin_publishing`). Never git-clone a Store plugin,
 never edit the EXE, never `ducky_skills_create_pack` unless they asked for a skill
 pack.

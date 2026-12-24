@@ -37,7 +37,7 @@ FILES = ("plugins/tools.rs", "plugins/ai_drafts.rs", "plugins/mcp_tools.rs", "pl
 def test_every_rust_tool_is_a_contract_tool():
     contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
     names = [n for rel in FILES for n in _rust_tools(rel)]
-    assert len(names) == len(set(names)) == 48
+    assert len(names) == len(set(names)) == 50
     # ducky_memory_overview runs in Rust (74e69ac74) but is the `uefn` plugin's tool, listed by it,
     # not by the contract (as Rust's every_rust_tool_is_in_the_contract skips it).
     assert [n for n in names if n not in contract and n != "ducky_memory_overview"] == []
@@ -82,8 +82,13 @@ def test_a_scaffold_writes_what_the_rust_one_writes(drafts):
     assert made["manifest"]["contributes"]["agent.tools"]["intent_pattern"] == r"\\bmy-tool\\b"
     assert ai.list_ai_plugin_drafts("my-tool")["files"] == ["backend/__init__.py", "plugin.json", "skills/my-tool/SKILL.md"]
     rust = (BACKEND / "plugins/ai_drafts.rs").read_text(encoding="utf-8")
-    stub = re.search(r'const REGISTER_STUB: &str = r#"(.*?)"#;', rust, re.S).group(1)
-    assert stub.replace("<PID>", "my-tool").replace("<FN>", "my_tool") == ai._register_stub("my-tool")
+    # Both start a draft from the same files.
+    for name in ("backend.py.txt", "panel.html"):
+        assert f'tools/panel/plugin_stubs/{name}");' in rust and (ai.PLUGIN_STUBS / name).is_file()
+    assert '"item", ident=key' in ai._register_stub("my-tool") and "my_tool_save" in ai._register_stub("my-tool")
+    tab = ai.scaffold_ai_plugin("my-tab", panel=True)
+    assert tab["manifest"]["contributes"]["ui.panels"][0]["entry"] == "ui/index.html"
+    assert "ui/index.html" in ai.list_ai_plugin_drafts("my-tab")["files"]
     assert ai.scaffold_ai_plugin("my-tool")["ok"] is False
 
 

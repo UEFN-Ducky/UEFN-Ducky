@@ -110,7 +110,7 @@ def both(tmp_path, monkeypatch):
 
 # Agent tools only Rust runs (e085b590c): no Python registration to compare with.
 RUST_ONLY = {"ducky_accounts", "ducky_delete_plan", "ducky_delete_plan_template", "ducky_edit_agent", "ducky_group_remove_member",
-             "ducky_move_plan", "ducky_set_account"}
+             "ducky_move_plan", "ducky_plugin_apply", "ducky_plugin_search", "ducky_set_account"}
 
 
 def _text(result: dict[str, Any]) -> str:

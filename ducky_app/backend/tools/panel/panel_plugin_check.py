@@ -539,6 +539,8 @@ def test_plugin(plugin_id: str, repo: str = "") -> dict[str, Any]:
                        "errors": installed.get("errors") or [installed.get("error") or "install failed"]})
         return _report(pid, started, checks)
     checks.append({"check": "install", "status": "pass", "detail": "validated and installed"})
+    # The install writes the node rows of the draft's @api.action functions.
+    manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
     if not is_plugin_enabled(pid):
         turned_on = _turn_on(pid)
         if turned_on.get("needs_trust"):
@@ -774,13 +776,18 @@ def _all_tool_names() -> set[str]:
 
 def _report(pid: str, started: float, checks: list[dict[str, Any]]) -> dict[str, Any]:
     failed = [c["check"] for c in checks if c["status"] == "fail"]
+    # A pass says nothing to act on unless it carries advice: only its name goes back.
+    telling = ("reword", "name_these", "files", "draft_only")
+    shown = [c for c in checks if c["status"] != "pass" or any(k in c for k in telling)]
+    quiet = [c["check"] for c in checks if c not in shown]
     return {
         "ok": not failed,
         "id": pid,
         "failed": failed,
         "passed": sum(1 for c in checks if c["status"] == "pass"),
         "skipped": sum(1 for c in checks if c["status"] == "skip"),
-        "checks": checks,
+        "checks": shown,
+        "passed_checks": ", ".join(quiet),
         "errors_since": started,
         "seconds": round(time.time() - started, 1),
     }
@@ -809,8 +816,8 @@ def ducky_plugin_test(id: str, repo: str = "", pretty: bool = False) -> str:
     check its UI files. The whole test works on a throwaway copy of the plugin's data,
     so the user's data is never touched. A plugin that is off is turned on first; an AI
     plugin the user hasn't confirmed returns needs_trust (stop: the user confirms once
-    in Settings → Store, then test again). Returns a pass / fail / skip row per check;
-    fix the failures in the draft and run it again.
+    in Settings → Store, then test again). Returns a row per check that failed, was
+    skipped or has advice, and the names of the rest; fix the failures and run it again.
     The test copy is the test's own: everyone else's calls keep their real data while it
     runs. It does reinstall the plugin, so in a team one member runs it for a batch of
     finished work; the others check their own work with ducky_plugin_validate and live

@@ -41,7 +41,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
-from backend.uefn_plugins.plugin_host import one_module
+from backend.uefn_plugins.plugin_host import one_module, plugin_actions
 from backend.uefn_plugins.plugin_host.loader import compiled_module_name
 from backend.uefn_plugins.plugin_version import plugin_version_rank
 from backend.uefn_plugins.signing import (
@@ -913,6 +913,9 @@ def build_plugin(
         # The Store keeps a version away from apps older than this, and older apps can't
         # load compiled plugins safely, so a compiled build never asks for less.
         out_manifest["min_app_version"] = _at_least(str(manifest.get("min_app_version") or ""), COMPILED_MIN_APP)
+        uses = plugin_actions.min_app(src, pid)
+        if uses:
+            out_manifest["min_app_version"] = _at_least(out_manifest["min_app_version"], uses)
         out_manifest["visibility"] = visibility
         if visibility != "public" and audience:
             out_manifest["audience"] = audience

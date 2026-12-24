@@ -1616,7 +1616,7 @@
   }
  },
  "ducky_get_tools": {
-  "description": "Discover full MCP schemas by canonical name/alias or ranked search tokens.\nSearch returns total, next_offset and a content revision; use offset to page.\nKnown unavailable tools stay visible. Discovery does not prove call readiness.\ndiagnostics=true returns sanitized cached MCP status without connecting; server_id\noptionally selects one server. It uses the caller's mode, never a policy override.\n",
+  "description": "Find any tool. pattern (words, or the start of a name): each match with its first line and\narguments, enough to call it. name (one or several, comma-separated): their full schemas.\nSearch returns total, next_offset and a content revision; use offset to page.\nKnown unavailable tools stay visible. Discovery does not prove call readiness.\ndiagnostics=true returns sanitized cached MCP status without connecting; server_id\noptionally selects one server. It uses the caller's mode, never a policy override.\n",
   "input": {
    "properties": {
     "diagnostics": {
@@ -2749,6 +2749,64 @@
    "type": "object"
   }
  },
+ "ducky_plugin_apply": {
+  "description": "Change a plugin draft and see it live, in one call: saves every change or none, checks and\ninstalls the draft, reloads its open tab, then tries the tools you name.\n\nchanges: a list, any number of files, each one of\n  {path, content}: a new file or a whole new text (an object for a .json file)\n  {path, old_string, new_string, replace_all?}: one exact replacement\n  {path, edits: [{old_string, new_string, replace_all?}, ...]}: several in one file\n  {path, to}: move; {path, delete: true}: delete\ncalls: tools to try afterwards, [{name, arguments}]; their answers come back with it.\ninstall=false only saves. No changes: installs the draft as it is.\nReturns {ok, saved, installed, calls} or the errors, each with its fix. A refused draft\nstays saved and the installed plugin runs on as it was. ducky_plugin_test once at the end.\n",
+  "input": {
+   "properties": {
+    "calls": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Calls"
+    },
+    "changes": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Changes"
+    },
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "install": {
+     "default": true,
+     "title": "Install",
+     "type": "boolean"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "title": "ducky_plugin_applyArguments",
+   "type": "object"
+  }
+ },
  "ducky_plugin_data_scope": {
   "description": "Show or switch where a plugin's data lives (Local or a shared space). Switching asks first.\n\n``scope`` empty → report the current scope, its state (ok, offline, error, paused,\nwaiting, locked, lost, unavailable, reset, no_provider) and, for a shared copy, who is\nin it, locks, what waits to go out or come in, and conflicts (as ``ducky_team_status``).\n``scope`` of 'local' or a space id → the whole app switches there: every plugin,\nWorkflows and General storage show that copy (nothing is copied) and restart on it.\n",
   "input": {
@@ -2997,7 +3055,7 @@
   }
  },
  "ducky_plugin_read_file": {
-  "description": "Read a UTF-8 file from an AI plugin draft (path-jailed).\n\nstart_line/end_line (1-based, inclusive) read only those lines. A file over 48 KB read\nwithout them returns its outline (definitions with line numbers) and first lines.",
+  "description": "Read files of an AI plugin draft (path-jailed). paths reads several in one call.\n\nstart_line/end_line (1-based, inclusive) read only those lines of `path`; in `paths` write\n\"ui/app.js:120-180\". A file over 48 KB read without lines returns its outline (definitions\nwith line numbers) and first lines.",
   "input": {
    "properties": {
     "end_line": {
@@ -3010,8 +3068,24 @@
      "type": "string"
     },
     "path": {
+     "default": "",
      "title": "Path",
      "type": "string"
+    },
+    "paths": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Paths"
     },
     "pretty": {
      "default": false,
@@ -3025,8 +3099,7 @@
     }
    },
    "required": [
-    "id",
-    "path"
+    "id"
    ],
    "title": "ducky_plugin_read_fileArguments",
    "type": "object"
@@ -3083,7 +3156,7 @@
   }
  },
  "ducky_plugin_scaffold": {
-  "description": "Create a shared AI plugin draft under AppData/ai_plugins/<id>/.\n\nWrites plugin.json (MCP tools, one workflow node, a template), backend/__init__.py\n(tools with listener=False, panel RPCs that take the panel's params as keyword\narguments) and skills/<id>/SKILL.md. Any duckie can edit it. Does not install — use\nducky_plugin_validate, ducky_plugin_install, then ducky_plugin_test.\n\nBefore authoring: skill_read_subskill(\"ducky\", \"ai_plugins\"), and reuse existing tools\n(skill_search(kind=\"tools\")) with api.call_tool. Every user action is an @api.tool()\n(listener=False unless it calls UEFN) and an automations/pipeline node with a template;\nbundled skills/<id>/SKILL.md; changeset on mutators. Panels link the UI kit\n(../../_kit/ducky.js) and use Appearance vars only (var(--bg) / --fg / --accent): never\nhardcode colors (no hex, rgb(), named colors; ducky_plugin_validate rejects them). After\nevery change: ducky_plugin_validate → ducky_plugin_test → ducky_plugin_errors until\nclean. Share only through the Store (ducky_plugin_publish).\n\ndata_sharing: the user's answer to \"should your team share this plugin's data (a team\ncopy with changes, locks, history and live editing)?\", asked once before scaffolding.\nOmit it only when you haven't asked yet: a Store build refuses a plugin without it.\n",
+  "description": "Create a shared AI plugin draft that works as it is: list, save and delete records.\n\nWrites plugin.json, backend/__init__.py and skills/<id>/SKILL.md; panel=true adds a tab\nwith a header button (ui/index.html). Does not install: change it with\nducky_plugin_apply, which installs and shows it at once.\n\nBefore authoring: skill_read_subskill(\"ducky\", \"ai_plugins\"), and reuse existing tools\n(skill_search(kind=\"tools\")) with api.call_tool. Every user action is one @api.action\nfunction: its MCP tool, panel call and automations/pipeline node come with it\n(@api.tool() alone for a tool without the other two); changeset on mutators. Panels link\nthe UI kit (../../_kit/ducky.js) and use Appearance vars only (var(--bg) / --fg /\n--accent): never hardcode colors (no hex, rgb(), named colors; ducky_plugin_validate\nrejects them). ducky_plugin_test once at the end. Share only through the Store\n(ducky_plugin_publish).\n\ndata_sharing: the user's answer to \"should your team share this plugin's data (a team\ncopy with changes, locks, history and live editing)?\", asked once before scaffolding.\nOmit it only when you haven't asked yet: a Store build refuses a plugin without it.\n",
   "input": {
    "properties": {
     "data_sharing": {
@@ -3112,6 +3185,11 @@
      "title": "Label",
      "type": "string"
     },
+    "panel": {
+     "default": false,
+     "title": "Panel",
+     "type": "boolean"
+    },
     "pretty": {
      "default": false,
      "title": "Pretty",
@@ -3122,6 +3200,47 @@
     "id"
    ],
    "title": "ducky_plugin_scaffoldArguments",
+   "type": "object"
+  }
+ },
+ "ducky_plugin_search": {
+  "description": "Find text in a plugin draft's files, any case: each hit as `path:line: text`.\n\npath: only files under it (\"ui/\", \"backend/store.py\"); without one ui/vendor and .min files\nare left out. regex=true for a regular expression. Read the lines around a hit with\nducky_plugin_read_file(id, paths=[\"ui/app.js:120-180\", ...]).\n",
+  "input": {
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "limit": {
+     "default": 60,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "path": {
+     "default": "",
+     "title": "Path",
+     "type": "string"
+    },
+    "pattern": {
+     "title": "Pattern",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "regex": {
+     "default": false,
+     "title": "Regex",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "id",
+    "pattern"
+   ],
+   "title": "ducky_plugin_searchArguments",
    "type": "object"
   }
  },
@@ -3152,7 +3271,7 @@
   }
  },
  "ducky_plugin_test": {
-  "description": "Test an AI plugin draft end to end. `repo`: the plugin's repo folder (its\nplugin.json at the root); given once it is remembered, and every test first copies\nthe repo's working-tree files that differ into the draft (the \"repo sync\" row lists\nthem), so never copy files into the draft by hand. Then validate + install it (same path as\nducky_plugin_install), call each of its MCP tools with safe sample input (tools in\nagent.tools.destructive_tools are skipped), run each workflow node it registers with\na minimal ctx, open each of its panels and collect the errors that showed up, and\ncheck its UI files. The whole test works on a throwaway copy of the plugin's data,\nso the user's data is never touched. A plugin that is off is turned on first; an AI\nplugin the user hasn't confirmed returns needs_trust (stop: the user confirms once\nin Settings → Store, then test again). Returns a pass / fail / skip row per check;\nfix the failures in the draft and run it again.\nThe test copy is the test's own: everyone else's calls keep their real data while it\nruns. It does reinstall the plugin, so in a team one member runs it for a batch of\nfinished work; the others check their own work with ducky_plugin_validate and live\ncalls, in parallel, never taking turns.\n",
+  "description": "Test an AI plugin draft end to end. `repo`: the plugin's repo folder (its\nplugin.json at the root); given once it is remembered, and every test first copies\nthe repo's working-tree files that differ into the draft (the \"repo sync\" row lists\nthem), so never copy files into the draft by hand. Then validate + install it (same path as\nducky_plugin_install), call each of its MCP tools with safe sample input (tools in\nagent.tools.destructive_tools are skipped), run each workflow node it registers with\na minimal ctx, open each of its panels and collect the errors that showed up, and\ncheck its UI files. The whole test works on a throwaway copy of the plugin's data,\nso the user's data is never touched. A plugin that is off is turned on first; an AI\nplugin the user hasn't confirmed returns needs_trust (stop: the user confirms once\nin Settings → Store, then test again). Returns a row per check that failed, was\nskipped or has advice, and the names of the rest; fix the failures and run it again.\nThe test copy is the test's own: everyone else's calls keep their real data while it\nruns. It does reinstall the plugin, so in a team one member runs it for a batch of\nfinished work; the others check their own work with ducky_plugin_validate and live\ncalls, in parallel, never taking turns.\n",
   "input": {
    "properties": {
     "id": {

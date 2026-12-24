@@ -511,6 +511,13 @@ export function toolCardDetail(name: string, args: Record<string, unknown>): str
     return id ? id.slice(0, 8) : "";
   }
 
+  if (lower === "ducky_plugin_apply") {
+    const rows: unknown[] = Array.isArray(args.changes) ? args.changes : [];
+    const paths = [...new Set(rows.map((row) => cleanStr((row as Record<string, unknown> | null)?.path)).filter(Boolean))];
+    if (!paths.length) return cleanStr(args.id);
+    return paths.length > 1 ? `${shortPathName(paths[0])} +${paths.length - 1}` : shortPathName(paths[0]);
+  }
+
   if (FILE_EDIT_TOOLS.has(lower)) {
     const p = pickToolPath(args);
     if (!p) return "";

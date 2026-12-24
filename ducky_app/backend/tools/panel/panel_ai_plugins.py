@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,8 @@ _OUTLINE_RE = re.compile(
     r"|(?:export\s+)?(?:const|let|var)\s+\w+\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>|\w+\s*=>))"
     r"|^\s{0,2}\"[^\"]+\"\s*:"
 )
+# What a new draft starts with; the agents' tool compiles the same files in (plugins/ai_drafts.rs).
+PLUGIN_STUBS = Path(__file__).resolve().parent / "plugin_stubs"
 _AI_PLUGINS_SKILL = (
     Path(__file__).resolve().parents[3]
     / "frontend"
@@ -158,35 +161,8 @@ def _minimal_manifest(pid: str, label: str, description: str) -> dict[str, Any]:
                 "category": pid,
                 "intent_pattern": rf"\\b{pid}\\b",
             },
-            "automations": {
-                "nodes": [
-                    {
-                        "id": f"{pid}.run",
-                        "label": clean_label,
-                        "group": clean_label,
-                    }
-                ],
-                "templates": [
-                    {
-                        "id": f"{pid}-run",
-                        "label": f"Run {clean_label}",
-                        "description": f"Chat start → Agent → {clean_label} → Finish.",
-                        "graph": {
-                            "nodes": [
-                                {"id": "s", "type": "start.chat", "x": 0, "y": 0, "config": {}},
-                                {"id": "a", "type": "pipeline.agent", "x": 160, "y": 0, "config": {}},
-                                {"id": "n", "type": f"{pid}.run", "x": 320, "y": 0, "config": {}},
-                                {"id": "f", "type": "pipeline.finish", "x": 480, "y": 0, "config": {}},
-                            ],
-                            "edges": [
-                                {"source": "s", "target": "a", "kind": "main"},
-                                {"source": "a", "target": "n", "kind": "main"},
-                                {"source": "n", "target": "f", "kind": "main"},
-                            ],
-                        },
-                    }
-                ],
-            },
+            # Written from the backend's @api.action declarations at every validate and install.
+            "automations": {"nodes": [], "templates": []},
         },
         "backend": {"entry": "backend", "register": "register"},
     }
@@ -198,7 +174,7 @@ def _skill_stub(pid: str, label: str) -> str:
     return (
         "---\n"
         f"name: {pid}\n"
-        f'description: "{safe}: list and update its records with the {fn}_* tools."\n'
+        f'description: "{safe}: list, save and delete its records with the {fn}_* tools."\n'
         f'keywords: "{safe}, {fn}, records"\n'
         "---\n"
         "\n"
@@ -207,8 +183,9 @@ def _skill_stub(pid: str, label: str) -> str:
         "## Tools\n"
         "\n"
         f"- `{fn}_list(kind?)` lists the records.\n"
-        f"- `{fn}_upsert(item_id, fields)` creates or updates one.\n"
-        f"- Workflow node `{pid}.run` does what `{fn}_list` does.\n"
+        f"- `{fn}_save(item_id, fields)` creates or updates one.\n"
+        f"- `{fn}_delete(item_id)` removes one. Revert in Changes brings it back.\n"
+        f"- Workflow nodes `{pid}.list`, `{pid}.save` and `{pid}.delete` do the same.\n"
         "\n"
         "Describe each tool here as you add it, and when a chat should use it. Keep one topic per\n"
         "`##` section: skill search points agents at a single section by its heading.\n"
@@ -216,59 +193,11 @@ def _skill_stub(pid: str, label: str) -> str:
 
 
 def _register_stub(plugin_id: str) -> str:
-    fn = plugin_id.replace("-", "_")
-    return (
-        '"""AI-made UEFN desktop plugin — MCP tools required.\n'
-        "\n"
-        "Data goes through api.data (never a folder you pick): one JSON doc per record,\n"
-        "files via api.data.put_file. The host keeps it per account and scope.\n"
-        "Tools that don't talk to the UEFN editor pass listener=False, so they work while\n"
-        "UEFN is closed. Panel RPCs get the panel's params as keyword arguments.\n"
-        '"""\n'
-        "\n"
-        "from __future__ import annotations\n"
-        "\n"
-        "import re\n"
-        "\n"
-        "\n"
-        "def register(api) -> None:\n"
-        "    data = api.data\n"
-        "\n"
-        f'    @api.tool(intent=r"\\b{plugin_id}\\b", listener=False)\n'
-        f"    def {fn}_list(kind: str = \"\") -> dict:\n"
-        '        """List records this plugin manages (one doc per record: key "item.<id>")."""\n'
-        "        items = data.items(\"item.\")\n"
-        "        rows = [v for v in items.values() if not kind or v.get(\"kind\") == kind]\n"
-        "        return {\"ok\": True, \"items\": rows}\n"
-        "\n"
-        f'    @api.tool(intent=r"\\b{plugin_id}\\b", listener=False)\n'
-        f"    def {fn}_upsert(item_id: str, fields: dict | None = None) -> dict:\n"
-        '        """Create or update one record. Add get/delete for the domain."""\n'
-        "        key = re.sub(r\"[^a-z0-9_-]+\", \"-\", str(item_id or \"\").strip().lower()).strip(\"-\")\n"
-        "        if not key:\n"
-        "            return {\"ok\": False, \"error\": \"Give item_id (letters, numbers, - or _).\"}\n"
-        "        doc = {**(data.get(f\"item.{key}\") or {}), **(fields or {}), \"id\": key}\n"
-        "        try:\n"
-        "            data.put(f\"item.{key}\", doc)\n"
-        "        except PermissionError as exc:  # a read-only or locked shared copy\n"
-        "            return {\"ok\": False, \"error\": str(exc)}\n"
-        "        return {\"ok\": True, \"item\": doc}\n"
-        "\n"
-        f'    @api.register_pipeline_node("{plugin_id}.run")\n'
-        f"    def {fn}_run(ctx: dict) -> dict:\n"
-        '        """Pipeline/automation node — same helper as the list tool."""\n'
-        "        cfg = ctx.get(\"config\") or {}\n"
-        f"        return {fn}_list(str(cfg.get(\"kind\") or \"\"))\n"
-        "\n"
-        "    # The host calls fn(**params) with what the panel sent: name each param.\n"
-        f'    api.register_panel_rpc("list", lambda kind="": {fn}_list(str(kind or "")))\n'
-        f'    api.register_panel_rpc("upsert", lambda item_id="", fields=None: {fn}_upsert(item_id, fields))\n'
-        f'    api.log("{plugin_id} tools registered")\n'
-    )
+    return (PLUGIN_STUBS / "backend.py.txt").read_text(encoding="utf-8").replace("<PID>", plugin_id).replace("<FN>", plugin_id.replace("-", "_"))
 
 
 def scaffold_ai_plugin(
-    plugin_id: str, label: str = "", description: str = "", data_sharing: bool | None = None
+    plugin_id: str, label: str = "", description: str = "", data_sharing: bool | None = None, panel: bool = False
 ) -> dict[str, Any]:
     from backend.uefn_plugins.store import (
         appdata_ai_plugins_dir,
@@ -304,6 +233,12 @@ def scaffold_ai_plugin(
     manifest = _minimal_manifest(pid, label, description)
     if data_sharing is not None:
         manifest["data_sharing"] = bool(data_sharing)
+    if panel:
+        name = manifest["label"]
+        manifest["contributes"]["ui.panels"] = [{"id": "main", "title": name, "icon": "duck", "entry": "ui/index.html"}]
+        manifest["contributes"]["header.buttons"] = [{"id": "main", "title": name, "icon": "duck", "action": "panel:main", "order": 50}]
+        (root / "ui").mkdir(exist_ok=True)
+        (root / "ui" / "index.html").write_text((PLUGIN_STUBS / "panel.html").read_text(encoding="utf-8"), encoding="utf-8")
     write_json(root / "plugin.json", manifest)
     backend = root / "backend"
     backend.mkdir(exist_ok=True)
@@ -760,6 +695,9 @@ def validate_ai_plugin(plugin_id: str) -> dict[str, Any]:
     man_path = root / "plugin.json"
     if not man_path.is_file():
         return {"ok": False, "error": f"draft missing plugin.json: {pid}"}
+    from backend.uefn_plugins.plugin_host import plugin_actions
+
+    wrote_manifest = plugin_actions.sync_manifest(root, pid)  # its @api.action functions' node rows
     try:
         manifest = json.loads(man_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -823,6 +761,7 @@ def validate_ai_plugin(plugin_id: str) -> dict[str, Any]:
         "label": str(manifest.get("label") or pid),
         "version": str(manifest.get("version") or ""),
         "skills": skill_ids,
+        **({"manifest_updated": True} if wrote_manifest else {}),
         **({"warnings": warnings} if warnings else {}),
     }
 
@@ -860,9 +799,22 @@ def install_ai_plugin(plugin_id: str) -> dict[str, Any]:
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     dropped = _drop_mcp_tools(pid)
+    started = time.time()
     result = import_plugin_from_bytes(raw, source="ai", replace=True)
     if result.get("ok"):
+        from backend.uefn_plugins.plugin_host.lifecycle import is_plugin_enabled, wait_plugin_toggles
+
+        if is_plugin_enabled(pid):
+            # register() runs on a worker: answer once the new tools are there, with what broke.
+            wait_plugin_toggles(timeout=15.0)
+            from backend.tools.panel.panel_plugin_check import plugin_errors
+
+            broke = [e for e in plugin_errors(pid, since=started).get("errors") or [] if e["source"] == "load"]
+            if broke:
+                result["load_errors"] = broke[:5]
         _notify_plugins()
+        if validated.get("warnings"):
+            result["warnings"] = validated["warnings"]
     elif dropped:
         # Nothing was replaced: the plugin that is still installed gets its tools back.
         from backend.uefn_plugins.plugin_host.lifecycle import is_plugin_enabled, reload_single_plugin
@@ -1119,30 +1071,30 @@ def ducky_plugin_scaffold(
     label: str = "",
     description: str = "",
     data_sharing: bool | None = None,
+    panel: bool = False,
     pretty: bool = False,
 ) -> str:
-    """Create a shared AI plugin draft under AppData/ai_plugins/<id>/.
+    """Create a shared AI plugin draft that works as it is: list, save and delete records.
 
-    Writes plugin.json (MCP tools, one workflow node, a template), backend/__init__.py
-    (tools with listener=False, panel RPCs that take the panel's params as keyword
-    arguments) and skills/<id>/SKILL.md. Any duckie can edit it. Does not install — use
-    ducky_plugin_validate, ducky_plugin_install, then ducky_plugin_test.
+    Writes plugin.json, backend/__init__.py and skills/<id>/SKILL.md; panel=true adds a tab
+    with a header button (ui/index.html). Does not install: change it with
+    ducky_plugin_apply, which installs and shows it at once.
 
     Before authoring: skill_read_subskill("ducky", "ai_plugins"), and reuse existing tools
-    (skill_search(kind="tools")) with api.call_tool. Every user action is an @api.tool()
-    (listener=False unless it calls UEFN) and an automations/pipeline node with a template;
-    bundled skills/<id>/SKILL.md; changeset on mutators. Panels link the UI kit
-    (../../_kit/ducky.js) and use Appearance vars only (var(--bg) / --fg / --accent): never
-    hardcode colors (no hex, rgb(), named colors; ducky_plugin_validate rejects them). After
-    every change: ducky_plugin_validate → ducky_plugin_test → ducky_plugin_errors until
-    clean. Share only through the Store (ducky_plugin_publish).
+    (skill_search(kind="tools")) with api.call_tool. Every user action is one @api.action
+    function: its MCP tool, panel call and automations/pipeline node come with it
+    (@api.tool() alone for a tool without the other two); changeset on mutators. Panels link
+    the UI kit (../../_kit/ducky.js) and use Appearance vars only (var(--bg) / --fg /
+    --accent): never hardcode colors (no hex, rgb(), named colors; ducky_plugin_validate
+    rejects them). ducky_plugin_test once at the end. Share only through the Store
+    (ducky_plugin_publish).
 
     data_sharing: the user's answer to "should your team share this plugin's data (a team
     copy with changes, locks, history and live editing)?", asked once before scaffolding.
     Omit it only when you haven't asked yet: a Store build refuses a plugin without it.
     """
     return tool_json(
-        scaffold_ai_plugin(id, label=label, description=description, data_sharing=data_sharing), pretty=pretty
+        scaffold_ai_plugin(id, label=label, description=description, data_sharing=data_sharing, panel=panel), pretty=pretty
     )
 
 
@@ -1207,11 +1159,15 @@ def ducky_plugin_vendor(
 
 
 @mcp.tool()
-def ducky_plugin_read_file(id: str, path: str, start_line: int = 0, end_line: int = 0, pretty: bool = False) -> str:
-    """Read a UTF-8 file from an AI plugin draft (path-jailed).
+def ducky_plugin_read_file(id: str, path: str = "", start_line: int = 0, end_line: int = 0,
+                           paths: list[str] | None = None, pretty: bool = False) -> str:
+    """Read files of an AI plugin draft (path-jailed). paths reads several in one call.
 
-    start_line/end_line (1-based, inclusive) read only those lines. A file over 48 KB read
-    without them returns its outline (definitions with line numbers) and first lines."""
+    start_line/end_line (1-based, inclusive) read only those lines of `path`; in `paths` write
+    "ui/app.js:120-180". A file over 48 KB read without lines returns its outline (definitions
+    with line numbers) and first lines."""
+    if paths:  # ponytail: the agents' tool is Rust's (plugins/ai_drafts.rs), which takes line ranges here too
+        return tool_json({"ok": True, "files": [read_ai_plugin_file(id, p) for p in paths]}, pretty=pretty)
     return tool_json(read_ai_plugin_file(id, path, start_line=start_line, end_line=end_line), pretty=pretty)
 
 
@@ -1313,13 +1269,13 @@ def _self_check() -> None:
         sc = scaffold_ai_plugin("hello_ai", label="Hello AI", description="test")
         assert sc.get("ok"), sc
         stub = (_draft_root("hello_ai") / "backend" / "__init__.py").read_text(encoding="utf-8")
-        assert "@api.tool" in stub and "hello_ai_list" in stub
-        assert "register_pipeline_node" in stub and "hello_ai.run" in stub
+        assert "@api.action" in stub and 'name="list"' in stub
+        assert validate_ai_plugin("hello_ai").get("ok")  # and writes the actions' node rows
         man0 = json.loads((_draft_root("hello_ai") / "plugin.json").read_text(encoding="utf-8"))
         contrib0 = man0.get("contributes") or {}
         assert contrib0.get("agent.tools")
         auto0 = contrib0.get("automations") or {}
-        assert any(n.get("id") == "hello_ai.run" for n in auto0.get("nodes") or [])
+        assert any(n.get("id") == "hello_ai.list" for n in auto0.get("nodes") or [])
         assert auto0.get("templates")
         bad = write_ai_plugin_file("hello_ai", "../escape.py", "x = 1")
         assert not bad.get("ok"), bad
