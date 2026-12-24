@@ -910,13 +910,19 @@ mod tests {
     async fn a_reader_gets_each_piece_of_output_once() {
         let (argv, label) = shell();
         let session = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
-        let (_, mark) = session.output_since(0);
-        session.note("one");
-        let (first, mark) = session.output_since(mark);
-        assert_eq!(first, "\r\none\r\n");
-        assert_eq!(session.output_since(mark), (String::new(), mark));
-        session.note("two");
-        assert_eq!(session.output_since(mark).0, "\r\ntwo\r\n");
+        // The shell writes its own prompt whenever it is up, in between too: that comes once as well.
+        let times = |text: &str, piece: &str| text.matches(&format!("\r\n{piece}\r\n")).count();
+        let (_, start) = session.output_since(0);
+        session.note("piece-one");
+        let (first, mark) = session.output_since(start);
+        assert_eq!(times(&first, "piece-one"), 1, "{first:?}");
+        let (between, mark) = session.output_since(mark);
+        session.note("piece-two");
+        let (last, _) = session.output_since(mark);
+        assert_eq!((times(&last, "piece-one"), times(&last, "piece-two")), (0, 1), "{last:?}");
+        let whole = session.output_since(start).0;
+        let read = format!("{first}{between}{last}");
+        assert!(whole.starts_with(&read), "read {read:?} of {whole:?}");
         session.kill();
     }
 
