@@ -486,6 +486,16 @@ describe("historical tool state", () => {
     expect(ended.every((item) => item.kind === "tool" && item.intent.tool?.status === "cancelled")).toBe(true);
     expect(committed[1].tool?.status).toBe("pending");
   });
+  it("a message sent into the running turn leaves the calls above it running, until the turn ends", () => {
+    const helper = pending("helper");
+    helper.tool = { ...helper.tool!, name: "Agent", helper: { id: "h1", call_id: "helper", task: "Look", state: "working" } };
+    const messages = [user("u1"), pending("old"), user("u2"), pending("read"), helper, { ...user("u3"), steered: true }];
+    const states = (live: boolean) => buildCommittedChatRows(messages, [], live)
+      .flatMap((row) => row.kind === "activity" ? row.items : row.kind === "tool" ? [row] : [])
+      .map((item) => item.kind === "tool" && item.intent.tool?.status);
+    expect(states(true)).toEqual(["cancelled", "pending", "pending"]);
+    expect(states(false)).toEqual(["cancelled", "cancelled", "cancelled"]);
+  });
 });
 
 describe("live checkpoints and failed commands", () => {

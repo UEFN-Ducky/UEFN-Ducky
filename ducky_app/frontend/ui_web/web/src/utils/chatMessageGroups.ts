@@ -35,6 +35,8 @@ export type ChatRow =
       author?: ChatMessage["author"];
       /** Sent into the running turn and not taken in yet: shown at once, faded, never editable. */
       waiting?: boolean;
+      /** The running turn took it in: it sits inside that turn, not before it. */
+      steered?: boolean;
       ts?: ChatMessage["ts"];
     }
   | { kind: "tool"; id: string; intent: ChatMessage; result: ChatMessage | null }
@@ -280,6 +282,7 @@ export function groupChatMessages(messages: ChatMessage[]): ChatRow[] {
         live_run: msg.live_run,
         error: msg.error,
         author: msg.author,
+        ...(msg.steered ? { steered: true } : {}),
         ...(msg.ts ? { ts: msg.ts } : {}),
       });
     }
@@ -326,12 +329,13 @@ export function buildCommittedChatRows(
 ): ChatRow[] {
   const combined = inFlight ? [...committed, ...turnMessages] : committed;
   const grouped = groupChatMessages(combined);
-  // Only tools in the latest live turn may still run. Historical gaps are
-  // interrupted calls, never proof that a process is still executing.
+  // Only tools in the latest live turn may still run, also the ones above a message the
+  // person sent into it. Historical gaps are interrupted calls, never proof that a process
+  // is still executing.
   let lastUser = -1;
   for (let i = grouped.length - 1; i >= 0; i--) {
     const row = grouped[i];
-    if (row.kind === "bubble" && row.role === "user") { lastUser = i; break; }
+    if (row.kind === "bubble" && row.role === "user" && !row.steered) { lastUser = i; break; }
   }
   const settled = grouped.map((row, i) => {
     if (row.kind === "bubble" && row.incomplete && inFlight) {
