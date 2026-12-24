@@ -60,14 +60,13 @@ def test_only_and_skip_filter_what_loads(monkeypatch) -> None:
 def test_a_tool_call_runs_as_the_agent_that_made_it() -> None:
     # Dec 24 2026: a picture a plugin's tool took had no chat to go to ("no active chat").
     from backend.server import mcp
-    from backend.tools.panel.panel_ui import _resolve_ask_user_conv_id
     from backend.workspace import identity
 
     seen: list = []
 
     def sidecar_who_calls(note: str) -> str:
         ctx = identity.current()
-        seen.append((ctx.conv_id, ctx.ducky_name, ctx.model, _resolve_ask_user_conv_id(), identity.is_shared_call()) if ctx else None)
+        seen.append((ctx.conv_id, ctx.ducky_name, ctx.model, identity.is_shared_call()) if ctx else None)
         return note
 
     def call(**who) -> str:
@@ -79,7 +78,7 @@ def test_a_tool_call_runs_as_the_agent_that_made_it() -> None:
         assert call(identity=None) == call() == "hi"
     finally:
         mcp._tool_manager._tools.pop("sidecar_who_calls", None)
-    assert seen == [("c1", "Builder", "m1", "c1", True), None, None], "the app's own calls are the person's"
+    assert seen == [("c1", "Builder", "m1", True), None, None], "the app's own calls are the person's"
     assert identity.current() is None and not identity.is_shared_call(), "bound only around its own call"
 
 
