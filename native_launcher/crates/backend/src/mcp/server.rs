@@ -990,10 +990,12 @@ mod tests {
     #[tokio::test]
     async fn a_quick_helpers_connection_only_reads_and_its_agents_still_writes() {
         let dir = std::env::temp_dir().join(format!("ducky-helper-run-{}", crate::api::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("note.txt"), "hi").unwrap();
+        let island = dir.join("Isle");
+        std::fs::create_dir_all(&island).unwrap();
+        std::fs::write(island.join("note.txt"), "hi").unwrap();
         let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
-        let (run, token) = open_run(json!({"agent_id": "a-1"}));
+        // Its chat's project: the file tools refuse a folder of no project.
+        let (run, token) = open_run(json!({"agent_id": "a-1", "project_root": island.to_string_lossy()}));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp/{run}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router(api)).await });
@@ -1017,9 +1019,10 @@ mod tests {
             let listed: Value = serde_json::from_slice(&post(helper, sid.clone(), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await.unwrap().bytes().await.unwrap()).unwrap();
             names.push(listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect::<Vec<_>>());
             let call = |name: &str, arguments: Value| post(helper, sid.clone(), json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": arguments}}));
-            let found = message(&call("workspace_find", json!({"pattern": "*.txt", "path": dir.to_string_lossy()})).await.unwrap().text().await.unwrap());
-            assert_ne!(found["result"]["isError"], json!(true), "{found}");
-            for (name, arguments) in [("workspace_write_file", json!({"path": "x.txt", "content": "x"})), ("ducky_call_tool", json!({"name": "workspace_write_file"}))] {
+            let found = message(&call("workspace_find", json!({"pattern": "*.txt", "path": island.to_string_lossy()})).await.unwrap().text().await.unwrap());
+            assert!(found["result"]["isError"] != json!(true) && found.to_string().contains("note.txt"), "{found}");
+            // No path: the agent's own call reaches the tool, which writes nothing.
+            for (name, arguments) in [("workspace_write_file", json!({"path": "", "content": "x"})), ("ducky_call_tool", json!({"name": "workspace_write_file"}))] {
                 let said = message(&call(name, arguments).await.unwrap().text().await.unwrap())["result"].to_string();
                 assert_eq!(said.contains("A quick helper only looks things up"), helper, "{name}: {said}");
             }
