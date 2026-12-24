@@ -568,9 +568,11 @@ pub fn launch(owner: &str, argv: &[String], cwd: &Path, extra: &Extra, inherit: 
     Ok(w.wrap(argv, &inherit.env_keep, inherit.pidfile.clone(), inherit.trace))
 }
 
-/// A sandbox is going away: remove the `Packages\sandbox.*` folders Windows left in it.
+/// A sandbox is going away: remove the `Packages\sandbox.*` folders Windows left in it and
+/// give its drive letter back.
 pub fn teardown(sandbox: &Path) {
     drives::sweep(sandbox);
+    drives::forget(sandbox);
 }
 
 /// Ducky is closing: unmap every drive letter it made.

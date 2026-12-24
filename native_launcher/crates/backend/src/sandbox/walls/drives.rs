@@ -92,6 +92,8 @@ struct Slot {
     idle_since: Instant,
     /// The tools and build folders: never handed to a sandbox.
     shared: bool,
+    /// Its sandbox went away while the letter was busy: unmapped when the last user lets go.
+    gone: bool,
 }
 
 struct State {
@@ -297,7 +299,7 @@ impl Drives {
                     }
                 }
             }
-            state.slots.push(Slot { letter, path: path.to_path_buf(), users: 1, idle_since: Instant::now(), shared });
+            state.slots.push(Slot { letter, path: path.to_path_buf(), users: 1, idle_since: Instant::now(), shared, gone: false });
             return Ok(Some(letter));
         }
         // The sandbox idle the longest gives its letter up; a busy one never does.
@@ -315,20 +317,48 @@ impl Drives {
             self.save(state); // the slot is gone and the letter is free: the record says so
             return Err(error);
         }
-        state.slots.push(Slot { letter, path: path.to_path_buf(), users: 1, idle_since: Instant::now(), shared });
+        state.slots.push(Slot { letter, path: path.to_path_buf(), users: 1, idle_since: Instant::now(), shared, gone: false });
         Ok(Some(letter))
     }
 
     fn give_back(&self, letter: char) {
         let mut state = self.lock();
-        if let Some(slot) = state.slots.iter_mut().find(|slot| slot.letter == letter) {
+        if let Some(at) = state.slots.iter().position(|slot| slot.letter == letter) {
+            let slot = &mut state.slots[at];
             slot.users = slot.users.saturating_sub(1);
             if slot.users == 0 {
                 slot.idle_since = Instant::now();
+                if slot.gone {
+                    self.unmap_slot(&mut state, at);
+                }
             }
         }
         drop(state);
         self.freed.notify_all();
+    }
+
+    /// `path`'s sandbox is going away: its letter is unmapped now when idle, else when its
+    /// last user lets go. Without this a cleared sandbox keeps its letter until Ducky closes.
+    /// The shared tools and build letters are never forgotten here.
+    pub(crate) fn forget(&self, path: &Path) {
+        let mut state = self.lock();
+        let Some(at) = state.slots.iter().position(|slot| !slot.shared && same(&slot.path, path)) else { return };
+        if state.slots[at].users > 0 {
+            state.slots[at].gone = true;
+            return;
+        }
+        self.unmap_slot(&mut state, at);
+        drop(state);
+        self.freed.notify_all();
+    }
+
+    /// Drop slot `at`, unmapping its letter when it still points at the slot's folder.
+    fn unmap_slot(&self, state: &mut State, at: usize) {
+        let slot = state.slots.remove(at);
+        if state.dos.target(slot.letter).is_some_and(|target| same(&target, &slot.path)) {
+            state.dos.unmap(slot.letter);
+        }
+        self.save(state);
     }
 
     pub(crate) fn release_all(&self) {
@@ -561,6 +591,13 @@ pub fn spell(letter: char, root: &Path, path: &Path) -> PathBuf {
     out
 }
 
+/// `sandbox` is going away: give its letter back now (see [`Drives::forget`]).
+pub fn forget(sandbox: &Path) {
+    if cfg!(windows) {
+        DRIVES.forget(sandbox);
+    }
+}
+
 /// Unmap every letter Ducky made (shutdown).
 pub fn release_all() {
     if cfg!(windows) {
@@ -712,6 +749,42 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         drop(held);
         assert_eq!(waiter.join().unwrap().unwrap(), Some('X'));
+    }
+
+    #[test]
+    fn a_cleared_sandbox_gives_its_idle_letter_back_at_once() {
+        let (drives, pc, ledger) = recorded_setup("ST", |_| false, &[], &[]);
+        drop(drives.lease(&sbx("a"), None, false).unwrap());
+        let tools = drives.lease(&own_root().join("tools"), None, true).unwrap();
+        assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")), "idle: it stays mapped");
+        drives.forget(&sbx("a"));
+        let maps = pc.lock().unwrap().maps.clone();
+        assert!(!maps.contains_key(&'S'), "the cleared sandbox's letter is unmapped");
+        assert_eq!(maps.get(&'T'), Some(&own_root().join("tools")), "the shared tools letter stays");
+        assert_eq!(ledger.all(), [row('T', own_root().join("tools"), OURS)], "and the record says so");
+        drives.forget(&own_root().join("tools"));
+        assert!(pc.lock().unwrap().maps.contains_key(&'T'), "a shared letter is never forgotten");
+        drop(tools);
+    }
+
+    #[test]
+    fn a_cleared_sandbox_still_running_gives_its_letter_back_when_it_stops() {
+        let (drives, pc, ledger) = recorded_setup("S", |_| false, &[], &[]);
+        let held = drives.lease(&sbx("a"), None, false).unwrap();
+        drives.forget(&sbx("a"));
+        assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")), "busy: never pulled from under a program");
+        drop(held);
+        assert!(pc.lock().unwrap().maps.is_empty(), "unmapped when the last user lets go");
+        assert!(ledger.all().is_empty());
+        // The letter is free for the next sandbox.
+        assert_eq!(drives.lease(&sbx("b"), None, false).unwrap().letter(), Some('S'));
+    }
+
+    #[test]
+    fn the_teardown_gives_the_letter_back() {
+        let source = include_str!("../walls.rs");
+        let body = &source[source.find("pub fn teardown(sandbox: &Path)").unwrap()..];
+        assert!(body[..body.find('}').unwrap()].contains("drives::forget(sandbox)"));
     }
 
     #[test]
