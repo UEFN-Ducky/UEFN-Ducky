@@ -240,9 +240,11 @@ pub const PS_QUIET: &str = "$ProgressPreference = 'SilentlyContinue';";
 
 /// Turns off "win32 input mode", printed after each agent command on Windows. Another
 /// terminal's raw output (a log, a test's failure text) can switch it on in this one: every key
-/// then reaches the shell as a code of some 20 characters, so the next command arrives as junk,
-/// and Git Bash, which reads waiting keys and puts them back, multiplies them without end.
+/// then reaches the shell as a code of some 20 characters, so the next command arrives as junk.
 const PLAIN_KEYS: &str = "[?9001l";
+
+/// A terminal mode switched on or off (`ESC[?9001h`), for [`Session::runaway_clues`].
+static TERMINAL_MODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\x1b\[\?[0-9;]+[hl]").expect("terminal mode"));
 
 /// The line typed for an agent's command: its output between a begin and a done marker that
 /// carry `tag`. The typed line only spells the markers as format strings, so its echo never
@@ -503,9 +505,29 @@ impl Session {
     /// the reason as the terminal's last words. Whether it did: the caller closes the terminal.
     pub(crate) fn stop_runaway_console(&self, procs: &crate::proc::Table) -> bool {
         let Some((console, held)) = self.console.as_ref().and_then(|console| console.runaway_mb(procs).map(|held| (console, held))) else { return false };
+        tracing::error!(session = %self.id, held_mb = held, clues = %self.runaway_clues(procs), "a terminal's console host ran away and was ended");
         self.note(&resource_guard::runaway_note(held));
         console.end();
         true
+    }
+
+    /// What this terminal was doing, for the log: why a console host runs away is not known
+    /// (Dec 24 2026: printed raw codes, resizes and Ctrl+C all stopped at 17 MB). Never its
+    /// output or its commands, which can hold secrets.
+    fn runaway_clues(&self, procs: &crate::proc::Table) -> String {
+        let text = self.tail(RING_CHARS);
+        let modes: std::collections::BTreeSet<&str> = TERMINAL_MODE.find_iter(&text).map(|code| &code.as_str()[1..]).collect();
+        let shell = real_shell_pid(procs, i64::from(self.pid));
+        let mut programs: Vec<String> =
+            under(procs, shell).iter().chain([&shell]).filter_map(|pid| procs.get(pid)).map(|proc| format!("{} {} MB", proc.name, proc.private >> 20)).collect();
+        programs.sort();
+        format!(
+            "shell {}, busy {}, background {}, quiet for {:.0} s, modes {modes:?}, programs {programs:?}",
+            self.shell,
+            self.is_busy(),
+            self.ran_background(),
+            now() - self.last_activity()
+        )
     }
 
     pub fn tail(&self, max_chars: usize) -> String {
@@ -1180,6 +1202,10 @@ mod tests {
         assert_eq!((cap, their_cap), (resource_guard::CONSOLE_CAP_MB, resource_guard::CONSOLE_CAP_MB));
         let mut procs = crate::proc::table();
         assert!(!agent.stop_runaway_console(&procs), "a healthy one stays");
+        agent.run_command("echo a-secret", false, 60.0).await;
+        agent.keep("\u{1b}[?9001h");
+        let clues = agent.runaway_clues(&crate::proc::table());
+        assert!(clues.starts_with("shell powershell, busy false") && clues.contains("[?9001h") && clues.contains(" MB\"") && !clues.contains("a-secret"), "{clues:?}");
         procs.get_mut(&first).expect("it runs").private = 28_000 << 20;
         assert!(agent.stop_runaway_console(&procs) && !theirs.stop_runaway_console(&procs));
         assert!(agent.tail(2000).contains("had grown to 28000 MB"), "{:?}", agent.tail(2000));

@@ -318,6 +318,9 @@ const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
 const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
 const ORPHAN_BACKGROUND_CLOSE_S: f64 = 3600.0;
+/// A background command still running this long after its chat's last turn: the chat is asked
+/// whether it needs it, and again after twice as long each time.
+const BACKGROUND_ASK_S: f64 = 3600.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
 /// How often the memory budget agent terminals share is split again (Python's `_BUDGET_EVERY_S`).
 const BUDGET_EVERY: Duration = Duration::from_secs(5);
@@ -486,14 +489,28 @@ struct BgJob {
     chat: String,
     commands: Vec<String>,
     at: f64,
+    /// When its chat last ran a turn, and how often it was asked since the command started.
+    chat_ran: f64,
+    asked: u32,
+}
+
+impl BgJob {
+    fn shown(&self) -> String {
+        self.commands.iter().map(|c| format!("`{}`", c.chars().take(200).collect::<String>())).collect::<Vec<_>>().join("; ")
+    }
+
+    /// "`npm run dev` in terminal t1 (running for 62 min, last output 0 min ago)".
+    fn running_text(&self, session_id: &str, at: f64, last_output: f64) -> String {
+        let minutes = |since: f64| ((at - since).max(0.0) / 60.0) as i64;
+        format!("{} in terminal {session_id} (running for {} min, last output {} min ago)", self.shown(), minutes(self.at), minutes(last_output))
+    }
 }
 
 /// The notice that wakes the chat: what ran, how it ended, the last 20 lines it printed.
 fn background_done_text(job: &BgJob, session_id: &str, at: f64, ended: &str, tail: &str) -> String {
-    let cmds: Vec<String> = job.commands.iter().map(|c| format!("`{}`", c.chars().take(200).collect::<String>())).collect();
     let mut body = format!(
         "[Background] {} {ended} in terminal {session_id} after {} s. Read the output, then go on with the work it was for.",
-        cmds.join("; "),
+        job.shown(),
         (at - job.at).max(0.0) as i64
     );
     let lines: Vec<&str> = tail.trim().lines().collect();
@@ -1544,6 +1561,12 @@ impl Manager {
         tell.extend(self.close_runaways(api, at, &procs));
         let closed = self.close_idle_with(api, at, &running, &procs);
         tell.extend(closed.iter().filter_map(|sid| self.take_job(sid, at, "was closed after an hour with no output", "")));
+        let due = self.background_to_ask_about(at, &running, |chat| crate::agent::turn::state::RUNS.stopped_by_person(chat));
+        tell.extend(due.into_iter().filter_map(|sid| {
+            let (chat, what) = self.running_job(&sid, at, &procs)?;
+            let body = format!("[Background] Still running: {what}. Do you still need it? If not, call ducky_terminal_close(session_id=\"{sid}\"). If you do, leave it and end your turn.");
+            Some((sid, chat, body))
+        }));
         if !tell.is_empty() {
             if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
                 for (sid, chat, body) in tell {
@@ -1556,9 +1579,44 @@ impl Manager {
 
     fn track_background(&self, session_id: &str, chat: &str, command: &str, at: f64) {
         let mut jobs = locked(&self.bg_jobs);
-        let job = jobs.entry(session_id.to_string()).or_insert_with(|| BgJob { chat: chat.to_string(), commands: Vec::new(), at });
+        let job = jobs.entry(session_id.to_string()).or_insert_with(|| BgJob { chat: chat.to_string(), commands: Vec::new(), at, chat_ran: at, asked: 0 });
         job.commands.push(command.to_string());
-        job.at = at;
+        (job.at, job.chat_ran, job.asked) = (at, at, 0);
+    }
+
+    /// The terminals whose background command goes on long after their chat's last turn: nothing
+    /// else ends a forgotten server that keeps printing. Never one of a chat the person stopped,
+    /// since the question would wake it.
+    fn background_to_ask_about(&self, at: f64, running: &HashSet<String>, stopped: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut due = Vec::new();
+        for (sid, job) in locked(&self.bg_jobs).iter_mut() {
+            if running.contains(&job.chat) {
+                job.chat_ran = at;
+            } else if at - job.chat_ran >= BACKGROUND_ASK_S * f64::from(1_u32 << job.asked.min(10)) && !stopped(&job.chat) {
+                (job.chat_ran, job.asked) = (at, job.asked + 1);
+                due.push(sid.clone());
+            }
+        }
+        due
+    }
+
+    /// This terminal's background command while it runs: (chat, [`BgJob::running_text`]).
+    fn running_job(&self, session_id: &str, at: f64, procs: &crate::proc::Table) -> Option<(String, String)> {
+        let session = self.get(session_id).filter(|session| session.background_alive(procs) == Some(true))?;
+        locked(&self.bg_jobs).get(session_id).map(|job| (job.chat.clone(), job.running_text(session_id, at, session.last_activity())))
+    }
+
+    /// A line before the turn's message: what this chat's agent left running, so it always knows.
+    /// '' when nothing runs.
+    pub async fn running_note(&self, chat: &str) -> String {
+        let mine: Vec<String> = locked(&self.bg_jobs).iter().filter(|(_, job)| job.chat == chat).map(|(sid, _)| sid.clone()).collect();
+        if mine.is_empty() {
+            return String::new();
+        }
+        let (at, procs) = (now(), recent().await);
+        let mut left: Vec<String> = mine.iter().filter_map(|sid| self.running_job(sid, at, &procs)).map(|(_, what)| what).collect();
+        left.sort();
+        if left.is_empty() { String::new() } else { format!("[Your terminals] Still running: {}. Close what you no longer need with ducky_terminal_close.\n\n", left.join("; ")) }
     }
 
     /// Background jobs whose commands all ended (or whose terminal is gone): (session, chat, notice).
@@ -2210,6 +2268,42 @@ mod tests {
         assert!(body.starts_with("[Background] `cargo test` finished in terminal t1 after 60 s."), "{body}");
         assert!(body.contains("line 11") && body.contains("line 30") && !body.contains("line 10"), "{body}");
         assert!(mgr.take_job("t1", 200.0, "finished", "").is_none(), "told once");
+    }
+
+    #[test]
+    fn a_chat_is_asked_about_what_it_left_running_an_hour_after_its_last_turn_then_ever_later() {
+        use std::collections::HashSet;
+        let mgr = super::Manager::default();
+        mgr.track_background("t1", "chat-a", "npm run dev", 0.0);
+        let (none, works) = (HashSet::new(), HashSet::from(["chat-a".to_string()]));
+        let asked = |at: f64, running: &HashSet<String>| !mgr.background_to_ask_about(at, running, |_| false).is_empty();
+        assert!(!asked(5000.0, &works), "its agent works: it knows");
+        assert!(!asked(8599.0, &none));
+        assert!(mgr.background_to_ask_about(8600.0, &none, |chat| chat == "chat-a").is_empty(), "the person stopped it");
+        assert!(asked(8600.0, &none), "an hour after its last turn");
+        assert!(!asked(8605.0, &none), "asked once");
+        assert!(!asked(8700.0, &works), "the turn that answers");
+        assert!(!asked(8700.0 + 7199.0, &none));
+        assert!(asked(8700.0 + 7200.0, &none), "two hours the next time");
+        // A new command in the same terminal starts over.
+        mgr.track_background("t1", "chat-a", "npm test", 20_000.0);
+        assert!(asked(23_600.0, &none));
+    }
+
+    #[tokio::test]
+    async fn a_turn_starts_with_what_its_chat_left_running() {
+        let mgr = super::Manager::default();
+        let (argv, label) = if cfg!(windows) { (super::shells::resolve_shell("powershell", true).expect("PowerShell"), "powershell") } else { (words(&["sh"]), "bash") };
+        let session = super::Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
+        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-a".into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None });
+        assert_eq!(mgr.running_note("chat-a").await, "", "nothing runs");
+        let command = if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" };
+        assert_eq!(session.run_command(command, true, 60.0).await["ok"], true);
+        mgr.track_background(&session.id, "chat-a", command, super::now());
+        let note = mgr.running_note("chat-a").await;
+        assert!(note.starts_with(&format!("[Your terminals] Still running: `{command}` in terminal {} (running for 0 min", session.id)) && note.ends_with("\n\n"), "{note}");
+        assert_eq!(mgr.running_note("chat-b").await, "", "only its own");
+        session.kill();
     }
 
     #[test]
