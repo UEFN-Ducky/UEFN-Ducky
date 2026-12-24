@@ -254,7 +254,7 @@ fn secure_base(
             std::thread::sleep(reads.1);
         }
         last = read(base);
-        if last.as_deref().is_ok_and(&ours) {
+        if last.as_deref().is_ok_and(ours) {
             return Ok(());
         }
     }
@@ -1014,7 +1014,7 @@ fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<
         .chain(windows_folders().iter().map(|folder| folder.to_string_lossy().into_owned()))
         .collect();
     env.insert("PATH".into(), path.join(";"));
-    let preload = preload.map(&on);
+    let preload = preload.map(on);
     if let Some(file) = &preload {
         let theirs = env.remove("NODE_OPTIONS");
         env.insert("NODE_OPTIONS".into(), node_options(file, theirs.as_deref()));

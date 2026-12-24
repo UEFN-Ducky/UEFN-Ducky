@@ -197,7 +197,7 @@ pub fn scratch_refusal_on(command: &str, seen: &Path, real: &Path, sandboxes: &P
             continue;
         }
         let (sub, args, at) = git_call(&w, &here);
-        let Some(target) = new_checkout(&sub, &args, &at).map(&on_the_pc) else { continue };
+        let Some(target) = new_checkout(&sub, &args, &at).map(on_the_pc) else { continue };
         let (target_key, base) = (key(&target), key(sandboxes));
         if !target_key.strip_prefix(&base).is_some_and(|rest| rest.starts_with(['/', '\\'])) {
             return format!(
