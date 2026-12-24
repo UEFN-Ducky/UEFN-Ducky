@@ -54,7 +54,11 @@ pub struct Chats {
     pub(super) store: Store,
     /// Chat key by account: read (and unsealed) once per process.
     keys: Mutex<HashMap<String, Key>>,
+    /// (account, chat) → the chat's `msg_rev` and its newest reply then ([`Chats::last_reply`]).
+    pub(super) replies: Replies,
 }
+
+pub(super) type Replies = std::sync::Arc<Mutex<HashMap<(String, String), (i64, (String, i64))>>>;
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| Err(Error(crate::panicked(e))))
@@ -154,7 +158,7 @@ fn doc(conn: &Connection, r: &Row, who: &Who, with_messages: bool) -> rusqlite::
 
 impl Chats {
     pub fn new(store: Store) -> Chats {
-        Chats { store, keys: Mutex::new(HashMap::new()) }
+        Chats { store, keys: Mutex::new(HashMap::new()), replies: Default::default() }
     }
 
     fn cached_key(&self, account: &str) -> Option<Key> {

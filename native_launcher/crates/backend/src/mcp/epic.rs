@@ -345,7 +345,7 @@ pub async fn probe(project_root: Option<&str>, ttl_s: f64) -> Value {
     };
     let (enabled, uefn) = row().await;
     let looked = root.clone();
-    let read = move || (expected_editor(&looked), if tested() { crate::proc::Table::new() } else { crate::proc::table() });
+    let read = move || (expected_editor(&looked), if tested() { Default::default() } else { crate::proc::recent() });
     let (expected, table) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
     // Epic's MCP on this PC can only be up while UEFN or Unreal Editor runs here.
     let editor_here = table.values().any(|p| p.name.to_lowercase().starts_with("unrealeditor"));

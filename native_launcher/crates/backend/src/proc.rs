@@ -12,6 +12,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,6 +44,41 @@ pub fn table() -> Table {
     return mac::table();
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     return Table::new();
+}
+
+/// [`table`] for what looks again and again (tickers, status checks): one look is shared for
+/// twenty times as long as it took, three seconds at most, so looking stays near a twentieth of
+/// a core however slow it gets (Dec 24 2026: Windows held 400,000 ended processes, one look took
+/// 121 ms, and five tickers each took their own). Never for a process that was just started or
+/// is about to be ended: those take [`table`].
+pub fn recent() -> Arc<Table> {
+    static LAST: Mutex<Option<(Instant, Duration, Arc<Table>)>> = Mutex::new(None);
+    // Held while looking: whoever asks in the meantime gets that same look.
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((at, took, procs)) = last.as_ref() {
+        if at.elapsed() < kept_for(*took) {
+            return Arc::clone(procs);
+        }
+    }
+    let start = Instant::now();
+    let procs = Arc::new(table());
+    *last = Some((Instant::now(), start.elapsed(), Arc::clone(&procs)));
+    procs
+}
+
+/// How long a look that took `took` is shared.
+fn kept_for(took: Duration) -> Duration {
+    (took * 20).min(Duration::from_secs(3))
+}
+
+/// Processes that have ended and Windows still holds, `running` being those that run: a driver
+/// (or Windows) that never lets go of them. Task Manager shows none, yet each keeps memory and
+/// makes every look and every start slower; only a restart of the PC frees them. 0 off Windows.
+pub fn ended_held(running: usize) -> u64 {
+    #[cfg(windows)]
+    return windows::process_objects().saturating_sub(running as u64);
+    #[cfg(not(windows))]
+    return { let _ = running; 0 };
 }
 
 /// The table now, and each process's CPU % over `interval` (100 = one full core).
@@ -217,6 +253,7 @@ mod windows {
     const EPOCH_DIFF_S: f64 = 11_644_473_600.0;
     const INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
     const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const SYSTEM_POOL_TAG_INFORMATION: u32 = 22;
     const PROCESS_COMMAND_LINE: u32 = 60;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
@@ -349,6 +386,50 @@ mod windows {
             offset += info.next_entry_offset as usize;
         }
         out
+    }
+
+    /// `SYSTEM_POOLTAG`: what the kernel took and gave back under one tag.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct PoolTag {
+        tag: [u8; 4],
+        paged_allocs: u32,
+        paged_frees: u32,
+        paged_used: usize,
+        nonpaged_allocs: u32,
+        nonpaged_frees: u32,
+        nonpaged_used: usize,
+    }
+
+    /// How many process objects the kernel holds, running or ended; 0 when Windows can't say.
+    pub fn process_objects() -> u64 {
+        let mut size = 1usize << 20;
+        for _ in 0..4 {
+            let mut reply = vec![0u64; size / 8];
+            let mut needed = 0u32;
+            // SAFETY: `reply` is `size` bytes long and outlives the call.
+            let status = unsafe { NtQuerySystemInformation(SYSTEM_POOL_TAG_INFORMATION, reply.as_mut_ptr().cast(), size as u32, &mut needed) };
+            if status as u32 == INFO_LENGTH_MISMATCH {
+                size *= 2;
+                continue;
+            }
+            if status != 0 {
+                return 0;
+            }
+            // A count, then the rows from byte 8 on.
+            let count = (reply[0] as u32 as usize).min((size - 8) / std::mem::size_of::<PoolTag>());
+            // SAFETY: `count` rows lie inside `reply` (bounded above), which is aligned to 8.
+            let rows = unsafe { std::slice::from_raw_parts(reply.as_ptr().add(1).cast::<PoolTag>(), count) };
+            return rows.iter().find(|row| &row.tag == b"Proc").map_or(0, |row| u64::from(row.nonpaged_allocs.wrapping_sub(row.nonpaged_frees)));
+        }
+        0
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_pool_row_has_windows_size() {
+        assert_eq!(std::mem::size_of::<PoolTag>(), 40);
     }
 
     struct Handle(*mut c_void);
@@ -623,6 +704,21 @@ mod tests {
         assert!(total > free && free > 0, "{total} {free}");
         // Another program's name never matches: nothing is stopped.
         assert!(!terminate(me, "not-this-program") && !terminate_tree(me, "not-this-program"));
+    }
+
+    #[test]
+    fn watchers_share_one_look_and_never_longer_than_three_seconds() {
+        assert_eq!(kept_for(Duration::from_millis(3)), Duration::from_millis(60));
+        assert_eq!(kept_for(Duration::from_millis(121)), Duration::from_millis(2420));
+        assert_eq!(kept_for(Duration::from_secs(1)), Duration::from_secs(3));
+        assert!(recent().contains_key(&i64::from(std::process::id())));
+    }
+
+    #[test]
+    fn windows_says_how_many_processes_it_holds() {
+        // This one runs, so Windows holds one at least; elsewhere nothing is counted.
+        assert_eq!(ended_held(0) > 0, cfg!(windows));
+        assert_eq!(ended_held(usize::MAX), 0);
     }
 
     #[test]

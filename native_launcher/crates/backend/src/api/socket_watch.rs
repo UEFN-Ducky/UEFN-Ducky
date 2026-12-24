@@ -122,7 +122,7 @@ pub fn start(api: Arc<Api>) {
                 break;
             }
             let looked = tokio::task::spawn_blocking(move || -> Look {
-                let procs = crate::proc::table();
+                let procs = crate::proc::recent();
                 let me = i64::from(std::process::id());
                 // The launcher's tree is the whole of this Ducky; alone, this backend's own.
                 let root = procs.get(&me).map(|p| p.ppid).filter(|ppid| procs.contains_key(ppid)).unwrap_or(me);

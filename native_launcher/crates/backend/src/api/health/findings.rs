@@ -30,6 +30,9 @@ const UI_STALLS_PER_HOUR: i64 = 120;
 /// One bridge method every 6 s, all hour: a loop, not a person clicking.
 const UI_CALLS_PER_HOUR: i64 = 600;
 const FREE_FIX: &str = "ducky_self_care(action='free_ducky_memory')";
+/// Ended programs Windows still holds: a healthy PC has a few hundred.
+const ENDED_HELD: i64 = 20_000;
+const ENDED_HELD_BAD: i64 = 100_000;
 /// The plugin host holding more threads or established TCP connections than this leaks.
 pub const HOST_THREADS_MAX: i64 = 150;
 pub const HOST_TCP_MAX: i64 = 50;
@@ -444,6 +447,15 @@ pub fn findings(snap: &Value, now: f64) -> Vec<Value> {
             "Close what you don't need among the top apps listed.",
         ));
     }
+    let ended = int(&pc["ended_held"]);
+    if ended > ENDED_HELD {
+        out.push(finding(
+            if ended > ENDED_HELD_BAD { "high" } else { "medium" },
+            format!("Windows still holds about {},000 programs that have ended.", ended / 1000),
+            "Each keeps some memory that no program in Task Manager shows, and makes every program start slower. A driver or Windows itself does this, not Ducky; builds and tests start thousands of programs, so it grows faster while agents work.",
+            "Restart the PC when it suits you: only that frees the memory. Closing programs does not.",
+        ));
+    }
     out.extend(drift_findings(snap));
     if truthy(&snap["ducky_total"]) {
         out.extend(footprint_findings(&snap["ducky_total"], pc));
@@ -507,6 +519,15 @@ mod tests {
         assert!(with_fix(&history, COMPACT_FIX).is_some(), "file history over 600 MB");
         let small = findings(&json!({"storage": {"ducky_db_mb": 300.0, "ducky_db_free_share": 0.05, "blobs_mb": 100.0}, "pc": {}}), 0.0);
         assert!(with_fix(&small, COMPACT_FIX).is_none());
+    }
+
+    #[test]
+    fn ended_programs_windows_never_let_go_are_named() {
+        let found = |held: i64| findings(&json!({"pc": {"ended_held": held}}), 0.0).into_iter().find(|f| pystr(&f["what"]).starts_with("Windows still holds"));
+        let bad = found(397_657).expect("a finding");
+        assert_eq!((&bad["severity"], &bad["what"]), (&json!("high"), &json!("Windows still holds about 397,000 programs that have ended.")));
+        assert_eq!(found(25_000).expect("a finding")["severity"], "medium");
+        assert!(found(900).is_none());
     }
 
     #[test]

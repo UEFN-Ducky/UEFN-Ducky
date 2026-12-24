@@ -24,6 +24,10 @@ static BG_DONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"__
 /// A background command younger than this isn't over: its process may not have spawned yet
 /// (a Git Bash fork takes a moment, longer on a busy PC).
 pub const BG_START_GRACE_S: f64 = 5.0;
+/// How long a background command whose end mark has not shown up counts as running with no
+/// process to see: a new shell on a slow PC takes this long at most to reach what was typed.
+/// After it the mark is not coming (the command replaced its shell, or was killed).
+const BG_UNSEEN_S: f64 = 60.0;
 
 /// Whether a background command typed in the shell `shell_pid` still runs (Python's
 /// `background_alive`): a PowerShell run whose end mark has not shown up, or a process under
@@ -42,7 +46,44 @@ pub fn background_alive_in(ran_background: bool, ps_runs_open: bool, before: &Ha
     if !procs.contains_key(&shell_pid) {
         return None;
     }
-    Some(crate::proc::tree(procs, shell_pid).into_iter().skip(1).any(|pid| !before.contains(&pid)))
+    // A console host that came up late is the console's, never the command.
+    let command = |pid: &i64| !before.contains(pid) && !procs.get(pid).is_some_and(|proc| is_console_host(&proc.name));
+    Some(crate::proc::tree(procs, shell_pid).iter().skip(1).any(command))
+}
+
+/// The shell itself under a terminal's first process `root`: Git Bash's `launcher` and the
+/// walls helper start it a moment after the terminal opened, and it is never a command somebody
+/// typed. `None` while it isn't there yet.
+fn shell_under(procs: &crate::proc::Table, root: i64, launcher: bool) -> Option<i64> {
+    let named = |pid: &i64, name: &str| procs.get(pid).is_some_and(|proc| proc.name == name);
+    let mut cur = root;
+    for _ in 0..8 {
+        let parent = procs.get(&cur)?;
+        let kids = non_console_children(procs, cur);
+        cur = if is_walls_helper(&parent.name) {
+            *kids.iter().find(|kid| named(kid, "bwrap")).or_else(|| kids.first())?
+        } else if parent.name == "bwrap" || (launcher && cur == root) {
+            *kids.first()?
+        } else if parent.name == "sh" && named(&parent.ppid, "bwrap") && kids.len() == 1 {
+            kids[0] // MXC's runner
+        } else {
+            return Some(cur);
+        };
+    }
+    Some(cur)
+}
+
+/// [`background_alive_in`] for a terminal whose first process is `root`. Dec 24 2026: a command
+/// typed into a Git Bash that had just opened came before the launcher's real bash, so that bash
+/// was "what the command started": the terminal never closed and its chat never heard the end.
+fn background_under(launcher: bool, ps_runs_open: bool, before: &HashSet<i64>, procs: &crate::proc::Table, root: i64, since_typed: f64) -> Option<bool> {
+    let shell = match shell_under(procs, root, launcher) {
+        Some(shell) => shell,
+        // The shell isn't up yet: what was typed has yet to start.
+        None if procs.contains_key(&root) => return Some(true),
+        None => root,
+    };
+    background_alive_in(true, ps_runs_open, before, procs, shell, since_typed)
 }
 
 /// Everything under the shell, the shell left out.
@@ -224,7 +265,8 @@ pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
     let env = AGENT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
     let run = format!("{env} eval {}", sh_quote(cmd));
     if background {
-        return format!("({run}) &{end}");
+        // The end mark, also after an `exit` in the command: until it shows, the command runs.
+        return format!("(trap 'printf \"__DUCKY_%s__\\n\" BGDONE_{tag}' EXIT; {run}) &{end}");
     }
     format!("printf '__DUCKY_%s__\\n' BEGIN_{tag}; {run}; echo __DUCKY_DONE_{tag}__$?__{end}")
 }
@@ -245,8 +287,8 @@ struct State {
     last_activity: f64,
     /// An agent's background command was typed here and may still run.
     ran_background: bool,
-    /// Tags of PowerShell background runs whose end mark has not shown up yet.
-    ps_bg_tags: HashSet<String>,
+    /// Tags of background runs whose end mark has not shown up yet.
+    bg_tags: HashSet<String>,
     /// Processes under the shell before its first background command: not that command's.
     bg_before: HashSet<i64>,
     /// When the latest background command was typed.
@@ -274,6 +316,8 @@ pub struct Session {
     pub agent: bool,
     pub owner: String,
     pub pid: u32,
+    /// `pid` is Git Bash's launcher, not the shell ([`super::shells::is_launcher`]).
+    launcher: bool,
     /// An agent's terminal: its shell's job, in the memory budget agent terminals share
     /// (`resource_guard`). The person's own terminals have none.
     guard: Option<Arc<Guard>>,
@@ -343,6 +387,7 @@ impl Session {
             agent,
             owner,
             pid,
+            launcher: super::shells::is_launcher(program),
             guard,
             state: Mutex::new(State { alive: true, last_activity: now(), ..State::default() }),
             changed: Notify::new(),
@@ -384,9 +429,9 @@ impl Session {
         state.written += text.chars().count();
         state.last_activity = now();
         let scan = format!("{}{text}", state.scan);
-        if !state.ps_bg_tags.is_empty() {
+        if !state.bg_tags.is_empty() {
             for ended in BG_DONE.captures_iter(&scan) {
-                state.ps_bg_tags.remove(&ended[1]);
+                state.bg_tags.remove(&ended[1]);
             }
         }
         if state.busy && state.done.is_none() {
@@ -426,9 +471,13 @@ impl Session {
         if !state.ran_background || !state.alive {
             return Some(false);
         }
-        let alive = background_alive_in(true, !state.ps_bg_tags.is_empty(), &state.bg_before, procs, i64::from(self.pid), now() - state.bg_typed_at);
+        let since = now() - state.bg_typed_at;
+        // A PowerShell run may have no process at all; elsewhere one shows up soon.
+        let unmarked = !state.bg_tags.is_empty() && (self.shell == "powershell" || since < BG_UNSEEN_S);
+        let alive = background_under(self.launcher, unmarked, &state.bg_before, procs, i64::from(self.pid), since);
         if alive == Some(false) {
             state.ran_background = false;
+            state.bg_tags.clear();
             if std::mem::replace(&mut state.bg_idle, false) {
                 if let Some(guard) = &self.guard {
                     guard.set_idle(false);
@@ -470,7 +519,8 @@ impl Session {
     pub fn stop_left_running(&self) -> String {
         let before = self.state().cmd_before.take();
         let procs = crate::proc::table();
-        let shell = i64::from(self.pid);
+        // Not up yet: nothing it could have left running.
+        let Some(shell) = shell_under(&procs, i64::from(self.pid), self.launcher) else { return String::new() };
         let mut names = std::collections::BTreeSet::new();
         for root in stop_left_running_roots(&procs, shell, before.as_ref()) {
             let Some(kid) = procs.get(&root) else { continue };
@@ -496,7 +546,7 @@ impl Session {
         state.last_activity = now();
         if data.contains('\x03') {
             // Ctrl+C drops the rest of the line, a background run's end mark included.
-            state.ps_bg_tags.clear();
+            state.bg_tags.clear();
         }
         Ok(())
     }
@@ -570,8 +620,8 @@ impl Session {
                 state.bg_typed_at = now();
             }
             let tag = if background { hex_id(8) } else { state.run_tag.clone() };
-            if background && self.shell == "powershell" {
-                state.ps_bg_tags.insert(tag.clone());
+            if background {
+                state.bg_tags.insert(tag.clone());
             }
             // eval reads the command after this, so the aliases are gone for it already.
             let first = cfg!(windows) && self.shell == "bash" && !std::mem::replace(&mut state.winpty_dropped, true);
@@ -774,7 +824,9 @@ mod tests {
         assert!(!DONE.is_match(&line));
         let ps = wrap("powershell", "Write-Host ‘x’", "ab", false);
         assert!(ps.contains("'Write-Host ‘‘x’’'") && ps.contains("-f \"BEGIN_ab\"") && !ps.contains("__DUCKY_BEGIN_ab__"));
-        assert_eq!(wrap("bash", "sleep 5", "t", true), format!("(GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &{}", enter("bash")));
+        let bg = wrap("bash", "sleep 5", "ab12", true);
+        assert_eq!(bg, format!("(trap 'printf \"__DUCKY_%s__\\n\" BGDONE_ab12' EXIT; GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &{}", enter("bash")));
+        assert!(!BG_DONE.is_match(&bg), "its echo is no end mark");
         assert!(ps.ends_with(enter("powershell")));
         // No progress bar is drawn, and the done marker is printed even when the line is cut short.
         let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("[scriptblock]::Create(").unwrap(), ps.find("| Out-Default } finally { (\"__DUCKY_DONE_ab__").unwrap());
@@ -885,6 +937,51 @@ mod tests {
             (32, 20, "bash.exe", 15.0),
         ]);
         assert_eq!(stop_left_running_roots(&subshell, 10, Some(&before)), vec![32]);
+    }
+
+    #[test]
+    fn a_new_git_bash_is_not_its_own_background_command() {
+        let (none, old) = (HashSet::new(), 60.0);
+        let alive = |rows: &[(i64, i64, &str, f64)], since: f64| background_under(true, false, &none, &named_procs(rows), 10, since);
+        // Typed before the launcher (10) started the real bash (20): nothing was there "before".
+        let (launcher, bash, console) = ((10, 1, "bash.exe", 10.0), (20, 10, "bash.exe", 10.4), (21, 10, "conhost.exe", 10.1));
+        assert_eq!(alive(&[launcher, console], old), Some(true), "the shell isn't up yet, so the command has yet to start");
+        assert_eq!(alive(&[launcher, bash, console], old), Some(false), "the shell alone is no command");
+        // The command: a subshell (30) of the real bash, busy with a program or with nothing to see.
+        let subshell = (30, 20, "bash.exe", 11.0);
+        assert_eq!(alive(&[launcher, bash, console, subshell], old), Some(true));
+        assert_eq!(alive(&[launcher, bash, console, subshell, (31, 30, "python.exe", 12.0)], old), Some(true));
+        assert_eq!(alive(&[launcher, bash, (22, 20, "conhost.exe", 12.0)], old), Some(false), "a console host that came late");
+        assert_eq!(alive(&[launcher, bash], 0.5), Some(true), "just typed");
+        assert_eq!(alive(&[], old), None, "a list without the shell can't tell");
+        // No launcher (Linux, `usr\bin\bash.exe`): the first process is the shell, a bash under it a command.
+        let plain = named_procs(&[(10, 1, "bash", 10.0), (20, 10, "bash", 10.4)]);
+        assert_eq!(background_under(false, false, &none, &plain, 10, old), Some(true));
+        // A timed-out command in a new terminal: its program goes, the shell stays.
+        let procs = named_procs(&[launcher, bash, console, (40, 20, "cargo.exe", 12.0)]);
+        let shell = shell_under(&procs, 10, true).unwrap();
+        assert_eq!((shell, stop_left_running_roots(&procs, shell, Some(&none))), (20, vec![40]));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_finished_background_command_in_a_new_git_bash_is_seen_as_finished() {
+        let Some(bash) = super::super::shells::git_bash() else { return };
+        let argv = super::super::shells::resolve_shell("bash", true).unwrap();
+        assert!(super::super::shells::is_launcher(&bash.to_string_lossy()), "{bash:?}");
+        let session = Session::spawn(&argv, "bash", ".", "", true, true, &[]).unwrap();
+        // At once: the real bash is not up yet. The command leaves its shell with `exit`.
+        let ran = session.run_command("sleep 1; echo gone-by-now; exit 3", true, 0.0).await;
+        assert_eq!(ran["status"], "running", "{ran}");
+        let until = now() + 90.0;
+        while session.background_alive(&crate::proc::table()) != Some(false) {
+            assert!(now() < until, "the command ended, yet its terminal still counts as running it");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        // Never before its end, however long the shell took to come up.
+        let said = session.tail(4000);
+        assert!(said.lines().any(|line| line.trim().ends_with("gone-by-now")) && BG_DONE.is_match(&said), "{said}");
+        session.kill();
     }
 
     #[test]

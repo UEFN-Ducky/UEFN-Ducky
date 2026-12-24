@@ -240,7 +240,7 @@ pub fn rebalance() -> Option<Split> {
     if live.is_empty() {
         return None;
     }
-    let procs = crate::proc::table();
+    let procs = crate::proc::recent();
     let (budget, uefn, held) = measure(&live, &procs)?;
     for (guard, cap) in live.iter().zip(fill_mb(budget, &held)) {
         if guard.cap_mb() != cap {

@@ -919,6 +919,11 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     if let Some(app) = parts.get_mut("app").and_then(Value::as_object_mut) {
         app.extend([("hot_threads".to_string(), json!([])), ("core_wait_ms".to_string(), core_wait_stats(&waits)), ("inflight".to_string(), calls.into()), ("inflight_total".to_string(), calls_total.into())]);
     }
+    let running_now = parts.get("pc").and_then(|pc| pc["processes"].as_u64()).unwrap_or_default() as usize;
+    let ended = probe(LOOK_LIMIT, move || proc::ended_held(running_now)).await;
+    if let Some(pc) = parts.get_mut("pc").and_then(Value::as_object_mut) {
+        pc.insert("ended_held".into(), ended.into());
+    }
     let mut take = |key: &str| parts.remove(key).unwrap_or_default();
     let mut out = json!({
         "ok": true,

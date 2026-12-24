@@ -57,7 +57,7 @@ pub async fn uefn_running() -> bool {
     if let Some(running) = *RUNNING_FOR_TESTS.lock().unwrap_or_else(|e| e.into_inner()) {
         return running;
     }
-    let scan = || crate::proc::table().values().any(|p| p.name.to_lowercase().starts_with("unrealeditorfortnite"));
+    let scan = || crate::proc::recent().values().any(|p| p.name.to_lowercase().starts_with("unrealeditorfortnite"));
     tokio::task::spawn_blocking(scan).await.unwrap_or(false)
 }
 

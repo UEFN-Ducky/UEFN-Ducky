@@ -54,6 +54,13 @@ pub fn git_bash() -> Option<PathBuf> {
     which("bash").filter(|found| !found.to_string_lossy().replace('/', "\\").to_lowercase().contains("usr\\bin\\bash"))
 }
 
+/// `program` is Git for Windows' `Git\bin\bash.exe`: it only starts `Git\usr\bin\bash.exe`,
+/// the real shell, and waits for it.
+pub fn is_launcher(program: &str) -> bool {
+    let bin = Path::new(program).parent().filter(|dir| dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("bin")));
+    cfg!(windows) && bin.and_then(Path::parent).is_some_and(|git| git.join(r"usr\bin\bash.exe").is_file())
+}
+
 /// The person's login shell when it is one we drive, else zsh on macOS, else bash.
 pub fn default_posix_shell() -> String {
     let name = std::env::var("SHELL").ok().and_then(|shell| Path::new(&shell).file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();

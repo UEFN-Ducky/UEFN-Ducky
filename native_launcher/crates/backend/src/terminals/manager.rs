@@ -309,9 +309,12 @@ fn start_failed(walled: bool, error: String) -> String {
 const MAX_CHAT_SHELLS: usize = 6;
 /// A finished chat's (or unattached run's) idle terminal closes after 10 s.
 const DONE_IDLE_CLOSE_S: f64 = 10.0;
-/// A running chat's terminal stays up to 60 s of quiet (also the grace when closing a team).
+/// Closing a team keeps a terminal whose command printed this lately.
 const AGENT_IDLE_CLOSE_S: f64 = 60.0;
-/// Quiet this long, even a running chat's or hung-child terminal closes.
+/// A running chat's terminal with nothing running in it closes after this much quiet (600 s
+/// until Dec 24 2026: a working team left dozens of empty shells open).
+const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
+/// Quiet this long, even a hung-child terminal closes.
 const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
 const ORPHAN_BACKGROUND_CLOSE_S: f64 = 3600.0;
@@ -666,25 +669,27 @@ async fn table() -> crate::proc::Table {
     tokio::task::spawn_blocking(crate::proc::table).await.unwrap_or_default()
 }
 
+/// [`table`] for the tickers: a look shared with Ducky's other watchers.
+async fn recent() -> Arc<crate::proc::Table> {
+    tokio::task::spawn_blocking(crate::proc::recent).await.unwrap_or_default()
+}
+
 /// Whether `close_idle` closes an agent/run-owned terminal (matching Python's
 /// `close_idle_agent_terminals`): always keeps Allow cards and workflow holds; closes
-/// after `DONE_IDLE_CLOSE_S` (10 s) when its chat is done or `AGENT_IDLE_CLOSE_S` (60 s)
-/// while running; keeps busy/child/running-chat terminals until `AGENT_STALE_CLOSE_S` (600 s);
+/// after `DONE_IDLE_CLOSE_S` (10 s) when its chat is done or `AGENT_EMPTY_CLOSE_S` (120 s)
+/// while running; keeps busy/child terminals until `AGENT_STALE_CLOSE_S` (600 s);
 /// keeps live background jobs until `ORPHAN_BACKGROUND_CLOSE_S` (3600 s) once done.
 pub(crate) fn should_close_idle(asked: bool, held: bool, done: bool, quiet: f64, busy: bool, background: Option<bool>, children: bool) -> bool {
     if asked || held {
         return false;
     }
-    if quiet < if done { DONE_IDLE_CLOSE_S } else { AGENT_IDLE_CLOSE_S } {
+    if quiet < if done { DONE_IDLE_CLOSE_S } else { AGENT_EMPTY_CLOSE_S } {
         return false;
     }
     if busy && !(done && quiet >= AGENT_STALE_CLOSE_S) {
         return false;
     }
     if background != Some(false) && !(done && quiet >= ORPHAN_BACKGROUND_CLOSE_S) {
-        return false;
-    }
-    if quiet < AGENT_STALE_CLOSE_S && !done {
         return false;
     }
     if quiet < AGENT_STALE_CLOSE_S && children {
@@ -1523,7 +1528,7 @@ impl Manager {
         if mine.is_empty() {
             return Default::default();
         }
-        let procs = table().await;
+        let procs = recent().await;
         mine.into_iter().filter(|(session, _)| session.background_alive(&procs) == Some(true)).map(|(_, chat)| chat).collect()
     }
 
@@ -1533,7 +1538,7 @@ impl Manager {
             return Vec::new();
         }
         let running: HashSet<String> = crate::agent::turn::state::RUNS.running().into_iter().collect();
-        let procs = table().await;
+        let procs = recent().await;
         // Before any close, so a finished run's output is still there to quote.
         let mut tell = self.ended_background(at, &procs);
         let closed = self.close_idle_with(api, at, &running, &procs);
@@ -2290,9 +2295,14 @@ mod tests {
             // Done chat: closes after 10 s idle, stays before 10 s.
             ((false, false, true, 9.0, false, Some(false), false), false),
             ((false, false, true, 10.5, false, Some(false), false), true),
-            // Running chat: stays while running until 600 s stale override.
-            ((false, false, false, 120.0, false, Some(false), false), false),
-            ((false, false, false, 601.0, false, Some(false), false), true),
+            // Running chat: an empty terminal stays 2 minutes, one with a program in it 10.
+            ((false, false, false, 119.0, false, Some(false), false), false),
+            ((false, false, false, 121.0, false, Some(false), false), true),
+            ((false, false, false, 121.0, false, Some(false), true), false),
+            ((false, false, false, 601.0, false, Some(false), true), true),
+            // ... and one whose command or background job still runs, however long.
+            ((false, false, false, 9999.0, true, Some(false), false), false),
+            ((false, false, false, 9999.0, false, Some(true), true), false),
             // Hung child / stuck busy on a done chat: stays < 600 s, overridden at >= 600 s.
             ((false, false, true, 100.0, false, Some(false), true), false),
             ((false, false, true, 601.0, false, Some(false), true), true),
@@ -2536,6 +2546,11 @@ mod tests {
         assert_eq!(early["session_id"], sid.as_str());
         assert!(early["note"].as_str().unwrap_or_default().contains("ducky_terminal_read_output"), "{early}");
         let session = mgr.get(&sid).unwrap();
+        // The run looks at the processes before it types: on a slow PC the early answer was first.
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !session.is_busy() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(session.is_busy(), "the command still runs");
         std::fs::write(&go, "").unwrap();
         until_idle(&session).await;

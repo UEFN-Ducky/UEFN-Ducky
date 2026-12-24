@@ -36,6 +36,8 @@ use super::{now, seal, Error, Result};
 
 const STATE_EXCLUDED: [&str; 3] = ["id", "messages", "skill_snapshot"];
 const PREVIEW_WORDS: usize = 12;
+/// Newest replies kept in memory at once.
+const KEPT_REPLIES: usize = 512;
 /// What a heal's run id starts with (`heal-<chat>`, `panel_chats::saves`): one id for
 /// every heal of a chat.
 pub const HEAL_RUN: &str = "heal-";
@@ -376,14 +378,34 @@ impl Chats {
     }
 
     /// (the newest non-empty assistant `content`, stripped; how many assistant rows),
-    /// opening only the rows from the end back to that reply.
+    /// opening only the rows from the end back to that reply, and only when the chat changed
+    /// since the last ask (Dec 24 2026: the team keeper asks for every member each minute and
+    /// after each plan save; for a team of 80 that was 150 MB read and opened each time).
     pub async fn last_reply(&self, who: Who, conv_id: String) -> Result<(String, i64)> {
+        let replies = Arc::clone(&self.replies);
         self.store
             .readers
             .read(move |conn| {
-                if !owned(conn, &conv_id, &who.id)? {
+                // One snapshot, so a reply is kept under the rev it was read at.
+                let _snapshot = conn.unchecked_transaction()?;
+                let rev = msg_rev(conn, &conv_id, &who.id)?;
+                let key = (who.id.clone(), conv_id.clone());
+                let kept = || replies.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(rev) = rev else {
+                    kept().remove(&key);
                     return Ok((String::new(), 0));
+                };
+                if let Some((_, reply)) = kept().get(&key).filter(|(at, _)| *at == rev) {
+                    return Ok(reply.clone());
                 }
+                let keep = |reply: (String, i64)| {
+                    let mut kept = kept();
+                    if kept.len() >= KEPT_REPLIES {
+                        kept.clear();
+                    }
+                    kept.insert(key.clone(), (rev, reply.clone()));
+                    reply
+                };
                 let count: i64 =
                     conn.query_row("SELECT count(*) FROM messages WHERE conv_id=?1 AND role='assistant'", [&conv_id], |r| r.get(0))?;
                 let mut stmt = conn.prepare("SELECT id, body, fmt FROM messages WHERE conv_id=?1 AND role='assistant' ORDER BY seq DESC")?;
@@ -393,10 +415,10 @@ impl Chats {
                     let message = messages::message(&body, fmt, &who, &mut PartReader::of_message(conn, &who, id))?;
                     let content = message.as_ref().and_then(|message| message.get("content")).and_then(Value::as_str).map(strip);
                     if let Some(content) = content.filter(|content| !content.is_empty()) {
-                        return Ok((content.to_string(), count));
+                        return Ok(keep((content.to_string(), count)));
                     }
                 }
-                Ok((String::new(), count))
+                Ok(keep((String::new(), count)))
             })
             .await
     }
@@ -441,5 +463,36 @@ impl Chats {
                 Ok(out)
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_newest_reply_is_opened_again_only_after_its_chat_changed() {
+        let dir = std::env::temp_dir().join(format!("ducky-last-reply-{}", crate::api::uuid4()));
+        let repos = crate::store::http::Repos::new(dir.clone());
+        let (who, chats) = (repos.who().await.unwrap(), repos.chats().await.unwrap());
+        let said = |text: &str| json!({"role": "assistant", "content": text, "ts": 1.0});
+        let doc = json!({"id": "c", "title": "c", "folder_id": "", "created": 1.0, "updated": 1.0});
+        let save = Save { project_id: "p".into(), doc: doc.as_object().cloned().unwrap(), messages: Some(vec![said("first")]), dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+        chats.conv_save(who.clone(), save).await.unwrap();
+        assert_eq!(chats.last_reply(who.clone(), "c".into()).await.unwrap(), ("first".into(), 1));
+
+        // Nothing was written since: the kept reply answers, no row is read.
+        for (_, reply) in chats.replies.lock().unwrap().values_mut() {
+            reply.0 = "kept".into();
+        }
+        assert_eq!(chats.last_reply(who.clone(), "c".into()).await.unwrap(), ("kept".into(), 1));
+
+        // A new message moves the chat's rev: read again.
+        chats.upsert_run_message(who.clone(), "c".into(), "run-2".into(), said("second"), 2.0, None).await.unwrap();
+        assert_eq!(chats.last_reply(who.clone(), "c".into()).await.unwrap(), ("second".into(), 2));
+        // A chat that isn't there has no reply, and none is kept for it.
+        assert_eq!(chats.last_reply(who, "gone".into()).await.unwrap(), (String::new(), 0));
+        assert_eq!(chats.replies.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

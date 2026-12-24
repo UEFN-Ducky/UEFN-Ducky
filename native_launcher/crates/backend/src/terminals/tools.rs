@@ -200,6 +200,9 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
         out["asked_in_chat"] = json!(if chat.is_empty() { "(no chat: the call carried no chat identity)".to_string() } else { chat.clone() });
         out["chat_allows_everything"] = json!(chat_allows_everything(&chat).await);
     }
+    if out["error"] == "session not found" {
+        out["hint"] = json!("That terminal is closed: an agent's empty terminal closes by itself after two minutes. Open one with ducky_terminal_open and run it there.");
+    }
     if inside(&cwd, &sandboxes) {
         let hint = crate::sandbox::policy::login_hint(&format!("{} {}", pystr(&out["output_tail"]), pystr(&out["output"])));
         if !hint.is_empty() {
