@@ -124,7 +124,8 @@ def crash(fake, rust_store, python, login, monkeypatch, tmp_path):
         def files(cls) -> list[Path]:
             # A dot-name is a write in flight: boot.json's heartbeat writes a temp copy beside it
             # and renames it, at any moment. Under -n auto it was listed, or gone before unlink.
-            return [path for path in cls.folder.iterdir() if not path.name.startswith(".")]
+            # The memory history's folder comes with a heartbeat too and is no report.
+            return [path for path in cls.folder.iterdir() if not path.name.startswith(".") and path.name != "memory"]
 
         @classmethod
         def names(cls) -> list[str]:

@@ -105,6 +105,15 @@ def _no_perf_ticks(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_earlier_notices():
+    """An earlier test on this worker (a workflow that failed) may have left notices waiting for
+    their batch: sent in the middle of a comparison, they are more calls to the fake site."""
+    from frontend import notifications
+
+    notifications.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def _default_lane_roots(monkeypatch):
     """Full-path lanes are read against the app's own project list. Some other tests install
     their own list with ``set_project_roots_source`` and leave it for the next test on the worker."""
