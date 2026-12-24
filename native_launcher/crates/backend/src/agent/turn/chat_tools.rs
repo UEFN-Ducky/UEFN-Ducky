@@ -383,7 +383,8 @@ async fn plugin_blocks(inputs: &mut PromptInputs, extras: &Value, tool_defs: &[V
 
 /// The tool floor the next call sends (`select_tools` of the chat's tool list), as schemas.
 async fn tool_floor(api: &Arc<Api>, conv_id: &str, mode: &str) -> Vec<Value> {
-    match tokio::time::timeout(TOOLS_WAIT, super::chat::McpTools::open(Arc::clone(api), conv_id, "", mode)).await {
+    let who = json!({"conv_id": conv_id, "coding_agent": "ducky"});
+    match tokio::time::timeout(TOOLS_WAIT, super::chat::McpTools::open(Arc::clone(api), who, mode)).await {
         Ok(Some((_, defs))) => super::toolsets::select_tools(&defs, mode.eq_ignore_ascii_case("plan")).iter().map(meter::tool_schema).collect(),
         _ => Vec::new(),
     }

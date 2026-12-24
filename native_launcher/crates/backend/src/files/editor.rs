@@ -191,7 +191,8 @@ impl Editor for Uefn {
         let off = || BridgeError::Offline(format!("open/enable the plugin that provides {}", super::paths::pyrepr(command)));
         let pool = crate::plugins::pool().ok_or_else(off)?;
         let limit = std::time::Duration::from_secs_f64(INVERSE_TIMEOUT_S);
-        let got = self.rt.block_on(pool.call_tool(command, params, limit)).map_err(|err| if err.to_lowercase().contains("unknown tool") { off() } else { BridgeError::Failed(err) })?;
+        let who = self.rt.block_on(crate::panel_chats::send::caller(&self.chat));
+        let got = self.rt.block_on(pool.call_tool(command, params, &who, limit)).map_err(|err| if err.to_lowercase().contains("unknown tool") { off() } else { BridgeError::Failed(err) })?;
         let text = got.as_str().map(str::to_string).or_else(|| got["content"][0]["text"].as_str().map(str::to_string)).unwrap_or_default();
         if text.trim_start().to_lowercase().starts_with("error") {
             return Err(BridgeError::Failed(text));

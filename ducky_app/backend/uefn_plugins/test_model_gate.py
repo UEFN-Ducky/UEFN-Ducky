@@ -130,6 +130,39 @@ def test_api_tool_call_refused_with_clear_message(gmail_plugin):
         state._API_TOOL_REGISTRY.pop("gmailtest", None)
 
 
+def test_a_call_through_the_plugin_host_is_judged_by_its_callers_model(gmail_plugin, monkeypatch):
+    # Dec 24 2026: the host never heard who called and took every agent for the person, so any
+    # model could send mail.
+    from backend.uefn_plugins.plugin_host import sidecar
+
+    for name in ("UEFN_DUCKY_MCP_BRIDGE", identity.ENV_CONV_ID, identity.ENV_RUN_ID):
+        monkeypatch.delenv(name, raising=False)
+    api = api_mod._PluginApi("gmailtest")
+
+    @api.tool(name="gmail_host_probe_send", listener=False)
+    def gmail_host_probe_send() -> str:
+        return "sent"
+
+    state._CONTRIBUTIONS["agent_tools"]["gmailtest"]["sensitive"] = True
+    model_gate.set_allowed_models("gmailtest", ["anthropic/claude-opus-5-5"])
+
+    def call(who) -> str:
+        return sidecar._call_tool({"name": "gmail_host_probe_send", "identity": who})
+
+    try:
+        with pytest.raises(Exception, match=r"ollama/llama3.* not on Gmail Test's Allowed models"):
+            call({"conv_id": "c1", "model": "ollama/llama3"})
+        for unknown in ({"conv_id": "c1"}, {}):
+            with pytest.raises(Exception, match=r"unknown.* not on Gmail Test's Allowed models"):
+                call(unknown)
+        assert call({"conv_id": "c1", "model": "claude-opus-5-5"}) == "sent"
+        assert call(None) == "sent"  # the app's own call: the person
+    finally:
+        tool_registry._unregister_plugin_mcp_tools({"gmail_host_probe_send"})
+        state._PLUGIN_TOOL_OWNER.pop("gmail_host_probe_send", None)
+        state._API_TOOL_REGISTRY.pop("gmailtest", None)
+
+
 def test_manifest_sensitive_is_parsed(tmp_path, monkeypatch):
     patch_host(monkeypatch, "_CONTRIBUTIONS", {k: (type(v)() if isinstance(v, (dict, list)) else v) for k, v in state._CONTRIBUTIONS.items()})
     patch_host(monkeypatch, "_PLUGIN_TOOL_OWNER", {})

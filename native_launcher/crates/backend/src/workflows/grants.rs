@@ -83,6 +83,13 @@ pub fn run_chat(identity: &Value) -> String {
     lookup(identity).map(|g| g.run_chat).unwrap_or_default()
 }
 
+/// Who a plugin's tool hears a workflow's call is from: the agent of the chat whose ducky
+/// started the run, so a workflow gives it no more than its own calls get; Null, the person,
+/// when a person or a trigger did.
+pub async fn caller(identity: &Value) -> Value {
+    crate::panel_chats::send::caller(&run_chat(identity)).await
+}
+
 /// Name of the workflow making this call ('' when none).
 pub fn workflow_name(identity: &Value) -> String {
     lookup(identity).map(|g| g.workflow_name).unwrap_or_default()
@@ -231,6 +238,16 @@ mod tests {
         assert!(!typed_command_approved(&who, "npm test") && run_chat(&who).is_empty());
         let none = hold(Grant::default());
         assert!(!typed_command_approved(&none.identity(), ""));
+    }
+
+    #[tokio::test]
+    async fn a_plugins_tool_hears_the_agent_whose_run_it_is() {
+        let agents = hold(Grant { run_chat: "chat-1".into(), ..Default::default() });
+        assert_eq!(caller(&agents.identity()).await["conv_id"], "chat-1");
+        let persons = hold(Grant::default());
+        for own in [persons.identity(), json!({}), Value::Null, json!({ IDENTITY_KEY: "not-a-grant" })] {
+            assert_eq!(caller(&own).await, Value::Null, "{own}");
+        }
     }
 
     #[test]

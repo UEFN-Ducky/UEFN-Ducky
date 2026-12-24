@@ -455,8 +455,11 @@ impl Pool {
         self.own.values().find(|host| host.cached_tools().iter().any(|row| row["name"] == name)).unwrap_or(&self.shared)
     }
 
-    pub async fn call_tool(&self, name: &str, arguments: Value, limit: Duration) -> Result<Value, String> {
-        self.for_tool(name).call("call_tool", json!({"name": name, "arguments": arguments}), limit).await
+    /// `who`: the calling agent's identity (`mcp::passthrough::IDENTITY_ENV`'s fields), which the
+    /// host binds around the call: a picture goes to that chat, and a sensitive tool answers only
+    /// a model the person allowed. Null for the app's own call, which counts as the person's.
+    pub async fn call_tool(&self, name: &str, arguments: Value, who: &Value, limit: Duration) -> Result<Value, String> {
+        self.for_tool(name).call("call_tool", json!({"name": name, "arguments": arguments, "identity": who}), limit).await
     }
 
     pub async fn panel_rpc(&self, plugin_id: &str, method: &str, params: Value, limit: Duration) -> Result<Value, String> {
@@ -727,6 +730,16 @@ pub(crate) mod tests {
             assert!(host.running());
             assert_eq!(host.starts.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_tells_the_host_who_made_it() {
+        let pool = Pool::new(&[], |_| fake_host(Arc::default(), Arc::default(), Arc::default()), Arc::new(|_| {}));
+        let who = json!({"conv_id": "c1", "model": "m1"});
+        let sent = pool.call_tool("t", json!({"a": 1}), &who, Duration::from_secs(5)).await.unwrap()["got"].clone();
+        assert_eq!((&sent["name"], &sent["arguments"], &sent["identity"]), (&json!("t"), &json!({"a": 1}), &who));
+        let own = pool.call_tool("t", json!({}), &Value::Null, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(own["got"]["identity"], Value::Null, "the app's own call names no agent");
     }
 
     #[tokio::test]

@@ -32,6 +32,7 @@ use crate::store::pyjson::{pystr, sorted, truthy};
 use crate::tools::core::spill::inline_or_spill;
 use crate::tools::core::{arg_bool, arg_int, arg_str, error, text, tool_json};
 use crate::tools::{Called, Run};
+use crate::workflows::grants;
 
 const GET: &str = "ducky_get_tools";
 const CALL: &str = "ducky_call_tool";
@@ -724,9 +725,11 @@ fn failed(message: &str) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})
 }
 
-pub(super) async fn plugin_call(tool: String, args: Value) -> Value {
+/// A plugin's tool, called by the agent `who` (or by a workflow's step, as [`grants::caller`]).
+pub(super) async fn plugin_call(tool: String, args: Value, who: Value) -> Value {
     let Some(pool) = crate::plugins::pool() else { return failed("the plugin host is not running") };
-    match pool.call_tool(&tool, args, crate::plugins::PANEL_LIMIT).await {
+    let who = if grants::in_workflow(&who) { grants::caller(&who).await } else { who };
+    match pool.call_tool(&tool, args, &who, crate::plugins::PANEL_LIMIT).await {
         Ok(Value::String(out)) => text(out),
         Ok(out) => text(tool_json(&out, false)),
         Err(why) => failed(&why),
@@ -880,7 +883,7 @@ async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) ->
     };
     let work: Option<Called> = match home {
         Home::Builtin => crate::tools::run(&ran, &a, &who),
-        Home::Plugin => Some(Box::pin(plugin_call(ran.clone(), a.clone())) as Called),
+        Home::Plugin => Some(Box::pin(plugin_call(ran.clone(), a.clone(), who.clone())) as Called),
         Home::Nested { server, url, tool } => Some(Box::pin(nested_call(server, url, tool, flat_args(tools.row(&ran), a.clone()))) as Called),
         Home::Stdio { server, block, tool } => Some(Box::pin(stdio_call(server, block, tool, flat_args(tools.row(&ran), a.clone()))) as Called),
         // The build-and-retry preflight is Python's: those pass through below.

@@ -10,7 +10,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
 - ``hello``: ``{"protocol": 1, "pid": ..., "only": [...], "skip": [...]}``
 - ``status``: ``{"ui_ready": bool, "ready": bool, "tools_idle_s": float, "busy": bool, "working": bool, "keep_alive": [...]}``
 - ``list_tools``: every Store plugin tool, ``{"name", "plugin", "description", "inputSchema"}``
-- ``call_tool``: ``{"name", "arguments"}`` -> the tool's own answer
+- ``call_tool``: ``{"name", "arguments", "identity"}`` -> the tool's own answer. ``identity`` is the
+  agent that calls (``shared_mcp.identity_from_payload``); null: the app itself, so the person
 - ``panel_rpc``: ``{"plugin_id", "method", "params"}`` -> ``call_panel_rpc``'s answer
 - ``account_changed``: ``{"before", "after"}`` account keys (the same twice: "ask again");
   the host's account listeners, its scope claims and its spaces hear it
@@ -50,6 +51,7 @@ here exactly as they ran in the app process.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import io
 import json
@@ -107,7 +109,28 @@ def _call_tool(req: dict[str, Any]) -> Any:
     tool = mcp._tool_manager.get_tool(name)
     if tool is None:
         raise ValueError(f"Unknown tool: {name}")
-    return asyncio.run(tool.run(dict(req.get("arguments") or {})))
+
+    def run() -> Any:
+        _bind_caller(req.get("identity"))
+        return asyncio.run(tool.run(dict(req.get("arguments") or {})))
+
+    return contextvars.copy_context().run(run)
+
+
+def _bind_caller(who: Any) -> None:
+    """Run as the agent in ``who``, as a call on the tool server does (``shared_mcp._call_tool``):
+    a picture lands in its chat, the plugin's Allowed models list judges its model, and shared
+    data says it made the change. Unbound, a call counts as the person's."""
+    if not isinstance(who, dict):
+        return
+    from backend.agent import hammer_guard
+    from backend.bridge.shared_mcp import identity_from_payload
+    from backend.workspace import identity
+
+    ident = identity_from_payload(who)
+    identity.bind(ident)
+    identity.mark_shared()
+    hammer_guard.bind_conversation(ident.conv_id)
 
 
 def _panel_rpc(req: dict[str, Any]) -> Any:
@@ -345,7 +368,6 @@ def _gateway_stream(req: dict[str, Any]) -> Any:
     """One step of a Rust chat turn on gateway ``provider``: its ``stream_turn`` events, as the
     Rust ``StreamEvent`` reads them. A gateway that is missing, disabled or fails ends with
     one ``error`` event; Stop (``cancel``) ends the stream."""
-    import contextvars
     import dataclasses
 
     cancel = req.get("cancel_event") or threading.Event()

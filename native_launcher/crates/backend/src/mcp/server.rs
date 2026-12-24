@@ -469,7 +469,7 @@ impl Session {
             return Some(refusal(&why));
         }
         let started = Instant::now();
-        let result = super::dispatch::plugin_call(name.to_string(), arguments.clone()).await;
+        let result = super::dispatch::plugin_call(name.to_string(), arguments.clone(), self.identity.clone()).await;
         gates::after(api, name, arguments, &self.identity, &result, started, false).await;
         Some(gates::with_steer(api, &self.identity, result).await)
     }

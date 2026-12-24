@@ -35,7 +35,7 @@ pub async fn tool(name: &str, arguments: Value, identity: Value, limit: Duration
         return Ok(called.await);
     }
     let Some(pool) = crate::plugins::pool() else { return Err(format!("unknown tool: {name}")) };
-    pool.call_tool(name, arguments, limit).await
+    pool.call_tool(name, arguments, &super::grants::caller(&identity).await, limit).await
 }
 
 /// What a tool said, as `_invoke_tool` saw it: one text block as its text, else the

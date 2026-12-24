@@ -348,7 +348,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         let Some(pool) = pool() else { return Json(json!({"ok": false, "error": "the plugin host is not running"})) };
         let answer = match op.as_str() {
             "list_tools" => Ok(Value::Array(pool.list_tools().await)),
-            "call_tool" => pool.call_tool(body["name"].as_str().unwrap_or_default(), body["arguments"].clone(), PANEL_LIMIT).await,
+            "call_tool" => pool.call_tool(body["name"].as_str().unwrap_or_default(), body["arguments"].clone(), &body["identity"], PANEL_LIMIT).await,
             "panel_method" => {
                 let name = body["method"].as_str().unwrap_or_default().to_string();
                 let route = panel_methods::TABLE.iter().find(|(known, ..)| *known == name).map(|(_, route, _)| *route);

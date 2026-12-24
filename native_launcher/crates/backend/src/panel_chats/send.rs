@@ -375,10 +375,31 @@ fn fake_provider() -> Option<String> {
     FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Chat `doc` as its tools hear who calls (`mcp::passthrough::IDENTITY_ENV`'s fields).
+fn identity_of(conv_id: &str, doc: &Map<String, Value>) -> Value {
+    json!({"conv_id": conv_id, "profile_id": field(doc, "profile_id"), "ducky_name": field(doc, "ducky_name"), "model": field(doc, "model"),
+           "group_id": field(doc, "parent_conv_id"), "coding_agent": agent_id(&field(doc, "coding_agent"))})
+}
+
+/// The agent of chat `conv_id`, for a plugin tool that something it started calls (a workflow,
+/// an undo). Only its id when the chat can't be read: its model is unknown then. Null, the
+/// person, for no chat.
+pub(crate) async fn caller(conv_id: &str) -> Value {
+    if conv_id.is_empty() {
+        return Value::Null;
+    }
+    let chat = match crate::bridge::island_host::app() {
+        Some(api) => load(api, conv_id, false).await.ok().flatten(),
+        None => None,
+    };
+    chat.map_or_else(|| json!({"conv_id": conv_id}), |(_, doc)| identity_of(conv_id, &doc))
+}
+
 /// One turn on the chat's runner, or on the probe's provider. Answers its error ("" when
 /// none): the seat queue retries a team seat whose start failed.
 async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras: TurnExtras, cancel: Cancel) -> String {
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
+    let mut who = json!({"conv_id": conv_id, "coding_agent": "ducky"});
     // Every turn starts here: kept for its `chat.turn` (the run's end sends it).
     if let Ok(Some((_, doc))) = load(api, conv_id, false).await {
         let (agent, provider, model) = (field(&doc, "coding_agent"), field(&doc, "provider"), field(&doc, "model"));
@@ -387,11 +408,11 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
         RUNS.set_ai(conv_id, json!({"coding_agent": agent_id(&agent), "model": model, "provider": provider}));
         api.publish(RUNS.turn_ai(conv_id).into_iter().collect());
         // A file its own tools change on disk is this ducky's in Changes, not "You" (`files::watch`).
-        let writer = json!({"source": "agent", "conv_id": conv_id, "profile_id": field(&doc, "profile_id"), "ducky_name": field(&doc, "ducky_name"),
-                            "model": model, "group_id": field(&doc, "parent_conv_id"), "coding_agent": agent_id(&agent)});
-        super::live_runs::set_live_writer(&run_id, Some(&writer));
+        who = identity_of(conv_id, &doc);
+        super::live_runs::set_live_writer(&run_id, Some(&who));
         crate::api::usage_events::run_begin(api, &run_id, conv_id, &agent, &provider, &model).await;
     }
+    who["run_id"] = json!(run_id);
     if fake_provider().is_none() {
         match chat::coding_agent_turn(api, conv_id, &run_id, mode, text, &extras, cancel.clone()).await {
             Ok(true) => return String::new(),
@@ -412,7 +433,7 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
     let ran = match fake_provider() {
         Some(url) => chat::run_chat_turn_with(api, conv_id, &run_id, mode, text, &chat::HttpModel { url }, &chat::NoTools, &[], cancel, &sink, extras).await,
         None => {
-            let opened = chat::McpTools::open(Arc::clone(api), conv_id, &run_id, mode).await;
+            let opened = chat::McpTools::open(Arc::clone(api), who, mode).await;
             let (tools, defs): (&dyn Tools, Vec<Value>) = match &opened {
                 Some((tools, defs)) => (tools as &dyn Tools, defs.clone()),
                 None => (&chat::NoTools, Vec::new()),
@@ -1116,6 +1137,16 @@ mod tests {
         assert_eq!(rewind_index(&messages, &json!(9 * ROW_ID_STEP), ""), Err(CHANGED));
         assert_eq!(rewind_index(&messages, &json!("x"), "hi"), Err("Unknown message."));
         assert_eq!(rewind_index(&messages, &Value::Null, "hi"), Err("Unknown message."));
+    }
+
+    #[tokio::test]
+    async fn a_chats_tools_hear_its_ducky_and_its_model() {
+        let doc = json!({"id": "c1", "profile_id": "p1", "ducky_name": "Builder", "model": "gpt-mini", "parent_conv_id": "hub", "coding_agent": "Claude-Code"});
+        let who = json!({"conv_id": "c1", "profile_id": "p1", "ducky_name": "Builder", "model": "gpt-mini", "group_id": "hub", "coding_agent": "claude_code"});
+        assert_eq!(identity_of("c1", doc.as_object().unwrap()), who);
+        assert_eq!(caller("").await, Value::Null, "no chat: the person");
+        let gone = format!("gone-{}", uuid4());
+        assert_eq!(caller(&gone).await, json!({"conv_id": gone}), "a chat that can't be read has no known model");
     }
 
     #[test]

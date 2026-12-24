@@ -57,6 +57,32 @@ def test_only_and_skip_filter_what_loads(monkeypatch) -> None:
     assert sidecar._ids(["--plugin-host", "--only", "Blender, unity"], "--only") == {"blender", "unity"}
 
 
+def test_a_tool_call_runs_as_the_agent_that_made_it() -> None:
+    # Dec 24 2026: a picture a plugin's tool took had no chat to go to ("no active chat").
+    from backend.server import mcp
+    from backend.tools.panel.panel_ui import _resolve_ask_user_conv_id
+    from backend.workspace import identity
+
+    seen: list = []
+
+    def sidecar_who_calls(note: str) -> str:
+        ctx = identity.current()
+        seen.append((ctx.conv_id, ctx.ducky_name, ctx.model, _resolve_ask_user_conv_id(), identity.is_shared_call()) if ctx else None)
+        return note
+
+    def call(**who) -> str:
+        return sidecar._call_tool({"name": "sidecar_who_calls", "arguments": {"note": "hi"}, **who})
+
+    mcp._tool_manager.add_tool(sidecar_who_calls)
+    try:
+        assert call(identity={"conv_id": "c1", "ducky_name": "Builder", "model": "m1"}) == "hi"
+        assert call(identity=None) == call() == "hi"
+    finally:
+        mcp._tool_manager._tools.pop("sidecar_who_calls", None)
+    assert seen == [("c1", "Builder", "m1", "c1", True), None, None], "the app's own calls are the person's"
+    assert identity.current() is None and not identity.is_shared_call(), "bound only around its own call"
+
+
 def test_plugin_connections_answers_the_rows_and_people_of_services(monkeypatch) -> None:
     from backend.uefn_plugins.plugin_host import services
 

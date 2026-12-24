@@ -890,9 +890,9 @@ fn edit_key(tool: &str, args: &Value) -> String {
 }
 
 impl McpTools {
-    /// The session and its tool list; None when the tool server can't be reached.
-    pub async fn open(api: Arc<Api>, conv_id: &str, run_id: &str, mode: &str) -> Option<(McpTools, Vec<Value>)> {
-        let identity = json!({"conv_id": conv_id, "run_id": run_id, "coding_agent": "ducky"});
+    /// The session and its tool list, as the chat's `identity`; None when the tool server
+    /// can't be reached.
+    pub async fn open(api: Arc<Api>, identity: Value, mode: &str) -> Option<(McpTools, Vec<Value>)> {
         let session = crate::mcp::server::Session::open(identity, None, Some(Arc::clone(&api))).await.ok()?;
         let list = session.handle(json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}})).await?;
         let defs = list["result"]["tools"].as_array().cloned().unwrap_or_default();
