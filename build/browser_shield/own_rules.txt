@@ -1,0 +1,54 @@
+! Ducky's own single rules, in the lists' own syntax: what the big lists miss. Whole sites that
+! never load anywhere are in native_launcher/app/src/browser_blocklist.txt.
+
+! Only when another site loads them: each is also a page people open (an ad manager, a
+! dashboard) or belongs to one, and works there as before.
+||analytics.google.com^$third-party
+||ads.youtube.com^$third-party
+||an.facebook.com^$third-party
+||pixel.facebook.com^$third-party
+||ads.tiktok.com^$third-party
+||ads-api.tiktok.com^$third-party
+||ads-sg.tiktok.com^$third-party
+||analytics-sg.tiktok.com^$third-party
+||business-api.tiktok.com^$third-party
+||log.byteoversea.com^$third-party
+||ads-api.twitter.com^$third-party
+||ads.pinterest.com^$third-party
+||events.reddit.com^$third-party
+||udcm.yahoo.com^$third-party
+||adtech.yahooinc.com^$third-party
+||metrika.yandex.ru^$third-party
+||appmetrica.yandex.ru^$third-party
+||adfstat.yandex.ru^$third-party
+||offerwall.yandex.net^$third-party
+||analytics.s3.amazonaws.com^$third-party
+||analyticsengine.s3.amazonaws.com^$third-party
+||grs.hicloud.com^$third-party
+
+! Ad and analytics services on their own pages, where their customers sign in: what they load from
+! themselves loads, and nothing is hidden because it is called "ad". (A service a list of bare
+! names has whole, like hotjar.com, needs no line here.)
+@@$~third-party,domain=adcash.com|ads.google.com|ads.pinterest.com|ads.reddit.com|ads.snapchat.com|ads.tiktok.com|ads.twitter.com|ads.x.com|ads.yahoo.com|ads.youtube.com|advertising.yahoo.com|analytics.google.com|analytics.pinterest.com|analytics.twitter.com|app.segment.com|chartboost.com|exoclick.com|gemini.yahoo.com|mgid.com|monetag.com|optimizely.com|popads.net|popcash.net|propellerads.com|pubmatic.com|revcontent.com|unityads.unity3d.com
+@@$generichide,domain=adcash.com|ads.google.com|ads.pinterest.com|ads.reddit.com|ads.snapchat.com|ads.tiktok.com|ads.twitter.com|ads.x.com|ads.yahoo.com|ads.youtube.com|advertising.yahoo.com|analytics.google.com|analytics.pinterest.com|analytics.twitter.com|app.segment.com|chartboost.com|exoclick.com|gemini.yahoo.com|mgid.com|monetag.com|optimizely.com|popads.net|popcash.net|propellerads.com|pubmatic.com|revcontent.com|unityads.unity3d.com
+
+! What phones and apps send home; no page needs them.
+||click.googleanalytics.com^
+||iadsdk.apple.com^
+||api-adservices.apple.com^
+||books-analytics-events.apple.com^
+||notes-analytics-events.apple.com^
+||weather-analytics-events.apple.com^
+||metrics.icloud.com^
+||data.mistat.xiaomi.com^
+||data.mistat.india.xiaomi.com^
+||data.mistat.rus.xiaomi.com^
+||ads.oppomobile.com^
+||iot-eu-logser.realme.com^
+||iot-logser.realme.com^
+||bdapi-ads.realmemobile.com^
+||bdapi-in-ads.realmemobile.com^
+
+! Ad scripts many sites keep under these names.
+/pagead.js$script
+/widget/ads.$script

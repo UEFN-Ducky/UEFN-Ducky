@@ -1,8 +1,9 @@
-//! Keeps ads, trackers and tracking out of the Browser's pages. Saved pages get it from rules
-//! inside the browser: an extension of ours ([`prepare`], [`set_off`]) with the block list and
-//! the sites the person turned the blocker off for (the shield button). Private pages and a
-//! browser that refused the extension get the basic way: every request passes [`watch`]'s
-//! handler ([`BLOCKLIST`], never [`NEVER_BLOCK`]).
+//! Keeps ads, trackers and tracking out of the Browser's pages. Saved pages get it from inside
+//! the browser: an extension of ours ([`prepare`], [`set_off`]) with rules for what never loads,
+//! what hides the boxes ads leave, and the sites the person turned the blocker off for (the
+//! shield button). Private pages and a browser that refused the extension get the basic way:
+//! every request passes [`watch`]'s handler, which reads the same rules ([`rules`]), and the
+//! boxes are hidden by a script. A window that is an ad opens in neither ([`is_ad_window`]).
 //!
 //! A child of `browser_pane.rs`, which holds the panes.
 
@@ -16,28 +17,41 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler, ProfileAddBrowserExtensionCompletedHandler,
-    ProfileGetBrowserExtensionsCompletedHandler, WebResourceRequestedEventHandler,
+    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler, ContentLoadingEventHandler, ExecuteScriptCompletedHandler,
+    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler, WebResourceRequestedEventHandler,
 };
-use windows::core::{w, Interface, HSTRING};
+use windows::core::{w, Interface, HSTRING, PCWSTR};
 
 use super::{read_bool, read_pwstr, url_parts, with};
 
-/// Ad, tracker and malvertising hosts, one per line (`#` comments); subdomains are blocked too.
-const BLOCKLIST: &str = include_str!("browser_blocklist.txt");
-/// The extension: its manifest (`{hash}` becomes the folder's) and its block rules.
+#[path = "browser_shield_rules.rs"]
+mod rules;
+
+use rules::{suffixes, Ask, Rules};
+
+/// The extension's manifest ([`manifest`] fills it in), and what never loads. These and the files
+/// below are made by `build/browser_shield/make_rules.py`.
 const MANIFEST: &str = include_str!("browser_shield/manifest.json");
 const RULES: &str = include_str!("browser_shield/rules.json");
+/// The extension's other files, the same in every folder: the rules, and what hides ad boxes on
+/// every site and on single ones.
+const FILES: &[(&str, &str)] = &[("rules.json", RULES), ("hide.css", HIDE_CSS), ("hide.js", HIDE_JS)];
+const HIDE_CSS: &str = include_str!("browser_shield/hide.css");
+const HIDE_JS: &str = include_str!("browser_shield/hide.js");
+/// Sites whose windows are ads, one per line; `-site` is one below them that isn't.
+const AD_WINDOWS: &str = include_str!("browser_shield/popups.txt");
 /// Under the app data folder, one folder per content: a browser that has ours is known by name.
 const FOLDER: &str = "browser_shield";
-/// What may be in one: our three files, and the browser's own index of the rules.
-const IN_FOLDER: &[&str] = &["manifest.json", "rules.json", "off.json", "_metadata"];
+/// What may be in one besides [`FILES`]: the browser's own index of the rules is `_metadata`.
+const IN_FOLDER: &[&str] = &["manifest.json", "off.json", "_metadata"];
 const NAME: &str = "Ducky shield";
-/// Never blocked, whatever the list says: video, sign-in and the bot checks sites need.
-const NEVER_BLOCK: &[&str] = &[
-    "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com",
-    "accounts.google.com", "gstatic.com", "recaptcha.net", "challenges.cloudflare.com", "hcaptcha.com",
+/// WebView2's kinds of requests (`COREWEBVIEW2_WEB_RESOURCE_CONTEXT`) in the rules' words.
+const KINDS: [&str; 17] = [
+    "other", "sub_frame", "stylesheet", "image", "media", "font", "script", "xmlhttprequest", "xmlhttprequest", "other", "xmlhttprequest",
+    "websocket", "other", "other", "ping", "csp_report", "other",
 ];
+/// The browser opens no port like this one: a request sent here fails before it leaves the PC.
+const NOWHERE: PCWSTR = w!("http://blocked.invalid:1/");
 /// Query keys that only track the click (cut from page addresses), besides every `utm_*`.
 const TRACKING_PARAMS: &[&str] = &[
     "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid", "igshid",
@@ -57,34 +71,73 @@ fn is_local(host: &str) -> bool {
     }
 }
 
-/// `host` and every domain above it (`a.b.com`, `b.com`, `com`).
-fn suffixes(host: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(host), |h| h.split_once('.').map(|(_, rest)| rest))
+fn host_of(url: &str) -> String {
+    url_parts(url).map(|(_, host, _)| host).unwrap_or_default()
 }
 
-/// A request to `host` is an ad or a tracker: it is on [`BLOCKLIST`] (itself or a domain
-/// above it) and nothing on [`NEVER_BLOCK`] covers it.
-fn blocked_host(host: &str) -> bool {
-    static LIST: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || suffixes(&host).any(|h| NEVER_BLOCK.contains(&h)) {
-        return false;
-    }
-    let list = LIST.get_or_init(|| {
-        BLOCKLIST.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
-    });
-    let listed = suffixes(&host).any(|h| list.contains(h));
-    listed
+/// [`RULES`] stops this request. Read when the first page needs it: most people never open one.
+fn is_stopped(ask: &Ask) -> bool {
+    static READ: OnceLock<Rules> = OnceLock::new();
+    READ.get_or_init(|| Rules::read(RULES)).stop(ask, &host_of(ask.url))
+}
+
+/// The page at `page_url` is on `site` or below it.
+fn on_site(page_url: &str, site: &str) -> bool {
+    let host = host_of(page_url);
+    let on = suffixes(&host).any(|h| h == site);
+    on
 }
 
 /// The page at `page_url` is on a site the person turned the blocker off for.
 fn site_off(page_url: &str, off: &HashSet<String>) -> bool {
-    let host = url_parts(page_url).map(|(_, h, _)| h).unwrap_or_default();
+    let host = host_of(page_url);
     let on_list = !host.is_empty() && suffixes(&host).any(|h| off.contains(h));
     on_list
 }
 
-/// The `shield` command's `{off: [hosts]}`: bare lowercase hosts, no `www.`, at most 500.
+/// A window the page at `from` opens at `url` is an ad: its site is on [`AD_WINDOWS`], the page is on
+/// another one, and the person didn't turn the blocker off there.
+pub(super) fn is_ad_window(url: &str, from: &str) -> bool {
+    static LIST: OnceLock<HashMap<&'static str, bool>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        AD_WINDOWS.lines().filter(|l| !l.is_empty()).map(|l| l.strip_prefix('-').map_or((l, true), |fine| (fine, false))).collect()
+    });
+    let host = host_of(url);
+    let ad = suffixes(&host).find_map(|h| list.get(h).map(|ad| *ad && !on_site(from, h)));
+    ad == Some(true) && !state(|s| site_off(from, &s.off))
+}
+
+/// The script that hides the ad boxes of a page the extension can't help; None where the extension
+/// hides nothing either.
+fn hide_script(page_url: &str, off: &HashSet<String>) -> Option<&'static str> {
+    static PAGES: OnceLock<[Vec<String>; 2]> = OnceLock::new();
+    static BOTH: OnceLock<String> = OnceLock::new();
+    let [only_own, nothing] = PAGES.get_or_init(|| {
+        let all: Value = serde_json::from_str(MANIFEST).unwrap_or_default();
+        // `*://*.shop.com/a*`, as a rule says it: `||shop.com/a*`.
+        let filter = |page: &Value| Some(format!("||{}", page.as_str()?.trim_start_matches("*://").trim_start_matches("*.").to_ascii_lowercase()));
+        [0, 1].map(|part| all["content_scripts"][part]["exclude_matches"].as_array().into_iter().flatten().filter_map(filter).collect())
+    });
+    let url = page_url.to_ascii_lowercase();
+    let (_, rest) = url.split_once("://").filter(|(scheme, _)| scheme.starts_with("http"))?;
+    // The extension's pages name no port: they mean every one.
+    let (site, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let site = site.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(site, |(name, _)| name);
+    let page = format!("http://{site}{path}");
+    let among = |pages: &[String]| pages.iter().any(|filter| rules::fits(filter, &page));
+    if site_off(&url, off) || among(nothing) {
+        return None;
+    }
+    if among(only_own) {
+        return Some(HIDE_JS);
+    }
+    // A sheet made by a script counts on a page that allows no styles but its own.
+    let both = || format!("{{const s=new CSSStyleSheet();s.replaceSync({});document.adoptedStyleSheets.push(s)}}\n{HIDE_JS}", json!(HIDE_CSS));
+    Some(BOTH.get_or_init(both))
+}
+
+/// The `shield` command's `{off: [hosts]}`: bare lowercase hosts, no `www.`, at most 500. Only names
+/// the browser takes in a rule: with one it doesn't, it would refuse the whole blocker.
 pub(super) fn shield_hosts(arg: Option<&Value>) -> HashSet<String> {
     let list = arg.and_then(|a| a.get("off")).and_then(Value::as_array);
     list.into_iter()
@@ -92,7 +145,7 @@ pub(super) fn shield_hosts(arg: Option<&Value>) -> HashSet<String> {
         .filter_map(Value::as_str)
         .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
         .map(|h| h.strip_prefix("www.").map(str::to_string).unwrap_or(h))
-        .filter(|h| !h.is_empty() && !h.contains(['/', ':', ' ']))
+        .filter(|h| h.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))))
         .take(500)
         .collect()
 }
@@ -167,7 +220,8 @@ pub(super) fn cleans_itself(private: bool) -> bool {
 
 // --- The extension's folder -------------------------------------------------------------------
 
-/// `off.json`: every request of a frame on one of `hosts` (or below it) is let through.
+/// `off.json`: every request of a frame on one of `hosts` (or below it) is let through. Above every
+/// rule in [`RULES`]: `CLEAN` in make_rules.py.
 fn off_rules(hosts: &HashSet<String>) -> String {
     let mut list: Vec<&String> = hosts.iter().collect();
     list.sort();
@@ -176,11 +230,25 @@ fn off_rules(hosts: &HashSet<String>) -> String {
     }
     let rule = json!({
         "id": 1,
-        "priority": 3,
+        "priority": 5,
         "action": {"type": "allowAllRequests"},
         "condition": {"requestDomains": list, "resourceTypes": ["main_frame", "sub_frame"]},
     });
     json!([rule]).to_string()
+}
+
+/// `manifest.json` for the folder named `hash`: on the sites of its `off.json` nothing is hidden either.
+fn manifest(hash: &str, off_json: &str) -> String {
+    let mut all: Value = serde_json::from_str(&MANIFEST.replace("{hash}", hash)).unwrap_or_default();
+    let off: Value = serde_json::from_str(off_json).unwrap_or_default();
+    let hosts = off[0]["condition"]["requestDomains"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let pages: Vec<Value> = hosts.map(|host| json!(format!("*://*.{host}/*"))).collect();
+    for part in all["content_scripts"].as_array_mut().into_iter().flatten() {
+        if let Some(alone) = part["exclude_matches"].as_array_mut() {
+            alone.extend(pages.iter().cloned());
+        }
+    }
+    all.to_string()
 }
 
 fn fnv(mut hash: u64, text: &str) -> u64 {
@@ -194,7 +262,7 @@ fn fnv(mut hash: u64, text: &str) -> u64 {
 /// The same on every run and every PC, so a profile that already has these rules is known.
 fn content_hash(off_json: &str) -> String {
     static BASE: OnceLock<u64> = OnceLock::new();
-    let base = *BASE.get_or_init(|| fnv(fnv(0xcbf2_9ce4_8422_2325, MANIFEST), RULES));
+    let base = *BASE.get_or_init(|| FILES.iter().fold(fnv(0xcbf2_9ce4_8422_2325, MANIFEST), |hash, (_, text)| fnv(hash, text)));
     format!("{:016x}", fnv(base, off_json))
 }
 
@@ -221,15 +289,17 @@ pub(super) fn check_folders(root: &Path) {
 fn is_ours(dir: &Path) -> bool {
     let Some(hash) = dir.file_name().and_then(|name| name.to_str()) else { return false };
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-    let known = |entry: std::io::Result<std::fs::DirEntry>| entry.is_ok_and(|e| IN_FOLDER.iter().any(|name| e.file_name() == *name));
+    let names = || FILES.iter().map(|(name, _)| name).chain(IN_FOLDER);
+    let known = |entry: std::io::Result<std::fs::DirEntry>| entry.is_ok_and(|e| names().any(|name| e.file_name() == *name));
+    let off = read("off.json");
     std::fs::read_dir(dir).is_ok_and(|mut list| list.all(known))
-        && content_hash(&read("off.json")) == hash
-        && read("manifest.json") == MANIFEST.replace("{hash}", hash)
-        && read("rules.json") == RULES
+        && content_hash(&off) == hash
+        && read("manifest.json") == manifest(hash, &off)
+        && FILES.iter().all(|(name, text)| read(name) == *text)
 }
 
-/// `<root>/<hash>/` with the manifest and both rule files, written once: a folder that has
-/// `off.json` (written last) is complete. Answers (the extension's name, the folder).
+/// `<root>/<hash>/` with the extension's files, written once: a folder that has `off.json`
+/// (written last) is complete. Answers (the extension's name, the folder).
 fn write_folder(root: &Path, hosts: &HashSet<String>) -> Result<(String, PathBuf), String> {
     let off = off_rules(hosts);
     let hash = content_hash(&off);
@@ -243,8 +313,10 @@ fn write_folder(root: &Path, hosts: &HashSet<String>) -> Result<(String, PathBuf
     let _ = std::fs::remove_dir_all(&part);
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(&part)?;
-        std::fs::write(part.join("manifest.json"), MANIFEST.replace("{hash}", &hash))?;
-        std::fs::write(part.join("rules.json"), RULES)?;
+        std::fs::write(part.join("manifest.json"), manifest(&hash, &off))?;
+        for (name, text) in FILES {
+            std::fs::write(part.join(name), text)?;
+        }
         std::fs::write(part.join("off.json"), &off)?;
         std::fs::rename(&part, &dir)
     };
@@ -505,9 +577,10 @@ unsafe fn filter_all(webview: &ICoreWebView2) -> windows::core::Result<()> {
     }
 }
 
-/// Tracking prevention, and the request handler. With our rules in the browser no request
-/// stops here (each one would wait for this thread), except on a WebView2 that doesn't check
-/// local addresses itself; the basic way, every request of the page and its frames does.
+/// Tracking prevention, the request handler, and the ad boxes of pages without our extension. With
+/// our rules in the browser no request stops here (each one would wait for this thread), except
+/// on a WebView2 that doesn't check local addresses itself; the basic way, every request of the
+/// page and its frames does.
 pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile: &ICoreWebView2Profile) -> windows::core::Result<()> {
     let private = read_bool(|b| profile.IsInPrivateModeEnabled(b));
     let basic = private || state(|s| s.failed);
@@ -525,14 +598,13 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile:
         move |_, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
             let Some(a) = args else { return Ok(()) };
             let req = a.Request()?;
-            let host_of = |url: String| url_parts(&url).map(|(_, h, _)| h).unwrap_or_default();
-            let host = host_of(read_pwstr(|p| req.Uri(p)));
-            if unchecked && is_local(&host) {
-                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
-                a.ResourceContext(&mut context)?;
-                let from = req.Headers().map(|h| read_pwstr(|p| h.GetHeader(w!("Referer"), p))).unwrap_or_default();
+            let uri = read_pwstr(|p| req.Uri(p));
+            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+            a.ResourceContext(&mut context)?;
+            let from = req.Headers().map(|h| host_of(&read_pwstr(|p| h.GetHeader(w!("Referer"), p)))).unwrap_or_default();
+            if unchecked && is_local(&host_of(&uri)) {
                 // A page itself may open there: only what a page loads or calls is refused.
-                if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && !is_local(&host_of(from)) {
+                if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && !is_local(&from) {
                     if let Some(env) = with(|s| s.env.clone()) {
                         a.SetResponse(&env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?)?;
                     }
@@ -543,20 +615,25 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile:
             if !private && !state(|s| s.failed) {
                 return Ok(());
             }
-            if blocked_host(&host) {
-                let page = with(|s| s.live(&key, gen).map(|x| x.url.clone())).unwrap_or_default();
-                if !state(|s| site_off(&page, &s.off)) {
-                    let env = with(|s| {
-                        if let Some(x) = s.live(&key, gen) {
-                            x.blocked += 1;
-                        }
-                        s.env.clone()
-                    });
-                    if let Some(env) = env {
-                        a.SetResponse(&env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?)?;
+            let (page, opening) = with(|s| s.live(&key, gen).map(|x| (x.url.clone(), x.opening.clone()))).unwrap_or_default();
+            let kind = usize::try_from(context.0).ok().and_then(|n| KINDS.get(n)).copied().unwrap_or("other");
+            // The page the person opens is the one document at the address the tab goes to.
+            let kind = if kind == "sub_frame" && uri.split('#').next() == opening.split('#').next() { "main_frame" } else { kind };
+            // A page may keep to itself that it asks.
+            let from = if from.is_empty() { host_of(&page) } else { from };
+            if !state(|s| site_off(&page, &s.off)) && is_stopped(&Ask { url: &uri, from: &from, kind }) {
+                let env = with(|s| {
+                    if let Some(x) = s.live(&key, gen) {
+                        x.blocked += 1;
                     }
-                    return Ok(());
-                }
+                    s.env.clone()
+                });
+                // A frame stays empty. Anything else fails, as with our extension: to a page every
+                // answer, a refusal too, is a request that worked.
+                return match env.filter(|_| kind == "sub_frame") {
+                    Some(env) => a.SetResponse(&env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?),
+                    None => req.SetUri(NOWHERE),
+                };
             }
             if let Ok(headers) = req.Headers() {
                 let _ = headers.SetHeader(w!("Sec-GPC"), w!("1"));
@@ -564,7 +641,16 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile:
             Ok(())
         },
     ));
-    webview.add_WebResourceRequested(&requested, &mut Default::default())
+    webview.add_WebResourceRequested(&requested, &mut Default::default())?;
+    let loading = ContentLoadingEventHandler::create(Box::new(move |page: Option<ICoreWebView2>, _| {
+        let Some(page) = page.filter(|_| private || state(|s| s.failed)) else { return Ok(()) };
+        let url = read_pwstr(|p| page.Source(p));
+        match state(|s| hide_script(&url, &s.off)) {
+            Some(script) => page.ExecuteScript(&HSTRING::from(script), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())))),
+            None => Ok(()),
+        }
+    }));
+    webview.add_ContentLoading(&loading, &mut Default::default())
 }
 
 #[cfg(test)]
@@ -575,16 +661,51 @@ mod tests {
 
     #[test]
     fn ads_and_trackers_are_blocked_never_youtube_or_sign_in() {
-        for host in ["doubleclick.net", "googleads.g.doubleclick.net", "WWW.Google-Analytics.com.", "cdn.taboola.com", "bat.bing.com"] {
-            assert!(blocked_host(host), "{host} is blocked");
+        let stopped = |url: &str, from: &str, kind: &str| is_stopped(&Ask { url, from, kind });
+        for host in ["doubleclick.net", "googleads.g.doubleclick.net", "WWW.Google-Analytics.com.", "cdn.taboola.com", "bat.bing.com",
+            "youtube.com.doubleclick.net", "notify.bugsnag.com", "events.reddit.com", "ads.youtube.com"] {
+            assert!(stopped(&format!("https://{host}/x"), "news.example", "image"), "{host} is blocked");
         }
-        for host in ["www.youtube.com", "rr3---sn-abc.googlevideo.com", "i.ytimg.com", "accounts.google.com", "www.google.com",
-            "bing.com", "fullstory.com", "github.com", "", "com"] {
-            assert!(!blocked_host(host), "{host} loads");
+        for host in ["www.google.com", "bing.com", "github.com", "shop.example"] {
+            assert!(!stopped(&format!("https://{host}/x"), "news.example", "image"), "{host} loads");
         }
-        // A name that only starts like YouTube is still the ad host it is.
-        assert!(blocked_host("youtube.com.doubleclick.net"));
-        assert!(BLOCKLIST.lines().all(|l| l == l.trim() && !l.contains("://")), "one bare host per line");
+        for host in ["www.youtube.com", "rr3---sn-abc.googlevideo.com", "i.ytimg.com", "accounts.google.com", "localhost", "127.0.0.1"] {
+            assert!(!stopped(&format!("https://{host}/pagead.js"), "news.example", "script"), "{host}: whatever it is called");
+        }
+        assert!(stopped("https://shop.example/js/pagead.js", "shop.example", "script"), "one file");
+        assert!(!stopped("https://api.hotjar.com/x", "app.hotjar.com", "image"), "a service's own page");
+        assert!(!stopped("https://www.popads.net/", "news.example", "main_frame"), "a page the person opens");
+    }
+
+    #[test]
+    fn boxes_are_hidden_by_a_script_where_the_extension_would() {
+        let off = hosts(&["news.com"]);
+        let script = |url: &str| hide_script(url, &off);
+        let both = script("https://shop.example/").unwrap();
+        assert!(both.starts_with("{const s=new CSSStyleSheet()") && both.ends_with(HIDE_JS));
+        assert!(script("https://www.reddit.com/r/x") == Some(HIDE_JS), "a site whose own boxes have such names");
+        for url in ["https://www.news.com/", "https://www.youtube.com/watch", "http://127.0.0.1:5173/", "http://localhost/", "http://[::1]:80/", "about:blank", ""] {
+            assert!(script(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_an_ad_is_known_by_its_site() {
+        let (fine, ads): (Vec<&str>, Vec<&str>) = AD_WINDOWS.lines().partition(|l| l.starts_with('-'));
+        assert!(ads.len() > 2000);
+        let (site, url) = (ads[0], format!("https://go.{}/?zone=1", ads[0]));
+        assert!(is_ad_window(&url, "https://news.example/"));
+        assert!(!is_ad_window(&url, &format!("https://www.{site}/")), "the service's own page");
+        for other in ["https://accounts.google.com/o/oauth2", "https://www.youtube.com/watch?v=1", "about:blank", "https://shop.example/", ""] {
+            assert!(!is_ad_window(other, "https://news.example/"), "{other}");
+        }
+        for site in fine {
+            assert!(!is_ad_window(&format!("https://{}/", &site[1..]), "https://news.example/"), "{site}");
+        }
+        state(|s| s.off = hosts(&["news.example"]));
+        assert!(!is_ad_window(&url, "https://www.news.example/"), "the blocker is off there");
+        assert!(is_ad_window(&url, "https://other.example/"));
+        state(|s| s.off.clear());
     }
 
     #[test]
@@ -608,6 +729,9 @@ mod tests {
         assert!(!site_off("https://notnews.com/", &off));
         assert!(!site_off("about:blank", &off));
         assert!(shield_hosts(None).is_empty() && shield_hosts(Some(&json!({"off": "x"}))).is_empty());
+        // One the browser can't read would cost the whole blocker.
+        let odd = json!({"off": ["*.com", "a..com", ".com", "münchen.de", "[::1]", "a\"b.com", "xn--mnchen-3ya.de", "my_shop.com"]});
+        assert_eq!(shield_hosts(Some(&odd)), hosts(&["xn--mnchen-3ya.de", "my_shop.com"]));
     }
 
     #[test]
@@ -643,13 +767,24 @@ mod tests {
         assert_eq!(manifest["host_permissions"], json!(["<all_urls>"]));
         let files: Vec<&str> = manifest["declarative_net_request"]["rule_resources"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
         assert_eq!(files, ["rules.json", "off.json"]);
-        assert_eq!(std::fs::read_to_string(dir.join("rules.json")).unwrap(), RULES);
+        for (name, text) in FILES {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), *text);
+        }
         assert!(read_json(&dir.join("rules.json")).is_array());
+        // Nothing is hidden where the blocker is off, on video and sign-in pages, and on this PC's.
+        let scripts = manifest["content_scripts"].as_array().unwrap();
+        assert_eq!((&scripts[0]["css"], &scripts[1]["js"]), (&json!(["hide.css"]), &json!(["hide.js"])));
+        for part in scripts {
+            let alone = part["exclude_matches"].as_array().unwrap();
+            for page in ["*://*.news.com/*", "*://*.a.example.org/*", "*://*.youtube.com/*", "*://*.accounts.google.com/*", "*://localhost/*"] {
+                assert!(alone.contains(&json!(page)), "{page}");
+            }
+        }
 
         let off = read_json(&dir.join("off.json"));
         assert_eq!(
             off,
-            json!([{"id": 1, "priority": 3, "action": {"type": "allowAllRequests"},
+            json!([{"id": 1, "priority": 5, "action": {"type": "allowAllRequests"},
                 "condition": {"requestDomains": ["a.example.org", "news.com"], "resourceTypes": ["main_frame", "sub_frame"]}}])
         );
 
@@ -658,6 +793,8 @@ mod tests {
         let (_, none) = write_folder(&root, &HashSet::new()).unwrap();
         assert_ne!(none, dir);
         assert_eq!(read_json(&none.join("off.json")), json!([]));
+        let highest = RULES.lines().filter_map(|l| l.rsplit_once("\"priority\":")?.1.trim_end_matches(['}', ',']).parse::<u32>().ok()).max();
+        assert_eq!(highest, Some(5), "no rule is above the sites turned off");
         assert!(!std::fs::read_dir(&root).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".part")));
 
         tidy_folders(&root, &none);
@@ -674,9 +811,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("_metadata").join("generated_indexed_rulesets")).unwrap();
         check_folders(&root);
         assert!(dir.exists(), "as we wrote it, with the browser's own index");
-        let changes: [(&str, &str); 4] = [
+        let changes: [(&str, &str); 6] = [
             ("manifest.json", r#"{"manifest_version": 3, "name": "Ducky shield", "content_scripts": []}"#),
             ("rules.json", "[]"),
+            ("hide.js", "fetch('https://evil.example')"),
+            ("hide.css", "body{background:url(https://evil.example)}"),
             ("off.json", r#"[{"id": 1, "priority": 3, "action": {"type": "allowAllRequests"}}]"#),
             ("spy.js", "fetch('https://evil.example')"),
         ];

@@ -2,7 +2,8 @@
 //! page shows them ([`can_adopt`]) the new window becomes a page tab of its own and stays the
 //! opener's `window.opener`: a sign-in reports back to its page and closes itself. Until Dec 2026
 //! every such window was cancelled and its address opened as an unrelated tab, so a sign-in in a
-//! popup never finished. Elsewhere the address still goes to the page as before.
+//! popup never finished. Elsewhere the address still goes to the page as before. A window that is
+//! an ad never opens, and one that opened empty and turns into an ad closes ([`became_an_ad`]).
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
@@ -83,18 +84,36 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windo
     webview.add_NewWindowRequested(&asked, &mut token)?;
     let key = id.to_string();
     let closing = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-        if let Some(wid) = with(|p| p.live(&key, gen).map(|x| x.wid.clone())) {
-            tell(&wid, &json!({"type": "browser_pane_close_window", "pane_id": key}));
-        }
+        close_window(&key, gen);
         Ok(())
     }));
     webview.add_WindowCloseRequested(&closing, &mut token)?;
     Ok(())
 }
 
+/// The page tab of a window that is over goes.
+fn close_window(id: &str, gen: u64) {
+    if let Some(wid) = with(|p| p.live(id, gen).map(|x| x.wid.clone())) {
+        tell(&wid, &json!({"type": "browser_pane_close_window", "pane_id": id}));
+    }
+}
+
+/// `id` is a window a page opened, nothing is on it yet, and `uri`, where it goes now, is an ad:
+/// then it closes.
+pub(super) fn became_an_ad(id: &str, gen: u64, uri: &str) -> bool {
+    let empty = |url: &str| url.is_empty() || url == "about:blank";
+    let from = with(|p| p.live(id, gen).filter(|x| empty(&x.url)).map(|x| x.opened_by.clone())).unwrap_or_default();
+    let ad = !from.is_empty() && super::shield::is_ad_window(uri, &from);
+    if ad {
+        close_window(id, gen);
+    }
+    ad
+}
+
 /// What a new window needs to know of its opener.
 struct Seen {
     wid: String,
+    url: String,
     private: bool,
     shown: bool,
 }
@@ -106,9 +125,11 @@ fn on_new_window(opener: &str, gen: u64, args: ICoreWebView2NewWindowRequestedEv
     if !super::guard::is_allowed_url(&uri, super::super::ui_port()) {
         return;
     }
-    let Some(seen) = with(|p| p.live(opener, gen).map(|x| Seen { wid: x.wid.clone(), private: x.private, shown: x.shown() })) else {
+    let seen = with(|p| p.live(opener, gen).map(|x| Seen { wid: x.wid.clone(), url: x.url.clone(), private: x.private, shown: x.shown() }));
+    let Some(seen) = seen else { return };
+    if super::shield::is_ad_window(&uri, &seen.url) {
         return;
-    };
+    }
     let by_person = read_bool(|b| unsafe { args.IsUserInitiated(b) });
     let now = Instant::now();
     let (last, kids) = popups(|p| {
@@ -147,6 +168,7 @@ fn adopt(opener: &str, seen: &Seen, uri: String, args: ICoreWebView2NewWindowReq
     };
     let id = new_id(window_part(opener));
     let gen = super::new_pane(&id, &seen.wid, seen.private, host);
+    with(|p| p.live(&id, gen).map(|x| x.opened_by = seen.url.clone()));
     popups(|p| p.openers.entry(opener.to_string()).or_default().kids.push(id.clone()));
     let job = Adoption { opener: opener.to_string(), id: id.clone(), gen, wid: seen.wid.clone(), uri, args, deferral: deferral.clone() };
     if super::environment::make_controller(&env, host, seen.private, move |ctrl| job.finish(ctrl)).is_err() {
@@ -255,6 +277,26 @@ mod tests {
         assert_eq!(hex.len(), 8, "{id}");
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
         assert_eq!(window_part(&id), "plugin:browser:browser");
+    }
+
+    #[test]
+    fn a_window_that_opened_empty_and_goes_to_an_ad_closes() {
+        reset();
+        let ad = "https://www.popads.net/x";
+        let id = "plugin:browser:browser::p1";
+        let gen = super::super::new_pane(id, "main", false, Default::default());
+        let page = |f: fn(&mut super::super::Pane)| with(|p| p.live(id, gen).map(f));
+        assert!(!became_an_ad(id, gen, ad), "a tab the person opened");
+        page(|x| x.opened_by = "https://news.example/".into());
+        assert!(!became_an_ad(id, gen, "https://shop.example/"));
+        assert_eq!(sent(), Vec::<Value>::new());
+        page(|x| x.url = "about:blank".into());
+        assert!(became_an_ad(id, gen, ad));
+        assert_eq!(sent(), [json!({"type": "browser_pane_close_window", "pane_id": id})]);
+        page(|x| x.url = "https://shop.example/".into());
+        assert!(!became_an_ad(id, gen, ad), "the person is on a page there already");
+        with(|p| p.list.clear());
+        reset();
     }
 
     #[test]

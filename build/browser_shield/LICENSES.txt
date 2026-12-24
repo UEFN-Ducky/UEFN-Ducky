@@ -1,9 +1,10 @@
-Lists behind native_launcher/app/src/browser_shield/rules.json
-==============================================================
+Lists behind the Browser's blocker, native_launcher/app/src/browser_shield/
+==========================================================================
 
-rules.json is made by make_rules.py from our own browser_blocklist.txt and the lists below,
-read on 23 December 2026. Only the whole-site entries (||host^ or a hosts line) are taken; the
-file is an adapted, shortened form of these lists. The app never downloads them.
+rules.json, hide.css, hide.js, popups.txt and manifest.json are made by make_rules.py from our own
+browser_blocklist.txt and own_rules.txt and the lists below, read on 23 December 2026. They are
+adapted forms of these lists: written as rules and styles of the browser itself, without the few
+lines (about 170 of 142,000) those can't express. The app never downloads the lists.
 
 Rebuild:
     py -3 build/browser_shield/make_rules.py --from hosts.txt easylist.txt easyprivacy.txt
@@ -19,26 +20,28 @@ Licence:  Creative Commons Attribution 3.0 Unported (CC BY 3.0)
           has its own CC BY 3.0 license.")
 Credit:   AdAway default blocklist, contributions by Kicelo, Dominik Schuermann and the
           contributors in https://github.com/AdAway/adaway.github.io/commits/master
-Changed:  only whole-site entries kept, merged with the lists here, sites Ducky must load
-          left out, written as browser rules.
+Changed:  a service named whole still works on its own pages, sites Ducky must load left out,
+          merged with the lists here, written as browser rules.
 
 
 EasyList and EasyPrivacy
 ------------------------
 Files:    https://easylist.to/easylist/easylist.txt
+          (version 202612240207, commit 43bde893b636ca27c3ddf06c8255ba1ad1cd8c29)
           https://easylist.to/easylist/easyprivacy.txt
-          (version 202612230515, commit db23b08d24953c77f0cbbf293191328388bb2931)
+          (version 202612240203, commit 301b134b1f711b608a7bdc53c335740f7a1f84b6)
 Home:     https://easylist.to/   https://github.com/easylist/easylist
 Licence:  https://easylist.to/pages/licence.html - dual licensed under the GNU General Public
           License version 3 or later, and Creative Commons Attribution-ShareAlike 3.0
           Unported or later. Ducky uses them under CC BY-SA 3.0:
           https://creativecommons.org/licenses/by-sa/3.0/
 Credit:   The EasyList authors (https://easylist.to/)
-Changed:  only whole-site entries kept (||host^ with no options), the list's own exceptions
-          (@@||host^) kept open, merged with the lists here, sites Ducky must load left out,
-          written as browser rules.
-Share-alike: rules.json, being adapted from these lists, is itself available under
-          CC BY-SA 3.0. This covers that file only, not the rest of Ducky.
+Changed:  lines the browser's own rules can't express left out, sites Ducky must load left out,
+          the address a person opens never blocked, merged with the lists here, written as browser
+          rules (rules.json), styles (hide.css, hide.js, the page addresses in manifest.json) and
+          a list of sites (popups.txt).
+Share-alike: the five files named at the top, being adapted from these lists, are themselves
+          available under CC BY-SA 3.0. This covers those files only, not the rest of Ducky.
 
 
 Looked at and left out
@@ -48,7 +51,7 @@ commercial use could not be read as plainly open. Lists made of many others carr
 of every list inside them; none of those was taken.
 
 
-Our own list
-------------
-native_launcher/app/src/browser_blocklist.txt is written by hand for Ducky and always comes
-first: every host on it stays blocked whatever the other lists say.
+Our own lists
+-------------
+native_launcher/app/src/browser_blocklist.txt (whole sites) and own_rules.txt (single rules) are
+written by hand for Ducky and always come first.

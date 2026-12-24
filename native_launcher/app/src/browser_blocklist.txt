@@ -1,7 +1,8 @@
-# Ad, tracker and malvertising hosts the Browser never loads (browser_shield.rs BLOCKLIST),
-# written by hand for Ducky. build/browser_shield/make_rules.py puts them first in
-# browser_shield/rules.json; every host here stays blocked whatever the bigger lists say.
-# One host per line; every subdomain is blocked too. NEVER_BLOCK in browser_shield.rs wins.
+# Ad, tracker and malvertising hosts the Browser never loads, written by hand for Ducky.
+# build/browser_shield/make_rules.py reads them first and makes browser_shield/rules.json of them
+# and the bigger lists: run it after a change here.
+# One host per line; every subdomain is blocked too, but a whole site (hotjar.com) still works on
+# its own pages. NEVER_BLOCK in make_rules.py wins.
 # Left out on purpose: connect.facebook.net (Facebook sign-in buttons), imasdk.googleapis.com
 # (video players wait on it), anything a page needs to draw.
 

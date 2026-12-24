@@ -42,6 +42,7 @@ wry = { version = "0.53", features = ["devtools"] }
 
 # The same versions as crates/window, so the EXE links one `windows` crate.
 [target.'cfg(windows)'.dependencies]
+regex = "1"
 webview2-com = "0.38"
 windows-core = "0.61"
 windows = { version = "0.61", features = [

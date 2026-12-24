@@ -104,6 +104,30 @@ fn live_popup_without_a_click_is_refused() {
 
 #[test]
 #[ignore = "starts a real WebView2"]
+fn live_popup_that_is_an_ad_never_opens() {
+    reset();
+    let pc = Pc::new();
+    pc.site.set("/pops", "", &opener("http://www.popads.net/ad", "'DONE'"));
+    can_adopt(TAB);
+    assert_eq!(pc.page(TAB, "/pops", "keep"), "DONE ready");
+    click(TAB);
+    assert!(wait_for(Duration::from_secs(3), || adopted(TAB)).is_none());
+    assert_eq!(other_panes(TAB), Vec::<String>::new());
+
+    // One that opens empty, as a sign-in's does, and turns into an ad: it closes.
+    let later = "height=500').location='http://www.popads.net/later'";
+    let page = opener("about:blank", "'DONE'").replace("height=500')", later).replace("DONE ready", "DONE again");
+    pc.site.set("/later-pops", "", &page);
+    assert_eq!(pc.page(TAB, "/later-pops", "keep"), "DONE again");
+    click(TAB);
+    let popup = wait_adopted(TAB);
+    let closed = || sent().iter().any(|e| e["type"] == "browser_pane_close_window" && e["pane_id"] == popup.as_str());
+    assert!(wait_for(Duration::from_secs(10), || closed().then_some(())).is_some(), "{:?}", sent());
+    assert!(!pc.site.was_asked("/ad") && !pc.site.was_asked("/later"), "{:?}", pc.site.asked());
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
 fn live_popup_in_a_private_page_is_private() {
     reset();
     let pc = Pc::new();

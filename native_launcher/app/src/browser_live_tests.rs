@@ -604,6 +604,30 @@ fn live_agent_tools_still_work() {
     assert!(shot["reply"]["data"].as_str().is_some_and(|png| png.len() > 1000), "{shot}");
 }
 
+/// How bright the middle of the page is, 0 to 255.
+fn brightness(tab: &str) -> u8 {
+    let shot = devtools_on(tab, "Page.captureScreenshot", json!({"format": "png"}));
+    let file = base64::engine::general_purpose::STANDARD.decode(shot["reply"]["data"].as_str().unwrap()).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(file)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    pixels[info.line_size * (info.height as usize / 2) + info.line_size / 2]
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_page_without_a_background_is_white() {
+    let pc = Pc::new();
+    // Until Dec 24 2026 its black text was on Ducky's own dark shade.
+    pc.site.set("/bare", "", "<!doctype html><title>DONE bare</title><p>text");
+    pc.site.set("/night", "", "<!doctype html><meta name=color-scheme content=dark><title>DONE night</title><p>text");
+    assert_eq!(pc.page(TAB, "/bare", "keep"), "DONE bare");
+    let turns = |light: bool| wait_for(Duration::from_secs(10), || ((brightness(TAB) > 200) == light).then_some(())).is_some();
+    assert!(turns(true), "{}", brightness(TAB));
+    assert_eq!(pc.page(TAB, "/night", "keep"), "DONE night");
+    assert!(turns(false), "a page that is dark by itself stays dark: {}", brightness(TAB));
+}
+
 pub(super) fn refused_in(tab: &str) -> String {
     with(|p| p.get(tab).map(|x| x.refused.clone())).unwrap_or_default()
 }

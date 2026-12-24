@@ -18,7 +18,8 @@
 //!
 //! Privacy, always on: requests to ad and tracker hosts are stopped (never YouTube, Google
 //! sign-in or bot checks), by rules inside the browser for saved pages and by asking per request
-//! for private ones; Edge's own tracking prevention; tracking parameters (`utm_*`, `fbclid`...)
+//! for private ones; the boxes ads leave are hidden, and windows that are ads don't open; Edge's
+//! own tracking prevention; tracking parameters (`utm_*`, `fbclid`...)
 //! cut from page addresses, `Sec-GPC: 1` on every request, WebRTC kept off local IPs, SmartScreen
 //! on, autofill and password saving off. The Browser's shield button turns blocking off for one
 //! site: `browser_pane_command(_, "shield", {off: [hosts]})` sets those sites for every pane
@@ -47,8 +48,9 @@ use base64::Engine;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, CapturePreviewCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
+    take_pwstr, CapturePreviewCompletedHandler, ContentLoadingEventHandler, DOMContentLoadedEventHandler,
+    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, HistoryChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -115,6 +117,9 @@ use logins::clear_browsing_data;
 use shield::{clean_tracking, shield_hosts};
 
 const HOST_CLASS: PCWSTR = w!("DuckyBrowserPane");
+/// The shades behind a page ([`watch_backdrop`]).
+const DARK: u8 = 16;
+const WHITE: u8 = 255;
 /// A page whose renderer died is reloaded at most this often: one that dies on load must not spin.
 const RELOAD_GAP: Duration = Duration::from_secs(3);
 /// A dead browser's processes get this long to exit before the profile is opened again.
@@ -407,6 +412,10 @@ struct Pane {
     /// What the page waits for before it can start ("" when it doesn't).
     note: String,
     pending_url: String,
+    /// The address it goes to now, or went to last.
+    opening: String,
+    /// The address of the page whose window it is ("" for a tab of the person's own).
+    opened_by: String,
     cert_error: String,
     cert_error_status: String,
     /// CSS px in the page, and the page viewport when it was reported.
@@ -457,6 +466,8 @@ impl Pane {
             failed: String::new(),
             note: String::new(),
             pending_url: String::new(),
+            opening: String::new(),
+            opened_by: String::new(),
             cert_error: String::new(),
             cert_error_status: String::new(),
             css: [0.0; 4],
@@ -1417,6 +1428,41 @@ fn read_bool(get: impl FnOnce(*mut BOOL) -> windows::core::Result<()>) -> bool {
     get(&mut b).is_ok() && b.as_bool()
 }
 
+/// What shows where a page paints nothing: dark (`DARK`) or white (`WHITE`).
+unsafe fn set_backdrop(ctrl: &ICoreWebView2Controller, shade: u8) {
+    if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
+        let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: shade, G: shade, B: shade });
+    }
+}
+
+/// Dark while a page loads, so nothing flashes in Ducky's dark window; white once it is read, as in
+/// every browser: a page that names no background has black text.
+unsafe fn watch_backdrop(id: &str, gen: u64, webview: &ICoreWebView2) -> windows::core::Result<()> {
+    let mut token = Default::default();
+    let set = |shade: u8| {
+        let key = id.to_string();
+        move || {
+            let ctrl = with(|p| p.live(&key, gen).and_then(|x| x.controller.clone()));
+            if let Some(ctrl) = ctrl {
+                set_backdrop(&ctrl, shade);
+            }
+        }
+    };
+    let (dark, white) = (set(DARK), set(WHITE));
+    let loading = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+        dark();
+        Ok(())
+    }));
+    webview.add_ContentLoading(&loading, &mut token)?;
+    let read = DOMContentLoadedEventHandler::create(Box::new(move |page: Option<ICoreWebView2>, _| {
+        if page.is_some_and(|page| read_pwstr(|p| page.Source(p)) != "about:blank") {
+            white();
+        }
+        Ok(())
+    }));
+    webview.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(&read, &mut token)
+}
+
 /// Lock the page down and hook its events. None: it isn't the kind of page (saved or InPrivate)
 /// that was asked for: fail closed.
 unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::core::Result<Option<ICoreWebView2>> {
@@ -1428,9 +1474,8 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     if read_bool(|b| profile.IsInPrivateModeEnabled(b)) != private {
         return Ok(None);
     }
-    if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
-        let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 16, G: 16, B: 16 });
-    }
+    set_backdrop(ctrl, DARK);
+    watch_backdrop(id, gen, &webview)?;
     guard::lock_down(&webview)?;
     guard::watch(id, gen, &webview)?;
     shield::watch(id, gen, &webview, &profile)?;
@@ -1484,6 +1529,9 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             if !is_allowed_url(&uri, port) {
                 return a.SetCancel(true);
             }
+            if popup::became_an_ad(&key, gen, &uri) {
+                return a.SetCancel(true);
+            }
             if let Some(clean) = clean_tracking(&uri).filter(|_| !shield::cleans_itself(private)) {
                 // Loaded again without its tracking parameters (after this event returns).
                 a.SetCancel(true)?;
@@ -1495,6 +1543,7 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             }
             let hit = with(|s| {
                 s.live(&key, gen).map(|x| {
+                    x.opening = uri;
                     x.blocked = 0;
                     x.refused.clear();
                     x.failed.clear();

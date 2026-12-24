@@ -54,9 +54,9 @@ together with its LICENSE.txt. It is used to extract frames and audio from chat 
 Ad and tracker lists of the Browser
 -----------------------------------
 
-The Browser's blocking rules are made from these lists. Only entries that name a whole site
-are kept, merged with Ducky's own list and written as browser rules. The rules are therefore
-an adaptation, themselves available under CC BY-SA 3.0; you find them in
+What the Browser blocks and hides is made from these lists, merged with Ducky's own lists and
+written as rules and styles of the browser itself, without the lines those can't express. The
+files are therefore an adaptation, themselves available under CC BY-SA 3.0; you find them in
 %LOCALAPPDATA%\UEFN-Ducky\browser_shield. The rest of UEFN-Ducky is not affected.
 
 - EasyList and EasyPrivacy, (c) The EasyList authors, https://easylist.to/

@@ -100,10 +100,10 @@ lands under `%LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\`.
 - **AdAway default blocklist** — © Kicelo, Dominik Schuermann and contributors
   (https://github.com/AdAway/adaway.github.io/), **CC BY 3.0**
   (https://creativecommons.org/licenses/by/3.0/).
-- **Changed:** only the entries that name a whole site are kept, merged with Ducky's own list and
-  written as browser rules (`native_launcher/app/src/browser_shield/rules.json`). That file is an
-  adaptation and is itself available under CC BY-SA 3.0; the rest of Ducky is not affected.
-  Versions, dates and how it is made: `build/browser_shield/LICENSES.txt`.
+- **Changed:** merged with Ducky's own lists and written as rules and styles of the browser itself,
+  without the lines those can't express (the files in `native_launcher/app/src/browser_shield/`).
+  Those files are an adaptation and are themselves available under CC BY-SA 3.0; the rest of Ducky
+  is not affected. Versions, dates and how they are made: `build/browser_shield/LICENSES.txt`.
 
 ### Skill and tool search: potion-base-8M, NumPy, Hugging Face Tokenizers
 - **potion-base-8M** (MinishLab, https://huggingface.co/minishlab/potion-base-8M) — **License:** MIT.
