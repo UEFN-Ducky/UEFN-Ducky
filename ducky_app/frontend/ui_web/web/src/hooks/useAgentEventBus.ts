@@ -43,6 +43,8 @@ const PANEL_PUSH_TYPES = new Set<string>([
   "open_target",
   // The graphics card is full or has room again (frontend/busy_pc.py, utils/lightDraw).
   "pc_draw",
+  // The team seats waiting to start (hooks/seatQueue.ts).
+  "seat_queue",
 ]);
 
 type AgentEventListener = (event: AgentEvent) => void;
