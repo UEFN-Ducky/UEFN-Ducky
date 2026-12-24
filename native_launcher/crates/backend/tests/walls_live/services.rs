@@ -70,6 +70,7 @@ pub const CASES: &[(&str, &str)] = &[
     ("files_stacks_service_row_terminal_and_inspect", "S9.7"),
     ("cluster_k8s_clusters_page_actions", "S9.8"),
     ("cluster_k8s_survives_a_restart", "S9.8"),
+    ("cluster_k8s_a_close_stops_the_machines_and_opening_again_works", "S9.8"),
     ("cluster_k8s_walls_off_the_mac", "S9.8"),
 ];
 
@@ -766,6 +767,13 @@ impl Fixture {
         }
     }
 
+    /// Whether Ducky's machine answers Podman called as Ducky calls it. [`Fixture::podman`] has
+    /// no profile of Ducky's on Windows, so there it never reaches the machine, on or off.
+    fn vm_answers(&self) -> bool {
+        let data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
+        vm_podman(&data).run(&self.root, &["info", "--format", "{{.Host.OS}}"]).is_some_and(|run| run.ok())
+    }
+
     /// What the engine holds now, when a Podman can look.
     pub fn engine(&self) -> Option<Engine> {
         self.podman()?.state(&self.root)
@@ -862,19 +870,23 @@ pub struct Podman {
     in_vm: bool,
 }
 
-/// `podman` as the product calls it inside its Lima VM for the app data `data`
-/// (`vm::engine::podman`: `limactl shell <machine> podman` with `LIMA_HOME`), when Ducky's
-/// own `limactl` is there. None on Windows or before the VM was set up.
-fn lima_podman(data: &Path) -> Option<Podman> {
+/// `podman` as the product calls it for its machine of the app data `data`
+/// (`vm::engine::podman`).
+fn vm_podman(data: &Path) -> Podman {
     use backend::sandbox::vm::engine::{self, Os, Paths};
-    if cfg!(windows) {
-        return None;
-    }
     let paths = Paths { tools_root: data.join("tools").join("sandbox"), app_data: data.to_path_buf(), lima_home: backend::sandbox::vm::macos::lima_home() };
     let os = Os::current();
     let cmd = engine::podman(os, &paths, &engine::machine_for(os, &paths));
-    let found = cmd.program.is_file();
-    found.then_some(Podman { exe: cmd.program, first: cmd.first_args, env: cmd.env, in_vm: true })
+    Podman { exe: cmd.program, first: cmd.first_args, env: cmd.env, in_vm: true }
+}
+
+/// [`vm_podman`] inside the Lima VM (`limactl shell <machine> podman` with `LIMA_HOME`), when
+/// Ducky's own `limactl` is there. None on Windows or before the VM was set up.
+fn lima_podman(data: &Path) -> Option<Podman> {
+    if cfg!(windows) {
+        return None;
+    }
+    Some(vm_podman(data)).filter(|podman| podman.exe.is_file())
 }
 
 impl Podman {
@@ -1992,9 +2004,9 @@ fn cluster_k8s_a_close_stops_the_machines_and_opening_again_works() {
     };
     fx.restart_backend_as(&mut sb, true);
     use_both(&sb);
-    assert!(fx.podman().is_some(), "the VM answers while Ducky is open");
+    assert!(fx.vm_answers(), "the VM answers while Ducky is open");
     fx.backend.stop();
-    wait_until("the VM off after the close", Duration::from_secs(180), || fx.podman().is_none().then_some(()));
+    wait_until("the VM off after the close", Duration::from_secs(180), || (!fx.vm_answers()).then_some(()));
     // Opened again, used, closed, and opened again at once: more rounds by hand.
     let rounds = std::env::var("WALLS_LIVE_CLOSE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(1u32);
     fx.restart_backend_as(&mut sb, true);
