@@ -349,6 +349,9 @@ def test_a_report_of_this_pc_has_the_same_parts_and_reads_the_same_files(health,
 
     # Rust only: the sandbox VM's idle sources (Python has no sandbox VM), just before findings.
     assert set(ours.pop("sandbox_idle")) == {"sandbox_vm", "sampler_ticks", "engine_calls", "watchdog"}
+    # Rust only: the ended programs Windows still holds; elsewhere none are counted.
+    ended = ours["pc"].pop("ended_held")
+    assert ended >= 0 if sys.platform == "win32" else ended == 0
     assert list(ours) == list(theirs)
     for part in ("app", "pc", "storage", "ducky_total", "tool_fallbacks", "helpers", "other_ducky_processes", "uefn", "findings"):
         _same_shape(ours[part], theirs[part], part)
