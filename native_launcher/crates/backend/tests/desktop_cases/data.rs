@@ -51,12 +51,15 @@ pub const FILTERS: &[&str] = &["data::live::data_", "data::model::data_"];
 pub const MODEL_LIMIT: Duration = Duration::from_secs(30);
 /// One live case: brings stacks up in a fresh backend (an engine may set up on first use).
 /// On macOS the test VM has one CPU (GitHub's Mac runner): a stack up takes minutes there, and
-/// the attach case, six stack ups, ran past 45 minutes on its own.
-pub const LIVE_LIMIT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 90 * 60 } else { 45 * 60 });
+/// the attach case, six stack ups, ran past 45 minutes on its own. GitHub's slow Macs take three
+/// times as long as its quick ones (VM set-up 31 minutes, not 10; run 51404556368): the storage
+/// measurement (220 s on a quick one), a published port and the VM made again after its removal
+/// each outlasted the limit that fits a PC.
+pub const LIVE_LIMIT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 120 * 60 } else { 45 * 60 });
 const CALL: Duration = Duration::from_secs(120);
-const UP: Duration = Duration::from_secs(15 * 60);
-const READY: Duration = Duration::from_secs(180);
-const PREVIEW_WAIT: Duration = Duration::from_secs(5 * 60);
+const UP: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 45 * 60 } else { 15 * 60 });
+const READY: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 10 * 60 } else { 180 });
+const PREVIEW_WAIT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 15 * 60 } else { 5 * 60 });
 /// The retention case's line: the product has no backup prune in this version.
 pub const RETENTION_UNSUPPORTED: &str = "UNSUPPORTED: backup retention: the product keeps every backup (not in this version)";
 

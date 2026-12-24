@@ -275,11 +275,12 @@ jobs:
               # The 18 live data cases, one at a time (see Test sets), over three rows: in one row
               # they ran past 300 minutes (run 50707081723). Each filter is a name prefix, and the
               # workflow's test checks that every live data case starts with exactly one of them.
-              # 300 minutes: on a slow runner the build alone took 90 and two rows ended at 180
-              # with every case so far passing (run 51093156316).
-              ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 300),
-              ("vm-x64-data-b", "", "data::live::data_co data::live::data_e data::live::data_f data::live::data_i data::live::data_o", False, 300),
-              ("vm-x64-data-c", "", "data::live::data_p data::live::data_s data::live::data_u", False, 300),
+              # 350 minutes: on a slow runner the build alone took 90 and two rows ended at 180
+              # with every case so far passing (run 51093156316); another took 233 with its cases cut
+              # short by their own limits (run 51404556368), which are longer on a Mac since.
+              ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 350),
+              ("vm-x64-data-b", "", "data::live::data_co data::live::data_e data::live::data_f data::live::data_i data::live::data_o", False, 350),
+              ("vm-x64-data-c", "", "data::live::data_p data::live::data_s data::live::data_u", False, 350),
               ("vm-x64-images", "", "images_", False, 300),
               ("vm-x64-projects", "", "project_", False, 300),
               ("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 300),
