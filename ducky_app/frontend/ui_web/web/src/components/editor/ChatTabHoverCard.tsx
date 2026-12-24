@@ -28,6 +28,7 @@ import { stopLiveChat } from "../../voice/liveSpeakService";
 import { useIsLiveChat } from "../../voice/useLiveChatPresence";
 import { ElapsedTimer } from "../ElapsedTimer";
 import { WAITING_LABEL } from "../WaitingMarker";
+import { useQuickHelpers } from "../../hooks/quickHelpers";
 import { useChatWaiting } from "../../hooks/waitingChats";
 import { EditorTabHoverCardShell } from "./EditorTabHoverCardShell";
 
@@ -93,6 +94,7 @@ export function ChatTabHoverCard({
   const hideComposerMeta = Boolean(chat.parentConvId);
   const showModelMeta = !hideComposerMeta && Boolean(modeLabel || modelLabel);
   const live = useIsLiveChat(chat.id);
+  const helpers = (useQuickHelpers(chat.id)[0]?.helpers ?? []).filter((helper) => helper.state === "working").length;
 
   const enableAndWalk = () => {
     if (!autoOn) toggleAutoTranslateChat(chat.id, prefs, setPref);
@@ -163,6 +165,12 @@ export function ChatTabHoverCard({
               <span className="editor-tab-hover-card-folder-total-value">
                 {fmtCompactTokens(contextTokens)} tokens
               </span>
+            </div>
+          ) : null}
+          {helpers > 0 ? (
+            <div className="editor-tab-hover-card-folder-total">
+              <span>Quick helpers</span>
+              <span className="editor-tab-hover-card-folder-total-value">{helpers} working</span>
             </div>
           ) : null}
           {chat.filePath ? (

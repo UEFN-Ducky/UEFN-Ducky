@@ -15,6 +15,8 @@ interface ChatPlanPopupProps {
   onOpenFile?: OpenFileHandler;
   /** Shown at the top of the opened panel, above the steps (a member's Lead / Full plan links). */
   header?: ReactNode;
+  /** On the bar, before its buttons: the docked plan shows how many quick helpers work. */
+  extra?: ReactNode;
   /** Lets the sticky query wrapper raise its z-index without a :has() selector. */
   onOpenChange?: (open: boolean) => void;
 }
@@ -27,6 +29,7 @@ export const ChatPlanPopup = memo(function ChatPlanPopup({
   onStopTracking,
   onOpenFile,
   header,
+  extra,
   onOpenChange,
 }: ChatPlanPopupProps) {
   const [open, setOpen] = useState(false);
@@ -72,6 +75,7 @@ export const ChatPlanPopup = memo(function ChatPlanPopup({
           </span>
         </button>
         {allDone ? null : <PlanKeeperPill plan={plan} />}
+        {extra}
         {plan.team_plan ? (
           <button
             type="button"

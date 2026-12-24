@@ -140,6 +140,13 @@ impl Inbox {
         }
     }
 
+    /// Nothing carried this lease's messages: they wait for the next tool call again.
+    fn give_back(&mut self, conv: &str, lease_id: &str) {
+        for m in self.boxes.get_mut(conv.trim()).into_iter().flatten().filter(|m| m.lease == lease_id && !lease_id.is_empty()) {
+            m.lease.clear();
+        }
+    }
+
     /// The agent read a message handed to its own input (its `user_steered` event).
     pub fn arrived(&mut self, conv: &str, steer_id: &str) {
         if let Some(items) = self.boxes.get_mut(conv) {
@@ -162,6 +169,18 @@ fn inbox() -> std::sync::MutexGuard<'static, Inbox> {
 /// what it did not take, for the tool result.
 pub async fn hand_over(conv: &str) -> Value {
     hand_over_on(crate::plugins::pool().map(|pool| &pool.shared), conv).await
+}
+
+/// [`hand_over`] with no tool result to carry what the agent did not take: that waits on. For
+/// a chat whose agent waits for its quick helpers: no tool call of its own comes meanwhile,
+/// and a helper's result is no place for the person's words.
+pub async fn offer(conv: &str) {
+    offer_on(crate::plugins::pool().map(|pool| &pool.shared), conv).await;
+}
+
+async fn offer_on(host: Option<&std::sync::Arc<crate::plugins::sidecar::Sidecar>>, conv: &str) {
+    let lease = hand_over_on(host, conv).await;
+    inbox().give_back(conv, lease["lease_id"].as_str().unwrap_or_default());
 }
 
 async fn hand_over_on(host: Option<&std::sync::Arc<crate::plugins::sidecar::Sidecar>>, conv: &str) -> Value {
@@ -260,6 +279,23 @@ mod tests {
         // With no host the tool result carries it, as before.
         post("s4", "last");
         assert_eq!(hand_over_on(None, &conv).await["texts"], json!(["last"]));
+        inbox().end_run(&conv);
+    }
+
+    #[tokio::test]
+    async fn a_message_offered_past_the_helpers_is_sent_or_waits_on_at_once() {
+        use crate::plugins::sidecar::{tests::fake_host, Sidecar};
+        use std::sync::Arc;
+        let host = Sidecar::new(fake_host(Arc::default(), Arc::default(), Arc::default()), Arc::new(|_| {}));
+        host.start().unwrap();
+        let conv = format!("steer-offer-{}", crate::api::uuid4());
+        let post = |sid: &str, text: &str| assert!(inbox().post(&conv, sid, text, true, crate::store::now()));
+        post("s1", "stop that");
+        offer_on(Some(&host), &conv).await;
+        assert!(!inbox().has_queued(&conv, crate::store::now()), "the agent has it");
+        post("s2", "refuse");
+        offer_on(Some(&host), &conv).await;
+        assert_eq!(inbox().take(&conv, crate::store::now(), "L".into())["texts"], json!(["refuse"]), "the agent's next tool call has it, not 12 s later");
         inbox().end_run(&conv);
     }
 }

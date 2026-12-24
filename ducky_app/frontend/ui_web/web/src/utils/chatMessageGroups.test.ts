@@ -78,6 +78,13 @@ describe("coalesceActivityRows", () => {
     expect(rows[0].items.map((i) => i.id)).toEqual(["1", "2", "3", "4", "5"]);
   });
 
+  it("a quick helper stands on its own, never inside a tools list", () => {
+    const sent = tool("h", "Agent") as Extract<ChatRow, { kind: "tool" }>;
+    sent.intent.tool = { ...sent.intent.tool!, helper: { id: "h1", call_id: "h", task: "Look", state: "working" } };
+    const rows = coalesceActivityRows([tool("1"), tool("2"), sent, tool("3")]);
+    expect(shape(rows)).toEqual([["1", "2"], "h", ["3"]]);
+  });
+
   it("keeps any tool with fileEdit meta outside the accordion", () => {
     const editWithDiff: ChatRow = {
       kind: "tool",

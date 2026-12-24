@@ -22,6 +22,8 @@ _writers: dict[str, "StdinWriter"] = {}
 _stop_requesters: dict[str, Callable[[], object]] = {}
 # conv id -> the adapter's send_user_message(steer_id, text): a real user message mid-turn.
 _message_senders: dict[str, Callable[[str, str], object]] = {}
+# conv id -> the adapter's stop_helper(helper_id): end one of the turn's quick helpers.
+_helper_stoppers: dict[str, Callable[[str], object]] = {}
 
 STOP_GRACE_S = 15.0
 
@@ -217,6 +219,28 @@ def send_user_message(conv_id: str, steer_id: str, text: str) -> bool:
         return False
     try:
         return send(steer_id, text) is True
+    except Exception:
+        return False
+
+
+def set_helper_stopper(conv_id: str, stop: Callable[[str], object] | None) -> None:
+    """Register (or with None clear) the adapter's ``stop_helper`` for this chat's turn."""
+    with _procs_lock:
+        if stop is None:
+            _helper_stoppers.pop(conv_id, None)
+        else:
+            _helper_stoppers[conv_id] = stop
+
+
+def stop_helper(conv_id: str, helper_id: str) -> bool:
+    """End one quick helper of the chat's running turn; its agent and the other helpers go on. An
+    adapter offers helpers only to an app that has this."""
+    with _procs_lock:
+        stop = _helper_stoppers.get(conv_id)
+    if stop is None:
+        return False
+    try:
+        return stop(helper_id) is True
     except Exception:
         return False
 

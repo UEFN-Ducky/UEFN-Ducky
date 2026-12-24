@@ -12,11 +12,12 @@ const MENU_GAP = 6;
 /** Room the menu wants above the button before it opens below instead. */
 const ROOM_ABOVE = 220;
 
-type MenuPos = { left: number; top?: number; bottom?: number };
+export type MenuPos = { left: number; top?: number; bottom?: number };
 
-function menuPosition(trigger: HTMLElement): MenuPos {
+/** Above the button, or below it when there is no room; never past the window's edge. */
+export function menuPosition(trigger: HTMLElement, width = MENU_WIDTH): MenuPos {
   const rect = trigger.getBoundingClientRect();
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8));
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
   return rect.top >= ROOM_ABOVE
     ? { left, bottom: window.innerHeight - rect.top + MENU_GAP }
     : { left, top: rect.bottom + MENU_GAP };

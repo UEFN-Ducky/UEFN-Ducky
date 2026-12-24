@@ -53,6 +53,7 @@ function Pane() {
     contextUsage: { used_tokens: 0, context_limit: 1, input_tokens: 0, output_tokens: 0 },
     sessionFiles: [], contextPanelOpen: false, onToggleContextPanel: noop, onCloseContextPanel: noop,
     onContextChanged: noop, onOpenFile: noop, onOpenChat: noop, groupMemberCount: 0,
+    managedChatIds: new Set([chat.id]), chatNameOf: () => "", helpersOnPlan: false,
     agentRunning: true, noModelsAvailable: false, modelsUnavailable: false,
     hasContent: false, canQueue: false, canSend: false, onSend: noop, onStop: noop,
   }) as unknown as ChatComposerProps);

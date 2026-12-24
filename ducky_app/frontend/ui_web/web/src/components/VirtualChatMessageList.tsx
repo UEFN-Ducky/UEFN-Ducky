@@ -25,6 +25,7 @@ import { EditableUserMessage } from "./EditableUserMessage";
 import { AutomatedPromptMessage } from "./AutomatedPromptMessage";
 import { parseAutomatedPrompt } from "../utils/automatedPrompt";
 
+import { QuickHelperCard } from "./QuickHelpers";
 import { ToolExecutionCard } from "./ToolExecutionCard";
 
 import { AgentActivityGroup } from "./AgentActivityGroup";
@@ -315,7 +316,11 @@ const ChatRowView = memo(function ChatRowView({
   }
 
   let body: ReactNode;
-  if (row.kind === "tool") {
+  const helper = row.kind === "tool" ? row.result?.tool?.helper ?? row.intent.tool?.helper : undefined;
+  if (row.kind === "tool" && helper) {
+    const ended = Boolean(row.result) || row.intent.tool?.status === "cancelled";
+    body = <QuickHelperCard helper={helper} chatId={env.convId ?? ""} inChat ended={ended} onOpenFile={env.onOpenFile} />;
+  } else if (row.kind === "tool") {
     body = (
       <ToolExecutionCard
         intent={row.intent}

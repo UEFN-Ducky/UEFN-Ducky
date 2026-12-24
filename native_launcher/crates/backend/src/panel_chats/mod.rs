@@ -9,6 +9,7 @@ pub mod context_limit;
 pub mod conversations;
 pub mod errors;
 pub mod file_range;
+pub mod helpers;
 pub mod live_runs;
 pub mod permissions;
 pub mod profiles;
@@ -94,6 +95,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("run_held_messages", Method { run: |api, args| Box::pin(send::run_held_messages(api, args)), reach: Reach::Anyone }),
         ("held_for_model", Method { run: |api, args| Box::pin(send::held_for_model(api, args)), reach: Reach::Anyone }),
         ("rewind_to_message", Method { run: |api, args| Box::pin(send::rewind_to_message(api, args)), reach: Reach::Anyone }),
+        // A turn's quick helpers: who works, and Stop for one.
+        ("list_helpers", Method { run: |api, args| Box::pin(helpers::list_helpers(api, args)), reach: Reach::Anyone }),
+        ("stop_helper", Method { run: |api, args| Box::pin(helpers::stop_helper(api, args)), reach: Reach::Anyone }),
         // The line a team's seats wait in; the card's "Run at once" sets its cap with the team's edits.
         ("seat_queue_status", Method { run: |api, args| Box::pin(seat_queue::status_method(api, args)), reach: Reach::Anyone }),
     ])

@@ -784,6 +784,44 @@ describe("chatRunReducer — Send now into a running turn", () => {
   });
 });
 
+describe("chatRunReducer — a quick helper is one row that its events update", () => {
+  const told = (call: string, state: "working" | "done" | "stopped", steps = 0): RunAction => ev({
+    type: "helper", run_id: "r1",
+    helper: { id: `h-${call}`, call_id: call, task: `Look ${call}`, state, steps },
+    tool: { id: call, name: "Agent", arguments: { description: `Look ${call}` }, status: state === "working" ? "pending" : state === "done" ? "success" : "cancelled" },
+  });
+  const rows = (s: RunState) => s.messages.map((m) => `${m.role}:${m.tool?.id ?? m.text}`);
+
+  it("two side by side keep their own rows, and each ends with a result as a saved call has", () => {
+    let s = run(
+      initialRunState,
+      { type: "send", text: "where?" },
+      { type: "sendAccepted", runId: "r1" },
+      ev({ type: "text_delta", text: "Looking." }),
+      told("c1", "working"),
+      told("c2", "working"),
+      told("c1", "working", 3),
+    );
+    expect(rows(s)).toEqual(["user:where?", "assistant:Looking.", "tool:c1", "tool:c2"]);
+    expect([s.messages[2].tool?.helper?.steps, s.messages[3].tool?.helper?.steps]).toEqual([3, 0]);
+    // The second ends first; an event told twice adds nothing.
+    s = run(s, told("c2", "done", 2), told("c2", "done", 2), told("c1", "stopped", 4), ev({ type: "text_delta", text: "There." }));
+    expect(rows(s)).toEqual(["user:where?", "assistant:Looking.", "tool:c1", "error:c1", "tool:c2", "success:c2"]);
+    expect(s.messages.map((m) => m.tool?.helper?.state).filter(Boolean)).toEqual(["stopped", "stopped", "done", "done"]);
+    expect([s.status, s.stream]).toEqual(["running", "There."]);
+  });
+
+  it("a chat opened mid-turn goes on with the saved row", () => {
+    const saved: ChatMessage[] = [
+      { id: 0, role: "user", text: "where?" },
+      { id: 1, role: "tool", text: "", tool: { id: "c1", name: "Agent", arguments: {}, status: "pending", helper: { id: "h-c1", call_id: "c1", task: "Look c1", state: "working", steps: 1 } } },
+    ];
+    const s = run(initialRunState, { type: "loaded", rows: saved }, told("c1", "working", 5), told("c1", "done", 6));
+    expect(rows(s)).toEqual(["user:where?", "tool:c1", "success:c1"]);
+    expect(s.messages[1].tool?.helper?.steps).toBe(6);
+  });
+});
+
 describe("chatRunReducer — a turn that ended takes its saved copy", () => {
   const saved: ChatMessage[] = [
     { id: 0, role: "user", text: "hi" },

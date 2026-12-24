@@ -67,6 +67,17 @@ def _register_messages(adapter: Any, conv_id: str) -> None:
     proc_exec.set_message_sender(conv_id, lambda steer_id, text: send(conv_id, steer_id, text))
 
 
+def _register_helpers(adapter: Any, conv_id: str) -> None:
+    """The person can end one quick helper of an adapter that has them
+    (``stop_helper(conv_id, helper_id)``, plugin-owned); its ``helper`` events tell each one's steps."""
+    stop = getattr(adapter, "stop_helper", None)
+    if not callable(stop):
+        return
+    from backend.agent.coding_agents import proc_exec
+
+    proc_exec.set_helper_stopper(conv_id, lambda helper_id: stop(conv_id, helper_id))
+
+
 def permission_note(conv_id: str) -> str:
     """A line before this turn's message when the person turned on Allow everything for the
     chat: a team lead that didn't know kept asking them to approve commands already allowed."""
@@ -628,6 +639,20 @@ class _TurnCheckpoint:
             self.blocks.append({"type": "user", "text": text, "after": str(after or "")})
             # Saved at once, here: rare, and the Rust twin (cli/runner/checkpoint.rs) does the same.
             self.flush(force=True)
+        elif t == "helper" and isinstance(ev.get("helper"), dict) and isinstance(ev.get("tool"), dict):
+            # A quick helper started, made a step or ended: one call of the turn, which carries it.
+            tool = ev["tool"]
+            call_id, status = str(tool.get("id") or ""), str(tool.get("status") or "pending")
+            block = next((b for b in self.blocks if b.get("type") == "tool_call" and b.get("id") == call_id), None)
+            if block is None:
+                block = {"type": "tool_call", "id": call_id, "name": str(tool.get("name") or "tool"),
+                         "arguments": tool.get("arguments") if isinstance(tool.get("arguments"), dict) else {}}
+                self.blocks.append(block)
+            block["status"] = status
+            block["duration_ms"] = int(tool.get("durationMs") or 0)
+            block["result"] = {"ok": status == "success", "data": str(tool.get("result") or ""), "hint": ""}
+            block["helper"] = ev["helper"]
+            self._flush_soon()
         elif t in ("text_delta", "text") and text:
             if self.blocks and self.blocks[-1].get("type") == "text":
                 self.blocks[-1]["text"] = (self.blocks[-1].get("text") or "") + text
@@ -1229,6 +1254,7 @@ def _run_coding_agent_message(
 
         _register_stop(adapter, conv.id, rid, push)
         _register_messages(adapter, conv.id)
+        _register_helpers(adapter, conv.id)
 
         result = launch_with_ready_tools(adapter,
             prompt=prompt_text,
@@ -1285,6 +1311,7 @@ def _run_coding_agent_message(
 
         proc_exec.set_stop_requester(conv.id, None)
         proc_exec.set_message_sender(conv.id, None)
+        proc_exec.set_helper_stopper(conv.id, None)
         ckpt.close()
         steer.end_run(conv.id)
         if file_changes is not None:

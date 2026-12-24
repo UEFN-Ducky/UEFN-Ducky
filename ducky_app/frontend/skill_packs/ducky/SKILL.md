@@ -91,9 +91,17 @@ If UEFN was already open with an old in-memory listener, call `reload_listener` 
 
 User skill edits that **bump the pack version above** the bundled version are kept.
 
+## Quick helpers
+
+A Claude Code chat can send a `quick-helper` (its `Agent` tool): a small agent that only reads and
+answers in a few lines, so what it read stays out of the chat. For a question that means searching
+many files or pages, at most three at once; never for edits, commands, builds or UEFN. The person
+sees each one in the chat and the sidebar and can stop it. When and how, with examples:
+`skill_read_subskill("ducky", "quick_helpers")`.
+
 ## Other duckies, lanes and messages
 
-Delegating, group swarms (no separate subagents), write lanes, changesets and
+Delegating, group swarms, write lanes, changesets and
 agent-to-agent messages: load `skill_read_subskill("ducky", "groups_and_lanes")`.
 In short: reuse a seated member (`ducky_group_members` → `ducky_send_chat_message`)
 before adding one (`ducky_spawn_chat(…, group_id=…)`), recycle a bloated member with

@@ -50,6 +50,7 @@ function Composer({ onSend, attachmentState }: {
     ...attachmentState,
     sessionFiles: [], contextPanelOpen: false, onToggleContextPanel: noop, onCloseContextPanel: noop,
     onContextChanged: noop, onOpenFile: noop, onOpenChat: noop, groupMemberCount: 0,
+    managedChatIds: new Set([chat.id]), chatNameOf: () => "", helpersOnPlan: false,
     agentRunning: false, noModelsAvailable: false, modelsUnavailable: false, streamBuffer: "",
     hasContent: true, canQueue: false, canSend: true, onSend, onStop: noop,
   } as unknown as ChatComposerProps;

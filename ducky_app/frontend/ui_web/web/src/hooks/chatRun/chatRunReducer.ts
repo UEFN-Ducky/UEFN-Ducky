@@ -419,7 +419,7 @@ function startTurn(state: RunState, messages: ChatMessage[]): RunState {
 }
 
 /** Events that put a turn's live rows or text on screen. */
-const LIVE_EVENTS = new Set(["text_delta", "thinking", "tool", "tool_done", "user_steered", "assistant_done", "error"]);
+const LIVE_EVENTS = new Set(["text_delta", "thinking", "tool", "tool_done", "helper", "user_steered", "assistant_done", "error"]);
 
 function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
   // A new run of this chat after a Stop: lift the latch and follow it.
@@ -569,6 +569,23 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
         idSeq: seq + 1,
         hasNewBelow: markNewBelow(state),
       });
+    }
+
+    case "helper": {
+      // A quick helper started, made a step or ended: its call's row, which its later events
+      // update; its result's row once it ended, as a saved call has.
+      const { tool: call, helper } = event;
+      if (!call?.id || !helper) return state;
+      const isCall = (m: ChatMessage) => m.role === "tool" && m.tool?.id === call.id;
+      const base = state.messages.some(isCall) ? state : applyAgentEvent(state, { ...event, type: "tool", text: "", tool: { ...call, status: "pending" } });
+      const messages = base.messages.map((m) => (isCall(m) ? { ...m, tool: { ...m.tool!, helper } } : m));
+      const ended = helper.state !== "working" && !messages.some((m) => toolKey(m) === `done:${call.id}`);
+      if (ended) {
+        messages.splice(messages.findIndex(isCall) + 1, 0, {
+          id: optId(base.idSeq), role: call.status === "success" ? "success" : "error", text: "", tool: { ...call, helper },
+        });
+      }
+      return reset(base, { status: "running", messages, idSeq: base.idSeq + (ended ? 1 : 0), hasNewBelow: markNewBelow(base) });
     }
 
     case "file_guard": {

@@ -10,8 +10,8 @@ metadata:
 # Groups, lanes and messages
 
 Each ducky is a saved profile (skills, tools, model, personality) with a
-`when_to_use` hint. Other duckies work for you as **members of a group swarm**;
-there are no separate subagents.
+`when_to_use` hint. Other duckies work for you as **members of a group swarm**. To only
+look something up, a Claude Code chat has something smaller: `skill_read_subskill("ducky", "quick_helpers")`.
 
 ## Make a swarm
 

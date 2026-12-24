@@ -42,6 +42,18 @@ export function chatIdsInFolder(
   return ids;
 }
 
+/** The name of one of a group's chats ([`chatIdsInFolder`]). */
+export function chatNameInFolder(
+  folder: { chats: { id: string; name?: string }[]; children: unknown[] },
+  childrenByParent: Map<string, { id: string; name?: string }[]>,
+  id: string,
+): string {
+  const inside = (f: typeof folder): string =>
+    f.chats.find((c) => c.id === id)?.name || (f.children as (typeof folder)[]).map(inside).find(Boolean) || "";
+  const spawned = () => [...childrenByParent.values()].flat().find((c) => c.id === id)?.name || "";
+  return inside(folder) || spawned();
+}
+
 /** The terminals those chats own; the person's own (no chat) never show. */
 export function terminalsForChat(terminals: HeaderTerminalItem[], managedIds: Set<string>): HeaderTerminalItem[] {
   return terminals.filter((t) => Boolean(t.convId) && managedIds.has(t.convId!));

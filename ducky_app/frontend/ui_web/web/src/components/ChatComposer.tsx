@@ -51,6 +51,7 @@ import { SnipButton } from "./SnipButton";
 import { AttachMenuButton } from "./AttachMenuButton";
 import { ChatChangesButton, ChatChangesSlide } from "./ChatChangesDrawer";
 import { ChatTerminalsButton } from "../terminal/ChatTerminalsButton";
+import { QuickHelpersButton } from "./QuickHelpers";
 import { captureSnipFile } from "./snipCapture";
 import { ComposerDraft, composerCaret, composerSetCaret, enterInsertsNewline } from "./ComposerDraft";
 import { SlashCommandMenu } from "./SlashCommandMenu";
@@ -396,6 +397,9 @@ export interface ChatComposerProps {
   groupMemberCount: number;
   /** This chat and the chats it runs (members, spawned chats): whose terminals it lists. */
   managedChatIds: Set<string>;
+  chatNameOf: (chatId: string) => string;
+  /** The plan docked above the composer shows the quick helpers; without one, the composer does. */
+  helpersOnPlan: boolean;
   agentRunning: boolean;
   noModelsAvailable: boolean;
   modelsUnavailable: boolean;
@@ -470,6 +474,8 @@ export const ChatComposer = memo(function ChatComposer({
   onOpenChat,
   groupMemberCount,
   managedChatIds,
+  chatNameOf,
+  helpersOnPlan,
   agentRunning,
   noModelsAvailable,
   modelsUnavailable,
@@ -1102,6 +1108,7 @@ export const ChatComposer = memo(function ChatComposer({
                 <ChatChangesButton open={changesOpen} onClick={onToggleChanges} />
               ) : null}
               {composerBtnShown("terminals") ? <ChatTerminalsButton managedIds={managedChatIds} /> : null}
+              {helpersOnPlan ? null : <QuickHelpersButton chats={managedChatIds} nameOf={chatNameOf} />}
             </div>
 
             <div className="chat-pane-input-toolbar-right">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ChatPlan, PlanProgress } from "../types/panel";
 import { getApi } from "../hooks/usePanelApi";
 import { useAgentEventSubscription } from "../hooks/useAgentEventBus";
@@ -157,11 +157,13 @@ export interface ChatPlanCardProps {
   onOpenPlan: () => void;
   onStopTracking: () => void | Promise<void>;
   onOpenFile: (path: string, name: string, options?: { line?: number }) => void;
+  /** On the bar, before its buttons. */
+  extra?: ReactNode;
 }
 
 /** The chat's plan docked above the composer: open steps, or "Completed" once every step is
  * done. It leaves the dock only when the plan is gone (the X stops tracking it). */
-export function ChatPlanCard({ plan, progress, allDone, onOpenPlan, onStopTracking, onOpenFile }: ChatPlanCardProps) {
+export function ChatPlanCard({ plan, progress, allDone, onOpenPlan, onStopTracking, onOpenFile, extra }: ChatPlanCardProps) {
   if (plan == null) return null;
   return (
     <div className={`chat-pane-plan-dock${allDone ? " is-complete" : ""}`}>
@@ -173,6 +175,7 @@ export function ChatPlanCard({ plan, progress, allDone, onOpenPlan, onStopTracki
         onOpenPlan={onOpenPlan}
         onStopTracking={onStopTracking}
         onOpenFile={onOpenFile}
+        extra={extra}
       />
     </div>
   );

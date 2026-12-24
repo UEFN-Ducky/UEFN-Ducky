@@ -99,9 +99,14 @@ fn tool_rows(mut block: Value, id: i64, in_flight: bool, out: &mut Vec<Value>) -
     let args = Some(block["arguments"].take()).filter(truthy).unwrap_or_else(|| json!({}));
     let line = format!("⚙ {}({})", pystr(&name), preview(&args));
     let call_id = text(&block["id"]);
+    // A quick helper's own steps and answer ride on the call that sent it.
+    let helper = Some(block["helper"].take()).filter(Value::is_object);
     let card = |arguments: Value, status: &Value| {
         let mut card = json!({"id": call_id, "name": name, "status": status});
         card["arguments"] = arguments;
+        if let Some(helper) = &helper {
+            card["helper"] = helper.clone();
+        }
         card
     };
     let status = block.get("status").cloned().unwrap_or(json!("?"));

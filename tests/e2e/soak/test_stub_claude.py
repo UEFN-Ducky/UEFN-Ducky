@@ -228,7 +228,8 @@ def _fake_run_route(seen: list):
         def do_POST(self):  # noqa: N802 - http.server's name
             msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append({"method": msg.get("method"), "auth": self.headers.get("Authorization"),
-                         "session": self.headers.get("Mcp-Session-Id"), "path": self.path})
+                         "session": self.headers.get("Mcp-Session-Id"), "path": self.path,
+                         "helper": self.headers.get("X-Ducky-Helper"), "tool": (msg.get("params") or {}).get("name")})
             if msg.get("id") is None:
                 self.send_response(202)
                 self.send_header("Content-Length", "0")
@@ -237,7 +238,8 @@ def _fake_run_route(seen: list):
             method = msg["method"]
             if method == "tools/call":
                 name = msg["params"]["name"]
-                text = json.dumps({"ok": True, "session_id": "term-1"} if name == "ducky_terminal_open" else {"ok": True})
+                text = json.dumps({"ok": True, "session_id": "term-1"} if name == "ducky_terminal_open" else
+                                  {"behavior": "allow"} if name == "ducky_permission_prompt" else {"ok": True})
                 answer = {"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": text}], "isError": False}}
                 body = f": \n\nevent: message\ndata: {json.dumps(answer)}\n\n".encode()
                 self.send_response(200)
@@ -285,6 +287,57 @@ def test_a_turn_with_only_the_http_entry_calls_its_tools_over_http(world):
     assert [s["method"] for s in seen[:3]] == ["initialize", "notifications/initialized", "tools/list"]
     assert all(s["auth"] == "Bearer tok" and s["path"] == "/mcp/r-1" for s in seen)
     assert seen[0]["session"] is None and all(s["session"] == "sess-1" for s in seen[1:])
+
+
+def test_two_quick_helpers_one_stopped_and_a_message_that_does_not_wait_for_the_other(world):
+    if not hasattr(adapter, "quick_helper"):
+        pytest.skip("an anthropic plugin without quick helpers")
+    seen: list = []
+    server = _fake_run_route(seen)
+    entry = {"type": "http", "url": f"http://127.0.0.1:{server.server_address[1]}/mcp/r-1", "headers": {"Authorization": "Bearer tok"}}
+    world.config.write_text(json.dumps({"mcpServers": {"uefn": entry}}), encoding="utf-8")
+    argv = [*world.argv, "--replay-user-messages", "--agents", adapter.quick_helper.write_definition(str(world.config), "haiku")]
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                            env={**world.env, "STUB_SCENARIO": "helpers", "STUB_TURN_S": "60"})
+
+    class Stdin:
+        def write_line(self, line: str) -> bool:
+            proc.stdin.write(line.rstrip("\n") + "\n")
+            proc.stdin.flush()
+            return True
+
+        def close(self) -> None:
+            proc.stdin.close()
+
+    events: list[dict] = []
+    state = adapter._StreamState("conv-stub", "run-1", events.append, require_ducky=True)
+    state.takes_messages = True
+    state.attach_stdin(Stdin())
+    told = lambda: {e["helper"]["task"]: e["helper"] for e in events if e["type"] == "helper"}  # noqa: E731
+    stopped = asked = False
+    try:
+        state.stdin_writer.write_line(_user_line("Look both up"))
+        for line in proc.stdout:  # ends with the CLI: the adapter closes its stdin after the last answer
+            state.on_line(line)
+            now = told()
+            if not stopped and len(now) == 2 and all(h["steps"] for h in now.values()):
+                stopped = state.stop_helpers(now["Read the old plan"]["id"])
+            elif stopped and not asked and now["Read the old plan"]["state"] == "stopped":
+                asked = state.send_user_message("s1", "and the harbour?")
+        assert proc.wait(timeout=15) == 0
+    finally:
+        proc.kill()
+        proc.communicate(timeout=10)  # reaps it and closes its pipes
+        server.shutdown()
+        server.server_close()
+    ends = [(e["helper"]["task"], e["helper"]["state"]) if e["type"] == "helper" else e["text"] for e in events
+            if e["type"] == "user_steered" or e["type"] == "helper" and e["helper"]["state"] != "working"]
+    assert ends == [("Read the old plan", "stopped"), "and the harbour?", ("Look through the notes", "done")]
+    assert told()["Look through the notes"]["answer"] == "Look through the notes: nothing new."
+    assert not state.is_error and state.final_text == "Done." and [b["type"] for b in state.finalize_blocks()].count("tool_call") == 2
+    # Every read of a helper came over a connection of its own, marked as a helper's.
+    assert {(s["tool"], s["helper"]) for s in seen if s["tool"]} == {("ducky_permission_prompt", None), ("workspace_read_file", "1")}
+    assert [s["helper"] for s in seen if s["method"] == "initialize"] == [None, "1", "1"]
 
 
 def test_plain_text_stdin(world):

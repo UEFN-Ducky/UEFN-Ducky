@@ -16,6 +16,7 @@ from backend.store.repos import chats
 APP = Path(__file__).resolve().parents[2]
 REPLY = "hello from the fake CLI"
 LISTEN = "wait for what I write next"  # the fake CLI works until the person writes again
+SEND = "look both up"  # the fake CLI sends two quick helpers, and waits for one until the person writes
 
 PLUGIN = {
     "id": "fake-cli",
@@ -35,6 +36,7 @@ from types import SimpleNamespace
 from backend.agent.coding_agents.base import CodingAgentLaunchResult
 
 WROTE = queue.Queue()
+STOPPED = queue.Queue()
 
 
 class Adapter:
@@ -48,7 +50,31 @@ class Adapter:
         WROTE.put((steer_id, text))
         return True
 
+    def stop_helper(self, conv_id, helper_id):
+        STOPPED.put(helper_id)
+        return True
+
+    def with_helpers(self, push):
+        blocks = {{}}
+
+        def tell(hid, state, status, answer=""):
+            helper = {{"id": hid, "call_id": "c-" + hid, "task": "Look up " + hid, "state": state, "answer": answer}}
+            call = {{"id": "c-" + hid, "name": "Agent", "arguments": {{}}, "status": status}}
+            push({{"type": "helper", "helper": helper, "tool": {{**call, "result": answer}}}})
+            result = {{"ok": status == "success", "data": answer, "hint": ""}}
+            blocks[hid] = {{"type": "tool_call", **call, "result": result, "helper": helper}}
+
+        tell("h1", "working", "pending")
+        tell("h2", "working", "pending")
+        tell(STOPPED.get(timeout=60), "stopped", "cancelled")
+        steer_id, text = WROTE.get(timeout=60)
+        push({{"type": "user_steered", "steer_id": steer_id, "text": text}})
+        tell("h1", "done", "success", "by the harbour")
+        return CodingAgentLaunchResult(ok=True, effective_mode="agent", reply_text="heard: " + text, blocks=list(blocks.values()))
+
     def launch(self, *, prompt, push, **_kw):
+        if {SEND!r} in prompt:
+            return self.with_helpers(push)
         if {LISTEN!r} not in prompt:
             return CodingAgentLaunchResult(ok=True, effective_mode="agent", reply_text={REPLY!r}, blocks=[])
         Path(os.environ["LOCALAPPDATA"], "listening").touch()
@@ -137,6 +163,26 @@ def test_a_message_sent_while_the_agent_works_is_the_persons_own_and_no_tool_res
     rows = chats.conv_get("mid", with_messages=True)["messages"]
     assert [m["role"] for m in rows] == ["user", "assistant"], rows
     assert [b["text"] for b in rows[-1]["blocks"] if b.get("type") == "user"] == [asked], rows[-1]
+
+
+def test_an_agents_quick_helpers_show_while_they_work_and_one_can_be_stopped(app_env, rust_store) -> None:
+    def states() -> list[str]:
+        return [helper["state"] for helper in rust_store.call("list_helpers")[1]["result"].get("qh", [])]
+
+    _claude_chat("qh")
+    assert states() == []
+    assert rust_store.call("send_message", "qh", SEND, "agent", "claude-opus-5-5")[0] == 200
+    _wait(lambda: states() == ["working", "working"], 90, "both helpers")
+    assert rust_store.call("stop_helper", "qh", "h2")[1]["result"] == {"ok": True}
+    _wait(lambda: states() == ["working", "stopped"], 30, "the one to stop")
+    # The agent waits for the other one, so no tool call of its own can bring it the message.
+    asked = "and where is the ship?"
+    assert rust_store.call("send_message", "qh", asked, "agent", "claude-opus-5-5")[1]["result"].get("queued")
+    assert rust_store.call("wait_for_agent_idle", "qh", 60)[1]["result"] is True
+    assert states() == [] and _replies("qh") == [f"heard: {asked}"]
+    blocks = chats.conv_get("qh", with_messages=True)["messages"][-1]["blocks"]
+    kept = [(b["helper"]["id"], b["helper"]["state"], b["helper"]["answer"]) for b in blocks if b["type"] == "tool_call"]
+    assert kept == [("h1", "done", "by the harbour"), ("h2", "stopped", "")] and [b["text"] for b in blocks if b["type"] == "user"] == [asked], blocks
 
 
 def test_mail_wakes_an_idle_agent_and_its_sender_hears_back(app_env, rust_store) -> None:

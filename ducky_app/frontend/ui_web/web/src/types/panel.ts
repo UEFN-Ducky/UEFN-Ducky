@@ -1017,6 +1017,36 @@ export interface ToolCallData {
   fileEdit?: FileEditData;
   /** Every changed file, grouped under the tool that changed it. */
   fileEdits?: FileEditData[];
+  /** The quick helper this call sent. */
+  helper?: QuickHelperDto;
+}
+
+export interface QuickHelperStep {
+  tool: string;
+  arguments?: Record<string, unknown>;
+}
+
+/** A quick helper: a small agent a Claude Code turn sent to look something up. */
+export interface QuickHelperDto {
+  id: string;
+  /** The agent's call that sent it. */
+  call_id: string;
+  task: string;
+  /** The whole question. */
+  prompt?: string;
+  model?: string;
+  /** partial: it reached its step limit and answered with what it had. */
+  state: "working" | "done" | "partial" | "stopped" | "failed";
+  /** What it does now, and its last steps. */
+  now?: QuickHelperStep | null;
+  trail?: QuickHelperStep[];
+  steps?: number;
+  tokens?: number;
+  /** Epoch seconds. */
+  started?: number;
+  /** How long it took, once it ended. */
+  seconds?: number;
+  answer?: string;
 }
 
 export interface FileEditData {
@@ -2487,6 +2517,8 @@ export interface AgentEvent {
     | "model_adopted"
     | "provider_not_connected"
     | "user_steered"
+    /** A quick helper of the turn started, made a step or ended (`helper`, on its call `tool`). */
+    | "helper"
     /** Which AI the chat's turn runs on (coding_agent, model, provider): hooks/turnAi. */
     | "turn_ai"
     | "run_expect"
@@ -2560,6 +2592,7 @@ export interface AgentEvent {
   step?: number;
   calls?: TokenUsageCall[];
   tool?: ToolCallData;
+  helper?: QuickHelperDto;
   editor_batch?: { actions: unknown[]; conv_id?: string };
   path?: string;
   /** file_guard: "lane_denied" | "shadow_violation" | "conflict" | "policy_denied". */
@@ -4866,6 +4899,10 @@ export interface PanelApi {
   /** coding_agent, model: the AI the message was written for. other_ai: the turn runs on
    *  another one, so it was not offered and runs as the next turn. */
   steer_message?(conv_id: string, steer_id: string, text: string, coding_agent?: string, model?: string): Promise<{ ok?: boolean; delivered?: boolean; other_ai?: boolean }>;
+  /** The quick helpers of every turn that runs now, by chat. */
+  list_helpers?(): Promise<Record<string, QuickHelperDto[]>>;
+  /** End one: its agent hears it and goes on. ok false: it had ended already. */
+  stop_helper?(conv_id: string, helper_id: string): Promise<{ ok?: boolean }>;
   /** Wait until the agent thread for this chat is gone (e.g. after Stop). */
   wait_for_agent_idle?(conv_id: string, timeout?: number): Promise<boolean>;
   report_ui_perf(entries: Array<Record<string, unknown>>): Promise<boolean>;

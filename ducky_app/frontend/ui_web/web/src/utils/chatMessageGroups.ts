@@ -68,10 +68,10 @@ function toolHasFileEdit(row: Extract<ChatRow, { kind: "tool" }>): boolean {
   return effectiveFileEdits(row.result?.tool, row.intent.tool).length > 0;
 }
 
-/** Tools + thinking coalesce into the accordion; writes/diffs/ask stay standalone. */
+/** Tools + thinking coalesce into the accordion; writes/diffs/ask and quick helpers stay standalone. */
 function isGroupableRow(row: ChatRow): boolean {
   if (isThinkingOnlyBubble(row)) return true;
-  if (row.kind !== "tool") return false;
+  if (row.kind !== "tool" || row.intent.tool?.helper) return false;
   if (toolHasFileEdit(row)) return false;
   const tool = toolFromRow(row);
   return !isStandaloneToolCard(tool.name, tool.arguments);

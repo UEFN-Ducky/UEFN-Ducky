@@ -12,7 +12,7 @@ Claude Code does, so Ducky does all the work it does for a real agent. No model 
 
 Env:
   STUB_SANDBOX=1        required; the stub refuses to run without it
-  STUB_SCENARIO         swarm (default) | interrupt
+  STUB_SCENARIO         swarm (default) | interrupt | helpers
   STUB_TURN_S           turn length in seconds (default 600)
   STUB_GAP_S            "min-max" seconds between steps (default "3-8")
   STUB_TOKENS_PER_S     streaming speed (default 50); a step streams ~200 tokens
@@ -49,11 +49,13 @@ _VALUE_FLAGS = frozenset({
     "--disallowedTools", "--disallowed-tools", "--permission-mode", "--permission-prompt-tool", "--resume",
     "--model", "--append-system-prompt-file", "--append-system-prompt", "--system-prompt", "--add-dir",
     "--setting-sources", "--session-id", "--fallback-model", "--max-turns", "--settings", "--thinking-display",
+    "--agents",
 })
 _WORDS = ("the plan step reads the file then checks its tests and writes the change "
           "before the next tool call lands in the fixture repo while the swarm keeps working").split()
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _MSG_RE = re.compile(r"SOAKMSG-\d+")
+_LOG_LOCK = threading.Lock()  # helpers log beside the turn
 
 
 def log_event(kind: str, **fields: Any) -> None:
@@ -62,7 +64,7 @@ def log_event(kind: str, **fields: Any) -> None:
     if not path:
         return
     try:
-        with open(path, "a", encoding="utf-8") as fh:
+        with _LOG_LOCK, open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"t": time.time(), "pid": os.getpid(), "kind": kind, **fields}) + "\n")
     except OSError:
         pass
@@ -225,6 +227,70 @@ class Mcp:
             pass
 
 
+class Helper(threading.Thread):
+    """One quick helper of the ``--agents`` file, with the lines Claude Code 2.1.357 prints for it:
+    ``system`` lines for its start, steps and end, its messages under its call's id. It reads over
+    a connection of its own until the person wrote, the turn is over or it is stopped."""
+
+    def __init__(self, turn: Turn, task: str, deadline: float) -> None:
+        super().__init__(name="stub-helper", daemon=True)
+        self.turn, self.task, self.deadline = turn, task, deadline
+        self.input = {"description": task, "prompt": f"{task}, please", "subagent_type": "quick-helper"}
+        self.call_id = f"toolu_stub_{uuid.uuid4().hex[:20]}"
+        self.task_id = uuid.uuid4().hex[:16]
+        self.began, self.steps, self.answer = time.monotonic(), 0, ""
+        self.stopped = threading.Event()
+        self.behind = threading.Event()  # in the background: the agent goes on without it
+        self.over = threading.Event()
+
+    def tell(self, subtype: str, **fields: Any) -> None:
+        self.turn.out.line({"type": "system", "subtype": subtype, "task_id": self.task_id, "tool_use_id": self.call_id,
+                            **fields, "session_id": self.turn.session_id})
+
+    def says(self, kind: str, content: list[dict[str, Any]], **message: Any) -> None:
+        self.turn.out.line({"type": kind, "parent_tool_use_id": self.call_id, "session_id": self.turn.session_id,
+                            "message": {"role": kind, "content": content, **message}})
+
+    def run(self) -> None:
+        self.tell("task_started", description=self.task, prompt=self.input["prompt"], subagent_type="quick-helper",
+                  is_backgrounded=False, task_type="local_agent")
+        try:
+            self.read()
+            status, self.answer = "completed", f"{self.task}: nothing new."
+        except Exception as exc:  # noqa: BLE001 - the helper fails, the agent goes on
+            status, self.answer = "failed", str(exc)
+        if self.stopped.is_set():
+            status, self.answer = "stopped", self.task
+        self.tell("task_notification", status=status, summary=self.answer, usage=self.usage())
+        self.over.set()
+
+    def read(self) -> None:
+        definition = json.loads(Path(self.turn.opts["agents"]).read_text(encoding="utf-8"))["quick-helper"]
+        ((name, server),) = definition["mcpServers"][0].items()
+        mcp = connect(server)
+        self.turn.log("helper_start", task=self.task, tools=sorted(mcp.start()))
+        left = 2
+        while left and time.monotonic() < self.deadline and not self.stopped.is_set():
+            left -= bool(self.turn.steers)  # two more steps once the person's message was read
+            arguments = {"path": str(random.choice(self.turn.fixture_files())), "end_line": 20}
+            step = {"type": "tool_use", "id": f"toolu_stub_{uuid.uuid4().hex[:20]}",
+                    "name": f"mcp__{name}__workspace_read_file", "input": arguments}
+            self.says("assistant", [step], model="claude-haiku-5-5")
+            got = mcp.request("tools/call", {"name": "workspace_read_file", "arguments": arguments})
+            content = got.get("content") or []
+            self.turn.log("helper_tool", task=self.task, failed=bool(got.get("isError")),
+                          reply="\n".join(str(b.get("text") or "") for b in content)[:400])
+            self.says("user", [{"type": "tool_result", "tool_use_id": step["id"], "content": content}])
+            self.steps += 1
+            self.tell("task_progress", usage=self.usage())
+            self.stopped.wait(0.3)
+        mcp.close()
+
+    def usage(self) -> dict[str, int]:
+        return {"total_tokens": 9000 + 700 * self.steps, "tool_uses": self.steps,
+                "duration_ms": int((time.monotonic() - self.began) * 1000)}
+
+
 class Turn:
     def __init__(self, opts: dict[str, Any], out: Out) -> None:
         self.opts = opts
@@ -242,6 +308,7 @@ class Turn:
         self.repo = Path(os.environ.get("STUB_FIXTURE_REPO") or os.getcwd())
         self.terminal_session = ""
         self.mcp: Mcp | HttpMcp | None = None
+        self.helpers: list[Helper] = []
         # The CLI's own env has the chat (`launch_env`), so an http entry (no env) loses nothing.
         self.conv = os.environ.get("DUCKY_CONV_ID") or ""
 
@@ -268,9 +335,15 @@ class Turn:
                 request = msg.get("request") or {}
                 self.out.line({"type": "control_response", "response": {
                     "subtype": "success", "request_id": msg.get("request_id"), "response": {}}})
-                if request.get("subtype") == "interrupt":
+                subtype = request.get("subtype")
+                if subtype == "interrupt":
                     self.interrupted.set()
                     break
+                for helper in self.helpers:
+                    if subtype == "stop_task" and request.get("task_id") == helper.task_id:
+                        helper.stopped.set()
+                    elif subtype == "background_tasks" and not helper.over.is_set():
+                        helper.behind.set()
             elif msg.get("type") == "user":
                 self.prompts.put(msg)
         self.stdin_closed.set()
@@ -391,9 +464,7 @@ class Turn:
         else:
             content = [b for b in result.get("content") or [] if isinstance(b, dict)] or [{"type": "text", "text": ""}]
             failed = bool(result.get("isError"))
-        self.out.line({"type": "user", "session_id": self.session_id, "parent_tool_use_id": None, "message": {
-            "role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": content,
-                                         "is_error": failed}]}})
+        self.tool_result(tool_id, content, failed)
         text = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
         # seconds: how long Ducky took to answer (the harness reads terminal waits from it).
         # Terminal replies are kept short in the log, so a slow or early answer can be read.
@@ -407,6 +478,11 @@ class Turn:
             path = "steer"
         self.saw_messages(text, path)
         return text
+
+    def tool_result(self, tool_id: str, content: Any, failed: bool) -> None:
+        self.out.line({"type": "user", "session_id": self.session_id, "parent_tool_use_id": None, "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": content,
+                                         "is_error": failed}]}})
 
     # ── scenarios ──────────────────────────────────────────────────────
 
@@ -496,6 +572,36 @@ class Turn:
         if not self.interrupted.is_set():
             self.stream_text("Committed the stub change.")
 
+    def helpers_scenario(self, deadline: float) -> None:
+        """The agent sends two quick helpers in one message and waits for both. As Claude Code does,
+        it asks the app before each start, and reads the person's message only once the helpers
+        went on in the background (``background_tasks``, which the plugin asks for)."""
+        assert self.mcp is not None
+        self.stream_text(self.step_text())
+        self.helpers = [Helper(self, task, deadline) for task in ("Look through the notes", "Read the old plan")]
+        self.assistant([{"type": "tool_use", "id": h.call_id, "name": "Agent", "input": h.input} for h in self.helpers])
+        waited = []
+        for helper in self.helpers:
+            asked = {"tool_name": "Agent", "input": helper.input, "tool_use_id": helper.call_id}
+            got = self.mcp.request("tools/call", {"name": "ducky_permission_prompt", "arguments": asked})
+            answer = json.loads(got["content"][0]["text"])
+            self.log("helper_asked", task=helper.task, answer=answer)
+            if answer.get("behavior") == "allow":
+                waited.append(helper)
+                helper.start()
+            else:
+                helper.over.set()
+                self.tool_result(helper.call_id, str(answer.get("message") or ""), True)
+        while waited and self.wait(0.05):
+            for helper in [h for h in waited if h.over.is_set() or h.behind.is_set()]:
+                waited.remove(helper)
+                if helper.behind.is_set():
+                    helper.tell("task_updated", patch={"is_backgrounded": True})
+                    self.tool_result(helper.call_id, "Async agent launched successfully.", False)
+                else:
+                    self.tool_result(helper.call_id, helper.answer, helper.stopped.is_set())
+        self.stream_text(self.step_text())
+
     # ── the turn ───────────────────────────────────────────────────────
 
     def run(self) -> int:
@@ -509,36 +615,52 @@ class Turn:
             tools = self.mcp.start()
         except Exception:  # noqa: BLE001 - reported the way Claude reports it: status failed
             status = "failed"
-        self.out.line({"type": "system", "subtype": "init", "session_id": self.session_id, "cwd": os.getcwd(),
-                       "model": self.model, "permissionMode": self.opts.get("permission_mode") or "default",
-                       "apiKeySource": "none", "claude_code_version": VERSION,
-                       "tools": [f"mcp__uefn__{t}" for t in tools],
-                       "mcp_servers": [{"name": "uefn", "status": status}]})
+        init = {"type": "system", "subtype": "init", "session_id": self.session_id, "cwd": os.getcwd(),
+                "model": self.model, "permissionMode": self.opts.get("permission_mode") or "default",
+                "apiKeySource": "none", "claude_code_version": VERSION,
+                "tools": [f"mcp__uefn__{t}" for t in tools],
+                "mcp_servers": [{"name": "uefn", "status": status}]}
+        self.out.line(init)
         self.conv = self.conv or str((server.get("env") or {}).get("DUCKY_CONV_ID") or "")
         prompt = self.first_prompt()
         self.log("turn_start", connected=status == "connected")
         self.saw_messages(prompt, "turn")
         if status == "connected":
             deadline = started + float(os.environ.get("STUB_TURN_S") or 600)
-            scenario = os.environ.get("STUB_SCENARIO") or "swarm"
-            (self.interrupt_scenario if scenario == "interrupt" else self.swarm)(deadline)
+            scenarios = {"interrupt": self.interrupt_scenario, "helpers": self.helpers_scenario}
+            scenarios.get(os.environ.get("STUB_SCENARIO") or "", self.swarm)(deadline)
         if not self.interrupted.is_set():
             self.stream_text(f"Done with: {' '.join(prompt.split()[:12])}")
+            self.assistant([{"type": "text", "text": "Done."}])
+        for helper in [h for h in self.helpers if h.behind.is_set()]:
+            # Answered, with a helper still at work in the background: Claude Code wakes the agent
+            # for another answer when it is done.
+            self.result(started, "success")
+            while not helper.over.wait(0.1) and not self.interrupted.is_set():
+                pass
+            if self.interrupted.is_set():
+                break
+            self.out.line(init)
+            self.stream_text(f"Heard back: {helper.answer}")
             self.assistant([{"type": "text", "text": "Done."}])
         if self.mcp is not None:
             self.mcp.close()
         interrupted = self.interrupted.is_set()
         self.log("turn_end", interrupted=interrupted, **self.counts)
+        self.result(started, "success" if status == "connected" and not interrupted else "error_during_execution")
+        return 0 if status == "connected" else 1
+
+    def result(self, started: float, subtype: str) -> None:
+        """The end of an answer; it counts that answer's own tokens."""
+        interrupted = self.interrupted.is_set()
         self.out.line({
-            "type": "result", "subtype": "error_during_execution" if interrupted else
-            ("success" if status == "connected" else "error_during_execution"),
-            "is_error": interrupted or status != "connected", "interrupted": interrupted,
+            "type": "result", "subtype": subtype, "is_error": subtype != "success", "interrupted": interrupted,
             "result": "Interrupted by user" if interrupted else "Done.", "session_id": self.session_id,
             "duration_ms": int((time.monotonic() - started) * 1000), "num_turns": self.n,
-            "total_cost_usd": 0, "usage": dict(self.usage), "stub_counts": dict(self.counts),
+            "total_cost_usd": 0, "usage": self.usage, "stub_counts": dict(self.counts),
             "modelUsage": {self.model: {"inputTokens": self.usage["input_tokens"],
                                         "outputTokens": self.usage["output_tokens"], "contextWindow": 200000}}})
-        return 0 if status == "connected" else 1
+        self.usage = dict.fromkeys(self.usage, 0)
 
 
 def sleep_command(seconds: float) -> str:

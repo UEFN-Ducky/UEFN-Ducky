@@ -30,6 +30,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   turn of a chat (Claude Code, Codex, ...): ``run_coding_agent_message``, its pushes as event lines
 - ``steer``: ``{"conv_id", "messages": [{"steer_id", "text"}]}`` -> ``{"sent": [steer_id]}``: the
   person's messages the chat's running agent took as user messages (``proc_exec.send_user_message``)
+- ``stop_helper``: ``{"conv_id", "helper_id"}`` -> ``{"stopped": bool}``: the person ended one quick
+  helper of the chat's running agent (``proc_exec.stop_helper``)
 - ``model_catalog``: ``{}`` -> ``{"catalog": {...}}``: the coding agents, gateways and their models
   this host knows (``crates/backend/src/agent/providers/models.rs`` ``Catalog``, plus ``billing``)
 - ``memory_report``: ``{"collect", "start_trace", "stop_trace", "top"}`` -> this host's
@@ -507,6 +509,12 @@ def _steer(req: dict[str, Any]) -> dict[str, list[str]]:
     return {"sent": sent}
 
 
+def _stop_helper(req: dict[str, Any]) -> dict[str, bool]:
+    from backend.agent.coding_agents.proc_exec import stop_helper
+
+    return {"stopped": stop_helper(str(req.get("conv_id") or ""), str(req.get("helper_id") or ""))}
+
+
 def _start_tool_server() -> None:
     """The Python tool server, served on a thread here (as an agent host does): Ducky-Backend's MCP
     passes every tool it doesn't run itself to it (``mcp/passthrough.rs``). A separate
@@ -614,6 +622,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "gateway_stream": _gateway_stream,
         "coding_agent_turn": _coding_agent_turn,
         "steer": _steer,
+        "stop_helper": _stop_helper,
         "model_catalog": _model_catalog,
         "memory_report": _memory_report,
         "team_sync_flush": _team_sync_flush,

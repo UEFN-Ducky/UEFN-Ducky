@@ -236,7 +236,16 @@ async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, att
     let sid = format!("send-{}", uuid4().replace('-', ""));
     STEER.lock().unwrap_or_else(|e| e.into_inner()).post(conv_id, &sid, text, true, now());
     QUEUED.lock().unwrap_or_else(|e| e.into_inner()).entry(conv_id.into()).or_default().push((sid, text.into()));
+    past_the_helpers(conv_id).await;
     "queued".into()
+}
+
+/// A chat's agent that waits for its quick helpers makes no tool call to take the person's
+/// message at: it gets it now, and the helpers go on in the background.
+async fn past_the_helpers(conv_id: &str) {
+    if super::helpers::working(conv_id) > 0 {
+        super::steer::offer(conv_id).await;
+    }
 }
 
 /// [`queue_person_send`] for a send. A turn that ended while the send was being queued left
@@ -440,6 +449,7 @@ async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, mut queue: Vec<
         }
     }
     STEER.lock().unwrap_or_else(|e| e.into_inner()).end_run(&conv_id);
+    super::helpers::end_run(&conv_id);
     let reason = if cancel.is_set() { "cancelled" } else { "done" };
     tokio::spawn(async move {
         RUNS.wait_for_idle(&conv_id, std::time::Duration::from_secs(30)).await;
@@ -793,9 +803,15 @@ pub(super) async fn cancel_agent(api: Arc<Api>, args: Map<String, Value>) -> Res
 pub(super) async fn steer_message(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let (cid, sid, text) = (s(&args, "conv_id"), s(&args, "steer_id"), s(&args, "text"));
     let other = !text.trim().is_empty() && other_ai(&cid, &s(&args, "model"), &s(&args, "coding_agent")).await;
-    let mut steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = !other && steer.post(&cid, &sid, &text, RUNS.is_running(&cid) && !RUNS.is_stopping(&cid), now());
-    let mut out = json!({"ok": ok, "delivered": steer.was_delivered(&cid, &sid)});
+    let (ok, delivered) = {
+        let mut steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = !other && steer.post(&cid, &sid, &text, RUNS.is_running(&cid) && !RUNS.is_stopping(&cid), now());
+        (ok, steer.was_delivered(&cid, &sid))
+    };
+    if ok {
+        past_the_helpers(&cid).await;
+    }
+    let mut out = json!({"ok": ok, "delivered": delivered});
     if other {
         out["other_ai"] = json!(true);
     }

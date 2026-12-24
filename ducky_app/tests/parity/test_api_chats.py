@@ -748,6 +748,18 @@ _TURNS = [
 ]
 
 
+def test_a_quick_helper_rides_on_the_rows_of_the_call_that_sent_it(seed, python, rust_store) -> None:
+    done = {"id": "h1", "task": "Look", "state": "done", "steps": 4, "trail": [{"tool": "workspace_search", "arguments": {"pattern": "x"}}], "answer": "found"}
+    call = {"type": "tool_call", "name": "Agent", "arguments": {"description": "Look"}}
+    seed(_FOLDERS, [])
+    chats.conv_save(_LIST, _doc("h"), messages=[{"role": "user", "text": "where?"}, {"role": "assistant", "content": "There.", "blocks": [
+        {**call, "id": "c1", "status": "success", "duration_ms": 3100, "result": {"ok": True, "data": "found"}, "helper": done},
+        {**call, "id": "c2", "status": "error", "result": {"ok": False, "data": "Three already work"}, "helper": "junk"}]}])
+    rows = _same(python, rust_store, "load_messages", "h")
+    assert [(row["role"], row.get("tool", {}).get("helper")) for row in rows] == [
+        ("user", None), ("tool", done), ("success", done), ("tool", None), ("error", None), ("assistant", None)]
+
+
 def test_a_chats_messages_are_the_same_rows_page_by_page(seed, python, rust_store) -> None:
     """No attachment here is a stored file and every write tool has its edits stored:
     opening those is still Python's (the note in `api/chats/messages.rs`)."""

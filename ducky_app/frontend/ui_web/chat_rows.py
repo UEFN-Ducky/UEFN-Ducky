@@ -147,6 +147,8 @@ def _messages_to_ui(
                 if len(args_short) > 120:
                     args_short = args_short[:117] + "..."
                 tool_line = f"⚙ {name}({args_short})"
+                # A quick helper's own steps and answer ride on the call that sent it.
+                helper = {"helper": block["helper"]} if isinstance(block.get("helper"), dict) else {}
                 out.append(
                     {
                         "id": i,
@@ -157,6 +159,7 @@ def _messages_to_ui(
                             "name": name,
                             "arguments": args,
                             "status": "pending",
+                            **helper,
                         },
                     }
                 )
@@ -175,6 +178,7 @@ def _messages_to_ui(
                     "durationMs": ms,
                     "result": _tool_result_text(block_result),
                     "hint": str(block_result.get("hint") or ""),
+                    **helper,
                 }
                 exit_code = block_result.get("exit_code", block.get("exit_code"))
                 if isinstance(exit_code, int) and not isinstance(exit_code, bool):

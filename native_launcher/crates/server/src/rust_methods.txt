@@ -243,6 +243,7 @@ list_focus_tab_ids
 list_folders
 list_gateway_accounts
 list_generated_images
+list_helpers
 list_known_projects
 list_local_chats
 list_mcp_plugins
@@ -553,6 +554,7 @@ starter_llm_onboard_pending
 starter_setup_status
 stat_project_file
 steer_message
+stop_helper
 stop_verse_diagnostics_scan
 stop_verse_lsp
 stop_workflow

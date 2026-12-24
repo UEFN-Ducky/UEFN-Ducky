@@ -1,0 +1,262 @@
+/* Quick helpers: how many work (on the plan bar, the composer, a Duckies row), a card for each,
+   and a helper's line in the chat. Appearance variables only. */
+
+.quick-helpers-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.quick-helpers-btn.is-working {
+  color: var(--fg);
+}
+
+.quick-helpers-btn:hover,
+.quick-helpers-btn.is-open {
+  background: var(--bg-hover);
+}
+
+/* Beside a group's Stop, or where a chat row would have it. */
+.quick-helpers-btn--row {
+  height: 26px;
+  margin-left: 4px;
+  padding: 0 6px;
+  border-color: transparent;
+}
+
+.quick-helper-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.is-working > .quick-helper-dot,
+.quick-helper.is-working .quick-helper-dot {
+  background: var(--green);
+}
+
+.quick-helper.is-partial .quick-helper-dot,
+.quick-helper.is-stopped .quick-helper-dot {
+  background: var(--amber);
+}
+
+.quick-helper.is-failed .quick-helper-dot {
+  background: var(--red);
+}
+
+.quick-helpers-menu {
+  position: fixed;
+  z-index: 10001;
+  display: flex;
+  flex-direction: column;
+  width: 360px;
+  max-width: calc(100vw - 16px);
+  max-height: min(460px, 60vh);
+  overflow: hidden;
+  background: var(--dropdown-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.quick-helpers-menu-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.quick-helpers-menu-title {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.quick-helpers-menu-sum {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-helpers-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  overflow-y: auto;
+}
+
+.quick-helpers-menu-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quick-helpers-menu-name {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.quick-helpers-menu-name:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.quick-helper {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.quick-helper--chat {
+  margin: 4px 0;
+}
+
+.quick-helper-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-helper-head {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.quick-helper-kind {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.quick-helper-task {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-helper-time {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-helper-stop {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: none;
+  color: var(--red);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.quick-helper-stop:hover {
+  background: var(--red-dim);
+}
+
+.quick-helper-stop:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.quick-helper-now {
+  margin-left: 15px;
+  color: var(--fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-helper-facts {
+  margin-left: 15px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-helper-facts:empty {
+  display: none;
+}
+
+.quick-helper-details {
+  margin: 8px 0 0 15px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.quick-helper-label {
+  margin: 6px 0 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.quick-helper-label:first-child {
+  margin-top: 0;
+}
+
+.quick-helper-prompt {
+  max-height: 120px;
+  overflow-y: auto;
+  color: var(--fg-dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.quick-helper-steps {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+}
+
+.quick-helper-answer {
+  overflow-wrap: anywhere;
+}

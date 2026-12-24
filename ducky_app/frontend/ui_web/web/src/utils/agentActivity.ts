@@ -95,6 +95,7 @@ const TOOL_ACTIVITY_LABELS: Record<string, string> = {
   web_fetch: "Reading a page",
   web_video: "Watching a video",
   web_github: "Reading GitHub",
+  Agent: "Quick helper",
 };
 
 // While a step runs the status line says what it is doing to what: "Reading ChatPane.tsx".
@@ -533,6 +534,7 @@ export function toolCardDetail(name: string, args: Record<string, unknown>): str
 }
 
 function toolLineText(msg: ChatMessage, completed = false): string {
+  if (msg.tool?.helper) return `Quick helper · ${shortText(msg.tool.helper.task)}`;
   const rawArgs = msg.tool?.arguments ?? {};
   const unwrapped = unwrapCodingAgentTool(
     msg.tool?.name ?? "",

@@ -260,8 +260,9 @@ CODING_AGENT_FOLDER_NOTE = (
 
 # Everything an agent does goes through Ducky's tools, so the person sees it in the app:
 # commands run in a terminal tab they can open and stop, edits land in the change
-# journal, helpers are chats. The agent's own shell, file, web and sub-agent tools
-# are switched off by its plugin.
+# journal, other agents are chats. The agent's own shell, file, web and sub-agent tools
+# are switched off by its plugin, all but the quick helpers the app shows: the plugin's
+# own rule tells an agent that has them.
 FILE_TOOLS_RULE = (
     "\n## Ducky tools only\n"
     "Do every action with the `uefn` tools. Your own shell, file, edit, web, picture, "
@@ -297,7 +298,7 @@ FILE_TOOLS_RULE = (
     "then `sandbox_setup` / `sandbox_clone` / `sandbox_worktree` / `sandbox_run` / `sandbox_launch` / "
     "`sandbox_look` / `sandbox_http` / `sandbox_mcp`; never the project or the OS temp folder\n"
     "- Ducky or the PC slow: `ducky_health` first, then `ducky_self_care`\n"
-    "- a helper agent: `ducky_spawn_chat` (a chat the person can open)\n"
+    "- another agent: `ducky_spawn_chat` (a chat the person can open)\n"
     "- a question for the person: `ducky_ask_user`\n"
 )
 
@@ -448,7 +449,7 @@ def bootstrap_system_prompt(
         f"chat_id=\"{conv_id}\"); never a plan per member. Give each member ONE sub plan: a "
         "section assigned to it (`assignee=<chat or group id>`) with its points inside; assigning "
         "it starts that member. Parents cannot complete until nested subplans are done.\n"
-        "\n## Group swarms (subagents retired)\n"
+        "\n## Group swarms\n"
         f"You are an addressable agent (id {conv_id}). ANY chat can create and own "
         "groups — you do not need a special coordinator profile. "
         "Need workers: `ducky_group_create` → `ducky_group_add_member(group_id, "

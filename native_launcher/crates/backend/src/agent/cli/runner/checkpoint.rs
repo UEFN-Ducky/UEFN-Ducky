@@ -90,6 +90,22 @@ impl Blocks {
                 blocks.push(json!({"type": "user", "text": text, "after": after}));
                 Save::Now
             }
+            "helper" if ev["helper"].is_object() && ev["tool"].is_object() => {
+                // A quick helper started, made a step or ended: one call of the turn, which carries it.
+                let tool = &ev["tool"];
+                let (call_id, status) = (s(&tool["id"]), Some(s(&tool["status"])).filter(|st| !st.is_empty()).unwrap_or_else(|| "pending".into()));
+                let at = blocks.iter().position(|b| b["type"] == "tool_call" && b["id"] == call_id.as_str()).unwrap_or_else(|| {
+                    let name = Some(s(&tool["name"])).filter(|n| !n.is_empty()).unwrap_or_else(|| "tool".into());
+                    blocks.push(json!({"type": "tool_call", "id": call_id, "name": name, "arguments": arguments(tool)}));
+                    blocks.len() - 1
+                });
+                let block = &mut blocks[at];
+                block["duration_ms"] = json!(int(&tool["durationMs"]));
+                block["result"] = json!({"ok": status == "success", "data": s(&tool["result"]), "hint": ""});
+                block["status"] = json!(status);
+                block["helper"] = ev["helper"].clone();
+                Save::Soon
+            }
             "tool" => {
                 let tool = if ev["tool"].is_object() { &ev["tool"] } else { &Value::Null };
                 // The tool server (another process) counts each call; the turn's own count is here.

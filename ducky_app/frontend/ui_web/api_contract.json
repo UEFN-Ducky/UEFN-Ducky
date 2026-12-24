@@ -892,6 +892,7 @@
   "provider"
  ],
  "list_generated_images": [],
+ "list_helpers": [],
  "list_known_projects": [
   "rescan=False"
  ],
@@ -2119,6 +2120,10 @@
   "text",
   "coding_agent=''",
   "model=''"
+ ],
+ "stop_helper": [
+  "conv_id",
+  "helper_id"
  ],
  "stop_verse_diagnostics_scan": [
   "project_root=''"

@@ -725,6 +725,10 @@ fn agent_rows(
         let mut row = fields([("id", json!(id)), ("title", conv["title"].clone()), ("ducky", json!(field(conv, "ducky_name"))), ("coding_agent", json!(coding_agent)), ("active", json!(active))]);
         if let Some(Value::Object(state)) = state {
             row.extend(state.iter().filter(|(k, _)| matches!(k.as_str(), "state" | "since_s" | "detail")).map(|(k, v)| (k.clone(), v.clone())));
+            let helpers = crate::panel_chats::helpers::working(&id);
+            if helpers > 0 {
+                row.insert("quick_helpers".into(), json!(helpers));
+            }
         }
         let is_member = !parent.is_empty() && groups.contains(&parent);
         let count = counts.get(&id).copied().unwrap_or(0);

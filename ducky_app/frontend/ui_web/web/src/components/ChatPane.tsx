@@ -55,6 +55,7 @@ import {
 } from "../ask-user";
 import { useHasTerminalApprovals } from "../terminal/TerminalApprovalCard";
 import { managedChatIdsFor } from "../terminal/chatTerminals";
+import { QuickHelpersButton } from "./QuickHelpers";
 import { useChatColumnWidth } from "../hooks/useChatColumnWidth";
 import { isModelsCatalogReady, getCachedModels, subscribeModelsCatalog } from "../hooks/modelsCatalogCache";
 import { getCachedCodingAgents, subscribeCodingAgents } from "../hooks/codingAgentsCache";
@@ -391,6 +392,7 @@ function ChatPaneView({
     [chat.isGroup, roster, chat.groupMembers],
   );
   const leaderConvId = chat.isGroup ? roster?.leaderConvId ?? chat.leaderConvId ?? "" : "";
+  const chatNameOf = useCallback((id: string) => allChats.find((c) => c.id === id)?.name ?? "", [allChats]);
   const managedChatIds = useMemo(
     () => managedChatIdsFor(chat.id, allChats, [...groupMembers.map((m) => m.member_conv_id), ...linkedAgents.map((a) => a.childConvId)]),
     [chat.id, allChats, groupMembers, linkedAgents],
@@ -1357,6 +1359,7 @@ function ChatPaneView({
           onOpenPlan={handleOpenPlanTab}
           onStopTracking={handleStopTrackingPlan}
           onOpenFile={handleOpenFile}
+          extra={<QuickHelpersButton chats={managedChatIds} nameOf={chatNameOf} />}
         />
         <ChatComposer
           chat={chat}
@@ -1417,6 +1420,8 @@ function ChatPaneView({
           onOpenChat={onOpenChat}
           groupMemberCount={groupMembers.length}
           managedChatIds={managedChatIds}
+          chatNameOf={chatNameOf}
+          helpersOnPlan={chatPlan != null}
           agentRunning={agentRunning}
           noModelsAvailable={noModelsAvailable}
           modelsUnavailable={modelsUnavailable}

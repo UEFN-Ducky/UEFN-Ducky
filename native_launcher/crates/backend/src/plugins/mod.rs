@@ -87,6 +87,11 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
                 let text = |key: &str| event[key].as_str().unwrap_or_default();
                 crate::panel_chats::steer::STEER.lock().unwrap_or_else(|e| e.into_inner()).arrived(text("conv_id"), text("steer_id"));
             }
+            match event["type"].as_str() {
+                Some("helper") => crate::panel_chats::helpers::note(&event),
+                Some("agent_stopped") => crate::panel_chats::helpers::end_run(event["conv_id"].as_str().unwrap_or_default()),
+                _ => {}
+            }
             panel_methods::host_event(&event);  // before the window hears it and re-reads
             if host_plugins_changed(&event) {
                 crate::api::account::send_tool_list(Arc::clone(&api));

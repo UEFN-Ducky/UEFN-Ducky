@@ -527,6 +527,8 @@ pub(crate) mod tests {
                                     let sent: Vec<&Value> = row["messages"].as_array().into_iter().flatten().filter(|m| m["text"] != "refuse").map(|m| &m["steer_id"]).collect();
                                     json!({"id": row["id"], "ok": true, "result": {"sent": sent}})
                                 }
+                                // A turn with quick helpers, all but "gone" working.
+                                Some("stop_helper") => json!({"id": row["id"], "ok": true, "result": {"stopped": row["helper_id"] != "gone"}}),
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
                                 Some("status") => {
                                     let busy = working || !holders.is_empty();

@@ -28,6 +28,14 @@ EVENTS = [
     {"type": "tool_done", "tool": {}},
     {"type": "text_delta", "text": "after"},
     {"type": "user_steered", "text": ""}, {"type": "status", "text": "x"}, "not an event",
+    # A quick helper starts and ends; text in between; one without its call.
+    {"type": "helper", "helper": {"id": "h1", "state": "working", "steps": 0},
+     "tool": {"id": "c1", "name": "Agent", "arguments": {"description": "Look"}, "status": "pending"}},
+    {"type": "text_delta", "text": "waiting"},
+    {"type": "helper", "helper": {"id": "h1", "state": "done", "answer": "found"},
+     "tool": {"id": "c1", "name": "Agent", "status": "success", "result": "found", "durationMs": 3100.4}},
+    {"type": "helper", "helper": {"id": "h2", "state": "stopped"}, "tool": {"id": "c2", "arguments": "bad", "status": "cancelled", "result": None}},
+    {"type": "helper", "helper": "not a dict", "tool": {}}, {"type": "helper", "helper": {"id": "h3"}},
 ]
 
 BLOCKS = [{"type": "text", "text": "hi"}, {"type": "tool_call", "id": "t1", "status": "pending"}, {"type": "tool_call", "id": "t2", "status": "running"},

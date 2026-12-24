@@ -49,6 +49,9 @@ pub const ASK_READ_TOOLS: &[&str] = &[
     "get_editor_log", "list_verse_digests", "list_verse_types", "list_verse_devices", "list_verse_modules",
     "search_verse_digest", "get_verse_api",
 ];
+/// Reads a quick helper may call beside [`ASK_READ_TOOLS`] (its list is the `anthropic`
+/// plugin's `quick_helper.TOOLS`, whose test reads both of these).
+pub const HELPER_READS: &[&str] = &["workspace_git", "skill_search", "skill_read_subskill", "project_memory_list", "project_memory_get"];
 /// `plan_safe.PLAN_BOOKKEEPING_TOOLS`.
 pub const PLAN_BOOKKEEPING_TOOLS: &[&str] = &[
     "ducky_create_plan", "ducky_update_plan", "ducky_plan_add_node", "ducky_plan_update_node", "ducky_plan_delete_node",
@@ -88,6 +91,17 @@ static NOTES: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Mute
 
 fn field(identity: &Value, key: &str) -> String {
     identity[key].as_str().unwrap_or_default().trim().to_string()
+}
+
+/// A quick helper calls, on the connection marked as its own (`mcp::server`).
+pub fn is_helper(identity: &Value) -> bool {
+    identity["helper"] == true
+}
+
+/// What a quick helper hears for a tool that is no read. None: it may call it.
+pub fn helper_refusal(name: &str) -> Option<String> {
+    let reads = ASK_READ_TOOLS.contains(&name) || HELPER_READS.contains(&name);
+    (!reads).then(|| format!("A quick helper only looks things up, and {name} is not one of its reads. Say in your answer what has to be done; the agent that sent you does it."))
 }
 
 /// `is_placeholder_title`: a name the app gave ("New ducky 3", "Group"), never chosen.
@@ -328,6 +342,11 @@ pub async fn mode_answer(api: &Api, name: &str, arguments: &Value, identity: &Va
     if !name.ends_with(PERMISSION_PROMPT_TOOL) {
         return None;
     }
+    // Claude Code asks before each quick helper, in every mode: a helper only reads.
+    if matches!(arguments["tool_name"].as_str(), Some("Agent" | "Task")) {
+        let answer = crate::panel_chats::helpers::may_start(&field(identity, "conv_id"), arguments);
+        return Some(json!({"content": [{"type": "text", "text": answer.to_string()}], "isError": false}));
+    }
     let mode = calling_mode(api, identity).await.ok().filter(|mode| mode != "agent")?;
     let text = mode_permission_answer(&mode, name, arguments, &prompt_catalog())?;
     Some(json!({"content": [{"type": "text", "text": text}], "isError": false}))
@@ -438,8 +457,11 @@ pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, r
 async fn finish(api: &Api, name: &str, arguments: &Value, identity: &Value, result: &Value, seconds: f64, timed_out: bool) {
     let scope = (field(identity, "conv_id"), field(identity, "run_id"));
     let props = tool_call_props(name, &scope.0, result, seconds, timed_out);
-    note_streak(&scope.0, name, result, props["ok"] == true);
-    note_tick(api, identity, &scope.0, name, props["ok"] == true).await;
+    if !is_helper(identity) {
+        // Both leave words for the chat's agent, which made neither this call nor this mistake.
+        note_streak(&scope.0, name, result, props["ok"] == true);
+        note_tick(api, identity, &scope.0, name, props["ok"] == true).await;
+    }
     if let Some(program) = Some(scope.1).filter(|run| !run.is_empty() && !timed_out).and_then(|_| changes_as(name)) {
         // Beside the answer: the journal never holds up a tool's reply.
         let (who, name, args, said, ok) = (identity.clone(), name.to_string(), arguments.clone(), first_text(result), props["ok"] == true);
@@ -597,6 +619,11 @@ pub async fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value
     if conv_id.is_empty() {
         return result;
     }
+    if is_helper(identity) {
+        // Nothing for the chat goes into a helper's answer; its agent can hear the person now.
+        crate::panel_chats::steer::offer(&conv_id).await;
+        return result;
+    }
     let mut left = NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&conv_id).unwrap_or_default();
     left.push(crate::panel_chats::context_checkpoint::for_tool_result(api, &conv_id).await);
     for words in left.into_iter().filter(|words| !words.is_empty()) {
@@ -634,6 +661,53 @@ mod tests {
         assert!(STEER.lock().unwrap().was_delivered(&conv, "s1"));
         assert_eq!(with_steer(&api, &identity, plain.clone()).await, plain, "attached once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nothing_meant_for_the_agent_goes_into_a_quick_helpers_answer() {
+        use crate::panel_chats::steer::STEER;
+        let dir = std::env::temp_dir().join(format!("ducky-helper-gate-{}", crate::api::uuid4()));
+        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("helper-{}", crate::api::uuid4());
+        let (agent, helper) = (json!({"conv_id": conv}), json!({"conv_id": conv, "helper": true}));
+        let failed = json!({"content": [{"type": "text", "text": "no such file"}], "isError": true});
+        // Its own failures never count against the agent, so no STOP waits for either of them.
+        for _ in 0..4 {
+            finish(&api, "workspace_read_file", &json!({}), &helper, &failed, 0.1, false).await;
+        }
+        STEER.lock().unwrap().post(&conv, "s1", "use blue", true, crate::store::now());
+        assert_eq!(with_steer(&api, &helper, failed.clone()).await, failed);
+        assert!(!STEER.lock().unwrap().was_delivered(&conv, "s1"));
+        let out = with_steer(&api, &agent, json!({"content": [{"type": "text", "text": "ok"}]})).await;
+        let said: Vec<&str> = out["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str()).collect();
+        assert!(said.len() == 2 && said[1].ends_with("use blue"), "the agent's next call has it, and only that: {said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_quick_helper_may_call_reads_and_nothing_else() {
+        for name in ["workspace_read_files", "workspace_git", "skill_read_subskill", "web_search", "get_verse_api"] {
+            assert_eq!(helper_refusal(name), None, "{name}");
+        }
+        for name in ["workspace_write_file", "ducky_terminal_run", "ducky_call_tool", "ducky_ask_user", "execute_python", "sandbox_run", ""] {
+            assert!(helper_refusal(name).is_some_and(|why| why.contains("only looks things up")), "{name}");
+        }
+        assert!(!is_helper(&json!({})) && !is_helper(&json!({"helper": "yes"})) && is_helper(&json!({"helper": true})));
+    }
+
+    #[tokio::test]
+    async fn the_question_before_a_quick_helper_is_answered_in_every_mode_without_a_card() {
+        let (api, dir) = question_api();
+        let ask = |kind: &str| json!({"tool_name": "Agent", "tool_use_id": "c1", "input": {"subagent_type": kind, "description": "Look", "prompt": "Look"}});
+        for mode in ["agent", "plan"] {
+            let who = chat_in(mode);
+            let answer = mode_answer(&api, "ducky_permission_prompt", &ask("quick-helper"), &who).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(answer["content"][0]["text"].as_str().unwrap()).unwrap()["behavior"], "allow", "{mode}");
+            let answer = mode_answer(&api, "ducky_permission_prompt", &ask("fork"), &who).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(answer["content"][0]["text"].as_str().unwrap()).unwrap()["behavior"], "deny", "{mode}");
+            crate::panel_chats::helpers::end_run(who["conv_id"].as_str().unwrap());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn question_api() -> (std::sync::Arc<Api>, std::path::PathBuf) {

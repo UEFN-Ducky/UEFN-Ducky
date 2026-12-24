@@ -18,6 +18,7 @@ export function agentEventRunningSignal(event: AgentEvent): "start" | "stop" | n
     case "text_delta":
     case "thinking":
     case "tool":
+    case "helper":
       return "start";
     case "agent_stopped":
     case "error":

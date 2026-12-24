@@ -45,6 +45,9 @@ const SESSION_HEADER: &str = "mcp-session-id";
 const IDENTITY_HEADER: &str = "x-ducky-identity";
 /// The secret a relay shows the app's `/mcp`: any local process could reach the port.
 const TOKEN_HEADER: &str = "x-ducky-mcp-token";
+/// On the connection a run's quick helpers have for themselves (the `anthropic` plugin's
+/// `quick_helper.MARK`): it only reads, and nothing meant for the chat's agent goes into its answers.
+const HELPER_HEADER: &str = "x-ducky-helper";
 /// Where the app says its `/mcp` is: `{"url", "token", "pid"}` in the data folder.
 pub const PUBLISHED: &str = "rust_mcp.json";
 /// An HTTP session ends only on `DELETE /mcp`, which an agent that is killed or crashes never
@@ -214,10 +217,14 @@ impl Session {
     }
 
     async fn open_in(data_dir: std::path::PathBuf, identity: Value, notify: Option<mpsc::UnboundedSender<Value>>, api: Option<Arc<Api>>) -> std::io::Result<Arc<Session>> {
-        let upstream = match Upstream::connect(&data_dir, identity.clone()).await {
-            Ok(upstream) => Some(upstream),
-            Err(_) if api.is_some() => None,
-            Err(e) => return Err(e),
+        let upstream = if api.is_some() && gates::is_helper(&identity) {
+            None // its reads run here; one that doesn't joins on its call (`link`)
+        } else {
+            match Upstream::connect(&data_dir, identity.clone()).await {
+                Ok(upstream) => Some(upstream),
+                Err(_) if api.is_some() => None,
+                Err(e) => return Err(e),
+            }
         };
         let session = Arc::new(Session { upstream: Mutex::new(None), data_dir, notify, identity, api, used: Mutex::new(Instant::now()) });
         if let Some(upstream) = upstream {
@@ -309,7 +316,7 @@ impl Session {
                 "protocolVersion": params["protocolVersion"].as_str().filter(|p| !p.is_empty()).unwrap_or("2025-11-25"),
                 "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "uefn-ducky", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": INSTRUCTIONS,
+                "instructions": if gates::is_helper(&self.identity) { "" } else { INSTRUCTIONS },
             })),
             "ping" | "resources/list" | "prompts/list" if alone => Ok(match method.as_str() {
                 "resources/list" => json!({"resources": []}),
@@ -325,7 +332,13 @@ impl Session {
                 }
                 None => self.forward(&id, &method, &params, |init| kept(&token, |k| k.init = Some(init.clone()))).await,
             },
-            "tools/list" if self.api.is_some() => Ok(super::plugin_gate::tools_list(self.api.as_deref().expect("the app")).await),
+            "tools/list" if self.api.is_some() => {
+                let mut list = super::plugin_gate::tools_list(self.api.as_deref().expect("the app")).await;
+                if let Some(tools) = list["tools"].as_array_mut().filter(|_| gates::is_helper(&self.identity)) {
+                    tools.retain(|tool| tool["name"].as_str().is_some_and(|name| gates::helper_refusal(name).is_none()));
+                }
+                Ok(list)
+            }
             "tools/list" => match kept(&token, |k| k.tools.clone()) {
                 Some(list) => {
                     self.recheck_list(revision(&list).to_string());
@@ -374,6 +387,9 @@ impl Session {
     async fn call(self: &Arc<Self>, id: &Value, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or_default();
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        if let Some(why) = Some(name).filter(|_| gates::is_helper(&self.identity)).and_then(gates::helper_refusal) {
+            return refusal(&why);
+        }
         if let Some(api) = &self.api {
             if let Some(result) = self.call_here(api, name, &arguments).await {
                 return result;
@@ -719,7 +735,12 @@ fn run_caller(run: &str, parts: &axum::http::request::Parts) -> Result<Value, St
 
 async fn post_run(State(served): State<Served>, axum::extract::Path(run): axum::extract::Path<String>, parts: axum::http::request::Parts, body: Bytes) -> Response {
     match run_caller(&run, &parts) {
-        Ok(identity) => answer_mcp(served, &format!("{run}/"), Some(identity), &parts.headers, body, Some(CALL_KEEP_ALIVE)).await,
+        Ok(mut identity) => {
+            if parts.headers.contains_key(HELPER_HEADER) {
+                identity["helper"] = json!(true);
+            }
+            answer_mcp(served, &format!("{run}/"), Some(identity), &parts.headers, body, Some(CALL_KEEP_ALIVE)).await
+        }
         Err(status) => status.into_response(),
     }
 }
@@ -963,6 +984,49 @@ mod tests {
 
         close_run(&run);
         assert_eq!(post(&token, &sid, json!({"jsonrpc": "2.0", "id": 4, "method": "ping"})).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_quick_helpers_connection_only_reads_and_its_agents_still_writes() {
+        let dir = std::env::temp_dir().join(format!("ducky-helper-run-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "hi").unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let (run, token) = open_run(json!({"agent_id": "a-1"}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp/{run}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(api)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |helper: bool, sid: String, msg: Value| {
+            let mut request = client.post(&url).bearer_auth(&token).header(axum::http::header::CONTENT_TYPE, "application/json").body(msg.to_string());
+            if helper {
+                request = request.header(HELPER_HEADER, "1");
+            }
+            if !sid.is_empty() {
+                request = request.header(SESSION_HEADER, sid);
+            }
+            request.send()
+        };
+        let mut names = Vec::new();
+        for helper in [true, false] {
+            let joined = post(helper, String::new(), json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).await.unwrap();
+            let sid = joined.headers()[SESSION_HEADER].to_str().unwrap().to_string();
+            let hello: Value = serde_json::from_slice(&joined.bytes().await.unwrap()).unwrap();
+            assert_eq!(hello["result"]["instructions"] == "", helper, "the agent's advice names tools a helper has not");
+            let listed: Value = serde_json::from_slice(&post(helper, sid.clone(), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await.unwrap().bytes().await.unwrap()).unwrap();
+            names.push(listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+            let call = |name: &str, arguments: Value| post(helper, sid.clone(), json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": arguments}}));
+            let found = message(&call("workspace_find", json!({"pattern": "*.txt", "path": dir.to_string_lossy()})).await.unwrap().text().await.unwrap());
+            assert_ne!(found["result"]["isError"], json!(true), "{found}");
+            for (name, arguments) in [("workspace_write_file", json!({"path": "x.txt", "content": "x"})), ("ducky_call_tool", json!({"name": "workspace_write_file"}))] {
+                let said = message(&call(name, arguments).await.unwrap().text().await.unwrap())["result"].to_string();
+                assert_eq!(said.contains("A quick helper only looks things up"), helper, "{name}: {said}");
+            }
+        }
+        let (helper, agent) = (&names[0], &names[1]);
+        assert!(helper.iter().any(|name| name == "workspace_git") && !helper.iter().any(|name| name == "workspace_write_file"), "{helper:?}");
+        assert!(helper.len() < agent.len() && agent.iter().any(|name| name == "workspace_write_file"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
