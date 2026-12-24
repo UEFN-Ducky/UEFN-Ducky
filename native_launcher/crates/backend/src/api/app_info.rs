@@ -17,6 +17,9 @@ pub mod picker;
 #[path = "app_info_translation.rs"]
 pub mod translation;
 
+#[cfg(windows)]
+pub use install::setup_version;
+
 use std::sync::Arc;
 use std::time::Duration;
 

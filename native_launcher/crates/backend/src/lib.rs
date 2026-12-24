@@ -62,6 +62,8 @@ use tokio::net::TcpListener;
 fn main() -> std::process::ExitCode {
     use api::{account::vault, browser_sites, browser_vault_box as vault_box, browser_vault_guard as vault_guard};
     let _launcher = (cli::is_command, bundle_dir, HOST_DIR, store::migrate::schema_of);
+    #[cfg(windows)]
+    let _start = api::app_info::setup_version;
     let _browser = (browser_sites::never, vault::browser_running, vault::hello, vault_guard::own, vault_guard::start_helper);
     let _locks = (vault_box::state, vault_box::repair, vault_box::lock, vault_box::unlock, vault_box::leave_open, vault_box::set_aside);
     let _new_key = |key: &dyn vault::Sealer| key.create(0);

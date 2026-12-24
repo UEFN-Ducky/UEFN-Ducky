@@ -50,6 +50,23 @@ pub fn location() -> Option<std::path::PathBuf> {
     location.map(|found| found.trim().to_string()).filter(|found| !found.is_empty()).map(std::path::PathBuf::from)
 }
 
+/// The version Setup put in `root`; None when its entry names another folder or there is none
+/// (a portable copy, a build). An update replaces the starter and the backend there, not the
+/// rest (`update_versions::refresh_install`), so their own version doesn't say what `root` holds.
+#[cfg(windows)]
+pub fn setup_version(root: &Path) -> Option<String> {
+    let ([location, version, ..], _) = uninstall_entry()?;
+    version_in(root, &location?, &version?)
+}
+
+/// `version` when the entry's `location` is `root`.
+#[cfg(windows)]
+fn version_in(root: &Path, location: &str, version: &str) -> Option<String> {
+    let (location, version) = (location.trim(), version.trim());
+    let same = matches!((Path::new(location).canonicalize(), root.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    (same && !location.is_empty() && !version.is_empty()).then(|| version.to_string())
+}
+
 /// The uninstall entry's values and whose it is: the person's first, then the PC's, each
 /// in the 64-bit view and then the 32-bit one (a legacy or repackaged Setup).
 /// ponytail: text values up to 2,047 characters; a longer or non-text one reads as absent.
@@ -188,6 +205,23 @@ mod tests {
         assert_eq!(info["installed"] == true, info["install_location"].is_string() && info["install_scope"].is_string(), "{info}");
         #[cfg(not(windows))]
         assert!(info["install_kind"] == "source" && info["install_label"].as_str().unwrap().starts_with("Source checkout · "), "{info}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setups_version_counts_for_its_own_folder_only() {
+        let root = std::env::temp_dir().join(format!("ducky-setup-version-{}", std::process::id()));
+        let (install, portable) = (root.join("Install"), root.join("Downloads"));
+        for folder in [&install, &portable] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        // Inno writes the folder with a backslash at its end.
+        let location = format!("{}\\", install.display());
+        assert_eq!(version_in(&install, &location, "1.2.544").as_deref(), Some("1.2.544"));
+        assert_eq!(version_in(&portable, &location, "1.2.544"), None);
+        assert_eq!(version_in(&install, " ", "1.2.544"), None);
+        assert_eq!(version_in(&install, &location, " "), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(windows)]

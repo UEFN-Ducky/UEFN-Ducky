@@ -97,7 +97,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         env_is(repoint::HOP_ENV, "1"),
         native_child,
         &app_data,
-        APP_VERSION,
+        &repoint::root_version(&exe),
         || repoint::native_setting(&app_data),
         || supervisor::policy::CrashLoop::load(&app_data).active(supervisor::policy::unix_now()),
     );

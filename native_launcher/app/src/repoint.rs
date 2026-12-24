@@ -113,11 +113,21 @@ fn is_version_dir(dir: &Path) -> bool {
         && dir.parent().is_some_and(|v| named(v, &|n| n.eq_ignore_ascii_case(VERSIONS_DIR)))
 }
 
-/// The root can run `version` itself: it is this launcher's own version and the root holds a
+/// The version of the whole install `exe` starts from: what Setup put there. An update puts
+/// its own starter and backend in the root (`update_versions::refresh_install`), never `host\`
+/// and the rest, so by this launcher's own version a 1.2.544 install passed for 1.2.553 and
+/// ran the two mixed (Dec 23 2026: no sandbox terminals, the old plugin host). Its own version
+/// where Setup never was (portable, a build).
+#[cfg(windows)]
+pub fn root_version(exe: &Path) -> String {
+    exe.parent().and_then(backend::api::app_info::setup_version).unwrap_or_else(|| crate::APP_VERSION.to_string())
+}
+
+/// The root can run `version` itself: it is the root's own version and the root holds a
 /// complete install (`.ready`, as `app_versions.is_ready`, or at least its stub).
-fn root_runs(root: &Path, own_version: &str, version: &str) -> bool {
+fn root_runs(root: &Path, root_version: &str, version: &str) -> bool {
     !version.is_empty()
-        && version == own_version
+        && version == root_version
         && (root.join(".ready").is_file() || root.join(STUB_EXE).is_file())
 }
 
@@ -127,30 +137,47 @@ fn older(version: &str, than: &str) -> bool {
     matches!((key(version), key(than)), (Some(a), Some(b)) if a < b)
 }
 
+/// The newest whole version for a root that is none itself: its programs are newer than what
+/// Setup put there (see [`root_version`]), so running it here would mix the two. A pointer that
+/// is broken or names the install (the old plugin host wrote one) must not lead there. None
+/// when the root is whole, or no ready and good version is as new as Setup's.
+fn whole_version(app_data: &Path, root_version: &str) -> Option<PathBuf> {
+    if !older(root_version, crate::APP_VERSION) {
+        return None;
+    }
+    let versions = backend::api::update::versions::Versions::of(app_data);
+    let ready = versions.ready_versions().into_iter();
+    ready
+        .filter(|(version, _)| !older(version, root_version) && !versions.is_bad(version))
+        .map(|(_, folder)| window_exe(&folder))
+        .find(|exe| looks_like_exe(exe))
+}
+
 /// Root mode: an installed root launcher (the stub beside it, not a version folder), not
-/// hopped. A dev build with no stub beside it always runs here. `own_version` is this
-/// launcher's `--version`.
-pub fn root_decision(exe: &Path, hopped: bool, app_data: &Path, own_version: &str) -> Root {
+/// hopped. A dev build with no stub beside it always runs here. `root_version`: see
+/// [`root_version`].
+pub fn root_decision(exe: &Path, hopped: bool, app_data: &Path, root_version: &str) -> Root {
     let Some(root) = exe.parent() else {
         return Root::RunHere;
     };
     if hopped || in_version_folder(exe) || !root.join(STUB_EXE).is_file() {
         return Root::RunHere;
     }
+    let here = || whole_version(app_data, root_version).map_or(Root::RunHere, Root::Exec);
     match current_launcher(app_data, root) {
         // The pointer names this very launcher (no update yet): it is the current one.
-        Some(p) if same_file(&p.exe, exe) => Root::RunHere,
+        Some(p) if same_file(&p.exe, exe) => here(),
         // Same version as the root (Setup installed it, then a start pinned its folder):
         // the hop would only cost 120–490 ms.
-        Some(p) if root_runs(root, own_version, &p.version) => Root::RunHere,
+        Some(p) if root_runs(root, root_version, &p.version) => here(),
         // An older version than the root: Setup installed a newer one since that folder was
         // pinned. Like Python's hand_off, never start an older version; this root's backend
         // repoints current.json at itself (1.2.473 Setup kept starting 1.2.472).
-        Some(p) if older(&p.version, own_version) => Root::RunHere,
+        Some(p) if older(&p.version, root_version) => here(),
         // A newer version (an in-place update): its own launcher.
         Some(p) => Root::Exec(p.exe),
         // No usable pointer: the root holds a complete install (its stub is there).
-        None => Root::RunHere,
+        None => here(),
     }
 }
 
@@ -232,7 +259,7 @@ pub fn before_start(
     hopped: bool,
     native_child: bool,
     app_data: &Path,
-    own_version: &str,
+    root_version: &str,
     _setting: impl FnOnce() -> String,
     _crash_loop_active: impl FnOnce() -> bool,
 ) -> Option<Spawn> {
@@ -240,7 +267,7 @@ pub fn before_start(
     if native_child {
         return None;
     }
-    match root_decision(exe, hopped, app_data, own_version) {
+    match root_decision(exe, hopped, app_data, root_version) {
         Root::RunHere => renamed(exe).map(|target| Spawn::hop(target, args)),
         Root::Exec(target) => Some(Spawn::hop(target, args)),
     }
@@ -271,7 +298,7 @@ mod tests {
         std::fs::write(p, b"MZ").unwrap();
     }
 
-    /// The test launcher's own version: older than every pointer below, unless on purpose.
+    /// The test root's version: older than every pointer below, unless on purpose.
     const OWN: &str = "1.2.1";
 
     #[test]
@@ -299,6 +326,146 @@ mod tests {
         // No version in the pointer: it can't be the same, so hop as before.
         l.pointer(r#"{"dir":"versions/app-1.2.472"}"#);
         assert_eq!(l.decide(false), Root::Exec(l.version.clone()));
+        l.drop_all();
+    }
+
+    #[test]
+    fn a_root_whose_starter_was_updated_still_hops_to_the_whole_version() {
+        // Setup put 1.2.470 there; the update to 1.2.472 replaced only the root's programs.
+        let l = Layout::new("refreshed");
+        l.pointer(r#"{"version":"1.2.472","dir":"versions/app-1.2.472"}"#);
+        assert_eq!(root_decision(&l.exe, false, &l.app_data, "1.2.470"), Root::Exec(l.version.clone()));
+        // A build Setup never installed is its own version, and the start asks for the root's.
+        #[cfg(windows)]
+        assert_eq!(root_version(&l.exe), crate::APP_VERSION);
+        let lib = include_str!("lib.rs");
+        assert_eq!(lib.matches("&repoint::root_version(&exe),").count(), 1);
+        l.drop_all();
+    }
+
+    /// The programs of one Ducky folder that have to be of one version.
+    #[cfg(windows)]
+    const PROGRAMS: [&str; 5] = [STUB_EXE, LAUNCHER_EXE, "Ducky-Backend.exe", "host/UEFN-Ducky.exe", backend::sandbox::walls::CONSOLE_HELPER];
+
+    /// `version` complete in `dir`, as a download leaves it. Each program names its version, in
+    /// a length of its own: the refresh takes the same size and time for the same file.
+    #[cfg(windows)]
+    fn whole(dir: &Path, version: &str) {
+        let _ = std::fs::remove_dir_all(dir);
+        let width: usize = version.rsplit('.').next().unwrap().parse().unwrap();
+        for name in PROGRAMS {
+            touch(&dir.join(name));
+            std::fs::write(dir.join(name), format!("MZ{version:>width$}")).unwrap();
+        }
+        std::fs::write(dir.join(".ready"), serde_json::json!({"version": version}).to_string()).unwrap();
+    }
+
+    /// The versions the programs in `dir` are of: one, or it is a mix.
+    #[cfg(windows)]
+    fn versions_in(dir: &Path) -> Vec<String> {
+        let read = PROGRAMS.iter().filter_map(|name| std::fs::read_to_string(dir.join(name)).ok());
+        let mut found: Vec<String> = read.map(|text| text.trim_start_matches("MZ").trim().to_string()).collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// What a start from a shortcut runs on a PC where Setup put `setup` in the install folder.
+    #[cfg(windows)]
+    fn started(l: &Layout, setup: &str) -> Vec<String> {
+        let exe = l.root.join(STUB_EXE);
+        let hop = before_start(&exe, &args(), false, false, &l.app_data, setup, String::new, || false);
+        versions_in(hop.map_or(exe, |spawn| spawn.exe).parent().unwrap())
+    }
+
+    /// Setup's 1.2.544, the update to 1.2.554, its first start, its refresh of the install
+    /// folder, and the starts after it; the second time on a PC 1.2.553 already left mixed
+    /// (Dec 23 2026: the parts were tested, never one after the other).
+    #[cfg(windows)]
+    #[test]
+    fn every_start_after_an_update_runs_one_whole_version() {
+        use backend::api::update::{switch::switch_target, versions::{refresh_folder, Versions}};
+        const SETUP: &str = "1.2.544";
+        const NEW: &str = "1.2.554";
+        for (name, mixed_before) in [("order", false), ("order-mixed", true)] {
+            let l = Layout::new(name);
+            let versions = Versions::of(&l.app_data);
+            whole(&l.root, SETUP);
+            // A Setup from before Dec 16 had no helper for sandbox terminals.
+            std::fs::remove_file(l.root.join(backend::sandbox::walls::CONSOLE_HELPER)).unwrap();
+            versions.write_current(SETUP, SETUP, &l.root);
+            assert_eq!(started(&l, SETUP), [SETUP], "{name}: no update yet");
+            // The old plugin host in a mixed install points at its own folder.
+            let by_the_old_host = serde_json::json!({"version": SETUP, "dir": l.root.join("host"), "installed": SETUP}).to_string();
+            if mixed_before {
+                whole(&versions.next(), "1.2.553");
+                refresh_folder(&versions.next(), &l.root, &|_| true);
+                l.pointer(&by_the_old_host);
+                assert_eq!(versions_in(&l.root), [SETUP, "1.2.553"], "{name}");
+            }
+
+            // The update takes the app.next slot; the switch starts it and points at it.
+            whole(&versions.next(), NEW);
+            let updated = switch_target(&versions, NEW).unwrap();
+            versions.write_current(NEW, "", &l.root);
+            let hop = before_start(&updated, &args(), false, false, &l.app_data, NEW, String::new, || false);
+            assert_eq!(hop, None, "{name}: the first start runs in its own folder");
+            assert_eq!(versions_in(updated.parent().unwrap()), [NEW], "{name}: first start");
+            versions.clear_starts(NEW);
+            assert!(refresh_folder(&versions.next(), &l.root, &|_| true).contains(&STUB_EXE), "{name}");
+            assert_eq!(versions_in(&l.root), [SETUP, NEW], "{name}: the install folder is a mix now");
+
+            for start in ["second", "third", "fourth"] {
+                assert_eq!(started(&l, SETUP), [NEW], "{name}: {start} start");
+                versions.write_current(NEW, "", &l.root);
+                assert!(refresh_folder(&versions.next(), &l.root, &|_| true).is_empty(), "{name}: {start} start");
+            }
+            // A pointer that is broken, or names the install again, never leads to the mix.
+            for pointer in ["{not json", by_the_old_host.as_str()] {
+                l.pointer(pointer);
+                assert_eq!(started(&l, SETUP), [NEW], "{name}: {pointer}");
+            }
+            l.drop_all();
+        }
+    }
+
+    /// A mixed install whose update was rolled back starts the whole version before it, never
+    /// the bad one; with none left the install folder is all there is.
+    #[cfg(windows)]
+    #[test]
+    fn a_mixed_install_goes_to_the_newest_good_version() {
+        use backend::api::update::versions::{Versions, STABLE_DIR_NAME};
+        let l = Layout::new("mixed-bad");
+        let versions = Versions::of(&l.app_data);
+        whole(&l.root, "1.2.544");
+        whole(&versions.next(), "1.2.554");
+        whole(&versions.previous(), "1.2.553");
+        whole(&l.app_data.join(VERSIONS_DIR).join(STABLE_DIR_NAME), "1.2.540"); // older than Setup's
+        assert_eq!(started(&l, "1.2.544"), ["1.2.554"]);
+        for _ in 0..3 {
+            versions.record_start("1.2.554");
+        }
+        assert!(versions.is_bad("1.2.554"));
+        assert_eq!(started(&l, "1.2.544"), ["1.2.553"]);
+        std::fs::remove_dir_all(versions.previous()).unwrap();
+        assert_eq!(started(&l, "1.2.544"), ["1.2.544"]);
+        l.drop_all();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_install_set_up_with_this_version_starts_without_a_hop() {
+        let l = Layout::new("fresh");
+        let versions = backend::api::update::versions::Versions::of(&l.app_data);
+        whole(&l.root, crate::APP_VERSION);
+        // An older version Ducky once downloaded stays where it is.
+        whole(&versions.stable(), "1.2.540");
+        let no_hop = || before_start(&l.root.join(STUB_EXE), &args(), false, false, &l.app_data, crate::APP_VERSION, String::new, || false).is_none();
+        assert!(no_hop(), "no pointer yet");
+        for version in [crate::APP_VERSION, "1.2.540"] {
+            versions.write_current(version, crate::APP_VERSION, &l.root);
+            assert!(no_hop(), "{version}");
+        }
         l.drop_all();
     }
 

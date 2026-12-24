@@ -510,8 +510,8 @@ fn targets(own: &Path, info: &Value, versions: &Versions) -> Option<PathBuf> {
 /// Replace each of [`INSTALL_FILES`] in `install` that differs from `own`'s, when `own`'s is
 /// a Windows program and `signed` (`WebView2Loader.dll`, Microsoft's, needs neither). Returns
 /// the names replaced; a failure leaves that file as it was (a folder that can't be written
-/// keeps every file).
-fn refresh_folder(own: &Path, install: &Path, signed: &dyn Fn(&Path) -> bool) -> Vec<&'static str> {
+/// keeps every file). Public for the launcher's test of a whole update.
+pub fn refresh_folder(own: &Path, install: &Path, signed: &dyn Fn(&Path) -> bool) -> Vec<&'static str> {
     refresh_files(own, install, signed, &read_file)
 }
 
