@@ -76,6 +76,12 @@ def test_scripts_and_devtools_run_only_on_pages_agents_may_use(asked) -> None:
     assert all(fn == "browser_pane_state" for fn, _ in asked)
 
 
+def test_a_saved_login_is_used_by_its_id_only(asked) -> None:
+    assert lp.saved_logins() == {"ok": True}
+    assert lp.sign_in(f" {LOCAL} ", "a1") == {"ok": True}
+    assert asked == [("browser_pane_command", ["", "accounts"]), ("browser_pane_command", [LOCAL, "sign_in", "a1"])]
+
+
 def test_devtools_follows_the_launchers_word_for_the_page(asked, monkeypatch) -> None:
     # The person let agents use the mail page; the address rule alone would refuse it.
     monkeypatch.setitem(PANES[1], "agents", True)

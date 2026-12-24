@@ -3830,8 +3830,10 @@ export interface PanelApi {
   /** `logins`: words, `keep` (default), `lock` or `private` (the page's logins go when Ducky
    * closes), and `lasting` beside keep or lock (cookies without an end date are not kept). */
   browser_pane_open?(pane_id: string, url?: string, wid?: string, logins?: string): Promise<BrowserPaneState>;
-  /** The Browser's saved logins: `state`, `setup`, `unlock`, `lock`, `fresh` or `forget`. */
-  browser_pane_logins?(action: string): Promise<BrowserLoginsResult>;
+  /** The Browser's saved logins: `state`, `setup`, `unlock`, `lock`, `fresh` or `forget`. The ones
+   * saved for agents, never with a password: `accounts`, `account_add` (`arg`: the login page's
+   * address) or `account_remove` (`arg`: its id). */
+  browser_pane_logins?(action: string, arg?: string): Promise<BrowserLoginsResult>;
   browser_pane_set_bounds?(
     pane_id: string,
     x: number,

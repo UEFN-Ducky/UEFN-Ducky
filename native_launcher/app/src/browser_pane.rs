@@ -59,6 +59,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "browser_accounts.rs"]
+mod accounts;
+#[cfg(test)]
+#[path = "browser_accounts_live.rs"]
+mod accounts_live;
 #[path = "browser_disk.rs"]
 mod disk;
 #[cfg(test)]
@@ -427,6 +432,8 @@ struct Pane {
     blocked: u32,
     /// What the page was last refused while nobody saw it ("camera", "downloading x.exe").
     refused: String,
+    /// A saved login is being typed into it ([`accounts`]): agents keep out until it is over.
+    signing: bool,
 }
 
 impl Pane {
@@ -465,6 +472,7 @@ impl Pane {
             last_size: (0, 0),
             blocked: 0,
             refused: String::new(),
+            signing: false,
         }
     }
 
@@ -609,10 +617,14 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
             json!({"ok": true, "pane_count": panes.len(), "panes": panes})
         }
         "browser_pane_hide_all" => hide_all(),
-        "browser_pane_logins" => match lock::logins(id, &arg_str(args, 0)) {
-            Some(v) => v,
-            None => return true,
-        },
+        "browser_pane_logins" => {
+            let action = arg_str(args, 0);
+            let now = if action.starts_with("account") { accounts::call(id, &action, &arg_str(args, 1)) } else { lock::logins(id, &action) };
+            match now {
+                Some(v) => v,
+                None => return true,
+            }
+        }
         "browser_runtime_info" => runtime_info(),
         "browser_pane_snapshot" => match snapshot(id, &arg_str(args, 0)) {
             Some(v) => v,
@@ -882,8 +894,8 @@ fn navigate(pid: &str, url: &str) -> Value {
 }
 
 /// `back` / `forward` / `reload` / `stop`, what the Browser's own page asks (`can_adopt`,
-/// `can_sleep`, `shield`, `warm`), and for Ducky's own backend, through the page, `devtools` and
-/// `behind` (a plugin panel's `browser.command` carries no third argument, so it reaches neither
+/// `can_sleep`, `shield`, `warm`), and for Ducky's own backend, through the page, `accounts`,
+/// `sign_in` (with a login the person saved, by its id), `devtools` and `behind` (a plugin panel's `browser.command` carries no third argument, so it reaches neither
 /// a DevTools method nor a time). None: answered later.
 fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<Value> {
     let action = cmd.trim().to_ascii_lowercase();
@@ -895,13 +907,15 @@ fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<V
         "can_sleep" => return sleep::can_sleep(call_id, pid),
         "shield" => return shield::set_off(call_id, shield_hosts(arg)),
         "warm" => return Some(warm::warm()),
+        "accounts" => return Some(accounts::list()),
+        "sign_in" => return accounts::sign_in(call_id, pid, arg.and_then(Value::as_str).unwrap_or_default()),
         _ => {}
     }
     let Some(wv) = with(|p| p.get(pid).filter(|x| x.ready).and_then(|x| x.webview.clone())) else {
         return Some(not_open());
     };
     if action == "devtools" {
-        return devtools(call_id, &wv, arg);
+        return accounts::held(pid).or_else(|| devtools(call_id, &wv, arg));
     }
     unsafe {
         let mut can = BOOL::default();

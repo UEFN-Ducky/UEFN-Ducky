@@ -113,7 +113,8 @@
  "browser_pane_hide_all": [],
  "browser_pane_list": [],
  "browser_pane_logins": [
-  "action='state'"
+   "action='state'",
+   "arg=''"
  ],
  "browser_pane_navigate": [
   "pane_id",

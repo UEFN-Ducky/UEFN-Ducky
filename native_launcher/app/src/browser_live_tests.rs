@@ -173,8 +173,13 @@ pub(in super::super) fn answered(id: &str, outcome: &Result<Value, String>) {
 pub(super) fn ask(name: &str, args: &[Value]) -> Value {
     let id = format!("live-{}", unique());
     assert!(call(&id, name, args), "{name} is no pane call");
-    let answer = wait_for(Duration::from_secs(30), || ANSWERS.with(|a| a.borrow_mut().remove(&id)));
-    answer.unwrap_or_else(|| panic!("no answer to {name}"))
+    later_answer(&id, Duration::from_secs(30))
+}
+
+/// The answer to the page call `id`, once it comes.
+pub(super) fn later_answer(id: &str, limit: Duration) -> Value {
+    let answer = wait_for(limit, || ANSWERS.with(|a| a.borrow_mut().remove(id)));
+    answer.unwrap_or_else(|| panic!("no answer to {id}"))
 }
 
 pub(super) fn devtools_on(tab: &str, method: &str, params: Value) -> Value {

@@ -350,7 +350,7 @@ class PanelApiWindowMixin:
 
         return browser_overlay.command(str(pane_id or ""), str(command or ""))
 
-    def browser_pane_logins(self, action: str = "state") -> dict[str, Any]:
+    def browser_pane_logins(self, action: str = "state", arg: str = "") -> dict[str, Any]:
         return _launcher_only("browser_pane_logins")
 
     def browser_pane_state(self, pane_id: str) -> dict[str, Any]:

@@ -25,7 +25,8 @@ _CDP_KEYS = ("user_data_dir", "ebwebview_dir", "devtools_port", "devtools_path",
              "chrome_devtools_mcp_args", "hint")
 _NAMES = ("list_panes", "pick_pane_id", "get_state", "navigate", "command", "devtools", "evaluate",
           "render_behind", "push_tab_command", "site_security_info", "clear_browsing_data",
-          "runtime_info", "cdp_info", "agent_sites", "ask_site", "remove_site")
+          "runtime_info", "cdp_info", "agent_sites", "ask_site", "remove_site",
+          "saved_logins", "sign_in")
 _GONE = "Ducky's window isn't open"
 _LATE = "Ducky's window didn't answer"
 
@@ -184,6 +185,17 @@ def evaluate(pane_id: str, expression: str, timeout_s: float = 30.0) -> dict[str
         text = (details.get("exception") or {}).get("description") or details.get("text") or "script error"
         return {"ok": False, "error": str(text)[:500]}
     return {"ok": True, "value": (reply.get("result") or {}).get("value")}
+
+
+def saved_logins() -> dict[str, Any]:
+    """The logins the person saved for their agents: ``{ok, accounts: [{id, site, user}]}``. Never a
+    password: the launcher keeps those and tells nobody."""
+    return ask("browser_pane_command", "", "accounts")
+
+
+def sign_in(pane_id: str, login_id: str) -> dict[str, Any]:
+    """The launcher signs in with a saved login in that pane: ``{ok, result, site, user, error?}``."""
+    return ask("browser_pane_command", (pane_id or "").strip(), "sign_in", str(login_id or ""), timeout=75.0)
 
 
 def render_behind(pane_id: str, seconds: float = 60.0) -> dict[str, Any]:

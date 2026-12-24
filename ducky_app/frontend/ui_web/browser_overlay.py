@@ -170,6 +170,16 @@ def remove_site(host: str) -> str:
     return _NO_LAUNCHER
 
 
+def saved_logins() -> dict[str, Any]:
+    """The logins the person saved for their agents: only the launcher has them."""
+    return {"ok": False, "error": _NO_LAUNCHER}
+
+
+def sign_in(pane_id: str, login_id: str) -> dict[str, Any]:
+    """Sign in with a saved login: only the launcher can."""
+    return {"ok": False, "error": _NO_LAUNCHER}
+
+
 # Account, payment, bank and password pages agents never script, even with every site allowed:
 # there an agent fooled by a page could change a password, 2-step, recovery email or card.
 # The launcher checks the same file for its own panes (api/browser_sites.rs).
