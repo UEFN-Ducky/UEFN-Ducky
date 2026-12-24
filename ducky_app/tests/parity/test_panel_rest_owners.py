@@ -243,7 +243,9 @@ _NO_PARITY_TEST = set(
     # Ducky's own window alone may call these: Python refuses, `browser_sites.rs` has their tests.
     "browser_site_ask browser_site_remove browser_sites_list "
     # The launcher's own call with a drop's real paths: `app_info_drop.rs` and test_api_update_file_drop.py.
-    "file_drop_import".split()
+    "file_drop_import "
+    # Dims the real screen around another program's window: `tools/panel/ui.rs` has its tests.
+    "window_spotlight_replay".split()
 )
 # ponytail: pure reads and checks that could have a parity test and have none yet; each
 # owner's next parity file names its method here out.

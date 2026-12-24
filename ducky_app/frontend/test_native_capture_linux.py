@@ -122,26 +122,25 @@ def x_listening(n: int | str) -> bool:
 def xvfb(monkeypatch):
     if not _xvfb_ready():
         pytest.skip("needs Linux with Xvfb, mss and python-xlib")
-    disp = f":{90 + os.getpid() % 100}"
-    proc = subprocess.Popen(["Xvfb", disp, "-screen", "0", "1600x900x24", "-nolisten", "tcp"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Xvfb picks a free number itself: one made from the process id could be :99, xvfb-run's own
+    # server. Ours then ended, and the window reached past the edge of that smaller screen.
+    read_fd, write_fd = os.pipe()
+    proc = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1600x900x24", "-nolisten", "tcp"],
+                            pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as told:
+        number = told.readline().strip()  # empty when Xvfb ended without a display
+    if not number:
+        proc.kill()
+        proc.wait()
+        pytest.fail("Xvfb did not start")
+    disp = f":{number}"
     monkeypatch.setenv("DISPLAY", disp)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
     from Xlib import display
 
-    for _ in range(50):
-        if not x_listening(disp[1:]):
-            time.sleep(0.1)
-            continue
-        try:
-            d = display.Display(disp)
-            break
-        except Exception:
-            time.sleep(0.1)
-    else:
-        proc.kill()
-        pytest.skip("Xvfb did not start")
+    d = display.Display(disp)
     yield d
     d.close()
     proc.kill()

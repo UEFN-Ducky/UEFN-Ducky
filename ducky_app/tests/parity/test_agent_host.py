@@ -168,4 +168,5 @@ def test_play_nodes_offline_match(rust_store) -> None:
     assert step("uefn.check", {"project": str(Path.home() / "Nope")}) == {"answer": play.check_uefn({"project": str(Path.home() / "Nope")})}
     assert step("uefn.game.start", {"wait_player": 5}) == {"answer": play.start_game({"wait_player": 5})}
     assert step("uefn.game.stop") == {"answer": play.stop_game({})}
-    assert "doesn't answer this yet" in step("uefn.launch")["error"]
+    # The window steps (uefn.launch, ...) answer now and would start UEFN: a type nobody has.
+    assert "doesn't answer this yet" in step("uefn.unknown")["error"]

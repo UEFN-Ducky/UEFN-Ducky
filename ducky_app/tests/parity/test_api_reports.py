@@ -364,7 +364,8 @@ def logs(rust_store, python):
         # The sandbox's job journal shares the folder and is no log: the running Rust backend
         # makes it whenever its job list is first read, in either half of the comparison.
         found.pop("sandbox-operations.jsonl", None)
-        return dict(sorted(found.items()))
+        # Nor is the crash report's memory history: a heartbeat adds to it whenever one is due.
+        return {name: text for name, text in sorted(found.items()) if not name.startswith("crash/memory/")}
 
     class Logs:
         @staticmethod
