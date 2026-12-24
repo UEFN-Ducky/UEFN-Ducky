@@ -98,7 +98,7 @@ fn make(env: &ICoreWebView2Environment) {
         w.host = Some(host);
         w.gen
     });
-    if make_controller(env, host, false, move |ctrl| made(gen, ctrl)).is_err() {
+    if make_controller(env, host, false, "", move |ctrl| made(gen, ctrl)).is_err() {
         drop_it();
     }
 }
@@ -126,7 +126,7 @@ fn made(gen: u64, ctrl: Option<ICoreWebView2Controller>) {
     state(|w| w.ctrl = Some(ctrl));
 }
 
-/// The warm control and its host window, for the first saved page that opens in `parent`.
+/// The warm control and its host window, for the first page of the main profile that opens in `parent`.
 /// None: none is ready there; the page makes its own.
 pub(super) fn take(parent: HWND) -> Option<(HWND, ICoreWebView2Controller)> {
     state(|w| {

@@ -2,15 +2,15 @@
 //! so a site without "remember me" signed people out at each Ducky start; Chrome's "Continue
 //! where you left off" keeps them, and its flag does nothing in WebView2.
 //!
-//! They are noted, sealed for this Windows user, in `session.bin` beside the profile a moment
-//! after a page changed ([`changed`]), and set again before the first page of the next browser
-//! shows ([`before_first_page`]). Never those of account and payment pages, never a private
+//! They are noted, sealed for this Windows user, in a file for each profile ([`file`]) a moment
+//! after a page changed ([`changed`]), and set again before the profile's first page of the next
+//! browser shows ([`before_first_page`]). Never those of account and payment pages, never a private
 //! page's, and none at all when the person chose `lasting`.
 //!
 //! A child of `browser_pane.rs`, which holds the panes.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
@@ -26,18 +26,36 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, KillTimer, SetTimer};
 
 use super::environment::profile_dir;
-use super::{later, with, Pane};
+use super::{later, profiles, with, Pane};
 
+/// The main profile's.
 pub(super) const FILE: &str = "session.bin";
-const TEMP: &str = "session.bin.new";
+/// After a file's name while it is being written.
+const HALF: &str = ".new";
 /// The second secret of the seal: no other sealed Ducky file opens as this one.
 const ENTROPY: &[u8] = b"browser-session";
 /// A sign-in nobody used for this long is not brought back.
 const MAX_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
 /// Pages change cookies in bursts (a sign-in sets several): one note after the last.
 const NOTE_AFTER_MS: u32 = if cfg!(test) { 300 } else { 10_000 };
+/// The cookies of the page's own profile. `Storage.getCookies` and `Storage.setCookies` mean the main
+/// profile's, whatever page they are asked of.
+pub(super) const LIST: &str = "Network.getAllCookies";
+const SET: &str = "Network.setCookies";
 /// What a cookie to set again keeps of the cookie as the browser listed it.
 const FIELDS: &[&str] = &["name", "value", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme", "sourcePort", "partitionKey"];
+
+/// The file in the account's folder with the cookies of `profile`.
+pub(super) fn file(profile: &str) -> String {
+    if profile.is_empty() { FILE.into() } else { format!("session-{profile}.bin") }
+}
+
+/// `name` is one of [`file`]'s, whole or half written.
+fn is_note(name: &str) -> bool {
+    let whole = name.strip_suffix(HALF).unwrap_or(name);
+    let added = whole.strip_prefix("session-").and_then(|rest| rest.strip_suffix(".bin"));
+    whole == FILE || added.is_some_and(profiles::is_added)
+}
 
 /// Runs `then` once: with the answer, or with None when WebView2 drops the handler unanswered.
 struct Then(Option<Box<dyn FnOnce(Option<Value>)>>);
@@ -73,8 +91,8 @@ pub(super) fn ask(page: &ICoreWebView2, method: &str, params: Value, then: impl 
     let _ = unsafe { page.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params.to_string()), &done) };
 }
 
-/// A cookie of `Storage.getCookies` as `Storage.setCookies` takes it again, when it is one to
-/// keep: no end date, not in a partition nobody can name, not of an account or payment page.
+/// A cookie of [`LIST`] as [`SET`] takes it again, when it is one to keep: no end date, not in a
+/// partition nobody can name, not of an account or payment page.
 fn kept(cookie: &Value) -> Option<Value> {
     if cookie.get("session") != Some(&json!(true)) || cookie.get("partitionKeyOpaque") == Some(&json!(true)) {
         return None;
@@ -141,70 +159,83 @@ fn unix(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Note `cookies` in `dir`, sealed; none: no file.
-fn write(dir: &Path, cookies: &[Value]) -> std::io::Result<()> {
+/// Note the `cookies` of `profile` in `dir`, sealed; none: no file.
+fn write(dir: &Path, profile: &str, cookies: &[Value]) -> std::io::Result<()> {
     if cookies.is_empty() {
-        return remove(dir);
+        return remove(dir, profile);
     }
+    let name = file(profile);
+    let half = dir.join(format!("{name}{HALF}"));
     let body = json!({"noted": unix(SystemTime::now()), "cookies": cookies}).to_string();
     let sealed = seal::protect(body.as_bytes(), Some(ENTROPY)).map_err(|_| std::io::Error::other("sealing failed"))?;
     // Never half a file: a Ducky killed while writing, or a power cut, leaves the last whole one.
-    let mut file = std::fs::File::create(dir.join(TEMP))?;
-    file.write_all(&sealed)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(dir.join(TEMP), dir.join(FILE))
+    let mut out = std::fs::File::create(&half)?;
+    out.write_all(&sealed)?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&half, dir.join(name))
 }
 
-fn remove(dir: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(dir.join(TEMP));
-    match std::fs::remove_file(dir.join(FILE)) {
+fn remove(dir: &Path, profile: &str) -> std::io::Result<()> {
+    let name = file(profile);
+    let _ = std::fs::remove_file(dir.join(format!("{name}{HALF}")));
+    match std::fs::remove_file(dir.join(name)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-/// The cookies noted in `dir`, as of `now`. A file too old goes unread.
-fn read(dir: &Path, now: SystemTime) -> Vec<Value> {
-    let path = dir.join(FILE);
+/// The cookies of `profile` noted in `dir`, as of `now`. A file too old goes unread.
+fn read(dir: &Path, profile: &str, now: SystemTime) -> Vec<Value> {
+    let path = dir.join(file(profile));
     let Ok(changed) = std::fs::metadata(&path).and_then(|m| m.modified()) else { return Vec::new() };
     let old = |at: SystemTime| now.duration_since(at).is_ok_and(|age| age > MAX_AGE);
     if old(changed) {
-        let _ = remove(dir);
+        let _ = remove(dir, profile);
         return Vec::new();
     }
     let opened = std::fs::read(&path).ok().and_then(|raw| seal::unprotect(&raw, Some(ENTROPY)).ok());
     let Some(body) = opened.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
-        let _ = remove(dir); // another user's, or broken: of no use to anybody
+        let _ = remove(dir, profile); // another user's, or broken: of no use to anybody
         return Vec::new();
     };
     let noted = UNIX_EPOCH + Duration::from_secs(body["noted"].as_u64().unwrap_or(0));
     if old(noted) {
-        let _ = remove(dir);
+        let _ = remove(dir, profile);
         return Vec::new();
     }
     body["cookies"].as_array().cloned().unwrap_or_default()
 }
 
-/// The saved logins are gone: their session cookies too.
-pub(super) fn forget() {
+/// The saved logins of `profile` are gone: their session cookies too.
+pub(super) fn forget(profile: &str) {
     if let Some(dir) = profile_dir() {
-        forget_in(&dir);
+        forget_in(&dir, profile);
     }
 }
 
-/// [`forget`] for the profile in `dir`.
-pub(super) fn forget_in(dir: &Path) {
-    let _ = remove(dir);
+/// [`forget`] in the account's folder `dir`.
+pub(super) fn forget_in(dir: &Path, profile: &str) {
+    let _ = remove(dir, profile);
+}
+
+/// The person wants none kept: every profile's note goes, also of those that aren't open.
+fn forget_all(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if is_note(&entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 thread_local! {
     /// The one timer of [`changed`], while it runs.
     static TIMER: Cell<usize> = const { Cell::new(0) };
-    static RESTORE: RefCell<Restore> = RefCell::default();
+    /// By profile.
+    static RESTORE: RefCell<HashMap<String, Restore>> = RefCell::default();
 }
 
-/// [`before_first_page`] of the browser running now.
+/// [`before_first_page`] of one profile in the browser running now.
 #[derive(Default)]
 struct Restore {
     /// The browser process it was done for.
@@ -212,6 +243,10 @@ struct Restore {
     busy: bool,
     /// What waits for it to end.
     waiting: Vec<Box<dyn FnOnce()>>,
+}
+
+fn turn_of<R>(profile: &str, f: impl FnOnce(&mut Restore) -> R) -> R {
+    RESTORE.with(|r| f(r.borrow_mut().entry(profile.to_string()).or_default()))
 }
 
 /// A page changed what it keeps: note the cookies a moment later, once for all pages.
@@ -229,38 +264,57 @@ unsafe extern "system" fn on_timer(_: HWND, _: u32, id: usize, _: u32) {
     note_then(|| {});
 }
 
-/// Note the cookies to keep, then `then`. With no saved page open there is nothing new: what was
-/// noted stays, also when Ducky ends without the Browser having been opened. A page whose window
-/// is gone answers nothing any more.
+/// Note the cookies to keep of every open profile, then `then`, once. With no saved page open there
+/// is nothing new: what was noted stays, also when Ducky ends without the Browser having been
+/// opened. A page whose window is gone answers nothing any more.
 pub(super) fn note_then(then: impl FnOnce() + 'static) {
     let answers = |x: &Pane| x.ready && !x.private && unsafe { IsWindow(Some(x.host)) }.as_bool();
-    match with(|p| p.list.iter().find(|x| answers(x)).and_then(|x| x.webview.clone())) {
-        Some(page) => note_through(&page, then),
-        None => then(),
-    }
-}
-
-/// [`note_then`] through `page`, a saved one: the last page while it closes. `then` may close it:
-/// it never runs inside the page's own reply.
-pub(super) fn note_through(page: &ICoreWebView2, then: impl FnOnce() + 'static) {
-    note(page, move || later(then));
-}
-
-fn note(page: &ICoreWebView2, then: impl FnOnce() + 'static) {
-    if !with(|p| p.keep_session) {
-        forget();
+    let page_of = |name: &str| with(|p| p.list.iter().find(|x| x.profile == name && answers(x)).and_then(|x| x.webview.clone()));
+    let pages: Vec<(String, ICoreWebView2)> =
+        profiles::open_ones().into_iter().filter_map(|(name, _)| page_of(&name).map(|page| (name, page))).collect();
+    if pages.is_empty() {
         return then();
     }
-    // Noted while the last ones are still being set, half of them would be lost.
-    if RESTORE.with(|r| r.borrow().busy) {
-        let page = page.clone();
-        return RESTORE.with(|r| r.borrow_mut().waiting.push(Box::new(move || note(&page, then))));
+    let left = Rc::new(Cell::new(pages.len()));
+    let then = Rc::new(Cell::new(Some(then)));
+    for (name, page) in pages {
+        let (left, then) = (Rc::clone(&left), Rc::clone(&then));
+        note(&page, &name, move || {
+            left.set(left.get() - 1);
+            if left.get() == 0 {
+                if let Some(then) = then.take() {
+                    later(then);
+                }
+            }
+        });
     }
-    let Some(dir) = profile_dir() else { return then() };
-    ask(page, "Storage.getCookies", json!({}), move |reply| {
+}
+
+/// [`note_then`] for `profile` alone, through `page`, a saved one of it: its last page while it
+/// closes. `then` may close it: it never runs inside the page's own reply.
+pub(super) fn note_through(page: &ICoreWebView2, profile: &str, then: impl FnOnce() + 'static) {
+    note(page, profile, move || later(then));
+}
+
+fn note(page: &ICoreWebView2, profile: &str, then: impl FnOnce() + 'static) {
+    let dir = profile_dir();
+    if !with(|p| p.keep_session) {
+        if let Some(dir) = dir {
+            forget_all(&dir);
+        }
+        return then();
+    }
+    let whose = profile.to_string();
+    // Noted while the last ones are still being set, half of them would be lost.
+    if turn_of(profile, |r| r.busy) {
+        let page = page.clone();
+        return turn_of(profile, |r| r.waiting.push(Box::new(move || note(&page, &whose, then))));
+    }
+    let Some(dir) = dir else { return then() };
+    ask(page, LIST, json!({}), move |reply| {
         if let Some(list) = reply.as_ref().and_then(|r| r["cookies"].as_array()) {
             let keep: Vec<Value> = list.iter().filter_map(kept).collect();
-            if write(&dir, &keep).is_err() {
+            if write(&dir, &whose, &keep).is_err() {
                 eprintln!("[browser] could not note the session cookies");
             }
         }
@@ -268,65 +322,78 @@ fn note(page: &ICoreWebView2, then: impl FnOnce() + 'static) {
     });
 }
 
-/// Set the noted cookies the browser of `page` doesn't have yet, then `then`. Once per browser
-/// process: a later call only waits for the first.
-pub(super) fn before_first_page(page: &ICoreWebView2, then: impl FnOnce() + 'static) {
+/// Set the noted cookies of `profile` that the browser of `page` doesn't have yet, then `then`. Once
+/// per browser process and profile: a later call only waits for the first.
+pub(super) fn before_first_page(page: &ICoreWebView2, profile: &str, then: impl FnOnce() + 'static) {
     let mut pid = 0u32;
     let _ = unsafe { page.BrowserProcessId(&mut pid) };
-    let (done, busy) = RESTORE.with(|r| {
-        let r = r.borrow();
-        (r.done_for == Some(pid), r.busy)
-    });
-    if done && !busy {
+    if turn_of(profile, |r| r.busy) {
+        // Looked at again after it: the page it went through may have closed meanwhile.
+        let (page, whose) = (page.clone(), profile.to_string());
+        return turn_of(profile, |r| r.waiting.push(Box::new(move || before_first_page(&page, &whose, then))));
+    }
+    if is_done(profile, pid) {
         return then();
     }
-    RESTORE.with(|r| {
-        let mut r = r.borrow_mut();
+    begin(profile, pid, then);
+    restore(page, profile);
+}
+
+fn is_done(profile: &str, pid: u32) -> bool {
+    turn_of(profile, |r| r.done_for == Some(pid))
+}
+
+fn begin(profile: &str, pid: u32, then: impl FnOnce() + 'static) {
+    turn_of(profile, |r| {
         r.waiting.push(Box::new(then));
         (r.done_for, r.busy) = (Some(pid), true);
     });
-    if !busy {
-        restore(page);
+}
+
+/// The last page of `profile` closed, and the browser may let go of its cookies: they are set again
+/// before its next first page. Not when that page came up while the last one was being noted.
+pub(super) fn closed(profile: &str) {
+    if !with(|p| p.list.iter().any(|x| !x.private && x.profile == profile && x.webview.is_some())) {
+        turn_of(profile, |r| r.done_for = None);
     }
 }
 
-fn restore(page: &ICoreWebView2) {
-    let keep = with(|p| p.keep_session);
-    let dir = profile_dir();
-    let noted = match (&dir, keep) {
-        (Some(dir), true) => read(dir, SystemTime::now()),
-        _ => {
-            forget();
+fn restore(page: &ICoreWebView2, profile: &str) {
+    let noted = match (profile_dir(), with(|p| p.keep_session)) {
+        (Some(dir), true) => read(&dir, profile, SystemTime::now()),
+        (Some(dir), false) => {
+            forget_all(&dir);
             Vec::new()
         }
+        (None, _) => Vec::new(),
     };
     if noted.is_empty() {
-        return restored();
+        return restored(profile);
     }
-    let on = page.clone();
-    ask(page, "Storage.getCookies", json!({}), move |reply| {
-        let Some(there) = reply.as_ref().and_then(|r| r["cookies"].as_array()).cloned() else { return restored() };
+    let (on, whose) = (page.clone(), profile.to_string());
+    ask(page, LIST, json!({}), move |reply| {
+        let Some(there) = reply.as_ref().and_then(|r| r["cookies"].as_array()).cloned() else { return restored(&whose) };
         let to_set = missing(noted, &there);
         if to_set.is_empty() {
-            return restored();
+            return restored(&whose);
         }
         // All in one call: the first page waits for this. One the browser refuses refuses the
         // whole list; then each goes alone.
         let page = on.clone();
-        ask(&on, "Storage.setCookies", json!({"cookies": to_set}), move |reply| {
-            if reply.is_some() { restored() } else { one_by_one(&page, to_set) }
+        ask(&on, SET, json!({"cookies": to_set}), move |reply| {
+            if reply.is_some() { restored(&whose) } else { one_by_one(&page, whose, to_set) }
         });
     });
 }
 
-fn one_by_one(page: &ICoreWebView2, cookies: Vec<Value>) {
+fn one_by_one(page: &ICoreWebView2, profile: String, cookies: Vec<Value>) {
     let left = Rc::new(Cell::new(cookies.len()));
     for cookie in cookies {
-        let left = Rc::clone(&left);
+        let (left, whose) = (Rc::clone(&left), profile.clone());
         set(page, cookie, true, move || {
             left.set(left.get() - 1);
             if left.get() == 0 {
-                restored();
+                restored(&whose);
             }
         });
     }
@@ -335,7 +402,7 @@ fn one_by_one(page: &ICoreWebView2, cookies: Vec<Value>) {
 fn set(page: &ICoreWebView2, cookie: Value, retry: bool, done: impl FnOnce() + 'static) {
     let again = page.clone();
     let tried = cookie.clone();
-    ask(page, "Storage.setCookies", json!({"cookies": [cookie]}), move |reply| {
+    ask(page, SET, json!({"cookies": [cookie]}), move |reply| {
         match other_form(&tried).filter(|_| reply.is_none() && retry) {
             Some(other) => set(&again, other, false, done),
             None => done(),
@@ -343,10 +410,9 @@ fn set(page: &ICoreWebView2, cookie: Value, retry: bool, done: impl FnOnce() + '
     });
 }
 
-/// Every page waiting for the cookies may go on.
-fn restored() {
-    let waiting = RESTORE.with(|r| {
-        let mut r = r.borrow_mut();
+/// Every page waiting for the cookies of `profile` may go on.
+fn restored(profile: &str) {
+    let waiting = turn_of(profile, |r| {
         r.busy = false;
         std::mem::take(&mut r.waiting)
     });
@@ -439,12 +505,12 @@ mod tests {
     fn a_sealed_note_opens_again_and_shows_no_value() {
         let dir = dir("seal");
         let cookies = vec![json!({"name": "sid", "value": "secret-value-123", "url": "https://news.example/"})];
-        write(&dir, &cookies).unwrap();
+        write(&dir, "", &cookies).unwrap();
         let raw = std::fs::read(dir.join(FILE)).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("secret-value-123"));
-        assert!(!dir.join(TEMP).exists());
-        assert_eq!(read(&dir, SystemTime::now()), cookies);
-        write(&dir, &[]).unwrap();
+        assert!(!dir.join("session.bin.new").exists());
+        assert_eq!(read(&dir, "", SystemTime::now()), cookies);
+        write(&dir, "", &[]).unwrap();
         assert!(!dir.join(FILE).exists(), "nothing to keep: no file");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -452,9 +518,9 @@ mod tests {
     #[test]
     fn a_note_older_than_14_days_is_deleted_unread() {
         let dir = dir("old");
-        write(&dir, &[json!({"name": "sid", "value": "v", "url": "https://news.example/"})]).unwrap();
-        assert_eq!(read(&dir, SystemTime::now() + Duration::from_secs(13 * 24 * 3600)).len(), 1);
-        assert!(read(&dir, SystemTime::now() + Duration::from_secs(15 * 24 * 3600)).is_empty());
+        write(&dir, "", &[json!({"name": "sid", "value": "v", "url": "https://news.example/"})]).unwrap();
+        assert_eq!(read(&dir, "", SystemTime::now() + Duration::from_secs(13 * 24 * 3600)).len(), 1);
+        assert!(read(&dir, "", SystemTime::now() + Duration::from_secs(15 * 24 * 3600)).is_empty());
         assert!(!dir.join(FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -463,8 +529,60 @@ mod tests {
     fn a_broken_note_is_deleted() {
         let dir = dir("broken");
         std::fs::write(dir.join(FILE), b"not sealed").unwrap();
-        assert!(read(&dir, SystemTime::now()).is_empty());
+        assert!(read(&dir, "", SystemTime::now()).is_empty());
         assert!(!dir.join(FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const WORK: &str = "ducky-work1a";
+
+    #[test]
+    fn every_profile_has_a_note_of_its_own() {
+        assert_eq!((file("").as_str(), file(WORK).as_str()), (FILE, "session-ducky-work1a.bin"));
+        let dir = dir("two");
+        let cookie = |value: &str| vec![json!({"name": "sid", "value": value, "url": "https://news.example/"})];
+        write(&dir, "", &cookie("alice")).unwrap();
+        write(&dir, WORK, &cookie("bob")).unwrap();
+        assert_eq!(read(&dir, "", SystemTime::now()), cookie("alice"));
+        assert_eq!(read(&dir, WORK, SystemTime::now()), cookie("bob"));
+        forget_in(&dir, WORK);
+        assert!(read(&dir, WORK, SystemTime::now()).is_empty());
+        assert_eq!(read(&dir, "", SystemTime::now()), cookie("alice"));
+        write(&dir, WORK, &cookie("bob")).unwrap();
+        write(&dir, "", &[]).unwrap();
+        assert_eq!(read(&dir, WORK, SystemTime::now()), cookie("bob"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_none_to_keep_every_note_goes_and_nothing_else() {
+        let dir = dir("all");
+        let notes = [FILE, "session.bin.new", "session-ducky-work1a.bin", "session-ducky-work1a.bin.new"];
+        let others = ["tidied.json", "profiles.gone", "session-notes.bin"];
+        for name in notes.iter().chain(&others) {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        forget_all(&dir);
+        assert!(notes.iter().all(|name| !dir.join(name).exists()));
+        assert!(others.iter().all(|name| dir.join(name).exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_closed_profile_is_due_again_and_no_other() {
+        let went_on = Rc::new(Cell::new(0));
+        for profile in ["", WORK] {
+            assert!(!is_done(profile, 7));
+            let count = Rc::clone(&went_on);
+            begin(profile, 7, move || count.set(count.get() + 1));
+        }
+        restored(WORK);
+        assert_eq!(went_on.get(), 1, "the main profile's page still waits");
+        restored("");
+        assert_eq!(went_on.get(), 2);
+        assert!(is_done("", 7) && is_done(WORK, 7));
+        assert!(!is_done(WORK, 8), "another browser process");
+        closed(WORK);
+        assert!(is_done("", 7) && !is_done(WORK, 7));
     }
 }

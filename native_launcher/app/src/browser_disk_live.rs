@@ -13,10 +13,10 @@ fn big_page() -> String {
     format!("<!doctype html><title>DONE</title><!--{}-->", "x".repeat(1 << 20))
 }
 
-/// Whether the whole big page is in the cache: anything big gets a file of its own there (`f_…`),
-/// beside tables that stay the same size when they are empty.
-fn big_page_cached(eb: &Path) -> bool {
-    let list = std::fs::read_dir(eb.join("Default").join("Cache").join("Cache_Data"));
+/// Whether the whole big page is in the cache of `profile`: anything big gets a file of its own there
+/// (`f_…`), beside tables that stay the same size when they are empty.
+fn big_page_cached(eb: &Path, profile: &str) -> bool {
+    let list = std::fs::read_dir(profiles::folder(eb, profile).join("Cache").join("Cache_Data"));
     let mut files = list.into_iter().flatten().flatten();
     files.any(|f| f.file_name().to_string_lossy().starts_with("f_") && f.metadata().is_ok_and(|m| m.len() > 1 << 20))
 }
@@ -30,15 +30,32 @@ fn live_cache_clear_keeps_the_login() {
     assert_eq!(pc.page(TAB, "/cached", "keep"), "DONE");
     let eb = profile_dir().unwrap().join("EBWebView");
     // The browser writes its cache a moment after the page shows.
-    let cached = wait_for(Duration::from_secs(20), || big_page_cached(&eb).then(|| disk::cache_bytes(&eb)));
+    let cached = wait_for(Duration::from_secs(20), || big_page_cached(&eb, "").then(|| disk::cache_bytes(&eb)));
     let cached = cached.unwrap_or_else(|| panic!("the page was never cached: {} bytes", disk::cache_bytes(&eb)));
     let account = environment::account_dir().unwrap();
     disk::clear_cache(account.clone());
     let stamped = wait_for(Duration::from_secs(30), || account.join("tidied.json").is_file().then_some(()));
     assert!(stamped.is_some(), "the cache was never cleared");
-    assert!(wait_for(Duration::from_secs(10), || (!big_page_cached(&eb)).then_some(())).is_some(), "the page is still cached");
+    assert!(wait_for(Duration::from_secs(10), || (!big_page_cached(&eb, "")).then_some(())).is_some(), "the page is still cached");
     assert!(disk::cache_bytes(&eb) + 1_000_000 < cached, "{} of {cached} bytes still cached", disk::cache_bytes(&eb));
     assert_eq!(pc.page(TAB, "/show", "keep"), KEPT);
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_cache_clear_reaches_every_open_profile() {
+    let pc = Pc::new();
+    pc.site.set("/cached", "Cache-Control: max-age=86400\r\n", &big_page());
+    for tab in [TAB, "plugin:browser:browser~uwork1abc9de::t1"] {
+        assert_eq!(pc.page(tab, "/cached", "keep"), "DONE");
+    }
+    let eb = profile_dir().unwrap().join("EBWebView");
+    let both = |cached: bool| ["", "ducky-work1a"].iter().all(|profile| big_page_cached(&eb, profile) == cached).then_some(());
+    assert!(wait_for(Duration::from_secs(20), || both(true)).is_some(), "the page was never cached in both");
+    let account = environment::account_dir().unwrap();
+    disk::clear_cache(account.clone());
+    assert!(wait_for(Duration::from_secs(30), || account.join("tidied.json").is_file().then_some(())).is_some(), "never cleared");
+    assert!(wait_for(Duration::from_secs(10), || both(false)).is_some(), "the page is still cached");
 }
 
 /// The app's answer to "may this tab sleep?", as the Browser's page asks it. On a busy PC a page

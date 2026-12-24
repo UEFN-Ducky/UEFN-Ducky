@@ -43,6 +43,10 @@ wry = { version = "0.53", features = ["devtools"] }
 # The same versions as crates/window, so the EXE links one `windows` crate.
 [target.'cfg(windows)'.dependencies]
 regex = "1"
+# An extension from the Chrome Web Store (`browser_crx.rs`): its signature and its zip.
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+sha2 = "0.10"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 webview2-com = "0.38"
 windows-core = "0.61"
 windows = { version = "0.61", features = [

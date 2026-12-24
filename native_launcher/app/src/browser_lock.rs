@@ -137,6 +137,13 @@ pub(super) struct Claim {
     locked: bool,
 }
 
+impl Claim {
+    /// The folder's logins are readable: nothing in it is sealed.
+    pub(super) fn is_open(&self) -> bool {
+        !self.locked
+    }
+}
+
 /// Before the browser opens the account's folder, on a thread: from here on nobody else locks it
 /// (a helper that a killed Ducky left might), and what a crash left half done is finished.
 /// `wait` runs when somebody has it now. None: they still have it.

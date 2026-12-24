@@ -154,6 +154,10 @@ pub(super) fn start_env() {
         }
         let claim = if free && claims { super::lock::claim(&profile, waiting) } else { None };
         let held = !free || (claims && claim.is_none());
+        if !held && claim.as_ref().is_none_or(super::lock::Claim::is_open) {
+            super::profiles::finish_removals(&profile);
+            super::extensions::check_folders(&account);
+        }
         super::super::capture::on_ui_from(wake, move || {
             if held {
                 on_env(&profile, Err(HELD));
@@ -210,7 +214,8 @@ fn open_env(dir: PathBuf) {
         options.set_additional_browser_arguments(args.clone());
         // Alone: another program with the same options would join this browser and act as the person.
         options.set_exclusive_user_data_folder_access(true);
-        // For the blocker's own rules only: no other extension is ever added.
+        // For the blocker's own rules and what the person added (`browser_extensions.rs`); `settle_in`
+        // in `browser_shield.rs` removes every other.
         options.set_are_browser_extensions_enabled(true);
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
@@ -265,17 +270,22 @@ fn watch_version(env: &ICoreWebView2Environment) {
     let _ = unsafe { env.add_NewBrowserVersionAvailable(&handler, &mut token) };
 }
 
-/// A control in `host`, saved or InPrivate. `done` gets it, or None when it could not start.
+/// A control in `host`, saved in `profile` ("" the main one) or InPrivate. `done` gets it, or None
+/// when it could not start.
 pub(super) fn make_controller(
     env: &ICoreWebView2Environment,
     host: HWND,
     private: bool,
+    profile: &str,
     done: impl FnOnce(Option<ICoreWebView2Controller>) + 'static,
 ) -> windows::core::Result<()> {
     unsafe {
         let env10 = env.cast::<ICoreWebView2Environment10>()?;
         let opts = env10.CreateCoreWebView2ControllerOptions()?;
         opts.SetIsInPrivateModeEnabled(private)?;
+        if !private && !profile.is_empty() {
+            opts.SetProfileName(&HSTRING::from(profile))?;
+        }
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |res: windows::core::Result<()>, ctrl: Option<ICoreWebView2Controller>| {
                 done(res.ok().and(ctrl));
@@ -287,11 +297,10 @@ pub(super) fn make_controller(
 }
 
 pub(super) fn create_controller(id: &str, env: &ICoreWebView2Environment) {
-    let Some((host, gen, private)) = with(|p| p.get(id).filter(|x| x.controller.is_none()).map(|x| (x.host, x.gen, x.private))) else {
-        return;
-    };
+    let wanted = with(|p| p.get(id).filter(|x| x.controller.is_none()).map(|x| (x.host, x.gen, x.private, x.profile.clone())));
+    let Some((host, gen, private, profile)) = wanted else { return };
     let key = id.to_string();
-    if make_controller(env, host, private, move |ctrl| on_controller(&key, gen, ctrl)).is_err() {
+    if make_controller(env, host, private, &profile, move |ctrl| on_controller(&key, gen, ctrl)).is_err() {
         fail(id, gen, SESSION_FAILED);
     }
 }

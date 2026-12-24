@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 
 use super::environment::profile_dir;
 use super::live::*;
-use super::{session, with};
+use super::{close, session, with};
+
+/// A page of an added profile.
+const WORK: &str = "plugin:browser:browser~uwork1abc9de::t1";
 
 /// The lasting cookie is back, the one without an end date is not.
 const LASTING_ONLY: &str = "DONE cookie=kept session=lost storage=kept database=kept";
@@ -34,6 +37,56 @@ fn live_session_cookies_survive_a_restart() {
     assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
     pc.restart();
     assert_eq!(pc.page(TAB, "/show", "keep"), KEPT);
+}
+
+/// Alice signs in to the main profile, Bob to the other one, on the same site.
+fn two_people(pc: &Pc) {
+    for (tab, name) in [(TAB, "alice"), (WORK, "bob")] {
+        let path = format!("/in-{name}");
+        pc.site.set(&path, &format!("Set-Cookie: who={name}; HttpOnly; Path=/\r\n"), "<title>DONE in</title>");
+        assert_eq!(pc.page(tab, &path, "keep"), "DONE in");
+    }
+    for path in ["/who", "/who-again"] {
+        pc.site.set(path, "", "<title>DONE COOKIES</title>");
+    }
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_session_cookies_of_two_profiles_survive_a_restart() {
+    let pc = Pc::new();
+    two_people(&pc);
+    pc.restart();
+    assert_eq!(pc.page(WORK, "/who", "keep"), "DONE who=bob");
+    assert_eq!(pc.page(TAB, "/who", "keep"), "DONE who=alice");
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_session_cookies_survive_their_profile_closing() {
+    let pc = Pc::new();
+    two_people(&pc);
+    close(WORK);
+    assert!(wait_for(Duration::from_secs(10), || with(|p| p.leaving.is_empty()).then_some(())).is_some(), "it never closed");
+    settle();
+    assert_eq!(pc.page(TAB, "/who", "keep"), "DONE who=alice");
+    assert_eq!(pc.page(WORK, "/who-again", "keep"), "DONE who=bob", "the browser never ended");
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_clearing_one_profile_leaves_the_other_signed_in() {
+    let pc = Pc::new();
+    two_people(&pc);
+    person_presses(true);
+    questions();
+    let cleared = ask("browser_clear_browsing_data", &[json!("cookies"), json!("work1a")]);
+    assert_eq!(cleared["ok"], json!(true), "{cleared}");
+    assert_eq!(questions(), ["Sign out of every website in this Browser profile?"]);
+    settle();
+    pc.restart();
+    assert_eq!(pc.page(WORK, "/who", "keep").trim_end(), "DONE");
+    assert_eq!(pc.page(TAB, "/who", "keep"), "DONE who=alice");
 }
 
 #[test]
@@ -127,9 +180,9 @@ fn jar() -> Vec<String> {
     let page = with(|p| p.get(TAB).and_then(|x| x.webview.clone())).expect("the page is open");
     let reply = std::rc::Rc::new(std::cell::RefCell::new(None));
     let into = std::rc::Rc::clone(&reply);
-    session::ask(&page, "Storage.getCookies", json!({}), move |r| *into.borrow_mut() = Some(r));
-    let listed = wait_for(Duration::from_secs(20), || reply.borrow_mut().take()).expect("no answer to Storage.getCookies");
-    let listed = listed.expect("Storage.getCookies failed");
+    session::ask(&page, session::LIST, json!({}), move |r| *into.borrow_mut() = Some(r));
+    let listed = wait_for(Duration::from_secs(20), || reply.borrow_mut().take()).expect("no answer");
+    let listed = listed.expect("the cookies weren't listed");
     let fields = ["name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "session", "partitionKey"];
     let mut rows: Vec<String> = listed["cookies"]
         .as_array()

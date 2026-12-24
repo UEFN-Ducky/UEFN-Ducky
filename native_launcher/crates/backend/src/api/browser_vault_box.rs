@@ -53,11 +53,26 @@ const STATE: &str = "state.json";
 const STATE_TMP: &str = "state.json.tmp";
 const KEEP_LOST_DAYS: i64 = 30;
 
-const DEFAULT: &str = "EBWebView/Default";
-const NETWORK: &str = "EBWebView/Default/Network";
-const FILES: [&str; 2] = ["session.bin", "EBWebView/Local State"];
-const PREFIXES: [(&str, &str); 4] = [(NETWORK, "Cookies"), (DEFAULT, "Login Data"), (DEFAULT, "Web Data"), (DEFAULT, "SharedStorage")];
-const DIRS: [&str; 6] = ["Local Storage", "IndexedDB", "Session Storage", "WebStorage", "databases", "File System"];
+const EB: &str = "EBWebView";
+/// The key of every profile's cookies.
+const LOCAL_STATE: &str = "EBWebView/Local State";
+/// The folder of the browser's main profile, and what WebView2 puts before the name of any other
+/// one for its folder: `WV2Profile_ducky-<six>` (`browser_profiles.rs` in the launcher).
+const MAIN: &str = "Default";
+const NAMED: &str = "WV2Profile_";
+/// Names of removed profiles whose folder may still be there: never sealed, gone at lock.
+const GONE: &str = "profiles.gone";
+/// The main profile's cookies without an end date; an added one's are in `session-<name>.bin`.
+const SESSION: &str = "session.bin";
+/// One of those half written by a Ducky that was killed: its cookies are readable too.
+const SESSION_PART: &str = ".bin.new";
+// In each profile's folder: files by how their names start, and whole folders.
+const PREFIXES: [(&str, &str); 4] = [("Network/", "Cookies"), ("", "Login Data"), ("", "Web Data"), ("", "SharedStorage")];
+const DIRS: [&str; 8] = [
+    "Local Storage", "IndexedDB", "Session Storage", "WebStorage", "databases", "File System",
+    // What the person's extensions keep.
+    "Local Extension Settings", "Sync Extension Settings",
+];
 // Pages and history Chromium keeps beside the logins: gone at lock, rebuilt by the browser.
 const CACHE_DIRS: [&str; 11] = [
     "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "Service Worker", "Sessions",
@@ -69,8 +84,6 @@ const HISTORY: [&str; 10] = [
     "Current Tabs", "Last Session", "Last Tabs",
 ];
 const NETWORK_HISTORY: [&str; 2] = ["Network Persistent State", "Reporting and NEL"];
-/// `session.bin` half written by a Ducky that was killed: its cookies are readable too.
-const SESSION_PART: &str = "session.bin.new";
 
 const IN_USE: &str = "The Browser still has your logins open. Try again in a moment.";
 
@@ -359,42 +372,117 @@ fn restore_prev(profile: &Path, disk: &Disk) -> io::Result<()> {
     Ok(())
 }
 
-/// Deletes the readable logins, the page cache and Chromium's history files.
+/// Deletes the readable logins, the page cache and Chromium's history files of every profile, and
+/// all of a removed one.
 fn wipe(profile: &Path, disk: &Disk) -> io::Result<()> {
-    let (default, network) = (at(profile, DEFAULT), at(profile, NETWORK));
-    let in_dir = |name: &str| DIRS.iter().any(|d| name.starts_with(&format!("{DEFAULT}/{d}/")));
-    for name in collect(profile)?.iter().filter(|name| !in_dir(name.as_str())) {
+    let (kept, gone) = profiles(profile)?;
+    let eb = profile.join(EB);
+    for name in collect(profile)?.iter().filter(|name| !inside(name).is_some_and(|(_, rest)| in_dirs(rest))) {
         disk.remove(&at(profile, name))?;
     }
-    for dir in DIRS.iter().chain(CACHE_DIRS.iter()) {
-        disk.remove(&default.join(dir))?;
+    for one in kept {
+        let (folder, network) = (eb.join(&one), eb.join(&one).join("Network"));
+        for dir in DIRS.iter().chain(CACHE_DIRS.iter()) {
+            disk.remove(&folder.join(dir))?;
+        }
+        for leaf in leaves(&folder, &HISTORY)? {
+            disk.remove(&folder.join(leaf))?;
+        }
+        for leaf in leaves(&network, &NETWORK_HISTORY)? {
+            disk.remove(&network.join(leaf))?;
+        }
+    }
+    for one in gone {
+        disk.remove(&eb.join(&one))?;
+        disk.remove(&profile.join(note_of(&one)))?;
     }
     for dir in ROOT_CACHE_DIRS {
-        disk.remove(&profile.join("EBWebView").join(dir))?;
+        disk.remove(&eb.join(dir))?;
     }
-    for leaf in leaves(&default, &HISTORY)? {
-        disk.remove(&default.join(leaf))?;
+    for half in leaves(profile, &["session"])?.iter().filter(|name| name.ends_with(SESSION_PART)) {
+        disk.remove(&profile.join(half))?;
     }
-    for leaf in leaves(&network, &NETWORK_HISTORY)? {
-        disk.remove(&network.join(leaf))?;
-    }
-    disk.remove(&profile.join(SESSION_PART))
+    Ok(())
 }
 
 // ---- what goes in ----
 
-/// Every file the vault holds, by relative name with `/`, sorted (cookies before Local State).
-fn collect(profile: &Path) -> io::Result<Vec<String>> {
-    let mut out: Vec<String> = FILES.iter().filter(|name| at(profile, name).is_file()).map(|s| (*s).to_string()).collect();
-    for (dir, start) in PREFIXES {
-        out.extend(leaves(&at(profile, dir), &[start])?.into_iter().map(|leaf| format!("{dir}/{leaf}")));
+/// `name` is a profile the person added: `ducky-<six>`.
+fn is_added(name: &str) -> bool {
+    let six = |id: &str| id.len() == 6 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    name.strip_prefix("ducky-").is_some_and(six)
+}
+
+/// `folder`, in `EBWebView`, is a profile's: the main one's or one the person added.
+fn is_profile(folder: &str) -> bool {
+    folder == MAIN || folder.strip_prefix(NAMED).is_some_and(is_added)
+}
+
+/// The name of the profile in `folder`.
+fn name_of(folder: &str) -> &str {
+    folder.strip_prefix(NAMED).unwrap_or(folder)
+}
+
+/// Where the cookies without an end date of the added profile in `folder` are noted.
+fn note_of(folder: &str) -> String {
+    format!("session-{}.bin", name_of(folder))
+}
+
+fn is_note(name: &str) -> bool {
+    name == SESSION || name.strip_prefix("session-").and_then(|rest| rest.strip_suffix(".bin")).is_some_and(is_added)
+}
+
+/// The profiles' folders, sorted: the ones to keep, and those of removed ones still there.
+fn profiles(profile: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+    let removed = fs::read_to_string(profile.join(GONE)).unwrap_or_default();
+    let entries = match fs::read_dir(profile.join(EB)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+        other => other?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if entry.file_type()?.is_dir() && is_profile(&name) {
+            names.push(name);
+        }
     }
-    for dir in DIRS {
-        let rel = format!("{DEFAULT}/{dir}");
-        walk(&at(profile, &rel), &rel, &mut out)?;
+    names.sort();
+    Ok(names.into_iter().partition(|folder| folder == MAIN || !removed.lines().any(|gone| gone == name_of(folder))))
+}
+
+/// The profile a name in one's folder belongs to, and the rest of the name.
+fn inside(rel: &str) -> Option<(&str, &str)> {
+    rel.strip_prefix(EB)?.strip_prefix('/')?.split_once('/').filter(|(one, _)| is_profile(one))
+}
+
+/// `rest` ([`inside`]) is in one of [`DIRS`].
+fn in_dirs(rest: &str) -> bool {
+    DIRS.iter().any(|dir| rest.strip_prefix(dir).is_some_and(|more| more.starts_with('/')))
+}
+
+/// Every file the vault holds, by relative name with `/`: sorted, Local State (the cookies' key)
+/// after all cookies.
+fn collect(profile: &Path) -> io::Result<Vec<String>> {
+    let (kept, gone) = profiles(profile)?;
+    let mut out = leaves(profile, &["session"])?;
+    out.retain(|name| !gone.iter().any(|one| *name == note_of(one)));
+    for one in kept {
+        for (dir, start) in PREFIXES {
+            let dir = format!("{EB}/{one}/{dir}");
+            let found = leaves(&at(profile, dir.trim_end_matches('/')), &[start])?;
+            out.extend(found.into_iter().map(|leaf| format!("{dir}{leaf}")));
+        }
+        for dir in DIRS {
+            let rel = format!("{EB}/{one}/{dir}");
+            walk(&at(profile, &rel), &rel, &mut out)?;
+        }
     }
     out.retain(|name| on_list(name));
     out.sort();
+    if at(profile, LOCAL_STATE).is_file() {
+        out.push(LOCAL_STATE.to_string());
+    }
     Ok(out)
 }
 
@@ -406,15 +494,12 @@ fn on_list(rel: &str) -> bool {
     if rel.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
         return false;
     }
-    if FILES.contains(&rel) {
+    if rel == LOCAL_STATE || is_note(rel) {
         return true;
     }
-    let (parent, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
-    if PREFIXES.iter().any(|(dir, start)| parent == *dir && leaf.starts_with(start)) {
-        return true;
-    }
-    let inside = rel.strip_prefix(DEFAULT).and_then(|r| r.strip_prefix('/'));
-    inside.is_some_and(|r| DIRS.iter().any(|d| r.strip_prefix(d).is_some_and(|rest| rest.starts_with('/'))))
+    let Some((_, rest)) = inside(rel) else { return false };
+    let starts = |dir: &str, start: &str| rest.strip_prefix(dir).is_some_and(|leaf| !leaf.contains('/') && leaf.starts_with(start));
+    in_dirs(rest) || PREFIXES.iter().any(|(dir, start)| starts(dir, start))
 }
 
 /// Files (never links) in `dir` whose name starts with one of `starts`.
@@ -904,8 +989,16 @@ mod tests {
         (0..len).map(|i| (i * 31 % 251) as u8).collect()
     }
 
-    /// A signed-in profile: logins, a cache, history and a file the vault leaves alone.
+    /// An account's folder with two profiles signed in: logins, a cache, history and files the vault
+    /// leaves alone.
     fn fill(profile: &Path, big: usize) {
+        put(profile, "session-ducky-work1a.bin", b"tabs at work");
+        put(profile, "session-ducky-work1a.bin.new", b"half");
+        put(profile, "EBWebView/WV2Profile_ducky-work1a/Network/Cookies", &[b"SQLite at work ", COOKIE].concat());
+        put(profile, "EBWebView/WV2Profile_ducky-work1a/Local Extension Settings/abcd/000003.log", TOKEN);
+        put(profile, "EBWebView/WV2Profile_ducky-work1a/Cache/Cache_Data/data_0", b"page");
+        put(profile, "EBWebView/WV2Profile_ducky-work1a/History", b"visits");
+        put(profile, "EBWebView/WV2Profile_ducky-work1a/Preferences", b"{}");
         put(profile, "session.bin", b"tabs");
         put(profile, "EBWebView/Local State", br#"{"os_crypt":{"encrypted_key":"RFBBUElrZXk="}}"#);
         put(profile, "EBWebView/Default/Network/Cookies", &[b"SQLite ", COOKIE].concat());
@@ -919,7 +1012,7 @@ mod tests {
         put(profile, "EBWebView/Default/History", b"visits");
         put(profile, "EBWebView/Default/Network/Network Persistent State", b"visits");
         put(profile, "EBWebView/Default/Preferences", b"{}");
-        put(profile, SESSION_PART, b"half");
+        put(profile, "session.bin.new", b"half");
     }
 
     /// The listed files and their bytes.
@@ -1065,6 +1158,15 @@ mod tests {
             "EBWebView/Default/Preferences",
             "EBWebView/Default/IndexedDB",
             "EBWebView/Default/IndexedDB//x",
+            "EBWebView/WV2Profile_ducky-work1/Login Data",
+            "EBWebView/WV2Profile_ducky-WORK1A/Login Data",
+            "EBWebView/WV2Profile_someone/Login Data",
+            "EBWebView/ducky-work1a/Login Data",
+            "EBWebView/Someone/Login Data",
+            "session-Default.bin",
+            "session-ducky-..bin",
+            "session-ducky-work1a.bin.new",
+            "profiles.gone",
             "",
         ] {
             let (out, dest) = (temp(), temp());
@@ -1082,6 +1184,9 @@ mod tests {
         }
         assert!(on_list("EBWebView/Default/Network/Cookies-journal"));
         assert!(on_list("EBWebView/Default/Session Storage/MANIFEST-000001"));
+        assert!(on_list("EBWebView/WV2Profile_ducky-work1a/Network/Cookies") && on_list("session-ducky-work1a.bin"));
+        assert!(on_list("EBWebView/WV2Profile_ducky-work1a/Local Extension Settings/abcd/CURRENT"));
+        assert!(!on_list("EBWebView/Default/x/Login Data") && !on_list("EBWebView/Default/Network/x/Cookies"));
         assert!(!on_list("EBWebView/Default/Network/Trust Tokens"));
         assert!(!on_list("EBWebView/Default/IndexedDBx/a"));
     }
@@ -1122,9 +1227,19 @@ mod tests {
         assert!(lock(p, &fake(Mode::Works)).is_ok());
         assert_eq!(state(p), State::Locked);
         assert!(listed(p).is_empty());
-        for gone in ["EBWebView/Default/Cache", "EBWebView/Default/History", "EBWebView/Default/Network/Network Persistent State", SESSION_PART] {
+        for gone in [
+            "EBWebView/Default/Cache",
+            "EBWebView/Default/History",
+            "EBWebView/Default/Network/Network Persistent State",
+            "session.bin.new",
+            "EBWebView/WV2Profile_ducky-work1a/Cache",
+            "EBWebView/WV2Profile_ducky-work1a/History",
+            "EBWebView/WV2Profile_ducky-work1a/Local Extension Settings",
+            "session-ducky-work1a.bin.new",
+        ] {
             assert!(!at(p, gone).exists(), "{gone}");
         }
+        assert!(at(p, "EBWebView/WV2Profile_ducky-work1a/Preferences").is_file());
         assert!(at(p, "EBWebView/Default/Preferences").is_file(), "files off the list stay");
         assert!(p.join(VAULT).is_file() && !p.join(NEW).exists() && !p.join(PREV).exists());
         assert!(lock(p, &fake(Mode::Works)).is_ok(), "locking twice is fine");
@@ -1138,6 +1253,32 @@ mod tests {
         assert!(read_step(p).1 > n, "the journal's number goes up");
         assert!(unlock(p, 0, &fake(Mode::Works)).is_ok());
         assert_eq!(listed(p), before);
+    }
+
+    #[test]
+    fn the_key_of_the_cookies_comes_after_every_profiles_cookies() {
+        let profile = temp();
+        fill(&profile.0, 10);
+        let names = collect(&profile.0).unwrap();
+        assert_eq!(names.last().map(String::as_str), Some(LOCAL_STATE));
+        assert_eq!(names.iter().filter(|name| name.as_str() == LOCAL_STATE).count(), 1);
+        assert!(names.iter().any(|name| name == "EBWebView/WV2Profile_ducky-work1a/Network/Cookies"));
+    }
+
+    #[test]
+    fn a_removed_profile_is_never_sealed_and_the_main_one_always() {
+        let profile = temp();
+        let p = &profile.0;
+        fill(p, 10);
+        // Whatever the list says, the main profile stays.
+        put(p, GONE, b"ducky-work1a\nDefault\n");
+        let kept = listed(p);
+        assert!(!kept.keys().any(|name| name.contains("work1a")) && kept.contains_key("EBWebView/Default/Network/Cookies"));
+        assert!(lock(p, &fake(Mode::Works)).is_ok());
+        assert!(!at(p, "EBWebView/WV2Profile_ducky-work1a").exists() && !at(p, "session-ducky-work1a.bin").exists());
+        assert!(unlock(p, 0, &fake(Mode::Works)).is_ok());
+        assert_eq!(listed(p), kept);
+        assert!(!at(p, "EBWebView/WV2Profile_ducky-work1a").exists());
     }
 
     #[test]

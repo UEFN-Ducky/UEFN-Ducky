@@ -91,10 +91,22 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windo
     Ok(())
 }
 
-/// The page tab of a window that is over goes.
-fn close_window(id: &str, gen: u64) {
+/// The page tab of a window that is over goes, or an extension's window.
+pub(super) fn close_window(id: &str, gen: u64) {
     if let Some(wid) = with(|p| p.live(id, gen).map(|x| x.wid.clone())) {
         tell(&wid, &json!({"type": "browser_pane_close_window", "pane_id": id}));
+    }
+}
+
+/// Where a pane that keeps to its own pages (an extension's) goes opens as a page tab: a link the
+/// person clicked, and what the page does by itself, which WebView2 calls the person's too. So at
+/// most one a [`GAP`] here as well.
+pub(super) fn as_tab(id: &str, gen: u64, url: &str) {
+    let Some(wid) = with(|p| p.live(id, gen).map(|x| x.wid.clone())) else { return };
+    let now = Instant::now();
+    let last = popups(|p| p.openers.entry(id.to_string()).or_default().last.replace(now));
+    if last.is_none_or(|t| now - t >= GAP) {
+        tell(&wid, &json!({"type": "browser_pane_new_window", "pane_id": id, "url": url}));
     }
 }
 
@@ -122,6 +134,11 @@ fn on_new_window(opener: &str, gen: u64, args: ICoreWebView2NewWindowRequestedEv
     let uri = read_pwstr(|p| unsafe { args.Uri(p) });
     // Sign-ins often open an empty window first and send it somewhere after.
     let uri = if uri.is_empty() { "about:blank".to_string() } else { uri };
+    // An extension opens another page of its own: a page tab of the same kind.
+    let own = with(|p| p.live(opener, gen).map(|x| x.extension.clone())).unwrap_or_default();
+    if let Some(address) = super::extension_window::as_address(&own, &uri) {
+        return as_tab(opener, gen, &address);
+    }
     if !super::guard::is_allowed_url(&uri, super::super::ui_port()) {
         return;
     }
@@ -167,11 +184,12 @@ fn adopt(opener: &str, seen: &Seen, uri: String, args: ICoreWebView2NewWindowReq
         return;
     };
     let id = new_id(window_part(opener));
+    let profile = super::profiles::of(&id);
     let gen = super::new_pane(&id, &seen.wid, seen.private, host);
     with(|p| p.live(&id, gen).map(|x| x.opened_by = seen.url.clone()));
     popups(|p| p.openers.entry(opener.to_string()).or_default().kids.push(id.clone()));
     let job = Adoption { opener: opener.to_string(), id: id.clone(), gen, wid: seen.wid.clone(), uri, args, deferral: deferral.clone() };
-    if super::environment::make_controller(&env, host, seen.private, move |ctrl| job.finish(ctrl)).is_err() {
+    if super::environment::make_controller(&env, host, seen.private, &profile, move |ctrl| job.finish(ctrl)).is_err() {
         give_up(&id, &deferral);
     }
 }

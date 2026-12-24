@@ -8,7 +8,7 @@
 //! A child of `browser_pane.rs`, which holds the panes.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,11 +22,12 @@ use webview2_com::{
 };
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 
-use super::{read_bool, read_pwstr, url_parts, with};
+use super::{profiles, read_bool, read_pwstr, url_parts, with};
 
 #[path = "browser_shield_rules.rs"]
 mod rules;
 
+use super::extensions::Wanted;
 use rules::{suffixes, Ask, Rules};
 
 /// The extension's manifest ([`manifest`] fills it in), and what never loads. These and the files
@@ -176,16 +177,24 @@ pub(super) fn clean_tracking(url: &str) -> Option<String> {
 
 /// What waits for [`in_folder`]: it gets the extension's name and folder.
 type OnFolder = Box<dyn FnOnce(Result<(String, PathBuf), String>)>;
+/// What waits for its [`Turn`].
+type Job = Box<dyn FnOnce(Turn)>;
+/// What waits for the end of a [`Round`]: the ids the browser has now, and those it refused with its
+/// words.
+type OnRound = Box<dyn FnOnce(Vec<String>, Vec<(String, String)>)>;
 
 /// The window thread's view of the extension.
 #[derive(Default)]
 struct State {
     /// Sites the blocker is off for (the shield button), also before any page opened.
     off: HashSet<String>,
-    /// Browser processes whose profile has our extension, with the rules of now.
-    ready: HashSet<u32>,
-    /// The browser refused the extension: every saved page is guarded the basic way.
-    failed: bool,
+    /// (browser process, profile) that has our extension, with the rules of now.
+    ready: HashSet<(u32, String)>,
+    /// Open profiles whose browser refused the extension. With one, every saved page is guarded the
+    /// basic way.
+    failed: HashSet<String>,
+    /// What waits while a profile is being settled ([`in_turn`]); None while none is.
+    turn: Option<VecDeque<Job>>,
     /// By ticket.
     waiting: HashMap<u64, OnFolder>,
     next: u64,
@@ -199,6 +208,11 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
+/// A profile refused the extension.
+fn refused() -> bool {
+    state(|s| !s.failed.is_empty())
+}
+
 /// `on`, `off` (the site is on the person's list) or `basic` (every request asks [`watch`]).
 fn mode_of(basic: bool, off: &HashSet<String>, page_url: &str) -> &'static str {
     match (basic, site_off(page_url, off)) {
@@ -210,12 +224,12 @@ fn mode_of(basic: bool, off: &HashSet<String>, page_url: &str) -> &'static str {
 
 /// The page state's `shield`.
 pub(super) fn mode(private: bool, page_url: &str) -> &'static str {
-    state(|s| mode_of(private || s.failed, &s.off, page_url))
+    state(|s| mode_of(private || !s.failed.is_empty(), &s.off, page_url))
 }
 
 /// The browser cuts tracking parameters itself: no page has to be loaded again without them.
 pub(super) fn cleans_itself(private: bool) -> bool {
-    !private && !state(|s| s.failed)
+    !private && !refused()
 }
 
 // --- The extension's folder -------------------------------------------------------------------
@@ -388,7 +402,46 @@ impl Drop for Once {
     }
 }
 
+/// The turn to settle a profile; the next one begins when this goes. One at a time, whatever the
+/// profile: two of the same would each remove what the other one added, and of two profiles that add
+/// an extension from one folder at once, where the browser writes its index of the rules, one is left
+/// without.
+struct Turn;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let next = state(|s| {
+            let next = s.turn.as_mut().and_then(VecDeque::pop_front);
+            if next.is_none() {
+                s.turn = None;
+            }
+            next
+        });
+        if let Some(job) = next {
+            job(Turn);
+        }
+    }
+}
+
+/// `job` once nothing else is being settled: now, or after those before it.
+fn in_turn(job: impl FnOnce(Turn) + 'static) {
+    let now = state(|s| match &mut s.turn {
+        Some(waiting) => {
+            waiting.push_back(Box::new(job));
+            None
+        }
+        None => {
+            s.turn = Some(VecDeque::new());
+            Some(job)
+        }
+    });
+    if let Some(job) = now {
+        job(Turn);
+    }
+}
+
 struct Ext {
+    id: String,
     name: String,
     on: bool,
     ext: ICoreWebView2BrowserExtension,
@@ -405,7 +458,7 @@ unsafe fn extensions(list: &ICoreWebView2BrowserExtensionList) -> Vec<Ext> {
     }
     (0..count)
         .filter_map(|i| list.GetValueAtIndex(i).ok())
-        .map(|ext| Ext { name: read_pwstr(|p| ext.Name(p)), on: read_bool(|b| ext.IsEnabled(b)), ext })
+        .map(|ext| Ext { id: read_pwstr(|p| ext.Id(p)), name: read_pwstr(|p| ext.Name(p)), on: read_bool(|b| ext.IsEnabled(b)), ext })
         .collect()
 }
 
@@ -437,22 +490,135 @@ fn remove_all(list: Vec<Ext>, done: Once) {
     }
 }
 
-/// The profile ends up with our extension named `name` (from `folder`), enabled, and no other.
-unsafe fn settle_in(profile: ICoreWebView2Profile7, name: String, folder: PathBuf, done: Once) -> windows::core::Result<()> {
+/// What is to be done with one of the person's extensions.
+#[derive(Debug, PartialEq)]
+enum Todo {
+    /// It is there: on or off.
+    Switch { id: String, on: bool },
+    /// Added from its folder, over the version that is there: removed first, its data would go.
+    Add { id: String, folder: PathBuf },
+}
+
+/// `there`: (id, on) of what the profile has.
+fn todo(there: &[(String, bool)], wanted: &[Wanted]) -> Vec<Todo> {
+    let step = |w: &Wanted| {
+        let is_on = there.iter().find(|(id, _)| *id == w.id).map(|(_, on)| *on);
+        match is_on {
+            Some(on) if !w.fresh || !w.on => (on != w.on).then(|| Todo::Switch { id: w.id.clone(), on: w.on }),
+            _ => w.on.then(|| Todo::Add { id: w.id.clone(), folder: w.folder.clone() }),
+        }
+    };
+    wanted.iter().filter_map(step).collect()
+}
+
+/// What the browser did with the person's extensions; `end` gets it when the last answer is in
+/// (each handler holds one of these, also one WebView2 never calls).
+struct Round {
+    added: RefCell<Vec<String>>,
+    refused: RefCell<Vec<(String, String)>>,
+    end: Option<OnRound>,
+}
+
+impl Round {
+    fn new(end: impl FnOnce(Vec<String>, Vec<(String, String)>) + 'static) -> Rc<Round> {
+        Rc::new(Round { added: RefCell::default(), refused: RefCell::default(), end: Some(Box::new(end)) })
+    }
+
+    fn has(&self, id: &str) {
+        self.added.borrow_mut().push(id.to_string());
+    }
+
+    fn refuse(&self, id: &str, why: &windows::core::Error) {
+        self.refused.borrow_mut().push((id.to_string(), why.message().to_string()));
+    }
+}
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        if let Some(end) = self.end.take() {
+            end(self.added.take(), self.refused.take());
+        }
+    }
+}
+
+/// On or off; `added`: it was just added, and counts as such once it is.
+unsafe fn switch(ext: &ICoreWebView2BrowserExtension, id: &str, on: bool, added: bool, round: &Rc<Round>) {
+    let (whose, answers) = (id.to_string(), Rc::clone(round));
+    let done = BrowserExtensionEnableCompletedHandler::create(Box::new(move |res: windows::core::Result<()>| {
+        match res {
+            Ok(()) if added => answers.has(&whose),
+            Ok(()) => {}
+            Err(e) => answers.refuse(&whose, &e),
+        }
+        Ok(())
+    }));
+    if let Err(e) = ext.Enable(on, &done) {
+        round.refuse(id, &e);
+    }
+}
+
+unsafe fn add(profile: &ICoreWebView2Profile7, id: &str, folder: &Path, round: &Rc<Round>) {
+    let (whose, answers) = (id.to_string(), Rc::clone(round));
+    let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+        move |res: windows::core::Result<()>, ext: Option<ICoreWebView2BrowserExtension>| {
+            match (res, ext) {
+                (Ok(()), Some(ext)) if read_bool(|b| ext.IsEnabled(b)) => answers.has(&whose),
+                (Ok(()), Some(ext)) => switch(&ext, &whose, true, true, &answers),
+                (Ok(()), None) => answers.refused.borrow_mut().push((whose, "The browser didn't add it.".into())),
+                (Err(e), _) => answers.refuse(&whose, &e),
+            }
+            Ok(())
+        },
+    ));
+    if let Err(e) = profile.AddBrowserExtension(&HSTRING::from(folder.as_os_str()), &done) {
+        round.refuse(id, &e);
+    }
+}
+
+/// Our extension is in: of `others` in the profile named `whose` the person's stay as they want
+/// them, and the rest goes. One the browser refuses is told, and never fails the blocker.
+unsafe fn settle_own(profile: &ICoreWebView2Profile7, whose: String, others: Vec<Ext>, wanted: Vec<Wanted>, done: Once) {
+    let steps = todo(&others.iter().map(|e| (e.id.clone(), e.on)).collect::<Vec<_>>(), &wanted);
+    let (theirs, strangers): (Vec<Ext>, Vec<Ext>) = others.into_iter().partition(|e| wanted.iter().any(|w| w.id == e.id));
+    let round = Round::new(move |added, refused| {
+        super::extensions::settled(&whose, &added, &refused);
+        remove_all(strangers, done);
+    });
+    for step in steps {
+        match step {
+            Todo::Switch { id, on } => {
+                if let Some(e) = theirs.iter().find(|e| e.id == id) {
+                    switch(&e.ext, &id, on, false, &round);
+                }
+            }
+            Todo::Add { id, folder } => add(profile, &id, &folder, &round),
+        }
+    }
+}
+
+/// The profile named `whose` ends up with our extension named `name` (from `folder`), enabled, the
+/// person's `wanted` ones, and no other.
+unsafe fn settle_in(
+    profile: ICoreWebView2Profile7, whose: String, name: String, folder: PathBuf, wanted: Vec<Wanted>, done: Once,
+) -> windows::core::Result<()> {
     let add_to = profile.clone();
     let listed = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
         move |res: windows::core::Result<()>, list: Option<ICoreWebView2BrowserExtensionList>| {
             res?;
             let all = list.map(|l| extensions(&l)).unwrap_or_default();
-            let (mut ours, mut others): (Vec<Ext>, Vec<Ext>) = all.into_iter().partition(|e| e.name == name);
+            // One of the person's may call itself what it likes: it is known by its id.
+            let is_ours = |e: &Ext| e.name == name && !wanted.iter().any(|w| w.id == e.id);
+            let (mut ours, mut others): (Vec<Ext>, Vec<Ext>) = all.into_iter().partition(is_ours);
             let mine = ours.pop();
             others.extend(ours);
+            let own_to = add_to.clone();
+            let rest = move || settle_own(&own_to, whose, others, wanted, done);
             match mine {
-                Some(m) if m.on => remove_all(others, done),
+                Some(m) if m.on => rest(),
                 Some(m) => {
                     let enabled = BrowserExtensionEnableCompletedHandler::create(Box::new(move |res: windows::core::Result<()>| {
                         res?;
-                        remove_all(others, done);
+                        rest();
                         Ok(())
                     }));
                     m.ext.Enable(true, &enabled)?;
@@ -463,7 +629,7 @@ unsafe fn settle_in(profile: ICoreWebView2Profile7, name: String, folder: PathBu
                         move |res: windows::core::Result<()>, ext: Option<ICoreWebView2BrowserExtension>| {
                             res?;
                             if ext.is_some() {
-                                remove_all(others, done);
+                                rest();
                             }
                             Ok(())
                         },
@@ -477,23 +643,62 @@ unsafe fn settle_in(profile: ICoreWebView2Profile7, name: String, folder: PathBu
     profile.GetBrowserExtensions(&listed)
 }
 
-/// `page`'s profile gets the rules of the list of now; old folders go once it has.
-fn settle(page: &ICoreWebView2, done: Once) {
-    let Ok(profile) = (unsafe { profile7(page) }) else { return };
+/// The profiles of the saved pages that have a control, also those not ready yet.
+fn up() -> HashSet<String> {
+    with(|p| p.list.iter().filter(|x| !x.private && x.webview.is_some()).map(|x| x.profile.clone()).collect())
+}
+
+/// The profile `whose` of `page` gets the rules of the list of now and the person's extensions; old
+/// folders go once the last profile has the new one. Refused, every page goes the basic way.
+fn settle(page: &ICoreWebView2, whose: String, turn: Turn, done: Once) {
+    let mut pid = 0;
+    let _ = unsafe { page.BrowserProcessId(&mut pid) };
     let hosts = state(|s| s.off.clone());
-    in_folder(hosts, move |made| {
+    let (listed, name_of) = (hosts.clone(), whose.clone());
+    let settled = Once::new(move |ok| {
+        let open = up();
+        // With its pages closed meanwhile nobody refused anything: its next page tries again.
+        let refused = !ok && open.contains(&name_of);
+        state(|s| {
+            s.failed.retain(|name| *name != name_of && open.contains(name));
+            if refused {
+                s.failed.insert(name_of.clone());
+            }
+            // With another list by now the next page brings that one in.
+            let mark = (pid, name_of);
+            if ok && s.off == listed {
+                s.ready.insert(mark);
+            } else {
+                s.ready.remove(&mark);
+            }
+        });
+        if refused {
+            protect_all();
+        }
+        if ok {
+            done.ok();
+        } else {
+            drop(done);
+        }
+        drop(turn);
+    });
+    let Ok(profile) = (unsafe { profile7(page) }) else { return };
+    in_folder(hosts.clone(), move |made| {
         let Ok((name, folder)) = made else { return };
         let keep = folder.clone();
         let tidied = Once::new(move |ok| {
             if !ok {
-                return drop(done);
+                return drop(settled);
             }
-            if let Some(root) = keep.parent().map(Path::to_path_buf) {
+            // Its own turn is the only one left: no other profile still has an older folder.
+            let last = state(|s| s.off == hosts && s.turn.as_ref().is_some_and(VecDeque::is_empty));
+            if let Some(root) = keep.parent().map(Path::to_path_buf).filter(|_| last) {
                 std::thread::spawn(move || tidy_folders(&root, &keep));
             }
-            done.ok();
+            settled.ok();
         });
-        let _ = unsafe { settle_in(profile, name, folder, tidied) };
+        let wanted = super::extensions::wanted(&whose);
+        let _ = unsafe { settle_in(profile, whose, name, folder, wanted, tidied) };
     });
 }
 
@@ -510,57 +715,64 @@ fn protect_all() {
     }
 }
 
-/// Before the first saved page of a browser shows anything: our rules in its profile. `then`
+/// Before the first saved page of `profile` in a browser shows anything: our rules in it. `then`
 /// runs in every case; when the browser refused them, the pages go the basic way.
-pub(super) fn prepare(page: &ICoreWebView2, then: impl FnOnce() + 'static) {
+pub(super) fn prepare(page: &ICoreWebView2, profile: &str, then: impl FnOnce() + 'static) {
     let private = unsafe { page.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()) }
         .map_or(true, |p| read_bool(|b| unsafe { p.IsInPrivateModeEnabled(b) }));
     let mut pid = 0;
-    let known = unsafe { page.BrowserProcessId(&mut pid) }.is_ok() && state(|s| s.ready.contains(&pid));
-    if private || known {
+    let has_pid = unsafe { page.BrowserProcessId(&mut pid) }.is_ok();
+    let mark = (pid, profile.to_string());
+    let known = move || has_pid && state(|s| s.ready.contains(&mark));
+    if private || known() {
         return then();
     }
-    let hosts = state(|s| s.off.clone());
-    let done = Once::new(move |ok| {
-        state(|s| {
-            s.failed = !ok;
-            // With another list by now the next page brings that one in.
-            if ok && s.off == hosts {
-                s.ready.insert(pid);
-            }
-        });
-        if !ok {
-            protect_all();
+    let (page, whose) = (page.clone(), profile.to_string());
+    in_turn(move |turn| {
+        // Another page of the profile may have brought them in while this one waited.
+        if known() {
+            return then();
         }
-        then();
+        settle(&page, whose, turn, Once::new(move |_| then()));
     });
-    settle(page, done);
 }
 
-/// The shield button's list. Answered once the browser has the new rules (None: later, with
-/// `answer`); with no page open the list waits for [`prepare`].
+/// The person changed their extensions of `profile`: its browser gets them now, `then` hears whether
+/// our rules are still in it. With no page of it open its next one brings them in.
+pub(super) fn settle_extensions(profile: &str, then: impl FnOnce(bool) + 'static) {
+    let page = profiles::open_ones().into_iter().find_map(|(name, page)| (name == profile).then_some(page));
+    let whose = profile.to_string();
+    in_turn(move |turn| match page {
+        Some(page) => settle(&page, whose, turn, Once::new(then)),
+        None => {
+            state(|s| s.ready.retain(|(_, name)| *name != whose));
+            then(true);
+        }
+    });
+}
+
+/// The shield button's list, for every profile. Answered once the last open one has the new rules
+/// (None: later, with `answer`); one with no page open gets them from [`prepare`].
 pub(super) fn set_off(call_id: &str, hosts: HashSet<String>) -> Option<Value> {
     let count = hosts.len();
+    let pages = profiles::open_ones();
     let live = state(|s| {
         s.off = hosts;
-        !s.ready.is_empty() && !s.failed
+        // The browser may still have a profile without a page, with the old list in it.
+        s.ready.retain(|(_, name)| pages.iter().any(|(open, _)| open == name));
+        !s.ready.is_empty()
     });
-    let page = with(|p| p.list.iter().filter(|x| x.ready && !x.private).find_map(|x| x.webview.clone()));
-    let Some(page) = page.filter(|_| live) else {
-        // The browser may still be up (a private page) with the old list in it.
-        state(|s| s.ready.clear());
+    if !live {
         return Some(json!({"ok": true, "off": count}));
-    };
+    }
     let key = call_id.to_string();
-    let done = Once::new(move |ok| {
-        if !ok {
-            state(|s| s.failed = true);
-            protect_all();
-        }
-        // Either way the list is in force: by the rules, or by the basic way.
-        super::super::answer(&key, Ok(json!({"ok": true, "off": count})));
-    });
-    settle(&page, done);
+    // Held by every profile's turn: it answers when the last one lets go. Settled or refused, the list
+    // is in force: by the rules, or by the basic way.
+    let all = Rc::new(Once::new(move |_| super::super::answer(&key, Ok(json!({"ok": true, "off": count})))));
+    for (name, page) in pages {
+        let all = Rc::clone(&all);
+        in_turn(move |turn| settle(&page, name, turn, Once::new(move |_| drop(all))));
+    }
     None
 }
 
@@ -583,7 +795,7 @@ unsafe fn filter_all(webview: &ICoreWebView2) -> windows::core::Result<()> {
 /// page and its frames does.
 pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile: &ICoreWebView2Profile) -> windows::core::Result<()> {
     let private = read_bool(|b| profile.IsInPrivateModeEnabled(b));
-    let basic = private || state(|s| s.failed);
+    let basic = private || refused();
     if let Ok(p3) = profile.cast::<ICoreWebView2Profile3>() {
         let level = if basic { COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT } else { COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED };
         let _ = p3.SetPreferredTrackingPreventionLevel(level);
@@ -612,7 +824,7 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile:
                 }
             }
             // Decided per request: a browser that refused the rules later turns this on.
-            if !private && !state(|s| s.failed) {
+            if !private && !refused() {
                 return Ok(());
             }
             let (page, opening) = with(|s| s.live(&key, gen).map(|x| (x.url.clone(), x.opening.clone()))).unwrap_or_default();
@@ -643,7 +855,7 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile:
     ));
     webview.add_WebResourceRequested(&requested, &mut Default::default())?;
     let loading = ContentLoadingEventHandler::create(Box::new(move |page: Option<ICoreWebView2>, _| {
-        let Some(page) = page.filter(|_| private || state(|s| s.failed)) else { return Ok(()) };
+        let Some(page) = page.filter(|_| private || refused()) else { return Ok(()) };
         let url = read_pwstr(|p| page.Source(p));
         match state(|s| hide_script(&url, &s.off)) {
             Some(script) => page.ExecuteScript(&HSTRING::from(script), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())))),
@@ -844,10 +1056,78 @@ mod tests {
         assert_eq!(mode(true, "https://news.com/"), "basic");
         assert!(!cleans_itself(true));
         assert!(cleans_itself(false), "a browser that took the rules cuts tracking itself");
-        state(|s| s.failed = true);
-        assert_eq!(mode(false, "https://shop.example.org/"), "basic");
+        state(|s| s.failed.insert("ducky-work1a".into()));
+        assert_eq!(mode(false, "https://shop.example.org/"), "basic", "one profile's refusal counts for all");
         assert!(!cleans_itself(false));
-        state(|s| s.failed = false);
+        state(|s| s.failed.clear());
+    }
+
+    #[test]
+    fn profiles_are_settled_one_after_the_other() {
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let held = Rc::new(RefCell::new(None));
+        let keep = Rc::clone(&held);
+        in_turn(move |turn| *keep.borrow_mut() = Some(turn));
+        for word in ["second", "third"] {
+            let said = Rc::clone(&said);
+            in_turn(move |_turn| said.borrow_mut().push(word));
+        }
+        assert!(said.borrow().is_empty());
+        let first = held.borrow_mut().take();
+        drop(first);
+        assert_eq!(*said.borrow(), ["second", "third"]);
+        assert!(state(|s| s.turn.is_none()));
+    }
+
+    #[test]
+    fn a_change_with_no_page_open_waits_for_the_next_page() {
+        let work = || (7, "ducky-work1a".to_string());
+        state(|s| s.ready.extend([(7, String::new()), work()]));
+        let said = Rc::new(Cell::new(None));
+        let heard = Rc::clone(&said);
+        settle_extensions("ducky-work1a", move |ok| heard.set(Some(ok)));
+        assert_eq!(said.get(), Some(true));
+        assert!(state(|s| s.ready.contains(&(7, String::new())) && !s.ready.contains(&work())));
+        // The shield button too: every profile gets the list from its next page.
+        assert_eq!(set_off("none", hosts(&["news.com"])), Some(json!({"ok": true, "off": 1})));
+        assert!(state(|s| s.ready.is_empty()));
+        state(|s| s.off.clear());
+    }
+
+    #[test]
+    fn the_person_s_extensions_end_up_as_they_want_them() {
+        let want = |on: bool, fresh: bool| [Wanted { id: "bit".into(), folder: "new".into(), on, fresh }];
+        let there = |on: bool| [("stranger".to_string(), true), ("bit".to_string(), on)];
+        let switch = |on: bool| vec![Todo::Switch { id: "bit".into(), on }];
+        let add = || vec![Todo::Add { id: "bit".into(), folder: "new".into() }];
+        assert_eq!(todo(&there(true), &want(true, false)), []);
+        assert_eq!(todo(&there(false), &want(false, false)), []);
+        assert_eq!(todo(&there(false), &want(true, false)), switch(true));
+        assert_eq!(todo(&there(true), &want(false, false)), switch(false));
+        assert_eq!(todo(&there(true), &want(true, true)), add(), "a new version, over the old one");
+        assert_eq!(todo(&there(false), &want(true, true)), add());
+        assert_eq!(todo(&there(true), &want(false, true)), switch(false), "off now, the new version when it is on again");
+        assert_eq!(todo(&there(false), &want(false, true)), []);
+        for fresh in [false, true] {
+            assert_eq!(todo(&[], &want(true, fresh)), add(), "missing");
+            assert_eq!(todo(&[], &want(false, fresh)), [], "missing and off");
+        }
+        assert_eq!(todo(&there(true), &[]), [], "strangers are not the person's");
+    }
+
+    #[test]
+    fn a_round_ends_once_with_what_the_browser_said() {
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let heard = Rc::clone(&said);
+        let round = Round::new(move |added, refused| heard.borrow_mut().push((added, refused)));
+        let (one, never) = (Rc::clone(&round), Rc::clone(&round));
+        round.refused.borrow_mut().push(("b".into(), "no".into()));
+        drop(round);
+        one.has("a");
+        drop(one);
+        assert!(said.borrow().is_empty());
+        drop(never);
+        assert_eq!(*said.borrow(), [(vec!["a".to_string()], vec![("b".to_string(), "no".to_string())])]);
     }
 
     #[test]

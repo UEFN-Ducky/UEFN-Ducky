@@ -57,6 +57,7 @@ const KNOWN: &[(&str, &str, &str, &str)] = &[
     ("uefn_plugin_prefs", "Plugin prefs leftover", "Now plugin_kv rows in ducky.db.", "cache"),
     // Never clearable here: any plugin or agent can call these, and it would sign the person out.
     ("browser_logins", "Browser logins", "The Browser tab's website logins and site data. Clear them in the Browser's settings.", "user"),
+    ("browser_extensions", "Browser extensions", "The extensions you added to the Browser tab. Remove them in the Browser's settings.", "user"),
     ("webview2_browser", "Browser leftover", "The Browser's profile before it kept logins. Now browser_logins.", "cache"),
     ("webview2_browser_private", "Browser leftover", "The Browser's private profile before it kept logins. Now browser_logins.", "cache"),
     ("panel_settings.json", "Settings leftover", "Pre-database settings. Now rows in ducky.db.", "cache"),
@@ -91,9 +92,9 @@ const LOCAL_COPIES: (&str, &str, &str) =
     ("scopes/_pc", "Local folder copies", "This PC's copy of each plugin folder shared with a team; every account on this PC uses it.");
 const FOLDER_COPY: (&str, &str) = ("Folder copies", "One plugin's copies of the folders it shares, as it writes them.");
 const JUNCTION: &str = "Points at this folder's copy under Plugin data (scopes); its files are counted there.";
-const PROTECTED: [&str; 11] = [
+const PROTECTED: [&str; 12] = [
     "credentials.dat", "panel_settings.json", "config.json", "mcp.json", "listener", "ducky.db", "ducky.db-wal", "ducky.db-shm",
-    "snapshots", "scopes", "browser_logins",
+    "snapshots", "scopes", "browser_logins", "browser_extensions",
 ];
 
 /// What a path is when it is a link.
@@ -550,16 +551,17 @@ mod tests {
     #[test]
     fn a_protected_name_is_refused_however_it_is_spelled() {
         let root = scratch("spelled");
-        for file in ["credentials.dat", "mcp.json", "ducky.db", "snapshots/ducky-1.db", "browser_logins/a_1/x", "old-cache/x.txt"] {
+        let kept = ["credentials.dat", "mcp.json", "ducky.db", "snapshots/ducky-1.db", "browser_logins/a_1/x", "browser_extensions/a_1/list.bin"];
+        for file in kept.iter().chain(&["old-cache/x.txt"]) {
             fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
             fs::write(root.join(file), "12345").unwrap();
         }
-        for spelled in ["Snapshots", "CREDENTIALS.DAT", "credentials.dat.", "mcp.json ", "ducky.db ", "Snapshots./ducky-1.db", "Browser_Logins/a_1", "old-cache/x.txt."] {
+        for spelled in ["Snapshots", "CREDENTIALS.DAT", "credentials.dat.", "mcp.json ", "ducky.db ", "Snapshots./ducky-1.db", "Browser_Logins/a_1", "browser_extensions", "old-cache/x.txt."] {
             assert_eq!(delete(&root, spelled), refused("protected"), "{spelled:?}");
             assert_eq!(clear(&root, spelled), refused("protected"), "{spelled:?}");
         }
         clear_caches(&root);
-        assert!(["credentials.dat", "mcp.json", "ducky.db", "snapshots/ducky-1.db", "browser_logins/a_1/x"].iter().all(|f| root.join(f).is_file()));
+        assert!(kept.iter().all(|f| root.join(f).is_file()));
         assert_eq!(delete(&root, "old-cache"), json!({"ok": true, "removed": 1, "error": null}));
         fs::remove_dir_all(&root).unwrap();
     }

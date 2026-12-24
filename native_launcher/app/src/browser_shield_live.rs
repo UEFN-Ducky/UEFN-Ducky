@@ -89,6 +89,32 @@ fn live_site_off_allows() {
     assert_eq!(shield_of(TAB), json!("on"));
 }
 
+/// A page of an added profile.
+const WORK: &str = "plugin:browser:browser~uwork1abc9de::t1";
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_every_profile_blocks_and_the_button_counts_in_all() {
+    let pc = Pc::new();
+    let both = |when: &str, ads: bool, says: &str| {
+        for (tab, whose) in [(TAB, "main"), (WORK, "work")] {
+            let tag = format!("{when}-{whose}");
+            assert_eq!(pc.page(tab, &ads_page(&pc, &tag), "keep"), "DONE", "{tag}");
+            assert_eq!(reached(&pc, &tag), (ads, true), "{tag}");
+            assert_eq!(shield_of(tab), json!(says), "{tag}");
+        }
+    };
+    both("on", false, "on");
+    turn_off(&["news.example"]);
+    both("off", true, "off");
+    turn_off(&[]);
+    both("back", false, "on");
+    // Changed while Work has no page: its next one brings the list in.
+    close(WORK);
+    turn_off(&["news.example"]);
+    both("later", true, "off");
+}
+
 const PRIVATE: &str = "plugin:browser:browser::t2";
 /// A page with this header allows no style at all.
 const NO_STYLES: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'\r\n";

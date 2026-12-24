@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::Interface;
 
 use super::environment::{account_dir, profile_dir};
-use super::with;
+use super::profiles;
 
 const MB: u64 = 1024 * 1024;
 /// Above this the page cache is cleared (at most once a week). Well over what the browser may
@@ -81,24 +82,30 @@ pub(super) fn tidy() {
     });
 }
 
-/// Ask WebView2 to drop its disk cache, through a saved page (an InPrivate one has a profile of
-/// its own). The date is kept once it is done.
+/// Ask WebView2 to drop its disk cache, through a saved page of each open profile (an InPrivate one
+/// has a profile of its own). The date is kept once the last is done; when one failed, or nothing
+/// saved is open now, the next run tries again.
 pub(super) fn clear_cache(account: PathBuf) {
-    let Some(page) = with(|p| p.list.iter().find(|x| x.ready && !x.private).and_then(|x| x.webview.clone())) else {
-        return; // nothing saved is open now: the next run tries again
-    };
-    let profile = unsafe { page.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) };
-    let Ok(profile) = profile else { return };
-    let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |res: windows::core::Result<()>| {
-        if res.is_ok() {
-            stamp(&account, now_secs());
-            COUNTED.set(Some(Instant::now()));
-            count(account.clone());
+    let pages = profiles::open_ones();
+    let left = Rc::new(Cell::new(pages.len()));
+    for (_, page) in pages {
+        let profile = unsafe { page.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) };
+        let Ok(profile) = profile else { continue };
+        let (left, account) = (Rc::clone(&left), account.clone());
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |res: windows::core::Result<()>| {
+            if res.is_ok() {
+                left.set(left.get() - 1);
+                if left.get() == 0 {
+                    stamp(&account, now_secs());
+                    COUNTED.set(Some(Instant::now()));
+                    count(account);
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, &done);
         }
-        Ok(())
-    }));
-    unsafe {
-        let _ = profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, &done);
     }
 }
 
@@ -140,9 +147,9 @@ fn remove_old(data: &Path, logins_age: Option<Duration>) -> Vec<PathBuf> {
     dirs.filter(|dir| may_go(dir, logins_age) && std::fs::remove_dir_all(dir).is_ok()).collect()
 }
 
-/// The page cache's bytes in a profile's `EBWebView` folder.
+/// The page cache's bytes of every profile in an account's `EBWebView` folder.
 pub(super) fn cache_bytes(eb: &Path) -> u64 {
-    CACHES.iter().map(|name| folder_bytes(&eb.join("Default").join(name))).sum()
+    profiles::folders(eb).iter().map(|folder| CACHES.iter().map(|name| folder_bytes(&folder.join(name))).sum::<u64>()).sum()
 }
 
 /// Every file's bytes under `dir`. Links aren't followed: they lead out of the folder.
@@ -231,6 +238,19 @@ mod tests {
         assert_eq!(cache_bytes(&eb), 3300);
         assert_eq!(folder_bytes(&eb), 8347);
         assert_eq!(folder_bytes(&eb.join("nothing here")), 0);
+        let _ = std::fs::remove_dir_all(&eb);
+    }
+
+    #[test]
+    fn the_caches_of_every_profile_add_up() {
+        let eb = scratch("two");
+        let work = profiles::folder(&eb, "ducky-work1a");
+        file(eb.join("Default").join("Cache").join("a"), 1000);
+        file(work.join("Cache").join("b"), 200);
+        file(work.join("Code Cache").join("js").join("c"), 30);
+        file(work.join("Network").join("Cookies"), 7);
+        file(eb.join("ShaderCache").join("Cache").join("d"), 5); // the browser's own, no profile
+        assert_eq!(cache_bytes(&eb), 1230);
         let _ = std::fs::remove_dir_all(&eb);
     }
 

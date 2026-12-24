@@ -7,6 +7,7 @@ mod chat_doc;
 pub mod account;
 pub mod app_info;
 pub mod browser_sites;
+pub mod browser_store;
 pub mod browser_vault_box;
 pub mod browser_vault_guard;
 pub mod chats;

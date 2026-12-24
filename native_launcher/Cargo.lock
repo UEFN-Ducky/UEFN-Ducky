@@ -1455,11 +1455,13 @@ dependencies = [
  "bounds",
  "dialogs",
  "ducky-instance",
+ "p256",
  "png",
  "regex",
  "report",
  "serde_json",
  "server",
+ "sha2 0.10.9",
  "shim",
  "splash",
  "supervisor",
@@ -1470,6 +1472,7 @@ dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",
  "wry",
+ "zip",
 ]
 
 [[package]]

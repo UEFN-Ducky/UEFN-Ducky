@@ -35,8 +35,9 @@
 //! [`environment`] the profile and the browser's flags, [`guard`] what a page may load and
 //! reach, [`shield`] ads and trackers, [`popup`] windows a page opens, [`logins`] what sites
 //! leave on this PC, [`session`] cookies without an end date, [`lock`] the Windows Hello lock,
-//! [`warm`] the start before the click, [`sleep`] and [`disk`] what may go, [`info`] the padlock
-//! and the trust panel.
+//! [`profiles`] the person's profiles, [`extensions`] what they added from the store, [`crx`] its
+//! proof and [`extension_window`] its own pages, [`warm`] the start before the click, [`sleep`] and
+//! [`disk`] what may go, [`info`] the padlock and the trust panel.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -66,6 +67,8 @@ mod accounts;
 #[cfg(test)]
 #[path = "browser_accounts_live.rs"]
 mod accounts_live;
+#[path = "browser_crx.rs"]
+mod crx;
 #[path = "browser_disk.rs"]
 mod disk;
 #[cfg(test)]
@@ -73,6 +76,16 @@ mod disk;
 mod disk_live;
 #[path = "browser_env.rs"]
 mod environment;
+#[path = "browser_extension_window.rs"]
+mod extension_window;
+#[cfg(test)]
+#[path = "browser_extension_window_live.rs"]
+mod extension_window_live;
+#[path = "browser_extensions.rs"]
+mod extensions;
+#[cfg(test)]
+#[path = "browser_extensions_live.rs"]
+mod extensions_live;
 #[path = "browser_guard.rs"]
 mod guard;
 #[path = "browser_info.rs"]
@@ -92,6 +105,11 @@ mod popup;
 #[cfg(test)]
 #[path = "browser_popup_live.rs"]
 mod popup_live;
+#[path = "browser_profiles.rs"]
+mod profiles;
+#[cfg(test)]
+#[path = "browser_profiles_live.rs"]
+mod profiles_live;
 #[path = "browser_session.rs"]
 mod session;
 #[cfg(test)]
@@ -398,6 +416,13 @@ struct Pane {
     gen: u64,
     /// InPrivate: its logins are gone when the last such page closes.
     private: bool,
+    /// Whose logins it uses ([`profiles`]): "" the main profile.
+    profile: String,
+    /// The id of the extension whose own page it is, and only that ([`extension_window`]); "" for a
+    /// page of the web.
+    extension: String,
+    /// How big an extension's window wants to be, in CSS px.
+    size: [f64; 2],
     host: HWND,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
@@ -414,7 +439,8 @@ struct Pane {
     pending_url: String,
     /// The address it goes to now, or went to last.
     opening: String,
-    /// The address of the page whose window it is ("" for a tab of the person's own).
+    /// The address of the page whose window it is ("" for a tab of the person's own), and for an
+    /// extension's window the page the person was on.
     opened_by: String,
     cert_error: String,
     cert_error_status: String,
@@ -453,6 +479,9 @@ impl Pane {
             wid: wid.to_string(),
             gen,
             private,
+            profile: if private { String::new() } else { profiles::of(id) },
+            extension: String::new(),
+            size: [0.0; 2],
             host,
             controller: None,
             webview: None,
@@ -507,6 +536,8 @@ impl Pane {
             "blocked": self.blocked,
             "private": self.private,
             "refused": self.refused,
+            "extension": self.extension,
+            "size": self.size,
         })
     }
 
@@ -629,8 +660,16 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
         }
         "browser_pane_hide_all" => hide_all(),
         "browser_pane_logins" => {
-            let action = arg_str(args, 0);
-            let now = if action.starts_with("account") { accounts::call(id, &action, &arg_str(args, 1)) } else { lock::logins(id, &action) };
+            let (action, arg) = (arg_str(args, 0), arg_str(args, 1));
+            let now = if action.starts_with("account") {
+                accounts::call(id, &action, &arg)
+            } else if action.starts_with("profile") {
+                Some(profiles::call(&action, &arg))
+            } else if action.starts_with("extension") {
+                extensions::call(id, &action, &arg)
+            } else {
+                lock::logins(id, &action)
+            };
             match now {
                 Some(v) => v,
                 None => return true,
@@ -643,7 +682,11 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
         },
         "browser_clear_browsing_data" => {
             let kind = arg_str(args, 0).to_ascii_lowercase();
-            match clear_browsing_data(id, if kind.is_empty() { "all" } else { &kind }) {
+            let cleared = match profiles::from_arg(&arg_str(args, 1)) {
+                Some(profile) => clear_browsing_data(id, if kind.is_empty() { "all" } else { &kind }, &profile),
+                None => Some(json!({"ok": false, "error": "no such profile"})),
+            };
+            match cleared {
                 Some(v) => v,
                 None => return true,
             }
@@ -714,6 +757,9 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
         with(|p| p.keep_session = kept.session);
         lock::chosen_is(kept.lock);
     }
+    if url.starts_with(extension_window::SCHEME) {
+        return open_extension(pid, url, norm_wid(wid), private);
+    }
     let mut target = open_port_url(&normalize_url(url));
     if !target.is_empty() && is_app_ui_url(&target, super::ui_port()) {
         return json!({"ok": false, "error": SELF_EMBED});
@@ -735,8 +781,8 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
     }
     let exists = with(|p| p.get(pid).is_some());
     if !exists {
-        // The first saved page takes the control that was started before the click.
-        let ready = if private { None } else { warm::take(parent) };
+        // The first page of the main profile takes the control that was started before the click.
+        let ready = if private || !profiles::of(pid).is_empty() { None } else { warm::take(parent) };
         let Some(host) = ready.as_ref().map(|(host, _)| *host).or_else(|| make_host(parent)) else {
             return json!({"ok": false, "error": "no host window"});
         };
@@ -777,6 +823,40 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
     state_of(pid)
 }
 
+/// A page of an extension the person added: always in a new control, the one before may be another
+/// extension's. Never in a private window, which has no extensions, nor for another plugin.
+fn open_extension(pid: &str, url: &str, wid: &str, private: bool) -> Value {
+    let found = if private || !is_browsers(pid) {
+        Err("Extensions don't run in private windows.".to_string())
+    } else {
+        extension_window::address(url, &profiles::of(pid))
+    };
+    let page = match found {
+        Ok(page) => page,
+        Err(why) => return json!({"ok": false, "error": why}),
+    };
+    let Some((parent, _)) = super::window_of(wid) else {
+        return json!({"ok": false, "error": "no host window"});
+    };
+    close(pid);
+    let Some(host) = make_host(parent) else {
+        return json!({"ok": false, "error": "no host window"});
+    };
+    let window = popup::window_part(pid);
+    let site = with(|p| {
+        let on = p.list.iter().find(|x| x.shown() && x.extension.is_empty() && popup::window_part(&x.id) == window);
+        on.map(|x| x.url.clone()).unwrap_or_default()
+    });
+    let gen = new_pane(pid, wid, false, host);
+    with(|p| {
+        if let Some(x) = p.live(pid, gen) {
+            (x.extension, x.pending_url, x.opened_by) = (page.extension, page.url, site);
+        }
+    });
+    start(pid);
+    state_of(pid)
+}
+
 /// Put a page on the list, starting; the control it gets carries the answered number.
 fn new_pane(id: &str, wid: &str, private: bool, host: HWND) -> u64 {
     with(|p| {
@@ -801,8 +881,9 @@ fn set_bounds(pid: &str, css: [f64; 4], viewport: [f64; 2], show: bool, why: &st
     if found.is_none() {
         return not_open();
     }
-    // A pane already in its place would sit on top of it.
-    if show {
+    // A pane already in its place would sit on top of it. An extension's window lies over its page,
+    // which has a hole there.
+    if show && !extension_window::is_popup(pid) {
         hide_others(pid);
     }
     apply(pid);
@@ -819,7 +900,7 @@ fn hide_others(keep: &str) {
         };
         p.list
             .iter_mut()
-            .filter(|x| x.id != keep && x.visible && x.wid == wid && overlaps(x.css, css))
+            .filter(|x| x.id != keep && x.visible && x.wid == wid && overlaps(x.css, css) && !extension_window::is_popup(&x.id))
             .map(|x| {
                 x.visible = false;
                 x.hidden_why = format!("another pane shown ({keep})");
@@ -874,6 +955,9 @@ fn navigate(pid: &str, url: &str) -> Value {
     }
     if target.is_empty() {
         return json!({"ok": false, "error": format!("not a navigable url: '{url}'")});
+    }
+    if with(|p| p.get(pid).is_some_and(|x| !x.extension.is_empty())) {
+        return json!({"ok": false, "error": "This tab shows an extension's page. Open the address in another tab."});
     }
     if is_app_ui_url(&target, super::ui_port()) {
         with(|p| p.get(pid).map(|x| x.failed = SELF_EMBED.into()));
@@ -973,11 +1057,16 @@ fn close(pid: &str) -> Value {
         gone
     });
     let closed = !gone.is_empty();
-    // The last saved page: its browser ends with it and forgets the cookies without an end
-    // date. They are noted first; the page is off the screen at once.
-    let others = with(|p| p.list.iter().any(|x| x.ready && !x.private));
+    // The last saved page of a profile: its browser ends with it, or lets go of the profile, and
+    // forgets the cookies without an end date. They are noted first; the page is off the screen at
+    // once. (A window's pages all are of one profile.)
+    let profile = gone.iter().find(|x| !x.private).map(|x| x.profile.clone());
+    let others = with(|p| p.list.iter().any(|x| x.ready && !x.private && Some(&x.profile) == profile.as_ref()));
     let last = gone.iter().find(|x| x.ready && !x.private && !others).and_then(|x| x.webview.clone());
     let going = Going(gone);
+    let Some(profile) = profile.filter(|_| !others) else {
+        return json!({"ok": true, "closed": closed});
+    };
     if let Some(page) = last {
         for pane in &going.0 {
             let _ = unsafe { ShowWindow(pane.host, SW_HIDE) };
@@ -987,11 +1076,15 @@ fn close(pid: &str) -> Value {
             p.leaving.push((p.next_gen, going));
             p.next_gen
         });
-        session::note_through(&page, move || {
+        let whose = profile.clone();
+        session::note_through(&page, &whose, move || {
             // Taken out first: closing it runs WebView2, never inside `with`.
             let gone = with(|p| p.leaving.iter().position(|(n, _)| *n == turn).map(|i| p.leaving.remove(i)));
             drop(gone);
+            session::closed(&profile);
         });
+    } else {
+        session::closed(&profile);
     }
     json!({"ok": true, "closed": closed})
 }
@@ -1265,7 +1358,9 @@ fn apply(id: &str) {
         let now_clipped = !holes.is_empty();
         with(|p| p.get(id).map(|pane| pane.clipped = now_clipped));
         if let Some(c) = &ctrl {
-            let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
+            let first = extension_window::first_layout(id).map(|[wide, high]| place([css[0], css[1], wide, high], viewport, client));
+            let (right, bottom) = first.map_or((w, h), |(_, _, wide, high)| (wide, high));
+            let _ = c.SetBounds(RECT { left: 0, top: 0, right, bottom });
             let _ = c.SetIsVisible(true);
             // It sits at 0,0 in the host and never sees the host move: untold, its page's
             // dropdowns, right-click menus and tooltips open where the pane used to be.
@@ -1360,12 +1455,12 @@ fn on_controller(id: &str, gen: u64, ctrl: Option<ICoreWebView2Controller>) {
     let Some(page) = attach(id, gen, ctrl) else { return };
     let key = id.to_string();
     let ready = move || page_ready(&key, gen);
-    if with(|p| p.live(id, gen).is_none_or(|x| x.private)) {
+    let Some(profile) = with(|p| p.live(id, gen).filter(|x| !x.private).map(|x| x.profile.clone())) else {
         return ready();
-    }
-    // Once per browser process, before a saved page loads anything.
-    let first = page.clone();
-    session::before_first_page(&page, move || shield::prepare(&first, ready));
+    };
+    // Once per browser process and profile, before a saved page loads anything.
+    let (first, whose) = (page.clone(), profile.clone());
+    session::before_first_page(&page, &profile, move || shield::prepare(&first, &whose, ready));
 }
 
 /// Lock a new control down and keep it in its pane. None: closed again, because the pane is gone
@@ -1405,7 +1500,11 @@ fn page_ready(id: &str, gen: u64) {
         let _ = unsafe { webview.Navigate(&HSTRING::from(target)) };
     }
     push_state(id);
-    if !private && !with(|p| std::mem::replace(&mut p.tidied, true)) {
+    if private {
+        return;
+    }
+    extensions::page_up();
+    if !with(|p| std::mem::replace(&mut p.tidied, true)) {
         unsafe { SetTimer(None, 0, TIDY_AFTER_MS, Some(tidy_due)) };
     }
 }
@@ -1463,22 +1562,32 @@ unsafe fn watch_backdrop(id: &str, gen: u64, webview: &ICoreWebView2) -> windows
     webview.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(&read, &mut token)
 }
 
-/// Lock the page down and hook its events. None: it isn't the kind of page (saved or InPrivate)
-/// that was asked for: fail closed.
+/// Lock the page down and hook its events. None: it isn't the kind of page (saved or InPrivate, and
+/// of which profile) that was asked for: fail closed.
 unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::core::Result<Option<ICoreWebView2>> {
     let webview = ctrl.CoreWebView2()?;
-    let private = with(|p| p.live(id, gen).is_none_or(|x| x.private));
+    let Some((private, whose, own)) = with(|p| p.live(id, gen).map(|x| (x.private, x.profile.clone(), x.extension.clone()))) else {
+        return Ok(None);
+    };
     let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()) else {
         return Ok(None);
     };
     if read_bool(|b| profile.IsInPrivateModeEnabled(b)) != private {
         return Ok(None);
     }
+    let name = read_pwstr(|p| profile.ProfileName(p));
+    if !private && whose != if profiles::is_added(&name) { name.as_str() } else { "" } {
+        return Ok(None);
+    }
     set_backdrop(ctrl, DARK);
     watch_backdrop(id, gen, &webview)?;
     guard::lock_down(&webview)?;
     guard::watch(id, gen, &webview)?;
-    shield::watch(id, gen, &webview, &profile)?;
+    if own.is_empty() {
+        shield::watch(id, gen, &webview, &profile)?;
+    } else {
+        extension_window::watch(id, gen, ctrl, &webview)?;
+    }
     let mut token = Default::default();
     let key = id.to_string();
     let source = SourceChangedEventHandler::create(Box::new(move |sender: Option<ICoreWebView2>, _| {
@@ -1526,13 +1635,19 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
                 push_state(&key);
                 return Ok(());
             }
-            if !is_allowed_url(&uri, port) {
+            let web = own.is_empty();
+            if !web && !extension_window::may_go(&own, &uri) {
+                // An extension's pane stays its own: where it goes opens as a page tab.
+                a.SetCancel(true)?;
+                if is_allowed_url(&uri, port) && read_bool(|b| a.IsUserInitiated(b)) {
+                    popup::as_tab(&key, gen, &uri);
+                }
+                return Ok(());
+            }
+            if web && (!is_allowed_url(&uri, port) || popup::became_an_ad(&key, gen, &uri)) {
                 return a.SetCancel(true);
             }
-            if popup::became_an_ad(&key, gen, &uri) {
-                return a.SetCancel(true);
-            }
-            if let Some(clean) = clean_tracking(&uri).filter(|_| !shield::cleans_itself(private)) {
+            if let Some(clean) = clean_tracking(&uri).filter(|_| web && !shield::cleans_itself(private)) {
                 // Loaded again without its tracking parameters (after this event returns).
                 a.SetCancel(true)?;
                 let pid = key.clone();

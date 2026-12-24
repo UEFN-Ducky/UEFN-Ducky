@@ -32,8 +32,8 @@ CORE_DIRS = frozenset({
     "scopes", "uefn_plugins", "skill_packs", "ai_plugins", "mcp_plugins", "snapshots", "legacy", "listener",
     "backups", "exports", "imports", "plugin_local", "coding_agents", "webview2_browser", "chats", "workspace",
     "ducky.db", "ducky.db-wal", "ducky.db-shm", "uefn_plugin_cache", "uefn_plugin_prefs",
-    # The Browser tab's website logins, and the app window's own page data.
-    "browser_logins", "webview2_browser_private", "webview",
+    # The Browser tab's website logins and extensions, and the app window's own page data.
+    "browser_logins", "browser_extensions", "webview2_browser_private", "webview",
 })
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _BAD_SEGMENT = re.compile(r'[<>:"\\|?*\x00-\x1f]')

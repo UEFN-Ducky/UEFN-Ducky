@@ -11,9 +11,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::Interface;
 
 use super::environment::profile_dir;
-use super::{guard, lock, session, with};
+use super::{guard, lock, profiles, session, with};
 
 const SIGN_OUT: &str = "Sign out of every website in the Browser on this PC?";
+/// The same for a profile the person added.
+const SIGN_OUT_ADDED: &str = "Sign out of every website in this Browser profile?";
 /// A private page's browser clears only its own, which is gone when it closes anyway.
 const PRIVATE_ONLY: &str = "Close the private pages first";
 const STILL_LOCKED: &str = "Your logins are locked. Unlock them first.";
@@ -26,7 +28,7 @@ fn signs_out(kind: &str) -> bool {
 /// Where the saved data is cleared from.
 #[derive(Debug, PartialEq)]
 enum Through<T> {
-    /// A ready page of the saved profile.
+    /// A ready page of the profile.
     Page(T),
     /// Only private pages are open: they reach none of the saved data.
     OnlyPrivate,
@@ -34,13 +36,13 @@ enum Through<T> {
     Disk,
 }
 
-/// `pages`: (ready, private, its page) of every pane.
-fn through<T>(pages: impl IntoIterator<Item = (bool, bool, Option<T>)>) -> Through<T> {
+/// `pages`: (ready, private, its profile, its page) of every pane.
+fn through<T>(pages: impl IntoIterator<Item = (bool, bool, String, Option<T>)>, profile: &str) -> Through<T> {
     let (mut any, mut all_private) = (false, true);
-    for (ready, private, page) in pages {
+    for (ready, private, whose, page) in pages {
         any = true;
         all_private &= private;
-        if let Some(page) = page.filter(|_| ready && !private) {
+        if let Some(page) = page.filter(|_| ready && !private && whose == profile) {
             return Through::Page(page);
         }
     }
@@ -76,10 +78,11 @@ fn clear_kinds(kind: &str) -> Option<(COREWEBVIEW2_BROWSING_DATA_KINDS, &'static
     })
 }
 
-/// `kind` = all | cache | cookies | history. With a saved page open WebView2 clears it (never
-/// the live folder on disk: that froze the app); with none, the profile folders are wiped.
-/// Signing out of every site asks the person first: any agent or plugin can call this.
-pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
+/// `kind` = all | cache | cookies | history, of `profile` ("" the main one) and no other. With a
+/// page of it open WebView2 clears it (never the live folder on disk: that froze the app); with no
+/// page at all, its folders are wiped. Signing out of every site asks the person first: any agent
+/// or plugin can call this.
+pub(super) fn clear_browsing_data(call_id: &str, kind: &str, profile: &str) -> Option<Value> {
     let Some((kinds, names)) = clear_kinds(kind) else {
         return Some(json!({"ok": false, "error": format!("unknown kinds: '{kind}'")}));
     };
@@ -87,27 +90,27 @@ pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
         if lock::locked() {
             return Some(json!({"ok": false, "error": STILL_LOCKED, "kinds": kind}));
         }
-        if !guard::confirmed(SIGN_OUT) {
+        if !guard::confirmed(if profile.is_empty() { SIGN_OUT } else { SIGN_OUT_ADDED }) {
             return Some(json!({"ok": false, "error": "cancelled", "kinds": kind}));
         }
     }
-    let pages = with(|p| p.list.iter().map(|x| (x.ready, x.private, x.webview.clone())).collect::<Vec<_>>());
-    let wv = match through(pages) {
+    let pages = with(|p| p.list.iter().map(|x| (x.ready, x.private, x.profile.clone(), x.webview.clone())).collect::<Vec<_>>());
+    let wv = match through(pages, profile) {
         Through::Page(wv) => Some(wv),
         Through::OnlyPrivate => return Some(json!({"ok": false, "error": PRIVATE_ONLY, "kinds": kind})),
         Through::Disk => None,
     };
     if let Some(wv) = wv {
-        let profile = unsafe { wv.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) };
-        let Ok(profile) = profile else {
+        let clears = unsafe { wv.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) };
+        let Ok(clears) = clears else {
             return Some(json!({"ok": false, "error": "ClearBrowsingDataAsync unavailable", "kinds": kind, "via": "webview2"}));
         };
-        let (key, k) = (call_id.to_string(), kind.to_string());
+        let (key, k, whose) = (call_id.to_string(), kind.to_string(), profile.to_string());
         let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |res: windows::core::Result<()>| {
             let answer = match res {
                 Ok(()) => {
                     if signs_out(&k) {
-                        session::forget();
+                        session::forget(&whose);
                         session::changed(); // a note under way could still bring them back
                     }
                     json!({"ok": true, "via": "webview2", "kinds": k})
@@ -117,7 +120,7 @@ pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
             super::super::answer(&key, Ok(answer));
             Ok(())
         }));
-        return match unsafe { profile.ClearBrowsingData(kinds, &done) } {
+        return match unsafe { clears.ClearBrowsingData(kinds, &done) } {
             Ok(()) => None,
             Err(e) => Some(json!({"ok": false, "error": e.message(), "kinds": kind, "via": "webview2"})),
         };
@@ -133,39 +136,33 @@ pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
             "kinds": kind,
         }));
     }
-    Some(wipe_profile(&dir, kind, names))
+    Some(wipe_profile(&dir, profile, kind, names))
 }
 
-/// The kind's folders of every profile in `dir`, and the noted session cookies with the logins.
-fn wipe_profile(dir: &Path, kind: &str, names: &[&str]) -> Value {
-    let out = wipe(&dir.join("EBWebView"), kind, names);
+/// The kind's folders of `profile` in the account's folder `dir`, and its noted session cookies with
+/// the logins.
+fn wipe_profile(dir: &Path, profile: &str, kind: &str, names: &[&str]) -> Value {
+    let out = wipe(&profiles::folder(&dir.join("EBWebView"), profile), kind, names);
     if signs_out(kind) {
-        session::forget_in(dir);
+        session::forget_in(dir, profile);
     }
     out
 }
 
-fn wipe(eb: &Path, kind: &str, names: &[&str]) -> Value {
+fn wipe(folder: &Path, kind: &str, names: &[&str]) -> Value {
     let (mut removed, mut errors) = (Vec::<String>::new(), Vec::<String>::new());
-    let profiles = std::fs::read_dir(eb).map(|r| r.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
-    for profile in profiles {
-        let hidden = profile.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-        if !profile.is_dir() || hidden {
+    for name in names {
+        let path = folder.join(name);
+        let done = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else if path.is_file() {
+            std::fs::remove_file(&path)
+        } else {
             continue;
-        }
-        for name in names {
-            let path = profile.join(name);
-            let done = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else if path.is_file() {
-                std::fs::remove_file(&path)
-            } else {
-                continue;
-            };
-            match done {
-                Ok(()) => removed.push(path.to_string_lossy().into_owned()),
-                Err(e) => errors.push(format!("{}: {e}", path.display())),
-            }
+        };
+        match done {
+            Ok(()) => removed.push(path.to_string_lossy().into_owned()),
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
     }
     json!({"ok": errors.is_empty() || !removed.is_empty(), "via": "disk", "kinds": kind, "removed": removed, "errors": errors})
@@ -190,24 +187,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&eb);
         std::fs::create_dir_all(eb.join("Default").join("Cache")).unwrap();
         std::fs::write(eb.join("Default").join("History"), b"h").unwrap();
-        std::fs::create_dir_all(eb.join(".hidden").join("Cache")).unwrap();
-        let out = wipe(&eb, "cache", clear_kinds("cache").unwrap().1);
+        let work = profiles::folder(&eb, "ducky-work1a");
+        std::fs::create_dir_all(work.join("Cache")).unwrap();
+        let out = wipe(&eb.join("Default"), "cache", clear_kinds("cache").unwrap().1);
         assert_eq!(out["ok"], json!(true));
         assert_eq!(out["removed"].as_array().unwrap().len(), 1);
         assert!(!eb.join("Default").join("Cache").exists());
         assert!(eb.join("Default").join("History").exists());
-        assert!(eb.join(".hidden").join("Cache").exists());
+        assert!(work.join("Cache").exists());
         let _ = std::fs::remove_dir_all(&eb);
     }
 
     #[test]
     fn only_a_ready_saved_page_clears_the_saved_data() {
-        let page = |ready, private, name| (ready, private, Some(name));
-        assert_eq!(through([page(true, true, "private"), page(true, false, "saved")]), Through::Page("saved"));
-        assert_eq!(through([page(false, false, "starting"), page(true, false, "saved")]), Through::Page("saved"));
-        assert_eq!(through([page(true, true, "a"), page(true, true, "b")]), Through::OnlyPrivate);
-        assert_eq!(through([page(true, true, "private"), page(false, false, "starting")]), Through::Disk);
-        assert_eq!(through(Vec::<(bool, bool, Option<&str>)>::new()), Through::Disk);
+        let page = |ready, private, name| (ready, private, String::new(), Some(name));
+        assert_eq!(through([page(true, true, "private"), page(true, false, "saved")], ""), Through::Page("saved"));
+        assert_eq!(through([page(false, false, "starting"), page(true, false, "saved")], ""), Through::Page("saved"));
+        assert_eq!(through([page(true, true, "a"), page(true, true, "b")], ""), Through::OnlyPrivate);
+        assert_eq!(through([page(true, true, "private"), page(false, false, "starting")], ""), Through::Disk);
+        assert_eq!(through(Vec::<(bool, bool, String, Option<&str>)>::new(), ""), Through::Disk);
+    }
+
+    #[test]
+    fn a_profile_is_cleared_through_a_page_of_its_own() {
+        let page = |whose: &str, name| (true, false, whose.to_string(), Some(name));
+        let both = || [page("", "main"), page("ducky-work1a", "work")];
+        assert_eq!(through(both(), ""), Through::Page("main"));
+        assert_eq!(through(both(), "ducky-work1a"), Through::Page("work"));
+        assert_eq!(through(both(), "ducky-home22"), Through::Disk);
+        let private = (true, true, String::new(), Some("private"));
+        assert_eq!(through([private, page("", "main")], "ducky-work1a"), Through::Disk);
     }
 
     #[test]
@@ -222,12 +231,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("EBWebView").join("Default").join("Network")).unwrap();
         std::fs::write(dir.join(session::FILE), b"sealed").unwrap();
-        wipe_profile(&dir, "cache", clear_kinds("cache").unwrap().1);
+        wipe_profile(&dir, "", "cache", clear_kinds("cache").unwrap().1);
         assert!(dir.join(session::FILE).exists());
-        let out = wipe_profile(&dir, "cookies", clear_kinds("cookies").unwrap().1);
+        let out = wipe_profile(&dir, "", "cookies", clear_kinds("cookies").unwrap().1);
         assert_eq!(out["ok"], json!(true));
         assert!(!dir.join(session::FILE).exists());
         assert!(!dir.join("EBWebView").join("Default").join("Network").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_disk_wipe_of_one_profile_leaves_the_others_as_they_were() {
+        const WORK: &str = "ducky-work1a";
+        let dir = std::env::temp_dir().join(format!("ducky-pane-wipe-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = |profile: &str| profiles::folder(&dir.join("EBWebView"), profile);
+        for profile in ["", WORK] {
+            std::fs::create_dir_all(folder(profile).join("Network")).unwrap();
+            std::fs::write(folder(profile).join("Network").join("Cookies"), b"c").unwrap();
+            std::fs::write(folder(profile).join("History"), b"h").unwrap();
+            std::fs::write(dir.join(session::file(profile)), b"sealed").unwrap();
+        }
+        let has = |profile: &str| {
+            let (cookies, history) = (folder(profile).join("Network").join("Cookies"), folder(profile).join("History"));
+            (cookies.exists(), history.exists(), dir.join(session::file(profile)).exists())
+        };
+        wipe_profile(&dir, WORK, "cookies", clear_kinds("cookies").unwrap().1);
+        assert_eq!((has(""), has(WORK)), ((true, true, true), (false, true, false)));
+        wipe_profile(&dir, "", "all", clear_kinds("all").unwrap().1);
+        assert_eq!((has(""), has(WORK)), ((false, false, false), (false, true, false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

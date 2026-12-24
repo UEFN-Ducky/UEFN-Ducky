@@ -143,7 +143,7 @@ def sweep_old_backups(app_root: Path | None = None) -> int:
 # (the WebView2 profile, screenshots, node_modules of the coding-agent SDK…).
 _SWEEP_SKIP_DIRS = frozenset(
     {
-        "browser_logins", "webview2_browser", "webview2_browser_private", "webview",
+        "browser_logins", "browser_extensions", "webview2_browser", "webview2_browser_private", "webview",
         "tool_captures", "tool_spills", "coding_agents", "verse-lsp", "legacy", "snapshots",
         "piper_tts", "meshy_hats", "meshy_free", "asset_previews", "mesh_previews", "listener",
         "uefn_plugins", "skill_packs", "ai_plugins", "mcp_plugins", "setup-engine", "exports", "imports",
@@ -258,6 +258,7 @@ _KNOWN: dict[str, tuple[str, str, str]] = {
     "uefn_plugin_prefs": ("Plugin prefs leftover", "Now plugin_kv rows in ducky.db.", "cache"),
     # Never clearable here: any plugin or agent can call these, and it would sign the person out.
     "browser_logins": ("Browser logins", "The Browser tab's website logins and site data. Clear them in the Browser's settings.", "user"),
+    "browser_extensions": ("Browser extensions", "The extensions you added to the Browser tab. Remove them in the Browser's settings.", "user"),
     "webview2_browser": ("Browser leftover", "The Browser's profile before it kept logins. Now browser_logins.", "cache"),
     "webview2_browser_private": ("Browser leftover", "The Browser's private profile before it kept logins. Now browser_logins.", "cache"),
     "panel_settings.json": ("Settings leftover", "Pre-database settings. Now rows in ducky.db.", "cache"),
@@ -306,6 +307,7 @@ _PROTECTED_NAMES = frozenset(
         "snapshots",
         "scopes",
         "browser_logins",
+        "browser_extensions",
     }
 )
 

@@ -87,6 +87,7 @@ fn protections(logins: &str, locks: bool, blocker: &str, cdp: bool) -> Vec<&'sta
         "Video calls can't reveal your local network addresses",
         "SmartScreen checks pages and downloads for phishing and malware",
         "Camera, microphone, location, downloads and other programs only for a page you see",
+        "Extensions come from the Chrome Web Store only, checked against its signature, and only you add one",
         "Other plugins' web pages are private: they never see your logins",
         "Agents use only sites you allowed, never banks, payment or account pages",
     ];
@@ -147,6 +148,8 @@ pub(super) fn runtime_info() -> Value {
         "logins": logins,
         "protections": protections,
         "newer_engine": newer_engine(),
+        // What the Browser plugin may offer: it also runs on a Ducky without these.
+        "features": ["profiles", "extensions"],
         "disk_mb": disk::size_mb(),
     });
     if let (Some(o), Value::Object(e)) = (out.as_object_mut(), extra) {

@@ -33,12 +33,12 @@ pub const MAX_GLOBS: usize = 64;
 pub const MAX_ROOT: usize = 200;
 pub const APP_DIR: &str = "UEFN-Ducky";
 /// The app's own folders under `%LOCALAPPDATA%/UEFN-Ducky`: never a plugin's to declare.
-pub const CORE_DIRS: [&str; 24] = [
+pub const CORE_DIRS: [&str; 25] = [
     "scopes", "uefn_plugins", "skill_packs", "ai_plugins", "mcp_plugins", "snapshots", "legacy", "listener",
     "backups", "exports", "imports", "plugin_local", "coding_agents", "webview2_browser", "chats", "workspace",
     "ducky.db", "ducky.db-wal", "ducky.db-shm", "uefn_plugin_cache", "uefn_plugin_prefs",
-    // The Browser tab's website logins, and the app window's own page data.
-    "browser_logins", "webview2_browser_private", "webview",
+    // The Browser tab's website logins and extensions, and the app window's own page data.
+    "browser_logins", "browser_extensions", "webview2_browser_private", "webview",
 ];
 pub const PULLING: &str = "Getting {team}'s files… {pct}%";
 pub const TEST_RUNNING: &str = "A test of {plugin} is running. Try again when it finishes.";
