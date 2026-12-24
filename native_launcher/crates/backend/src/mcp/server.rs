@@ -387,7 +387,7 @@ impl Session {
     async fn call(self: &Arc<Self>, id: &Value, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or_default();
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-        if let Some(why) = Some(name).filter(|_| gates::is_helper(&self.identity)).and_then(gates::helper_refusal) {
+        if let Some(why) = gates::is_helper(&self.identity).then_some(name).and_then(gates::helper_refusal) {
             return refusal(&why);
         }
         if let Some(api) = &self.api {
