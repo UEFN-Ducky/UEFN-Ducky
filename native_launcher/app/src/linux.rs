@@ -194,6 +194,10 @@ fn forward(args: &[OsString]) {
 
 /// A Linux or macOS launch. Exit codes as on Windows ([`exit`]).
 pub fn run(args: Vec<OsString>) -> u8 {
+    // After an update, before the socket: the last Ducky still answers there while it closes.
+    if let Some(cfg) = ducky_instance::Config::from_env() {
+        crate::closing::see_off(&args, &cfg);
+    }
     let path = socket_path(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), uid());
     let listener = match claim(&path, &args) {
         Ok(Claim::HandedOff) => return exit::OK,

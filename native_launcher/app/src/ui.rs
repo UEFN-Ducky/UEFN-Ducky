@@ -28,9 +28,8 @@ use windows::Win32::UI::Shell::{ExtractIconW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::page::{Action, Bridge};
-use crate::dialog;
 use crate::start::{self, End, Host, MemoryAnswer};
-use crate::LOCK_WAIT;
+use crate::{closing, crash_dump, dialog, LOCK_WAIT};
 
 // ponytail: not `mod windows` — that name would shadow the `windows` crate in this file.
 #[path = "windows.rs"]
@@ -300,13 +299,18 @@ impl Host for UiHost {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
-        match ducky_instance::Config::from_env() {
-            Some(cfg) => matches!(
-                ducky_instance::decide_launch(&self.args, &cfg, &RealSystem),
-                Launch::HandedOff | Launch::LeftRunning
-            ),
-            None => false,
+        if let Some(cfg) = ducky_instance::Config::from_env() {
+            if closing::see_off(&self.args, &cfg) {
+                self.stage("last_window_ended");
+            }
+            if matches!(ducky_instance::decide_launch(&self.args, &cfg, &RealSystem), Launch::HandedOff | Launch::LeftRunning) {
+                return true;
+            }
         }
+        if let Some(step) = closing::take_note(&crash_dump::folder()) {
+            self.stage(&format!("last_closing_hung_{step}"));
+        }
+        false
     }
 
     fn free_memory_gb(&mut self) -> Option<f64> {
@@ -503,18 +507,27 @@ impl Host for UiHost {
         with(|u| u.record.stage(name));
     }
 
+    fn end_soon(&mut self) {
+        closing::end_within(closing::LIMIT, &crash_dump::folder());
+    }
+
     fn stop_backend(&mut self) {
         let (tx, thread) = with(|u| (u.to_sup.take(), u.sup_thread.take())).unwrap_or((None, None));
         if let Some(tx) = tx {
             let _ = tx.send(ToSup::Quit);
         }
+        closing::step("windows");
         hide_all(); // (the wait below is the backend's, not the person's)
+        closing::step("browser_pages");
         let browser_closed = panes::close_all();
+        closing::step("backend");
         if let Some(t) = thread {
             let _ = t.join();
         }
         // Last: the browser lets go of its folder meanwhile, then open logins are locked.
+        closing::step("browser_files");
         browser_closed();
+        closing::step("record");
     }
 
     fn fallback(&mut self, code: u8, error: &str, ran: bool) {
@@ -586,11 +599,25 @@ fn supervise(cfg: supervisor::Config, rx: Receiver<ToSup>, ui: Sender<ToUi>, wak
                 Err(TryRecvError::Empty) => break,
             }
         }
-        match sup.next(SUP_POLL) {
+        let step = sup.next(SUP_POLL);
+        if ends_the_window(&step) {
+            // Here, not only on the window's thread: that may be what hangs.
+            closing::end_within(closing::LIMIT, &crash_dump::folder());
+        }
+        match step {
             Step::Idle => {}
             end @ (Step::Exited | Step::Fatal(_)) => return post(ToUi::Step(end)),
             step => post(ToUi::Step(step)),
         }
+    }
+}
+
+/// The backend ended, or says that it ends (`quit`) or that the person wants it (`exit`).
+fn ends_the_window(step: &Step) -> bool {
+    match step {
+        Step::Exited => true,
+        Step::Msg(BackendMsg::Event { name, .. }) => name == "quit" || name == "exit",
+        _ => false, // `Fatal` too: a dialog says why
     }
 }
 

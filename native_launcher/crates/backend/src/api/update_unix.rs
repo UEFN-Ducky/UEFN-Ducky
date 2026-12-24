@@ -78,9 +78,9 @@ printf '{"from": "%s", "to": "%s", "at": %s}' "$new" "$old" "$(date +%s)" > "$fa
 exec "$app/Contents/MacOS/$exe"
 "#;
 
-/// Waits for this process to end, then starts the installed launcher: the new version's
-/// single-instance check would otherwise hand the start back to this old one.
-const RELAUNCH_SH: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2""#;
+/// Waits for this process to end, then starts the installed launcher, which waits for this
+/// one's window too: its single-instance check would otherwise hand the start back to it.
+const RELAUNCH_SH: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2" --after-update "$1""#;
 
 fn said(value: &Value, key: &str) -> String {
     value.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()

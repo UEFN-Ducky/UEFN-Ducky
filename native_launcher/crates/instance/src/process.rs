@@ -1,4 +1,4 @@
-//! Is a pid a living Ducky? Read-only queries: the launcher never terminates a process.
+//! Is a pid a living Ducky? Read-only queries.
 
 #[cfg(windows)]
 mod sys {

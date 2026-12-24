@@ -2,9 +2,9 @@
 //! the same loopback hand-off Python uses) instead of starting another one.
 //!
 //! Mirrors `frontend/ui_web/webview_app.py::_hand_off_to_living_panel` and
-//! `frontend/open_files.py::try_handoff_to_running`. The launcher never closes another
-//! process: a stale or stuck panel is left to the Python backend's own reclaim, and a
-//! hand-off that gets no answer in [`HANDOFF_LIMIT`] opens this launch's own window.
+//! `frontend/open_files.py::try_handoff_to_running`. Nothing here closes another process: a
+//! hand-off that gets no answer in [`HANDOFF_LIMIT`] opens this launch's own window. Only a start
+//! after an update ends a window that hung (`closing::see_off` in the launcher).
 
 pub mod config;
 pub mod http;

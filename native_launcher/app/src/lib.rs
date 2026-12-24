@@ -2,6 +2,7 @@
 //! (`UEFN-Ducky.exe --backend [same argv]`).
 
 pub mod argv;
+pub mod closing;
 pub mod console;
 pub mod crash_dump;
 pub mod dialog;

@@ -67,6 +67,9 @@ pub trait Host {
     /// Page calls, tray, toasts and dialogs until the end.
     fn serve(&mut self) -> End;
     fn stage(&mut self, name: &str);
+    /// Nothing is left but to close: this process is gone soon, whatever hangs. Not after a
+    /// failure, which may still ask the person something.
+    fn end_soon(&mut self) {}
     /// Bye to the backend and wait for it (so a fallback window doesn't hand off to it).
     fn stop_backend(&mut self);
     /// Started directly and failed with 20–24: roll back an update or show the error dialog.
@@ -90,6 +93,9 @@ pub fn contract_code(code: i32) -> u8 {
 pub fn launch(host: &mut impl Host, plan: &StartPlan, direct: bool) -> u8 {
     let mut ran = false;
     let (code, error) = steps(host, plan, &mut ran);
+    if code == exit::OK {
+        host.end_soon();
+    }
     host.stop_backend();
     if direct && crate::repoint::is_fallback_code(code) {
         host.fallback(code, &error, ran);
