@@ -11,6 +11,7 @@ pub mod install_guard;
 pub mod manager;
 pub mod output;
 pub mod path_env;
+pub mod plain_keys;
 pub mod resource_guard;
 pub mod run_durations;
 pub mod session;

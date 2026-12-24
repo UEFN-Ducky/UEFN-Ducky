@@ -388,7 +388,10 @@ fn choose_in(file: &Path, chat: &str, id: &str) -> Result<(), String> {
     if !id.is_empty() && (id.len() > 16 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) {
         return Err(format!("'{id}' is not an OS id: use 1 to 16 lowercase letters or digits, like ubuntu."));
     }
-    // ponytail: read-modify-write without a cross-process lock; two Ducky processes choosing at the same instant can lose one choice.
+    // One change at a time: of two chats choosing at the same instant one lost its choice.
+    // ponytail: no lock across processes; two Duckys choosing at the same instant still can.
+    static CHANGING: Mutex<()> = Mutex::new(());
+    let _one = CHANGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut choices = read_choices(file);
     if id.is_empty() {
         choices.remove(chat);
@@ -576,6 +579,23 @@ mod tests {
         assert_eq!(chosen_in(&file, "chat-1"), "");
         assert_eq!(chosen_in(&file, "chat-2"), "debian", "clearing one chat keeps the others");
         assert!(!file.with_extension("json.part").exists(), "the temp file is renamed away");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn chats_that_choose_at_the_same_instant_all_keep_their_choice() {
+        let file = choices_file("same-instant");
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|threads| {
+            for n in 0..16 {
+                let (file, start) = (&file, &start);
+                threads.spawn(move || {
+                    start.wait();
+                    choose_in(file, &format!("chat-{n}"), "ubuntu").unwrap();
+                });
+            }
+        });
+        assert_eq!(read_choices(&file).len(), 16);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 

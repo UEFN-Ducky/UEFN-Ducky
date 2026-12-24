@@ -24,6 +24,9 @@
 //!
 //! `mcp`: the MCP server on stdin/stdout, for an IDE's agent.
 //!
+//! `plain-keys`: switch win32 input mode off in the console this runs in
+//! (`terminals::plain_keys` starts it, on Windows).
+//!
 //! The walled sandbox's own commands ([`SandboxRole`]), routed before any app start, tokio
 //! runtime or data-folder access:
 //! - `sandbox-exec -- <program> [args…]`: the helper that starts one walled command
@@ -46,6 +49,8 @@ use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::terminals::plain_keys::{self, COMMAND as PLAIN_KEYS};
+
 /// `heap-profile` builds: every allocation goes through dhat, so `serve` can report who made it.
 /// Here rather than in a `main.rs`: both binaries (`Ducky-Backend`, the launcher's `--backend`) get it.
 #[cfg(feature = "heap-profile")]
@@ -53,7 +58,7 @@ use tokio::sync::oneshot;
 static HEAP: dhat::Alloc = dhat::Alloc;
 
 /// The first word of each command this answers, `--backend`'s own arguments aside.
-pub const COMMANDS: [&str; 8] = ["mcp", "bridge", "migrate", "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM];
+pub const COMMANDS: [&str; 9] = ["mcp", "bridge", "migrate", PLAIN_KEYS, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM];
 
 /// Every `sandbox-*` first word belongs to the backend, unknown ones too (they are refused
 /// there with usage, never taken for a launch).
@@ -867,6 +872,9 @@ pub fn release_freed_memory() -> bool {
 pub fn run(args: Vec<String>) -> ExitCode {
     few_malloc_arenas();
     let first = args.first().map(String::as_str);
+    if first == Some(PLAIN_KEYS) {
+        return if plain_keys::print() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     if first.is_some_and(is_sandbox_word) {
         return ExitCode::from(dispatch_sandbox(&args, sandbox_handler));
     }

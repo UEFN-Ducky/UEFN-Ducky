@@ -989,8 +989,10 @@ impl Manager {
         if push_open {
             Self::emit_open(api, &session, conv_id, activate);
         }
+        if agent || cfg!(windows) {
+            self.ensure_reaper(api); // a person's own on Windows: only for a runaway console host
+        }
         if agent {
-            self.ensure_reaper(api);
             ensure_budget_ticker();
         }
         self.opened(&session, fallback, extra)
@@ -1552,6 +1554,10 @@ impl Manager {
     pub async fn close_idle(&self, api: &Api, at: f64) -> Vec<String> {
         let has_agents = locked(&self.sessions).iter().any(|e| !e.chat.is_empty() || e.run_owned);
         if !has_agents && locked(&self.bg_jobs).is_empty() {
+            if cfg!(windows) && !locked(&self.sessions).is_empty() {
+                let procs = recent().await;
+                self.close_runaways(api, at, &procs);
+            }
             return Vec::new();
         }
         let running: HashSet<String> = crate::agent::turn::state::RUNS.running().into_iter().collect();
@@ -1644,14 +1650,14 @@ impl Manager {
         Some((session_id.to_string(), job.chat, body))
     }
 
-    /// Close each agent terminal whose console host ran away (`Session::stop_runaway_console`),
-    /// whatever runs in it: it can't be used any more and would fill the PC's memory. A waited
-    /// command answers with the reason; a background one's chat gets it as a notice. A person's
-    /// own terminal stays, held by its cap.
+    /// End each terminal whose console host ran away (`Session::stop_runaway_console`),
+    /// whatever runs in it: it can't be used any more and would fill the PC's memory. An agent's
+    /// waited command answers with the reason; a background one's chat gets it as a notice. A
+    /// person's own ends too, but its tab stays and shows the reason.
     fn close_runaways(&self, api: &Api, at: f64, procs: &crate::proc::Table) -> Vec<(String, String, String)> {
-        let agents: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|e| !e.chat.is_empty() || e.run_owned).map(|e| Arc::clone(&e.session)).collect();
+        let all: Vec<(Arc<Session>, bool)> = locked(&self.sessions).iter().map(|e| (Arc::clone(&e.session), !e.chat.is_empty() || e.run_owned)).collect();
         let mut tell = Vec::new();
-        for session in agents.into_iter().filter(|session| session.stop_runaway_console(procs)) {
+        for (session, _) in all.into_iter().filter(|(session, agents)| session.stop_runaway_console(procs) && *agents) {
             self.kill(api, &session.id, true);
             tell.extend(self.take_job(&session.id, at, "was closed", &session.tail(4000)));
         }

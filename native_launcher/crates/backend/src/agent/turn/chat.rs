@@ -998,6 +998,7 @@ pub async fn coding_agent_turn(api: &Api, conv_id: &str, run_id: &str, mode: &st
     };
     // Context checkpoints: the note goes on top; an unanswered last one compacts first.
     let (turn_text, compact_first) = crate::panel_chats::context_checkpoint::for_turn(api, &conv, turn_text).await;
+    let turn_text = crate::terminals::manager::MANAGER.running_note(conv_id).await + &turn_text;
     let body = json!({"conv_id": conv_id, "run_id": run_id, "text": turn_text, "model": text_of(&conv["model"]), "mode": mode, "compact_first": compact_first});
     crate::plugins::coding_agent_turn(pool, body, async move { cancel.wait().await }).await?;
     Ok(true)

@@ -452,8 +452,8 @@ pub fn findings(snap: &Value, now: f64) -> Vec<Value> {
         out.push(finding(
             if ended > ENDED_HELD_BAD { "high" } else { "medium" },
             format!("Windows still holds about {},000 programs that have ended.", ended / 1000),
-            "Each keeps some memory that no program in Task Manager shows, and makes every program start slower. A driver or Windows itself does this, not Ducky; builds and tests start thousands of programs, so it grows faster while agents work.",
-            "Restart the PC when it suits you: only that frees the memory. Closing programs does not.",
+            "Each keeps some memory that no program in Task Manager shows, and makes every program start slower. A driver does this, not Ducky; builds and tests start thousands of programs, so it grows faster while agents work. Known for it: AMD's graphics driver 31.0.24002.92 (January 2024, amdkmdag.sys).",
+            "With AMD graphics: update its driver, or switch the AMD graphics off in Device Manager when every monitor is on another card. Then restart the PC when it suits you: only that frees the memory.",
         ));
     }
     out.extend(drift_findings(snap));

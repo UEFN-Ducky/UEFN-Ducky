@@ -318,7 +318,7 @@ async fn run_turn(
     if !setup.memory_line.is_empty() {
         prompt = format!("[{}]\n\n{prompt}", setup.memory_line);
     }
-    prompt = prep::permission_note(&conv_id).await.to_string() + &crate::terminals::manager::MANAGER.running_note(&conv_id).await + &prompt;
+    prompt = prep::permission_note(&conv_id).await.to_string() + &prompt;
 
     let file_changes = match api.repos.store().await {
         Ok(store) => {

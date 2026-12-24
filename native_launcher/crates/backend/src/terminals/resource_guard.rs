@@ -232,7 +232,8 @@ pub fn with_console_host<T>(open: impl FnOnce() -> Result<T, String>) -> Result<
 pub fn runaway_note(held_mb: i64) -> String {
     format!(
         "Ducky closed this terminal: Windows' console program behind it had grown to {held_mb} MB and would have filled the PC's memory. \
-         What makes it grow is not known. Open a new terminal; if the same command does it again, send its output to a file."
+         The known cause is a bug in Git Bash: a Windows program printed another terminal's raw codes (a saved terminal log, a test's raw output), then a key was typed. \
+         Print such text with `cat -v`, or send it to a file, then open a new terminal."
     )
 }
 

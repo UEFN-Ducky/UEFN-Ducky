@@ -10,13 +10,14 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
 use super::output::{agent_command_output, Decoder, Ring, DONE, RING_CHARS};
+use super::plain_keys::{self, Slave, OFF as PLAIN_KEYS};
 use super::resource_guard::{self, ConsoleHost, Guard};
 
 /// Printed when a PowerShell background run ends (it runs in the shell, with no process to see).
@@ -238,16 +239,14 @@ pub fn shown_shell(label: &str, argv: &[String]) -> String {
 /// a walled process may not ("Access is denied ... reading the console output buffer").
 pub const PS_QUIET: &str = "$ProgressPreference = 'SilentlyContinue';";
 
-/// Turns off "win32 input mode", printed after each agent command on Windows. Another
-/// terminal's raw output (a log, a test's failure text) can switch it on in this one: every key
-/// then reaches the shell as a code of some 20 characters, so the next command arrives as junk.
-const PLAIN_KEYS: &str = "[?9001l";
-
 /// A terminal mode switched on or off (`ESC[?9001h`), for [`Session::runaway_clues`].
 static TERMINAL_MODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\x1b\[\?[0-9;]+[hl]").expect("terminal mode"));
 
 /// The line typed for an agent's command: its output between a begin and a done marker that
-/// carry `tag`. The typed line only spells the markers as format strings, so its echo never
+/// carry `tag`. On Windows the done marker follows [`PLAIN_KEYS`]: another terminal's raw output
+/// (a log, a test's failure text) can switch win32 input mode on in this one, every key then
+/// reaches the shell as a code of some 20 characters, and the next command arrives as junk.
+/// The typed line only spells the markers as format strings, so its echo never
 /// matches. PowerShell's line uses no cmdlet of its own (no `Write-Output`, no
 /// `Invoke-Expression`): where a module fails to load (walled Windows PowerShell on ARM64 said
 /// "The term 'Write-Output' is not recognized") the done marker still prints, so the command
@@ -309,6 +308,8 @@ struct State {
     winpty_dropped: bool,
     /// A background test or build run put the terminal at idle priority until it ends.
     bg_idle: bool,
+    /// When win32 input mode was last switched off before keys.
+    plain_at: Option<Instant>,
 }
 
 type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
@@ -341,6 +342,8 @@ pub struct Session {
     write_order: tokio::sync::Mutex<()>,
     /// The pty itself, for resize; dropped once the shell ended (that closes the ConPTY).
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    /// The pty's inner end ([`plain_keys`]), dropped with `master`.
+    slave: Slave,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Its tab's WebSocket (`panel_misc::ws::Bridge`), once the bridge listens.
     ws_url: OnceLock<String>,
@@ -382,7 +385,12 @@ impl Session {
         }
         ctrl_c_on_for_children();
         let child = pty.slave.spawn_command(command).map_err(|error| error.to_string())?;
-        drop(pty.slave); // the shell holds its end: its exit ends the output
+        let slave = if cfg!(windows) {
+            Some(pty.slave)
+        } else {
+            drop(pty.slave); // the shell holds its end: its exit ends the output
+            None
+        };
         let reader = pty.master.try_clone_reader().map_err(|error| error.to_string())?;
         let writer = pty.master.take_writer().map_err(|error| error.to_string())?;
         let title: String = if title.trim().is_empty() { shell.to_string() } else { title.trim().chars().take(80).collect() };
@@ -408,6 +416,7 @@ impl Session {
             writer: Arc::new(Mutex::new(Some(writer))),
             write_order: tokio::sync::Mutex::new(()),
             master: Mutex::new(Some(pty.master)),
+            slave: Arc::new(Mutex::new(slave)),
             stop: Mutex::new(Some(stop)),
             ws_url: OnceLock::new(),
             on_busy: OnceLock::new(),
@@ -511,9 +520,9 @@ impl Session {
         true
     }
 
-    /// What this terminal was doing, for the log: why a console host runs away is not known
-    /// (Dec 24 2026: printed raw codes, resizes and Ctrl+C all stopped at 17 MB). Never its
-    /// output or its commands, which can hold secrets.
+    /// What this terminal was doing, for the log: [`Session::plain_keys_first`] stops the one
+    /// known cause, so a runaway is a new one or a key it missed. Never its output or its
+    /// commands, which can hold secrets.
     fn runaway_clues(&self, procs: &crate::proc::Table) -> String {
         let text = self.tail(RING_CHARS);
         let modes: std::collections::BTreeSet<&str> = TERMINAL_MODE.find_iter(&text).map(|code| &code.as_str()[1..]).collect();
@@ -575,8 +584,39 @@ impl Session {
         names.into_iter().collect::<Vec<_>>().join(", ")
     }
 
+    /// Keys for whatever runs in the terminal: the tab's, a paste, Ctrl+C.
     pub async fn write(&self, data: &str) -> Result<(), String> {
+        self.type_in(data, true).await
+    }
+
+    /// Windows: win32 input mode goes off before keys go to a command that runs in Git Bash
+    /// ([`plain_keys`] says why).
+    async fn plain_keys_first(&self) {
+        let sure = {
+            let state = self.state();
+            if state.plain_at.is_some_and(|at| at.elapsed() < plain_keys::SHARED_FOR) {
+                return;
+            }
+            state.busy || state.ran_background
+        };
+        let (slave, pid) = (Arc::clone(&self.slave), i64::from(self.pid));
+        let done = tokio::task::spawn_blocking(move || {
+            let needed = sure || plain_keys::git_bash_runs(&crate::proc::recent(), pid);
+            if needed {
+                plain_keys::switch_off(&slave);
+            }
+            needed
+        });
+        if done.await.unwrap_or(false) {
+            self.state().plain_at = Some(Instant::now());
+        }
+    }
+
+    async fn type_in(&self, data: &str, keys: bool) -> Result<(), String> {
         let _order = self.write_order.lock().await;
+        if cfg!(windows) && keys {
+            self.plain_keys_first().await;
+        }
         let (writer, bytes) = (Arc::clone(&self.writer), data.as_bytes().to_vec());
         tokio::task::spawn_blocking(move || {
             let mut writer = writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -622,7 +662,9 @@ impl Session {
     /// Type an agent command and, unless `background`, wait for its done marker.
     /// `timeout_s <= 0`: wait until the shell says done.
     pub async fn run_command(&self, command: &str, background: bool, timeout_s: f64) -> Value {
-        let wants_before = !background || !self.ran_background();
+        // Beside a background run the line is keys to it as well.
+        let beside = self.ran_background();
+        let wants_before = !background || !beside;
         // One look at the processes: what already runs under the shell, and, in an agent's
         // terminal, whether UEFN is open (Windows' process list, never UEFN itself).
         let (before, uefn_mb) = if wants_before || self.guard.is_some() {
@@ -680,7 +722,7 @@ impl Session {
         }
         // A window the command opens while the agent waits on it never takes the person's focus.
         let _focus = (!background).then(super::focus_guard::NoFocusSteal::hold);
-        if let Err(error) = self.write(&wrapped).await {
+        if let Err(error) = self.type_in(&wrapped, beside).await {
             let cleared = {
                 let mut state = self.state();
                 if background && idle {
@@ -839,7 +881,8 @@ async fn watch(session: Arc<Session>, child: Box<dyn portable_pty::Child + Send 
     *session.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     // Closing the pty ends the reader (a ConPTY gives no end of output until it is closed).
     let master = session.master.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
-    let _ = tokio::task::spawn_blocking(move || drop(master)).await;
+    let slave = session.slave.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let _ = tokio::task::spawn_blocking(move || drop((master, slave))).await;
     let cleared = {
         let mut state = session.state();
         state.alive = false;
@@ -1234,6 +1277,62 @@ mod tests {
         let next = session.run_command("echo whole", false, 60.0).await;
         assert_eq!((next["exit_code"].clone(), next["output_tail"].clone()), (json!(0), json!("whole")), "{next}");
         session.kill();
+    }
+
+    /// Without the switch-off before the key this one key takes conhost to its cap within 2 s.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_key_typed_after_a_windows_programs_raw_code_does_not_fill_the_memory() {
+        if super::super::shells::git_bash().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("term-raw-{}", hex_id(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("code.txt"), "\u{1b}[?9001h\r\n").unwrap();
+        let argv = super::super::shells::resolve_shell("bash", true).unwrap();
+        let session = Session::spawn(&argv, "bash", &dir.to_string_lossy(), "", true, true, &[]).unwrap();
+        assert_eq!(session.run_command("true", false, 60.0).await["exit_code"], 0);
+        let running = Arc::clone(&session);
+        let run = tokio::spawn(async move { running.run_command("cmd.exe //c type code.txt; echo pri''nted; sleep 6", false, 60.0).await });
+        let until = now() + 40.0;
+        while !session.tail(4000).lines().any(|line| line.trim().ends_with("printed")) {
+            assert!(now() < until, "{:?}", session.tail(4000));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        session.write("a").await.unwrap();
+        let (console, start, mut most) = (session.console.as_ref().expect("a console host").pid, now(), 0);
+        while now() - start < 4.0 {
+            most = most.max(crate::proc::table().get(&console).map_or(u64::MAX, |proc| proc.private >> 20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        session.kill();
+        run.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(most < 100, "its console host grew to {most} MB");
+    }
+
+    /// With `cmd /c` as the helper its keys turned into whole lines with echo.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_that_reads_its_own_keys_goes_on_reading_them() {
+        if super::super::shells::git_bash().is_none() {
+            return;
+        }
+        let argv = super::super::shells::resolve_shell("bash", true).unwrap();
+        let session = Session::spawn(&argv, "bash", ".", "", true, true, &[]).unwrap();
+        let own = sh_quote(&std::env::current_exe().unwrap().to_string_lossy());
+        let command = format!("{}=1 {own} --exact terminals::plain_keys::tests::as_a_program_that_reads_its_own_keys --nocapture", plain_keys::tests::READS_KEYS);
+        let running = Arc::clone(&session);
+        let run = tokio::spawn(async move { running.run_command(&command, false, 60.0).await });
+        let until = now() + 40.0;
+        while !session.tail(4000).contains("reads keys") {
+            assert!(now() < until, "{:?}", session.tail(4000));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        session.write("a").await.unwrap();
+        let ran = run.await.unwrap();
+        session.kill();
+        assert_eq!(ran["exit_code"], 0, "{ran}");
     }
 
     #[cfg(windows)]
