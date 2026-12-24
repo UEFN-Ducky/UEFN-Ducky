@@ -130,11 +130,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
+      # The parity tests' stand-ins (examples) too: built inside a test, they took 9 of its 10 minutes.
       - name: Build Ducky-Backend for the Python tests
         env:
           EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend
         run: |
-          cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --manifest-path native_launcher/Cargo.toml
+          cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --example fake_verse_lsp --example fake_cli --manifest-path native_launcher/Cargo.toml
           # The native half of ducky_app/PIL, once here instead of in the first test to need it.
           cargo build -p pictures --manifest-path native_launcher/Cargo.toml
           test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
