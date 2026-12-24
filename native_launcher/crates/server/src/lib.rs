@@ -29,6 +29,8 @@ use sha2::Sha256;
 pub const DEFAULT_HOLD: Duration = Duration::from_secs(30);
 /// How long a start waits for the UI port the closing Ducky still holds ([`Server::bind_when_free`]).
 pub const PORT_WAIT: Duration = Duration::from_secs(30);
+/// How often a server on another port looks whether its own is free ([`Server::bind_ui`]).
+const PORT_CHECK: Duration = Duration::from_secs(2);
 
 /// Every `/__panel_api/<name>` the Rust backend serves, one name a line. The backend's test
 /// `api::router::tests::every_served_method_is_routed_to_rust` keeps it equal to its method
@@ -304,12 +306,62 @@ type SecretSlot = Arc<Mutex<Option<String>>>;
 /// A running UI server.
 pub struct Server {
     addr: SocketAddr,
+    parts: Parts,
+}
+
+/// What every port of a [`Server`] answers from.
+#[derive(Clone)]
+struct Parts {
     gate: Arc<Gate>,
     rust: Arc<Gate>,
-    stop: Arc<AtomicBool>,
+    rust_paths: &'static [&'static str],
     roots: Roots,
     remote: RemoteSlot,
     secret: SecretSlot,
+    stop: Arc<AtomicBool>,
+    /// The ports listened on: [`Server::stop`] wakes each.
+    ports: Arc<Mutex<Vec<SocketAddr>>>,
+    /// Connections served now, on every port together ([`MAX_CONNECTIONS`]).
+    open: Arc<AtomicUsize>,
+}
+
+impl Parts {
+    /// Answer `listener`'s connections until [`Server::stop`].
+    fn accept(&self, listener: TcpListener) {
+        {
+            let mut ports = self.ports.lock().unwrap();
+            if self.stop.load(Ordering::SeqCst) {
+                return; // stopped before this port was there to wake
+            }
+            ports.extend(listener.local_addr().ok());
+        }
+        for conn in listener.incoming() {
+            if self.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(stream) = conn {
+                if self.open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    self.open.fetch_sub(1, Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
+                let held = Held(self.open.clone());
+                let routes = Routes {
+                    roots: self.roots.lock().unwrap().clone(),
+                    gate: self.gate.clone(),
+                    rust: self.rust.clone(),
+                    rust_paths: self.rust_paths,
+                    remote: self.remote.lock().unwrap().clone(),
+                    secret: self.secret.lock().unwrap().clone(),
+                    slot: self.secret.clone(),
+                };
+                thread::spawn(move || {
+                    let _held = held;
+                    let _ = handle(stream, &routes);
+                });
+            }
+        }
+    }
 }
 
 /// What one connection needs to route its request.
@@ -350,10 +402,35 @@ impl Server {
     /// port, so the window always has one. A last Ducky still ending its terminals past the
     /// wait left the next one without its port, and the window opened the backend's address,
     /// which has no page: the empty 404 again after the 1.2.547 update (Dec 11 2026).
-    /// ponytail: the page keeps that port (its own origin) until the next start.
+    /// The page keeps that port (its own origin) until the next start; the port asked for
+    /// answers too once it is free ([`Server::take_back`]).
     pub fn bind_ui(port: u16, root: impl Into<PathBuf>, hold: Duration, wait: Duration) -> io::Result<Server> {
         let root = root.into();
-        Server::bind_when_free(port, root.clone(), hold, wait).or_else(|_| Server::bind(0, root, hold))
+        if let Ok(server) = Server::bind_when_free(port, root.clone(), hold, wait) {
+            return Ok(server);
+        }
+        let server = Server::bind(0, root, hold)?;
+        server.take_back(port, wait);
+        Ok(server)
+    }
+
+    /// Answer on `port` too, once it has been free for `wait`. The agents' tools and every
+    /// other caller outside the window use that one: a frozen last Ducky kept it from them,
+    /// and ending that one helped only at the next start (Dec 24 2026). Not at once: a Ducky
+    /// of another account that restarts is back on it within `wait`.
+    fn take_back(&self, port: u16, wait: Duration) {
+        let parts = self.parts.clone();
+        thread::spawn(move || {
+            let mut free_since = None;
+            while !parts.stop.load(Ordering::SeqCst) {
+                thread::sleep(PORT_CHECK.min(wait));
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) if free_since.get_or_insert_with(Instant::now).elapsed() >= wait => return parts.accept(listener),
+                    Ok(_) => {}
+                    Err(_) => free_since = None,
+                }
+            }
+        });
     }
 
     pub fn start(listener: TcpListener, root: PathBuf, hold: Duration) -> Server {
@@ -363,44 +440,21 @@ impl Server {
     /// [`Server::start`] with its own routed paths (tests: a group not yet moved).
     pub fn start_with(listener: TcpListener, root: PathBuf, hold: Duration, rust_paths: &'static [&'static str]) -> Server {
         let addr = listener.local_addr().expect("local addr");
-        let gate = Arc::new(Gate::new(hold));
-        // Never waited on: a request only goes to Rust when it is up right now.
-        let rust = Arc::new(Gate::new(Duration::ZERO));
-        let stop = Arc::new(AtomicBool::new(false));
-        let roots: Roots = Arc::new(Mutex::new(vec![root]));
-        let remote: RemoteSlot = Arc::new(Mutex::new(Some(Arc::new(remote::Auth::new(app_data_dir())))));
-        let secret: SecretSlot = Arc::default();
-        let (g, rs, s, r, rm, sc) = (gate.clone(), rust.clone(), stop.clone(), roots.clone(), remote.clone(), secret.clone());
-        let open = Arc::new(AtomicUsize::new(0));
-        thread::spawn(move || {
-            for conn in listener.incoming() {
-                if s.load(Ordering::SeqCst) {
-                    break;
-                }
-                if let Ok(stream) = conn {
-                    if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                        open.fetch_sub(1, Ordering::SeqCst);
-                        drop(stream);
-                        continue;
-                    }
-                    let held = Held(open.clone());
-                    let routes = Routes {
-                        roots: r.lock().unwrap().clone(),
-                        gate: g.clone(),
-                        rust: rs.clone(),
-                        rust_paths,
-                        remote: rm.lock().unwrap().clone(),
-                        secret: sc.lock().unwrap().clone(),
-                        slot: sc.clone(),
-                    };
-                    thread::spawn(move || {
-                        let _held = held;
-                        let _ = handle(stream, &routes);
-                    });
-                }
-            }
-        });
-        Server { addr, gate, rust, stop, roots, remote, secret }
+        let parts = Parts {
+            gate: Arc::new(Gate::new(hold)),
+            // Never waited on: a request only goes to Rust when it is up right now.
+            rust: Arc::new(Gate::new(Duration::ZERO)),
+            rust_paths,
+            roots: Arc::new(Mutex::new(vec![root])),
+            remote: Arc::new(Mutex::new(Some(Arc::new(remote::Auth::new(app_data_dir()))))),
+            secret: Arc::default(),
+            stop: Arc::default(),
+            ports: Arc::default(),
+            open: Arc::default(),
+        };
+        let answering = parts.clone();
+        thread::spawn(move || answering.accept(listener));
+        Server { addr, parts }
     }
 
     /// From now on a request naming this PC as its Host gets a 401 unless it carries
@@ -408,21 +462,21 @@ impl Server {
     /// reach loopback must not inherit this port's trust (S2.5). The launcher passes
     /// [`local_secret`]; a remote browser stays the sign-in's ([`remote`]).
     pub fn require_secret(&self, secret: impl Into<String>) {
-        *self.secret.lock().unwrap() = Some(secret.into());
+        *self.parts.secret.lock().unwrap() = Some(secret.into());
     }
 
     /// This port signs remote browsers in and refuses the ones it did not (`/__remote_login`,
     /// the cookie check, one Remote View viewer), before any backend sees them. It starts
     /// with the sign-in kept in Ducky's data folder; this swaps it (tests: their own folder).
     pub fn own_remote_auth(&self, auth: Arc<remote::Auth>) {
-        *self.remote.lock().unwrap() = Some(auth);
+        *self.parts.remote.lock().unwrap() = Some(auth);
     }
 
     /// Serve `root` first from now on (the build the backend runs); earlier roots stay as
     /// fallbacks for pages already loaded from them.
     pub fn prefer_root(&self, root: impl Into<PathBuf>) {
         let root = root.into();
-        let mut roots = self.roots.lock().unwrap();
+        let mut roots = self.parts.roots.lock().unwrap();
         roots.retain(|r| r != &root);
         roots.insert(0, root);
     }
@@ -431,7 +485,7 @@ impl Server {
     /// folder removed or promoted while the window stays open).
     pub fn fallback_root(&self, root: impl Into<PathBuf>) {
         let root = root.into();
-        let mut roots = self.roots.lock().unwrap();
+        let mut roots = self.parts.roots.lock().unwrap();
         if !roots.contains(&root) {
             roots.push(root);
         }
@@ -442,20 +496,20 @@ impl Server {
     }
 
     pub fn gate(&self) -> &Arc<Gate> {
-        &self.gate
+        &self.parts.gate
     }
 
     /// Where [`RUST_PATHS`] go: release it to the Rust backend's address, close it when
     /// that backend is gone.
     pub fn rust_gate(&self) -> &Arc<Gate> {
-        &self.rust
+        &self.parts.rust
     }
 
     /// Release backend requests to the hello `origin`; false when it does not parse.
     pub fn release_origin(&self, origin: &str) -> bool {
         match origin_addr(origin) {
             Some(a) => {
-                self.gate.release(a);
+                self.parts.gate.release(a);
                 true
             }
             None => false,
@@ -464,8 +518,10 @@ impl Server {
 
     /// Stop accepting (connections in flight finish).
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        self.parts.stop.store(true, Ordering::SeqCst);
+        for addr in self.parts.ports.lock().unwrap().drain(..) {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
     }
 }
 

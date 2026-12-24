@@ -104,6 +104,68 @@ fn the_window_gets_its_page_even_when_the_ui_port_stays_taken() {
     own.gate().close();
 }
 
+/// `addr`'s answer once somebody serves it (a server only looking whether it is free doesn't).
+fn get_when_up(addr: std::net::SocketAddr, raw: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ask = || -> std::io::Result<String> {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(200))?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.write_all(raw.as_bytes())?;
+        let mut out = String::new();
+        s.read_to_string(&mut out).map(|_| out)
+    };
+    loop {
+        match ask() {
+            Ok(answer) if !answer.is_empty() => return answer,
+            _ => assert!(Instant::now() < deadline, "nobody took {addr} back"),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_usual_ui_port_answers_again_once_whoever_held_it_is_gone() {
+    // Dec 24 2026: a frozen last Ducky held it. The window ran on another port, and the agents'
+    // tools, which call the usual one, stayed locked out even after the frozen one was ended.
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let usual = held.local_addr().unwrap();
+    let wait = Duration::from_millis(600);
+    let srv = Server::bind_ui(usual.port(), fixtures().join("ui"), Duration::from_secs(30), wait).unwrap();
+    srv.require_secret("s3cret");
+    srv.gate().close();
+    assert_ne!(srv.addr(), usual);
+    drop(held);
+    let freed = Instant::now();
+    let page = format!("GET / HTTP/1.1\r\n{LOCAL}\r\n");
+    let resp = get_when_up(usual, &page);
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("fixture"), "{resp}");
+    assert!(freed.elapsed() >= wait, "another Ducky that restarts has {wait:?} to be back on it");
+    // The same server behind both: the window's port still answers, and neither lets a caller in
+    // without the secret.
+    for addr in [usual, srv.addr()] {
+        assert!(get(addr, &page).contains("fixture"), "{addr}");
+        let call = get(addr, &format!("POST /__panel_event HTTP/1.1\r\n{LOCAL}\r\n"));
+        assert!(call.starts_with("HTTP/1.1 401"), "{addr}: {call}");
+    }
+    srv.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpListener::bind(usual).is_err() {
+        assert!(Instant::now() < deadline, "a stopped server lets go of both ports");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_stopped_server_no_longer_waits_for_the_usual_port() {
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let usual = held.local_addr().unwrap();
+    let wait = Duration::from_millis(200);
+    Server::bind_ui(usual.port(), fixtures().join("ui"), Duration::from_secs(30), wait).unwrap().stop();
+    drop(held);
+    thread::sleep(wait * 6);
+    assert!(TcpListener::bind(usual).is_ok(), "nobody took it");
+}
+
 // ---- routing ----
 
 #[test]
