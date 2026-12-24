@@ -550,8 +550,11 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
     if let Some(link) = split_signed(&head) {
         let carried = routes.secret.as_deref().is_some_and(|s| carries_secret(&buf[..end], s));
         signed = link.valid(routes.secret.as_deref().unwrap_or_else(|| local_secret()));
+        // A signed page's `../../_kit/ducky.js` keeps the page's token, which covers its own
+        // folder only: refused, the panel drew with no colours or fonts. The kit is public.
+        let kit = link.plain.starts_with(PLUGIN_KIT);
         // Off, or a caller that sent the header anyway: an old link still opens its file.
-        if signed || carried || routes.secret.is_none() {
+        if signed || carried || kit || routes.secret.is_none() {
             (buf, end) = unsigned(&buf, end, &link.sig);
             head.path = link.plain;
         }
@@ -693,11 +696,14 @@ fn is_static(routes: &Routes, head: &Head, to_rust: bool) -> bool {
     !to_rust && !is_backend(head) && routes.roots.iter().any(|r| resolve_static(r, &head.path).is_some_and(|f| f.is_file()))
 }
 
+/// The UI kit every plugin panel shares.
+const PLUGIN_KIT: &str = "/plugin-ui/_kit/";
+
 /// Read-only files with nothing private in them: cached web fonts and the plugin panels'
-/// shared kit, which a plugin page loads by absolute path (no token).
+/// shared kit, which a plugin page loads beside its own folder (no token of its own).
 fn is_public(head: &Head) -> bool {
     let read = head.method == "GET" || head.method == "HEAD";
-    read && !head.websocket && !head.path.contains("..") && (["/__fonts/", "/plugin-ui/_kit/"].iter().any(|p| head.path.starts_with(p)) || workflow_signed(&head.path))
+    read && !head.websocket && !head.path.contains("..") && (["/__fonts/", PLUGIN_KIT].iter().any(|p| head.path.starts_with(p)) || workflow_signed(&head.path))
 }
 
 /// `/workflow-media/<sig>/<token>/<name>`: signed with the workflow key the backend holds,
@@ -1243,6 +1249,9 @@ mod tests {
         assert_eq!(status(&server, &format!("/plugin-ui/~{token}/rojo/index.html"), ""), 404);
         assert_eq!(status(&server, &format!("/plugin-ui/~{token}/rojo/js/app.js"), ""), 404);
         assert_eq!(status(&server, &format!("/plugin-ui/~{token}/blender/index.html"), ""), 401);
+        // The shared kit, as the signed page's `../../_kit/ducky.js` asks for it.
+        assert_eq!(status(&server, &format!("/plugin-ui/~{token}/_kit/ducky.js"), ""), 404);
+        assert_eq!(status(&server, &format!("/plugin-ui/~{token}/_kit/../rojo/index.html"), ""), 401);
         assert_eq!(status(&server, "/plugin-ui/rojo/index.html", ""), 401);
     }
 
