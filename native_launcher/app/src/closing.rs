@@ -35,7 +35,25 @@ pub fn see_off(args: &[OsString], cfg: &ducky_instance::Config) -> bool {
     let Some(window) = window.filter(|pid| !ends(*pid, HANGS_AFTER)) else { return false };
     let procs = proc::table();
     let left = left_behind(&procs, window, std::process::id(), is_backend);
-    left.is_some_and(|name| proc::terminate(window.into(), name)) && ends(window, HANGS_AFTER)
+    left.is_some_and(|name| end(window, name)) && ends(window, HANGS_AFTER)
+}
+
+/// End the window called `name`, whatever hangs in it.
+#[cfg(windows)]
+fn end(window: u32, name: &str) -> bool {
+    proc::terminate(window.into(), name)
+}
+
+/// The same on Linux and macOS. `proc::terminate` only asks there (SIGTERM), and a window takes
+/// that itself (`linux::on_end_signals`): one that hangs never answers.
+#[cfg(unix)]
+fn end(window: u32, _name: &str) -> bool {
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // SAFETY: no pointers; a window that is gone answers -1.
+    i32::try_from(window).is_ok_and(|pid| pid > 0 && unsafe { kill(pid, SIGKILL) } == 0)
 }
 
 /// The Ducky `pid` ends within `limit`.
@@ -135,6 +153,19 @@ mod tests {
         assert!(!ended(&[me, (5, 1, DUCKY, 101.0)]), "started after this one");
         assert!(!ended(&[me, (5, 1, "chrome.exe", 50.0)]), "another program has its number now");
         assert!(!ended(&[me]), "gone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_that_never_answers_is_ended_anyway() {
+        use std::io::{BufRead, BufReader};
+        // It takes SIGTERM and does nothing about it; left alone it finishes after 10 s.
+        let script = "trap '' TERM; echo ready; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; done";
+        let mut child = std::process::Command::new("sh").args(["-c", script]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut said).unwrap();
+        assert!(end(child.id(), "sh"));
+        assert!(!child.wait().unwrap().success(), "ended, not finished");
     }
 
     #[cfg(windows)]
