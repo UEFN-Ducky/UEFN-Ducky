@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
 use super::output::{agent_command_output, Decoder, Ring, DONE, RING_CHARS};
-use super::resource_guard::{self, Guard};
+use super::resource_guard::{self, ConsoleHost, Guard};
 
 /// Printed when a PowerShell background run ends (it runs in the shell, with no process to see).
 static BG_DONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"__DUCKY_BGDONE_([0-9a-f]+)__").expect("bg done"));
@@ -238,6 +238,12 @@ pub fn shown_shell(label: &str, argv: &[String]) -> String {
 /// a walled process may not ("Access is denied ... reading the console output buffer").
 pub const PS_QUIET: &str = "$ProgressPreference = 'SilentlyContinue';";
 
+/// Turns off "win32 input mode", printed after each agent command on Windows. Another
+/// terminal's raw output (a log, a test's failure text) can switch it on in this one: every key
+/// then reaches the shell as a code of some 20 characters, so the next command arrives as junk,
+/// and Git Bash, which reads waiting keys and puts them back, multiplies them without end.
+const PLAIN_KEYS: &str = "[?9001l";
+
 /// The line typed for an agent's command: its output between a begin and a done marker that
 /// carry `tag`. The typed line only spells the markers as format strings, so its echo never
 /// matches. PowerShell's line uses no cmdlet of its own (no `Write-Output`, no
@@ -257,9 +263,10 @@ pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
         let run = format!("$__duckyOk = $false; . ([scriptblock]::Create({} + \"`n`$__duckyOk = `$?\")) | Out-Default", ps_literal(cmd));
         // `finally`: an error that ends the whole line (a host error) still prints the done
         // marker, so the command ends at once instead of waiting for its time limit.
+        let (plain, escape) = if cfg!(windows) { (format!("{{1}}{PLAIN_KEYS}"), ", [char]27") } else { (String::new(), "") };
         return format!(
             "(\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; try {{ {run} }} finally {{ \
-             (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }})) }}{end}"
+             (\"{plain}__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }}){escape}) }}{end}"
         );
     }
     let env = AGENT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
@@ -268,7 +275,8 @@ pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
         // The end mark, also after an `exit` in the command: until it shows, the command runs.
         return format!("(trap 'printf \"__DUCKY_%s__\\n\" BGDONE_{tag}' EXIT; {run}) &{end}");
     }
-    format!("printf '__DUCKY_%s__\\n' BEGIN_{tag}; {run}; echo __DUCKY_DONE_{tag}__$?__{end}")
+    let plain = if cfg!(windows) { format!("\\033{PLAIN_KEYS}") } else { String::new() };
+    format!("printf '__DUCKY_%s__\\n' BEGIN_{tag}; {run}; printf '{plain}__DUCKY_DONE_{tag}__%s__\\n' $?{end}")
 }
 
 #[derive(Default)]
@@ -321,6 +329,8 @@ pub struct Session {
     /// An agent's terminal: its shell's job, in the memory budget agent terminals share
     /// (`resource_guard`). The person's own terminals have none.
     guard: Option<Arc<Guard>>,
+    /// Windows' console program behind the pty, held to a cap of its own.
+    console: Option<ConsoleHost>,
     state: Mutex<State>,
     changed: Notify,
     /// The pty's input; None once the shell ended. Written from `spawn_blocking`.
@@ -352,7 +362,8 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_owner(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool, owner: &str, env: &[(String, String)]) -> Result<Arc<Session>, String> {
         let (program, args) = argv.split_first().ok_or("no shell to start")?;
-        let pty = portable_pty::native_pty_system().openpty(PtySize { rows: ROWS, cols: COLS, pixel_width: 0, pixel_height: 0 }).map_err(|error| error.to_string())?;
+        let size = PtySize { rows: ROWS, cols: COLS, pixel_width: 0, pixel_height: 0 };
+        let (pty, console) = resource_guard::with_console_host(|| portable_pty::native_pty_system().openpty(size).map_err(|error| error.to_string()))?;
         let mut command = CommandBuilder::new(program);
         command.args(args);
         command.cwd(cwd);
@@ -389,6 +400,7 @@ impl Session {
             pid,
             launcher: super::shells::is_launcher(program),
             guard,
+            console,
             state: Mutex::new(State { alive: true, last_activity: now(), ..State::default() }),
             changed: Notify::new(),
             writer: Arc::new(Mutex::new(Some(writer))),
@@ -485,6 +497,15 @@ impl Session {
             }
         }
         alive
+    }
+
+    /// End the terminal's console host when it ran away ([`ConsoleHost::runaway_mb`]) and leave
+    /// the reason as the terminal's last words. Whether it did: the caller closes the terminal.
+    pub(crate) fn stop_runaway_console(&self, procs: &crate::proc::Table) -> bool {
+        let Some((console, held)) = self.console.as_ref().and_then(|console| console.runaway_mb(procs).map(|held| (console, held))) else { return false };
+        self.note(&resource_guard::runaway_note(held));
+        console.end();
+        true
     }
 
     pub fn tail(&self, max_chars: usize) -> String {
@@ -819,7 +840,11 @@ mod tests {
         let line = wrap("bash", "echo 'hi' # note", "ab12cd34", false);
         assert_eq!(
             line,
-            format!("printf '__DUCKY_%s__\\n' BEGIN_ab12cd34; GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'echo '\"'\"'hi'\"'\"' # note'; echo __DUCKY_DONE_ab12cd34__$?__{}", enter("bash"))
+            format!(
+                "printf '__DUCKY_%s__\\n' BEGIN_ab12cd34; GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'echo '\"'\"'hi'\"'\"' # note'; printf '{}__DUCKY_DONE_ab12cd34__%s__\\n' $?{}",
+                if cfg!(windows) { "\\033[?9001l" } else { "" },
+                enter("bash")
+            )
         );
         assert!(!DONE.is_match(&line));
         let ps = wrap("powershell", "Write-Host ‘x’", "ab", false);
@@ -829,7 +854,7 @@ mod tests {
         assert!(!BG_DONE.is_match(&bg), "its echo is no end mark");
         assert!(ps.ends_with(enter("powershell")));
         // No progress bar is drawn, and the done marker is printed even when the line is cut short.
-        let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("[scriptblock]::Create(").unwrap(), ps.find("| Out-Default } finally { (\"__DUCKY_DONE_ab__").unwrap());
+        let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("[scriptblock]::Create(").unwrap(), ps.find(if cfg!(windows) { "| Out-Default } finally { (\"{1}[?9001l__DUCKY_DONE_ab__" } else { "| Out-Default } finally { (\"__DUCKY_DONE_ab__" }).unwrap());
         assert!(quiet < body && body < done, "{ps}");
         let bg = wrap("powershell", "x", "t", true);
         assert!(bg.contains(PS_QUIET));
@@ -980,7 +1005,8 @@ mod tests {
         }
         // Never before its end, however long the shell took to come up.
         let said = session.tail(4000);
-        assert!(said.lines().any(|line| line.trim().ends_with("gone-by-now")) && BG_DONE.is_match(&said), "{said}");
+        // `{said:?}`: a terminal's raw codes, printed, would act on the terminal the test runs in.
+        assert!(said.lines().any(|line| line.trim().ends_with("gone-by-now")) && BG_DONE.is_match(&said), "{said:?}");
         session.kill();
     }
 
@@ -1140,6 +1166,48 @@ mod tests {
             assert!(ran.get("hint").is_none(), "{ran}");
         }
         theirs.kill();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn each_terminals_console_host_has_its_own_cap_and_ending_it_ends_the_terminal() {
+        let (argv, label) = shell();
+        // An agent's and a person's: both are held.
+        let (agent, theirs) = (Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap(), Session::spawn(&argv, label, ".", "", false, true, &[]).unwrap());
+        let pid = |session: &Session| session.console.as_ref().map(|console| (console.pid, console.cap_mb()));
+        let ((first, cap), (second, their_cap)) = (pid(&agent).expect("a console host"), pid(&theirs).expect("a console host"));
+        assert_ne!(first, second);
+        assert_eq!((cap, their_cap), (resource_guard::CONSOLE_CAP_MB, resource_guard::CONSOLE_CAP_MB));
+        let mut procs = crate::proc::table();
+        assert!(!agent.stop_runaway_console(&procs), "a healthy one stays");
+        procs.get_mut(&first).expect("it runs").private = 28_000 << 20;
+        assert!(agent.stop_runaway_console(&procs) && !theirs.stop_runaway_console(&procs));
+        assert!(agent.tail(2000).contains("had grown to 28000 MB"), "{:?}", agent.tail(2000));
+        let until = now() + 20.0;
+        while crate::proc::table().contains_key(&first) {
+            assert!(now() < until, "its console host still runs");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The other terminal goes on.
+        assert_eq!(theirs.run_command("echo still-here", false, 60.0).await["output_tail"], "still-here");
+        agent.kill();
+        theirs.kill();
+    }
+
+    /// Another terminal's start code, printed: [`PLAIN_KEYS`] takes it back before the next command.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn raw_codes_printed_in_a_git_bash_leave_the_next_command_whole() {
+        if super::super::shells::git_bash().is_none() {
+            return;
+        }
+        let argv = super::super::shells::resolve_shell("bash", true).unwrap();
+        let session = Session::spawn(&argv, "bash", ".", "", true, true, &[]).unwrap();
+        let printed = session.run_command(r"printf '\033[?9001h'", false, 60.0).await;
+        assert_eq!(printed["exit_code"], 0, "{printed}");
+        let next = session.run_command("echo whole", false, 60.0).await;
+        assert_eq!((next["exit_code"].clone(), next["output_tail"].clone()), (json!(0), json!("whole")), "{next}");
+        session.kill();
     }
 
     #[cfg(windows)]

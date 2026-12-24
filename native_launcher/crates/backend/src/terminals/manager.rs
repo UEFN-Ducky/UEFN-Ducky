@@ -1541,6 +1541,7 @@ impl Manager {
         let procs = recent().await;
         // Before any close, so a finished run's output is still there to quote.
         let mut tell = self.ended_background(at, &procs);
+        tell.extend(self.close_runaways(api, at, &procs));
         let closed = self.close_idle_with(api, at, &running, &procs);
         tell.extend(closed.iter().filter_map(|sid| self.take_job(sid, at, "was closed after an hour with no output", "")));
         if !tell.is_empty() {
@@ -1583,6 +1584,20 @@ impl Manager {
         };
         let body = background_done_text(&job, session_id, at, ended, tail);
         Some((session_id.to_string(), job.chat, body))
+    }
+
+    /// Close each agent terminal whose console host ran away (`Session::stop_runaway_console`),
+    /// whatever runs in it: it can't be used any more and would fill the PC's memory. A waited
+    /// command answers with the reason; a background one's chat gets it as a notice. A person's
+    /// own terminal stays, held by its cap.
+    fn close_runaways(&self, api: &Api, at: f64, procs: &crate::proc::Table) -> Vec<(String, String, String)> {
+        let agents: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|e| !e.chat.is_empty() || e.run_owned).map(|e| Arc::clone(&e.session)).collect();
+        let mut tell = Vec::new();
+        for session in agents.into_iter().filter(|session| session.stop_runaway_console(procs)) {
+            self.kill(api, &session.id, true);
+            tell.extend(self.take_job(&session.id, at, "was closed", &session.tail(4000)));
+        }
+        tell
     }
 
     pub(crate) fn close_idle_with(&self, api: &Api, at: f64, running: &HashSet<String>, procs: &crate::proc::Table) -> Vec<String> {

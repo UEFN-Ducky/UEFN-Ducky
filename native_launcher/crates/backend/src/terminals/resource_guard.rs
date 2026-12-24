@@ -167,6 +167,76 @@ impl Guard {
     }
 }
 
+/// What one terminal's console host may commit. An idle one holds 2 MB, one swallowing a large
+/// paste some 100 MB.
+pub const CONSOLE_CAP_MB: i64 = 1024;
+/// Past this it ran away, and an agent's terminal is closed (`manager`'s `close_runaways`).
+pub const CONSOLE_RUNAWAY_MB: i64 = 512;
+
+/// The console host (`conhost.exe`) behind one terminal. It is this process's child, so it sits
+/// outside its shell's job and nothing held it (Dec 22 and 24 2026: one grew to 42 GB, one to
+/// 29 GB, and the PC ran out of memory). It gets a job of its own, the person's terminals too.
+pub struct ConsoleHost {
+    pub pid: i64,
+    name: String,
+    /// Keeps the cap; `None` when Windows refused the job: then only the watch holds it.
+    _job: Option<sys::Job>,
+}
+
+impl ConsoleHost {
+    /// Its cap in MB (0: none).
+    #[cfg(test)]
+    pub fn cap_mb(&self) -> i64 {
+        self._job.as_ref().map_or(0, sys::Job::memory_mb)
+    }
+
+    /// What it holds in MB once that is too much, from one look at the processes.
+    pub fn runaway_mb(&self, procs: &Table) -> Option<i64> {
+        let held = procs.get(&self.pid).filter(|proc| proc.name == self.name).map(|proc| (proc.private / MB) as i64)?;
+        (held >= CONSOLE_RUNAWAY_MB).then_some(held)
+    }
+
+    /// End it at once: its memory is back whatever the shell still does.
+    pub fn end(&self) -> bool {
+        crate::proc::terminate(self.pid, &self.name)
+    }
+}
+
+/// Open a pty with `open` and hold the console host it started. One at a time: every pty of
+/// this process opens here, so the host not seen before is this one's. `None` off Windows.
+pub fn with_console_host<T>(open: impl FnOnce() -> Result<T, String>) -> Result<(T, Option<ConsoleHost>), String> {
+    if !cfg!(windows) {
+        return open().map(|opened| (opened, None));
+    }
+    /// Hosts seen so far: pid and start time (a pid is used again).
+    static SEEN: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let opened = open()?;
+    let me = i64::from(std::process::id());
+    let hosts: Vec<(i64, u64, String)> = crate::proc::table()
+        .into_values()
+        .filter(|proc| proc.ppid == me && super::session::is_console_host(&proc.name))
+        .map(|proc| (proc.pid, proc.started.to_bits(), proc.name))
+        .collect();
+    let new = hosts.iter().find(|(pid, started, _)| !seen.contains(&(*pid, *started))).cloned();
+    *seen = hosts.into_iter().map(|(pid, started, _)| (pid, started)).collect();
+    drop(seen);
+    let host = new.map(|(pid, _, name)| {
+        let _job = sys::Job::new().filter(|job| job.set_memory(CONSOLE_CAP_MB) && u32::try_from(pid).is_ok_and(|pid| job.adopt_pid(pid)));
+        ConsoleHost { pid, name, _job }
+    });
+    Ok((opened, host))
+}
+
+/// The last words of a terminal closed for its console host ([`ConsoleHost::runaway_mb`]).
+pub fn runaway_note(held_mb: i64) -> String {
+    format!(
+        "Ducky closed this terminal: Windows' console program behind it had grown to {held_mb} MB and would have filled the PC's memory. \
+         Most likely a command printed another terminal's raw codes (a saved terminal log, a test's raw output). \
+         Print such text with `cat -v`, or send it to a file, then open a new terminal."
+    )
+}
+
 /// Every live agent terminal's guard, for the budget's split.
 static LIVE: Mutex<Vec<Weak<Guard>>> = Mutex::new(Vec::new());
 /// The last split, for [`cap_hint`].
