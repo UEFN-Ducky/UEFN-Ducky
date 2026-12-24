@@ -2525,14 +2525,19 @@ mod tests {
         assert_eq!(done["ok"], true, "{done}");
         assert!(done.get("still_running").is_none() && done["output_tail"].as_str().unwrap_or_default().contains("steer-quiet"), "{done}");
 
-        // The person wrote: back early with the terminal's id, and the command goes on.
+        // The person wrote: back early with the terminal's id, and the command goes on: it runs
+        // until this test makes the file (a `sleep 2` was over first on a busy PC, Dec 24 2026).
         wrote.store(true, Ordering::SeqCst);
-        let early = mgr.approve_and_run(&api, &sid, "sleep 2; echo steer-later", "ducky_terminal_run", "chat-steer", false, true, true, 30.0, 60.0, 0.0, Some(quick_steer(&wrote))).await;
+        std::fs::create_dir_all(&dir).unwrap();
+        let go = dir.join("go");
+        let until_go = format!("until [ -e '{}' ]; do sleep 0.1; done; echo steer-later", go.to_string_lossy().replace('\\', "/"));
+        let early = mgr.approve_and_run(&api, &sid, &until_go, "ducky_terminal_run", "chat-steer", false, true, true, 30.0, 60.0, 0.0, Some(quick_steer(&wrote))).await;
         assert_eq!((early["ok"].clone(), early["still_running"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{early}");
         assert_eq!(early["session_id"], sid.as_str());
         assert!(early["note"].as_str().unwrap_or_default().contains("ducky_terminal_read_output"), "{early}");
         let session = mgr.get(&sid).unwrap();
         assert!(session.is_busy(), "the command still runs");
+        std::fs::write(&go, "").unwrap();
         until_idle(&session).await;
         assert!(!session.is_busy() && session.tail(8000).contains("steer-later"), "it ran to its end");
 
