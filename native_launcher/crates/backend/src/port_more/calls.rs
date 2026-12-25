@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::{flag, plugin_on, text, tool, Fields, Out};
 use crate::api::Api;
-use crate::plugins::host_llm::{job_poll, job_start};
+use crate::plugins::host_llm::{job_poll, job_start_notifying};
 use crate::port_window::pick;
 use crate::store::pyjson::repr;
 
@@ -89,7 +89,8 @@ pub(super) async fn bridge_job_start(api: Arc<Api>, args: Fields) -> Out {
     }
     let given = args.get("args").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!([]));
     let named = crate::api::router::named(&method, Some(&given));
-    Ok(job_start(async move {
+    let notify = Arc::clone(&api);
+    Ok(job_start_notifying(notify, async move {
         let failed = |error: String| json!({"ok": false, "error": if error.is_empty() { "job failed".to_string() } else { error }});
         match named {
             Ok(fields) => crate::workflows::services::method(&api, &method, Value::Object(fields)).await.unwrap_or_else(failed),
