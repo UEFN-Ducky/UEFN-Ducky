@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { ThinkingOrb, type OrbState } from "thinking-orbs";
 
 import { useOrbTheme } from "./orbTheme";
 import { ttsEngine } from "./ttsEngine";
+import { useVoiceReactiveOrbFrame } from "./voiceReactiveOrb";
 
 export type VoiceOrbStatus = "listening" | "thinking" | "speaking" | "muted" | "error";
 
@@ -121,6 +122,25 @@ export function VoiceOrb({ status, stream, level, reducedMotion, size = "large" 
   const beat = useSpokenBeat(status === "speaking" && !still);
   const live = level ?? micLevel;
   const reactive = status === "listening" && (level !== undefined || Boolean(stream));
+  const levelRef = useRef(0);
+  levelRef.current = still ? 0 : live;
+  const speakPulseRef = useRef(0);
+  useEffect(() => {
+    if (status === "speaking" && !still) speakPulseRef.current = 0.85;
+  }, [beat, status, still]);
+  const getOrbLevel = useCallback(() => {
+    if (status === "speaking") {
+      speakPulseRef.current *= 0.9;
+      return Math.max(0.25, speakPulseRef.current);
+    }
+    return levelRef.current;
+  }, [status]);
+  const orbFrame = useVoiceReactiveOrbFrame(
+    VOICE_ORB_STATE[status],
+    64,
+    getOrbLevel,
+    !still && (status === "listening" || status === "speaking"),
+  );
   const style = { "--orb-level": still ? 0 : live } as CSSProperties;
 
   return (
@@ -140,6 +160,7 @@ export function VoiceOrb({ status, stream, level, reducedMotion, size = "large" 
         state={VOICE_ORB_STATE[status]}
         size={64}
         theme={orbTheme}
+        frame={orbFrame}
         paused={still || status === "muted" || status === "error"}
         aria-hidden
       />
