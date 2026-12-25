@@ -181,6 +181,7 @@ const TIDY_AFTER_MS: u32 = 60_000;
 const RESTART_TIMER: usize = 1;
 const BEHIND_TIMER: usize = 2;
 const REST_TIMER: usize = 3;
+const WAIT_TIMER: usize = 4;
 
 /// The page methods answered here (never sent to a backend).
 pub(super) const METHODS: &[&str] = &[
@@ -500,6 +501,10 @@ struct Pane {
     refused: String,
     /// A saved login is being typed into it ([`accounts`]): agents keep out until it is over.
     signing: bool,
+    /// Its window closed: it waits, hidden, for the one its tab opens in next ([`moving`]).
+    waits: bool,
+    /// Its page is full screen and covers the window ([`fullscreen`]).
+    full: Option<fullscreen::Before>,
 }
 
 impl Pane {
@@ -544,6 +549,8 @@ impl Pane {
             blocked: 0,
             refused: String::new(),
             signing: false,
+            waits: false,
+            full: None,
         }
     }
 
@@ -669,7 +676,11 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
     if !METHODS.contains(&name) {
         return false;
     }
+    let asker = asking_window(id);
     let now = match name {
+        "browser_pane_set_bounds" | "browser_pane_close" if is_elsewhere(asker, &arg_str(args, 0)) => {
+            json!({"ok": true, "ignored": "other window"})
+        }
         "browser_pane_open" => open(&arg_str(args, 0), &arg_str(args, 1), &arg_str(args, 2), &arg_str(args, 3)),
         "browser_pane_set_bounds" => set_bounds(
             &arg_str(args, 0),
@@ -690,7 +701,7 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
             let panes: Vec<Value> = with(|p| p.list.iter().map(Pane::state).collect::<Vec<_>>()).into_iter().map(told).collect();
             json!({"ok": true, "pane_count": panes.len(), "panes": panes})
         }
-        "browser_pane_hide_all" => hide_all(),
+        "browser_pane_hide_all" => hide_all(asker),
         "browser_pane_logins" => {
             let (action, arg) = (arg_str(args, 0), arg_str(args, 1));
             let now = if action.starts_with("account") {
@@ -734,6 +745,25 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
     true
 }
 
+/// The launcher window whose page makes this call. Agents' calls come through the main one's.
+fn asking_window(call_id: &str) -> &str {
+    norm_wid(shim::untag_id(call_id).0.unwrap_or_default())
+}
+
+/// Only the window that shows a page places, hides or closes it: a late word of the one its tab
+/// left hid or closed it in its new place. `shown_in`: the windows of the pages the word is about.
+fn others_only(asker: &str, shown_in: &[String]) -> bool {
+    !shown_in.is_empty() && shown_in.iter().all(|wid| wid != asker)
+}
+
+/// `pid` and its page tabs are another window's. A page that died with its window is nobody's.
+fn is_elsewhere(asker: &str, pid: &str) -> bool {
+    let pages: Vec<(String, HWND)> =
+        with(|p| p.list.iter().filter(|x| !pid.is_empty() && owned(pid, &x.id)).map(|x| (x.wid.clone(), x.host)).collect());
+    let shown_in: Vec<String> = pages.into_iter().filter(|(_, host)| unsafe { IsWindow(Some(*host)) }.as_bool()).map(|(wid, _)| wid).collect();
+    others_only(asker, &shown_in)
+}
+
 /// A pane's state with what isn't its own: the lock, the blocker and whether agents may use the
 /// page (`person_only`: no answer of the person's changes that, it is an account or payment
 /// page). Never inside [`with`]: those ask the panes themselves.
@@ -764,6 +794,16 @@ fn norm_wid(wid: &str) -> &str {
     }
 }
 
+/// The launcher window `wid` and its page, once loaded.
+fn window_of(wid: &str) -> Option<(HWND, Option<ICoreWebView2>)> {
+    // A test's windows are ones nobody sees.
+    #[cfg(test)]
+    if let Some(window) = moving_live::window(wid) {
+        return Some((window, None));
+    }
+    super::window_of(wid)
+}
+
 /// The window `wid` is about to be destroyed (`windows.rs`), and with it every child window it has.
 pub(super) fn window_closing(wid: &str) {
     moving::window_closing(norm_wid(wid));
@@ -777,7 +817,7 @@ fn push_state(id: &str) {
 }
 
 fn push(wid: &str, event: &Value) {
-    let Some((_, Some(page))) = super::window_of(wid) else { return };
+    let Some((_, Some(page))) = window_of(wid) else { return };
     let js = format!("window.__uefnPanelPush && window.__uefnPanelPush({event})");
     let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
     unsafe {
@@ -796,18 +836,26 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
         with(|p| p.keep_session = kept.session);
         lock::chosen_is(kept.lock);
     }
+    let wid = norm_wid(wid).to_string();
+    let arrived = moving::arrives(pid, &wid);
     if url.starts_with(extension_window::SCHEME) {
-        return open_extension(pid, url, norm_wid(wid), private);
+        let same = |x: &mut Pane| !x.extension.is_empty() && x.controller.is_some();
+        if arrived && !extension_window::is_popup(pid) && with(|p| p.get(pid).is_some_and(same)) {
+            return state_of(pid);
+        }
+        return open_extension(pid, url, &wid, private);
     }
     let mut target = open_port_url(&normalize_url(url));
     if !target.is_empty() && is_app_ui_url(&target, super::ui_port()) {
         return json!({"ok": false, "error": SELF_EMBED});
     }
-    let wid = norm_wid(wid).to_string();
-    let Some((parent, _)) = super::window_of(&wid) else {
+    if arrived && with(|p| p.get(pid).is_some_and(|x| !x.url.is_empty() || !x.pending_url.is_empty())) {
+        target.clear(); // the page is there as the person left it: never loaded again
+    }
+    let Some((parent, _)) = window_of(&wid) else {
         return json!({"ok": false, "error": "no host window"});
     };
-    // A tab moved to another window, or its window was made again: a new control there.
+    // Its host window went with the launcher window it was in: a new control.
     let stale = with(|p| p.get(pid).map(|x| x.wid != wid || !unsafe { IsWindow(Some(x.host)) }.as_bool()));
     if stale == Some(true) {
         if let Some(pane) = with(|p| p.list.iter().position(|x| x.id == pid).map(|i| p.list.remove(i))) {
@@ -874,7 +922,7 @@ fn open_extension(pid: &str, url: &str, wid: &str, private: bool) -> Value {
         Ok(page) => page,
         Err(why) => return json!({"ok": false, "error": why}),
     };
-    let Some((parent, _)) = super::window_of(wid) else {
+    let Some((parent, _)) = window_of(wid) else {
         return json!({"ok": false, "error": "no host window"});
     };
     close(pid);
@@ -953,10 +1001,13 @@ fn hide_others(keep: &str) {
     }
 }
 
-fn hide_all() -> Value {
+/// Every page `asker` shows. Another window's stay: the main one minimised, a video in a focus
+/// window goes on.
+fn hide_all(asker: &str) -> Value {
     let ids: Vec<String> = with(|p| {
         p.list
             .iter_mut()
+            .filter(|x| x.wid == asker)
             .map(|x| {
                 x.visible = false;
                 x.hidden_why = "hidden".into();
@@ -1091,6 +1142,9 @@ fn draw_behind(pid: &str, seconds: f64) -> Value {
 }
 
 fn close(pid: &str) -> Value {
+    let full: Vec<String> =
+        with(|p| p.list.iter().filter(|x| x.full.is_some() && !pid.is_empty() && owned(pid, &x.id)).map(|x| x.id.clone()).collect());
+    full.iter().for_each(|id| fullscreen::leave(id));
     let gone: Vec<Pane> = with(|p| {
         let (gone, keep) = std::mem::take(&mut p.list).into_iter().partition(|x| !pid.is_empty() && owned(pid, &x.id));
         p.list = keep;
@@ -1260,6 +1314,7 @@ fn switch(id: &str) {
 }
 
 fn destroy(pane: Pane) {
+    fullscreen::closes(&pane);
     unsafe {
         if let Some(c) = pane.controller {
             let _ = c.Close();
@@ -1272,14 +1327,15 @@ fn destroy(pane: Pane) {
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_TIMER {
-        // One shot: a pane whose browser died starts again, a page off screen rests, or an
-        // agent's time is up.
+        // One shot: a pane whose browser died starts again, a page off screen rests, no window
+        // came for a page that waits, or an agent's time is up.
         let _ = KillTimer(Some(hwnd), wparam.0);
         if let Some(id) = with(|p| p.list.iter().find(|x| x.host == hwnd).map(|x| x.id.clone())) {
             match wparam.0 {
                 RESTART_TIMER if with(|p| p.get(&id).is_some_and(|x| x.controller.is_none() && !x.booting)) => start(&id),
                 RESTART_TIMER => {}
                 REST_TIMER => rest(&id),
+                WAIT_TIMER => moving::waited(&id),
                 _ => apply(&id),
             }
         }
@@ -1291,6 +1347,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 /// A hidden child of `parent` for one pane's WebView2: dark until the page paints, kept
 /// above its siblings (the app's own WebView2) while shown.
 fn make_host(parent: HWND) -> Option<HWND> {
+    // A window the person closes lets its pages go first.
+    window::win::set_close_hook(moving::closes);
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
         let wc = WNDCLASSEXW {
@@ -1343,17 +1401,25 @@ fn memory_target(webview: &ICoreWebView2, level: COREWEBVIEW2_MEMORY_USAGE_TARGE
     }
 }
 
-/// Pin the pane to its CSS rect, draw it under the app's page for an agent, or hide it.
+/// Pin the pane to its CSS rect, draw it under the app's page for an agent, or hide it. A page in
+/// full screen covers the window, whatever place it was told; off the screen it leaves that first.
 fn apply(id: &str) {
-    let Some((host, ctrl, css, viewport, shown, behind, last, focus, holes, clipped)) = with(|p| {
+    if with(|p| p.get(id).is_some_and(|x| x.full.is_some() && !x.shown())) {
+        return fullscreen::leave(id); // and it comes back here
+    }
+    let Some((host, ctrl, css, viewport, shown, behind, last, focus, holes, clipped, full, over)) = with(|p| {
+        let wid = p.get(id)?.wid.clone();
+        // A page beside one in full screen stays under it.
+        let over = p.list.iter().find(|x| x.id != id && x.wid == wid && x.full.is_some()).map(|x| x.host);
         let x = p.get(id)?;
+        let full = x.full.is_some();
         let (shown, behind) = (x.shown(), x.behind());
         let focus = shown && x.take_focus && x.controller.is_some();
         if focus {
             x.take_focus = false;
         }
-        let holes = if shown { x.holes.clone() } else { Vec::new() };
-        Some((x.host, x.controller.clone(), x.css, x.viewport, shown, behind, x.last_size, focus, holes, x.clipped))
+        let holes = if shown && !full { x.holes.clone() } else { Vec::new() };
+        Some((x.host, x.controller.clone(), x.css, x.viewport, shown, behind, x.last_size, focus, holes, x.clipped, full, over))
     }) else {
         return;
     };
@@ -1375,9 +1441,15 @@ fn apply(id: &str) {
             let _ = GetClientRect(parent, &mut rc);
         }
         let client = (rc.right - rc.left, rc.bottom - rc.top);
-        let (x, y, w, h) = if shown { place(css, viewport, client) } else { behind_rect(last, client) };
+        let (x, y, w, h) = if full {
+            (0, 0, client.0.max(1), client.1.max(1))
+        } else if shown {
+            place(css, viewport, client)
+        } else {
+            behind_rect(last, client)
+        };
         // On screen: above the app's own WebView2. For an agent: under it, drawing unseen.
-        let z = if shown { HWND_TOP } else { HWND_BOTTOM };
+        let z = if shown { over.unwrap_or(HWND_TOP) } else { HWND_BOTTOM };
         let _ = SetWindowPos(host, Some(z), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         // Ducky's own popups over the page (a menu, the tour card, the address bar's list):
         // the page is cut there and stays live around them. Until Dec 11 2026 any of them hid
@@ -1409,7 +1481,7 @@ fn apply(id: &str) {
                 let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
         }
-        if shown {
+        if shown && !full {
             with(|p| p.get(id).map(|pane| pane.last_size = (w, h)));
         }
     }
@@ -1771,6 +1843,8 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             match failed_kind(kind.0) {
                 Failed::Ignore => {}
                 Failed::Reload => {
+                    let id = key.clone();
+                    later(move || fullscreen::leave(&id));
                     let due = with(|s| {
                         let x = s.live(&key, gen)?;
                         if x.reloaded.is_some_and(|t| t.elapsed() < RELOAD_GAP) {
@@ -1927,6 +2001,31 @@ mod tests {
         assert!(owned("b1", "b1::p2"));
         assert!(!owned("b1", "b10"));
         assert!(!owned("b1", "b1:p2"));
+    }
+
+    #[test]
+    fn only_the_window_that_shows_a_page_has_a_say() {
+        let in_windows = |wids: &[&str]| wids.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(asking_window("js-1"), "main");
+        assert_eq!(asking_window(&shim::tag_id("focus-1", "js-1")), "focus-1");
+        assert!(others_only("main", &in_windows(&["focus-1"])));
+        assert!(others_only("focus-1", &in_windows(&["main", "main"])));
+        assert!(!others_only("focus-1", &in_windows(&["focus-1"])));
+        assert!(!others_only("main", &[]), "no such page: answered as before");
+    }
+
+    /// A page without a control in a window that is only a number: what a word of a window changes.
+    #[test]
+    fn a_late_hide_of_the_window_a_page_left_is_ignored() {
+        let seen = |id: &str| with(|p| p.get(id).map(|x| x.visible)).unwrap();
+        for (id, wid) in [("b::t1", "focus-1"), ("c::t1", "main")] {
+            new_pane(id, wid, true, HWND::default());
+        }
+        assert_eq!(hide_all(asking_window("js-1"))["hidden"], json!(1));
+        assert!(seen("b::t1") && !seen("c::t1"));
+        assert_eq!(hide_all(asking_window(&shim::tag_id("focus-1", "js-2")))["hidden"], json!(1));
+        assert!(!seen("b::t1"));
+        with(|p| p.list.clear());
     }
 
     #[test]

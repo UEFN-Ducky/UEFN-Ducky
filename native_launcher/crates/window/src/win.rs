@@ -85,6 +85,8 @@ thread_local! {
     static STATE: RefCell<HashMap<isize, State>> = RefCell::new(HashMap::new());
     /// Told of every window of this thread that moved on screen ([`set_move_hook`]).
     static MOVED: Cell<Option<fn(HWND)>> = const { Cell::new(None) };
+    /// Told of a window of this thread that is about to close ([`set_close_hook`]).
+    static CLOSES: Cell<Option<fn(HWND)>> = const { Cell::new(None) };
 }
 
 /// `hook(hwnd)` runs whenever a window of this thread moves on screen. A WebView2 only
@@ -92,6 +94,12 @@ thread_local! {
 /// the launcher's browser panes are WebView2s of their own in the same window.
 pub fn set_move_hook(hook: fn(HWND)) {
     MOVED.set(Some(hook));
+}
+
+/// `hook(hwnd)` runs when the person closes a window of this thread (its X, Alt+F4, the taskbar),
+/// while it and its child windows are still there: what outlives it moves out.
+pub fn set_close_hook(hook: fn(HWND)) {
+    CLOSES.set(Some(hook));
 }
 
 fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -417,6 +425,11 @@ pub fn set_fullscreen(hwnd: HWND, on: bool) {
     tell_page(hwnd);
 }
 
+/// The window covers its monitor now ([`set_fullscreen`]).
+pub fn is_fullscreen(hwnd: HWND) -> bool {
+    with_state(hwnd, |s| s.fullscreen.is_some()).unwrap_or(false)
+}
+
 fn enter_fullscreen(hwnd: HWND) {
     unsafe {
         let maximized = IsZoomed(hwnd).as_bool();
@@ -687,6 +700,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 hook(hwnd);
             }
         }
+        WM_CLOSE => {
+            if let Some(hook) = CLOSES.get() {
+                hook(hwnd);
+            }
+        }
         WM_DESTROY => {
             let state = STATE.with(|s| s.borrow_mut().remove(&(hwnd.0 as isize)));
             if let Some(c) = state.as_ref().and_then(|s| s.controller.get()) {
@@ -735,6 +753,15 @@ mod tests {
         let second = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
         let (x, y, w, h) = fit_bounds(second, (0, 0), (0.0, 0.0), (3840.0, 1080.0));
         assert_eq!((x, y, w, h), (-1920, 250, 1920, 540));
+    }
+
+    #[test]
+    fn what_outlives_a_window_hears_before_it_is_destroyed() {
+        let source = include_str!("win.rs");
+        let arm = &source[source.find("        WM_CLOSE => {").expect("the close")..];
+        let arm = &arm[..arm.find("        WM_DESTROY => {").expect("its end")];
+        // The hook, then DefWindowProc, which destroys the window.
+        assert!(arm.contains("hook(hwnd);") && !arm.contains("return"), "{arm}");
     }
 
     // Assumes nobody holds the left mouse button while the tests run. Without the guard a
