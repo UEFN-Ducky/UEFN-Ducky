@@ -1,61 +1,114 @@
-//! On-demand CPU-only Whisper large-v3-turbo dictation for the Windows desktop (`local_whisper.py`).
+//! On-demand offline Parakeet Ultra dictation for the Windows desktop (`local_whisper.py`).
 //!
-//! One warm `whisper-server.exe` on 127.0.0.1 keeps the model loaded between phrases (the
-//! per-phrase CLI reloaded 260+ MB each time). Silero VAD inside the server trims silence.
+//! Powered by in-process `transcribe.cpp` (ggml) running Moondream's Parakeet Ultra Q4_K_M GGUF:
+//! FastConformer-TDT with built-in voice-activity segmentation, no 30-second padding and no
+//! external HTTP server process. The memory-mapped model stays warm between phrases.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const VERSION: &str = "1.9.2";
-const MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
-const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin";
-const MODEL_SHA: &str = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
-const MODEL_BYTES: u64 = 574_041_195;
-/// Small Q8, the model before turbo: removed after turbo is in place.
-const OLD_MODEL: &str = "ggml-small-q8_0.bin";
-const VAD: &str = "ggml-silero-v5.1.2.bin";
-const VAD_URL: &str = "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin";
-const VAD_SHA: &str = "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf";
-const VAD_BYTES: u64 = 885_098;
-const SERVER: &str = "whisper-server.exe";
-const RUNTIME_URL: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip";
-const RUNTIME_SHA: &str = "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a";
-const RUNTIME_BYTES: u64 = 8_194_445;
-const REQUIRED: [&str; 6] = [SERVER, VAD, "whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll"];
-/// Loading turbo from a cold disk on a slow PC.
-const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
-/// Earlier words sent as the prompt: keeps names, spelling and script across phrases.
-const PROMPT_CHARS: usize = 400;
+const MODEL_DIR: &str = "ultra-q4km";
+const MODEL: &str = "parakeet-ultra-Q4_K_M.gguf";
+const MODEL_URL: &str = "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf";
+const MODEL_SHA: &str = "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9";
+const MODEL_BYTES: u64 = 486_280_096;
+
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct Server {
-    child: tokio::process::Child,
-    port: u16,
+fn folder() -> PathBuf {
+    crate::app_data_dir().join("tools").join("parakeet").join(MODEL_DIR)
 }
 
-static SERVER_SLOT: tokio::sync::Mutex<Option<Server>> = tokio::sync::Mutex::const_new(None);
-/// Loopback only: never through a system proxy.
-static LOCAL: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().no_proxy().build().unwrap_or_default());
-
-fn folder() -> PathBuf {
-    crate::app_data_dir().join("tools").join("whisper").join(VERSION)
+fn legacy_whisper_folder() -> PathBuf {
+    crate::app_data_dir().join("tools").join("whisper")
 }
 
 #[allow(clippy::disallowed_methods)]
 fn installed_at(root: &Path) -> bool {
-    std::fs::metadata(root.join(MODEL)).is_ok_and(|meta| meta.len() == MODEL_BYTES) && REQUIRED.iter().all(|name| root.join(name).is_file())
+    std::fs::metadata(root.join(MODEL)).is_ok_and(|meta| meta.len() == MODEL_BYTES)
 }
 
 pub async fn installed() -> bool {
     let root = folder();
     tokio::task::spawn_blocking(move || installed_at(&root)).await.unwrap_or(false)
+}
+
+#[cfg(windows)]
+mod engine {
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session, SessionOptions, TimestampKind};
+
+    struct Loaded {
+        path: PathBuf,
+        session: Session,
+    }
+
+    static SESSION: LazyLock<Mutex<Option<Loaded>>> = LazyLock::new(|| Mutex::new(None));
+
+    pub fn clear() {
+        let mut guard = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    fn ensure_session<'a>(guard: &'a mut Option<Loaded>, model_path: &Path) -> Result<&'a mut Session, String> {
+        let needs_load = guard.as_ref().is_none_or(|loaded| loaded.path != model_path);
+        if needs_load {
+            transcribe_cpp::disable_logging();
+            let opts = ModelOptions { backend: Backend::Cpu, ..Default::default() };
+            let model = Model::load_with(model_path, &opts).map_err(|error| error.to_string())?;
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8) as i32;
+            let session = model
+                .session_with(&SessionOptions { n_threads: threads, ..Default::default() })
+                .map_err(|error| error.to_string())?;
+            *guard = Some(Loaded { path: model_path.to_path_buf(), session });
+        }
+        Ok(&mut guard.as_mut().expect("session loaded").session)
+    }
+
+    pub fn warm(model_path: PathBuf) {
+        let _ = std::panic::catch_unwind(|| {
+            let mut guard = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = ensure_session(&mut guard, &model_path);
+        });
+    }
+
+    pub fn transcribe_pcm(model_path: PathBuf, pcm: Vec<f32>, lang: String) -> Result<(String, String), String> {
+        let mut guard = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = ensure_session(&mut guard, &model_path)?;
+        let mut opts = RunOptions { timestamps: TimestampKind::None, ..Default::default() };
+        if !lang.is_empty() && lang != "auto" {
+            opts.language = Some(lang);
+        }
+        let result = session.run(&pcm, &opts).map_err(|error| error.to_string())?;
+        let text = result.text.trim();
+        let text = if super::is_noise(text) { "" } else { text };
+        Ok((text.to_string(), result.language.unwrap_or_default()))
+    }
+}
+
+#[cfg(not(windows))]
+mod engine {
+    use std::path::PathBuf;
+
+    pub fn clear() {}
+
+    pub fn warm(_model_path: PathBuf) {}
+
+    pub fn transcribe_pcm(_model_path: PathBuf, _pcm: Vec<f32>, _lang: String) -> Result<(String, String), String> {
+        Err("Offline dictation requires Windows.".into())
+    }
+}
+
+/// Drop the memory-mapped model handle cleanly on backend shutdown.
+pub fn shutdown() {
+    engine::clear();
 }
 
 /// Stream `url` into `target`, refusing anything bigger than `size` or with another SHA-256.
@@ -108,50 +161,16 @@ async fn download(client: &reqwest::Client, url: &str, target: PathBuf, size: u6
     Ok(())
 }
 
-/// The runtime DLLs and the server from `Release/` in the zip, into `stage`.
+/// Publish the verified model atomically and drop the legacy Whisper folder if present.
 #[allow(clippy::disallowed_methods)]
-fn extract(archive: &Path, stage: &Path) -> Result<(), String> {
-    let file = std::fs::File::open(archive).map_err(|error| error.to_string())?;
-    let mut package = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
-    let mut names: Vec<String> = REQUIRED.iter().filter(|name| **name != VAD).map(|name| name.to_string()).collect();
-    for entry in package.file_names().flatten() {
-        if entry.starts_with("Release/ggml-cpu-") && entry.ends_with(".dll") {
-            let name = entry.rsplit('/').next().unwrap_or(&entry).to_string();
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-    for name in names {
-        let mut src = package.by_name(&format!("Release/{name}")).map_err(|error| format!("{name}: {error}"))?;
-        let mut dst = std::fs::File::create(stage.join(&name)).map_err(|error| error.to_string())?;
-        std::io::copy(&mut src, &mut dst).map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
-/// Publish complete files only. The model is the final readiness marker.
-#[allow(clippy::disallowed_methods)]
-fn publish(stage: &Path, root: &Path) -> Result<(), String> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(stage)
-        .map_err(|error| error.to_string())?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
-        .collect();
-    files.push(stage.join(SERVER));
-    files.push(stage.join(VAD));
-    files.push(stage.join(MODEL));
-    for path in files {
-        let name = path.file_name().ok_or("bad file name")?;
-        std::fs::rename(&path, root.join(name)).map_err(|error| error.to_string())?;
-    }
-    let _ = std::fs::remove_file(root.join(OLD_MODEL));
+fn publish(stage: &Path, root: &Path, legacy: &Path) -> Result<(), String> {
+    std::fs::rename(stage.join(MODEL), root.join(MODEL)).map_err(|error| error.to_string())?;
+    let _ = std::fs::remove_dir_all(legacy);
     Ok(())
 }
 
 #[allow(clippy::disallowed_methods)]
-async fn install_into(root: PathBuf) -> Result<(), String> {
+async fn install_into(root: PathBuf, legacy: PathBuf) -> Result<(), String> {
     let stage = root.parent().ok_or("no tools folder")?.join(format!(".stage-{}", crate::api::uuid4()));
     let (made_root, made_stage) = (root.clone(), stage.clone());
     tokio::task::spawn_blocking(move || std::fs::create_dir_all(&made_root).and_then(|()| std::fs::create_dir_all(&made_stage)))
@@ -160,12 +179,9 @@ async fn install_into(root: PathBuf) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(45)).build().map_err(|error| error.to_string())?;
     let done = async {
-        let archive = stage.join("runtime.zip");
-        download(&client, RUNTIME_URL, archive.clone(), RUNTIME_BYTES, RUNTIME_SHA).await?;
-        download(&client, VAD_URL, stage.join(VAD), VAD_BYTES, VAD_SHA).await?;
         download(&client, MODEL_URL, stage.join(MODEL), MODEL_BYTES, MODEL_SHA).await?;
         let (stage, root) = (stage.clone(), root.clone());
-        tokio::task::spawn_blocking(move || extract(&archive, &stage).and_then(|()| publish(&stage, &root))).await.map_err(|error| error.to_string())?
+        tokio::task::spawn_blocking(move || publish(&stage, &root, &legacy)).await.map_err(|error| error.to_string())?
     }
     .await;
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(stage)).await;
@@ -180,11 +196,11 @@ pub async fn install() -> Value {
     if installed().await {
         return json!({"ok": true});
     }
-    // A running server holds the old files open.
-    *SERVER_SLOT.lock().await = None;
-    match install_into(folder()).await {
+    // Release any memory-mapped handle before replacing the model file.
+    let _ = tokio::task::spawn_blocking(engine::clear).await;
+    match install_into(folder(), legacy_whisper_folder()).await {
         Ok(()) => json!({"ok": true}),
-        Err(error) => json!({"ok": false, "error": format!("Whisper installation failed: {error}")}),
+        Err(error) => json!({"ok": false, "error": format!("Offline dictation installation failed: {error}")}),
     }
 }
 
@@ -210,155 +226,88 @@ pub fn check_wav(audio: &[u8]) -> Result<(), String> {
             }
             return Ok(());
         }
-        at += 8 + len + (len & 1);
+        at = at.saturating_add(8).saturating_add(len).saturating_add(len & 1);
     }
     Err("fmt chunk and/or data chunk missing".into())
 }
 
-/// A code (`es`) or Whisper's full name (`english`, `haitian creole`); anything else is `auto`.
+/// Validate a mono 16-bit 16 kHz PCM WAV and decode its `data` chunk to `[-1, 1]` f32 samples.
+pub fn wav_to_f32(audio: &[u8]) -> Result<Vec<f32>, String> {
+    check_wav(audio)?;
+    let mut at = 12;
+    while at + 8 <= audio.len() {
+        let id = &audio[at..at + 4];
+        let len = u32::from_le_bytes([audio[at + 4], audio[at + 5], audio[at + 6], audio[at + 7]]) as usize;
+        let start = at + 8;
+        if id == b"data" {
+            let end = start.saturating_add(len).min(audio.len());
+            let bytes = &audio[start..end];
+            let mut out = Vec::with_capacity(bytes.len() / 2);
+            for sample in bytes.chunks_exact(2) {
+                out.push(f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0);
+            }
+            return Ok(out);
+        }
+        at = start.saturating_add(len).saturating_add(len & 1);
+    }
+    Err("fmt chunk and/or data chunk missing".into())
+}
+
+/// A code (`fr`, `es`) or name; anything else is `auto`.
 fn language_arg(lang: &str) -> String {
     let lang = lang.trim().to_lowercase();
     let ok = !lang.is_empty() && lang.len() <= 24 && lang.chars().all(|ch| ch.is_ascii_lowercase() || ch == ' ' || ch == '-');
     if ok { lang } else { "auto".into() }
 }
 
-/// The last `PROMPT_CHARS` characters of what was already said.
-fn prompt_tail(prompt: &str) -> String {
-    let chars: Vec<char> = prompt.trim().chars().collect();
-    chars[chars.len().saturating_sub(PROMPT_CHARS)..].iter().collect()
-}
-
-/// Whisper's words for silence or noise (`[BLANK_AUDIO]`, `(music)`) are not dictation.
+/// Bracketed silence/noise markers (`[BLANK_AUDIO]`, `(music)`) are not dictation.
 fn is_noise(text: &str) -> bool {
     let text = text.trim();
     text.is_empty() || (text.starts_with('[') && text.ends_with(']')) || (text.starts_with('(') && text.ends_with(')'))
 }
 
-fn multipart(boundary: &str, audio: &[u8], fields: &[(&str, &str)]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(audio.len() + 1024);
-    for (name, value) in fields {
-        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
-    }
-    body.extend_from_slice(
-        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
-    );
-    body.extend_from_slice(audio);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
-}
-
-/// The warm server's port, starting it (and waiting for the model) when it is not running.
-async fn server_port() -> Result<u16, String> {
-    let mut slot = SERVER_SLOT.lock().await;
-    if let Some(server) = slot.as_mut() {
-        if matches!(server.child.try_wait(), Ok(None)) {
-            return Ok(server.port);
-        }
-    }
-    *slot = None;
-    let port = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.and_then(|probe| probe.local_addr()).map_err(|error| error.to_string())?.port();
-    let root = folder();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8);
-    let mut command = tokio::process::Command::new(root.join(SERVER));
-    command
-        .arg("-m")
-        .arg(root.join(MODEL))
-        .arg("--vad")
-        .arg("-vm")
-        .arg(root.join(VAD))
-        .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-t", &threads.to_string(), "-sns", "-nlp"])
-        .current_dir(&root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    crate::agent::cli::exec::die_with_backend(&child);
-    let health = format!("http://127.0.0.1:{port}/health");
-    let deadline = Instant::now() + LOAD_TIMEOUT;
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("whisper-server stopped while loading ({status})"));
-        }
-        let ready = LOCAL.get(&health).timeout(Duration::from_secs(2)).send().await.is_ok_and(|reply| reply.status().is_success());
-        if ready {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err("Whisper took too long to load.".into()); // `child` drops: killed
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    *slot = Some(Server { child, port });
-    Ok(port)
-}
-
-/// Start loading the model now (the mic press asks `installed` first), so the first phrase
-/// does not wait for it.
+/// Start loading the model now (on mic hover or start), so the first phrase does not wait for it.
 pub fn warm() {
-    tokio::spawn(async {
-        let _ = server_port().await;
-    });
+    let model_path = folder().join(MODEL);
+    tokio::task::spawn_blocking(move || engine::warm(model_path));
 }
 
-/// `{ok, text, language}`: `lang` empty = detect, `prompt` = the words said before this phrase.
-pub async fn transcribe(encoded: &str, lang: &str, prompt: &str) -> Value {
+/// `{ok, text, language}`: `lang` empty = detect; `prompt` is kept in the RPC signature for compatibility.
+pub async fn transcribe(encoded: &str, lang: &str, _prompt: &str) -> Value {
     if !installed().await {
         return json!({"ok": false, "error": "Click Dictate to install offline dictation."});
     }
-    match run(encoded, lang, prompt).await {
+    match run(encoded, lang).await {
         Ok((text, language)) => json!({"ok": true, "text": text, "language": language}),
         Err(error) => json!({"ok": false, "error": format!("Local dictation failed: {error}")}),
     }
 }
 
-async fn run(encoded: &str, lang: &str, prompt: &str) -> Result<(String, String), String> {
+async fn run(encoded: &str, lang: &str) -> Result<(String, String), String> {
     if encoded.len() > 2_000_000 {
         return Err("Dictation segment is too long.".into());
     }
     let audio = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|error| error.to_string())?;
-    check_wav(&audio)?;
-    let port = server_port().await?;
-    let boundary = format!("ducky{}", crate::api::uuid4());
-    let (language, prompt) = (language_arg(lang), prompt_tail(prompt));
-    let mut fields = vec![("response_format", "verbose_json"), ("temperature", "0.0"), ("language", language.as_str())];
-    if !prompt.is_empty() {
-        fields.push(("prompt", prompt.as_str()));
+    let pcm = wav_to_f32(&audio)?;
+    if pcm.is_empty() {
+        return Ok((String::new(), String::new()));
     }
-    let sent = LOCAL
-        .post(format!("http://127.0.0.1:{port}/inference"))
-        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-        .body(multipart(&boundary, &audio, &fields))
-        .timeout(Duration::from_secs(90))
-        .send()
-        .await;
-    let reply = match sent {
-        Ok(reply) => reply,
-        Err(error) => {
-            // A hung or dead server: the next phrase starts a fresh one.
-            *SERVER_SLOT.lock().await = None;
-            return Err(error.to_string());
-        }
-    };
-    let status = reply.status();
-    let raw = reply.bytes().await.map_err(|error| error.to_string())?;
-    let payload: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-    if !status.is_success() {
-        return Err(payload["error"].as_str().map_or_else(|| format!("whisper-server HTTP {status}"), str::to_string));
-    }
-    let text = payload["text"].as_str().unwrap_or("").trim();
-    let text = if is_noise(text) { "" } else { text };
-    Ok((text.to_string(), payload["language"].as_str().unwrap_or("").to_string()))
+    let model_path = folder().join(MODEL);
+    let language = language_arg(lang);
+    tokio::task::spawn_blocking(move || engine::transcribe_pcm(model_path, pcm, language))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn wav(channels: u16, width: u16, rate: u32) -> Vec<u8> {
-        let mut out = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    fn wav(channels: u16, width: u16, rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut out = b"RIFF".to_vec();
+        out.extend((36 + data_bytes).to_le_bytes());
+        out.extend(b"WAVEfmt ");
         out.extend(16u32.to_le_bytes());
         out.extend(1u16.to_le_bytes());
         out.extend(channels.to_le_bytes());
@@ -366,41 +315,45 @@ mod tests {
         out.extend((rate * u32::from(channels * width)).to_le_bytes());
         out.extend((channels * width).to_le_bytes());
         out.extend((width * 8).to_le_bytes());
-        out.extend(b"data\0\0\0\0");
+        out.extend(b"data");
+        out.extend(data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend(s.to_le_bytes());
+        }
         out
     }
 
     #[test]
     fn only_mono_16_bit_16_khz_pcm_passes() {
-        assert_eq!(check_wav(&wav(1, 2, 16000)), Ok(()));
-        assert_eq!(check_wav(&wav(2, 2, 16000)).unwrap_err(), "Expected mono 16 kHz PCM audio.");
-        assert_eq!(check_wav(&wav(1, 2, 44100)).unwrap_err(), "Expected mono 16 kHz PCM audio.");
+        assert_eq!(check_wav(&wav(1, 2, 16000, &[])), Ok(()));
+        assert_eq!(check_wav(&wav(2, 2, 16000, &[])).unwrap_err(), "Expected mono 16 kHz PCM audio.");
+        assert_eq!(check_wav(&wav(1, 2, 44100, &[])).unwrap_err(), "Expected mono 16 kHz PCM audio.");
         assert!(check_wav(b"not audio").is_err());
     }
 
     #[test]
+    fn wav_pcm_decodes_to_normalized_f32() {
+        let pcm = wav_to_f32(&wav(1, 2, 16000, &[0, 16384, -32768, 32767])).unwrap();
+        assert_eq!(pcm.len(), 4);
+        assert!((pcm[0] - 0.0).abs() < 1e-6);
+        assert!((pcm[1] - 0.5).abs() < 1e-6);
+        assert!((pcm[2] - (-1.0)).abs() < 1e-6);
+        assert!((pcm[3] - (32767.0 / 32768.0)).abs() < 1e-6);
+    }
+
+    #[test]
     fn half_installed_is_not_installed() {
-        let dir = std::env::temp_dir().join(format!("ducky-whisper-{}", crate::api::uuid4()));
+        let dir = std::env::temp_dir().join(format!("ducky-parakeet-{}", crate::api::uuid4()));
         assert!(!installed_at(&dir));
     }
 
     #[test]
     fn languages_pass_as_codes_or_names_and_junk_is_auto() {
-        assert_eq!(language_arg("es"), "es");
+        assert_eq!(language_arg("fr"), "fr");
         assert_eq!(language_arg(" English "), "english");
-        assert_eq!(language_arg("haitian creole"), "haitian creole");
         assert_eq!(language_arg(""), "auto");
         assert_eq!(language_arg("en\" --x"), "auto");
         assert_eq!(language_arg(&"a".repeat(40)), "auto");
-    }
-
-    #[test]
-    fn the_prompt_keeps_only_the_last_words() {
-        assert_eq!(prompt_tail("  hi  "), "hi");
-        let long = format!("{}こんにちは", "x".repeat(1000));
-        let tail = prompt_tail(&long);
-        assert_eq!(tail.chars().count(), PROMPT_CHARS);
-        assert!(tail.ends_with("こんにちは"));
     }
 
     #[test]
@@ -408,14 +361,34 @@ mod tests {
         assert!(is_noise(" [BLANK_AUDIO] "));
         assert!(is_noise("(music)"));
         assert!(is_noise(""));
-        assert!(!is_noise("Hola (amigo)"));
+        assert!(!is_noise("Bonjour (ami)"));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn the_form_carries_each_field_and_the_wav() {
-        let body = String::from_utf8_lossy(&multipart("B", b"RIFF", &[("language", "es"), ("prompt", "hola")])).to_string();
-        assert!(body.starts_with("--B\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nes\r\n"));
-        assert!(body.contains("name=\"prompt\"\r\n\r\nhola\r\n"));
-        assert!(body.contains("filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--B--\r\n"));
+    #[ignore = "requires local parakeet-ultra-Q4_K_M.gguf via DUCKY_TEST_PARAKEET_MODEL and DUCKY_TEST_WAV"]
+    fn real_parakeet_model_transcribes_fast() {
+        let model = PathBuf::from(std::env::var("DUCKY_TEST_PARAKEET_MODEL").expect("DUCKY_TEST_PARAKEET_MODEL"));
+        let wav_path = PathBuf::from(std::env::var("DUCKY_TEST_WAV").expect("DUCKY_TEST_WAV"));
+        let wav_bytes = std::fs::read(&wav_path).expect("read wav");
+        let pcm = wav_to_f32(&wav_bytes).expect("decode wav");
+        let audio_secs = pcm.len() as f64 / 16_000.0;
+
+        let t0 = std::time::Instant::now();
+        engine::warm(model.clone());
+        let load_ms = t0.elapsed().as_millis();
+
+        let t1 = std::time::Instant::now();
+        let (text, lang) = engine::transcribe_pcm(model.clone(), pcm.clone(), "fr".into()).expect("transcribe fr");
+        let warm_ms = t1.elapsed().as_millis();
+
+        let t2 = std::time::Instant::now();
+        let (text_auto, _) = engine::transcribe_pcm(model, pcm, "auto".into()).expect("transcribe auto");
+        let auto_ms = t2.elapsed().as_millis();
+
+        println!("audio={audio_secs:.2}s load={load_ms}ms warm_fr={warm_ms}ms auto={auto_ms}ms lang={lang:?} text={text:?}");
+        assert!(!text.is_empty(), "expected non-empty transcript");
+        assert!(!text_auto.is_empty(), "expected non-empty auto transcript");
+        engine::clear();
     }
 }

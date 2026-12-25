@@ -412,7 +412,7 @@ FIELD_META: dict[str, FieldMeta] = {
     ),
     "voice_stt_provider": FieldMeta(
         "Listen backend", "Audio", settable=True, enum=("", "openai", "webspeech", "whisper"),
-        description="Empty = system speech (Windows speech in the app, browser speech on a phone). openai = OpenAI Realtime when a key is saved. whisper = offline Whisper large-v3-turbo for Windows dictation in 99 languages (a 583 MB download on first use); live voice keeps system speech.",
+        description="Empty = system speech (Windows speech in the app, browser speech on a phone). openai = OpenAI Realtime when a key is saved. whisper = offline Parakeet Ultra (transcribe.cpp) for fast Windows dictation in 25 European languages (a 486 MB download on first use); live voice keeps system speech.",
     ),
     "mic_permission": FieldMeta(
         "Microphone permission", "Audio", settable=True, enum=("ask", "allow", "block"),

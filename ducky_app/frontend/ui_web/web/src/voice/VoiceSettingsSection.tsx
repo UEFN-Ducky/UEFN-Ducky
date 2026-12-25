@@ -52,9 +52,9 @@ export function OfflineDictationRow() {
   };
   const status = {
     checking: "Checking…",
-    missing: "Not installed — 583 MB, downloaded once",
-    installing: "Downloading (583 MB)…",
-    installed: "Installed — ready for 99 languages",
+    missing: "Not installed — 486 MB, downloaded once",
+    installing: "Downloading (486 MB)…",
+    installed: "Installed — Parakeet Ultra ready (25 languages)",
     failed: error,
   }[state];
   return (
@@ -232,7 +232,7 @@ export function VoiceSettingsSection() {
               options={[
                 { value: "", label: systemListen, hint: "Free, no extra key" },
                 ...(localDictation ? [
-                  { value: "whisper", label: "Offline Whisper (dictation)", hint: "99 languages, no internet — a 583 MB download on first use. Live voice keeps Windows speech." },
+                  { value: "whisper", label: "Offline AI — Parakeet Ultra (dictation)", hint: "Fast offline dictation in 25 European languages — a 486 MB download on first use. Live voice keeps Windows speech." },
                 ] : []),
                 { value: "openai", label: "OpenAI", hint: "Fastest live words — needs an OpenAI key" },
               ]}

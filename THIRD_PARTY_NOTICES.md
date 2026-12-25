@@ -35,9 +35,13 @@ not affiliated with or endorsed by Epic Games, Inc.
 
 ## Optional offline dictation
 
-The first installation of desktop dictation downloads the multilingual Whisper Small Q8
-model and the Windows CPU build of whisper.cpp. Both projects use the MIT license.
-[Whisper](https://github.com/openai/whisper/blob/main/LICENSE) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp/blob/v1.9.2/LICENSE)
+Desktop offline dictation links **transcribe.cpp** (`transcribe-cpp` / `ggml`, MIT license)
+into `Ducky-Backend` and downloads **Parakeet Ultra** by Moondream
+(https://huggingface.co/moondream/parakeet-ultra, **CC-BY-4.0**,
+https://creativecommons.org/licenses/by/4.0/legalcode) in the Q4_K_M GGUF quantization
+published by handy-computer (https://huggingface.co/handy-computer/parakeet-ultra-gguf) on
+first use.
+[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/LICENSE) · [Parakeet Ultra (CC-BY-4.0)](https://huggingface.co/moondream/parakeet-ultra)
 
 ## Downloaded on first use — sandbox tools
 

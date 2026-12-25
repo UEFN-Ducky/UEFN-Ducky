@@ -486,7 +486,7 @@ export function VoiceControls({
   return (
     <div className="voice-controls">
       {!live && dictation.status === "installing" && (
-        <div className="voice-notice voice-notice--info" role="status">Downloading offline dictation (583 MB)…</div>
+        <div className="voice-notice voice-notice--info" role="status">Downloading offline dictation (486 MB)…</div>
       )}
       {!live && dictation.notice ? (
         <VoiceNoticeToast notice={dictation.notice} onDismiss={dictation.dismissNotice} />

@@ -151,11 +151,15 @@ function currentChoice(openaiReady: boolean): BackendChoice {
 }
 
 /**
- * Warm the engine the next mic press will use: spawn the Windows speech helper,
- * or mint an OpenAI token. Cheap and idempotent — call on hover / panel open.
+ * Warm the engine the next mic press will use: map Parakeet Ultra into memory,
+ * spawn the Windows speech helper, or mint an OpenAI token. Cheap and idempotent — call on hover / panel open.
  */
 export function prewarmSpeech(): void {
   void (async () => {
+    const pref = getVoiceSettings().sttProvider;
+    if (localWhisperUsable() && (pref === "whisper" || (pref === "" && !whisperDeclined))) {
+      void getApi()?.voice_whisper_installed?.();
+    }
     const choice = currentChoice(await openaiVoiceReady());
     if (choice.backend === "windows") void getApi()?.voice_win_stt_prewarm?.();
     if (choice.backend === "openai") prefetchRealtimeToken();

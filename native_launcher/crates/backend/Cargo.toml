@@ -94,6 +94,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Network
 # Sandbox walls (sandbox/walls): Microsoft's MXC. ProcessContainer is built in on Windows,
 # no feature needed. Telemetry is off through .cargo/config.toml's [env].
 mxc-sdk = "=1.2.0"
+# Fast offline Parakeet Ultra dictation (voice/whisper.rs): static CPU ggml build, no child server.
+transcribe-cpp = { version = "0.6.0", default-features = false }
 
 # A sign-out and a shutdown send a signal there; Windows ends the backend through the launcher (lib.rs).
 [target.'cfg(unix)'.dependencies]

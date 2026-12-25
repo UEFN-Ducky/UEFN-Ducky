@@ -13,14 +13,14 @@ import { getDictationLanguage } from "./voiceSettings";
 
 const RATE = 16_000;
 /** A pause this long ends the phrase. */
-const PAUSE_S = 1.2;
+const PAUSE_S = 0.75;
 /** At 20 seconds the base64 PCM stays below the native bridge's 1 MiB message limit. */
 const MAX_PHRASE_S = 20;
 /** New audio between two live re-reads of the growing phrase. */
-const INTERIM_EVERY_S = 1;
-/** Audio Whisper needs before its language guess is trusted for the rest of the session. */
+const INTERIM_EVERY_S = 0.5;
+/** Audio needed before a detected language guess is locked for the rest of the session. */
 const LOCK_LANG_S = 2;
-/** Below this the frame is silence; the server's Silero VAD does the real speech test. */
+/** Below this the frame is silence; Parakeet Ultra handles voice-activity segmentation internally. */
 const SILENT_PEAK = 0.008;
 
 type Reply = { ok: boolean; text?: string; language?: string; error?: string };
@@ -59,10 +59,7 @@ export function createLocalDictationSession(onDecline?: () => TranscriptionSessi
 
   async function transcribe(samples: Float32Array): Promise<Reply> {
     const clean = await resampleClean(samples, rate, RATE);
-    // Whisper needs at least one second even for a single short word.
-    const padded = clean.length < RATE ? new Float32Array(RATE) : clean;
-    if (padded !== clean) padded.set(clean);
-    const audio = await blobToBase64(encodeWavPcm16(padded, RATE));
+    const audio = await blobToBase64(encodeWavPcm16(clean, RATE));
     const reply = await runBridgeJob<Reply>("voice_whisper_transcribe", [audio, lang, said], 100_000);
     if (reply?.ok && !lang && reply.language && samples.length >= rate * LOCK_LANG_S) lang = reply.language;
     return reply;
@@ -148,7 +145,7 @@ export function createLocalDictationSession(onDecline?: () => TranscriptionSessi
       if (installed !== true) {
         const confirmed = await confirmFromHost({
           title: "Install offline dictation?",
-          message: "Download Whisper large-v3-turbo and its speech engine (about 583 MB). Dictate in 99 languages on this PC, even offline.",
+          message: "Download Parakeet Ultra (about 486 MB). Fast offline dictation in 25 European languages on this PC, even offline.",
           confirmLabel: "Install and dictate",
           cancelLabel: "Later",
         });
