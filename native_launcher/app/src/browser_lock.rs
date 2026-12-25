@@ -25,8 +25,9 @@ use backend::store::account::LOCAL;
 use serde_json::{json, Value};
 use windows::Security::Credentials::KeyCredentialManager;
 
+use super::ask::Ask;
 use super::environment::{account_dir, cdp_enabled, wait_free};
-use super::{guard, let_go, push_state, session, start, with};
+use super::{google, guard, let_go, push_state, session, start, with};
 
 /// Another program locking or unlocking the same folder gets this long to finish.
 const OWN_WAIT: Duration = Duration::from_secs(20);
@@ -263,6 +264,7 @@ pub(super) fn account_changed() {
     if let (Some(folder), Some(owner), true) = (folder, owner, chosen && open) {
         relock(folder, owner);
     }
+    google::tell_all();
 }
 
 // --- the actions --------------------------------------------------------------------------
@@ -403,6 +405,7 @@ fn unlocked(dir: PathBuf, opened: Result<Owner, Refused>) {
         // Private pages ran in another folder meanwhile.
         with(|p| p.env = None);
         start_saved();
+        google::tell_all();
     } else {
         push_saved();
     }
@@ -504,6 +507,7 @@ fn lock(call_id: &str, dir: PathBuf) -> Option<Value> {
                     }
                     push_saved();
                 }
+                google::tell_all();
                 super::super::answer(&id, Ok(value));
             });
         });
@@ -517,15 +521,30 @@ fn fresh(call_id: &str, dir: PathBuf) -> Option<Value> {
     if state().0 != "gone" {
         return Some(no(NOT_GONE, state().0));
     }
-    if !guard::confirmed(FRESH_ASK) {
-        return Some(no("cancelled", state().0));
+    let fields = json!({
+        "title": "Start with an empty Browser?", "lines": ["The locked logins can't be opened any more."], "ok": "Start empty", "danger": true,
+    });
+    let id = call_id.to_string();
+    guard::ask(Ask { kind: "confirm", pane: String::new(), fields, plain: FRESH_ASK.into() }, move |yes| match fresh_refused(yes, &dir) {
+        Some(refused) => super::super::answer(&id, Ok(refused)),
+        None => start_empty(id, dir),
+    });
+    None
+}
+
+/// Why the person's answer about [`fresh`] changes nothing: a no, or what came while it was asked.
+fn fresh_refused(yes: bool, dir: &Path) -> Option<Value> {
+    let was = state().0;
+    if !yes {
+        return Some(no("cancelled", was));
     }
-    if !is_about(&dir) || state().0 != "gone" {
-        return Some(no(SWITCHED, state().0)); // while the box was up
-    }
+    (!is_about(dir) || was != "gone").then(|| no(SWITCHED, was))
+}
+
+fn start_empty(id: String, dir: PathBuf) {
     set("busy", EMPTYING);
     push_saved();
-    let (chosen, id) = (with(|p| p.lock), call_id.to_string());
+    let chosen = with(|p| p.lock);
     let (wake, hwnd) = (super::super::wake_hwnd(), main_hwnd());
     std::thread::spawn(move || {
         let emptied = vault_guard::own(&dir, OWN_WAIT).ok_or(HELD.to_string()).and_then(|_owner| vault_box::set_aside(&dir));
@@ -547,31 +566,46 @@ fn fresh(call_id: &str, dir: PathBuf) -> Option<Value> {
                     push_saved();
                 }
             }
+            google::tell_all();
             super::super::answer(&id, Ok(value));
         });
     });
-    None
 }
 
 /// Sign out of every website: every page lets go, the account's folder goes, pages start empty.
 fn forget(call_id: &str, dir: PathBuf) -> Option<Value> {
-    if !guard::confirmed(FORGET_ASK) {
-        return Some(no("cancelled", state().0));
-    }
+    let fields = json!({
+        "title": "Delete the Browser's saved data?", "lines": ["You are signed out of every website on this PC."], "ok": "Delete", "danger": true,
+    });
+    let id = call_id.to_string();
+    guard::ask(Ask { kind: "confirm", pane: String::new(), fields, plain: FORGET_ASK.into() }, move |yes| match forget_refused(yes, &dir) {
+        Some(refused) => super::super::answer(&id, Ok(refused)),
+        None => delete_all(id, dir),
+    });
+    None
+}
+
+/// The same for [`forget`].
+fn forget_refused(yes: bool, dir: &Path) -> Option<Value> {
     let was = state().0;
-    if !is_about(&dir) || matches!(was, "busy" | "unlocking") {
+    if !yes {
+        return Some(no("cancelled", was));
+    }
+    if !is_about(dir) || matches!(was, "busy" | "unlocking") {
         return Some(no(BUSY, was));
     }
-    if starting() {
-        return Some(no(STARTING, was));
-    }
+    starting().then(|| no(STARTING, was))
+}
+
+fn delete_all(id: String, dir: PathBuf) {
+    let was = state().0;
     set("busy", FORGETTING);
     // Its file is in the folder: a handle kept open would stop the folder from going.
     lock_with(|l| l.owner = None);
     stop_helper();
     let pages = let_go();
     push_saved();
-    let (wake, id) = (super::super::wake_hwnd(), call_id.to_string());
+    let wake = super::super::wake_hwnd();
     std::thread::spawn(move || {
         let removed = if wait_free(&dir, FREE_WAIT) { remove_folder(&dir) } else { Err(STILL_OPEN.to_string()) };
         super::super::capture::on_ui_from(wake, move || {
@@ -586,10 +620,10 @@ fn forget(call_id: &str, dir: PathBuf) -> Option<Value> {
                     start(&page);
                 }
             }
+            google::tell_all();
             super::super::answer(&id, Ok(value));
         });
     });
-    None
 }
 
 fn remove_folder(dir: &Path) -> Result<(), String> {
@@ -898,6 +932,28 @@ mod tests {
     /// This thread's lock knows `dir` as the account's folder, as after [`look`].
     fn about(dir: &Path) {
         lock_with(|l| *l = Lock { folder: Some(dir.to_path_buf()), ..Default::default() });
+    }
+
+    #[test]
+    fn only_a_yes_about_the_same_logins_empties_or_deletes_them() {
+        let (dir, other) = (Path::new("a_1"), Path::new("a_2"));
+        about(dir);
+        set("gone", "Windows Hello was reset.");
+        assert_eq!(fresh_refused(false, dir).unwrap()["error"], json!("cancelled"));
+        assert_eq!(fresh_refused(true, other).unwrap()["error"], json!(SWITCHED), "another account by now");
+        assert_eq!(fresh_refused(true, dir), None);
+        set("", "");
+        assert_eq!(fresh_refused(true, dir).unwrap()["error"], json!(SWITCHED), "they were opened meanwhile");
+
+        assert_eq!(forget_refused(false, dir).unwrap()["error"], json!("cancelled"));
+        assert_eq!(forget_refused(true, other).unwrap()["error"], json!(BUSY));
+        assert_eq!(forget_refused(true, dir), None);
+        set("unlocking", "");
+        assert_eq!(forget_refused(true, dir).unwrap()["error"], json!(BUSY));
+        set("", "");
+        with(|p| p.env_starting = true);
+        assert_eq!(forget_refused(true, dir).unwrap()["error"], json!(STARTING));
+        with(|p| p.env_starting = false);
     }
 
     #[test]

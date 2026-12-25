@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::Interface;
 
+use super::ask::Ask;
 use super::environment::profile_dir;
 use super::{extensions, guard, lock, popup, session, with, Going, Pane};
 
@@ -74,14 +75,14 @@ pub(super) fn open_ones() -> Vec<(String, ICoreWebView2)> {
     })
 }
 
-/// `browser_pane_logins(action, arg)` for `profile…`; `arg` is JSON.
-pub(super) fn call(action: &str, arg: &str) -> Value {
+/// `browser_pane_logins(action, arg)` for `profile…`; `arg` is JSON. None: answered later.
+pub(super) fn call(call_id: &str, action: &str, arg: &str) -> Option<Value> {
     let arg: Value = serde_json::from_str(arg).unwrap_or_default();
     let profile = from_arg(arg["profile"].as_str().unwrap_or_default()).filter(|p| !p.is_empty());
     match (action, profile) {
-        ("profile_remove", Some(profile)) => remove(&profile),
-        ("profile_remove", None) => no("This profile can't be removed."),
-        _ => no(&format!("unknown action: '{action}'")),
+        ("profile_remove", Some(profile)) => remove(call_id, profile),
+        ("profile_remove", None) => Some(no("This profile can't be removed.")),
+        _ => Some(no(&format!("unknown action: '{action}'"))),
     }
 }
 
@@ -89,13 +90,24 @@ fn no(error: &str) -> Value {
     json!({"ok": false, "error": error})
 }
 
-/// Its pages close and everything it kept goes: at once, or when the browser that has its files
-/// open has ended.
-fn remove(profile: &str) -> Value {
+fn remove(call_id: &str, profile: String) -> Option<Value> {
     if lock::locked() {
-        return no(STILL_LOCKED);
+        return Some(no(STILL_LOCKED));
     }
-    if !guard::confirmed(ASK) {
+    let fields = json!({
+        "title": "Remove this Browser profile?", "lines": ["Its logins, cookies and extensions on this PC are deleted."], "ok": "Remove", "danger": true,
+    });
+    let (id, account) = (call_id.to_string(), with(|p| p.account.clone()));
+    guard::ask(Ask { kind: "confirm", pane: String::new(), fields, plain: ASK.into() }, move |yes| {
+        super::super::answer(&id, Ok(removed(yes, account.as_deref(), &profile)));
+    });
+    None
+}
+
+/// The person answered. A yes: its pages close and everything it kept goes, at once or when the
+/// browser that has its files open has ended. `account`: whose profile it was when they were asked.
+fn removed(yes: bool, account: Option<&str>, profile: &str) -> Value {
+    if !yes || with(|p| p.account.as_deref() != account) {
         return no("cancelled");
     }
     let Some(dir) = profile_dir().filter(|_| !lock::locked()) else { return no(STARTING) };
@@ -209,8 +221,17 @@ mod tests {
     #[test]
     fn the_main_profile_and_strange_names_are_never_removed() {
         for arg in ["", "{}", r#"{"profile": ""}"#, r#"{"profile": "Default"}"#, r#"{"profile": "../../x"}"#] {
-            assert_eq!(call("profile_remove", arg)["ok"], json!(false), "{arg}");
+            assert_eq!(call("t", "profile_remove", arg).unwrap()["ok"], json!(false), "{arg}");
         }
-        assert_eq!(call("profile_steal", r#"{"profile": "work1a"}"#)["error"], json!("unknown action: 'profile_steal'"));
+        assert_eq!(call("t", "profile_steal", r#"{"profile": "work1a"}"#).unwrap()["error"], json!("unknown action: 'profile_steal'"));
+    }
+
+    #[test]
+    fn only_a_yes_of_the_same_account_removes_a_profile() {
+        with(|p| p.account = Some("a_2".into()));
+        assert_eq!(removed(false, Some("a_2"), "ducky-work1a"), no("cancelled"));
+        assert_eq!(removed(true, Some("a_1"), "ducky-work1a"), no("cancelled"), "someone else signed in");
+        with(|p| p.account = None);
+        assert_eq!(removed(true, Some("a_1"), "ducky-work1a"), no("cancelled"));
     }
 }
