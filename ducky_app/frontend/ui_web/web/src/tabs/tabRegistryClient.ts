@@ -2,7 +2,7 @@ import { getApi } from "../hooks/usePanelApi";
 import { boundedSet } from "../utils/boundedMap";
 import { setVisibleInterval } from "../utils/visibleInterval";
 import { subscribeAgentEvents } from "../hooks/useAgentEventBus";
-import type { AgentEvent } from "../types/panel";
+import type { AgentEvent, EditorTab } from "../types/panel";
 
 /** Opaque window identity: "main" for the app window, the backend-generated
  * wid (focus-<uuid>) for focus windows. NEVER a tab id — a focus window hosts
@@ -100,6 +100,24 @@ export function reportOpenTabsNow(tabIds: string[]): void {
   if (sameIds(ids)) return;
   sendReport(ids);
   lastReported = new Set(ids);
+}
+
+/** Another window has the tab now: close the copy here and free it at once. The claim round takes
+ * 300 ms and more, and a window younger than its grace, or one that claimed the tab itself just
+ * before, ignored it and kept a second copy. The tab's web pages go with it: nothing here closes
+ * them. Returns the tabs left, or null when the tab wasn't here. */
+export function letTabGo(
+  tabId: string,
+  openTabs: { current: EditorTab[] },
+  closeLocal: (tabId: string) => void,
+): EditorTab[] | null {
+  const left = openTabs.current.filter((t) => t.id !== tabId);
+  if (left.length === openTabs.current.length) return null;
+  openTabs.current = left; // a second word on it before the next render finds it gone
+  myClaimAt.delete(tabId);
+  closeLocal(tabId);
+  reportOpenTabsNow(left.map((t) => t.id));
+  return left;
 }
 
 /** Debounced ownership report — call whenever openTabs changes. Tabs that newly

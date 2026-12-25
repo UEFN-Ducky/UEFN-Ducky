@@ -6,10 +6,13 @@ import {
 } from "./constants";
 import {
   beginBrowserPaneMount,
+  forgetBrowserPaneWindows,
   handleBridgeRequest,
   hasOwnBrowserPane,
   hideBrowserPaneOnUnmount,
+  noteBrowserPaneWindow,
   ownsBrowserPane,
+  panelWindow,
   pushOwnBrowserPanes,
   shouldForwardPluginPush,
   subscribeBrowserPaneUse,
@@ -32,6 +35,7 @@ import { WINDOW_ID } from "../tabs/tabRegistryClient";
 import { PluginChatDock, useDock } from "./PluginChatDock";
 import { dockSnapshot, dropDock, registerChatLookup } from "./pluginChatDockStore";
 import { panelItemKey, subscribePanelItems, takePanelItem } from "./panelOpenItem";
+import { subscribeZen } from "../utils/zen";
 
 export type PluginChatOverlayProps = {
   allChats: ChatTab[];
@@ -56,6 +60,12 @@ type Props = {
 /** Bridge event `panel.visibility`: the panel's tab was shown or hidden. */
 function postVisibility(iframe: HTMLIFrameElement | null, visible: boolean): void {
   iframe?.contentWindow?.postMessage({ channel: BRIDGE_CHANNEL, event: { type: "panel.visibility", visible } }, "*");
+}
+
+/** Bridge event `panel.window`: whether the panel sits in a focus window, and whether that is
+ * in zen. A tab that moved to another window hears it from there, with its new page. */
+function postWindow(iframe: HTMLIFrameElement | null): void {
+  iframe?.contentWindow?.postMessage({ channel: BRIDGE_CHANNEL, event: { type: "panel.window", ...panelWindow() } }, "*");
 }
 
 /** Bridge event `live.state`: the plugin went live on its team copy or left (the host's
@@ -166,6 +176,7 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
     const post = () => {
       loadedRef.current = true;
       postVisibility(iframe, visibleRef.current);
+      postWindow(iframe);
       postLive(iframe, liveRef.current);
       postSync(iframe, syncRef.current);
       postFollow(iframe, followRef.current);
@@ -181,6 +192,7 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
   useEffect(() => {
     postVisibility(iframeRef.current, visible);
   }, [visible]);
+  useEffect(() => subscribeZen(() => postWindow(iframeRef.current)), []);
   // Ducky knows which plugin panels are on screen, so an agent testing one is told
   // when its panel code is paused (a hidden tab) instead of reading stale results.
   useEffect(() => {
@@ -234,6 +246,9 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
           || event.type === "browser_tab_command")
         && typeof event.pane_id === "string" && ownsBrowserPane(tabId, event.pane_id)
       ) {
+        if (event.type === "browser_pane_state") {
+          noteBrowserPaneWindow(event.pane_id, (event as { wid?: unknown }).wid);
+        }
         win.postMessage({ channel: BRIDGE_CHANNEL, event }, "*");
         return;
       }
@@ -300,6 +315,8 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
       hideBrowserPaneOnUnmount(tabId);
     };
   }, [tabId, visible]);
+  // After the hide above, which asks whether the tab's pages are in another window by now.
+  useEffect(() => () => forgetBrowserPaneWindows(tabId), [tabId]);
 
   if (!parsed) {
     return <div className="plugin-ui-pane plugin-ui-pane--empty">Invalid plugin tab.</div>;

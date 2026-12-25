@@ -53,11 +53,14 @@ import { useEditorTabOverflowMode } from "../hooks/useEditorTabOverflowMode";
 
 import { ScopedCss, useScopedClass } from "../utils/scopedCss";
 
+import { confirmFromHost } from "../contexts/ConfirmModalContext";
+import { prepareDragPictures } from "../utils/dragShield";
 import {
   endEditorTabDrag,
   getEditorTabDragData,
   getEditorTabGroupDragData,
   getLastDragScreenPoint,
+  getTabHandOver,
   handleExternalTabDrop,
   isEditorTabDrag,
   markEditorTabDropped,
@@ -201,6 +204,7 @@ export function EditorTabs({
   const terminalBusyStatuses = useTerminalBusyStatuses(terminalSessionIds);
 
   const clearDragState = () => {
+    document.removeEventListener("dragover", onDocumentTabDragOver);
     draggingTabRef.current = null;
     setDraggingTabId(null);
     setDropHint(null);
@@ -228,12 +232,34 @@ export function EditorTabs({
     const droppedInternally = wasEditorTabDropped();
     const screenPoint = getLastDragScreenPoint();
     clearDragState();
-    if (!tab || !onFocusTab || isFocus || droppedInternally || groupLocked) return;
+    if (!tab || droppedInternally || groupLocked) return;
     // Once the drag leaves this window WebView2 hands it to the OS, so dragover stops
     // and nothing here can tell whether it was released over a focus window, the
     // desktop, or back inside this one. Always hand off: the host hit-tests the drop
     // point (falling back to the live cursor) and declines drops that landed here.
-    onFocusTab(tab, screenPoint ?? { screenX: 0, screenY: 0 });
+    void moveTabOut(tab, screenPoint ?? { screenX: 0, screenY: 0 });
+  };
+
+  /** The tab goes to another window: the one it was let go on, or a new one. */
+  const moveTabOut = async (tab: EditorTab, at?: { screenX: number; screenY: number }) => {
+    if (onFocusTab) {
+      onFocusTab(tab, at);
+      return;
+    }
+    const handOver = isFocus ? getTabHandOver() : null;
+    if (!handOver) return;
+    if (!isDirty(tab)) {
+      handOver.move(tab, at);
+      return;
+    }
+    const save = await confirmFromHost({
+      title: "Save before it moves?",
+      message: `${tab.name} has changes that aren't saved. The other window opens it from disk.`,
+      confirmLabel: "Save and move",
+    }).catch(() => false);
+    if (save !== true || !(await verseEditor?.savePath(tab.path!.replace(/\\/g, "/")))) return;
+    // The mouse has moved on to the question: where the tab was let go no longer counts.
+    handOver.move(tab);
   };
 
   const updateDropHint = (e: React.DragEvent, tab: EditorTab) => {
@@ -252,7 +278,8 @@ export function EditorTabs({
     if (!isEditorTabDrag(e) || !onReorderTabs) return;
     e.preventDefault();
     e.stopPropagation();
-    if (handleExternalTabDrop(e)) {
+    const insertBefore = dropHint?.tabId === targetTab.id ? dropHint.before : true;
+    if (handleExternalTabDrop(e, { groupId, beside: { tabId: targetTab.id, before: insertBefore } })) {
       clearDragState();
       return;
     }
@@ -263,7 +290,6 @@ export function EditorTabs({
       clearDragState();
       return;
     }
-    const insertBefore = dropHint?.tabId === targetTab.id ? dropHint.before : true;
     onReorderTabs(draggedId, targetTab.id, insertBefore, sourceGroupId);
     clearDragState();
   };
@@ -282,7 +308,7 @@ export function EditorTabs({
     if (!isEditorTabDrag(e) || !onReorderTabs) return;
     e.preventDefault();
     e.stopPropagation();
-    if (handleExternalTabDrop(e)) {
+    if (handleExternalTabDrop(e, { groupId })) {
       clearDragState();
       return;
     }
@@ -330,8 +356,16 @@ export function EditorTabs({
     }
   };
 
+  // The dragged tab went to another window or group while the mouse still held it: its element
+  // is gone, and with it the `dragend` that ends the drag.
   useEffect(() => {
-    return () => document.removeEventListener("dragover", onDocumentTabDragOver);
+    if (draggingTabId && !tabs.some((t) => t.id === draggingTabId)) clearDragState();
+  }, [draggingTabId, tabs]);
+  useEffect(() => {
+    return () => {
+      document.removeEventListener("dragover", onDocumentTabDragOver);
+      if (draggingTabRef.current) endEditorTabDrag();
+    };
   }, []);
 
   useEffect(() => {
@@ -410,6 +444,9 @@ export function EditorTabs({
   const handleTabThumbPointerUp = () => {
     thumbDragRef.current = null;
   };
+
+  const handOver = isFocus ? getTabHandOver() : null;
+  const canMoveOut = !groupLocked && (!!onFocusTab || (!!handOver && !handOver.alone()));
 
   if (tabs.length === 0) return null;
 
@@ -529,6 +566,9 @@ export function EditorTabs({
                 data-tab-id={tab.id}
                 draggable
                 className={`no-drag editor-tab${isActive ? " is-active" : ""}${isDragging ? " is-dragging" : ""}${showBefore ? " is-drop-before" : ""}${showAfter ? " is-drop-after" : ""}${tab.preview ? " is-preview" : ""}`}
+                onPointerDown={(e) => {
+                  if (e.button === 0) prepareDragPictures();
+                }}
                 onDragStart={(e) => handleTabDragStart(e, tab)}
                 onDragEnd={handleTabDragEnd}
                 onDragOver={(e) => updateDropHint(e, tab)}
@@ -644,15 +684,15 @@ export function EditorTabs({
                   },
                 ]
               : []),
-            ...(isFocus || !onFocusTab || groupLocked
-              ? []
-              : [
+            ...(canMoveOut
+              ? [
                   {
                     id: "focus",
-                    label: "Focus",
-                    onClick: () => onFocusTab(menu.data),
+                    label: "Move to a new window",
+                    onClick: () => void moveTabOut(menu.data),
                   },
-                ]),
+                ]
+              : []),
             {
               id: "close",
               label: "Close",

@@ -204,16 +204,13 @@ export const EditorGroupPane = memo(function EditorGroupPane({
       if (!isEditorTabDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (handleExternalTabDrop(e)) {
-        setDropZone(null);
-        return;
-      }
-      markEditorTabDropped();
-      const tabId = getEditorTabDragData(e.dataTransfer);
-      const sourceGroupId = getEditorTabGroupDragData(e.dataTransfer);
       const rect = e.currentTarget.getBoundingClientRect();
       const zone = dropZone ?? dropZoneFromPointer(rect, e.clientX, e.clientY);
       setDropZone(null);
+      if (handleExternalTabDrop(e, { groupId: group.id, zone })) return;
+      markEditorTabDropped();
+      const tabId = getEditorTabDragData(e.dataTransfer);
+      const sourceGroupId = getEditorTabGroupDragData(e.dataTransfer);
       if (!tabId || !sourceGroupId) return;
       onDropTab(group.id, tabId, sourceGroupId, zone);
     },
