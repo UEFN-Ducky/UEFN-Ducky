@@ -1,5 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
+import { ThinkingOrb, type OrbState } from "thinking-orbs";
 
+import { useOrbTheme } from "./orbTheme";
 import type { DictationStatus } from "./useDictation";
 
 /**
@@ -34,11 +36,19 @@ const LABEL: Partial<Record<DictationStatus, string>> = {
   transcribing: "Writing the last words…",
 };
 
+const ORB_STATE: Partial<Record<DictationStatus, OrbState>> = {
+  connecting: "connecting",
+  installing: "working",
+  listening: "listening",
+  transcribing: "composing",
+};
+
 const BARS = [0.45, 0.8, 1, 0.7, 0.5];
 
-/** Bouncing level bars and what the mic is doing, under the textarea while dictating. */
+/** Thinking orb, bouncing level bars and what the mic is doing, under the textarea while dictating. */
 export function DictationStrip({ chatId }: { chatId: string }) {
   const status = useSyncExternalStore(subscribe, () => statuses.get(chatId) ?? "idle");
+  const orbTheme = useOrbTheme();
   const barsRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
@@ -58,8 +68,10 @@ export function DictationStrip({ chatId }: { chatId: string }) {
 
   const label = LABEL[status];
   if (!label) return null;
+  const orbState = ORB_STATE[status] ?? "listening";
   return (
     <div className={`dictation-strip dictation-strip--${status}`} role="status" aria-live="polite">
+      <ThinkingOrb className="dictation-strip-orb" state={orbState} size={20} theme={orbTheme} aria-hidden />
       <span className="dictation-strip-bars" ref={barsRef} aria-hidden>
         {BARS.map((weight, i) => (
           <span key={i} style={{ "--weight": weight, "--i": i } as React.CSSProperties} />
