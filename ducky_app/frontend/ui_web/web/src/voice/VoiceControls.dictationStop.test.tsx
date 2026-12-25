@@ -137,4 +137,29 @@ describe("dictation stops on send, chat switch and hidden window", () => {
     expect(mock.abort).not.toHaveBeenCalled();
     expect(box()).toBe("keep me");
   });
+
+  it("Ctrl+Space toggles dictation directly and skips Monaco editors", async () => {
+    render(
+      <>
+        <div className="monaco-editor"><textarea data-testid="editor" /></div>
+        <Harness chatId="a" />
+      </>,
+    );
+    await act(async () => {
+      fireEvent.keyDown(screen.getByTestId("editor"), { key: " ", code: "Space", ctrlKey: true });
+    });
+    expect(screen.queryByRole("button", { name: "Stop dictation" })).toBeNull();
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: " ", code: "Space", ctrlKey: true });
+    });
+    expect(screen.getByRole("button", { name: "Stop dictation" })).toBeTruthy();
+    act(() => mock.cb!.onFinal("shortcut works"));
+    expect(box()).toBe("shortcut works");
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: " ", code: "Space", ctrlKey: true });
+    });
+    expect(mock.stop).toHaveBeenCalledOnce();
+  });
 });
