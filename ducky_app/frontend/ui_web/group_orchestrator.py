@@ -675,7 +675,7 @@ def announce_private_member_talk(member_conv_id: str, *, push: PushFn | None = N
 
 
 _SENDER_LINE = re.compile(r"^\[ducky:agent-message\] from (?:(.*?) \(chat [^)\s]+\)|chat (\S+))")
-_FENCE_LINE = re.compile(r"^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?untrusted:[\w-]+>>>)$")
+_FENCE_LINE = re.compile(r"^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?(?:untrusted:[\w-]+|agent-text)>>>)$")
 
 
 def _turn_origin(plain: str) -> tuple[str, str]:
@@ -706,6 +706,8 @@ def _turn_origin(plain: str) -> tuple[str, str]:
             if line.startswith("[ducky:agent-message]"):
                 if "assignment from your group leader" in line:
                     kind = "Assignment from"
+                elif "Urgent, from your group leader" in line:
+                    kind = "Urgent from"
                 elif "This answers your request" in line and kind != "Assignment from":
                     kind = "Answer from"
                 continue

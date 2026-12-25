@@ -376,9 +376,9 @@ const STEER_EVERY: Duration = Duration::from_secs(2);
 const SO_FAR_CHARS: usize = 4096;
 /// Right after: an agent that takes user messages mid-turn gets it as one (`steer::hand_over`).
 const STEER_NOTE: &str =
-    "The person sent a message: it is in this result or comes right after it. Read it, then check the command later with ducky_terminal_read_output.";
+    "A message for you came in, from the person or your lead: it is in this result or comes right after it. Read it, then check the command later with ducky_terminal_read_output.";
 const STEER_NOTE_APPROVAL: &str =
-    "The person sent a message: it is in this result or comes right after it. The command runs once its Allow/Deny card is answered; check it later with ducky_terminal_read_output.";
+    "A message for you came in, from the person or your lead: it is in this result or comes right after it. The command runs once its Allow/Deny card is answered; check it later with ducky_terminal_read_output.";
 
 /// Whether the person wrote, asked first after `first`, then every `every`.
 #[derive(Clone)]

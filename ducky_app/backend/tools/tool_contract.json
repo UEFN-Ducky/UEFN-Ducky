@@ -548,7 +548,7 @@
   }
  },
  "ducky_agent_send": {
-  "description": "Send a message to another agent (chat) and return IMMEDIATELY — fire-and-forget.\n\nWith `expect_reply=true` you get a `response_id`; finish your turn after sending —\nthe reply (or an inactivity notice) arrives later as a `[ducky:agent-message]` turn\nin YOUR chat. A new message expects a reply unless you pass `expect_reply=false`, except a\nlead's message to its own member: an assignment, answered by the member's report. To\nANSWER a message that asked for a reply, pass its `response_id` (that makes it an\nanswer; leave `expect_reply` out). A message to an agent still waiting on your answer\nIS that answer, even without the id. Never busy-wait for replies. `sender` is your own chat id\n(external coding agents must pass it; embedded duckies may omit it).\n\nA note that needs no reply (`expect_reply=false`, not from the receiver's lead) is not a\nturn of its own: it waits for a quiet minute and a half and reaches the receiver together\nwith other notes, or with the next message that needs action. Send one note per finished\npiece of work, to the agent that needs it, not a copy to every teammate.\n",
+  "description": "Send a message to another agent (chat) and return IMMEDIATELY — fire-and-forget.\n\n``urgent=true`` (a group leader to a member of its team): the member must change course\nNOW — a wrong direction, something about to break, a fact that changes its work. It reads\nthe message at its next step, as its lead's, and Ducky puts it on top of its sub plan. An\nagent that can't take one while it works, or has not read it after 3 minutes, is stopped and\nstarts again with it. The answer says ``read``; when that takes longer you are told once.\nSay what is wrong, what to do instead and what stays. Everything that can wait for the end\nof its turn goes in the plan, not here.\n\nWith `expect_reply=true` you get a `response_id`; finish your turn after sending —\nthe reply (or an inactivity notice) arrives later as a `[ducky:agent-message]` turn\nin YOUR chat. A new message expects a reply unless you pass `expect_reply=false`, except a\nlead's message to its own member: an assignment, answered by the member's report. To\nANSWER a message that asked for a reply, pass its `response_id` (that makes it an\nanswer; leave `expect_reply` out). A message to an agent still waiting on your answer\nIS that answer, even without the id. Never busy-wait for replies. `sender` is your own chat id\n(external coding agents must pass it; embedded duckies may omit it).\n\nA note that needs no reply (`expect_reply=false`, not from the receiver's lead) is not a\nturn of its own: it waits for a quiet minute and a half and reaches the receiver together\nwith other notes, or with the next message that needs action. Send one note per finished\npiece of work, to the agent that needs it, not a copy to every teammate.\n",
   "input": {
    "properties": {
     "expect_reply": {
@@ -585,6 +585,11 @@
     "to": {
      "title": "To",
      "type": "string"
+    },
+    "urgent": {
+     "default": false,
+     "title": "Urgent",
+     "type": "boolean"
     }
    },
    "required": [

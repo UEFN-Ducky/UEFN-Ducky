@@ -253,9 +253,12 @@ fn section_title(work: &Work) -> String {
     if title.is_empty() { "your steps".into() } else { title }
 }
 
+/// What `store::cap_notes` writes before the notes file's path.
+pub const FULL_NOTES: &str = "…full notes: ";
+
 /// `_full_body`: a step's whole notes, read from the notes file the plan links to.
 #[allow(clippy::disallowed_methods)] // a small notes file, read on the keeper's blocking thread
-fn full_body(node: &Value, project_root: &str) -> String {
+pub fn full_body(node: &Value, project_root: &str) -> String {
     let body = text_of(&node["body_markdown"]).trim().to_string();
     let Some(caps) = FULL_NOTES_RE.captures(&body) else { return body };
     if project_root.is_empty() {

@@ -362,7 +362,7 @@ def test_a_leaders_assignment_is_delivered_as_work_and_a_report_stays_fenced(bro
     broker.mod.send(sender_conv_id="builder", receiver_conv_id="coord", body="done: abc123", expect_reply=False)
     _wait_sent(broker.modes, 2)
     report = broker.modes.sent[1][1]
-    assert "<<<untrusted:peer-agent>>>" in report and "assignment from your group leader" not in report
+    assert "<<<agent-text>>>" in report and "assignment from your group leader" not in report
 
 
 def test_delivery_never_interrupts_a_busy_receiver(broker, monkeypatch):
@@ -582,7 +582,7 @@ def test_plan_revision_handoff_followup_and_reply_keep_attribution(broker):
     assert (row['from'], row['response_id'], row['body']) == ('recv1', rid, answer)
     report = next(text for cid, text in broker.modes.sent if cid == 'sender1')
     assert 'chat recv1' in report and rid in report
-    assert answer in report and '<<<untrusted:peer-agent>>>' in report
+    assert answer in report and '<<<agent-text>>>' in report
     assert broker.mod.read_inbox('recv1')[0]['body'] == request
 
 

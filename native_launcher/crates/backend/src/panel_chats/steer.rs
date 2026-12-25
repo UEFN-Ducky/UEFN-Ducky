@@ -6,6 +6,10 @@
 //! the others get it inside a tool result: Dec 22 2026, models took the words in a tool
 //! result for a prompt injection and ignored the person.
 //!
+//! A team lead's urgent message waits here too ([`Inbox::post_lead`]). It only ever goes out as
+//! a real user message: a tool result could hold the same words from a web page or a file. An
+//! agent that can't take one is stopped at that finished tool call and starts again with it.
+//!
 //! Rust turns run in this process, so `steer.py`'s agent-host forwarding (`_forwarded`,
 //! `delivered`, `host_turn_ended`) has nothing to forward to here. `ack` answers the
 //! `user_steered` events; the turn publishes them (Hand-off: the runner, with `bind_run`'s push).
@@ -29,6 +33,8 @@ struct Item {
     /// The lease id, '' while queued.
     lease: String,
     at: f64,
+    /// A team lead's urgent message: never part of a tool result.
+    lead: bool,
 }
 
 /// Every chat's held messages and the steer ids its turns took in.
@@ -84,14 +90,26 @@ impl Inbox {
 
     /// Queue the message in this process's inbox.
     pub fn hold(&mut self, conv: &str, steer_id: &str, text: &str, now: f64) {
-        let items = self.boxes.entry(conv.to_string()).or_default();
-        expire(items, now);
-        if !items.iter().any(|m| m.id == steer_id) {
-            items.push(Item { id: steer_id.into(), text: text.trim().into(), lease: String::new(), at: 0.0 });
+        self.queue(conv, steer_id, text, false, now);
+    }
+
+    /// Hold a team lead's urgent message for the chat's running turn. Safe to repeat: one that
+    /// is held, sent or read already stays as it is.
+    pub fn post_lead(&mut self, conv: &str, steer_id: &str, text: &str, now: f64) {
+        if !self.was_delivered(conv, steer_id) {
+            self.queue(conv.trim(), steer_id, text, true, now);
         }
     }
 
-    /// Whether the person wrote something no tool call holds yet.
+    fn queue(&mut self, conv: &str, steer_id: &str, text: &str, lead: bool, now: f64) {
+        let items = self.boxes.entry(conv.to_string()).or_default();
+        expire(items, now);
+        if !items.iter().any(|m| m.id == steer_id) {
+            items.push(Item { id: steer_id.into(), text: text.trim().into(), lease: String::new(), at: 0.0, lead });
+        }
+    }
+
+    /// Whether the person (or the chat's lead) wrote something no tool call holds yet.
     pub fn has_queued(&mut self, conv: &str, now: f64) -> bool {
         let Some(items) = self.boxes.get_mut(conv) else { return false };
         expire(items, now);
@@ -104,7 +122,7 @@ impl Inbox {
         let mut lease = json!({"lease_id": "", "texts": [], "steer_ids": []});
         let Some(items) = self.boxes.get_mut(conv.trim()) else { return lease };
         expire(items, now);
-        let mut free: Vec<&mut Item> = items.iter_mut().filter(|m| m.lease != SENT).collect();
+        let mut free: Vec<&mut Item> = items.iter_mut().filter(|m| m.lease != SENT && !m.lead).collect();
         if free.is_empty() || free.iter().any(|m| !m.lease.is_empty()) {
             return lease;
         }
@@ -115,6 +133,18 @@ impl Inbox {
         lease["steer_ids"] = free.iter().map(|m| json!(m.id)).collect();
         lease["lease_id"] = json!(lease_id);
         lease
+    }
+
+    /// Lease the lead's messages the agent was not offered yet, oldest first: `{steer_id, text}`.
+    fn take_lead(&mut self, conv: &str, now: f64, lease_id: &str) -> Vec<Value> {
+        let Some(items) = self.boxes.get_mut(conv.trim()) else { return Vec::new() };
+        expire(items, now);
+        let mut out = Vec::new();
+        for m in items.iter_mut().filter(|m| m.lead && m.lease.is_empty()) {
+            (m.lease, m.at) = (lease_id.to_string(), now);
+            out.push(json!({"steer_id": m.id, "text": m.text}));
+        }
+        out
     }
 
     /// The tool call attached the leased messages: drop them. Answers one `user_steered`
@@ -166,9 +196,17 @@ fn inbox() -> std::sync::MutexGuard<'static, Inbox> {
 
 /// The chat's held messages at a tool call's end. The agent running the turn is offered them
 /// as real user messages first (the plugin host's `steer` op); the lease answered holds only
-/// what it did not take, for the tool result.
+/// what it did not take, for the tool result. A lead's message it can't take ends its turn
+/// here, where a tool call has just finished: its mail starts the next one
+/// (`teams::deliver::on_agent_stopped`), and what the person wrote goes with that.
 pub async fn hand_over(conv: &str) -> Value {
-    hand_over_on(crate::plugins::pool().map(|pool| &pool.shared), conv).await
+    let (lease, refused) = hand_over_on(crate::plugins::pool().map(|pool| &pool.shared), conv).await;
+    if !refused || !crate::agent::turn::state::RUNS.cancel(conv.trim(), false) {
+        return lease;
+    }
+    // No result of a stopped turn is read: the person's words wait for the next turn.
+    inbox().give_back(conv, lease["lease_id"].as_str().unwrap_or_default());
+    json!({"lease_id": "", "texts": [], "steer_ids": []})
 }
 
 /// [`hand_over`] with no tool result to carry what the agent did not take: that waits on. For
@@ -179,30 +217,45 @@ pub async fn offer(conv: &str) {
 }
 
 async fn offer_on(host: Option<&std::sync::Arc<crate::plugins::sidecar::Sidecar>>, conv: &str) {
-    let lease = hand_over_on(host, conv).await;
+    let (lease, _) = hand_over_on(host, conv).await;
     inbox().give_back(conv, lease["lease_id"].as_str().unwrap_or_default());
 }
 
-async fn hand_over_on(host: Option<&std::sync::Arc<crate::plugins::sidecar::Sidecar>>, conv: &str) -> Value {
-    let mut lease = inbox().take(conv, crate::store::now(), crate::api::uuid4());
+/// The lease of the person's messages the agent did not take, and whether it can't take a
+/// lead's message (those wait on, unleased).
+async fn hand_over_on(host: Option<&std::sync::Arc<crate::plugins::sidecar::Sidecar>>, conv: &str) -> (Value, bool) {
+    let (now, lead_lease) = (crate::store::now(), crate::api::uuid4());
+    let mut lease = inbox().take(conv, now, crate::api::uuid4());
+    let lead = inbox().take_lead(conv, now, &lead_lease);
     let of = |lease: &Value, key: &str| lease[key].as_array().cloned().unwrap_or_default();
     let (ids, texts) = (of(&lease, "steer_ids"), of(&lease, "texts"));
-    // A host that is not running runs no agent's turn: never start one to ask.
-    let Some(host) = host.filter(|host| !texts.is_empty() && host.running()) else { return lease };
-    let messages: Vec<Value> = ids.iter().zip(&texts).map(|(id, text)| json!({"steer_id": id, "text": text})).collect();
-    let Ok(answer) = host.call("steer", json!({"conv_id": conv.trim(), "messages": messages}), HAND_OVER_LIMIT).await else { return lease };
-    let sent: Vec<String> = of(&answer, "sent").iter().filter_map(Value::as_str).map(str::to_string).collect();
-    if sent.is_empty() {
-        return lease;
+    if texts.is_empty() && lead.is_empty() {
+        return (lease, false);
     }
+    // A host that is not running runs no agent's turn: never start one to ask.
+    let Some(host) = host.filter(|host| host.running()) else {
+        inbox().give_back(conv, &lead_lease);
+        return (lease, !lead.is_empty());
+    };
+    // The person's words last: they are the last word.
+    let person = ids.iter().zip(&texts).map(|(id, text)| json!({"steer_id": id, "text": text}));
+    let messages: Vec<Value> = lead.iter().cloned().chain(person).collect();
+    // No answer in time says nothing about the agent: the lead's lease runs out and it is offered again.
+    let Ok(answer) = host.call("steer", json!({"conv_id": conv.trim(), "messages": messages}), HAND_OVER_LIMIT).await else { return (lease, false) };
+    let sent: Vec<String> = of(&answer, "sent").iter().filter_map(Value::as_str).map(str::to_string).collect();
     inbox().sent(conv, &sent);
+    inbox().give_back(conv, &lead_lease);
+    let refused = lead.iter().any(|m| !sent.iter().any(|id| m["steer_id"] == id.as_str()));
+    if sent.is_empty() {
+        return (lease, refused);
+    }
     let left = |key: &str| -> Value { ids.iter().zip(of(&lease, key)).filter(|(id, _)| !sent.iter().any(|s| *id == s)).map(|(_, v)| v).collect() };
     let (texts, steer_ids) = (left("texts"), left("steer_ids"));
     if texts.as_array().is_some_and(Vec::is_empty) {
         lease["lease_id"] = json!("");
     }
     (lease["texts"], lease["steer_ids"]) = (texts, steer_ids);
-    lease
+    (lease, refused)
 }
 
 /// The parity probe: `steps` (`{op, conv, sid, text, running, at, lease_id}`) on a fresh
@@ -263,7 +316,7 @@ mod tests {
         // The fake host's agent takes every message but one that says "refuse".
         post("s1", "how long until it is done?");
         post("s2", "refuse");
-        let lease = hand_over_on(Some(&host), &conv).await;
+        let (lease, _) = hand_over_on(Some(&host), &conv).await;
         assert_eq!((&lease["texts"], &lease["steer_ids"]), (&json!(["refuse"]), &json!(["s2"])), "only what it did not take");
         assert_eq!(seen.lock().unwrap().last().unwrap()["messages"][0], json!({"steer_id": "s1", "text": "how long until it is done?"}));
         assert_eq!(inbox().ack(&conv, lease["lease_id"].as_str().unwrap()).len(), 1);
@@ -272,13 +325,45 @@ mod tests {
         assert!(!inbox().was_delivered(&conv, "s1"));
         // A later message is not held up by it.
         post("s3", "and this");
-        let lease = hand_over_on(Some(&host), &conv).await;
+        let (lease, _) = hand_over_on(Some(&host), &conv).await;
         assert_eq!((&lease["texts"], &lease["lease_id"]), (&json!([]), &json!("")));
         inbox().arrived(&conv, "s1");
         assert!(inbox().was_delivered(&conv, "s1") && !inbox().was_delivered(&conv, "s3"));
         // With no host the tool result carries it, as before.
         post("s4", "last");
-        assert_eq!(hand_over_on(None, &conv).await["texts"], json!(["last"]));
+        assert_eq!(hand_over_on(None, &conv).await.0["texts"], json!(["last"]));
+        inbox().end_run(&conv);
+    }
+
+    #[tokio::test]
+    async fn a_leads_message_is_a_user_message_or_ends_the_turn_never_part_of_a_tool_result() {
+        use crate::plugins::sidecar::{tests::fake_host, Sidecar};
+        use std::sync::Arc;
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let host = Sidecar::new(fake_host(Arc::default(), Arc::default(), Arc::clone(&seen)), Arc::new(|_| {}));
+        host.start().unwrap();
+        let conv = format!("steer-lead-{}", crate::api::uuid4());
+        let now = crate::store::now;
+        assert!(inbox().post(&conv, "p1", "use blue", true, now()));
+        inbox().post_lead(&conv, "l1", "stop, wrong folder", now());
+        assert!(inbox().has_queued(&conv, now()), "a command the agent waits on lets go for it");
+        let (lease, refused) = hand_over_on(Some(&host), &conv).await;
+        assert_eq!((&lease["texts"], refused), (&json!([]), false));
+        let sent = seen.lock().unwrap().last().unwrap()["messages"].clone();
+        assert_eq!((&sent[0]["steer_id"], &sent[1]["steer_id"]), (&json!("l1"), &json!("p1")), "the person has the last word");
+        // Read once: held again by its follower, it is not said twice.
+        inbox().arrived(&conv, "l1");
+        inbox().post_lead(&conv, "l1", "stop, wrong folder", now());
+        assert!(!inbox().has_queued(&conv, now()));
+        // An agent that can't take one, or no host at all: the turn has to end, and the words
+        // are in no lease a tool result could carry.
+        inbox().post_lead(&conv, "l2", "refuse", now());
+        for host in [Some(&host), None] {
+            let (lease, refused) = hand_over_on(host, &conv).await;
+            assert_eq!((&lease["texts"], refused), (&json!([]), true));
+            assert!(inbox().has_queued(&conv, now()), "it waits on");
+        }
+        assert_eq!(inbox().take(&conv, now(), "L".into())["texts"], json!([]));
         inbox().end_run(&conv);
     }
 

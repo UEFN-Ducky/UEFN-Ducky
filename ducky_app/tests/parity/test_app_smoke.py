@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -163,6 +164,47 @@ def test_a_message_sent_while_the_agent_works_is_the_persons_own_and_no_tool_res
     rows = chats.conv_get("mid", with_messages=True)["messages"]
     assert [m["role"] for m in rows] == ["user", "assistant"], rows
     assert [b["text"] for b in rows[-1]["blocks"] if b.get("type") == "user"] == [asked], rows[-1]
+
+
+def test_a_leads_urgent_message_reaches_its_working_member_and_stays_in_its_sub_plan(app_env, rust_store) -> None:
+    from backend.store.repos import plans
+
+    from .test_mcp_rust_tools import Agent, _text
+
+    _claude_chat("boss")
+    _claude_chat("seat")
+    roster = [{"member_conv_id": "boss"}, {"member_conv_id": "seat"}]
+    chats.conv_save("_no_project", {"id": "crew", "title": "Crew", "folder_id": "", "created": 1.0, "updated": 2.0, "sort_order": 1.0,
+                                     "is_group": True, "leader_conv_id": "boss", "group_members": roster}, messages=[])
+    chats.conv_save("_no_project", {**chats.conv_get("seat"), "parent_conv_id": "crew"}, messages=[])
+    assert rust_store.call("send_message", "seat", LISTEN, "agent", "claude-opus-5-5")[0] == 200
+    _wait((app_env / "listening").is_file, 90, "the member's turn")
+    step = {"id": "a", "content": "First", "status": "pending", "kind": "step", "body_markdown": "", "children": []}
+    section = {"id": "s", "content": "Build", "status": "pending", "kind": "subplan", "body_markdown": "Use folder A.", "assignee": "seat",
+               "children": [step]}
+    plans.plan_put("_no_project", "boss", "project", {
+        "id": "p1", "kind": "project", "chat_id": "boss", "title": "Ship", "overview": "", "body_markdown": "", "status": "open",
+        "created_at": time.time(), "updated_at": time.time(), "template_id": None, "nodes": [section]})
+    island = app_env / "island"
+    island.mkdir()
+    (island / "notes.txt").write_text("the file's own words", encoding="utf-8")
+    # The member's next tool call is where it gets it; the lead's call waits for that.
+    seat = Agent(rust_store, {"conv_id": "seat", "project_root": str(island)})
+    boss = Agent(rust_store, {"conv_id": "boss", "project_root": str(island)})
+    order = "Wrong folder: use B."
+    with ThreadPoolExecutor(1) as pool:
+        sending = pool.submit(boss.call, 1, "ducky_agent_send", {"to": "seat", "message": order, "urgent": True})
+        time.sleep(3)
+        read = _text(seat.call(1, "workspace_read_file", {"path": "notes.txt"}))
+        sent = json.loads(sending.result(timeout=60)["content"][0]["text"])  # the plan's tick line comes after it
+    assert "the file's own words" in read and order not in read, read
+    assert (sent["status"], sent["read"], sent["kept_in_plan"]) == ("sent", True, True), sent
+    _wait(lambda: _replies("seat"), 60, "the member's reply")
+    heard = _replies("seat")[0]
+    assert heard.startswith("heard: [ducky:agent-message] from boss (chat boss) [claude_code]"), heard
+    assert "Urgent, from your group leader" in heard and heard.endswith(order), heard
+    body = plans.plan_get("_no_project", "boss")["nodes"][0]["body_markdown"]
+    assert body.startswith("**From your lead, ") and order in body and body.endswith("Use folder A."), body
 
 
 def test_an_agents_quick_helpers_show_while_they_work_and_one_can_be_stopped(app_env, rust_store) -> None:

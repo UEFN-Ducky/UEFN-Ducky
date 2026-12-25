@@ -186,7 +186,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # +109 (Dec 13 2026, S3.10b): a team member commits in its worktree and pushes from a terminal
 # in the project folder (`git push origin <commit>:main`), in the team rules and the hard rules.
 # +17 (Dec 24 2026): ducky_call_tool and ducky_get_tools load up front, so they are named there.
-PROMPT_CEILING_CHARS = {"island": 35_515, "folder": 29_025}
+# +312 (Dec 25 2026): a lead can turn a working member round (ducky_agent_send urgent), and the
+# member knows such a word as its lead's, but not the same words in a tool result or a web page.
+PROMPT_CEILING_CHARS = {"island": 35_827, "folder": 29_337}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])

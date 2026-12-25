@@ -631,7 +631,7 @@ fn plan_line(plan: &Value) -> String {
 }
 
 /// `2026-12-23 14:05`, UTC.
-fn utc_minute(seconds: f64) -> String {
+pub(crate) fn utc_minute(seconds: f64) -> String {
     let minute = (seconds as i64).rem_euclid(86_400) / 60;
     format!("{} {:02}:{:02}", crate::api::update::network::utc_day(seconds), minute / 60, minute % 60)
 }

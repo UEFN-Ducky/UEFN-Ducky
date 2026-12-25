@@ -20,6 +20,7 @@ pub mod swarm_create;
 pub mod swarm_preview;
 pub mod swarm_routing;
 pub mod tools;
+pub mod urgent;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -102,7 +103,7 @@ fn refused(err: String) -> Value {
 
 async fn send(api: &Api, sender: &str, receiver: &str, body: &str, expect_reply: bool, response_id: &str) -> Result<Value, String> {
     let teams = orchestrator::load(api).await;
-    let msg = Send { sender, receiver, body, expect_reply, response_id, id: "" };
+    let msg = Send { sender, receiver, body, expect_reply, response_id, id: "", urgent: false };
     let answer = broker::shared(api).await?.send(&teams, msg, crate::store::now()).await?;
     // `_show_in_group_chat`: the team talks where the person reads; a failed note never
     // fails the send.

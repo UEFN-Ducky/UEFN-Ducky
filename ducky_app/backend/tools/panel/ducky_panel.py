@@ -1467,7 +1467,8 @@ WORK_ALONE = (
 LEAD_USES_PLAN = (
     "Not sent: your members get their work from the plan, not from messages. Add or change their "
     "points (ducky_plan_add_node / ducky_plan_update_node); Ducky hands the change to the member "
-    "when its current turn ends. To stop one, use ducky_agent_stop. Then end your turn and wait."
+    "when its current turn ends. If it must change course now, send it with ducky_agent_send(urgent=true): it reads "
+    "that at its next step. To stop one, use ducky_agent_stop. Then end your turn and wait."
 )
 
 
@@ -1688,9 +1689,18 @@ def ducky_agent_send(
     sender: str = "",
     expect_reply: bool | None = None,
     response_id: str = "",
+    urgent: bool = False,
     pretty: bool = False,
 ) -> str:
     """Send a message to another agent (chat) and return IMMEDIATELY — fire-and-forget.
+
+    ``urgent=true`` (a group leader to a member of its team): the member must change course
+    NOW — a wrong direction, something about to break, a fact that changes its work. It reads
+    the message at its next step, as its lead's, and Ducky puts it on top of its sub plan. An
+    agent that can't take one while it works, or has not read it after 3 minutes, is stopped and
+    starts again with it. The answer says ``read``; when that takes longer you are told once.
+    Say what is wrong, what to do instead and what stays. Everything that can wait for the end
+    of its turn goes in the plan, not here.
 
     With `expect_reply=true` you get a `response_id`; finish your turn after sending —
     the reply (or an inactivity notice) arrives later as a `[ducky:agent-message]` turn
@@ -1731,7 +1741,8 @@ def ducky_agent_send(
         reply_to = _owed_reply(me, target)
     if not reply_to and _works_alone(me, target, root):
         return tool_json({"status": "not_sent", "sender": me, "reason": WORK_ALONE}, pretty=pretty)
-    if not reply_to and _lead_uses_plan(me, target, root):
+    # The app runs this tool in Rust (teams/urgent.rs): only there does urgent reach a running turn.
+    if not reply_to and not urgent and _lead_uses_plan(me, target, root):
         return tool_json({"status": "not_sent", "sender": me, "reason": LEAD_USES_PLAN}, pretty=pretty)
     # Every agent answered with response_id alone, hit "not both" and had to retry.
     expects = (not reply_to) if expect_reply is None else bool(expect_reply)

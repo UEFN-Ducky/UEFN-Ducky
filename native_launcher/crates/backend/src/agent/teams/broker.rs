@@ -66,6 +66,8 @@ pub struct Envelope {
     pub fyi: bool,
     /// A report queued again because its lead did not act on it.
     pub redelivery: bool,
+    /// A lead's word to a member that works ([`super::urgent`]).
+    pub urgent: bool,
 }
 
 /// `UnansweredReport`: a report its lead took and has not acted on.
@@ -98,6 +100,7 @@ impl Envelope {
             "id": self.id, "sender_conv_id": self.sender_conv_id, "receiver_conv_id": self.receiver_conv_id,
             "body": self.body, "response_id": self.response_id, "is_notice": self.is_notice,
             "enqueued_at": self.enqueued_at, "is_report": self.is_report, "fyi": self.fyi, "redelivery": self.redelivery,
+            "urgent": self.urgent,
         })
     }
 
@@ -113,6 +116,7 @@ impl Envelope {
             is_report: v["is_report"] == true,
             fyi: v["fyi"] == true,
             redelivery: v["redelivery"] == true,
+            urgent: v["urgent"] == true,
         }
     }
 }
@@ -400,6 +404,7 @@ pub struct Send<'a> {
     pub response_id: &'a str,
     /// The message's id: a retry passes the first try's; empty mints one.
     pub id: &'a str,
+    pub urgent: bool,
 }
 
 pub struct Broker {
@@ -463,7 +468,7 @@ impl Broker {
 
     /// `send`. Err is the refusal the sender reads.
     pub async fn send(&self, teams: &Teams, msg: Send<'_>, now: f64) -> Result<Value, String> {
-        let Send { sender, receiver, body, expect_reply, response_id, id } = msg;
+        let Send { sender, receiver, body, expect_reply, response_id, id, urgent } = msg;
         if expect_reply && !response_id.is_empty() {
             return Err("pass either expect_reply=true OR response_id (a reply), not both".into());
         }
@@ -531,6 +536,7 @@ impl Broker {
             is_report: closing && needs_action,
             fyi,
             redelivery: false,
+            urgent,
         };
         events.push(json!({"op": "enqueue", "e": e.to_json(), "out": out}));
         // Writing to the member acts on what it reported.
@@ -544,7 +550,7 @@ impl Broker {
 
     /// `send_notice`: a note from Ducky itself, never held back.
     pub async fn notice(&self, sender: &str, receiver: &str, body: &str, now: f64) -> Result<String, String> {
-        let e = Envelope { id: new_id(12), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: true, enqueued_at: now, is_report: false, fyi: false, redelivery: false };
+        let e = Envelope { id: new_id(12), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: true, enqueued_at: now, is_report: false, fyi: false, redelivery: false, urgent: false };
         let id = e.id.clone();
         let mut state = self.state.lock().await;
         self.commit(&mut state, vec![json!({"op": "enqueue", "e": e.to_json(), "out": null})]).await?;
@@ -710,7 +716,7 @@ mod tests {
     }
 
     fn msg<'a>(sender: &'a str, receiver: &'a str, body: &'a str) -> Send<'a> {
-        Send { sender, receiver, body, expect_reply: false, response_id: "", id: "" }
+        Send { sender, receiver, body, expect_reply: false, response_id: "", id: "", urgent: false }
     }
 
     #[tokio::test]
