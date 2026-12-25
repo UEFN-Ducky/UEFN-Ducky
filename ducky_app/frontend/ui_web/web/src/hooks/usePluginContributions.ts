@@ -76,6 +76,8 @@ export type PluginSettingsProperty = {
   placeholder?: string;
   /** Choices for a "select" property. */
   options?: Array<{ value: string; label?: string }>;
+  /** "select": a coding agent's id; its live models (exact ids) are listed before `options`. */
+  options_agent?: string;
   /** Show a Test button for secret fields (plugin registers api.register_secret_test). */
   testable?: boolean;
   /** "action": panel RPC the button calls (plugin api.register_panel_rpc). Returns { ok, connected, detail }. */

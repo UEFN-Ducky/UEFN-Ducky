@@ -11,6 +11,7 @@ import {
   type PluginSettingsSection,
 } from "../../hooks/usePluginContributions";
 import { refreshPluginUiPrefsFromDisk, usePluginUiPrefs } from "../../hooks/usePluginUiPrefs";
+import { useSettingOptions } from "../../hooks/useSettingOptions";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
 import { PluginWalkthroughReplayButton } from "./PluginWalkthroughReplayButton";
 import { SettingsToggleRow } from "./SettingsToggleRow";
@@ -339,15 +340,13 @@ function PrefField({
   const cur = prefs[prop.id];
   const fallback = typeof prop.default === "string" ? prop.default : "";
   const value = typeof cur === "string" ? cur : fallback;
+  const options = useSettingOptions(prop, value);
   const desc =
     !compact && prop.description ? (
       <p className="general-tab-section-desc">{prop.description}</p>
     ) : null;
 
   if ((prop.type || "").toLowerCase() === "select") {
-    const options = (prop.options || [])
-      .filter((o) => o && typeof o.value === "string")
-      .map((o) => ({ value: o.value, label: o.label || o.value }));
     return (
       <div className="voice-settings-row">
         <label className="voice-settings-label">{prop.label || prop.id}</label>
