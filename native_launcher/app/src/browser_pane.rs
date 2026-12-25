@@ -1811,12 +1811,12 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     webview.add_NavigationCompleted(&completed, &mut token)?;
     popup::watch(id, gen, &webview)?;
     dialogs::watch(id, gen, &webview)?;
-    downloads::watch(id, gen, &webview)?;
     fullscreen::watch(id, gen, &webview)?;
     if web {
         store_page::watch(id, gen, &webview)?;
         google::watch(id, gen, &webview)?;
     }
+    downloads::watch(id, gen, &webview)?; // after the store's page, which takes its own files
     if let Ok(w14) = webview.cast::<ICoreWebView2_14>() {
         let key = id.to_string();
         let cert = ServerCertificateErrorDetectedEventHandler::create(Box::new(

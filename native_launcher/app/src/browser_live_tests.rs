@@ -147,7 +147,7 @@ thread_local! {
     static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Stands in for the person at [`guard::confirmed`].
+/// Stands in for the person at [`ask::show`].
 pub(super) fn person_says(question: &str) -> bool {
     ASKED.with(|a| a.borrow_mut().push(question.to_string()));
     PRESSES_YES.get()

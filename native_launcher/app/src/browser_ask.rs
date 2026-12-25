@@ -47,7 +47,7 @@ pub(super) struct Ask {
 /// What the person pressed.
 pub(super) struct Reply {
     pub(super) yes: bool,
-    /// What they filled in: `text`, `remember`, `name`, `password`, `pick`.
+    /// What they filled in: `text`, `remember`, `user`, `password`, `pick`.
     pub(super) fields: Value,
     /// Ducky's dialog could ask. False: it never came up, and `yes` is the Windows box's.
     pub(super) shown: bool,
@@ -571,8 +571,10 @@ fn gave_up(host: HWND) {
     fail(up);
 }
 
+/// With `focus`, as the page itself would add it (`askWindow.ts`): a reload goes to the very same
+/// address, and only that one is let through.
 fn address(port: u16) -> String {
-    format!("http://127.0.0.1:{port}/ask.html")
+    format!("http://127.0.0.1:{port}/ask.html?focus=ask")
 }
 
 /// May this request of the dialog's page carry the secret Ducky's own page has?

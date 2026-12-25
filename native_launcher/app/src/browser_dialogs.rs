@@ -170,16 +170,15 @@ unsafe fn watch_sign_in(id: &str, gen: u64, webview: &ICoreWebView2) -> windows:
                 return Ok(());
             }
             let url = read_pwstr(|p| a.Uri(p));
-            let secure = url.to_ascii_lowercase().starts_with("https:");
+            let insecure = !url.to_ascii_lowercase().starts_with("https:");
             let deferral = a.GetDeferral()?;
-            let question = Ask { kind: "auth", pane: key.clone(), fields: json!({"site": site_of(&url), "secure": secure}), plain: String::new() };
+            let question = Ask { kind: "auth", pane: key.clone(), fields: json!({"site": site_of(&url), "insecure": insecure}), plain: String::new() };
             ask::show(question, move |reply| {
-                let word = |name: &str| reply.fields[name].as_str().map(HSTRING::from);
-                let user = word("user").or_else(|| word("name")).unwrap_or_default();
+                let word = |name: &str| HSTRING::from(reply.fields[name].as_str().unwrap_or_default());
                 if reply.yes {
                     if let Ok(answer) = a.Response() {
-                        let _ = answer.SetUserName(&user);
-                        let _ = answer.SetPassword(&word("password").unwrap_or_default());
+                        let _ = answer.SetUserName(&word("user"));
+                        let _ = answer.SetPassword(&word("password"));
                     }
                 } else if reply.shown {
                     let _ = a.SetCancel(true);

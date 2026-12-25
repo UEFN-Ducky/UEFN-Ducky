@@ -131,6 +131,9 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windo
     let key = id.to_string();
     let starting = DownloadStartingEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2DownloadStartingEventArgs>| {
         let Some(a) = args else { return Ok(()) };
+        if read_bool(|b| a.Cancel(b)) {
+            return Ok(()); // an extension's file on the store's page (`browser_store_page.rs`)
+        }
         let path = PathBuf::from(read_pwstr(|p| a.ResultFilePath(p)));
         if !seen(&key, gen) {
             a.SetCancel(true)?;

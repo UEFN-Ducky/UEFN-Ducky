@@ -54,7 +54,7 @@ it("a very long name is cut, a very long site is not", () => {
   expect(title()!.length).toBeLessThan(120);
   cleanup();
   const site = `google.com.${"a".repeat(300)}.evil.example`;
-  show("permission", { site, permission: "camera" });
+  show("permission", { site, what: "camera", wants: "use your camera" });
   expect(title()).toContain(site);
 });
 
@@ -125,16 +125,12 @@ it("leave: Leave site?", () => {
 
 it.each([
   ["camera", "use your camera"],
-  ["microphone", "use your microphone"],
-  ["location", "know your location"],
-  ["notifications", "show notifications"],
-  ["clipboard", "see text and images you copied"],
-  ["files", "see and change files on this PC"],
-  ["screen", "see your screen"],
-  ["constructor", "use: constructor"],
-])("permission %s", (permission, wants) => {
-  const card = show("permission", { site: "meet.google.com", permission });
-  expect(title()).toBe(`meet.google.com wants to ${wants}`);
+  ["downloads", "save several files"],
+  ["constructor", "see the fonts on this PC"],
+  ["", ""],
+])("permission %s", (what, wants) => {
+  const card = show("permission", { site: "meet.google.com", what, wants });
+  expect(title()).toBe(`meet.google.com wants to ${wants || "use something Ducky doesn't know"}`);
   expect(card.querySelector(".ask-icon svg")).toBeTruthy();
   fireEvent.click(screen.getByRole("switch", { name: "Remember for this site" }));
   press("Block");

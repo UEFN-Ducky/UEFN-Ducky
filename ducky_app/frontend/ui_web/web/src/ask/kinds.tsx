@@ -128,25 +128,26 @@ function Leave(props: KindProps) {
   );
 }
 
-const PERMISSIONS = new Map<string, { icon: ComponentType; wants: string }>(Object.entries({
-  camera: { icon: Icons.Camera, wants: "use your camera" },
-  microphone: { icon: Icons.Mic, wants: "use your microphone" },
-  location: { icon: AskIcons.Pin, wants: "know your location" },
-  notifications: { icon: AskIcons.Bell, wants: "show notifications" },
-  clipboard: { icon: AskIcons.Clipboard, wants: "see text and images you copied" },
-  files: { icon: Icons.Folder, wants: "see and change files on this PC" },
-  screen: { icon: Icons.Monitor, wants: "see your screen" },
+/** The picture of each `what` the launcher names (`permission_wish` in browser_guard.rs, which
+ *  has the words for it too). */
+const PERMISSION_ICONS = new Map<string, ComponentType>(Object.entries({
+  camera: Icons.Camera,
+  microphone: Icons.Mic,
+  location: AskIcons.Pin,
+  notifications: AskIcons.Bell,
+  clipboard: AskIcons.Clipboard,
+  files: Icons.Folder,
+  downloads: Icons.Download,
+  windows: Icons.Monitor,
 }));
 
 function Permission({ ask, ...rest }: KindProps) {
-  const name = shortName(ask.permission);
-  const known = PERMISSIONS.get(name);
-  const Icon = known?.icon ?? Icons.Shield;
+  const Icon = PERMISSION_ICONS.get(textOf(ask.what)) ?? Icons.Shield;
   return (
     <AskFrame
       {...rest}
       icon={<Icon />}
-      title={<><Site ask={ask} /> wants to {known?.wants ?? `use: ${name || "something Ducky doesn't know"}`}</>}
+      title={<><Site ask={ask} /> wants to {plainName(ask.wants) || "use something Ducky doesn't know"}</>}
       ok="Allow"
       cancel="Block"
       marked="cancel"
