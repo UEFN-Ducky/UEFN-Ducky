@@ -618,6 +618,26 @@ def test_linux_launcher_builds_once_per_source_and_version(tmp_path: Path) -> No
     assert be.build_linux_launcher(src, app_version="1.2.4", **kw) != first and len(run.calls) == 2
 
 
+def test_a_prebuilt_build_takes_the_programs_of_this_source_and_never_builds_its_own(tmp_path: Path, monkeypatch) -> None:
+    """A release builds the two Linux programs on other runners (store-publish.yml linux-rust) and
+    hands their build cache over: a hit packs them, a miss (other source or version) stops."""
+    src = _linux_launcher_src(tmp_path)
+    target, cache = "x86_64-unknown-linux-gnu", tmp_path / "c"
+    launcher, backend = _FakeLinuxBuild(), _FakeBackendCargo()
+    made = be.build_linux_launcher(src, app_version="1.2.3", target=target, cache_root=cache, run=launcher)
+    made_backend = be.build_backend(src, app_version="1.2.3", target=target, cache_root=cache, cargo="cargo", run=backend)
+    # The folders linux-rust hands over: everything named after the target, never cargo's own.
+    assert {p.name for p in cache.glob("*-unknown-linux-gnu")} == {made.parents[1].name, made_backend.parents[1].name}
+    monkeypatch.setenv("DUCKY_RUST_PREBUILT", "1")
+    assert be.build_linux_launcher(src, app_version="1.2.3", target=target, cache_root=cache, run=launcher) == made
+    assert be.build_backend(src, app_version="1.2.3", target=target, cache_root=cache, cargo="cargo", run=backend) == made_backend
+    with pytest.raises(SystemExit, match="no prebuilt Ducky-Launcher"):
+        be.build_linux_launcher(src, app_version="1.2.4", target=target, cache_root=cache, run=launcher)
+    with pytest.raises(SystemExit, match="no prebuilt Ducky-Backend"):
+        be.build_backend(src, app_version="1.2.4", target=target, cache_root=cache, cargo="cargo", run=backend)
+    assert len(launcher.calls) == len(backend.calls) == 1
+
+
 def test_linux_launcher_failure_stops_the_build(tmp_path: Path) -> None:
     src = _linux_launcher_src(tmp_path)
     assert "rc=1" in _fails(be.build_linux_launcher, src, app_version="1", target="t", cache_root=tmp_path / "c",
