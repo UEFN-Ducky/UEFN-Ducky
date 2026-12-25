@@ -199,11 +199,10 @@ describe("waiting for your answer markers", () => {
       pushLocalAgentEvent(command("r2", "c2"));
       pushLocalAgentEvent(command("r3", "", "npm run release"));
     });
-    await flush();
     const trigger = screen.getByLabelText("Background activity");
     // The icon carries only the "?" marker; the count is in its tooltip, never as words in the bar.
+    await waitFor(() => expect(trigger.getAttribute("title")).toContain("3 waiting for your answer"));
     expect(trigger.textContent).not.toContain("waiting");
-    expect(trigger.getAttribute("title")).toContain("3 waiting for your answer");
     fireEvent.click(trigger);
 
     const section = screen.getByLabelText("Waiting for you");
@@ -231,7 +230,6 @@ describe("waiting for your answer markers", () => {
 
     // Answered in another window: the row and the count go.
     act(() => pushLocalAgentEvent({ type: "terminal_command_decided", request_id: "r2", conv_id: "c2" }));
-    await flush();
-    expect(trigger.getAttribute("title")).toContain("1 waiting for your answer");
+    await waitFor(() => expect(trigger.getAttribute("title")).toContain("1 waiting for your answer"));
   });
 });
