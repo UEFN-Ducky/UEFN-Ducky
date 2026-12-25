@@ -919,6 +919,9 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "SKIP_CASE" not in select and "SKIP_CASE" not in by["Test sets"]["run"]  # no single case is left out
     for job in ("guests", "cluster", "files", "data-a", "data-b", "data-c", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
+    # Five Macs at once for ten rows: the two longest (160 minutes) take the first slots.
+    started = re.findall(r'^    \("vm-x64-([a-z-]+)", ', select, re.M)
+    assert len(started) == 10 and set(started[:2]) == {"projects", "data-b"}
     assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.timeout }}"
     # The CPU override under the name the product's set-up reads.
     product = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/macos.rs").read_text(encoding="utf-8")
