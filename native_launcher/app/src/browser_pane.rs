@@ -707,7 +707,7 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
             let now = if action.starts_with("account") {
                 accounts::call(id, &action, &arg)
             } else if action.starts_with("profile") {
-                Some(profiles::call(&action, &arg))
+                profiles::call(id, &action, &arg)
             } else if action.starts_with("extension") {
                 extensions::call(id, &action, &arg)
             } else if action == "google" {
@@ -802,6 +802,17 @@ fn window_of(wid: &str) -> Option<(HWND, Option<ICoreWebView2>)> {
         return Some((window, None));
     }
     super::window_of(wid)
+}
+
+/// The window `wid` came to the front (`windows.rs`): the page on screen in it gets the keyboard.
+/// False: it shows none. One that gets its place later takes the keyboard then ([`moving`]).
+pub(super) fn takes_keyboard(wid: &str) -> bool {
+    let shown = with(|p| {
+        let x = p.list.iter_mut().find(|x| x.wid == norm_wid(wid) && x.shown())?;
+        x.take_focus = true;
+        Some(x.id.clone())
+    });
+    shown.map(|id| apply(&id)).is_some()
 }
 
 /// The window `wid` is about to be destroyed (`windows.rs`), and with it every child window it has.

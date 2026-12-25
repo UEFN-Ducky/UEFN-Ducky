@@ -417,6 +417,10 @@ fn raise_extra(wid: &str) {
         let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(h);
     }
+    // Typing goes on in the tab that came with the window: into its website, else into Ducky's page.
+    if !super::panes::takes_keyboard(wid) {
+        window::win::focus_page(h);
+    }
 }
 
 // --- the icon shows the link to UEFN (tray_icon.py, set_window_icon_hwnd) ------------------
