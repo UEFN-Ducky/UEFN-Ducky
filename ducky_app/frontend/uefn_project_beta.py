@@ -85,10 +85,7 @@ def read_uefn_beta_access(project_root: str | Path | None) -> dict[str, Any]:
         out["agent_note"] = (
             "UEFN MCP Toolsets on without Python — enable Python Editor Scripting for the Ducky listener."
         )
-    elif py_on and not toolsets_on:
-        out["agent_note"] = (
-            "Python on without UEFN MCP Toolsets — enable Toolsets for nested unreal__* tools."
-        )
     else:
+        # Python alone is the normal state: UEFN's MCP runs without the old Toolsets switch.
         out["agent_note"] = ""
     return out

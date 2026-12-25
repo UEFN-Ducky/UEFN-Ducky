@@ -21,7 +21,9 @@ use serde_json::{json, Map, Value};
 
 use crate::api::Api;
 use crate::bridge::listener::{command_failed, listener, Listener, REQUEST_TIMEOUT_S};
+use crate::bridge::revive;
 use crate::files::paths::pyrepr;
+use crate::mcp::nested::EPIC_MCP_DEFAULT_URL;
 use crate::store::pyjson::truthy;
 use crate::tools::core::{answer, arg_bool, arg_str, tool_json};
 use crate::tools::{Called, Run};
@@ -105,7 +107,17 @@ async fn listener_command(args: Value, identity: Value) -> Value {
 }
 
 async fn reload_listener(args: Value, identity: Value) -> Value {
-    let out = send(&identity, "reload_listener", &json!({}), Some(120.0)).await;
+    let mut out = send(&identity, "reload_listener", &json!({}), Some(120.0)).await;
+    // Nobody answers there: link the open UEFN again through its own MCP, as the panel's
+    // Restart listener does. An agent only heard "offline" and had no way to repair it.
+    if out.is_err() && !listener().ping_port(listener().port(), 1.0).await {
+        let linked = revive::revive(EPIC_MCP_DEFAULT_URL, true, revive::BOOT_WAIT).await;
+        if linked["ok"] == true {
+            out = Ok(linked);
+        } else if linked["action"] != "uefn_offline" {
+            out = Err(crate::store::pyjson::pystr(&linked["message"]));
+        }
+    }
     answer("reload_listener", out.map(|result| tool_json(&result, arg_bool(&args, "pretty"))))
 }
 

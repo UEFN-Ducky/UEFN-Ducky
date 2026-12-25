@@ -42,7 +42,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 EPIC_MCP_SETUP_STEPS: tuple[str, ...] = (
     "Enable this island in Ducky. That turns on Python and starts Epic MCP.",
-    "Open the project in UEFN (restart once if Epic MCP is still off).",
+    "Open the project in UEFN. Still off: press Start in UEFN's Editor Settings → MCP, or restart UEFN once.",
     "In Settings → MCPs keep only one HTTP server on port 8000 "
     "(UEFN MCP (Epic) / unreal-mcp). Disable any duplicate custom entry on the same port.",
     "If port 8000 is taken by something else, set Editor Preferences → Model Context Protocol port, "

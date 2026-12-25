@@ -1215,8 +1215,6 @@ export interface ListenerStatus {
   /** A UEFN process runs on this PC (read from the process list, never a connection). */
   uefn_running?: boolean;
   uefn_python_editor_scripting?: boolean;
-  uefn_mcp_toolsets?: boolean;
-  python_and_toolsets?: boolean;
   listener_init_race?: boolean;
   beta_access_note?: string;
   plugin_connections?: PluginConnectionRow[];

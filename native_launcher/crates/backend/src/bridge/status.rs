@@ -254,10 +254,9 @@ fn project_from_health(health: &Value, selected_root: &str) -> (String, String, 
 struct Selected {
     /// An Unreal Engine project: its editor is Unreal Editor, and it never uses the listener.
     unreal: bool,
-    /// The island's Beta Access switches: Python Editor Scripting, UEFN MCP Toolsets.
+    /// The island's Beta Access switch for Python Editor Scripting.
     python: bool,
-    toolsets: bool,
-    /// One switch on without the other: which one is missing.
+    /// What to do when Python is off beside an old Toolsets switch.
     note: String,
     /// The name UEFN mounts the island's content under: the other side of `project_match`.
     mount: String,
@@ -271,27 +270,14 @@ fn selected_project(selected_root: &str) -> Selected {
     }
     let beta = crate::app_services::uefn_beta::read(root);
     let (python, toolsets) = (beta["python_editor_scripting"] == true, beta["uefn_mcp_toolsets"] == true);
+    // The old Toolsets switch is not in the status: UEFN's MCP runs without it, and agents that
+    // read it "off" stopped and told the person to enable a setting UEFN no longer has.
     let base = project_root_path(root).unwrap_or_else(|_| std::path::PathBuf::from(root));
     Selected {
         unreal: epic::expected_editor(root) == epic::EDITOR_UNREAL,
         python,
-        toolsets,
-        note: if python != toolsets { beta["agent_note"].as_str().unwrap_or_default().to_string() } else { String::new() },
+        note: if toolsets && !python { beta["agent_note"].as_str().unwrap_or_default().to_string() } else { String::new() },
         mount: if has_uefnproject(&base) { island_mount_name(&base) } else { String::new() },
-    }
-}
-
-impl Selected {
-    /// The note to show. Epic's MCP also starts without the project's Toolsets switch, so once
-    /// it is online the missing switch is no news; a missing Python switch still is.
-    fn note_beside(&self, epic_online: bool) -> &str {
-        if epic_online && !self.toolsets { "" } else { &self.note }
-    }
-
-    /// Whether Epic's toolsets are on: the project's switch, or UEFN's MCP answering without it
-    /// (an agent that reads "off" beside a working MCP tells the person it can't place anything).
-    fn toolsets_on(&self, epic_online: bool, editor: &str) -> bool {
-        self.toolsets || (epic_online && editor != epic::EDITOR_UNREAL)
     }
 }
 
@@ -371,7 +357,6 @@ pub async fn fetch_with(selected_root: &str, found: Value) -> Value {
     };
     text.push_str(&epic_words(epic_online, &reason, &editor, project.unreal));
 
-    let toolsets = project.toolsets_on(epic_online, &editor);
     let selected = norm(selected_root);
     let (mut dir, mut name, mut matched) = (String::new(), String::new(), true);
     if online {
@@ -389,9 +374,36 @@ pub async fn fetch_with(selected_root: &str, found: Value) -> Value {
         "port": client.port(), "tick_age_sec": tick_age, "current_command": current, "in_window_sec": in_window,
         "uefn_running": uefn_open, "epic_mcp_online": epic_online, "epic_mcp_reason": reason, "epic_mcp_url": said("epic_mcp_url"),
         "epic_mcp_editor": editor, "epic_mcp_setup_steps": found["epic_mcp_setup_steps"].as_array().cloned().unwrap_or_default(),
-        "epic_mcp_note": said("epic_mcp_note"), "uefn_python_editor_scripting": project.python, "uefn_mcp_toolsets": toolsets,
-        "python_and_toolsets": project.python && toolsets, "listener_init_race": false, "beta_access_note": project.note_beside(epic_online),
+        "epic_mcp_note": said("epic_mcp_note"), "uefn_python_editor_scripting": project.python,
+        "listener_init_race": false, "beta_access_note": project.note,
     })
+}
+
+/// The one thing an agent does next, from a status ([`fetch`]'s answer); "" when all works.
+/// Several fields have to be read together for it, and agents read one of them wrong and gave up.
+pub fn next_step(status: &Value) -> String {
+    if status["wedged"] == true {
+        return "The listener is stuck: call reload_listener once, then stay on workspace_* tools.".into();
+    }
+    let uefn_open = status["uefn_running"] == true;
+    let epic_step = epic::next_step(status, uefn_open);
+    if !epic_step.is_empty() {
+        return epic_step;
+    }
+    if status["online"] == true {
+        return match status["project_match"] == false {
+            true => "UEFN has another island open than the one selected in Ducky, and editor tools change the open one. If the task is \
+                     for the selected island, call ducky_restart_uefn (it asks the person)."
+                .into(),
+            false => String::new(),
+        };
+    }
+    match uefn_open && status["epic_mcp_editor"] != epic::EDITOR_UNREAL {
+        true => "unreal__* tools work now (through ducky_call_tool when they are not in your list). For Ducky's own editor tools call \
+                 reload_listener once: it links the open UEFN again."
+            .into(),
+        false => String::new(),
+    }
 }
 
 /// A project switch drops the cached island and the stale-tick streak.
@@ -526,6 +538,27 @@ mod tests {
     }
 
     #[test]
+    fn the_next_step_reads_the_whole_status_so_an_agent_need_not() {
+        let mut status = json!({"online": true, "wedged": false, "project_match": true, "uefn_running": true, "epic_mcp_online": true, "epic_mcp_editor": "uefn",
+                                "epic_mcp_setup_steps": []});
+        assert_eq!(next_step(&status), "", "all works");
+        status["project_match"] = json!(false);
+        assert!(next_step(&status).starts_with("UEFN has another island open"));
+        status["online"] = json!(false);
+        assert!(next_step(&status).contains("reload_listener once") && next_step(&status).starts_with("unreal__* tools work now"));
+        status["epic_mcp_editor"] = json!("unreal");
+        assert_eq!(next_step(&status), "", "an Unreal project never uses the listener");
+        status["epic_mcp_online"] = json!(false);
+        status["epic_mcp_reason"] = json!("unreachable");
+        status["epic_mcp_setup_steps"] = json!(epic::EPIC_MCP_SETUP_STEPS);
+        assert!(next_step(&status).starts_with("UEFN is open but its MCP does not answer."));
+        status["uefn_running"] = json!(false);
+        assert!(next_step(&status).starts_with("UEFN is closed."));
+        status["wedged"] = json!(true);
+        assert!(next_step(&status).starts_with("The listener is stuck"));
+    }
+
+    #[test]
     fn the_selected_projects_files_say_its_switches_its_mount_and_its_editor() {
         let base = std::env::temp_dir().join(format!("ducky-selected-{}", crate::api::uuid4()));
         let (island, game) = (base.join("Isle"), base.join("Game"));
@@ -537,19 +570,16 @@ mod tests {
             std::fs::write(island.join("Isle.uefnproject"), project.to_string()).unwrap();
             selected_project(&island.to_string_lossy())
         };
-        // Python alone: the note names the missing switch, until Epic's MCP is online without it.
+        // Python alone is an enabled island's normal state: nothing to say about the old Toolsets switch.
         let python_only = write(json!({"pythonExperimental": {"bEnablePythonForProject": true}}));
-        assert!(python_only.python && !python_only.toolsets && !python_only.unreal);
-        assert_eq!((python_only.mount.as_str(), python_only.note.as_str()), ("mount-guid", "Python on without UEFN MCP Toolsets — enable Toolsets for nested unreal__* tools."));
-        assert_eq!((python_only.note_beside(false), python_only.note_beside(true)), (python_only.note.as_str(), ""));
-        let on = [(true, "uefn"), (true, ""), (true, "unreal"), (false, "")].map(|(online, editor)| python_only.toolsets_on(online, editor));
-        assert_eq!(on, [true, true, false, false], "UEFN's MCP online means its toolsets are on");
+        assert!(python_only.python && python_only.note.is_empty() && !python_only.unreal);
+        assert_eq!(python_only.mount, "mount-guid");
         let toolsets_only = write(json!({"toolsets": {"bEnableToolsetsForProject": true}}));
-        assert!(toolsets_only.note_beside(true).contains("enable Python Editor Scripting"), "the listener still needs Python");
+        assert!(!toolsets_only.python && toolsets_only.note.contains("enable Python Editor Scripting"), "the listener needs Python");
         let both = write(json!({"pythonExperimental": {"bEnablePythonForProject": true}, "toolsets": {"bEnableToolsetsForProject": true}}));
-        assert!(both.python && both.toolsets && both.note.is_empty());
+        assert!(both.python && both.note.is_empty());
         let neither = write(json!({}));
-        assert!(!neither.python && !neither.toolsets && neither.note.is_empty());
+        assert!(!neither.python && neither.note.is_empty());
         let unreal = selected_project(&game.to_string_lossy());
         assert!(unreal.unreal && unreal.mount.is_empty() && !unreal.python);
         assert!(!selected_project("  ").unreal);

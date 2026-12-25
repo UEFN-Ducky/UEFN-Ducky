@@ -452,6 +452,7 @@ async def ducky_find_tools(query: str, limit: int = 20, pretty: bool = False, of
 def ducky_get_status(pretty: bool = False) -> str:
     """Panel + listener + Epic UEFN MCP status. Works while UEFN is offline.
 
+    ``next_step``: the one thing to do now (empty: all works). Do it once, never poll.
     ``epic_mcp_online`` is TCP to the nested unreal-mcp URL (default :8000/mcp).
     If false and the task needs editor Verse / entities / devices / PIC, tell the
     user ``epic_mcp_setup_steps`` — do not fall back to pruned Ducky editor tools.
@@ -2500,8 +2501,9 @@ def ducky_create_plan(
     }
     if prog.get("total", 0) == 0:
         out["warning"] = (
-            "plan has 0 steps — pass nodes=[{id, content, children}] as a JSON array "
-            "argument (not inside overview). UI Steps stay empty until nodes are set."
+            "plan has 0 steps, so nothing keeps this job going when your turn ends. "
+            "Add them now: ducky_update_plan(nodes=[{id, content, children}]), a JSON "
+            "array argument (not inside overview)."
         )
     try:
         from backend.tools.panel.ducky_swarm import suggest_swarm

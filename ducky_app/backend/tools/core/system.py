@@ -478,6 +478,7 @@ def workspace_write_file(relative_path: str = "", *, content: str, pretty: bool 
 def reload_listener(pretty: bool = False) -> str:
     """Re-sync listener code from UEFN-Ducky and restart in-editor HTTP server without restarting UEFN.
 
+    Also links an open UEFN again when the listener is offline (call it once).
     Run after updating UEFN-Ducky.exe (start the bridge first so the bundle HTTP server is up).
     """
     result = send_command("reload_listener", timeout=120.0)

@@ -187,6 +187,7 @@ def test_status_answers_offline_without_a_listener(rust, island):
     settings.replace_all({"uefn_project_root": str(island)}, {})
     ours = _said(_call(rust, "ducky_get_status", {}))
     assert ours["online"] is False and ours["plugin_connections"] == []
+    assert ours["next_step"], "an agent hears what to do, not only that it is offline"
 
 
 def test_a_sync_with_no_live_island_asks_for_it(rust):

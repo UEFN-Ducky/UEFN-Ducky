@@ -23,7 +23,8 @@ use crate::store::pyjson::truthy;
 
 /// One delivery at a time: two kicks never hand out the same mail twice.
 static DELIVERING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
-/// Requests whose sender already heard "finished its turn without replying".
+/// Requests whose sender already heard "finished its turn without replying", and plans
+/// whose chat already heard that they have no steps ([`no_steps`]).
 static NOTICED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 /// Solo chats continued in a row: chat → (continues, steps finished at the last one).
 static SOLO: LazyLock<Mutex<HashMap<String, (u32, i64)>>> = LazyLock::new(Default::default);
@@ -36,7 +37,7 @@ static HELD: LazyLock<Mutex<HashMap<String, (String, i64)>>> = LazyLock::new(Def
 /// ponytail: starting over only means a nudge or notice may be said once more.
 const MAP_MAX: usize = 4096;
 
-/// A "finished without replying" notice for `response_id` not yet sent (and now marked).
+/// A notice for `response_id` (or an empty plan) not yet sent (and now marked).
 fn first_notice(response_id: &str) -> bool {
     let mut noticed = NOTICED.lock().unwrap_or_else(|e| e.into_inner());
     if noticed.len() >= MAP_MAX {
@@ -202,13 +203,7 @@ pub async fn on_agent_stopped(api: &Arc<Api>, conv_id: &str, reason: &str) {
 /// with BLOCKED: or WAITING:.
 pub fn solo_step(plan: &Value, reply: &str) -> Option<String> {
     use crate::agent::plans::tree::{flatten, next_open_leaf, nodes_of, s, waiting_on};
-    if matches!(s(&plan["status"]).trim().to_lowercase().as_str(), "paused" | "finished" | "completed" | "archived") {
-        return None;
-    }
-    if flatten(nodes_of(plan)).iter().any(|n| truthy(&n["assignee"])) {
-        return None;
-    }
-    if !crate::agent::turn::keeper::blocked_reason(reply).is_empty() || crate::agent::turn::keeper::waiting_reason(reply).is_some() {
+    if rests(plan, reply) || flatten(nodes_of(plan)).iter().any(|n| truthy(&n["assignee"])) {
         return None;
     }
     let (label, node) = next_open_leaf(plan)?;
@@ -217,6 +212,24 @@ pub fn solo_step(plan: &Value, reply: &str) -> Option<String> {
     }
     Some(format!("{label} {}", s(&node["content"]).trim()))
 }
+
+/// A paused or finished plan, or a reply that ends with BLOCKED: or WAITING:.
+fn rests(plan: &Value, reply: &str) -> bool {
+    use crate::agent::turn::keeper::{blocked_reason, waiting_reason};
+    let status = crate::agent::plans::tree::s(&plan["status"]).trim().to_lowercase();
+    matches!(status.as_str(), "paused" | "finished" | "completed" | "archived") || !blocked_reason(reply).is_empty() || waiting_reason(reply).is_some()
+}
+
+/// An open plan saved without steps: nothing in it could start its chat again, so the job
+/// ended at the first reply (Dec 24 2026: "UEFN is online", and nothing was built).
+pub fn no_steps(plan: &Value, reply: &str) -> bool {
+    plan.is_object() && !rests(plan, reply) && crate::store::pyjson::int(&crate::agent::plans::tree::progress(plan)["total"]) == 0 && crate::agent::plans::tree::nodes_of(plan).is_empty()
+}
+
+/// The one turn a chat whose plan has no steps gets.
+const NO_STEPS: &str = "[Ducky] Your plan has no steps yet, so nothing keeps this job going. If the person's request is not finished, \
+add what is left with ducky_update_plan(nodes=[{id, content, children}]) (a JSON array) and go on with the first step now. \
+If nothing is left to do, say so in one line. You hear this once.";
 
 /// The turn that starts a solo chat again.
 pub fn solo_text(step: &str) -> String {
@@ -243,6 +256,12 @@ async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
     let Some(step) = solo_step(&plan, "") else {
         SOLO.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
         HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+        if no_steps(&plan, &reply) && first_notice(&format!("no-steps:{conv_id}:{}", crate::agent::plans::tree::s(&plan["id"]))) {
+            let budget = crate::agent::teams::runaway::budget(api).await;
+            if crate::agent::teams::runaway::allow(api, &plan, budget).await {
+                start_chat(conv_id, NO_STEPS, "");
+            }
+        }
         return;
     };
     if crate::agent::turn::keeper::waiting_reason(&reply).is_some() {
@@ -322,6 +341,23 @@ mod tests {
         let done = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "completed"}]});
         assert_eq!(solo_step(&done, ""), None);
         assert!(solo_text("2 Fix it").contains("next: 2 Fix it"));
+    }
+
+    #[test]
+    fn a_plan_saved_without_steps_starts_its_chat_once() {
+        let empty = json!({"id": "p-empty", "status": "open", "nodes": []});
+        assert_eq!(solo_step(&empty, "UEFN is online."), None, "no step to name");
+        assert!(no_steps(&empty, "UEFN is online."));
+        assert!(!no_steps(&empty, "BLOCKED: open the island") && !no_steps(&empty, "WAITING: the build"));
+        for status in ["paused", "finished"] {
+            assert!(!no_steps(&json!({"status": status, "nodes": []}), ""), "{status}");
+        }
+        for step in ["pending", "completed", "cancelled"] {
+            assert!(!no_steps(&json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": step}]}), ""), "{step}");
+        }
+        assert!(!no_steps(&Value::Null, ""), "no plan at all");
+        assert!(first_notice("no-steps:c:p-empty") && !first_notice("no-steps:c:p-empty"), "once per plan");
+        assert!(NO_STEPS.contains("ducky_update_plan(nodes="));
     }
 
     #[test]

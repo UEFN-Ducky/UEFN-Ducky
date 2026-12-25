@@ -32,7 +32,7 @@ const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
 pub const EPIC_MCP_SETUP_STEPS: [&str; 4] = [
     "Enable this island in Ducky. That turns on Python and starts Epic MCP.",
-    "Open the project in UEFN (restart once if Epic MCP is still off).",
+    "Open the project in UEFN. Still off: press Start in UEFN's Editor Settings → MCP, or restart UEFN once.",
     "In Settings → MCPs keep only one HTTP server on port 8000 (UEFN MCP (Epic) / unreal-mcp). Disable any duplicate custom entry on the same port.",
     "If port 8000 is taken by something else, set Editor Preferences → Model Context Protocol port, then Settings → MCPs unreal-mcp URL to match.",
 ];
@@ -245,6 +245,31 @@ pub fn decide(expected: &str, uefn: &str, enabled: bool, answer: &mut dyn FnMut(
         // Unreal Editor on another port than its own: the pool moves it, the person restarts it once.
         "epic_mcp_note": if editor == EDITOR_UNREAL && port != UNREAL_EDITOR_MCP_PORT { UNREAL_MOVED_NOTE } else { "" },
     })
+}
+
+/// What an agent does now while UEFN's MCP is off, from a probe's answer (or the status, which
+/// has the same keys): one way out per cause, so nobody polls or repeats the call. "" online.
+pub fn next_step(found: &Value, uefn_open: bool) -> String {
+    if found["epic_mcp_online"] == true {
+        return String::new();
+    }
+    let steps = &found["epic_mcp_setup_steps"];
+    // Unreal Editor's steps and a held port's already name their one way out.
+    if *steps != json!(EPIC_MCP_SETUP_STEPS) {
+        return steps.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    }
+    let step = if found["epic_mcp_reason"] == "disabled" {
+        "UEFN's MCP is switched off in Ducky (Settings → MCPs). Ask the person, then call ducky_mcp_set_plugin(\"unreal-mcp\", true) and \
+         try once more."
+    } else if uefn_open {
+        "UEFN is open but its MCP does not answer. While the island still loads, call ducky_wait_uefn_ready once. Still off: \
+         exec_console_command(command=\"ModelContextProtocol.StartServer\") starts it, or the person presses Start in UEFN's Editor \
+         Settings → MCP. Then check ducky_get_status once; if it is still off, tell the person and go on with work that needs no editor."
+    } else {
+        "UEFN is closed. Go on with everything that needs no editor (files, Verse, plans). For a step that needs it, call \
+         ducky_launch_uefn (it asks the person), then ducky_wait_uefn_ready once."
+    };
+    step.into()
 }
 
 /// `epic_tool_mutating`: false for an Epic call that only reads the editor (`list_toolsets`,
@@ -544,6 +569,26 @@ mod tests {
         assert_eq!((&project["epic_mcp_setup_steps"], &project["epic_mcp_url"]), (&json!(UNREAL_MCP_SETUP_STEPS), &json!(UNREAL_URL)));
         let off = decide(EDITOR_UEFN, UEFN_URL, false, &mut |_| Some(String::new()));
         assert_eq!((&off["epic_mcp_reason"], off["epic_mcp_setup_steps"].as_array().map(Vec::len)), (&json!("disabled"), Some(4)));
+    }
+
+    #[test]
+    fn each_cause_has_its_own_next_step_and_a_working_mcp_has_none() {
+        let mut asked = Vec::new();
+        let up = found(EDITOR_UEFN, &[(UEFN_URL, "UnrealEditorFortnite-Win64-Shipping.exe")], &mut asked);
+        assert_eq!(next_step(&up, true), "");
+        let off = found(EDITOR_UEFN, &[], &mut asked);
+        assert!(next_step(&off, false).starts_with("UEFN is closed.") && next_step(&off, false).contains("ducky_launch_uefn"));
+        assert!(next_step(&off, true).starts_with("UEFN is open but its MCP does not answer.") && next_step(&off, true).contains("StartServer"));
+        let disabled = decide(EDITOR_UEFN, UEFN_URL, false, &mut |_| None);
+        assert!(next_step(&disabled, true).contains("ducky_mcp_set_plugin(\"unreal-mcp\", true)"));
+        let taken = found(EDITOR_UEFN, &[(UEFN_URL, "python.exe")], &mut asked);
+        assert!(next_step(&taken, true).starts_with("Port 8000 is used by python.exe"));
+        assert_eq!(next_step(&found(EDITOR_UNREAL, &[], &mut asked), false), UNREAL_MCP_SETUP_STEPS.join(" "));
+        // Every tool a step names is one an agent can call.
+        let editor_tools = crate::tools::uefn_tools();
+        for tool in ["ducky_mcp_set_plugin", "ducky_wait_uefn_ready", "exec_console_command", "ducky_get_status", "ducky_launch_uefn", "reload_listener", "ducky_restart_uefn"] {
+            assert!(crate::tools::listing(tool).is_some() || editor_tools.contains_key(tool), "{tool} is not a tool");
+        }
     }
 
     #[test]

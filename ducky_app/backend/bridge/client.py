@@ -203,8 +203,8 @@ def _listener_headers(**extra: str) -> dict[str, str]:
 def _offline_error(port: int) -> ConnectionError:
     """The short answer for a refused connection: UEFN is closed or has no island open."""
     return ConnectionError(
-        f"UEFN isn't open with an island (listener offline on port {port}). Do NOT retry until "
-        "it is: skip this step and keep going with the rest. Verse file edits, "
+        f"UEFN isn't linked to Ducky (listener offline on port {port}): it is closed, has no island open, or lost the link. "
+        "If UEFN is open, call reload_listener once. Otherwise do NOT retry: skip this step and keep going with the rest. Verse file edits, "
         "workspace_list_verse_errors, digests, ducky_* and blender_* work without it."
     )
 

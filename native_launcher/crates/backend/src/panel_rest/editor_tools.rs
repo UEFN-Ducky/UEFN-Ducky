@@ -265,6 +265,7 @@ async fn get_status(_args: &Value, _who: &Value) -> Out {
     let root = selected(&settings_of(&api).await);
     // The plugins' rows as the header has them (`ducky_panel.py` attached them too).
     let mut result = status::with_plugin_rows(status::fetch(&root, &epic_url()).await);
+    result["next_step"] = status::next_step(&result).into();
     let updates = island_watch::for_agents(&api).await;
     if truthy(&updates) {
         result["island_updates"] = updates;

@@ -55,9 +55,8 @@ pub fn read(project_root: &str) -> Value {
         "Restart UEFN once if the Ducky listener stays offline after an update. Ducky :4200 and UEFN MCP :8000 are meant to run together."
     } else if toolsets {
         "UEFN MCP Toolsets on without Python — enable Python Editor Scripting for the Ducky listener."
-    } else if py {
-        "Python on without UEFN MCP Toolsets — enable Toolsets for nested unreal__* tools."
     } else {
+        // Python alone is the normal state: UEFN's MCP runs without the old Toolsets switch.
         ""
     };
     json!({

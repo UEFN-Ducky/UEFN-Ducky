@@ -539,7 +539,7 @@ async fn ducky_create_plan(args: Value, who: Value) -> Value {
     let plan = Value::Object(plan);
     let mut out = whole_plan_reply(&plan, arg_bool(&args, "full"));
     if out["progress"]["total"].as_i64().unwrap_or(0) == 0 {
-        out["warning"] = json!("plan has 0 steps — pass nodes=[{id, content, children}] as a JSON array argument (not inside overview). UI Steps stay empty until nodes are set.");
+        out["warning"] = json!("plan has 0 steps, so nothing keeps this job going when your turn ends. Add them now: ducky_update_plan(nodes=[{id, content, children}]), a JSON array argument (not inside overview).");
     }
     if let Some(suggestion) = crate::agent::teams::swarm_create::suggest_swarm(&plan) {
         out["swarm_suggestion"] = suggestion;

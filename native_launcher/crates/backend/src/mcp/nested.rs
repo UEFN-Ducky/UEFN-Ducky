@@ -209,6 +209,16 @@ fn repeat_line(times: u32) -> String {
     format!("This exact call has failed {times} times. Change the arguments, or look for a popup with uefn_popups.")
 }
 
+/// [`Repeat`]'s error for a call the editor never answered, whatever was asked.
+const UNANSWERED: &str = "unanswered";
+
+fn silent_line(times: u32) -> String {
+    format!(
+        "STOP: UEFN's MCP has not answered {times} calls in a row, and another call will not change that. Do ducky_get_status's \
+         next_step once, go on with work that needs no editor, or tell the person."
+    )
+}
+
 tokio::task_local! {
     /// The chat whose tool call this is, for [`Repeat`]: unset, every caller shares one record.
     static CHAT: String;
@@ -292,6 +302,16 @@ impl NestedPool {
     fn noted(&self, chat: &str, call: &str, error: &str, said: String) -> String {
         match self.failed_again(chat, call, error) {
             times if times >= REPEAT_WARN_AT => format!("{said}\n{}", repeat_line(times)),
+            _ => said,
+        }
+    }
+
+    /// `said` for a call the editor never answered (closed, off, or silent), plus [`silent_line`]
+    /// from the third in a row in `chat`: any tool and arguments count, any answer starts over.
+    /// The hammer guard leaves `unreal__*` to this pool, so without it nothing ended the retries.
+    pub fn unanswered(&self, chat: &str, said: String) -> String {
+        match self.failed_again(chat, "", UNANSWERED) {
+            times if times >= REPEAT_WARN_AT => format!("{said}\n{}", silent_line(times)),
             _ => said,
         }
     }
@@ -425,6 +445,9 @@ impl NestedPool {
         // What the agent asked, as it asked it: the same text again is the same call.
         let (chat, asked_call) = (current_chat(), format!("{tool} {arguments}"));
         let session = self.session(server, url).await.map_err(|detail| {
+            if epic {
+                return self.unanswered(&chat, format!("Nested MCP '{server}' session unavailable for tool '{tool}': {detail}. Nothing ran."));
+            }
             format!(
                 "Nested MCP '{server}' session unavailable for tool '{tool}': {detail}. The server may answer TCP but have a \
                  dead MCP session — use the Ducky fallback tool for this step; {TOGGLE_HINT}"
@@ -496,6 +519,7 @@ impl NestedPool {
                     why["message"] = format!("{} {steps} steps finished.", words(&why)).into();
                     why["steps_finished"] = steps.into();
                 }
+                why["message"] = self.unanswered(&chat, words(&why)).into();
                 let fields: Vec<(&str, Value)> = why.as_object().into_iter().flatten().map(|(key, value)| (key.as_str(), value.clone())).collect();
                 Err(py_dumps(&fields))
             }
@@ -505,10 +529,11 @@ impl NestedPool {
                  the Ducky fallback tool for this step; {TOGGLE_HINT}",
                 limit.unwrap_or(TOOL_TIMEOUT_S)
             )),
-            Err(Failure::Rpc(_)) | Err(Failure::Broken(_)) => {
+            Err(failure @ (Failure::Rpc(_) | Failure::Broken(_))) => {
                 // It may have run: the session is retired, the call never replayed.
                 self.forget(server);
-                Err(format!("Nested MCP '{server}' tool '{tool}' connection failed; execution may have occurred. Check the result before retrying."))
+                let said = format!("Nested MCP '{server}' tool '{tool}' connection failed; execution may have occurred. Check the result before retrying.");
+                Err(if epic && matches!(failure, Failure::Broken(_)) { self.unanswered(&chat, said) } else { said })
             }
             Ok(mut result) => {
                 let mut text = content_text(&result["content"]);
@@ -745,6 +770,27 @@ mod tests {
         assert_eq!(said(&pool), "failed: boom", "a success forgets it");
         assert_eq!(pool.failed_again("c", "call_tool {}", "boom"), 2);
         assert_eq!(pool.failed_again("c", "call_tool {}", "other"), 1, "another error starts over");
+    }
+
+    #[tokio::test]
+    async fn a_closed_uefn_says_stop_on_the_third_call_whatever_was_asked() {
+        // A bound port nobody listens on: every connect is refused, as with UEFN closed.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", taken.local_addr().unwrap());
+        drop(taken);
+        let pool = NestedPool::new();
+        let ask = |tool: &'static str, chat: &'static str| {
+            let (pool, url) = (&pool, url.clone());
+            async move { as_chat(chat.to_string(), pool.call_tool(EPIC_MCP_SERVER_ID, &url, tool, &json!({}), true, Some(5.0))).await.unwrap_err() }
+        };
+        let first = ask("list_toolsets", "chat-a").await;
+        assert!(first.contains("session unavailable for tool 'list_toolsets'") && first.ends_with("Nothing ran."), "{first}");
+        assert!(!first.contains(TOGGLE_HINT), "a closed editor is no reason to switch its MCP off");
+        assert!(!ask("describe_toolsets", "chat-a").await.contains("STOP"));
+        assert!(ask("call_tool", "chat-a").await.ends_with(&silent_line(3)), "another tool each time is still the same closed UEFN");
+        assert!(!ask("call_tool", "chat-b").await.contains("STOP"), "each chat counts its own");
+        pool.answered("chat-a");
+        assert!(!ask("call_tool", "chat-a").await.contains("STOP"), "an answer starts the count over");
     }
 
     #[test]

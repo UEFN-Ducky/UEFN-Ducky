@@ -80,6 +80,10 @@ static LISTED: LazyLock<Mutex<HashMap<String, Vec<Value>>>> = LazyLock::new(Mute
 /// The nested servers whose last listing failed (until one answers again).
 static FAILED: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
 
+/// Epic's tools in the catalog.
+const EPIC_PREFIX: &str = "unreal__";
+const NOT_LISTED_YET: &str = "UEFN's MCP answers but has not listed its tools yet: call this once more.";
+
 /// Where a catalog tool runs.
 #[derive(Clone)]
 enum Home {
@@ -321,9 +325,10 @@ fn runs_nested(tools: &Tools, name: &str) -> bool {
 }
 
 /// Whether `name` is a nested server's tool (`{prefix}__{tool}`): `tools/list` shows them,
-/// but the tool server a direct call passes to never knew them.
+/// but the tool server a direct call passes to never knew them. Epic's always are: while its
+/// MCP is off [`call_with`] says why, where the tool server only knew "Unknown tool".
 pub async fn is_nested_tool(name: &str) -> bool {
-    runs_nested(&gather().await, name)
+    name.starts_with(EPIC_PREFIX) || runs_nested(&gather().await, name)
 }
 
 /// Whether `name` is a kept UEFN listener command that no tool covers: `tools/list` shows it,
@@ -736,6 +741,20 @@ pub(super) async fn plugin_call(tool: String, args: Value, who: Value) -> Value 
     }
 }
 
+/// What an agent does now that UEFN's MCP did not answer; "" while it is online.
+async fn uefn_next_step() -> String {
+    let found = super::epic::probe(None, super::epic::PROBE_CACHE_S).await;
+    super::epic::next_step(&found, crate::bridge::island_host::uefn_running().await)
+}
+
+/// The answer to an `unreal__*` call while none of Epic's tools were ever listed (UEFN closed
+/// since Ducky started, or its MCP switched off): "No tool has that name" sent agents looking
+/// for another name.
+fn epic_not_listed(tool: &str, chat: &str, next: &str) -> Value {
+    let error = nested::pool().unanswered(chat, format!("{tool} did not run: UEFN's MCP is not connected."));
+    json!({"ok": false, "tool": tool, "error": error, "hint": if next.is_empty() { NOT_LISTED_YET } else { next }, "fail": "offline"})
+}
+
 async fn nested_call(server: String, url: String, tool: String, args: Value) -> Value {
     // Epic's MCP: where its editor is now and whether that is UEFN. A port held by the other
     // editor or another program answers with the steps, and nothing is sent there.
@@ -749,6 +768,8 @@ async fn nested_call(server: String, url: String, tool: String, args: Value) -> 
     };
     match nested::pool().call_tool(&server, &url, &tool, &args, uefn, None).await {
         Ok(out) => text(out),
+        // No answer from the editor (its own answers are JSON): why, and what to do instead.
+        Err(why) if server == EPIC_MCP_SERVER_ID && !why.starts_with('{') => failed(format!("{why}\n{}", uefn_next_step().await).trim_end()),
         Err(why) => failed(&why),
     }
 }
@@ -866,6 +887,10 @@ async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) ->
     }
     if EXCLUDED_TOOLS.contains(&tool_name.as_str()) {
         return error(CALL, excluded(&tool_name));
+    }
+    if tool_name.starts_with(EPIC_PREFIX) && !tools.homes.keys().any(|name| name.starts_with(EPIC_PREFIX)) {
+        let chat = who["conv_id"].as_str().unwrap_or_default().trim();
+        return text(tool_json(&epic_not_listed(&tool_name, chat, &uefn_next_step().await), pretty));
     }
     let ran = if tools.homes.contains_key(&tool_name) { tool_name.clone() } else { resolve_invented_tool_name(&tool_name, &catalog).unwrap_or_else(|| tool_name.clone()) };
     // A guessed name that ran as the tool it meant: say so, or the model guesses again.
@@ -1066,6 +1091,20 @@ mod tests {
         let said: Value = serde_json::from_str(&nested::content_text(&out["content"])).unwrap();
         assert_eq!((said["error"].as_str(), said["fail"].as_str()), (Some("Unknown tool: zzqx_vortle"), Some("not_found")));
         assert!(SENT.lock().unwrap().iter().all(|s| s[1] != "zzqx_vortle"), "nothing was sent to UEFN");
+    }
+
+    #[tokio::test]
+    async fn an_epic_tool_while_uefn_is_closed_says_so_and_what_to_do_not_that_no_tool_has_that_name() {
+        let who = json!({"conv_id": format!("closed-{}", crate::api::uuid4())});
+        let mut said = Vec::new();
+        for name in ["unreal__list_toolsets", "unreal__call_tool", "unreal__call_tool"] {
+            let out = call_with(with_kept_commands(), json!({"name": name, "arguments": {}}), who.clone(), stand_in).await;
+            said.push(serde_json::from_str::<Value>(&nested::content_text(&out["content"])).unwrap());
+        }
+        assert_eq!((&said[0]["fail"], &said[0]["error"]), (&json!("offline"), &json!("unreal__list_toolsets did not run: UEFN's MCP is not connected.")));
+        assert!(!pystr(&said[0]["hint"]).is_empty() && !said[0].to_string().contains("No tool has that name"));
+        assert!(!pystr(&said[1]["error"]).contains("STOP") && pystr(&said[2]["error"]).contains("STOP: UEFN's MCP has not answered 3 calls in a row"), "{said:?}");
+        assert_eq!(epic_not_listed("unreal__x", "", "")["hint"], NOT_LISTED_YET, "it is up: one more call");
     }
 
     #[test]

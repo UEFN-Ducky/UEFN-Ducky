@@ -189,8 +189,8 @@ fn timed_out(command: &str, timeout: f64, hint: &str) -> BridgeError {
 
 pub fn offline_error(port: u16) -> BridgeError {
     BridgeError::Offline(format!(
-        "UEFN isn't open with an island (listener offline on port {port}). Do NOT retry until it is: skip this \
-         step and keep going with the rest. Verse file edits, workspace_list_verse_errors, digests, ducky_* and \
+        "UEFN isn't linked to Ducky (listener offline on port {port}): it is closed, has no island open, or lost the link. \
+         If UEFN is open, call reload_listener once. Otherwise do NOT retry: skip this step and keep going with the rest. Verse file edits, workspace_list_verse_errors, digests, ducky_* and \
          blender_* work without it."
     ))
 }

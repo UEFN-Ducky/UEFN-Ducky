@@ -157,7 +157,7 @@ def test_the_program_on_epics_port_decides_what_the_status_says(both, epic_port,
     py, rs = fetch(str(island))
     assert rs == py and rs["epic_mcp_online"] is True and rs["epic_mcp_editor"] == "uefn" and rs["epic_mcp_setup_steps"] == []
     assert rs["status_text"].endswith(" · UEFN MCP online") and rs["selected_project_mount"] == "isle-mount"
-    assert rs["uefn_mcp_toolsets"] is True  # the island's file has no Toolsets switch
+    assert not [key for key in rs if "toolsets" in key]  # an old switch agents took for "MCP is off"
     # Unreal Editor on UEFN's port: an island's work is not sent there, and the steps say why.
     epic_port.listen("UnrealEditor.exe")
     py, rs = fetch(str(island))

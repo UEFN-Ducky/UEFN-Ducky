@@ -55,3 +55,11 @@ def test_read_beta_toolsets_only(tmp_path: Path) -> None:
     assert beta["uefn_mcp_toolsets"] is True
     assert beta["python_and_toolsets"] is False
     assert beta["listener_init_race"] is False
+
+
+def test_python_alone_is_normal_and_has_no_advice(tmp_path: Path) -> None:
+    (tmp_path / "demo.uefnproject").write_text(
+        json.dumps({"dataSets": {"experimental": {"pythonExperimental": {"bEnablePythonForProject": True}}}}), encoding="utf-8"
+    )
+    beta = read_uefn_beta_access(tmp_path)
+    assert beta["python_editor_scripting"] is True and beta["agent_note"] == ""
