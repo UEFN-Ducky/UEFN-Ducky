@@ -102,5 +102,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit (same pin as scripts/check_security.py)
         run: cargo install cargo-audit --version 0.22.2 --locked
-      - name: Audit native_launcher/Cargo.lock
-        run: cargo audit --file native_launcher/Cargo.lock
+      # Prints how many warnings there are, which of them ship, and any new one.
+      - name: cargo audit (same check and lists as the release)
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts")
+          import check_security as c
+          msg, ok = c._cargo_audit(c.RELEASE)
+          print(msg)
+          sys.exit(0 if ok else 1)
+          PY

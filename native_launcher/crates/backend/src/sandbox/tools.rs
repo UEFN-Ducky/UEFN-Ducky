@@ -30,6 +30,7 @@ use super::inventory::{self, Inventory};
 use super::vm::{cluster, kube_play, stacks};
 use super::operations::Operations;
 use super::policy::refusal;
+use super::terms::{self, Terms};
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
 use crate::terminals::tools::early_return_hint;
@@ -72,6 +73,19 @@ pub fn tools() -> HashMap<&'static str, Run> {
         sandbox_k8s_load,
         sandbox_k8s_stop,
         sandbox_os,
+        sandbox_copy_in,
+        sandbox_publish,
+        sandbox_debug,
+        sandbox_image_search,
+        sandbox_image_report,
+        sandbox_stack_watch,
+        sandbox_revisions,
+        sandbox_models,
+        sandbox_stack_job,
+        sandbox_k8s_port,
+        sandbox_template,
+        sandbox_connections,
+        sandbox_image_save,
     });
     all
 }
@@ -91,20 +105,9 @@ fn feature_of(name: &str) -> Option<super::vm::Later> {
 /// Whether agents are offered `name` now: not while its feature is left out of this version
 /// (`vm::not_in_this_version`, the same switch that refuses its call). A tool not offered stays
 /// in [`tools`] and in the contract, so a call from an old prompt still answers the sentence.
-/// Every tool is offered today: only the box OS is left out, and `sandbox_os` stays.
+/// Every tool is offered today.
 pub fn offered(name: &str) -> bool {
     feature_of(name).and_then(super::vm::not_in_this_version).is_none()
-}
-
-/// `sandbox_os` as agents read it while a Linux OS is not in this version.
-pub const SANDBOX_OS_NOW: &str = "Read the operating system this chat's sandbox runs as, or switch it back to this PC. \
-Choosing a Linux OS is not in this version of Ducky: run a command in an image instead (sandbox_run with image). \
-No argument: the current OS. os='pc': back to this PC's own OS, for a sandbox an earlier version set to Linux. \
-Refuses any other os, and setting it in Ask and Plan mode.";
-
-/// A tool's description for this version when it differs from the contract's; `None`: the contract's.
-pub fn description_now(name: &str) -> Option<&'static str> {
-    (name == "sandbox_os" && super::vm::not_in_this_version(super::vm::Later::BoxOs).is_some()).then_some(SANDBOX_OS_NOW)
 }
 
 fn own_tools() -> HashMap<&'static str, Run> {
@@ -232,6 +235,23 @@ pub async fn ask_to_run(api: &Arc<Api>, conv: &str, what: &str, detail: &str) ->
     answer
 }
 
+/// The person's yes to a publisher's terms, before a download that needs one: the sentence and
+/// its link on a card only they can answer. "Allow everything" and the chat's other rules never
+/// stand in for it. True: this card was answered with yes. False: agreed already, nothing was
+/// asked. Err: why not. One card at a time, so two agents never ask the same thing twice.
+pub async fn ask_terms(api: &Arc<Api>, conv: &str, terms: &'static Terms, what: &str) -> Result<bool, String> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    if terms.agreed().await {
+        return Ok(false);
+    }
+    let out = ask(api, conv, terms.card(what), "Sandbox").await;
+    if !terms::said_yes(&out) {
+        return Err(if out.get("error").is_some_and(truthy) { pystr(&out["error"]) } else { terms.why() });
+    }
+    terms.agree().await.map(|()| true)
+}
+
 /// `_approved`: '' when the person allowed it, else why not.
 async fn approved(who: &Value, what: &str, detail: &str) -> String {
     let conv = chat(who);
@@ -277,6 +297,35 @@ fn reply(args: &Value, out: &Value) -> Value {
     text(tool_json(out, arg_bool(args, "pretty")))
 }
 
+/// `out` with the chat's own stacks and containers named as its tools take them: `shop/web`, not
+/// the compose project's `ducky-1a2b3c4d-shop/web`, and `mail`, not `ducky-<chat>-mail-1` (both
+/// are taken).
+fn own_names(chat: &str, out: Value) -> Value {
+    own_names_with(chat, out, &|container| super::containers::plain_name(chat, container))
+}
+
+/// [`own_names`]; `given` is the name a container's saved record has.
+fn own_names_with(chat: &str, out: Value, given: &dyn Fn(&str) -> Option<String>) -> Value {
+    fn walk(value: &mut Value, front: &str, given: &dyn Fn(&str) -> Option<String>) {
+        match value {
+            Value::String(text) if text.contains(front) => *text = text.replace(front, ""),
+            // A container's name alone, or first in a sentence about it.
+            Value::String(text) if text.starts_with("ducky-") => {
+                let end = text.find([':', ' ']).unwrap_or(text.len());
+                if let Some(name) = given(&text[..end]) {
+                    text.replace_range(..end, &name);
+                }
+            }
+            Value::Array(all) => all.iter_mut().for_each(|v| walk(v, front, given)),
+            Value::Object(all) => all.values_mut().for_each(|v| walk(v, front, given)),
+            _ => {}
+        }
+    }
+    let mut out = out;
+    walk(&mut out, &stacks::project_name(chat, ""), given);
+    out
+}
+
 fn refused(args: &Value, why: String) -> Value {
     reply(args, &json!({"ok": false, "error": why}))
 }
@@ -300,7 +349,8 @@ fn joined(program: &str, rest: &[Value]) -> String {
 }
 
 async fn sandbox_open(args: Value, who: Value) -> Value {
-    let out = forward(&who, "open", json!({})).await;
+    // The project says which template a new sandbox starts from (`templates::for_open`).
+    let out = forward(&who, "open", json!({"project": who["project_root"].as_str().unwrap_or_default()})).await;
     reply(&args, &super::launchers::answer_with_open_ports(&chat(&who), out).await)
 }
 
@@ -341,9 +391,23 @@ async fn sandbox_worktree(args: Value, who: Value) -> Value {
 
 async fn sandbox_setup(args: Value, who: Value) -> Value {
     let runtime = arg_str(&args, "runtime");
-    let why = approved(&who, &format!("Set up portable {runtime}"), "Downloaded once into Ducky's tools folder; nothing changes on the PC.").await;
-    if !why.is_empty() {
-        return refused(&args, why);
+    let what = format!("Set up portable {runtime}");
+    let conv = chat(&who);
+    // The card with a publisher's terms names the download too, so its yes is the yes to both.
+    let mut asked = false;
+    if let (false, Some(api)) = (conv.is_empty(), crate::bridge::island_host::app()) {
+        if let Some(terms) = super::setup_terms(&conv, &runtime).await {
+            asked = match ask_terms(api, &conv, terms, &what).await {
+                Ok(asked) => asked,
+                Err(why) => return refused(&args, why),
+            };
+        }
+    }
+    if !asked {
+        let why = approved(&who, &what, "Downloaded once into Ducky's tools folder; nothing changes on the PC.").await;
+        if !why.is_empty() {
+            return refused(&args, why);
+        }
     }
     reply(&args, &forward(&who, "setup", json!({"runtime": runtime})).await)
 }
@@ -445,6 +509,32 @@ async fn sandbox_clear(args: Value, who: Value) -> Value {
     reply(&args, &forward(&who, "clear", json!({})).await)
 }
 
+/// `chat`'s clusters, a stopped one too, for every clear and a chat's delete
+/// (`teardown::chat`): what went, and why one stayed. Their claims are checked while the
+/// sandbox folder is still there.
+pub(crate) async fn clear_chat_clusters(chat: &str) -> (Vec<Value>, Vec<Value>) {
+    let sandbox = super::paths::sandbox_dir(chat, false).unwrap_or_default();
+    clear_clusters(chat, cluster::list(), |owner| stop_cluster(owner, sandbox.clone())).await
+}
+
+/// Removes each of `clusters` that is `chat`'s, running or stopped: what went, and why one
+/// stayed (it holds claims: a person deletes those first).
+async fn clear_clusters<F>(chat: &str, clusters: Vec<(String, super::vm::OwnerKey, bool)>, remove: impl Fn(super::vm::OwnerKey) -> F) -> (Vec<Value>, Vec<Value>)
+where
+    F: std::future::Future<Output = Value>,
+{
+    let (mut removed, mut kept) = (Vec::new(), Vec::new());
+    for (name, owner, _) in clusters.into_iter().filter(|(_, owner, _)| !chat.is_empty() && owner.chat == chat) {
+        let out = remove(owner).await;
+        if out["ok"] == true {
+            removed.push(json!(format!("cluster {name}")));
+        } else {
+            kept.push(json!(format!("cluster {name}: {}", out["error"].as_str().unwrap_or("it could not be removed"))));
+        }
+    }
+    (removed, kept)
+}
+
 // The reads take scope from `who` only: a `conv_id` in the arguments is never looked at.
 async fn sandbox_inventory(args: Value, who: Value) -> Value {
     let (kind, cursor) = (arg_str(&args, "kind"), arg_str(&args, "cursor"));
@@ -539,6 +629,9 @@ async fn sandbox_container_create(args: Value, who: Value) -> Value {
 
 async fn sandbox_service_action(args: Value, who: Value) -> Value {
     let (asked, action, revision) = (arg_str(&args, "name"), arg_str(&args, "action"), arg_str(&args, "revision"));
+    if crate::mcp::catalog::CONTAINER_ACTIONS.contains(&action.trim()) {
+        return container_action(args, who, asked.trim(), action.trim()).await;
+    }
     fresh(&["service"]).await;
     let row = my_container(&who, &asked);
     if let Some(out) = part_action(&args, &who, row.as_ref(), &action).await {
@@ -547,6 +640,32 @@ async fn sandbox_service_action(args: Value, who: Value) -> Value {
     let name = row.map_or(asked, |row| row.name);
     let now = agent_reads::now_ms();
     acted(&args, &who, |ops, feed, me| agent_actions::plan_service_action(ops, feed, me, agent_actions::previews(), &name, &action, &revision, now)).await
+}
+
+/// Pause, resume, kill and rename: done at once by `container_life::agent` (no job), which finds
+/// the container, or for the first three the whole stack, among this chat's own.
+async fn container_action(args: Value, who: Value, name: &str, action: &str) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let (to, signal) = (arg_str(&args, "to").trim().to_string(), arg_str(&args, "signal").trim().to_string());
+    if name.is_empty() || (action == "rename" && to.is_empty()) {
+        return reply(&args, &agent_reads::failed("name is required, and for rename also to: the new name.", "bad_request"));
+    }
+    let detail = match action {
+        "pause" => "It keeps its memory and answers nothing until it is resumed.".to_string(),
+        "kill" => format!("Signal {}: a program that ends this way can't save first.", if signal.is_empty() { "KILL" } else { &signal }),
+        "rename" => format!("To {to}"),
+        _ => "It goes on where it was paused.".to_string(),
+    };
+    let why = approved(&who, &format!("{}{} {name}", action[..1].to_uppercase(), &action[1..]), &detail).await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let out = super::container_life::agent(json!({"name": name, "action": action, "to": to, "signal": signal}), who).await;
+    noted(&me.chat, name, super::events::Kind::Lifecycle, action, &out);
+    reply(&args, &out)
 }
 
 /// Start, stop, restart or recover of a stack's service or a Kubernetes-file pod's container:
@@ -658,7 +777,7 @@ mod live_stats {
 
     use super::super::vm::{cluster, kind, pod_stats};
     use super::super::{stats, stats_tool, watchdog};
-    use super::{agent_reads, no_chat, reply, scoped_feed};
+    use super::{agent_reads, no_chat, own_names, reply, scoped_feed};
 
     /// This chat's watched rows as the meter's targets: its apps, handed-off pids, terminal
     /// commands, containers, stacks and clusters. Another chat's rows never reach the meter;
@@ -742,7 +861,7 @@ mod live_stats {
             rows.extend(super::super::inventory::watched());
             let targets = my_targets(rows, &me.chat);
             let mut wait = stats_tool::real_wait;
-            stats_answer(stats::meter(), &stats::Live, feed.as_ref(), &me, &targets, &asked, &pods, &mut wait)
+            own_names(&me.chat, stats_answer(stats::meter(), &stats::Live, feed.as_ref(), &me, &targets, &asked, &pods, &mut wait))
         })
         .await;
         let out = out.unwrap_or_else(|_| agent_reads::failed("Measuring stopped unexpectedly.", "internal"));
@@ -865,21 +984,38 @@ mod live_stats {
     }
 }
 
+/// The refusal when a cap this call sets takes its row's project over the budget the person gave
+/// that project; `force` never helps there. None: a read, or it fits (`refuses` answers).
+fn over_project_budget(chat: &str, args: &Value, refuses: impl FnOnce(&str, &str, u64, f64) -> Option<Value>) -> Option<Value> {
+    let cap = |key: &str| args.get(key).and_then(Value::as_f64).filter(|n| *n > 0.0).unwrap_or(0.0);
+    let (memory_mb, cpus) = (cap("memory_mb"), cap("cpus"));
+    // A spoofed `conv_id` is refused by the tool itself.
+    if (memory_mb == 0.0 && cpus == 0.0) || args.get("conv_id").is_some() {
+        return None;
+    }
+    refuses(chat, arg_str(args, "name").trim(), memory_mb as u64, cpus)
+}
+
 /// `sandbox_limits(name, memory_mb, cpus, force)`: reads and changes caps, so an action (never
 /// in Ask or Plan). The chat's own production host ([`super::resource_control::limits_host`]),
 /// the budgets and caps level now; a `conv_id` argument is `untrusted_caller`. Blocks.
 async fn sandbox_limits(args: Value, who: Value) -> Value {
     use super::resource_control as rc;
     let Some(me) = agent_reads::caller(&who) else { return reply(&args, &no_chat()) };
-    let asked = args.clone();
+    let mut asked = args.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let out = super::vm::limits::sandbox_limits(&rc::limits_host(&me.chat), rc::budgets(), rc::caps_level(), &asked);
+        // `shop/web`, as the other tools name a stack's service.
+        if let Some(row) = asked["name"].as_str().filter(|name| !name.is_empty()).map(|name| rc::row_named(&me.chat, name)) {
+            asked["name"] = json!(row);
+        }
+        let out = over_project_budget(&me.chat, &asked, rc::project_refuses)
+            .unwrap_or_else(|| super::vm::limits::sandbox_limits(&rc::limits_host(&me.chat), rc::budgets(), rc::caps_level(), &asked));
         // A read leaves no line; a change (or one refused) does.
         if ["memory_mb", "cpus"].iter().any(|cap| asked.get(*cap).is_some_and(|v| !v.is_null())) {
             noted(&me.chat, &arg_str(&asked, "name"), super::events::Kind::Limit, "limits", &out);
             crate::api::usage_events::sandbox_limits_set("row", "agent", &out);
         }
-        out
+        own_names(&me.chat, out)
     })
     .await;
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("Changing caps stopped unexpectedly.", "internal")))
@@ -942,7 +1078,43 @@ fn failed_job_is_not_ok(mut answer: Value) -> Value {
     answer
 }
 
-/// `sandbox_image_build(context, tag, dockerfile, timeout_s, no_cache)`: builds inside Ducky's
+const SECRET_NAMES_ONLY: &str = "secrets takes the names of secrets saved on the Sandbox tab's Builds page, like [\"npm\"], never a value.";
+
+/// The build arguments that name something saved: a value or a login in one is refused before
+/// the card, and never repeated in the answer (it would land in the chat a second time).
+fn build_names_ok(args: &Value) -> Result<(), String> {
+    let here = |key: &str| args.get(key).filter(|v| !v.is_null());
+    let name_ok = |v: &Value| v.as_str().is_some_and(|s| (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
+    if here("secrets").is_some_and(|v| !v.as_array().is_some_and(|names| names.iter().all(name_ok))) {
+        return Err(SECRET_NAMES_ONLY.into());
+    }
+    if here("ssh").is_some_and(|v| !v.is_boolean()) {
+        return Err("ssh is true or false: the key itself is saved on the Sandbox tab's Builds page.".into());
+    }
+    if here("cache_repo").is_some_and(|v| !v.as_str().is_some_and(|repo| !repo.contains(['@', ' ']) && !repo.contains("://"))) {
+        return Err("cache_repo is a registry repository like ghcr.io/me/cache, with no login in it.".into());
+    }
+    if here("platforms").is_some_and(|v| !v.as_array().is_some_and(|all| all.iter().all(Value::is_string))) {
+        return Err("platforms is a list like [\"linux/amd64\", \"linux/arm64\"].".into());
+    }
+    Ok(())
+}
+
+/// The Allow card's detail for a build: its tag, and the saved secrets and key it may read.
+fn build_detail(args: &Value, tag: &str) -> String {
+    let secrets = list(args, "secrets").iter().map(pystr).collect::<Vec<_>>().join(", ");
+    let mut detail = format!("tag {tag}");
+    if !secrets.is_empty() {
+        detail.push_str(&format!("\nReads the saved secrets: {secrets}"));
+    }
+    if arg_bool(args, "ssh") {
+        detail.push_str("\nUses the saved SSH key");
+    }
+    detail
+}
+
+/// `sandbox_image_build(context, tag, dockerfile, timeout_s, no_cache, secrets, ssh, cache_repo,
+/// platforms)`: builds inside Ducky's
 /// VM, recorded in the chat's build history (`builds::image_build`). The context is checked
 /// (`builds::parse`) before the card; links out of the sandbox are refused inside the build.
 async fn sandbox_image_build(args: Value, who: Value) -> Value {
@@ -950,6 +1122,9 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
         Ok(me) => me,
         Err(no) => return reply(&args, &no),
     };
+    if let Err(why) = build_names_ok(&args) {
+        return refused(&args, why);
+    }
     let sandbox = match super::paths::sandbox_dir(&me.chat, false) {
         Ok(dir) => dir,
         Err(why) => return refused(&args, why),
@@ -961,7 +1136,7 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
     if super::vm::production().is_none() {
         return reply(&args, &disconnected());
     }
-    let why = approved(&who, &builds::allow_card(&arg_str(&args, "context")), &format!("tag {}", req.tag)).await;
+    let why = approved(&who, &builds::allow_card(&arg_str(&args, "context")), &build_detail(&args, &req.tag)).await;
     if !why.is_empty() {
         return refused(&args, why);
     }
@@ -1002,6 +1177,12 @@ fn with_cluster_image(mut out: Value) -> Value {
     out
 }
 
+/// Why a Kubernetes file may not start under the project's network rule (its pods would not
+/// pass the project's gate). Taking one down is always allowed and never asks for the rule.
+fn kube_network_refusal(apply: bool, project: &str, network: impl FnOnce() -> super::net_rules::BuildNetwork) -> Option<String> {
+    apply.then(network).and_then(|network| super::vm::kind::network_refusal(&network, project, None))
+}
+
 /// `sandbox_kube_apply(file)` / `sandbox_kube_delete(file)` (`kube_play::TOOLS`): the file is
 /// checked by kube_play (inside the sandbox, `check_kube`) on the chat's own network.
 async fn kube(args: Value, who: Value, apply: bool) -> Value {
@@ -1019,6 +1200,13 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
     if super::vm::production().is_none() {
         return reply(&args, &disconnected());
     }
+    // Before the card: nobody is asked to allow what the rule refuses. Reading the rule may
+    // start the project's gate, so it runs off the async threads.
+    let (chat, project) = (me.chat.clone(), me.project.clone());
+    let ruled = tokio::task::spawn_blocking(move || kube_network_refusal(apply, &project, || super::net_rules::for_build(&chat, &project))).await;
+    if let Some(why) = ruled.unwrap_or_else(|_| Some("The project's network rule could not be read; nothing ran.".into())) {
+        return refused(&args, why);
+    }
     let file = arg_str(&args, "file");
     let what = if apply { format!("Run the Kubernetes file {file}") } else { format!("Stop what the Kubernetes file {file} started") };
     let why = approved(&who, &what, &file).await;
@@ -1028,9 +1216,17 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
     let (chat, played) = (me.chat.clone(), file.clone());
     let out = tokio::task::spawn_blocking(move || {
         let engine = super::vm::production().ok_or_else(|| builds::NO_VM.to_string())?;
+        // Again: the person may have set a rule while the card waited.
+        if let Some(why) = kube_network_refusal(apply, &me.project, || super::net_rules::for_build(&me.chat, &me.project)) {
+            return Err(why);
+        }
         let (owner, runtime) = (agent_actions::owner(&me), kube_play::runtime_dir());
         let done = if apply {
-            kube_play::sandbox_kube_apply(&*engine, &owner, &sandbox, &runtime, &file, &kube_play::port_answers)
+            // The look into the store asks the engine's own Podman: awake first, as for a run.
+            engine.wake().map_err(|error| error.to_string())?;
+            let images = StackImages { owner: owner.clone(), chat: me.chat.clone() };
+            let ready = |image: &str| images.ready(image).map(Some);
+            kube_play::sandbox_kube_apply(&*engine, &owner, &sandbox, &runtime, &file, &ready, &kube_play::port_answers)
         } else {
             kube_play::sandbox_kube_delete(&*engine, &owner, &sandbox, &runtime, &file)
         };
@@ -1068,9 +1264,19 @@ struct StackImages {
 }
 
 impl StackImages {
+    /// `image` in the VM's store by the rules of a single run, listed as this chat's; its full name.
+    fn ready(&self, image: &str) -> Result<String, String> {
+        use super::vm::run_image::{image_ok, ready_image, RULES};
+        image_ok(image)?;
+        let full = super::containers::run_name(&self.owner, image, &builds::history(&self.chat))?;
+        ready_image(super::registry::shared(), &RULES, &self.owner, &self.owner.sandbox, &full, builds::BASE_PULL_TIMEOUT).map_err(|why| format!("{image} can't be used: {why}"))?;
+        super::inventory::image_ran_by(&full, &self.chat);
+        Ok(full)
+    }
+
     /// Each image as a run names it, resolved; `pull` pulls the ones not there. The missing ones.
     fn each(&self, images: &[String], pull: bool) -> Result<Vec<String>, String> {
-        use super::vm::run_image::{image_ok, unresolved_message, Resolver};
+        use super::vm::run_image::{image_ok, unresolved_message, Resolver, RULES};
         if let Some(engine) = super::vm::production() {
             engine.wake().map_err(|error| error.to_string())?;
         }
@@ -1079,21 +1285,25 @@ impl StackImages {
         for image in images {
             image_ok(image)?;
             let full = super::containers::run_name(&self.owner, image, &hist)?;
-            let resolved = resolver.resolve(&self.owner, &full).map_err(|why| unresolved_message(image, &why))?;
-            if !resolved.cached {
-                if pull {
-                    resolver.pull(&self.owner, &full, &resolved, builds::BASE_PULL_TIMEOUT).map_err(|why| unresolved_message(image, &why))?;
+            // The project's rules, as for a run: allowed images, and a registry it may reach.
+            let there = resolver.in_store(&self.owner, &full);
+            if pull {
+                self.ready(image)?;
+            } else {
+                (RULES.listed)(&self.chat, &full)?;
+                let registry = super::registry::Reference::parse(&full);
+                if !there && !registry.is_local() {
+                    (RULES.may_reach)(&self.chat, &self.owner.sandbox, &registry.registry)?;
                 }
+                let resolved = resolver.resolve(&self.owner, &full).map_err(|why| unresolved_message(image, &why))?;
+                (RULES.allowed)(&self.chat, &full, &resolved.id)?;
+            }
+            if !there {
                 missing.push(image.clone());
             }
         }
         Ok(missing)
     }
-}
-
-/// `owner`'s [`StackImages`]: the Compose page's service jobs pull through them too.
-pub(crate) fn stack_images(owner: &super::vm::OwnerKey) -> impl stacks::Images {
-    StackImages { owner: owner.clone(), chat: owner.chat.clone() }
 }
 
 impl stacks::Images for StackImages {
@@ -1248,8 +1458,13 @@ enum Handed {
 /// every retry started a new one and the stack never came up. Any other key (or none) runs
 /// as asked.
 fn capped_stack_call(chat: &str, key: &str, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+    capped_call(chat, key, cap, || agent_reads::failed(STACK_STILL_RUNNING, "busy"), |_| true, work)
+}
+
+/// [`capped_stack_call`] for any work of `chat` (its own name for it): `still` is what a caller
+/// hears past the cap, and `keep` says which answers wait for the next call.
+fn capped_call(chat: &str, key: &str, cap: std::time::Duration, still: impl Fn() -> Value, keep: fn(&Value) -> bool, work: impl FnOnce() -> Value + Send + 'static) -> Value {
     use std::sync::{Arc, Mutex};
-    let still = || agent_reads::failed(STACK_STILL_RUNNING, "busy");
     let key = key.trim().to_string();
     let held = {
         let mut busy = STACKS_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1273,7 +1488,7 @@ fn capped_stack_call(chat: &str, key: &str, cap: std::time::Duration, work: impl
             let answer = work();
             let mut state = theirs.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*state, Handed::GaveUp) {
-                if !key.is_empty() {
+                if !key.is_empty() && keep(&answer) {
                     STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(Ended { chat: owner, key, at: std::time::Instant::now(), answer: answer.clone() });
                 }
             } else {
@@ -1453,7 +1668,21 @@ fn has_cluster(owner: &super::vm::OwnerKey) -> bool {
     cluster::list().iter().any(|(n, o, _)| *n == name && o == owner) || cluster::MACHINE.kubeconfig(&name).is_file()
 }
 
-/// `sandbox_k8s_start()`: a `cluster-start` job through `project_services::submit` (the tab's
+/// The version and nodes a start asks for, as `cluster_options::agent` takes them; `None`: neither.
+fn cluster_choice(args: &Value) -> Option<Value> {
+    let (version, nodes) = (arg_str(args, "version").trim().to_string(), args.get("nodes").and_then(Value::as_i64).unwrap_or(0));
+    let mut set = json!({"action": "set"});
+    if !version.is_empty() {
+        set["version"] = json!(version);
+    }
+    if nodes != 0 {
+        set["nodes"] = json!(nodes);
+    }
+    (set.as_object().map_or(0, serde_json::Map::len) > 1).then_some(set)
+}
+
+/// `sandbox_k8s_start(version="", nodes=0)`: the choice is saved first (one that would make an
+/// existing cluster again is the person's, so it is refused), then a `cluster-start` job through `project_services::submit` (the tab's
 /// path); a PC that can't run clusters answers `cluster::refusal`'s sentence unchanged.
 async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
     let (_, owner) = match cluster_owner(&args, &who) {
@@ -1463,35 +1692,115 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
     if let Some(no) = later(&args, super::vm::Later::Cluster) {
         return no;
     }
-    let why = approved(&who, "Start this sandbox's Kubernetes cluster", &cluster::cluster_name(&owner)).await;
+    let choice = cluster_choice(&args);
+    let mut detail = cluster::cluster_name(&owner);
+    if let Some(set) = &choice {
+        let said = |key: &str, word: &str| set.get(key).map(|v| format!("\n{word}: {}", pystr(v))).unwrap_or_default();
+        detail.push_str(&format!("{}{}", said("version", "Kubernetes"), said("nodes", "Nodes")));
+    }
+    let why = approved(&who, "Start this sandbox's Kubernetes cluster", &detail).await;
     if !why.is_empty() {
         return refused(&args, why);
     }
-    reply(&args, &start_cluster_job(owner).await)
+    if let Some(set) = choice {
+        let out = super::cluster_options::agent(set, who.clone()).await;
+        if out["ok"] != true {
+            return reply(&args, &out);
+        }
+    }
+    reply(&args, &start_cluster_job(owner, CLUSTER_START_CAP).await)
 }
 
-/// `owner`'s `cluster-start` job through `project_services::submit`.
-async fn start_cluster_job(owner: super::vm::OwnerKey) -> Value {
-    use super::project_services::{self as ps, Change, Input, Verb};
+/// How long `sandbox_k8s_start` holds its call. A first start makes the clusters' own VM and
+/// downloads Kubernetes: 289 s on a Windows PC, over 20 minutes on a Linux one, where the caller
+/// heard nothing until its own limit cut it off.
+const CLUSTER_START_CAP: Duration = Duration::from_secs(90);
+/// The same for the Clusters page, whose calls end after 30 s.
+const CLUSTER_PAGE_CAP: Duration = Duration::from_secs(20);
+/// The longest a cluster start waits for Ducky's Linux VM to be set up for the first time.
+const CLUSTER_VM_WAIT: Duration = Duration::from_secs(45 * 60);
+
+/// `owner`'s `cluster-start` job, answered within `cap`: past it the start goes on by itself and
+/// the answer names its job ([`cluster_on_its_way`]). A call meanwhile hears the same and starts
+/// no second one; one that failed after its caller left is the next call's answer.
+async fn start_cluster_job(owner: super::vm::OwnerKey, cap: Duration) -> Value {
+    use super::project_services as ps;
+    let runtime = tokio::runtime::Handle::try_current().ok();
     let out = tokio::task::spawn_blocking(move || {
-        let resource = cluster::cluster_name(&owner);
-        let seen = ps::checks().generation(&owner, &resource)?;
-        let change = Change {
-            request: crate::api::uuid4(),
-            owner,
-            resource,
-            seen,
-            verb: Verb::ClusterStart,
-            args: Vec::new(),
-            input: Input::None,
-            grant: None,
-            last_good: None,
-            temps: Vec::new(),
-        };
-        ps::submit(ps::operations(), ps::checks(), change)
+        let (name, chat) = (cluster::cluster_name(&owner), owner.chat.clone());
+        let still = || with_vm_step(cluster_on_its_way(&ps::operations().list(&chat), &name), cluster::vm_step());
+        capped_call(&format!("cluster {name}"), "start", cap, still, |answer| answer["ok"] != true, move || {
+            // Its own thread: what the job tells and counts needs the app's runtime.
+            let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+            failed_job_is_not_ok(finished(Ok(start_cluster_now(owner))))
+        })
     })
     .await;
-    failed_job_is_not_ok(finished(out))
+    out.unwrap_or_else(|_| agent_reads::failed("The cluster's start stopped unexpectedly.", "internal"))
+}
+
+/// The last thing the start of the clusters' own VM said (`cluster::vm_step`), so 22 silent
+/// minutes (Linux, Dec 24 2026) name what they are spent on.
+fn with_vm_step(mut answer: Value, step: Option<String>) -> Value {
+    if let Some(step) = step {
+        answer["note"] = json!(format!("{} The cluster's VM last said: {}.", answer["note"].as_str().unwrap_or_default(), step.trim_end_matches('.')));
+        answer["vm_step"] = json!(step);
+    }
+    answer
+}
+
+/// What a caller hears while the cluster `name` is still coming up: the job to follow, or that
+/// the VM it needs is made first.
+fn cluster_on_its_way(jobs: &[super::operations::Job], name: &str) -> Value {
+    use super::operations::JobState;
+    let live = jobs.iter().rev().find(|job| job.resource == name && job.key.0.starts_with("cluster-start/") && matches!(job.state, JobState::Queued | JobState::Running));
+    match live {
+        Some(job) => json!({
+            "ok": true, "state": "starting", "job": super::project_services::job_json(job, None), "fallback": null,
+            "note": format!("The cluster is still starting and goes on by itself. The first start makes a Linux VM of its own and downloads Kubernetes, which can take many minutes. sandbox_job_status(id={}) follows it; sandbox_k8s works once it has succeeded.", job.id),
+        }),
+        None => json!({
+            "ok": true, "state": "setting_up",
+            "note": "Ducky's Linux VM is being set up first, which takes a few minutes; the cluster starts by itself after it. Call sandbox_k8s_start again in a few minutes: it answers how far it is.",
+        }),
+    }
+}
+
+/// Waits until `wake` finds Ducky's VM up: a first set-up says "try again" for minutes, and a job
+/// that took that for its answer failed while the set-up went on. Any other refusal ends it.
+#[allow(clippy::disallowed_methods)] // sleeps on the start's own thread
+fn once_the_vm_is_up(limit: Duration, pause: Duration, mut wake: impl FnMut() -> super::vm::VmResult<()>) -> Result<(), String> {
+    use super::vm::{engine::TRY_AGAIN, VmError};
+    let began = std::time::Instant::now();
+    loop {
+        match wake() {
+            Err(VmError::Refused { fix, .. }) if fix == TRY_AGAIN && began.elapsed() < limit => std::thread::sleep(pause),
+            done => return done.map_err(|why| why.to_string()),
+        }
+    }
+}
+
+/// The start itself, through `project_services::submit`. Blocks until the cluster runs.
+fn start_cluster_now(owner: super::vm::OwnerKey) -> Result<Value, String> {
+    use super::project_services::{self as ps, Change, Input, Verb};
+    // Before the VM: a PC that can't run a cluster sets nothing up for one.
+    ps::checks().cluster()?;
+    once_the_vm_is_up(CLUSTER_VM_WAIT, Duration::from_secs(5), || super::vm::vm().wake())?;
+    let resource = cluster::cluster_name(&owner);
+    let seen = ps::checks().generation(&owner, &resource)?;
+    let change = Change {
+        request: crate::api::uuid4(),
+        owner,
+        resource,
+        seen,
+        verb: Verb::ClusterStart,
+        args: Vec::new(),
+        input: Input::None,
+        grant: None,
+        last_good: None,
+        temps: Vec::new(),
+    };
+    ps::submit(ps::operations(), ps::checks(), change)
 }
 
 /// The calls that need this chat's cluster to exist: no card for one that isn't there.
@@ -1535,16 +1844,29 @@ async fn sandbox_k8s_load(args: Value, who: Value) -> Value {
     }
 }
 
-/// `sandbox_k8s_stop()`: deletes this chat's disposable cluster, never while it keeps data
-/// (named volumes counted through `containers::with_live`; unknown keeps the cluster).
+/// `sandbox_k8s_stop(remove=false)`: stops this chat's cluster and keeps its work
+/// (`cluster::halt_cluster`); `remove` deletes it, never while it holds claims.
 async fn sandbox_k8s_stop(args: Value, who: Value) -> Value {
-    match on_my_cluster(&args, &who, "Delete this sandbox's test cluster").await {
-        Ok((owner, sandbox)) => reply(&args, &stop_cluster(owner, sandbox).await),
+    let remove = arg_bool(&args, "remove");
+    match on_my_cluster(&args, &who, stop_card(remove)).await {
+        Ok((owner, sandbox)) if remove => reply(&args, &stop_cluster(owner, sandbox).await),
+        Ok((owner, _)) => reply(&args, &cluster::MACHINE.halt_cluster(&owner).await),
         Err(no) => reply(&args, &no),
     }
 }
 
-/// Deletes `owner`'s cluster unless it keeps data (`cluster::stop_cluster`).
+/// The Allow card's words: a delete never looks like a stop.
+fn stop_card(remove: bool) -> &'static str {
+    if remove {
+        "Delete this sandbox's test cluster and everything in it"
+    } else {
+        "Stop this sandbox's test cluster (its work is kept)"
+    }
+}
+
+/// Deletes `owner`'s cluster unless it holds claims (`cluster::stop_cluster`). Kept named
+/// volumes live outside it and don't block that: they are only counted for the answer
+/// (`containers::with_live`; a count that can't be read keeps the cluster).
 async fn stop_cluster(owner: super::vm::OwnerKey, sandbox: std::path::PathBuf) -> Value {
     let (chat, project) = (owner.chat.clone(), owner.sandbox.clone());
     let retained = tokio::task::spawn_blocking(move || super::containers::with_live(&chat, &project, &sandbox, |live| live.volumes.list(&chat).len()))
@@ -1581,7 +1903,7 @@ pub(crate) async fn tab_kube_action(chat: &str, action: &str, page: &Value) -> V
         if let Some(why) = super::vm::refusal_here(super::vm::Later::Cluster) {
             return json!({"ok": false, "error": why});
         }
-        return start_cluster_job(owner).await;
+        return start_cluster_job(owner, CLUSTER_PAGE_CAP).await;
     }
     let (owner, sandbox) = match own_cluster(&json!({}), &who) {
         Ok(it) => it,
@@ -1597,9 +1919,8 @@ pub(crate) async fn tab_kube_action(chat: &str, action: &str, page: &Value) -> V
         return with_lines(cluster::MACHINE.run_argv(&owner, argv).await);
     }
     let line = match action {
-        // ponytail: Stop and Remove both delete the disposable cluster, as sandbox_k8s_stop does; a
-        // stop that keeps the node needs its own cluster.rs call.
-        "cluster_stop" | "cluster_remove" => return stop_cluster(owner, sandbox).await,
+        "cluster_stop" => return cluster::MACHINE.halt_cluster(&owner).await,
+        "cluster_remove" => return stop_cluster(owner, sandbox).await,
         "image_load" => return cluster::MACHINE.load_image(&owner, &text("image")).await,
         // A person deletes a PersistentVolumeClaim's kept data here; the agent's kubectl may not.
         "claim_delete" => {
@@ -1710,12 +2031,7 @@ async fn sandbox_os(args: Value, who: Value) -> Value {
     let Some(os) = args.get("os").filter(|v| !v.is_null()) else {
         let chat = me.chat.clone();
         let now = tokio::task::spawn_blocking(move || super::walls::level::chosen_os(&chat)).await.unwrap_or_default();
-        let mut out = json!({"ok": true, "os": now, "choices": os_choices()});
-        if let Some(why) = super::vm::not_in_this_version(super::vm::Later::BoxOs) {
-            // A choice an earlier build saved is said with its way back.
-            out["note"] = json!(if now.is_empty() { why } else { super::vm::SAVED_BOX_OS });
-        }
-        return reply(&args, &out);
+        return reply(&args, &json!({"ok": true, "os": now, "choices": os_choices()}));
     };
     let asked = os.as_str().unwrap_or("?").trim();
     // A Linux box (any id but this PC's): refused before the card and before its name is
@@ -1745,6 +2061,318 @@ async fn sandbox_os(args: Value, who: Value) -> Value {
         Err(_) => agent_reads::failed("Saving the OS stopped unexpectedly.", "internal"),
     };
     reply(&args, &out)
+}
+
+// ── one container of this chat: copy a file in, open a port, debug ──────────────────────────
+
+/// A change on the container `args.name` names, made by its feature's `agent`: the caller first,
+/// then that it is this chat's own (another chat's reads as missing, before any card), then what
+/// `check` refuses, then the Allow card. The feature gets the container's own name.
+async fn container_tool<F, W>(args: Value, who: Value, action: &str, check: String, card: (String, String), run: F) -> Value
+where
+    F: FnOnce(Value, Value) -> W,
+    W: std::future::Future<Output = Value>,
+{
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    fresh(&["service"]).await;
+    let asked = arg_str(&args, "name");
+    let Some(row) = my_container(&who, &asked) else {
+        return reply(&args, &agent_reads::failed(&format!("No container {asked:?} in this chat's sandbox."), "not_found"));
+    };
+    if !check.is_empty() {
+        return refused(&args, check);
+    }
+    let why = approved(&who, &card.0, &card.1).await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let mut fields = args.clone();
+    fields["name"] = json!(row.name);
+    let out = run(fields, who).await;
+    noted(&me.chat, &row.name, super::events::Kind::Lifecycle, action, &out);
+    reply(&args, &out)
+}
+
+/// '' when `path` (from the sandbox folder) is inside `chat`'s sandbox, else why not.
+fn outside_sandbox(chat: &str, path: &str) -> String {
+    match super::paths::sandbox_dir(chat, false) {
+        Ok(dir) if !path.trim().is_empty() && super::paths::is_sandbox_path(&dir.join(path.trim()), chat) => String::new(),
+        Ok(_) => format!("The path '{path}' is outside this chat's sandbox."),
+        Err(why) => why,
+    }
+}
+
+/// `sandbox_copy_in(name, path, target, replace=false)`: one file from the chat's sandbox into its
+/// container; one already there is written over only with `replace`, which the card says.
+async fn sandbox_copy_in(args: Value, who: Value) -> Value {
+    let (name, path, target) = (arg_str(&args, "name"), arg_str(&args, "path"), arg_str(&args, "target"));
+    let over = if arg_bool(&args, "replace") { ", over the file that is there" } else { "" };
+    let card = (format!("Copy {path} into {name}"), format!("To {target}{over}"));
+    container_tool(args, who.clone(), "copy in", outside_sandbox(&chat(&who), &path), card, super::copy_in::agent).await
+}
+
+/// `sandbox_publish(name, port)`: a running service's port on this PC's loopback, never further.
+async fn sandbox_publish(args: Value, who: Value) -> Value {
+    let port = args.get("port").and_then(Value::as_u64).unwrap_or(0);
+    let check = if (1..=65_535).contains(&port) { String::new() } else { "port must be a number from 1 to 65535.".into() };
+    let card = (format!("Open port {port} of {} on this PC", arg_str(&args, "name")), "On 127.0.0.1 only: no other device can reach it.".into());
+    container_tool(args, who, "publish", check, card, super::publish::agent).await
+}
+
+/// `sandbox_debug(name, command)`: a command from a debug shell beside the container. The
+/// commands `sandbox_run` never runs are refused here too.
+async fn sandbox_debug(args: Value, who: Value) -> Value {
+    let (name, command) = (arg_str(&args, "name"), arg_str(&args, "command"));
+    let check = if command.trim().is_empty() { "command is required.".to_string() } else { refusal(&command).to_string() };
+    container_tool(args, who, "debug", check, (format!("Debug {name}"), command), super::debug_shell::agent).await
+}
+
+// ── looking at an image before it runs: reads, no card ────────────────────────────────────
+
+/// `sandbox_image_search(query)`: Docker Hub's images for the words.
+async fn sandbox_image_search(args: Value, who: Value) -> Value {
+    if let Err(no) = changer(&args, &who) {
+        return reply(&args, &no);
+    }
+    if arg_str(&args, "query").trim().is_empty() {
+        return reply(&args, &agent_reads::failed("query is required: a word or an image name.", "bad_request"));
+    }
+    reply(&args, &super::hub_search::agent(args.clone(), who).await)
+}
+
+/// `sandbox_image_report(image, kind)`: the feature behind `kind` answers, cut to the tool's cap.
+async fn sandbox_image_report(args: Value, who: Value) -> Value {
+    use crate::mcp::catalog::{sandbox_tool, IMAGE_REPORT_KINDS};
+    if let Err(no) = changer(&args, &who) {
+        return reply(&args, &no);
+    }
+    if arg_str(&args, "image").trim().is_empty() {
+        return reply(&args, &agent_reads::failed("image is required, like alpine:3.20.", "bad_request"));
+    }
+    let asked = args.clone();
+    let out = match arg_str(&args, "kind").trim() {
+        "vulnerabilities" => super::scan::agent(asked, who).await,
+        "sbom" => super::sbom::agent(asked, who).await,
+        "signature" => super::signatures::agent(asked, who).await,
+        "base" => super::base_update::agent(asked, who).await,
+        other => agent_reads::failed(&format!("Unknown kind {other:?}; use one of {}.", IMAGE_REPORT_KINDS.join(", ")), "bad_request"),
+    };
+    let cap = sandbox_tool("sandbox_image_report").map_or(12_000, |tool| tool.max_output_chars);
+    reply(&args, &cut_report(out, cap))
+}
+
+/// A report of at most `cap` characters: its longest list keeps its first rows (the features put
+/// the worst first), `total` says how many there are and `left_out` how many are not shown.
+// ponytail: only a list is cut; a report that is one long text goes out whole (none is today).
+fn cut_report(mut out: Value, cap: usize) -> Value {
+    let size = |v: &Value| v.to_string().chars().count();
+    if size(&out) <= cap {
+        return out;
+    }
+    let longest = out.as_object().and_then(|fields| fields.iter().filter(|(_, v)| v.is_array()).max_by_key(|(_, v)| size(v)).map(|(key, _)| key.clone()));
+    let Some(key) = longest else { return out };
+    let rows = out[&key].as_array().cloned().unwrap_or_default();
+    // A feature that cut its own list already said how many it left out.
+    let total = out["total"].as_u64().unwrap_or(0).max(rows.len() as u64 + out["left_out"].as_u64().unwrap_or(0));
+    out[&key] = json!([]);
+    out["total"] = json!(total);
+    out["left_out"] = json!(total);
+    let mut room = cap.saturating_sub(size(&out));
+    let mut kept = Vec::new();
+    for row in rows {
+        let needs = size(&row) + 1; // its comma
+        if needs > room {
+            break;
+        }
+        room -= needs;
+        kept.push(row);
+    }
+    out["left_out"] = json!(total - kept.len() as u64);
+    out[&key] = json!(kept);
+    out
+}
+
+// ── a stack's watch, a service's revisions, local AI models ──────────────────────────────
+
+/// `sandbox_stack_watch(name, on=true)`: turning a watch on asks (it syncs, restarts and rebuilds
+/// on its own from then on); turning it off never does. The feature checks whose stack it is.
+async fn sandbox_stack_watch(args: Value, who: Value) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let name = arg_str(&args, "name").trim().to_string();
+    let Some(on) = given(&args, "on", json!(true)).as_bool().filter(|_| !name.is_empty()) else {
+        return reply(&args, &agent_reads::failed("name is a stack of this chat, and on is true or false.", "bad_request"));
+    };
+    if on {
+        let why = approved(&who, &format!("Watch the stack {name}"), "Changed files are synced into its services, which restart or rebuild on their own.").await;
+        if !why.is_empty() {
+            return refused(&args, why);
+        }
+    }
+    let out = super::compose_watch::agent(json!({"name": name, "on": on}), who).await;
+    noted(&me.chat, &name, super::events::Kind::Lifecycle, if on { "watch" } else { "watch off" }, &out);
+    reply(&args, &out)
+}
+
+/// `sandbox_revisions(service, cursor)`: a service's saved revisions, newest first. A read, no card.
+async fn sandbox_revisions(args: Value, who: Value) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let asked = arg_str(&args, "service").trim().to_string();
+    if asked.is_empty() {
+        return reply(&args, &agent_reads::failed("service is required, like shop/api.", "bad_request"));
+    }
+    // Revisions are kept per stack: `shop/api` is the stack `shop`'s, of those the ones with `api`.
+    let project = asked.split_once('/').map_or("", |(stack, _)| stack);
+    let out = super::services::agent(json!({"project": project, "cursor": arg_str(&args, "cursor")}), who).await;
+    // A later page may be empty; a stack from before its starts were kept has none.
+    let name = asked.clone();
+    let up = tokio::task::spawn_blocking(move || stacks::production().is_ok_and(|all| all.mine(&me.chat).iter().any(|stack| is_of(stack, &name)))).await.unwrap_or(false);
+    let known = up || !arg_str(&args, "cursor").trim().is_empty();
+    reply(&args, &revisions_of(out, &asked, known))
+}
+
+/// `asked` (`stack/service`, a service's bare name, or a stack) is in `stack`.
+fn is_of(stack: &stacks::Stack, asked: &str) -> bool {
+    let named = |name: &str| stack.name == name || stack.project == name;
+    let has = |service: &str| stack.services.iter().any(|s| s == service);
+    asked.split_once('/').map_or_else(|| named(asked) || has(asked), |(name, service)| named(name) && has(service))
+}
+
+/// The rows of `asked` alone: `stack/service`, a service's bare name, or a stack. None at all and
+/// not `known` as something that is up: there is no such service.
+fn revisions_of(mut out: Value, asked: &str, known: bool) -> Value {
+    let service = asked.split_once('/').map_or(asked, |(_, service)| service);
+    if let Some(rows) = out.get_mut("items").and_then(Value::as_array_mut) {
+        rows.retain(|row| row["project"] == asked || row["row_project"] == asked || row["services"].as_array().is_some_and(|all| all.iter().any(|s| s == service)));
+        if rows.is_empty() && !known && out["next_cursor"].is_null() {
+            return agent_reads::failed(&format!("This chat has no stack or service '{asked}'. Name it like shop/api."), "not_found");
+        }
+    }
+    out
+}
+
+/// What `sandbox_models` does; all but `list` name a model.
+const MODEL_ACTIONS: [&str; 4] = ["list", "download", "start", "stop"];
+
+/// `sandbox_models(action, model)`: only a download asks, of a model or of NVIDIA's libraries, and
+/// `models::agent` shows that card itself, with the file's size and license or NVIDIA's terms.
+async fn sandbox_models(args: Value, who: Value) -> Value {
+    if let Err(no) = changer(&args, &who) {
+        return reply(&args, &no);
+    }
+    let (action, model) = (arg_str(&args, "action").trim().to_string(), arg_str(&args, "model").trim().to_string());
+    if !MODEL_ACTIONS.contains(&action.as_str()) {
+        return reply(&args, &agent_reads::failed(&format!("Unknown action {action:?}; use one of {}.", MODEL_ACTIONS.join(", ")), "bad_request"));
+    }
+    if action != "list" && model.is_empty() {
+        return reply(&args, &agent_reads::failed(&format!("model is required to {action} one; action='list' names them."), "bad_request"));
+    }
+    reply(&args, &super::models::agent(json!({"action": action, "model": model}), who).await)
+}
+
+// ── a job in a stack, a cluster's port, templates, connections, a saved container ──────────
+
+/// `sandbox_stack_job(stack, service, command, start_needed, job, cancel)`: a one-off job beside
+/// the stack asks; with `job` (the id its answer gave) its result, or its end with `cancel`.
+async fn sandbox_stack_job(args: Value, who: Value) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let text = |key: &str| arg_str(&args, key).trim().to_string();
+    let (stack, service, command, job) = (text("stack"), text("service"), text("command"), text("job"));
+    if stack.is_empty() || (job.is_empty() && service.is_empty()) {
+        return reply(&args, &agent_reads::failed("stack and service are required; to follow a job: stack and job.", "bad_request"));
+    }
+    if !job.is_empty() {
+        let action = if arg_bool(&args, "cancel") { "cancel" } else { "result" };
+        return reply(&args, &super::stack_jobs::agent(json!({"action": action, "project": stack, "job": job}), who).await);
+    }
+    let why = checked(&who, &format!("Run a job in {stack}/{service}"), &command).await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let asked = json!({"action": "run", "project": stack, "service": service, "command": command, "start_needed": arg_bool(&args, "start_needed")});
+    let out = super::stack_jobs::agent(asked, who).await;
+    noted(&me.chat, &format!("{stack}/{service}"), super::events::Kind::Lifecycle, "job", &out);
+    reply(&args, &out)
+}
+
+/// `web`, `shop/web` or a whole `namespace/Kind/name`, as `cluster_options` names a port.
+fn port_target(service: &str, port: u64) -> String {
+    match service.split('/').count() {
+        1 => format!("default/Service/{service}:{port}"),
+        2 => format!("{}:{port}", service.replacen('/', "/Service/", 1)),
+        _ => format!("{service}:{port}"),
+    }
+}
+
+/// `sandbox_k8s_port(service, port, close=false)`: a port of the chat's own cluster on this PC's
+/// loopback. Opening asks; closing never does.
+async fn sandbox_k8s_port(args: Value, who: Value) -> Value {
+    let (service, port) = (arg_str(&args, "service").trim().to_string(), args.get("port").and_then(Value::as_u64).unwrap_or(0));
+    let close = arg_bool(&args, "close");
+    let mine = if close || service.is_empty() || !(1..=65_535).contains(&port) {
+        own_cluster(&args, &who)
+    } else {
+        on_my_cluster(&args, &who, &format!("Open port {port} of the cluster's {service} on this PC")).await
+    };
+    if let Err(no) = mine {
+        return reply(&args, &no);
+    }
+    if service.is_empty() || !(1..=65_535).contains(&port) {
+        return reply(&args, &agent_reads::failed("service is required, and port from 1 to 65535.", "bad_request"));
+    }
+    let asked = json!({"action": if close { "close" } else { "open" }, "target": port_target(&service, port)});
+    reply(&args, &super::cluster_options::agent(asked, who).await)
+}
+
+/// `sandbox_template(name="")`: without a name the templates (no card); with one this chat's
+/// sandbox starts from it. Saving, sharing and deleting them is the person's.
+async fn sandbox_template(args: Value, who: Value) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let name = arg_str(&args, "name").trim().to_string();
+    if name.is_empty() {
+        return reply(&args, &super::templates::agent(json!({"action": "list"}), who).await);
+    }
+    let why = approved(&who, &format!("Start this sandbox from the template {name}"), "Its files and tools are put into this chat's sandbox.").await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let out = super::templates::agent(json!({"action": "use", "name": name}), who).await;
+    noted(&me.chat, &name, super::events::Kind::Lifecycle, "template", &out);
+    reply(&args, &out)
+}
+
+/// `sandbox_connections(cursor="")`: where this chat's sandbox connected to. A read, no card.
+async fn sandbox_connections(args: Value, who: Value) -> Value {
+    if let Err(no) = changer(&args, &who) {
+        return reply(&args, &no);
+    }
+    reply(&args, &super::net_log::agent(json!({"cursor": arg_str(&args, "cursor")}), who).await)
+}
+
+/// `sandbox_image_save(name, tag)`: a container of this chat as an image of its own.
+async fn sandbox_image_save(args: Value, who: Value) -> Value {
+    let (name, tag) = (arg_str(&args, "name"), arg_str(&args, "tag").trim().to_string());
+    let check = if tag.is_empty() { "tag is required, like shop/api:fixed.".to_string() } else { String::new() };
+    let card = (format!("Save {name} as the image {tag}"), "Every file in it is saved, a key typed into one too. Its volumes are not part of it.".to_string());
+    let save = |mut fields: Value, who: Value| {
+        fields["action"] = json!("save_image");
+        super::container_life::agent(fields, who)
+    };
+    container_tool(args, who, "save as image", check, card, save).await
 }
 
 /// `sandbox_stack_logs(name, service="", lines=200)`: a read, no card.
@@ -1815,7 +2443,7 @@ mod tests {
 
     #[tokio::test]
     async fn stacks_kube_files_and_the_cluster_reach_their_handlers_on_every_os() {
-        use crate::sandbox::vm::{self, NO_BOX_OS};
+        use crate::sandbox::vm;
         // Each of the nine is gated by its feature, and the gate lets it through to its handler
         // on every OS: Linux runs its containers in Ducky's Lima VM like the Mac.
         for name in CONTAINER_TOOLS {
@@ -1824,13 +2452,10 @@ mod tests {
             assert!(gate.is_none(), "{name}: refused before its handler: {gate:?}");
             assert_eq!(vm::not_in_this_version(what), None, "{name} is in this version");
         }
-        // The OS choice: a Linux box is refused whatever its name, before the card; none is offered.
-        let chat = json!({"conv_id": A_CHAT});
-        for os in ["ubuntu", "debian", "windows95"] {
-            let answer = said(super::sandbox_os(json!({"os": os}), chat.clone()).await);
-            assert_eq!((&answer["ok"], &answer["error"]), (&json!(false), &json!(NO_BOX_OS)), "{os}");
-        }
-        assert!(super::os_choices().is_empty());
+        // The OS choice is offered, and a known one reaches the Allow card (no window in tests).
+        let answer = said(super::sandbox_os(json!({"os": "ubuntu"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!((&answer["ok"], &answer["error"]), (&json!(false), &json!(super::NO_CARD)), "{answer}");
+        assert!(super::os_choices().iter().any(|os| os["id"] == "ubuntu"));
         assert_eq!(super::os_choice("pc").unwrap().0, "", "back to this PC stays");
         // In each gated entry point the gate comes right after the caller check (a spoofed
         // conv_id stays `untrusted_caller`) and before a folder, the card and any job.
@@ -1843,15 +2468,13 @@ mod tests {
                 assert!(gate < text.find(after).unwrap_or(usize::MAX), "{head}: the gate comes before {after}");
             }
         }
-        // What is still left out: the box OS alone, naming what to use instead.
+        // Nothing is left out of this version.
         let left: Vec<&str> = vm::ALL_LATER.into_iter().filter_map(vm::not_in_this_version).collect();
-        assert_eq!(left, [NO_BOX_OS]);
-        assert!(NO_BOX_OS.ends_with("Run a command in an image instead: sandbox_run with image."));
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
     fn agents_are_offered_the_stack_kube_and_cluster_tools_again() {
-        use crate::sandbox::vm::{self, Later};
         // Each is a real tool (a typo here would pass unnoticed), in the table and the contract,
         // and offered: its feature is in this version.
         for name in CONTAINER_TOOLS {
@@ -1875,16 +2498,14 @@ mod tests {
             let row = rows.iter().find(|row| row["name"] == name).unwrap();
             assert_eq!(row["description"], crate::tools::CONTRACT[name]["description"], "{name}");
             assert_eq!(row["inputSchema"], crate::tools::CONTRACT[name]["input"], "{name}");
-            assert!(super::description_now(name).is_none(), "{name}");
             assert!(!row["description"].as_str().unwrap_or_default().contains("not in this version"), "{name}");
         }
-        // sandbox_os stays for the way back, and no longer says a Linux OS can be chosen.
+        // sandbox_os names the Linux choices and the way back, as its contract does.
         let os = rows.iter().find(|row| row["name"] == "sandbox_os").expect("sandbox_os");
         let text = os["description"].as_str().unwrap();
-        assert_eq!(text, super::SANDBOX_OS_NOW);
-        assert!(text.contains("os='pc'") && text.contains("not in this version of Ducky") && !text.contains("ubuntu"), "{text}");
+        assert!(text.contains("os='pc'") && text.contains("ubuntu") && !text.contains("not in this version"), "{text}");
+        assert_eq!(os["description"], crate::tools::CONTRACT["sandbox_os"]["description"]);
         assert_eq!(os["inputSchema"], crate::tools::CONTRACT["sandbox_os"]["input"]);
-        assert!(vm::not_in_this_version(Later::BoxOs).is_some() && super::description_now("sandbox_run").is_none());
         // Every other row is the contract's own.
         let run = rows.iter().find(|row| row["name"] == "sandbox_run").unwrap();
         assert_eq!(run["description"], crate::tools::CONTRACT["sandbox_run"]["description"]);
@@ -1969,6 +2590,26 @@ mod tests {
         assert_eq!(said(tools["sandbox_kube_delete"](json!({"file": "a.yaml"}), json!({})).await)["code"], "no_chat");
         assert!(super::bases_ok(&["user:token@registry.example/app:1".into()]).is_err());
         assert!(super::bases_ok(&["node:22".into(), "ghcr.io/org/app@sha256:ab".into()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_secret_value_in_a_build_call_is_refused() {
+        let tools = super::tools();
+        for secrets in [json!(["npm=abc"]), json!(["npm", "id=npm,src=/x"]), json!([""]), json!([{"npm": "abc"}]), json!("npm=abc")] {
+            let out = said(tools["sandbox_image_build"](json!({"context": "work/api", "tag": "api:1", "secrets": secrets}), json!({"conv_id": A_CHAT})).await);
+            assert_eq!((&out["ok"], out["error"].as_str()), (&json!(false), Some(super::SECRET_NAMES_ONLY)), "{out}");
+            assert!(!out.to_string().contains("abc"), "the value is not repeated: {out}");
+        }
+        let ok = json!({"secrets": ["npm", "PIP_TOKEN"], "ssh": true, "cache_repo": "ghcr.io/me/cache", "platforms": ["linux/arm64"]});
+        assert_eq!(super::build_names_ok(&ok), Ok(()));
+        assert_eq!(super::build_names_ok(&json!({"secrets": null})), Ok(()));
+        for bad in [json!({"ssh": "-----BEGIN"}), json!({"cache_repo": "me:pw@ghcr.io/me/cache"}), json!({"platforms": "linux/arm64"})] {
+            assert!(super::build_names_ok(&bad).is_err(), "{bad}");
+        }
+        // The person reads on the card which saved secrets the build gets.
+        let detail = super::build_detail(&ok, "api:1");
+        assert!(detail.contains("npm, PIP_TOKEN") && detail.contains("SSH key"), "{detail}");
+        assert_eq!(super::build_detail(&json!({}), "api:1"), "tag api:1");
     }
 
     #[test]
@@ -2170,8 +2811,7 @@ mod tests {
         let out = said(super::tools()["sandbox_os"](json!({}), json!({"conv_id": A_CHAT})).await);
         assert_eq!(out["ok"], true, "{out}");
         assert!(out["os"].is_string());
-        // A Linux box is not in this version: none is offered, and the note says so.
-        assert_eq!((&out["choices"], &out["note"]), (&json!([]), &json!(crate::sandbox::vm::NO_BOX_OS)), "{out}");
+        assert!(out["choices"].as_array().is_some_and(|all| all.iter().any(|os| os["id"] == "ubuntu")), "{out}");
     }
 
     #[tokio::test]
@@ -2182,13 +2822,193 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_os_refuses_an_unknown_os_with_the_choices() {
-        // While a Linux box is not in this version, any OS but this PC's answers that sentence
-        // and names no choice; the id check behind it stays for when the choice is back.
         let out = said(super::tools()["sandbox_os"](json!({"os": "windows95"}), json!({"conv_id": A_CHAT})).await);
-        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::NO_BOX_OS)), "{out}");
-        assert_eq!(super::os_choice("windows95").unwrap_err()["code"], "bad_request");
+        assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("bad_request")), "{out}");
+        assert!(out["error"].as_str().unwrap().contains("ubuntu") && out["choices"].is_array(), "{out}");
         assert_eq!(super::os_choice("pc").unwrap().0, "");
         assert_eq!(super::os_choice("").unwrap().0, "", "\"\" is this PC, not Debian");
+    }
+
+    #[tokio::test]
+    async fn another_chats_container_is_not_found_before_any_card() {
+        let tools = super::tools();
+        let calls = [
+            ("sandbox_copy_in", json!({"name": "other-chat/db", "path": "work/app.conf", "target": "/etc/app.conf"})),
+            ("sandbox_publish", json!({"name": "other-chat/db", "port": 5432})),
+            ("sandbox_debug", json!({"name": "other-chat/db", "command": "ps aux"})),
+        ];
+        for (name, args) in calls {
+            // Not NO_CARD: no window in tests, so a card would have answered that.
+            let out = said(tools[name](args.clone(), json!({"conv_id": A_CHAT})).await);
+            assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("not_found")), "{name}: {out}");
+            let mut spoofed = args.clone();
+            spoofed["conv_id"] = json!("other-chat");
+            assert_eq!(said(tools[name](spoofed, json!({"conv_id": A_CHAT})).await)["code"], "untrusted_caller", "{name}");
+            assert_eq!(said(tools[name](args, json!({})).await)["code"], "no_chat", "{name}");
+        }
+        // A file outside the sandbox is never copied in.
+        for path in ["../../../secrets.txt", "/etc/passwd", ""] {
+            assert!(!super::outside_sandbox(A_CHAT, path).is_empty(), "{path}");
+        }
+        // Elsewhere `C:` is a plain folder name inside the sandbox.
+        #[cfg(windows)]
+        assert!(!super::outside_sandbox(A_CHAT, "C:/Windows/win.ini").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_report_kind_is_refused_with_the_four_choices() {
+        let tools = super::tools();
+        let who = json!({"conv_id": A_CHAT});
+        let out = said(tools["sandbox_image_report"](json!({"image": "alpine:3.10", "kind": "licenses"}), who.clone()).await);
+        assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("bad_request")), "{out}");
+        for kind in ["vulnerabilities", "sbom", "signature", "base"] {
+            assert!(out["error"].as_str().unwrap().contains(kind), "{out}");
+        }
+        for (name, args) in [("sandbox_image_report", json!({"kind": "sbom"})), ("sandbox_image_search", json!({"query": " "}))] {
+            assert_eq!(said(tools[name](args, who.clone()).await)["code"], "bad_request", "{name}");
+            assert_eq!(said(tools[name](json!({"conv_id": "other"}), who.clone()).await)["code"], "untrusted_caller", "{name}");
+            assert_eq!(said(tools[name](json!({}), json!({})).await)["code"], "no_chat", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_revisions_and_models_refuse_before_their_feature_runs() {
+        let tools = super::tools();
+        let who = json!({"conv_id": A_CHAT});
+        for (name, bad) in [
+            ("sandbox_stack_watch", json!({"on": true})),
+            ("sandbox_stack_watch", json!({"name": "shop", "on": "yes"})),
+            ("sandbox_revisions", json!({"service": ""})),
+            ("sandbox_models", json!({"action": "delete", "model": "x"})),
+            ("sandbox_models", json!({"action": "start"})),
+        ] {
+            assert_eq!(said(tools[name](bad.clone(), who.clone()).await)["code"], "bad_request", "{name} {bad}");
+            assert_eq!(said(tools[name](json!({"conv_id": "other"}), who.clone()).await)["code"], "untrusted_caller", "{name}");
+            assert_eq!(said(tools[name](json!({}), json!({})).await)["code"], "no_chat", "{name}");
+        }
+        // Turning a watch on asks; there is no window in tests, so nothing ran. Off never asks.
+        assert_eq!(said(tools["sandbox_stack_watch"](json!({"name": "shop"}), who.clone()).await)["error"], super::NO_CARD);
+        assert_ne!(said(tools["sandbox_stack_watch"](json!({"name": "shop", "on": false}), who).await)["error"], super::NO_CARD);
+        // The model download's one card is the feature's own.
+        assert!(!body(include_str!("tools.rs"), "async fn sandbox_models(").contains("approved("));
+    }
+
+    #[tokio::test]
+    async fn pause_resume_kill_and_rename_ask_first_and_a_rename_needs_its_name() {
+        let tools = super::tools();
+        let who = json!({"conv_id": A_CHAT});
+        for action in crate::mcp::catalog::CONTAINER_ACTIONS {
+            let good = json!({"name": "api", "action": action, "to": "api-old"});
+            // No window in tests: a good call gets as far as the card and nothing runs.
+            assert_eq!(said(tools["sandbox_service_action"](good.clone(), who.clone()).await)["error"], super::NO_CARD, "{action}");
+            let mut spoofed = good.clone();
+            spoofed["conv_id"] = json!("other");
+            assert_eq!(said(tools["sandbox_service_action"](spoofed, who.clone()).await)["code"], "untrusted_caller", "{action}");
+            assert_eq!(said(tools["sandbox_service_action"](good, json!({})).await)["code"], "no_chat", "{action}");
+        }
+        let nameless = said(tools["sandbox_service_action"](json!({"name": "api", "action": "rename"}), who).await);
+        assert_eq!(nameless["code"], "bad_request", "{nameless}");
+    }
+
+    #[test]
+    fn a_long_cluster_start_names_what_its_vm_does() {
+        let limit = crate::mcp::catalog::sandbox_tool("sandbox_k8s_start").unwrap().timeout_s;
+        assert!(super::CLUSTER_START_CAP.as_secs() < limit, "the sentence comes before the caller gives up");
+        let still = || super::cluster_on_its_way(&[], "ducky-a");
+        let said = super::with_vm_step(still(), Some("Attempting to download the image".into()));
+        assert_eq!((&said["ok"], &said["vm_step"]), (&json!(true), &json!("Attempting to download the image")));
+        assert!(said["note"].as_str().unwrap().ends_with("The cluster's VM last said: Attempting to download the image."), "{said}");
+        assert_eq!(super::with_vm_step(still(), None), still(), "no Lima VM, nothing to add");
+    }
+
+    #[test]
+    fn a_cluster_start_hands_over_only_what_was_asked() {
+        assert_eq!(super::cluster_choice(&json!({})), None);
+        assert_eq!(super::cluster_choice(&json!({"version": " ", "nodes": 0})), None);
+        assert_eq!(super::cluster_choice(&json!({"version": "1.36", "nodes": 2})), Some(json!({"action": "set", "version": "1.36", "nodes": 2})));
+        // A number of nodes no cluster has goes on to the feature, which names the most.
+        assert_eq!(super::cluster_choice(&json!({"nodes": -1})), Some(json!({"action": "set", "nodes": -1})));
+    }
+
+    #[tokio::test]
+    async fn the_five_later_tools_take_a_good_call_and_refuse_a_bad_one() {
+        let tools = super::tools();
+        let who = json!({"conv_id": A_CHAT});
+        // Good calls that change something stop at the card (no window in tests).
+        for (name, good) in [("sandbox_stack_job", json!({"stack": "shop", "service": "api", "command": "npm run migrate"})), ("sandbox_template", json!({"name": "web-tools"}))] {
+            assert_eq!(said(tools[name](good, who.clone()).await)["error"], super::NO_CARD, "{name}");
+        }
+        // Reads and following a job show no card.
+        for (name, read) in [("sandbox_template", json!({})), ("sandbox_connections", json!({})), ("sandbox_stack_job", json!({"stack": "shop", "job": "none"}))] {
+            assert_ne!(said(tools[name](read, who.clone()).await)["error"], super::NO_CARD, "{name}");
+        }
+        for (name, bad, code) in [
+            ("sandbox_stack_job", json!({"stack": "shop"}), "bad_request"),
+            ("sandbox_image_save", json!({"name": "other-chat/db", "tag": "db:1"}), "not_found"),
+        ] {
+            assert_eq!(said(tools[name](bad, who.clone()).await)["code"], code, "{name}");
+        }
+        // The save goes to the action `container_life::agent` has for it.
+        assert!(body(include_str!("container_life.rs"), "pub async fn agent(").contains("\"save_image\" =>"));
+        assert!(body(include_str!("tools.rs"), "async fn sandbox_image_save(").contains("json!(\"save_image\")"));
+        // What sandbox_run never runs, a job never runs either.
+        assert_ne!(said(tools["sandbox_stack_job"](json!({"stack": "shop", "service": "api", "command": "git push origin main"}), who.clone()).await)["error"], super::NO_CARD);
+        // A chat without a cluster: its own sentence, before any card.
+        let none = said(tools["sandbox_k8s_port"](json!({"service": "web", "port": 80}), who.clone()).await);
+        assert_eq!(none["error"], super::cluster::NO_CLUSTER, "{none}");
+        for name in ["sandbox_stack_job", "sandbox_k8s_port", "sandbox_template", "sandbox_connections", "sandbox_image_save"] {
+            assert_eq!(said(tools[name](json!({"conv_id": "other"}), who.clone()).await)["code"], "untrusted_caller", "{name}");
+            assert_eq!(said(tools[name](json!({}), json!({})).await)["code"], "no_chat", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cluster_port_is_named_in_full() {
+        assert_eq!(super::port_target("web", 80), "default/Service/web:80");
+        assert_eq!(super::port_target("shop/web", 80), "shop/Service/web:80");
+        assert_eq!(super::port_target("shop/Deployment/api", 8080), "shop/Deployment/api:8080");
+    }
+
+    #[test]
+    fn revisions_are_the_asked_services_own() {
+        let row = |id: &str, project: &str, services: &[&str]| json!({"id": id, "project": project, "row_project": format!("ducky-1-{project}"), "services": services});
+        let all = json!({"ok": true, "items": [row("r3", "shop", &["api", "db"]), row("r2", "shop", &["db"]), row("r1", "blog", &["web"])], "next_cursor": "r1"});
+        let ids = |asked: &str| super::revisions_of(all.clone(), asked, true)["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids("shop/api"), ["r3"]);
+        assert_eq!(ids("db"), ["r3", "r2"]);
+        assert_eq!(ids("shop"), ["r3", "r2"], "a stack's name gives all of its revisions");
+        assert!(ids("shop/none").is_empty());
+        assert_eq!(ids("ducky-1-shop"), ["r3", "r2"], "the name its rows have");
+        let refused = json!({"ok": false, "code": "not_found"});
+        assert_eq!(super::revisions_of(refused.clone(), "shop", false), refused);
+        // Nothing by that name, and no page left to look at: said, never an empty list.
+        let none = json!({"ok": true, "generation": 0, "items": [], "next_cursor": null});
+        assert_eq!(super::revisions_of(none.clone(), "other/web", false)["code"], "not_found");
+        assert_eq!(super::revisions_of(none.clone(), "shop/web", true), none, "a stack that is up and has no record");
+        assert_eq!(super::revisions_of(all.clone(), "other/none", false)["ok"], true, "there are more pages");
+        let stack = super::stacks::Stack { chat: A_CHAT.into(), name: "shop".into(), project: "ducky-1-shop".into(), digest: String::new(), file: String::new(), services: vec!["web".into()] };
+        for (asked, there) in [("shop", true), ("shop/web", true), ("web", true), ("ducky-1-shop/web", true), ("shop/api", false), ("other/web", false), ("api", false)] {
+            assert_eq!(super::is_of(&stack, asked), there, "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_long_report_is_cut_with_its_total() {
+        let row = |n: usize| json!({"id": format!("CVE-2026-{n:05}"), "package": "openssl", "severity": if n < 5 { "critical" } else { "low" }});
+        let long = json!({"ok": true, "critical": 5, "rows": (0..900).map(row).collect::<Vec<_>>(), "notes": ["runs as root"]});
+        let cut = super::cut_report(long, 12_000);
+        let kept = cut["rows"].as_array().unwrap();
+        assert!(cut.to_string().chars().count() <= 12_000 && kept.len() > 50, "{} rows", kept.len());
+        assert_eq!(kept[0], row(0), "the worst first");
+        assert_eq!((&cut["total"], &cut["left_out"]), (&json!(900), &json!(900 - kept.len())));
+        assert_eq!(cut["notes"], json!(["runs as root"]), "only the longest list is cut");
+        // A total the feature counted itself stands; a short report is left alone.
+        let counted = super::cut_report(json!({"rows": (0..300).map(row).collect::<Vec<_>>(), "total": 5_000}), 2_000);
+        assert_eq!(counted["total"], 5_000);
+        let twice = super::cut_report(json!({"findings": (0..30).map(row).collect::<Vec<_>>(), "left_out": 70}), 1_000);
+        assert_eq!((&twice["total"], &twice["left_out"]), (&json!(100), &json!(100 - twice["findings"].as_array().unwrap().len())));
+        let short = json!({"ok": true, "rows": [row(1)]});
+        assert_eq!(super::cut_report(short.clone(), 12_000), short);
     }
 
     #[test]
@@ -2240,6 +3060,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_long_cluster_start_names_its_job_and_keeps_only_a_failure() {
+        use crate::sandbox::operations::{Job, JobState, Kind};
+        use crate::sandbox::vm::{Generation, OperationKey, OwnerKey};
+        use std::time::Duration;
+        let job = |id: u64, key: &str, resource: &str, state: JobState| Job {
+            id, key: OperationKey(key.into()), owner: OwnerKey::new(A_CHAT, ""), resource: resource.into(), generation: Generation(0),
+            kind: Kind::Run, state, outcome: None, progress: vec!["Downloading the VM's image".into()], journal_error: None,
+        };
+        let jobs = [job(3, "cluster-start/a//k", "k", JobState::Failed("no".into())), job(4, "cluster-start/b//k", "k", JobState::Running), job(5, "cluster-start/c//other", "other", JobState::Running), job(6, "up/d//k", "k", JobState::Running)];
+        let said = super::cluster_on_its_way(&jobs, "k");
+        assert_eq!((&said["ok"], &said["state"], &said["job"]["id"], &said["job"]["state"]), (&json!(true), &json!("starting"), &json!(4), &json!("running")), "{said}");
+        assert!(said["note"].as_str().unwrap().contains("sandbox_job_status(id=4)"), "{said}");
+        assert_eq!(said["job"]["progress"][0], "Downloading the VM's image", "how far it is");
+        assert_eq!(super::cluster_on_its_way(&jobs[..1], "k")["state"], "setting_up", "no job yet: the VM comes first");
+
+        // Past the cap the call answers and the work goes on; a second call starts no other.
+        let start = |who: &str, cap: u64, answer: serde_json::Value| {
+            super::capped_call(who, "start", Duration::from_millis(cap), || json!({"ok": true, "state": "starting"}), |answer| answer["ok"] != true, move || {
+                std::thread::sleep(Duration::from_millis(300));
+                answer
+            })
+        };
+        let ended = |who: &str| while super::STACKS_IN_FLIGHT.lock().unwrap().iter().any(|c| c == who) { std::thread::sleep(Duration::from_millis(10)) };
+        let (good, bad) = (format!("cluster {}", crate::api::uuid4()), format!("cluster {}", crate::api::uuid4()));
+        for who in [&good, &bad] {
+            let answer = json!({"ok": *who == good, "n": 1});
+            assert_eq!(start(who, 20, answer)["state"], "starting");
+            assert_eq!(start(who, 5_000, json!({"n": 2}))["state"], "starting", "a second start");
+            ended(who);
+        }
+        // A failure nobody heard is told; a start that worked is asked again, as the cluster may be stopped by now.
+        assert_eq!(start(&bad, 5_000, json!({"ok": true, "n": 3}))["n"], 1);
+        assert_eq!(start(&good, 5_000, json!({"ok": true, "n": 3}))["n"], 3);
+    }
+
+    #[test]
+    fn a_cluster_start_waits_for_the_vms_first_set_up() {
+        use crate::sandbox::vm::{engine, VmError};
+        use std::time::Duration;
+        let refused = |reason: &str, fix: &str| Err(VmError::Refused { reason: reason.into(), fix: fix.into() });
+        let mut left = vec![Ok(()), refused(engine::STARTING, engine::TRY_AGAIN), refused(engine::SETTING_UP, engine::TRY_AGAIN)];
+        assert_eq!(super::once_the_vm_is_up(Duration::from_secs(60), Duration::ZERO, || left.pop().unwrap()), Ok(()));
+        assert!(left.is_empty(), "asked until it was up");
+        // Not for ever, and not for a VM that can't run here.
+        assert!(super::once_the_vm_is_up(Duration::ZERO, Duration::ZERO, || refused(engine::SETTING_UP, engine::TRY_AGAIN)).unwrap_err().contains("Setting up"));
+        let mut asked = 0;
+        let why = super::once_the_vm_is_up(Duration::from_secs(60), Duration::ZERO, || { asked += 1; refused("WSL is not installed", "Install it.") }).unwrap_err();
+        assert!(why.contains("WSL is not installed") && asked == 1, "{why}");
+    }
+
     #[tokio::test]
     async fn stack_logs_without_a_vm_is_disconnected() {
         let out = said(super::tools()["sandbox_stack_logs"](json!({"name": "shop"}), json!({"conv_id": A_CHAT})).await);
@@ -2266,11 +3137,32 @@ mod tests {
     }
 
     #[test]
+    fn kube_apply_is_refused_under_a_network_rule() {
+        use super::super::net_rules::BuildNetwork;
+        let listed = || BuildNetwork::Helper("container:gate".into());
+        assert_eq!(super::kube_network_refusal(true, "/projects/shop", listed).unwrap(), "shop allows only some addresses. A cluster needs the open rule.");
+        assert_eq!(super::kube_network_refusal(true, "/projects/shop", || BuildNetwork::None).unwrap(), "shop allows no network. A cluster needs the open rule.");
+        assert_eq!(super::kube_network_refusal(true, "/projects/shop", || BuildNetwork::Open), None);
+        // Asked before the card, and once more before the file is played.
+        let text = body(include_str!("tools.rs"), "async fn kube(");
+        let asked: Vec<usize> = text.match_indices("kube_network_refusal(").map(|(at, _)| at).collect();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0] < text.find("approved(").unwrap());
+        assert!(asked[1] > text.find("approved(").unwrap() && asked[1] < text.find("kube_play::sandbox_kube_apply(").unwrap());
+    }
+
+    #[test]
+    fn kube_delete_still_works_under_a_rule() {
+        // The rule isn't even read: a delete never waits for a gate.
+        assert_eq!(super::kube_network_refusal(false, "/projects/shop", || panic!("a delete asked for the rule")), None);
+    }
+
+    #[test]
     fn every_sandbox_tool_is_in_the_contract() {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 36);
+        assert_eq!(super::tools().len(), 49);
         assert!(super::planned_tools().is_empty());
     }
 
@@ -2305,6 +3197,45 @@ mod tests {
         assert_eq!(theirs["code"], "not_found", "{theirs}");
         let spoofed = said(tools["sandbox_limits"](json!({"conv_id": "chat-b"}), who).await);
         assert_eq!(spoofed["code"], "untrusted_caller");
+    }
+
+    #[test]
+    fn an_answer_names_the_chats_stacks_as_its_tools_take_them() {
+        let mine = super::stacks::project_name("c1", "shop");
+        let theirs = super::stacks::project_name("c2", "shop");
+        let out = super::own_names("c1", json!({"message": format!("{mine}/web: 300 MB (was 6144)"), "rows": [{"name": format!("{mine}/web"), "cpus": 1.0}, {"name": theirs}]}));
+        assert_eq!(out["message"], "shop/web: 300 MB (was 6144)");
+        assert_eq!(out["rows"][0], json!({"name": "shop/web", "cpus": 1.0}));
+        assert_eq!(out["rows"][1]["name"], theirs, "only this chat's own");
+        // A container of its own, by the name its saved record has.
+        let given = |container: &str| (container == "ducky-c1-mail-1").then(|| "mail".to_string());
+        let out = super::own_names_with("c1", json!({"message": "ducky-c1-mail-1: 300 MB (was 1024)", "rows": [{"name": "ducky-c1-mail-1"}, {"name": "ducky-c2-mail-1"}]}), &given);
+        assert_eq!(out, json!({"message": "mail: 300 MB (was 1024)", "rows": [{"name": "mail"}, {"name": "ducky-c2-mail-1"}]}));
+    }
+
+    #[test]
+    fn a_cap_over_the_projects_budget_is_refused_and_a_read_asks_nobody() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let refuses = |chat: &str, name: &str, mb: u64, cpus: f64| {
+            asked.borrow_mut().push((chat.to_string(), name.to_string(), mb, cpus));
+            Some(json!({"ok": false, "code": "over_budget"}))
+        };
+        let out = super::over_project_budget("c1", &json!({"name": " shop/db ", "memory_mb": 2048, "force": true}), refuses).unwrap();
+        assert_eq!(out["code"], "over_budget", "force is no way past the person's budget");
+        for read in [json!({}), json!({"name": "shop/db"}), json!({"name": "shop/db", "memory_mb": 2048, "conv_id": "c2"})] {
+            assert!(super::over_project_budget("c1", &read, refuses).is_none(), "{read}");
+        }
+        assert_eq!(*asked.borrow(), [("c1".to_string(), "shop/db".to_string(), 2048, 0.0)]);
+        // The tool asks before it changes anything.
+        let tool = body(include_str!("tools.rs"), "async fn sandbox_limits(");
+        assert!(tool.find("over_project_budget(").unwrap() < tool.find("limits::sandbox_limits(").unwrap());
+    }
+
+    #[test]
+    fn copying_in_reads_its_replace_and_says_it_on_the_card() {
+        let tool = body(include_str!("tools.rs"), "async fn sandbox_copy_in(");
+        assert!(tool.contains("\"replace\"") && tool.contains("over the file that is there"));
+        assert_eq!(crate::tools::CONTRACT["sandbox_copy_in"]["input"]["properties"]["replace"]["default"], false);
     }
 
     #[tokio::test]
@@ -2474,6 +3405,40 @@ mod tests {
         assert_eq!(card[0]["prompt"], "Run this in the chat's sandbox? Run a command");
     }
 
+    #[test]
+    fn an_agent_can_not_accept_them() {
+        use crate::sandbox::terms::{self, DOTNET, NVIDIA};
+        for terms in [&DOTNET, &NVIDIA] {
+            let card = super::normalize(&terms.card("Set up portable dotnet")).unwrap();
+            // Its lead can't answer it either.
+            assert!(crate::tools::panel::ask::person_only(&card[0]));
+            assert_eq!(card[0]["allow_free_text"], false);
+            assert!(card[0]["prompt"].as_str().unwrap().contains(&terms.sentence()));
+        }
+        // Only the card's own yes counts: not the sandbox card's, a typed word, a stop or no card.
+        let answer = |selected: serde_json::Value, text: &str| json!({"ok": true, "answers": {"sandbox_terms": {"selected": selected, "text": text}}});
+        assert!(terms::said_yes(&answer(json!(["agree"]), "")));
+        for out in [answer(json!(["deny"]), ""), answer(json!([]), "agree"), answer(json!(["sandbox"]), ""), json!({"ok": false, "stopped": true}), json!({"answers": {"sandbox_run": {"selected": ["agree"]}}}), json!(null)] {
+            assert!(!terms::said_yes(&out), "{out}");
+        }
+        // "Allow everything" is never asked, and what the person agreed to is read, not told.
+        let text = include_str!("tools.rs");
+        let body = |start: &str| {
+            let from = &text[text.find(start).unwrap_or_else(|| panic!("{start}"))..];
+            from[..from.find("\n}\n").unwrap()].to_string()
+        };
+        let ask = body("pub async fn ask_terms(");
+        assert!(ask.contains("terms.card(what)") && !ask.contains("allows_sandbox") && !ask.contains("skips_card") && !ask.contains("ask_to_run"), "{ask}");
+        let setup = body("async fn sandbox_setup(");
+        assert!(setup.find("ask_terms(").unwrap() < setup.find("forward(").unwrap());
+        // The tab's yes is no action of an agent's.
+        assert!(!super::MODEL_ACTIONS.contains(&"agree"));
+        let models = include_str!("models.rs");
+        let agent = &models[models.find("pub async fn agent(").unwrap()..];
+        let agent = &agent[..agent.find("\n}\n").unwrap()];
+        assert!(!agent.contains("\"agree\"") && agent.find("ask_terms(").unwrap() < agent.find("start(desk").unwrap());
+    }
+
     #[tokio::test]
     async fn a_workflow_grant_never_skips_the_sandbox_card() {
         use crate::workflows::grants::{hold, Grant};
@@ -2597,6 +3562,47 @@ mod tests {
         // The agent's own kubectl still may not.
         let sandbox = std::env::temp_dir();
         assert!(crate::sandbox::vm::kind::check_command("kubectl delete pvc walls-claim", &sandbox).is_err());
+    }
+
+    #[test]
+    fn the_tabs_stop_keeps_the_cluster() {
+        let action = body(include_str!("tools.rs"), "async fn tab_kube_action(");
+        assert!(action.contains(r#""cluster_stop" => return cluster::MACHINE.halt_cluster(&owner).await,"#));
+        assert!(action.contains(r#""cluster_remove" => return stop_cluster(owner, sandbox).await,"#));
+        assert_eq!(action.matches("stop_cluster(").count(), 1, "only Remove deletes");
+    }
+
+    #[test]
+    fn an_agents_stop_keeps_it_unless_remove_is_said() {
+        let stop = body(include_str!("tools.rs"), "async fn sandbox_k8s_stop(");
+        assert!(stop.contains("Ok((owner, sandbox)) if remove => reply(&args, &stop_cluster(owner, sandbox).await)"));
+        assert!(stop.contains("Ok((owner, _)) => reply(&args, &cluster::MACHINE.halt_cluster(&owner).await)"));
+        // Not said is keep, and the card tells the two apart.
+        assert!(!super::arg_bool(&json!({}), "remove") && super::arg_bool(&json!({"remove": true}), "remove"));
+        assert!(super::stop_card(false).starts_with("Stop") && super::stop_card(false).contains("kept"));
+        assert!(super::stop_card(true).starts_with("Delete"));
+        let schema = &crate::tools::CONTRACT["sandbox_k8s_stop"]["input"]["properties"]["remove"];
+        assert_eq!((&schema["type"], &schema["default"]), (&json!("boolean"), &json!(false)));
+    }
+
+    #[tokio::test]
+    async fn clearing_a_chat_removes_a_stopped_cluster() {
+        use crate::sandbox::vm::OwnerKey;
+        // (name, owner, running): one stopped and one with claims of this chat, one of another's.
+        let clusters = || vec![
+            ("ducky-a".to_string(), OwnerKey::new("chat-a", "shop"), false),
+            ("ducky-db".to_string(), OwnerKey::new("chat-a", "db"), true),
+            ("ducky-b".to_string(), OwnerKey::new("chat-b", "shop"), false),
+        ];
+        let asked = std::sync::Mutex::new(Vec::new());
+        let remove = |owner: OwnerKey| {
+            asked.lock().unwrap().push((owner.chat.clone(), owner.sandbox.clone()));
+            async move { if owner.sandbox == "db" { json!({"ok": false, "error": "it holds 1 claim"}) } else { json!({"ok": true}) } }
+        };
+        let (removed, kept) = super::clear_clusters("chat-a", clusters(), remove).await;
+        assert_eq!((removed, kept), (vec![json!("cluster ducky-a")], vec![json!("cluster ducky-db: it holds 1 claim")]));
+        assert_eq!(super::clear_clusters("", clusters(), remove).await, (vec![], vec![]), "no chat, no cluster");
+        assert_eq!(*asked.lock().unwrap(), [("chat-a".to_string(), "shop".to_string()), ("chat-a".to_string(), "db".to_string())]);
     }
 
     #[tokio::test]

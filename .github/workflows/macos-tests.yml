@@ -133,7 +133,8 @@ jobs:
       # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher, cache-on-failure: true }
+        # Only main saves: all of the repo's caches share GitHub's 10 GB.
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: macos-tests, save-if: "${{ github.ref == 'refs/heads/main' }}" }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
       # The parity tests' stand-ins (examples) too: built inside a test, they outran its timeout.
       - name: Build Ducky-Backend for the Python tests
@@ -241,11 +242,11 @@ jobs:
           # timeout = the job's minutes (GitHub allows a hosted job 360).
           SHORT = [
               {"id": "native-x64", "group": "native", "runner": "macos-15-intel", "arch": "x64",
-               "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
+               "mode": "native", "sets": "report_level escape tools speed::leak_ native::local_servers:: native::review::", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True, "timeout": 150},
               {"id": "native-arm64", "group": "native", "runner": "macos-26", "arch": "arm64",
-               "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
+               "mode": "native", "sets": "report_level escape tools speed::leak_ native::local_servers:: native::review::", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True, "timeout": 150},
               # The macOS-only unit tests run nowhere else in a release: in every selection.
@@ -470,8 +471,8 @@ jobs:
         with: { toolchain: "${{ inputs.rust_toolchain }}" }
       - uses: Swatinem/rust-cache@v2
         if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
-        # The VM jobs build the same thing: one cache for all of them.
-        with: { workspaces: native_launcher, cache-on-failure: true, key: "walls-${{ matrix.mode == 'vm' && 'vm-x64' || matrix.id }}" }
+        # The VM, native and unit jobs all build the backend's tests: one cache per chip.
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: walls, save-if: "${{ github.ref == 'refs/heads/main' }}" }
 
       # No Lima is installed here: the product's set-up downloads its own pinned build into its
       # tools folder and never starts a limactl from PATH.

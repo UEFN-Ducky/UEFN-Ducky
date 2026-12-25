@@ -153,18 +153,14 @@ pub fn listing(name: &str) -> Option<Value> {
 }
 
 /// The contract's tools as agents are offered them now, in the contract's order: every tool
-/// but those of a feature this version leaves out (`sandbox::tools::offered`), each with this
-/// version's description where it differs (`sandbox::tools::description_now`). Every list an
+/// but those of a feature this version leaves out (`sandbox::tools::offered`). Every list an
 /// agent or the person reads is built from this, never from [`CONTRACT`] directly; a tool not
 /// offered still runs when called and answers its one sentence.
 pub fn offered() -> Vec<Value> {
     CONTRACT
         .iter()
         .filter(|(name, _)| crate::sandbox::tools::offered(name))
-        .map(|(name, tool)| {
-            let description = crate::sandbox::tools::description_now(name).map_or_else(|| tool["description"].clone(), Value::from);
-            json!({"name": name, "description": description, "inputSchema": tool["input"]})
-        })
+        .map(|(name, tool)| json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]}))
         .collect()
 }
 

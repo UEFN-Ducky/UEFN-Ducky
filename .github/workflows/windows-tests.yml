@@ -123,20 +123,31 @@ env:
   # The x64 VM sets are in two rows each (guests and stacks, data and the other fixtures, the idle
   # soak and the rest): in one row each they took about an hour, longer than any build. The
   # preflight checks that no set is lost between them.
+  # The next-* rows run the newer sets (next_* and round_two), one case at a time: they change the
+  # VM's network, budgets and settings, and next_vm makes VMs of its own. A filter picks by part of
+  # a name (`vm` is in next_vm::, `project_` in a next_data case), so the older rows skip them.
+  # next-mirrored-x64 alone runs with WSL's mirrored networking (step Mirrored networking), on this
+  # throwaway PC only; next-walls-x64 skips its case.
+  # tests/test_publish_app_workflow.py reads every live case from the source: one row each.
   WALLS_MATRIX: >-
     [
-    {"case": "native-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
+    {"case": "native-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_ native::local_servers:: native::review::"},
     {"case": "refusal-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": true, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
-    {"case": "native-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
+    {"case": "native-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_ native::local_servers:: native::review::"},
     {"case": "refusal-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
-    {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm caps::container_ caps::budget_"},
+    {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm caps::container_ caps::budget_ --skip next_"},
     {"case": "vm-fallback-stacks-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "images stacks kube"},
-    {"case": "vm-fallback-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
-    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ images_"},
-    {"case": "fixtures-data-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "data_"},
+    {"case": "vm-fallback-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_ --skip next_"},
+    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ images_ --skip next_ --skip round_two::"},
+    {"case": "fixtures-data-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "data_ --skip next_ --skip round_two::"},
     {"case": "soak-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "soak_ --skip soak_live_idle_window_stays_flat"},
     {"case": "soak-idle-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "soak_live_idle_window_stays_flat"},
-    {"case": "cluster-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "walls_live", "filter": "k8s"}
+    {"case": "cluster-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "walls_live", "filter": "k8s"},
+    {"case": "next-vm-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "filter": "next_vm:: --test-threads=1"},
+    {"case": "next-walls-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "filter": "next_containers:: next_network:: next_use:: --skip with_mirrored_networking --test-threads=1"},
+    {"case": "next-mirrored-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 120, "target": "walls_live", "filter": "next_network::with_mirrored_networking_the_home_network_stays_closed --test-threads=1"},
+    {"case": "next-apps-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "next_apps:: next_builds:: next_data:: next_supply:: --test-threads=1"},
+    {"case": "next-round-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "round_two:: --test-threads=1"}
     ]
 
 jobs:
@@ -164,8 +175,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
       - uses: dtolnay/rust-toolchain@stable
+      # windows-tests' cache (the optimized build), read only: that job builds more of it.
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher, cache-on-failure: true }
+        with: { workspaces: native_launcher, shared-key: windows-tests, save-if: false }
       # Built before the timed step: the budgets measure, they do not compile.
       - name: Build Ducky-Backend and its tests
         shell: bash
@@ -225,8 +237,10 @@ jobs:
             requirements-dev.txt
       - run: python -m pip install -r requirements-dev.txt
       - uses: dtolnay/rust-toolchain@stable
+      # The walls rows' cache (the test build), read only: a whole-workspace build picks other
+      # crate features, and a cache is never rewritten until Cargo.lock changes.
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher, cache-on-failure: true }
+        with: { workspaces: native_launcher, shared-key: walls, save-if: false }
       # In PowerShell 7, the runner's own shell: a release runs the same tests from bash.
       - name: cargo test
         env:
@@ -269,9 +283,12 @@ jobs:
 
       # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
       - uses: dtolnay/rust-toolchain@stable
-      # Saved even when the tests fail: a red run still leaves the next build warm.
+      # One cache per system, chip and build kind (the action adds the system and chip): all of the
+      # repo's caches share GitHub's 10 GB, and past it the oldest are dropped. Only main saves; a
+      # pull request's copy would serve nobody else. Saved even when the tests fail: a red run
+      # still leaves the next build warm.
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher, cache-on-failure: true }
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: windows-tests, save-if: "${{ github.ref == 'refs/heads/main' }}" }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
       # The parity tests' stand-ins (examples) too: built inside a test, they outran its timeout.
       - name: Build Ducky-Backend for the Python tests
@@ -414,7 +431,11 @@ jobs:
         run: |
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-character sha, got '$COMMIT'"; exit 1; }
           git cat-file -e "$COMMIT^{commit}" || { echo "::error::$COMMIT is not a commit in this repo"; exit 1; }
-          git merge-base --is-ancestor "$COMMIT" origin/main || { echo "::error::$COMMIT is not on main"; exit 1; }
+          # A run started from the branch sandbox-next tests that branch before it joins main; every
+          # other run, a release included, takes a commit on main only.
+          on=origin/main
+          if [ "$GITHUB_REF" = refs/heads/sandbox-next ]; then on=origin/sandbox-next; fi
+          git merge-base --is-ancestor "$COMMIT" "$on" || { echo "::error::$COMMIT is not on ${on#origin/}"; exit 1; }
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
       # The only place cases are chosen, from the inputs alone: a call and a dispatch with the
       # same inputs plan the same cases.
@@ -461,7 +482,7 @@ jobs:
           # check, not a case: a short run skips it, so it ends when the cases end.
           if cases:
               for c in planned:
-                  c["filter"] = " ".join(cases)
+                  c["filter"] = " ".join(cases + [w for w in c["filter"].split() if w.startswith("--test-threads")])
                   c["sandbox_check"] = False
           if not planned:
               errors.append("the plan picks no row")
@@ -549,7 +570,7 @@ jobs:
           need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster", "rust"], "windows-tests: suite is app, walls, cluster or rust")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
-              need(len(planned) == (12 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+              need(len(planned) == (17 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
           # suite=cluster: the cluster cases alone, each a WSL case (WSL 2 setup runs wsl --update first).
           clusters = [c for c in cases if c["case"].startswith("cluster-")]
           need([c["case"] for c in clusters] == ["cluster-x64"], f"suite=cluster plans cluster-x64 alone (has {[c['case'] for c in clusters]})")
@@ -567,10 +588,15 @@ jobs:
           dead = set(re.findall(r'\("([^"]+)"', const("DEAD_CI_WORDS")))
           prefixes = set(re.findall(r'group\("([^"]+)"', const("MANIFEST")))
           need(words and prefixes, "walls_live.rs: CI_WORDS and MANIFEST found at the candidate")
+
+          def words_of(case):
+              # A row's filter words, without its options (--skip <word>, --test-threads=1).
+              return re.sub(r"--skip \S+|--\S+", " ", str(case.get("filter") or "")).split()
+
           for case in cases:
               if case.get("target") != "walls_live":
                   continue
-              for w in str(case.get("filter") or "").split():
+              for w in words_of(case):
                   ok = w not in dead and (w in words or any(p.startswith(w) or w.startswith(p) for p in prefixes))
                   need(ok, f"{case.get('case')}: the harness does not accept the word {w!r}")
           VM_WORDS = {"vm", "refused_or_vm", "images", "stacks", "kube", "caps::container_", "caps::budget_"}
@@ -578,11 +604,19 @@ jobs:
           need(set(vm_rows) == {"vm-fallback-x64", "vm-fallback-stacks-x64", "vm-fallback-arm64"}, f"VM fallback on x64 (two rows) and arm64 (has {sorted(vm_rows)})")
           # The rows of one chip run every set between them, each in exactly one row.
           for arch in ("x64", "arm64"):
-              ran = sorted(w for c in vm_rows.values() if c["arch"] == arch for w in str(c.get("filter")).split())
+              ran = sorted(w for c in vm_rows.values() if c["arch"] == arch for w in words_of(c))
               need(ran == sorted(VM_WORDS), f"VM fallback on {arch}: runs {sorted(VM_WORDS)}, each once (has {ran})")
-          fixtures = sorted(w for c in cases if c["case"].startswith("fixtures-") for w in str(c.get("filter")).split())
+          fixtures = sorted(w for c in cases if c["case"].startswith("fixtures-") for w in words_of(c))
           need(fixtures == ["data_", "images_", "project_"], f"fixtures: data_, images_ and project_, each in one row (has {fixtures})")
+          # The newer sets: each in one row of its own, one case at a time.
+          NEXT = {"next-vm-x64": ["next_vm::"], "next-walls-x64": ["next_containers::", "next_network::", "next_use::"],
+                  "next-apps-x64": ["next_apps::", "next_builds::", "next_data::", "next_supply::"], "next-round-x64": ["round_two::"],
+                  "next-mirrored-x64": ["next_network::with_mirrored_networking_the_home_network_stays_closed"]}
+          nexts = {c["case"]: words_of(c) for c in cases if c["case"].startswith("next-")}
+          need(nexts == NEXT, f"next-* rows: {NEXT} (has {nexts})")
           for c in cases:
+              if c["case"] in NEXT:
+                  need(c["cap"] == "wsl" and "--test-threads=1" in c["filter"].split(), f"{c['case']}: a WSL case that runs one case at a time")
               is_vm = c["case"].startswith("vm-fallback-")
               need(bool(c.get("sandbox_check")) == is_vm, f"{c['case']}: sandbox-check --full runs in the VM fallback cases only")
               if is_vm:
@@ -650,7 +684,7 @@ jobs:
                   # Every WSL case (VM fallback, fixtures and soak) gets the VM set up first, in one data folder.
                   for vm_step in ("VM build", "VM set-up"):
                       need(by.get(vm_step, {}).get("if") == OPEN + " steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", f"{name}: {vm_step} runs for every WSL case")
-                  need("vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA=" in by["Tests"].get("run", ""), f"{name}: the WSL cases share the data folder the VM was set up in")
+                  need("next-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA=" in by["Tests"].get("run", ""), f"{name}: the WSL cases share the data folder the VM was set up in")
                   need('soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA"' in by["Tests"].get("run", ""), f"{name}: the soak case shares the VM's data folder too")
                   # The removal's real exit code: Ducky-Backend.exe is windowed, & would not wait for it.
                   clean = by["Cleanup"].get("run", "")
@@ -733,6 +767,16 @@ jobs:
         run: |
           head=$(git rev-parse HEAD)
           [ "$head" = "$COMMIT" ] || { echo "::error::checked out $head, not the candidate $COMMIT"; exit 1; }
+      # One row only, on GitHub's throwaway PC: WSL's mirrored networking, where the VM has the PC's
+      # own addresses. Written before WSL's set-up, whose `wsl --shutdown` makes it count; nothing
+      # after it writes .wslconfig. The case asks WSL for its real mode.
+      - name: Mirrored networking
+        if: ${{ matrix.case == 'next-mirrored-x64' }}
+        shell: pwsh
+        run: |
+          Set-Content "$env:USERPROFILE\.wslconfig" "[wsl2]`nnetworkingMode=mirrored" -Encoding ascii
+          Get-Content "$env:USERPROFILE\.wslconfig"
+          "WALLS_LIVE_TEST_VM=1" >> $env:GITHUB_ENV
       # WSL cases only: turn WSL 2 on first, as lima's CI does. A failure here becomes the
       # case's recorded limitation, never hidden (the step itself always goes on). The update asks
       # GitHub for the newest WSL, which refuses a busy runner now and then (cluster-x64:
@@ -835,9 +879,10 @@ jobs:
         if: ${{ steps.caps.outputs.supported == 'true' }}
         with:
           workspaces: native_launcher
-          key: walls-${{ matrix.arch }}
+          shared-key: walls # every row builds the same tests: one cache per chip
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      # WSL cases (VM fallback, fixtures and soak): no case sets Ducky's Linux VM up, so the product does it first, through
+      # WSL cases (VM fallback, fixtures, next and soak): no case sets Ducky's Linux VM up, so the product does it first, through
       # the live case that calls its own set-up (guests::setup_vm_on_a_fresh_machine), in the
       # runner's own data folder: the one the VM cases then use. The build is its own step so the
       # set-up's 35 minute limit times the set-up only (the case itself waits at most 25).
@@ -929,17 +974,24 @@ jobs:
           # cases' backends use it too instead of a root per case, so Sandbox check finds their VM.
           # The fixture cases' backends read the same folder from WALLS_LIVE_DATA (data_, images_)
           # and DUCKY_FIXTURE_DATA (project_), or they would look for a VM in a folder per case.
-          case "$CASE" in cluster-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
+          case "$CASE" in cluster-*|next-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
           # The soak rows' backends (soak_) use the same folder as the fixture cases. The idle soak
           # watches a 30-minute window, not its 120-minute default; the restart soak reads no minutes
           # and keeps its cycles, so its row keeps the 180 minutes that soak needs.
           case "$CASE" in soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
-          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"
+          # --show-output: a passed case's own lines too (why it was skipped here, what it measured).
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored --show-output 2>&1 | tee "$out"
           rc=${PIPESTATUS[0]}
-          ran=$(grep -oE '[0-9]+ passed; [0-9]+ failed' "$out" | awk '{s+=$1+$3} END {print s+0}')
-          failed=$(grep -oE '[0-9]+ passed; [0-9]+ failed' "$out" | awk '{s+=$3} END {print s+0}')
+          # libtest's own last line: a case's output can hold the counts of a test it started.
+          counts=$(grep -E '^test result:' "$out" | tail -n 1 | grep -oE '[0-9]+ passed; [0-9]+ failed')
+          ran=$(echo "$counts" | awk '{print $1+$3}')
+          failed=$(echo "$counts" | awk '{print $3+0}')
+          # This row is its one case: a case that could not run here is no pass.
+          if [ "$CASE" = next-mirrored-x64 ]; then
+            echo "unsupported=$(grep -m 1 -oE 'unsupported here: .*' "$out" | tr -d '\r')" >> "$GITHUB_OUTPUT"
+          fi
           echo "ran=$ran" >> "$GITHUB_OUTPUT"
           echo "failed=$failed" >> "$GITHUB_OUTPUT"
           [ "$ran" -gt 0 ] || { echo "::error::'$FILTER' matched no test in $TARGET: a missing case never passes"; exit 1; }
@@ -1076,6 +1128,7 @@ jobs:
           TESTS: ${{ steps.tests.outcome }}
           RAN: ${{ steps.tests.outputs.ran }}
           FAILED: ${{ steps.tests.outputs.failed }}
+          TESTS_UNSUPPORTED: ${{ steps.tests.outputs.unsupported }}
           CLEANUP: ${{ steps.cleanup.outcome }}
           CHECK: ${{ steps.check.outcome }}
           CHECK_EXIT: ${{ steps.check.outputs.exit }}
@@ -1109,6 +1162,7 @@ jobs:
             "::error::$($env:CASE): report_level ran but wrote no walls level (level.json)"
             $status = 'failed'
           }
+          if ($status -eq 'passed' -and $env:TESTS_UNSUPPORTED) { $status = 'unsupported'; $limitation = $env:TESTS_UNSUPPORTED }
           # Why a supported VM case ran no test: the product's own reason for a failed VM set-up.
           $reason = ''
           if ($env:VM_SETUP -eq 'failure') { $reason = "VM set-up failed: $(if ($env:VM_SETUP_REASON) { $env:VM_SETUP_REASON } else { 'no reason written (stopped at its 35 minute limit?)' })" }

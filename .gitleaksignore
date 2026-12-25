@@ -26,3 +26,10 @@ d164d29d656439d4f62929793ca4359019851cdb:native_launcher/vendor/mxc-sdk/src/back
 # walls_live tools.rs test an_inherited_handle_leaks_only_when_it_reads_the_secret: a made-up
 # walls canary ("ducky-walls-canary-<pid>-<time>"), never a credential; the test now builds it at run time.
 85eb95f91df503ad3b7692f2dce2dd4d363a5c7b:native_launcher/crates/backend/tests/walls_live/tools.rs:generic-api-key:1808
+# Sandbox tests, all rewritten since: ModelsPage.test.tsx a made-up "dk-0123456789abcdef";
+# ssh_door.rs a public host key typed along the keyboard; build/ssh.rs PEM frames around "AAAA"
+# or bytes the test makes, for the check that refuses locked keys. None was ever a real key.
+70c085c3fc45d919e13214c74c399d375e316935:ducky_app/frontend/ui_web/web/src/views/sandbox/ModelsPage.test.tsx:generic-api-key:9
+1b3d41314814044742a68be89a18252d42679935:native_launcher/crates/backend/src/sandbox/ssh_door.rs:generic-api-key:672
+52726c3146a382ae2fec09b7c85642be868fbc2d:native_launcher/crates/backend/src/sandbox/vm/build/ssh.rs:private-key:217
+52726c3146a382ae2fec09b7c85642be868fbc2d:native_launcher/crates/backend/src/sandbox/vm/build/ssh.rs:private-key:280

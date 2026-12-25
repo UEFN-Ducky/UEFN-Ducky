@@ -5,6 +5,7 @@
 import { useState, type ReactNode } from "react";
 import type { SandboxOverview } from "../../types/panel";
 import { CheckDialog, type CheckApi, type WslCeilingProps } from "./CheckDialog";
+import type { ResetDialogApi } from "./ResetDialog";
 import styles from "./EngineBar.module.css";
 
 export type SandboxVmState = "running" | "starting" | "stopping" | "stopped" | "setting_up" | "unavailable";
@@ -41,7 +42,14 @@ export interface SandboxTotals {
   sandboxes_mb: number;
 }
 
-/** The part of sandbox_overview the bar reads. `vm` is null on Linux (native walls, no VM). */
+/** `sandbox_health`'s `vm`: `not_responding` is a machine that is on and gives no answer. */
+export interface EngineHealth {
+  state?: string;
+  text?: string;
+  fix?: string;
+}
+
+/** The part of sandbox_overview the bar reads. `vm` is null on Linux until containers were set up. */
 export interface EngineBarOverview extends Pick<SandboxOverview, "os"> {
   vm?: SandboxVmInfo | null;
   totals?: SandboxTotals | null;
@@ -86,6 +94,9 @@ export interface EngineBarProps {
   checks?: CheckApi;
   /** Windows: the ceiling block shown in the check dialog. */
   wsl?: WslCeilingProps | null;
+  /** sandbox_reset: shows 'Reset…' in the check dialog. */
+  reset?: ResetDialogApi | null;
+  health?: EngineHealth | null;
 }
 
 export function formatSize(mb: number): string {
@@ -161,14 +172,19 @@ export function ConfirmBox({ title, confirmLabel, children, onConfirm, onCancel 
   );
 }
 
-type Pending = "stop" | "remove" | "migrate" | null;
+type Pending = "stop" | "remove" | "migrate" | "revive" | null;
 
-export function EngineBar({ overview, actions, use, onLimits, captureFocus, checks, wsl }: EngineBarProps) {
+export function EngineBar({ overview, actions, use, onLimits, captureFocus, checks, wsl, reset, health }: EngineBarProps) {
   const [confirm, setConfirm] = useState<Pending>(null);
   const [checking, setChecking] = useState(false);
   const [restore, setRestore] = useState<null | (() => void)>(null);
   const [busy, setBusy] = useState(false);
+  const [migrating, setMigrating] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  /** What an action that went through has to say: a start names the containers that don't run. */
+  const [told, setTold] = useState<string | null>(null);
+  /** A start that is still on its way says so: no fault, and over once the VM runs. */
+  const [coming, setComing] = useState<string | null>(null);
 
   if (!overview) return null;
   const { os, vm, totals } = overview;
@@ -188,14 +204,40 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
     if (!action) return;
     setBusy(true);
     setMessage(null);
+    setTold(null);
+    setComing(null);
     try {
-      setMessage(refusalText(await action()));
+      const answer: unknown = await action();
+      const refused = refusalText(answer);
+      if (refused && (answer as { code?: unknown }).code === "setting_up") {
+        setComing(refused);
+        return;
+      }
+      setMessage(refused);
+      const note = answer && typeof answer === "object" ? (answer as { note?: unknown }).note : null;
+      if (!refused && typeof note === "string" && note) setTold(note);
     } catch (e) {
       setMessage(errorText(e));
     } finally {
       setBusy(false);
     }
   };
+
+  const migrate = async () => {
+    setMigrating(true);
+    try {
+      await run(actions.migrate);
+    } finally {
+      setMigrating(false);
+    }
+  };
+
+  /** Stop, then start: what a machine that gives no answer needs. A refused stop is the answer. */
+  const revive = async () => {
+    const stopped = await actions.stop?.();
+    return refusalText(stopped) ? stopped : actions.start?.();
+  };
+  const silent = health?.state === "not_responding" && !!actions.stop && !!actions.start;
 
   const lastKnown = !!vm && (vm.state === "stopped" || vm.state === "unavailable");
   const sizes = [
@@ -205,6 +247,8 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
     .filter(Boolean)
     .join(" · ");
   const upgrade = !linux && vm?.upgrade && vm.upgrade.state !== "done" ? vm.upgrade : null;
+  // The click shows at once; the overview's own "upgrading" follows with its next poll.
+  const upgradeState = upgrade && migrating ? "upgrading" : upgrade?.state;
   const running = vm?.running ?? [];
   const live = use && (linux || vm?.state === "running") ? use : null;
   const full = live?.budget_mb ? Math.min(1, live.memory_mb / live.budget_mb) : 0;
@@ -218,7 +262,7 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
         {!linux && !vm && <span data-testid="vm-state">not set up</span>}
         {live && (
           <span className={styles.use} data-testid="engine-use">
-            <span>Memory <b>{gb(live.memory_mb)}</b> of {gb(live.budget_mb)} GB</span>
+            <span>Memory <b>{live.memory_mb < 102 ? formatSize(live.memory_mb) : gb(live.memory_mb)}</b> of {gb(live.budget_mb)} GB</span>
             <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
               aria-label="Memory budget" />
             <span>CPU <b>{Math.round(live.cpu_percent)}%</b> of {live.cores} cores</span>
@@ -264,17 +308,18 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
                 {busy ? "Starting…" : "Start"}
               </button>
             )}
-            {(vm.state === "running" || vm.state === "starting") && actions.stop && (
-              <button type="button" disabled={busy} onClick={() => open("stop")}>
-                Stop
-              </button>
-            )}
             {vm.reason_code === "wsl_off" && actions.turnOnWsl && (
               <button type="button" disabled={busy} onClick={() => run(actions.turnOnWsl)}>
                 Turn on WSL
               </button>
             )}
           </>
+        )}
+        {/* On Linux too: its containers run in a VM, and the slow one is stopped here. */}
+        {vm && (vm.state === "running" || vm.state === "starting") && actions.stop && (
+          <button type="button" disabled={busy} onClick={() => open("stop")}>
+            Stop
+          </button>
         )}
         </span>
       </div>
@@ -292,33 +337,57 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
         <p className={styles.note}>Images and sizes are the last known; Start the VM to refresh them.</p>
       )}
 
+      {silent && (
+        <p role="status" className={styles.error}>
+          {[health?.text ?? "Ducky's Linux VM is on but gives no answer.", health?.fix].filter(Boolean).join(" ")}{" "}
+          <button type="button" disabled={busy} onClick={() => open("revive")}>
+            {busy ? "Starting again…" : "Stop and start"}
+          </button>
+        </p>
+      )}
+
       {upgrade && (
-        <div className={styles.upgrade} role="status" data-upgrade={upgrade.state}>
-          {upgrade.state === "waiting" && (
+        <div className={styles.upgrade} role="status" data-upgrade={upgradeState}>
+          {upgradeState === "waiting" && (
+            <>
+              {actions.migrate && running.length > 0 ? (
+                <span>
+                  Engine {upgrade.to_version} is ready. Stop {plural(running.length, "container")} to migrate:{" "}
+                  {running.join(", ")}.
+                </span>
+              ) : (
+                <span>
+                  Engine {upgrade.to_version} is ready; the update waits until nothing runs in the machine
+                  {upgrade.detail ? ` (${upgrade.detail})` : ""}.
+                </span>
+              )}
+              {actions.migrate && (
+                <button type="button" disabled={busy || running.length > 0} onClick={() => open("migrate")}>
+                  Migrate…
+                </button>
+              )}
+            </>
+          )}
+          {upgradeState === "upgrading" && (
             <span>
-              Engine {upgrade.to_version} is ready; the update waits until nothing runs in the machine
-              {upgrade.detail ? ` (${upgrade.detail})` : ""}.
+              Updating the engine {upgrade.from_version} → {upgrade.to_version}: stopping the VM, starting it with the
+              new engine, checking it…
             </span>
           )}
-          {upgrade.state === "upgrading" && (
-            <span>
-              Updating the engine {upgrade.from_version} → {upgrade.to_version}…
-            </span>
-          )}
-          {upgrade.state === "migration_offered" && (
+          {upgradeState === "migration_offered" && (
             <>
               <span>
                 Engine {upgrade.to_version} needs a migration. {upgrade.from_version} keeps running until you
                 choose.
               </span>
               {actions.migrate && (
-                <button type="button" disabled={busy} onClick={() => open("migrate")}>
+                <button type="button" disabled={busy || running.length > 0} onClick={() => open("migrate")}>
                   Migrate…
                 </button>
               )}
             </>
           )}
-          {upgrade.state === "failed" && (
+          {upgradeState === "failed" && (
             <>
               <span>
                 Update to {upgrade.to_version} failed{upgrade.detail ? `: ${upgrade.detail}` : ""}. Ducky kept engine{" "}
@@ -327,6 +396,11 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
               {actions.recover && (
                 <button type="button" disabled={busy} onClick={() => run(actions.recover)}>
                   Recover
+                </button>
+              )}
+              {actions.migrate && (
+                <button type="button" disabled={busy || running.length > 0} onClick={() => open("migrate")}>
+                  Try again…
                 </button>
               )}
             </>
@@ -339,11 +413,22 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
           {message}
         </p>
       )}
+      {told && (
+        <p role="status" className={styles.note}>
+          {told}
+        </p>
+      )}
+      {coming && vm?.state !== "running" && (
+        <p role="status" className={styles.note}>
+          {coming}
+        </p>
+      )}
 
       {checking && checks && (
         <CheckDialog
           api={checks}
           wsl={os === "windows" ? wsl : null}
+          reset={reset}
           onClose={() => {
             setChecking(false);
             restore?.();
@@ -368,6 +453,11 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
           )}
         </ConfirmBox>
       )}
+      {confirm === "revive" && (
+        <ConfirmBox title="Stop and start the sandbox VM?" confirmLabel="Stop and start" onCancel={close} onConfirm={() => run(revive)}>
+          Containers in it stop. Their data stays.
+        </ConfirmBox>
+      )}
       {confirm === "remove" && (
         <ConfirmBox
           title="Remove the sandbox VM?"
@@ -386,10 +476,10 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
           title={`Migrate to engine ${upgrade.to_version}?`}
           confirmLabel="Migrate"
           onCancel={close}
-          onConfirm={() => run(actions.migrate)}
+          onConfirm={() => void migrate()}
         >
-          Ducky stages a separate copy, checks it, then switches. Engine {upgrade.from_version} and its data stay until
-          the new one passes; if it fails you can recover.
+          Ducky stops the VM, starts it with the new engine and checks it. Engine {upgrade.from_version} and its data stay
+          until the new one passes; if it fails, Ducky goes back to {upgrade.from_version}.
         </ConfirmBox>
       )}
     </section>

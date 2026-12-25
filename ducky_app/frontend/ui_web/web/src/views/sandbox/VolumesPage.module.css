@@ -13,7 +13,12 @@
 .toolbar {
   display: flex;
   align-self: flex-end;
-  margin-bottom: -44px; /* beside the first heading */
+  margin-bottom: -44px; /* beside the sort and filter line */
+}
+
+/* A narrow page has no room beside that line: Refresh takes a line of its own. */
+:global(.sandbox-tab[data-layout="single"]) .toolbar {
+  margin-bottom: 0;
 }
 
 .card {
@@ -28,6 +33,7 @@
 
 .head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -88,6 +94,16 @@
   gap: 8px 10px;
   color: var(--fg-dim);
   font-size: 12px;
+}
+
+.actions > *,
+.actions input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.actions > span {
+  overflow-wrap: anywhere;
 }
 
 .job {

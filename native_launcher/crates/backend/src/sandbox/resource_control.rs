@@ -44,7 +44,7 @@ pub const GUEST_RESERVE_MB: u64 = 512;
 const MB: u64 = 1024 * 1024;
 
 /// What the budgets are resolved from.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub settings: SandboxSettings,
     /// Who holds the caps (S6.14); `Watched` until a probe said more.
@@ -83,6 +83,41 @@ pub fn budgets_of(s: &State) -> Budgets {
         clusters: within_vm(budget::cluster_budget(s.settings.clusters).budget, s.vm_mb),
         apps: programs::apps_budget(s.settings.apps),
     }
+}
+
+/// `project`'s own budget, never above the containers budget; `None` when it has none. A
+/// figure it leaves at 0 is the containers budget's.
+pub fn project_budget(s: &State, project: &str) -> Option<Budget> {
+    let row = s.settings.projects.get(project)?;
+    let total = budgets_of(s).containers;
+    let memory_mb = if row.memory_gb > 0.0 { ((row.memory_gb * 1024.0).round() as u64).min(total.memory_mb) } else { total.memory_mb };
+    Some(Budget { memory_mb, cpus: if row.cores > 0 { row.cores.min(total.cpus) } else { total.cpus } })
+}
+
+/// The projects with a memory budget of their own and their running containers, for the
+/// watchdog. A project is its containers' compose project (or pod), whichever chat runs them.
+fn projects_of(s: &State, services: &[Service]) -> Vec<watchdog::Project> {
+    s.settings
+        .projects
+        .iter()
+        .filter(|(_, row)| row.memory_gb > 0.0)
+        .filter_map(|(name, _)| {
+            let members = services
+                .iter()
+                .filter(|x| x.running && x.project == *name)
+                .map(|x| watchdog::Member {
+                    row: Watched {
+                        target: Target { name: x.row.clone(), kind: "container".into(), sandbox: x.owner.clone(), measure: Measure::Containers(vec![x.row.clone()]), limit_mb: None },
+                        kind: Kind::Container,
+                        cpus: None,
+                        held_by_os: false,
+                    },
+                    up_secs: x.up_secs,
+                })
+                .collect();
+            Some(watchdog::Project { name: name.clone(), memory_mb: project_budget(s, name)?.memory_mb, members })
+        })
+        .collect()
 }
 
 /// Which budgets the OS holds at `level`. No OS caps the sum of sandbox apps.
@@ -127,7 +162,7 @@ fn state() -> MutexGuard<'static, State> {
 
 /// The numbers now.
 pub fn now() -> State {
-    *state()
+    state().clone()
 }
 
 /// The three budgets now (the watchdog's, `sandbox_limits`' and the per-service preview's).
@@ -501,8 +536,17 @@ impl watchdog::Host for Monitor {
     fn held(&self) -> HeldByOs {
         held_by_os(caps_level())
     }
+    fn projects(&self) -> Vec<watchdog::Project> {
+        let s = now();
+        if s.settings.projects.is_empty() {
+            return Vec::new();
+        }
+        projects_of(&s, &(sources().services)())
+    }
+    /// Below `total`, or while a project has a memory budget of its own: no OS holds that sum.
     fn watch_containers(&self) -> bool {
-        caps_level() != CapsLevel::Total
+        let s = state();
+        s.level != CapsLevel::Total || s.settings.projects.values().any(|p| p.memory_gb > 0.0)
     }
     fn snapshot(&self, targets: &[Target], with_containers: bool, budget: Option<Budget>) -> Snapshot {
         let services = (sources().services)();
@@ -631,13 +675,84 @@ fn kept_shown(chat: &str, names: Vec<String>, now: Instant, read: impl FnOnce() 
     caps
 }
 
+/// The project `row` belongs to: its service's, else the stack its name starts with.
+fn project_of(services: &[Service], chat: &str, row: &Row) -> Option<String> {
+    let container = row.container.as_deref()?;
+    let known = services.iter().find(|s| s.owner == chat && s.row == container).map(|s| s.project.clone());
+    known.or_else(|| row.name.split_once('/').map(|(stack, _)| stack.to_string())).filter(|p| !p.is_empty())
+}
+
+/// Refuses a cap that takes `project` over `budget`: the new cap and what the project's
+/// `others` may take. One without a cap of its own (it shows the whole `total`) counts with
+/// what it uses now. A 0 leaves that figure as it is.
+fn project_refusal(project: &str, budget: Budget, total: Budget, others: &[Row], memory_mb: u64, cpus: f64) -> Option<Value> {
+    let taken_mb: u64 = others.iter().map(|r| if r.memory_mb < total.memory_mb { r.memory_mb } else { r.used_mb }).sum();
+    let taken_cpus: f64 = others.iter().map(|r| r.cpus).filter(|c| *c < f64::from(total.cpus)).sum();
+    let memory = memory_mb > 0 && taken_mb + memory_mb > budget.memory_mb;
+    let cores = cpus > 0.0 && taken_cpus + cpus > f64::from(budget.cpus);
+    (memory || cores).then(|| {
+        json!({
+            "ok": false,
+            "code": "over_budget",
+            "error": format!(
+                "{project}'s budget is {} MB and {} cores, and its other containers take {taken_mb} MB and {taken_cpus} cores of it: raise the project's budget in Limits first.",
+                budget.memory_mb, budget.cpus
+            ),
+        })
+    })
+}
+
+/// The refusal for a cap on `chat`'s `row` that takes its project over its own budget.
+fn over_project(chat: &str, row: &Row, rows: &[Row], memory_mb: u64, cpus: f64) -> Option<Value> {
+    if row.kind == RowKind::Cluster {
+        return None;
+    }
+    let s = now();
+    let services = (sources().services)();
+    let project = project_of(&services, chat, row)?;
+    let budget = project_budget(&s, &project)?;
+    let others: Vec<Row> = rows.iter().filter(|r| r.name != row.name && project_of(&services, chat, r).as_deref() == Some(project.as_str())).cloned().collect();
+    project_refusal(&project, budget, budgets_of(&s).containers, &others, memory_mb, cpus)
+}
+
+/// The name of `chat`'s row that `asked` means: the row's own, a stack's service as the other
+/// tools take it (`shop/web`), its container's, or the name a lone container was given. No such
+/// row: `asked`, which finds none either.
+pub fn row_named(chat: &str, asked: &str) -> String {
+    named_in(&super::inventory::limit_rows(chat), chat, asked.trim(), &|container| super::containers::plain_name(chat, container))
+}
+
+fn named_in(rows: &[Row], chat: &str, asked: &str, given: &dyn Fn(&str) -> Option<String>) -> String {
+    let full = asked.split_once('/').map(|(stack, service)| format!("{}/{service}", super::vm::stacks::project_name(chat, stack)));
+    let own = rows.iter().find(|r| r.name == asked);
+    let found = own.or_else(|| rows.iter().find(|r| Some(&r.name) == full.as_ref() || r.container.as_deref() == Some(asked)));
+    let found = found.or_else(|| rows.iter().find(|r| given(&r.name).as_deref() == Some(asked)));
+    found.map_or_else(|| asked.to_string(), |r| r.name.clone())
+}
+
+/// The refusal when this cap on `chat`'s row `name` takes its project over the project's own
+/// budget; `None` when it fits, there is no such row, or no project has a budget. Blocks.
+pub fn project_refuses(chat: &str, name: &str, memory_mb: u64, cpus: f64) -> Option<Value> {
+    if now().settings.projects.is_empty() {
+        return None;
+    }
+    let rows = limits_host(chat).rows();
+    let row = rows.iter().find(|r| r.name == name)?;
+    over_project(chat, row, &rows, memory_mb, cpus)
+}
+
+/// [`limits::change`] for `chat`'s row `name`, held to its project's budget first.
+fn change_limits(chat: &str, name: &str, memory_mb: u64, cpus: f64, force: bool) -> Value {
+    project_refuses(chat, name, memory_mb, cpus).unwrap_or_else(|| limits::change(&limits_host(chat), budgets(), caps_level(), name, memory_mb, cpus, force))
+}
+
 /// The tab's `sandbox_set_limits`: one row of `chat`, by its own name or its container's.
 pub fn set_limits(chat: &str, name: &str, memory_mb: u64, cpus: f64, force: bool) -> Value {
     let host = limits_host(chat);
     let Some(row) = host.rows().into_iter().find(|r| r.name == name || r.container.as_deref() == Some(name)) else {
         return json!({"ok": false, "code": "not_found", "error": format!("{name} isn't running, so it has no cap to change.")});
     };
-    let mut out = limits::change(&host, budgets(), caps_level(), &row.name, memory_mb, cpus, force);
+    let mut out = change_limits(chat, &row.name, memory_mb, cpus, force);
     if out["code"] == "below_use" {
         // The tab asks the person, then sends it again with `force`.
         out["ask"] = format!("{name} uses {} MB now. A {memory_mb} MB cap can stop it. Set it anyway?", row.used_mb).into();
@@ -700,6 +815,19 @@ fn usage_now(row: &str) -> (f64, u64) {
     super::stats::meter().history(row).last().map_or((0.0, 0), |p| (p.cpu_percent, p.memory_mb))
 }
 
+/// The memory each running project's containers use now, in MB (the meter's last look).
+pub fn projects_in_use() -> std::collections::BTreeMap<String, u64> {
+    use_of(&(sources().services)(), usage_now)
+}
+
+fn use_of(services: &[Service], usage: impl Fn(&str) -> (f64, u64)) -> std::collections::BTreeMap<String, u64> {
+    let mut out = std::collections::BTreeMap::new();
+    for s in services.iter().filter(|s| s.running && !s.project.is_empty()) {
+        *out.entry(s.project.clone()).or_default() += usage(&s.row).1;
+    }
+    out
+}
+
 fn find<'a>(services: &'a [Service], project: &str, service: &str) -> Option<&'a Service> {
     // ponytail: the first owner wins if two chats reuse a project and service name.
     services.iter().find(|s| s.project == project && s.service == service)
@@ -744,7 +872,7 @@ fn limits_result(out: &Value) -> Result<(), String> {
 fn write_now(owner: &str, project: &str, service: &str, field: &str, spec: &changes::Spec) -> Result<(), String> {
     match field {
         // The service's row as `sandbox_limits` names it (`stack/service`); never forced past its use.
-        "cap" => limits_result(&limits::change(&limits_host(owner), budgets(), caps_level(), &format!("{project}/{service}"), spec.memory_mb, spec.cpus, false)),
+        "cap" => limits_result(&change_limits(owner, &format!("{project}/{service}"), spec.memory_mb, spec.cpus, false)),
         "image" => write_image(owner, project, service, &spec.image),
         other => Err(format!("bad_argument: no writer for {other}")),
     }
@@ -828,7 +956,7 @@ mod tests {
     }
 
     fn pc(gb: u64, vm_gb: Option<u64>, level: CapsLevel) -> State {
-        let settings = SandboxSettings { containers: AUTO, clusters: AUTO, apps: AUTO, idle_stop: std::time::Duration::from_secs(600) };
+        let settings = SandboxSettings { containers: AUTO, clusters: AUTO, apps: AUTO, ..SandboxSettings::from_fields(|_| Value::Null) };
         State { settings, level, pc_mb: gb * 1024, threads: 8, vm_mb: vm_gb.map(|g| g * 1024) }
     }
 
@@ -883,6 +1011,55 @@ mod tests {
     }
 
     #[test]
+    fn a_project_budget_never_passes_the_total() {
+        let mut s = pc(32, Some(8), CapsLevel::Total);
+        s.settings.containers = Setting { memory_gb: 4.0, cores: 4 };
+        s.settings.projects.insert("shop".into(), Setting { memory_gb: 2.0, cores: 0 });
+        s.settings.projects.insert("big".into(), Setting { memory_gb: 32.0, cores: 16 });
+        assert_eq!(project_budget(&s, "shop"), Some(Budget { memory_mb: 2048, cpus: 4 }), "no cores of its own: the total's");
+        assert_eq!(project_budget(&s, "big"), Some(Budget { memory_mb: 4096, cpus: 4 }), "the total still wins");
+        assert_eq!(project_budget(&s, "other"), None);
+    }
+
+    #[test]
+    fn the_watchdog_gets_a_projects_running_containers_only() {
+        let mut s = pc(16, Some(8), CapsLevel::Total);
+        s.settings.projects.insert("shop".into(), Setting { memory_gb: 2.0, cores: 0 });
+        s.settings.projects.insert("cores-only".into(), Setting { memory_gb: 0.0, cores: 2 });
+        let of = |project: &str, row: &str, running: bool| Service { owner: "c1".into(), project: project.into(), row: row.into(), running, up_secs: 40, ..Service::default() };
+        let services = [of("shop", "shop-web", true), of("shop", "shop-old", false), of("api", "api-web", true), of("", "lone", true)];
+        let projects = projects_of(&s, &services);
+        assert_eq!(projects.len(), 1, "a project without a memory budget has nothing to watch");
+        assert_eq!((projects[0].name.as_str(), projects[0].memory_mb), ("shop", 2048));
+        assert_eq!(projects[0].members.iter().map(|m| (m.row.target.name.as_str(), m.up_secs)).collect::<Vec<_>>(), [("shop-web", 40)]);
+        assert_eq!(use_of(&services, |_| (0.0, 300)), std::collections::BTreeMap::from([("shop".to_string(), 300), ("api".to_string(), 300)]));
+    }
+
+    #[test]
+    fn a_cap_that_takes_the_project_over_its_budget_is_refused() {
+        let row = |name: &str, memory_mb: u64, cpus: f64, used_mb: u64| Row {
+            name: format!("shop/{name}"),
+            kind: RowKind::Service,
+            memory_mb,
+            cpus,
+            used_mb,
+            held_by: HeldBy::Os,
+            container: Some(format!("shop-{name}")),
+        };
+        let (budget, total) = (Budget { memory_mb: 2048, cpus: 2 }, Budget { memory_mb: 8192, cpus: 8 });
+        // `db` has a cap; `web` has none of its own (it shows the total) and uses 300 MB.
+        let others = [row("db", 1024, 1.0, 200), row("web", 8192, 8.0, 300)];
+        assert_eq!(project_refusal("shop", budget, total, &others, 700, 1.0), None);
+        let out = project_refusal("shop", budget, total, &others, 1024, 0.0).expect("1024 + 1024 + 300 is over 2048");
+        assert_eq!(out["code"], "over_budget");
+        assert!(out["error"].as_str().unwrap().starts_with("shop's budget is 2048 MB and 2 cores"), "{out}");
+        assert!(project_refusal("shop", budget, total, &others, 0, 1.5).is_some(), "cores are held too");
+        let services = [Service { owner: "c1".into(), project: "store".into(), row: "shop-db".into(), ..Service::default() }];
+        assert_eq!(project_of(&services, "c1", &others[0]).as_deref(), Some("store"), "as its service says");
+        assert_eq!(project_of(&services, "c1", &others[1]).as_deref(), Some("shop"), "else by its name");
+    }
+
+    #[test]
     fn what_the_os_holds_follows_the_caps_level() {
         let all = HeldByOs { containers: true, clusters: true, apps: false };
         assert_eq!(held_by_os(CapsLevel::Total), all);
@@ -926,6 +1103,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stacks_service_is_found_by_the_name_other_tools_take() {
+        let project = crate::sandbox::vm::stacks::project_name("chat-a", "shop");
+        let service = |name: String, container: String| Row { name, kind: RowKind::Service, memory_mb: 0, cpus: 0.0, used_mb: 0, held_by: HeldBy::Os, container: Some(container) };
+        let web = format!("{project}/web");
+        let rows = [service(web.clone(), format!("{project}-web-1")), service("blog/web".into(), "blog-web-1".into())];
+        for asked in ["shop/web", &web, &format!("{project}-web-1")] {
+            assert_eq!(named_in(&rows, "chat-a", asked, &|_| None), web, "{asked}");
+        }
+        assert_eq!(named_in(&rows, "chat-a", "blog/web", &|_| None), "blog/web", "a row's own name comes first");
+        // Another chat's `shop` has another name, and what is not there stays as it was asked.
+        assert_eq!(named_in(&rows, "chat-b", "shop/web", &|_| None), "shop/web");
+        assert_eq!(named_in(&rows, "chat-a", "shop/none", &|_| None), "shop/none");
+        // A lone container, by the name it was given (seen live: `alone` found no row).
+        let rows = [service("ducky-chat-a-mail-1".into(), "ducky-chat-a-mail-1".into())];
+        let given = |container: &str| (container == "ducky-chat-a-mail-1").then(|| "mail".to_string());
+        assert_eq!(named_in(&rows, "chat-a", "mail", &given), "ducky-chat-a-mail-1");
+        assert_eq!(named_in(&rows, "chat-a", "post", &given), "post");
+    }
+
+    #[test]
     fn a_sleeping_engine_is_never_counted_or_stopped() {
         let rows = [row("db", Kind::Container)];
         let s = pc(16, Some(8), CapsLevel::Watched);
@@ -953,6 +1150,26 @@ mod tests {
         let refused = settings::set_budget(&api, &serde_json::json!({"sandbox_cpu_budget": 65})).await.unwrap();
         assert!(refused.get("error").is_some(), "{refused}");
         assert_eq!(now().settings.containers, Setting { memory_gb: 7.0, cores: 7 }, "a refused patch changes nothing that is kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_saved_page_counts_at_once_and_moves_the_generation() {
+        use crate::sandbox::vm::idle;
+        let _one = KEPT.lock().await;
+        let dir = std::env::temp_dir().join(format!("ducky-page-save-{}-{}", std::process::id(), crate::sandbox::paths::now() as u64));
+        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let held = settings::page(&api).await["generation"].clone();
+        let patch = json!({"sandbox_idle_stop_minutes": 30, "sandbox_project_budgets": {"shop": {"memory_gb": 2, "cores": 0}}});
+        let saved = settings::save_page(&api, &patch, &held).await;
+        assert_eq!((&saved["ok"], &saved["settings"]["sandbox_idle_stop_minutes"]), (&json!(true), &json!(30)), "{saved}");
+        assert_ne!(saved["generation"], held);
+        assert_eq!(now().settings.projects["shop"], Setting { memory_gb: 2.0, cores: 0 });
+        // The other window still holds the old generation.
+        assert_eq!(settings::save_page(&api, &json!({"sandbox_idle_stop_minutes": 5}), &held).await["code"], "stale_generation");
+        assert_eq!(now().settings.idle_stop, Duration::from_secs(30 * 60));
+        idle::apply_setting(idle::IDLE_AFTER);
+        apply(SandboxSettings::from_fields(|_| Value::Null));
         let _ = std::fs::remove_dir_all(dir);
     }
 

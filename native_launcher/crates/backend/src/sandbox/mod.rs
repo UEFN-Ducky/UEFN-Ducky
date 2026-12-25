@@ -63,6 +63,69 @@ pub mod walls;
 pub mod watchdog;
 pub mod wsl;
 
+// One file per feature: `tab` answers the panel, `agent` an agent's tool.
+pub mod all_logs;
+pub mod autostart;
+pub mod bake;
+pub mod base_update;
+pub mod build_checks;
+pub mod build_insight;
+pub mod certs;
+pub mod cleanup_schedule;
+pub mod cli;
+pub mod cluster_options;
+pub mod compose_kube;
+pub mod compose_watch;
+pub mod container_life;
+pub mod copy_in;
+pub mod debug_shell;
+pub mod devcontainer;
+pub mod devices;
+pub mod emulation;
+pub mod engine_door;
+pub mod env_store;
+pub mod extra_folders;
+pub mod extras;
+pub mod file_edit;
+pub mod file_sync;
+pub mod git_identity;
+pub mod gpu;
+pub mod health_watch;
+pub mod helm_view;
+pub mod hub_search;
+pub mod image_detail;
+pub mod init_project;
+pub mod key_gate;
+pub mod kit;
+pub mod label;
+pub mod mirrors;
+pub mod models;
+pub mod names;
+pub mod net_log;
+pub mod net_rules;
+pub mod notices;
+pub mod own_distro;
+pub mod place;
+pub mod platform_notice;
+pub mod proxy;
+pub mod publish;
+pub mod reset;
+pub mod run_files;
+pub mod run_line;
+pub mod run_options;
+pub mod sbom;
+pub mod scan;
+pub mod signatures;
+pub mod slow_vm;
+pub mod ssh_door;
+pub mod stack_jobs;
+pub mod tab;
+pub mod templates;
+pub mod terms;
+pub mod vm_disk;
+pub mod vm_move;
+pub mod volume_tools;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -198,6 +261,22 @@ fn table_and_ports(progs: Vec<Arc<programs::Program>>) -> impl FnOnce() -> (crat
 
 // ── what an agent calls ─────────────────────────────────────────────────────
 
+/// `sandbox_open` in `project`: a sandbox that is new starts from its project's default template
+/// (`template` in the answer says how that went; one that can't be used leaves it empty).
+async fn open_for(conv_id: &str, project: &str) -> Result<Value, String> {
+    let (cid, project) = (conv_id.to_string(), project.to_string());
+    let wanted = blocking(move || if paths::exists(&cid) { None } else { templates::for_open(&templates::Store::this_ducky(), &cid, &project, "") }).await?;
+    let used = match wanted {
+        Some(name) => Some(templates::use_in(conv_id, &name, false).await),
+        None => None,
+    };
+    let mut out = open_sandbox(conv_id).await?;
+    if let Some(used) = used {
+        out["template"] = used;
+    }
+    Ok(out)
+}
+
 async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
     let cid = conv_id.to_string();
     let mut out = blocking(move || {
@@ -226,7 +305,12 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
             let (cid, dir) = (conv_id.to_string(), PathBuf::from(crate::store::pyjson::pystr(&out["path"])));
             out["walls"] = json!("vm");
             match blocking(move || vm::start_box(&cid, &dir)).await? {
-                Ok(vm::guest::BoxReady::Ready(_)) => out["box"] = json!("ready"),
+                Ok(vm::guest::BoxReady::Ready(_)) => {
+                    out["box"] = json!("ready");
+                    if let Some(remade) = vm::guest::take_remade(conv_id) {
+                        add_hint(&mut out, remade);
+                    }
+                }
                 Ok(vm::guest::BoxReady::SettingUp) => out["box"] = json!("setting_up"),
                 Err(error) => out["box_error"] = json!(error),
             }
@@ -263,6 +347,20 @@ fn setup_at(level: &walls::level::Level) -> SetupAt {
         walls::level::Level::Missing(fix) => SetupAt::Refused(fix.clone()),
         _ => SetupAt::Pc,
     }
+}
+
+/// The publisher's terms the person has to agree to before `runtime` is downloaded for this
+/// chat's sandbox. None: nothing to ask, or nothing to download.
+pub(crate) async fn setup_terms(conv_id: &str, runtime: &str) -> Option<&'static terms::Terms> {
+    let (cid, name) = (conv_id.to_string(), runtime.to_string());
+    let due = blocking(move || {
+        if setup_at(&walls::level::level_for(&cid)) != SetupAt::Pc {
+            return None;
+        }
+        let sandbox = paths::sandbox_dir(&cid, false).ok();
+        runtimes::languages::terms_due(sandbox.as_deref(), &name)
+    });
+    due.await.ok().flatten()
 }
 
 /// What `open` does with a sandbox's box.
@@ -447,6 +545,31 @@ fn add_env_fixes(given: &mut Map<String, Value>, fixes: &[(&str, &str)]) {
     }
 }
 
+/// Git's variables for this chat's runs; none on a system where they come later.
+pub(crate) async fn git_vars(conv_id: &str) -> Vec<(String, String)> {
+    if platform_notice::later_here("git_identity").is_some() { Vec::new() } else { git_identity::for_run(conv_id).await }
+}
+
+/// What the person saved for this chat's programs, added to what a start brings itself (which
+/// wins): its variables, its keys and Git's name. Answers a sentence for each key the program
+/// goes without. Blocks (files, the credential store, the walls' level).
+pub(crate) fn add_saved(conv_id: &str, given: &mut Map<String, Value>, git: Vec<(String, String)>) -> Vec<String> {
+    env_store::add_to(given, env_store::for_run(conv_id, ""));
+    let keys = key_gate::for_run(conv_id);
+    env_store::add_to(given, keys.env);
+    env_store::add_to(given, git);
+    keys.notes
+}
+
+/// At a run's end: what its new commits hold that runs by itself on the PC, and that they are
+/// unsigned where the repo wants signatures. Each is said once.
+async fn work_hints(conv_id: &str) -> Vec<String> {
+    if platform_notice::later_here("run_files").is_some() {
+        return Vec::new();
+    }
+    [run_files::hint(conv_id).await, git_identity::hint(conv_id).await].into_iter().flatten().collect()
+}
+
 /// `_took`.
 fn took(secs: f64) -> String {
     let secs = secs.round() as i64;
@@ -598,15 +721,16 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     if !why.is_empty() {
         return Ok(fail(why));
     }
-    let (cid, cmd) = (conv_id.to_string(), command.to_string());
-    let (sandbox, changed) = blocking(move || {
+    let (cid, cmd, git) = (conv_id.to_string(), command.to_string(), git_vars(conv_id).await);
+    let (sandbox, changed, notes) = blocking(move || {
         let sandbox = paths::sandbox_dir(&cid, true)?;
         let mut fixes = Map::new();
         env_fixes_for(&cid, &mut fixes);
+        let notes = add_saved(&cid, &mut fixes, git);
         let env = paths::sandbox_env(&sandbox, &fixes);
         let changed: Vec<(String, String)> = env.into_iter().filter(|(key, value)| std::env::var(key).ok().as_deref() != Some(value.as_str())).collect();
         paths::record(&sandbox, "run", json!({"command": cmd}));
-        Ok::<_, String>((sandbox, changed))
+        Ok::<_, String>((sandbox, changed, notes))
     })
     .await??;
     let work = sandbox.join("work").to_string_lossy().into_owned();
@@ -633,6 +757,9 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
         loopback_hint(conv_id, &mut out);
+        for hint in notes.into_iter().chain(work_hints(conv_id).await) {
+            add_hint(&mut out, &hint);
+        }
         let cid = conv_id.to_string();
         let _ = blocking(move || {
             paths::touch(&sandbox);
@@ -685,8 +812,14 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         add_trust_hint(&mut out);
         loopback_hint(conv_id, &mut out);
         add_denied_hint(native_windows, trace, &mut out);
+        for hint in work_hints(conv_id).await {
+            add_hint(&mut out, &hint);
+        }
         out
     };
+    for note in &notes {
+        add_hint(&mut out, note);
+    }
     // Asked for a trace where the walls can't tell (not Windows' native walls): said so.
     if let (true, Value::Object(fields)) = (trace, &mut out) {
         walls::denials::add_to_answer(fields, None);
@@ -768,6 +901,10 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         }
         if let Some(hint) = local_servers::hint(&conv, &format!("{kept}\n{}", crate::store::pyjson::pystr(&result["error"]))) {
             add_hint(&mut result, hint);
+            body.push_str(&format!("\nHint: {hint}"));
+        }
+        for hint in work_hints(&conv).await {
+            add_hint(&mut result, &hint);
             body.push_str(&format!("\nHint: {hint}"));
         }
         // The run and its terminal have ended: the letter goes back.
@@ -1049,7 +1186,8 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
         return Ok(fail(format!("Too many sandbox programs running ({mine} here, {all} in all). Stop some with sandbox_stop first.")));
     }
     let (cid, program, cwd, name, box_dir) = (conv_id.to_string(), program.to_string(), cwd.to_string(), name.to_string(), sandbox.clone());
-    let started = blocking(move || -> Result<Result<Arc<programs::Program>, Value>, String> {
+    let git = git_vars(conv_id).await;
+    let started = blocking(move || -> Result<Result<(Arc<programs::Program>, Vec<String>), Value>, String> {
         let mut workdir = if cwd.is_empty() { box_dir.join("work") } else { PathBuf::from(&cwd) };
         if !workdir.is_absolute() {
             // Relative to the work folder ("app"), or to the sandbox itself ("work/app", "downloads/x").
@@ -1087,10 +1225,12 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
             given.insert(key.clone(), json!(port.to_string()));
         }
         env_fixes_for(&cid, &mut given);
-        let run_env: BTreeMap<String, String> = paths::sandbox_env(&box_dir, &given);
+        // Filled before the saved ones go in: an argument is recorded and shown, a key never is.
         for arg in argv.iter_mut().skip(1) {
             *arg = fill(arg, &given);
         }
+        let notes = add_saved(&cid, &mut given, git);
+        let run_env: BTreeMap<String, String> = paths::sandbox_env(&box_dir, &given);
         if !Path::new(&argv[0]).is_absolute() {
             // A bare name is looked up on the sandbox's PATH, not Ducky's own.
             let path = run_env.get("PATH").cloned().unwrap_or_default();
@@ -1113,11 +1253,11 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
             json!({"pid": prog.pid, "name": shown, "log": log_name, "command": argv, "ports": port_map, "program": program, "args": args, "cwd": workdir.to_string_lossy(), "env": env}),
         );
         paths::touch(&box_dir);
-        Ok(Ok(prog))
+        Ok(Ok((prog, notes)))
     })
     .await??;
-    let prog = match started {
-        Ok(prog) => prog,
+    let (prog, notes) = match started {
+        Ok(started) => started,
         Err(refused) => return Ok(refused),
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1153,6 +1293,9 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
                 None => exited_at_once(&prog.name, code, &tail_text),
             });
         }
+    }
+    for note in &notes {
+        add_hint(&mut out, note);
     }
     Ok(out)
 }
@@ -1267,8 +1410,11 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     // (the VM least of all: asking it for a box would set the VM up for a no-op).
     let folder = sandbox.clone();
     if !blocking(move || folder.is_dir()).await? && programs::of(conv_id).is_empty() {
+        teardown::forget_choices(conv_id).await;
         return Ok(json!({"ok": true, "worktrees_removed": [], "could_not_remove": []}));
     }
+    let cid = conv_id.to_string();
+    let before = blocking(move || listed_rows(inventory::shared().as_deref(), &cid)).await.unwrap_or_default();
     // Its stacks and Kubernetes-file pods run in the VM, not in the folder: they go too.
     let cid = conv_id.to_string();
     let containers = blocking(move || {
@@ -1286,9 +1432,12 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     .await
     .unwrap_or_else(|error| json!({"removed": [], "failed": [error]}));
     let mut answer = teardown::chat(Some(api), conv_id, teardown::Why::Clear).await;
-    answer["removed"] = containers["removed"].clone();
-    if containers["failed"].as_array().is_some_and(|f| !f.is_empty()) {
-        answer["containers_failed"] = containers["failed"].clone();
+    // The teardown's clusters stand beside the stacks and pods.
+    let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    answer["removed"] = json!([rows(&containers["removed"]), rows(&answer["clusters_removed"])].concat());
+    let failed = [rows(&containers["failed"]), rows(&answer["clusters_kept"])].concat();
+    if !failed.is_empty() {
+        answer["containers_failed"] = json!(failed);
     }
     let failed = blocking(move || {
         let failed = paths::remove_tree(&sandbox);
@@ -1301,11 +1450,73 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     })
     .await?;
     forget_size(conv_id);
+    // Last, once the teardown ended its apps and its box too: the tab's next read has none of them.
+    let cid = conv_id.to_string();
+    let (gone, kept) = blocking(move || {
+        let (inv, asleep) = (inventory::shared(), vm_asleep(vm::production().as_deref()));
+        let gone = rows_gone(inv.as_deref(), &before, &app_rows_of(&cid), asleep);
+        (gone, containers_kept(inv.as_deref(), &cid, asleep))
+    })
+    .await
+    .unwrap_or_default();
+    answer["gone"] = json!(gone);
+    if !kept.is_empty() {
+        answer["containers_kept"] = json!(kept);
+        answer["note"] = json!("A clear keeps the containers made one by one (containers_kept), running or not. Delete them on the Sandbox tab when nobody needs them.");
+    }
     answer["ok"] = json!(failed.is_empty());
     answer["could_not_remove"] = json!(failed.iter().take(10).collect::<Vec<_>>());
     Ok(answer)
 }
 
+/// The rows `sandbox_rows` lists for one chat, by id: the engine's with their kind, and its
+/// running apps. The sandbox's own row is left out (its folder is what `ok` answers for).
+#[derive(Default)]
+struct Listed {
+    engine: Vec<(String, String)>,
+    apps: Vec<String>,
+}
+
+/// From the inventory's cache and the process table: asks the engine nothing. Blocking.
+fn listed_rows(inv: Option<&inventory::Inventory>, conv_id: &str) -> Listed {
+    let engine = inv.map(inventory::Inventory::snapshots).unwrap_or_default().into_iter().flat_map(|s| s.rows).filter(|r| r.owner_chat == conv_id).map(|r| (r.kind, r.id)).collect();
+    Listed { engine, apps: app_rows_of(conv_id) }
+}
+
+fn app_rows_of(conv_id: &str) -> Vec<String> {
+    programs::of(conv_id).iter().filter(|p| p.alive()).map(|p| format!("app:{conv_id}/{}", p.name)).collect()
+}
+
+/// After a clear: every kind that held one of the chat's rows is listed again now, and the ids
+/// no longer listed are answered. A sleeping VM (`asleep`) is asked nothing: its rows stay saved
+/// and are listed again once it is up. Blocking.
+fn rows_gone(inv: Option<&inventory::Inventory>, before: &Listed, apps_now: &[String], asleep: bool) -> Vec<String> {
+    let mut gone = Vec::new();
+    if let Some(inv) = inv {
+        for kind in before.engine.iter().map(|(kind, _)| kind.as_str()).collect::<std::collections::BTreeSet<_>>() {
+            inv.invalidate(Some(kind));
+            if !asleep {
+                inv.refresh(kind);
+            }
+        }
+        let now: Vec<inventory::Row> = inv.snapshots().into_iter().flat_map(|s| s.rows).collect();
+        gone.extend(before.engine.iter().map(|(_, id)| id).filter(|id| !now.iter().any(|r| r.id == **id)).cloned());
+    }
+    gone.extend(before.apps.iter().filter(|id| !apps_now.contains(id)).cloned());
+    gone
+}
+
+/// The chat's lone containers still listed after a clear, with their state: a clear takes only
+/// stacks, pods and clusters, so the answer names what stays. A sleeping VM (`asleep`) is asked
+/// nothing: the saved rows answer. Blocking.
+fn containers_kept(inv: Option<&inventory::Inventory>, conv_id: &str, asleep: bool) -> Vec<String> {
+    let Some(inv) = inv else { return Vec::new() };
+    if !asleep {
+        inv.refresh("service");
+    }
+    let rows = inv.snapshots().into_iter().flat_map(|s| s.rows);
+    rows.filter(|r| r.owner_chat == conv_id && stoppable_here(r)).map(|r| format!("{} ({})", r.name, r.state)).collect()
+}
 
 /// `sandbox_clear`'s containers: the chat's stacks (`vm::stacks::clear_live`, named data kept by
 /// its rule) and the pods its Kubernetes files started (`vm::kube_play::clear`), only this
@@ -1360,10 +1571,22 @@ async fn published_ports(conv_id: &str, list: bool) -> Vec<u16> {
     .unwrap_or_default()
 }
 
-/// Every port a page or a call may open for the chat: its programs' and its containers'.
+/// Every port a page or a call may open for the chat: its programs', its containers' and the
+/// ones opened later on this PC's loopback (`publish.rs`; never one open to the home network).
 async fn served_ports(conv_id: &str) -> Vec<i64> {
-    let mut ports = owned_ports(conv_id).await;
-    for port in published_ports(conv_id, false).await.into_iter().map(i64::from) {
+    let (owned, published) = (owned_ports(conv_id).await, published_ports(conv_id, false).await);
+    // Asked last and never kept: a port closed meanwhile is not in it.
+    served(conv_id, owned, published, |chat| publish::open_ports(chat).into_iter().chain(cluster_ports(&cluster_options::ports_of(chat))).collect())
+}
+
+/// The PC's side of a cluster's opened ports (`cluster_options::ports_of`'s rows).
+fn cluster_ports(rows: &[Value]) -> Vec<u16> {
+    rows.iter().filter_map(|row| row["local"].as_u64().and_then(|port| u16::try_from(port).ok())).collect()
+}
+
+/// [`served_ports`] with the opened ports' list passed; each port once.
+fn served(conv_id: &str, mut ports: Vec<i64>, published: Vec<u16>, opened: impl Fn(&str) -> Vec<u16>) -> Vec<i64> {
+    for port in published.into_iter().chain(opened(conv_id)).map(i64::from) {
         if !ports.contains(&port) {
             ports.push(port);
         }
@@ -1497,6 +1720,10 @@ fn launches(events: &[Value]) -> Vec<(String, Value)> {
 
 /// A chat's title, "" when it can't be read (`sandbox_apps`' `chat`).
 async fn chat_title(api: &Arc<Api>, conv_id: &str) -> String {
+    // No chat: what the person's own programs made through the engine door.
+    if conv_id == engine_door::OWNER {
+        return "From your own tools".into();
+    }
     let (Ok(chats), Ok(who)) = (api.repos.chats().await, api.repos.who().await) else { return String::new() };
     match chats.conv_get(who, conv_id.to_string(), None, false).await {
         Ok(Some(doc)) if crate::store::pyjson::truthy(&doc["title"]) => crate::store::pyjson::pystr(&doc["title"]),
@@ -1604,9 +1831,26 @@ async fn deleted_chats(api: &Arc<Api>) -> Vec<String> {
     gone
 }
 
-/// At most once an hour: sandboxes unused for two weeks, or whose chat this store has no row
-/// for and unused for an hour (`paths::ORPHAN_AFTER_S`: another process's chat in use is
-/// never one), none with a running program, none that launched an app.
+/// The chats whose sandbox a prune may clear now: unused for two weeks, or whose chat this
+/// store has no row for and unused for an hour (`paths::ORPHAN_AFTER_S`: another process's chat
+/// in use is never one), none with a running program, none that launched an app. `Err`: why
+/// this prune is refused as a whole (`paths::prunable`).
+pub(crate) async fn prunable(api: &Arc<Api>) -> Result<Vec<String>, String> {
+    let stores_chats = match api.repos.chats().await {
+        Ok(chats) => chats.has_rows().await.unwrap_or(false),
+        Err(_) => false,
+    };
+    let busy: Vec<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
+    let gone = deleted_chats(api).await;
+    blocking(move || {
+        let exists = |id: &str| !gone.iter().any(|g| g == id);
+        let spared = |id: &str| busy.iter().any(|b| b == id) || !paths::sandbox_dir(id, false).is_ok_and(|dir| launches(&paths::events(&dir)).is_empty());
+        paths::prunable(paths::now(), stores_chats, &exists, &spared)
+    })
+    .await?
+}
+
+/// At most once an hour: every sandbox [`prunable`] names is cleared.
 async fn prune_now_and_then(api: &Arc<Api>) {
     {
         let mut last = locked(&LAST_PRUNE);
@@ -1615,19 +1859,15 @@ async fn prune_now_and_then(api: &Arc<Api>) {
         }
         *last = Some(Instant::now());
     }
-    let busy: Vec<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
-    let gone = deleted_chats(api).await;
-    let stale = blocking(move || {
-        // The busybox sh an older Ducky downloaded: antivirus flags it, nothing uses it now.
-        runtimes::remove_old_sh();
-        let exists = |id: &str| !gone.iter().any(|g| g == id);
-        paths::stale(paths::now(), Some(&exists))
-            .into_iter()
-            .filter(|id| !busy.contains(id) && paths::sandbox_dir(id, false).is_ok_and(|dir| launches(&paths::events(&dir)).is_empty()))
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    // The busybox sh an older Ducky downloaded: antivirus flags it, nothing uses it now.
+    let _ = blocking(runtimes::remove_old_sh).await;
+    let stale = match prunable(api).await {
+        Ok(stale) => stale,
+        Err(why) => {
+            tracing::warn!(target: "sandbox", "sandbox prune stopped: {why}");
+            return;
+        }
+    };
     for id in stale {
         let _ = clear(api, &id).await;
     }
@@ -1712,7 +1952,10 @@ async fn setup(conv_id: &str, runtime: &str) -> Result<Value, String> {
         SetupAt::Refused(fix) => return Ok(fail(fix)),
         SetupAt::Pc => {}
     }
-    let out = runtimes::setup(runtime).await;
+    // The folder first: a version file in it says which version the project wants.
+    let cid = conv_id.to_string();
+    let sandbox_dir = blocking(move || paths::sandbox_dir(&cid, true)).await??;
+    let out = runtimes::setup_in(Some(&sandbox_dir), runtime).await;
     if out["ok"] == true {
         let (cid, fields) = (conv_id.to_string(), json!({"runtime": runtime, "path": out["path"], "version": out.get("version").cloned().unwrap_or(Value::Null)}));
         blocking(move || paths::sandbox_dir(&cid, true).map(|dir| paths::record(&dir, "setup", fields))).await??;
@@ -1869,17 +2112,39 @@ fn connect_hooks(api: &Arc<Api>) {
     panel::connect_row_actions(row_actions);
     // The walls level's VM check (S6.4).
     walls::level::connect_vm(vm_req);
+    // An engine update waits until each saved volume has its verified, protected backup.
+    vm::engine::connect_recovery_check(backup::recovery_copies);
     // A VM a crashed run left up gets the idle timer (60 s later, on its own thread; nothing
     // runs where the VM was never set up). Never called before: it kept 2-8 GB until a click.
     vm::idle::check_left_running_soon();
     // Off the caller's thread: start_up never waits on settings, the job journal or the inventory.
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(start_what_was_left_on(Arc::clone(api)));
         let api = Arc::clone(api);
         rt.spawn(async move {
             apply_saved_budgets(&api).await;
             connect_reads().await;
         });
     }
+}
+
+/// What the person turned on before and what goes on over a restart: the cleanup rule, projects
+/// that start with Ducky, stacks' clock jobs, opened ports, folder syncs, local models and the two doors. Each
+/// is off, and does nothing here, until it was turned on. And the `sandbox` command line gets its
+/// answers, for this user only. On its own task: start-up waits on none.
+async fn start_what_was_left_on(api: Arc<Api>) {
+    // First: nothing below may start a VM whose disk a cut-off restore left aside.
+    let _ = blocking(vm::snapshot::settle_at_start).await;
+    cli::listen(&api);
+    cleanup_schedule::start();
+    autostart::start();
+    stack_jobs::start_clock();
+    notices::watch_containers();
+    publish::follow_containers();
+    let _ = blocking(file_sync::resume).await;
+    models::resume().await;
+    engine_door::at_start().await;
+    ssh_door::at_start().await;
 }
 
 /// What a cluster row's Remove answers: its guarded teardown (S7.10) has no adapter here yet.
@@ -1942,6 +2207,14 @@ pub(crate) fn tab_jobs_kept() -> Vec<Value> {
     locked(&TAB_JOBS).iter().map(|(_, job)| job.clone()).collect()
 }
 
+/// A VM start's answer with what stopped inside it and what runs again (`vm::Vm::what_is_down`).
+fn with_told(mut answer: Value, told: Option<Value>) -> Value {
+    if let (Some(answer), Some(Value::Object(told))) = (answer.as_object_mut(), told) {
+        answer.extend(told);
+    }
+    answer
+}
+
 fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory>, engine: Option<&dyn vm::Engine>, defer: Defer) -> Value {
     let refuse = |code: &str, error: String| json!({"ok": false, "code": code, "error": error});
     let action = text(args, "action");
@@ -1959,7 +2232,8 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     };
     // Start is how the VM first comes up: it needs neither the inventory nor a running engine.
     if name == "sandbox_vm_start" {
-        return actions::vm_start(&click, || vm::vm().set_up_blocking());
+        let answer = actions::vm_start(&actions::START, &click, actions::START_ANSWER, || vm::vm().set_up_blocking());
+        return if answer["ok"] == true { with_told(answer, vm::vm().what_is_down()) } else { answer };
     }
     let (Some(inv), Some(engine)) = (inv, engine) else {
         return refuse("disconnected", "Ducky's Linux VM is not set up on this PC yet.".into());
@@ -2055,6 +2329,12 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 let model = |_: &str, _: &str| -> Option<String> { None };
                 let ctx = actions::Ctx { inv: &inv, engine: Some(engine.as_ref()), owner: &owner, model: &model };
                 let out = actions::remove_container(&ctx, &click, &row.owner_chat, &row.name, &|_| Err(CLUSTER_REMOVE.to_string()), &op);
+                // Before the rows are read again: a list without it means its volumes are free.
+                if out["ok"] == true {
+                    if let Err(why) = containers::live_volumes().and_then(|v| v.container_gone(&row.owner_chat, &row.name)) {
+                        tracing::warn!(container = %row.name, %why, "a deleted container's volumes still name it");
+                    }
+                }
                 relist(&inv);
                 out
             }))
@@ -2100,6 +2380,11 @@ fn pod_action(args: &Fields, id: &str, action: &str, key: String, defer: Defer, 
         let Some(engine) = vm::production() else {
             return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
         };
+        if action != "stop" {
+            if let Some(why) = pod_start_refusal(&*engine, &chat, &pod, || net_rules::for_build(&chat, "")) {
+                return json!({"ok": false, "code": "forbidden", "error": why});
+            }
+        }
         let job = vm::JobSpec { program: "podman".into(), args: pod_args(&action, &pod), cwd: None, env: Vec::new(), timeout: Duration::from_secs(120) };
         let op = vm::OperationKey(format!("tab-pod-{action}-{pod}-{}", crate::api::uuid4()));
         let out = match vm::Commands::run(&*engine, &op, &vm::OwnerKey::new(chat.clone(), String::new()), &job) {
@@ -2110,6 +2395,28 @@ fn pod_action(args: &Fields, id: &str, action: &str, key: String, defer: Defer, 
         relist_shared();
         out
     }))
+}
+
+/// Why a pod may not start now: the project has a network rule (a pod would not pass its gate),
+/// or the pod is from before Ducky closed the home network to containers. An answer that can't
+/// be read is a refusal too. Blocking.
+fn pod_start_refusal(engine: &dyn vm::Engine, chat: &str, pod: &str, network: impl FnOnce() -> net_rules::BuildNetwork) -> Option<String> {
+    if let Some(why) = vm::kind::network_refusal(&network(), "", None) {
+        return Some(why);
+    }
+    let args = ["pod", "inspect", "--format", "{{.InfraContainerID}}", pod].map(String::from).to_vec();
+    let job = vm::JobSpec { program: "podman".into(), args, cwd: None, env: Vec::new(), timeout: Duration::from_secs(60) };
+    let op = vm::OperationKey(format!("pod-network-{}", crate::api::uuid4()));
+    let infra = match vm::Commands::run(engine, &op, &vm::OwnerKey::new(chat, ""), &job) {
+        Ok(ran) if ran.exit_code == 0 => String::from_utf8_lossy(&ran.stdout).trim().to_string(),
+        Ok(ran) => return Some(format!("{pod}'s network could not be read, so it was not started: {}", String::from_utf8_lossy(&ran.stderr).trim())),
+        Err(error) => return Some(format!("{pod}'s network could not be read, so it was not started: {error}")),
+    };
+    match containers::on_open_network(engine, chat, &infra) {
+        Ok(false) => None,
+        Ok(true) => Some(format!("{pod} was made before Ducky closed the home network to containers, so it was not started. Take it down with sandbox_kube_delete and apply its file again; its claims stay.")),
+        Err(why) => Some(why),
+    }
 }
 
 fn pod_args(action: &str, pod: &str) -> Vec<String> {
@@ -2337,6 +2644,9 @@ pub async fn apply_saved_budgets(api: &Arc<Api>) {
     let since = vm::idle::applied();
     if let Ok(saved) = settings::load(api).await {
         settings::take_effect_since(&saved, since);
+        // Read by the first start of the VM.
+        slow_vm::set_on(saved.slow_vm);
+        vm_disk::apply_setting(saved.vm_disk_gb);
     }
     let _ = blocking(|| {
         project_services::operations();
@@ -3108,7 +3418,7 @@ mod tests {
         assert_eq!(setup_at(&walls::level::Level::Vm), SetupAt::Box);
         let setup = body_of("async fn setup(conv_id: &str, runtime: &str)");
         let in_box = setup.find("vm::setup_in_box(&cid, &dir, &name)").expect("installs in the box");
-        let download = setup.find("runtimes::setup(runtime)").unwrap();
+        let download = setup.find("runtimes::setup_in(Some(&sandbox_dir), runtime)").unwrap();
         assert!(setup.find("walls::level::level_for(&cid)").unwrap() < in_box && in_box < download, "the box path returns before any download");
         assert!(setup.contains("Err(error) => return Ok(fail(error))"), "the box's refusal is the person's sentence, not a tool failure");
         assert!(setup.contains("json!({\"runtime\": name, \"in_box\": true})"));
@@ -3212,6 +3522,8 @@ mod tests {
         assert_eq!(pod_action(&args("chat-a"), "chat-a/ducky-ab-web-pod", "remove", "k".into(), record, &owners)["code"], "unsupported");
         assert_eq!(keys.lock().unwrap().len(), 1, "one job, only for the chat's own pod");
         assert_eq!(pod_args("restart", "p"), ["pod", "restart", "p"]);
+        let action = body_of("fn pod_action(");
+        assert!(action.find("pod_start_refusal(").unwrap() < action.find("pod_args(&action, &pod)").unwrap(), "the rule is asked before the start");
         // A pod's container row is the pod's: owned and not the infra one.
         let row = |owner: &str, detail: Value| inventory::Row { id: "x".into(), kind: "service".into(), name: "n".into(), owner_chat: owner.into(), state: "running".into(), detail: detail.to_string() };
         assert_eq!(pod_of(&row("chat-a", json!({"pod": "p"}))), Some("p".to_string()));
@@ -3223,6 +3535,43 @@ mod tests {
         assert_eq!(cleared_left(&rows, "chat-a").len(), 2);
         let clear = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
         assert!(clear.find("clear_containers(&cid)").unwrap() < clear.find("settle_cleared(&cid)").unwrap());
+    }
+
+    /// Podman with one pod, whose infra container is on `mode`.
+    struct PodVm(&'static str, Mutex<usize>);
+    impl vm::Commands for PodVm {
+        fn run(&self, _: &vm::OperationKey, _: &vm::OwnerKey, job: &vm::JobSpec) -> vm::VmResult<vm::JobResult> {
+            *self.1.lock().unwrap() += 1;
+            let said = if job.args[0] == "pod" { "0123abcd\n" } else { self.0 };
+            Ok(vm::JobResult { exit_code: if said.is_empty() { 125 } else { 0 }, stdout: said.as_bytes().to_vec(), stderr: Vec::new() })
+        }
+    }
+    impl vm::Health for PodVm {
+        fn state(&self) -> vm::EngineState {
+            vm::EngineState::Ready
+        }
+    }
+    impl vm::Storage for PodVm {}
+    impl vm::Capacity for PodVm {}
+    impl vm::Services for PodVm {}
+    impl vm::Recovery for PodVm {}
+    impl vm::Installer for PodVm {}
+
+    #[test]
+    fn a_pod_starts_only_on_an_open_rule_and_the_closed_home_network() {
+        use net_rules::BuildNetwork;
+        let ask = |mode: &'static str, network: BuildNetwork| {
+            let engine = PodVm(mode, Mutex::new(0));
+            let said = pod_start_refusal(&engine, "chat-a", "web-pod", || network);
+            let asked = *engine.1.lock().unwrap();
+            (said, asked)
+        };
+        assert_eq!(ask("bridge", BuildNetwork::Open).0, None);
+        let (ruled, asked) = ask("bridge", BuildNetwork::None);
+        assert!(ruled.unwrap().contains("allows no network"));
+        assert_eq!(asked, 0, "a rule refuses before the VM is asked");
+        assert!(ask("slirp4netns:port_handler=x", BuildNetwork::Open).0.unwrap().contains("closed the home network"));
+        assert!(ask("", BuildNetwork::Open).0.unwrap().contains("could not be read"), "an unread network is no yes");
     }
 
     #[test]
@@ -3333,10 +3682,9 @@ mod tests {
     #[test]
     fn every_connect_hook_has_a_caller() {
         // ponytail: hooks whose production argument doesn't exist on main yet.
-        const WAITING: [&str; 3] = [
-            "connect_sources",        // DEFAULT_SOURCES serve until an owner has live rows
-            "connect_recovery_check", // S7.16's verified-recovery check (backup.rs has none yet)
-            "connect_login",          // Registry's method for the panel's Images service
+        const WAITING: [&str; 2] = [
+            "connect_sources", // DEFAULT_SOURCES serve until an owner has live rows
+            "connect_login",   // Registry's method for the panel's Images service
         ];
         fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -3386,6 +3734,15 @@ mod tests {
         start_up_with(&ONCE, &api, hooks);
         assert_eq!(RUNS.load(Ordering::SeqCst), 1, "two start-ups connect the hooks once");
         assert!(body_of("pub fn start_up(api: &Arc<Api>) {").contains("start_up_with(&START_UP, api, connect_hooks)"));
+    }
+
+    #[test]
+    fn start_up_goes_on_with_what_was_left_on_and_waits_for_none_of_it() {
+        assert!(body_of("fn connect_hooks(api: &Arc<Api>) {").contains("rt.spawn(start_what_was_left_on(Arc::clone(api)));"), "on its own task");
+        let body = body_of("async fn start_what_was_left_on(api: Arc<Api>) {");
+        for start in ["blocking(vm::snapshot::settle_at_start)", "notices::watch_containers();", "publish::follow_containers();", "cli::listen(&api);", "cleanup_schedule::start();", "autostart::start();", "stack_jobs::start_clock();", "blocking(file_sync::resume)", "models::resume().await;", "engine_door::at_start().await;", "ssh_door::at_start().await;"] {
+            assert!(body.contains(start), "start_up must call {start}");
+        }
     }
 
     #[test]
@@ -3444,6 +3801,75 @@ mod tests {
         assert!(body.contains("let mut answer = teardown::chat"), "teardown's counts are the clear's answer");
     }
 
+    /// An inventory that listed chat-a's stack service and cluster and chat-b's container.
+    fn two_chats_rows() -> (Arc<inventory::Inventory>, Arc<inventory::tests::FakeProbe>) {
+        let row = |id: &str, kind: &str, chat: &str| inventory::Row { id: id.into(), kind: kind.into(), name: id.into(), owner_chat: chat.into(), state: "running".into(), ..Default::default() };
+        let probe = inventory::tests::FakeProbe::listing(vec![row("shop-web", "service", "chat-a"), row("k1", "cluster", "chat-a"), row("blog", "service", "chat-b")]);
+        let inv = inventory::Inventory::new(probe.clone(), inventory::KINDS, inventory::tests::fake_clock().0);
+        inv.set_pace(None);
+        for kind in inv.kinds() {
+            inv.refresh(&kind);
+        }
+        (inv, probe)
+    }
+
+    #[test]
+    fn a_clear_drops_the_chats_rows_of_each_kind() {
+        let (inv, probe) = two_chats_rows();
+        let before = Listed { apps: vec!["app:chat-a/vite".into()], ..listed_rows(Some(&inv), "chat-a") };
+        assert_eq!(before.engine.len(), 2, "only chat-a's: {:?}", before.engine);
+        probe.rows.lock().unwrap().retain(|r| r.owner_chat != "chat-a");
+        let mut gone = rows_gone(Some(&inv), &before, &[], false);
+        gone.sort();
+        assert_eq!(gone, ["app:chat-a/vite", "k1", "shop-web"]);
+        let left: Vec<String> = inv.snapshots().into_iter().flat_map(|s| s.rows).map(|r| r.id).collect();
+        assert_eq!(left, ["blog"], "the service and the cluster list both dropped them, with no wait for the next tick");
+        // What the engine still lists, and an app still running, are not called gone.
+        let kept = Listed { engine: vec![("service".into(), "blog".into())], apps: vec!["app:chat-b/api".into()] };
+        assert!(rows_gone(Some(&inv), &kept, &["app:chat-b/api".to_string()], false).is_empty());
+        // The clear lists what was there before it removes anything, and relists after the teardown.
+        let body = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
+        assert!(body.find("listed_rows(").unwrap() < body.find("clear_containers(&cid)").unwrap());
+        assert!(body.find("teardown::chat(").unwrap() < body.find("rows_gone(").unwrap());
+        assert!(body.contains("forget_size(conv_id)") && body.contains("answer[\"gone\"]"));
+    }
+
+    #[test]
+    fn a_clear_names_the_lone_containers_it_keeps() {
+        let (inv, probe) = two_chats_rows();
+        {
+            let mut rows = probe.rows.lock().unwrap();
+            rows.iter_mut().find(|r| r.id == "shop-web").unwrap().detail = json!({"project": "shop"}).to_string();
+            let box_row = inventory::Row { id: "box".into(), kind: "service".into(), name: "box".into(), owner_chat: "chat-a".into(), detail: json!({"box": true}).to_string(), ..Default::default() };
+            let mine = inventory::Row { id: "mine".into(), kind: "service".into(), name: "mine".into(), owner_chat: "chat-a".into(), state: "running".into(), ..Default::default() };
+            rows.extend([box_row, mine]);
+        }
+        // A sleeping VM is not asked, so the container made since the last listing is not known.
+        let calls = probe.calls();
+        assert!(!containers_kept(Some(&inv), "chat-a", true).iter().any(|name| name.starts_with("mine")));
+        assert_eq!(probe.calls(), calls);
+        // Never the stack's, the box's, the cluster's or another chat's.
+        assert_eq!(containers_kept(Some(&inv), "chat-a", false), ["mine (running)"]);
+        assert!(containers_kept(None, "chat-a", false).is_empty());
+        let clear = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
+        assert!(clear.find("teardown::chat(").unwrap() < clear.find("containers_kept(").unwrap(), "asked once everything else ended");
+    }
+
+    #[test]
+    fn a_clear_with_the_vm_asleep_never_wakes_it() {
+        let (inv, probe) = two_chats_rows();
+        let before = Listed { apps: vec!["app:chat-a/vite".into()], ..listed_rows(Some(&inv), "chat-a") };
+        let calls = probe.calls();
+        *probe.engine.lock().unwrap() = vm::EngineState::Sleeping;
+        assert_eq!(rows_gone(Some(&inv), &before, &[], true), ["app:chat-a/vite"], "the VM's rows stay saved until it is up");
+        assert_eq!(probe.calls(), calls, "a sleeping VM was asked for its rows");
+        assert!(inv.snapshot("service").unwrap().stale, "and they are listed again then");
+        let body = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
+        assert!(body.find("vm_asleep(").unwrap() < body.find("rows_gone(").unwrap(), "the VM's state is read first");
+        // No VM on this PC at all: the apps alone.
+        assert_eq!(rows_gone(None, &before, &[], true), ["app:chat-a/vite"]);
+    }
+
     #[test]
     fn clearing_a_never_opened_sandbox_asks_the_vm_nothing() {
         let body = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
@@ -3491,6 +3917,52 @@ mod tests {
         assert_eq!(ports_owned(vec![4302], &[5, 7], &listening), vec![4300, 4301], "a handed-out port nothing bound is not its");
         assert_eq!(ports_owned(vec![5000], &[7], &listening), vec![4300, 4301], "another tree's port is not its");
         assert_eq!(ports_owned(vec![], &[], &listening), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn a_vm_start_says_what_it_stopped() {
+        let told = json!({"started_again": ["shop-web"], "still_stopped": [], "note": "Started again: shop-web."});
+        assert_eq!(with_told(json!({"ok": true}), Some(told)), json!({"ok": true, "started_again": ["shop-web"], "still_stopped": [], "note": "Started again: shop-web."}));
+        assert_eq!(with_told(json!({"ok": true}), None), json!({"ok": true}), "nothing stopped, nothing said");
+    }
+
+    #[test]
+    fn a_clusters_opened_port_is_served() {
+        assert_eq!(cluster_ports(&[json!({"local": 8080}), json!({"local": null}), json!({"local": 70_000})]), [8080]);
+    }
+
+    #[test]
+    fn a_start_gets_the_saved_variables_and_its_own_win() {
+        let git = vec![("GIT_AUTHOR_NAME".to_string(), "Ada".to_string()), ("MODE".to_string(), "saved".to_string())];
+        let mut given = Map::from_iter([("MODE".to_string(), json!("mine"))]);
+        assert!(add_saved(&format!("no-keys-{}", crate::api::uuid4()), &mut given, git).is_empty());
+        assert_eq!((&given["MODE"], &given["GIT_AUTHOR_NAME"]), (&json!("mine"), &json!("Ada")));
+        // A key must never stand in an argument: those are recorded and shown.
+        let body = body_of("async fn launch(");
+        assert!(body.find("fill(arg, &given)").unwrap() < body.find("add_saved(").unwrap());
+    }
+
+    #[test]
+    fn an_opened_port_is_served() {
+        let opened = |chat: &str| if chat == "c1" { vec![61544, 18080] } else { Vec::new() };
+        assert_eq!(served("c1", vec![4300], vec![18080], opened), [4300, 18080, 61544], "each once");
+        assert!(body_of("async fn served_ports(").contains("publish::open_ports(chat)"), "the list the relay asks too");
+    }
+
+    #[test]
+    fn a_closed_port_is_not() {
+        let open = std::cell::RefCell::new(vec![61544]);
+        let ask = || served("c1", vec![4300], Vec::new(), |_| open.borrow().clone());
+        assert_eq!(ask(), [4300, 61544]);
+        open.borrow_mut().clear();
+        assert_eq!(ask(), [4300], "gone with the next question");
+    }
+
+    #[test]
+    fn another_chats_port_is_not() {
+        let opened = |chat: &str| if chat == "c2" { vec![61544] } else { Vec::new() };
+        assert!(served("c1", Vec::new(), Vec::new(), opened).is_empty());
+        assert_eq!(served("c2", Vec::new(), Vec::new(), opened), [61544]);
     }
 
     #[test]

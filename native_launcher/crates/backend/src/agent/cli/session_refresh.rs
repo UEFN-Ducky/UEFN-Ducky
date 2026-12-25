@@ -140,17 +140,18 @@ fn recent_work(conv: &Value) -> (Vec<String>, Vec<String>) {
     (files, skills)
 }
 
-/// `_plan_outline` of the chat's plan nodes.
+/// `_plan_outline` of the chat's plan nodes: how many steps are done, and the open steps.
 fn plan_outline(nodes: Option<&Value>) -> Vec<String> {
     let Some(nodes) = nodes.and_then(Value::as_array) else { return Vec::new() };
-    let rows = crate::agent::plans::tree::outline_numbers(nodes);
+    use crate::agent::plans::tree::{count_steps, is_leaf, outline_numbers};
+    let rows = outline_numbers(nodes);
     if rows.is_empty() {
         return Vec::new();
     }
-    let done = rows.iter().filter(|(_, node)| node["status"] == "completed").count();
-    let mut out = vec![format!("{done} of {} steps done. Open steps:", rows.len())];
+    let counts = count_steps(nodes);
+    let mut out = vec![format!("{} of {} steps done. Open steps:", counts["completed"], counts["total"])];
     for (label, node) in &rows {
-        if node["status"] != "completed" && node["status"] != "cancelled" {
+        if is_leaf(node) && node["status"] != "completed" && node["status"] != "cancelled" {
             let status = node.get("status").map(pystr).unwrap_or_default();
             let content: String = node.get("content").map(pystr).unwrap_or_default().chars().take(140).collect();
             out.push(format!("- {label} {status}: {content}"));
@@ -252,4 +253,21 @@ pub async fn probe(api: &Api, body: &Value) -> Value {
         rewound.push(json!(take_rewound(api, conv_id).await));
     }
     json!({"ok": true, "cases": cases, "rewound": rewound})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_handoff_lists_open_steps_and_no_titles() {
+        let nodes = json!([
+            {"id": "t1", "content": "First", "status": "completed", "children": [{"id": "a", "content": "A", "status": "completed"}, {"id": "b", "content": "B", "status": "cancelled"}]},
+            {"id": "t2", "content": "Second", "status": "in_progress", "children": [
+                {"id": "c", "content": "C", "status": "completed"}, {"id": "d", "content": "D", "status": "in_progress"}, {"id": "e", "content": "E", "status": "pending"}]},
+        ]);
+        assert_eq!(plan_outline(Some(&nodes)), ["2 of 4 steps done. Open steps:", "- 2.2 in_progress: D", "- 2.3 pending: E"]);
+        assert_eq!(plan_outline(Some(&json!([]))), Vec::<String>::new());
+        assert_eq!(plan_outline(None), Vec::<String>::new());
+    }
 }

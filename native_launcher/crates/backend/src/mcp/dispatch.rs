@@ -53,13 +53,12 @@ const UNAVAILABLE_HINT: &str = "Known tool is currently unavailable; wait for pr
 const PAGE_HINT: &str = "Call one with ducky_call_tool(name, arguments) if it is allowed and available. ? marks an optional argument; \
                          name=\"a, b\" gives those tools' full schemas. Use next_offset for more matches.";
 const CLOSE_HINT: &str = "Pick one of close_matches, or search with pattern= instead. ";
-const MISS_HINT: &str = "No match in the current catalog is not proof that a tool does not exist. Check the provider's \
-                         catalog/connection state, including registration and policy filtering. Report the observed \
-                         missing/offline capability and any unknown cause accurately. Connection evidence below is cached, \
-                         is not a complete provider inventory, and does not establish which provider owns this query. Epic \
-                         online is a TCP probe, not MCP session or tool readiness. Plugin rows are anonymous cached \
-                         observations; provider names and details are omitted. No status probes or project maintenance run \
-                         here.";
+// It said "Report the observed missing/offline capability": agents did, and stopped there.
+const MISS_HINT: &str = "No match in the current catalog is not proof that a tool does not exist, and no reason to stop: search \
+                         again with pattern= in other plain words, or ask skill_search for the recipe that names the tool. \
+                         UEFN editor work needs no search: unreal__list_toolsets, then unreal__describe_toolsets, then \
+                         unreal__call_tool, each through ducky_call_tool(name, arguments). While UEFN is not connected, \
+                         ducky_get_status's next_step says what to do. connection_status is cached and may be out of date.";
 const STATUS_UNKNOWN: &str = " Connection status could not be read; availability is unknown.";
 // Each refusal names what it was about in words `usage_events::no_kind` reads (args, rule):
 // ducky_call_tool's own refusals were the most failed tool, with no reason counted.
@@ -166,11 +165,20 @@ async fn nested_servers() -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// `server`'s last tool list. Epic's is never empty: [`super::epic::entry_tools`] until its
+/// editor listed some.
+fn last_list(server: &str) -> Vec<Value> {
+    let kept = LISTED.lock().unwrap_or_else(|e| e.into_inner()).get(server).cloned().unwrap_or_default();
+    if kept.is_empty() && server == EPIC_MCP_SERVER_ID {
+        return super::epic::entry_tools();
+    }
+    kept
+}
+
 async fn server_tools(server: String, url: String) -> Vec<Value> {
-    let last = |server: &str| LISTED.lock().unwrap_or_else(|e| e.into_inner()).get(server).cloned().unwrap_or_default();
     // Epic's tools are listed where its editor is now; while it is off, its last list stands in.
     let url = if server == EPIC_MCP_SERVER_ID {
-        let Some(url) = super::epic::listing_url(&url).await else { return last(&server) };
+        let Some(url) = super::epic::listing_url(&url).await else { return last_list(&server) };
         url
     } else {
         url
@@ -178,16 +186,15 @@ async fn server_tools(server: String, url: String) -> Vec<Value> {
     match tokio::time::timeout(LIST_WAIT, nested::pool().list_tools(&server, &url)).await {
         Ok(Ok(tools)) => {
             FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(&server);
-            LISTED.lock().unwrap_or_else(|e| e.into_inner()).insert(server, tools.clone());
-            tools
+            LISTED.lock().unwrap_or_else(|e| e.into_inner()).insert(server.clone(), tools);
         }
         Ok(Err(_)) => {
             FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(server.clone());
-            last(&server)
         }
         // Slow is not down: the last list stands in and the status stays as it was.
-        Err(_) => last(&server),
+        Err(_) => {}
     }
+    last_list(&server)
 }
 
 /// The enabled stdio nested servers: (id, manifest, connection with its secrets read).
@@ -701,7 +708,7 @@ pub async fn ducky_get_tools(args: Value, who: Value) -> Value {
         near.truncate(10);
         let mut miss = json!({"found": false, "name": n, "note": format!("tool not found in current catalog: {n}"), "close_matches": near, "revision": revision});
         if let Value::Object(map) = &mut miss {
-            map.extend(miss_context(CLOSE_HINT));
+            map.extend(miss_context(epic_call_line(&n).as_deref().unwrap_or(CLOSE_HINT)));
         }
         return text(tool_json(&miss, pretty));
     }
@@ -747,9 +754,19 @@ async fn uefn_next_step() -> String {
     super::epic::next_step(&found, crate::bridge::island_host::uefn_running().await)
 }
 
-/// The answer to an `unreal__*` call while none of Epic's tools were ever listed (UEFN closed
-/// since Ducky started, or its MCP switched off): "No tool has that name" sent agents looking
-/// for another name.
+/// The line for a guessed `unreal__X`: Epic's own tools have no `unreal__` name, they run
+/// through `unreal__call_tool` (which finds the toolset itself).
+fn epic_call_line(name: &str) -> Option<String> {
+    let tool = name.strip_prefix(EPIC_PREFIX).filter(|tool| !tool.is_empty())?;
+    Some(format!(
+        "{name} is not a tool of its own: UEFN's tools run as ducky_call_tool(name=\"unreal__call_tool\", \
+         arguments={{\"tool_name\": \"{tool}\", \"arguments\": {{...}}}}). unreal__list_toolsets, then \
+         unreal__describe_toolsets, give the names this editor has. "
+    ))
+}
+
+/// The answer to an `unreal__*` call while Epic's server is not in the catalog (switched off
+/// in Ducky): "No tool has that name" sent agents looking for another name.
 fn epic_not_listed(tool: &str, chat: &str, next: &str) -> Value {
     let error = nested::pool().unanswered(chat, format!("{tool} did not run: UEFN's MCP is not connected."));
     json!({"ok": false, "tool": tool, "error": error, "hint": if next.is_empty() { NOT_LISTED_YET } else { next }, "fail": "offline"})
@@ -896,6 +913,9 @@ async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) ->
     // A guessed name that ran as the tool it meant: say so, or the model guesses again.
     let note = if ran != tool_name && !tool_name.starts_with("mcp") { format!("{tool_name} is not a tool: this ran {ran}. Use that name.") } else { String::new() };
     let Some(home) = tools.homes.get(&ran).cloned() else {
+        if let Some(line) = epic_call_line(&ran) {
+            return text(tool_json(&json!({"ok": false, "tool": ran, "error": format!("Unknown tool: {ran}"), "hint": line.trim_end(), "fail": "not_found"}), pretty));
+        }
         let cleaned: Vec<String> = words(&ran).into_iter().filter(|w| w != "mcp" && w != "ducky").collect();
         let query = if cleaned.is_empty() { ran.clone() } else { cleaned.join(" ") };
         let closest = close(&tools, &catalog, &query, 3);
@@ -1105,6 +1125,41 @@ mod tests {
         assert!(!pystr(&said[0]["hint"]).is_empty() && !said[0].to_string().contains("No tool has that name"));
         assert!(!pystr(&said[1]["error"]).contains("STOP") && pystr(&said[2]["error"]).contains("STOP: UEFN's MCP has not answered 3 calls in a row"), "{said:?}");
         assert_eq!(epic_not_listed("unreal__x", "", "")["hint"], NOT_LISTED_YET, "it is up: one more call");
+    }
+
+    #[tokio::test]
+    async fn epics_entry_tools_are_there_before_its_editor_ever_listed_them() {
+        // Nothing answers on this port, as while UEFN still loads.
+        let rows = server_tools(EPIC_MCP_SERVER_ID.into(), "http://127.0.0.1:9/mcp".into()).await;
+        let names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
+        assert_eq!(names, ["list_toolsets", "describe_toolsets", "describe_tools", "call_tool"]);
+        for row in &rows {
+            let listed = crate::mcp::bridge_proxy::proxy_row(row);
+            assert!(listed["inputSchema"]["properties"].get("params").is_none(), "its own arguments: {listed}");
+        }
+        assert!(last_list("another-server").is_empty(), "only Epic's have a stand-in");
+    }
+
+    #[tokio::test]
+    async fn a_guessed_epic_name_gets_the_call_that_runs_it_and_no_other_servers_tools() {
+        let mut tools = with_kept_commands();
+        for tool in ["call_tool", "list_toolsets"] {
+            tools.add(json!({"name": format!("{EPIC_PREFIX}{tool}")}), Home::Nested { server: EPIC_MCP_SERVER_ID.into(), url: "http://127.0.0.1:9/mcp".into(), tool: tool.into() });
+        }
+        let out = call_with(tools, json!({"name": "unreal__GetActors", "arguments": {}}), json!({}), stand_in).await;
+        let said: Value = serde_json::from_str(&nested::content_text(&out["content"])).unwrap();
+        let hint = pystr(&said["hint"]);
+        assert!(hint.contains("unreal__call_tool") && hint.contains("\"tool_name\": \"GetActors\""), "{said}");
+        assert_eq!((&said["fail"], said.get("close_matches")), (&json!("not_found"), None));
+        assert_eq!(epic_call_line("workspace_find"), None);
+    }
+
+    #[test]
+    fn a_miss_says_how_to_go_on_and_never_to_report_it() {
+        for word in ["no reason to stop", "pattern=", "skill_search", "unreal__list_toolsets", "next_step"] {
+            assert!(MISS_HINT.contains(word), "{word}");
+        }
+        assert!(!MISS_HINT.to_lowercase().contains("report"));
     }
 
     #[test]

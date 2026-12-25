@@ -8,6 +8,7 @@ import type {
   PanelApi,
   PlanNode,
 } from "../../types/panel";
+import { progressForNodes } from "../../utils/planOutlineNav";
 import { modelFromFavorites } from "../ducky/duckyProfileForm";
 import { resolveNestedGroupHoverRows, shortModelLabel } from "../groupMemberHover";
 import { loadRoster } from "./rosterStore";
@@ -258,7 +259,7 @@ export function subPlanProgress(
   const found = assignedLeaves(plan, assignment);
   if (!plan || !assignment || !found || found.leaves.length === 0) return null;
   const { root, leaves: counted } = found;
-  const done = counted.filter((n) => n.status === "completed").length;
+  const { completed: done, total } = progressForNodes(counted);
   const running = counted.find((n) => n.status === "in_progress");
   const current = running ?? counted.find((n) => n.status === "pending");
   let waitingOn: string | undefined;
@@ -271,8 +272,8 @@ export function subPlanProgress(
   return {
     title: root?.content || plan.title || assignment.title,
     done,
-    total: counted.length,
-    pct: Math.round((done / counted.length) * 100),
+    total,
+    pct: Math.round((done / total) * 100),
     current: current?.content || "",
     ...(waitingOn ? { waitingOn } : {}),
   };
@@ -340,13 +341,13 @@ export function rollupProgress(
   };
   walk(node);
   if (leaves.size === 0) return null;
-  const done = [...leaves.values()].filter((n) => n.status === "completed").length;
+  const { completed: done, total } = progressForNodes([...leaves.values()]);
   const open = [...parts.values()].filter((p) => p.current);
   return {
     title: node.name,
     done,
-    total: leaves.size,
-    pct: Math.round((done / leaves.size) * 100),
+    total,
+    pct: Math.round((done / total) * 100),
     current: open.length === 1 ? open[0].current : open.length ? `${open.length} parts open` : "",
   };
 }

@@ -665,6 +665,138 @@
    "max": 240,
    "description": "Minutes an idle sandbox VM stays up before Ducky stops it (1–240)."
   },
+  "sandbox_data_dir": {
+   "type": "str",
+   "default": "",
+   "label": "Sandbox data folder",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Folder the sandbox's Linux VM keeps its data in. Empty = Ducky's own."
+  },
+  "sandbox_vm_disk_gb": {
+   "type": "int",
+   "default": 0,
+   "label": "Sandbox VM disk (GB)",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "min": 0,
+   "max": 2048,
+   "description": "Largest size of the sandbox VM's disk (0–2048 GB). 0 = as it was made."
+  },
+  "sandbox_cleanup_days": {
+   "type": "int",
+   "default": 0,
+   "label": "Sandbox cleanup after (days)",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "min": 0,
+   "max": 365,
+   "description": "Clean up sandbox data unused for this many days (0–365). 0 = never."
+  },
+  "sandbox_cleanup_gb": {
+   "type": "int",
+   "default": 0,
+   "label": "Sandbox cleanup past (GB)",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "min": 0,
+   "max": 2048,
+   "description": "Clean up sandbox data past this many GB (0–2048). 0 = never."
+  },
+  "sandbox_autostart": {
+   "type": "list",
+   "default": [],
+   "label": "Sandbox projects that start with Ducky",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Sandbox projects Ducky starts when it opens."
+  },
+  "sandbox_slow_vm": {
+   "type": "bool",
+   "default": false,
+   "label": "Sandbox slow VM",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Run sandboxes in a slow, emulated VM on a PC without hardware virtualization."
+  },
+  "sandbox_project_budgets": {
+   "type": "dict",
+   "default": {},
+   "label": "Sandbox budgets per project",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Memory (GB) and cores per sandbox project, inside the containers budget. 0 = no limit of its own."
+  },
+  "sandbox_proxy": {
+   "type": "dict",
+   "default": {},
+   "label": "Sandbox proxy",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Proxy the sandbox uses. Never a password: the saved secrets hold it."
+  },
+  "sandbox_certs": {
+   "type": "list",
+   "default": [],
+   "label": "Sandbox certificates",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Certificates the sandbox trusts besides the usual ones."
+  },
+  "sandbox_mirrors": {
+   "type": "dict",
+   "default": {},
+   "label": "Sandbox registry mirrors",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Registry mirrors the sandbox pulls images from."
+  },
+  "sandbox_home_ports": {
+   "type": "bool",
+   "default": false,
+   "label": "Sandbox ports on the home network",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Let a sandbox port be opened to the home network. User-only setting."
+  },
+  "sandbox_own_kubectl": {
+   "type": "bool",
+   "default": false,
+   "label": "Own kubectl on the sandbox cluster",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Let your own kubectl reach the sandbox cluster. User-only setting."
+  },
+  "sandbox_engine_door": {
+   "type": "bool",
+   "default": false,
+   "label": "Own tools on the sandbox engine",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Let your own tools reach the sandbox engine. User-only setting."
+  },
+  "sandbox_notices": {
+   "type": "dict",
+   "default": {},
+   "label": "Sandbox notifications",
+   "tab": "Agent",
+   "settable": false,
+   "restart_required": false,
+   "description": "Which sandbox events send a notification."
+  },
   "prompt_caching_enabled": {
    "type": "bool",
    "default": true,

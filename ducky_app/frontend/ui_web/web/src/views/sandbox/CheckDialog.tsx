@@ -3,17 +3,21 @@
 // Windows ceiling block: how much Windows lets Linux use, Open WSL Settings,
 // and Update WSL when Windows can't hold the limits yet. Ducky never edits
 // .wslconfig; these are the person's clicks only, never agent tools.
+// A failed line Ducky can repair has a Fix button; the check runs again after it.
 import { useEffect, useRef, useState } from "react";
+import ResetDialog, { type ResetDialogApi } from "./ResetDialog";
 import styles from "./CheckDialog.module.css";
 
 export type CheckMode = "quick" | "full" | "cluster";
 
-/** One line of sandbox_check_result: `{id, ok, text, fix}`. */
+/** One line of sandbox_check_result: `{id, ok, text, fix, repair?}`. */
 export interface CheckLine {
   id: string;
   ok: boolean;
   text: string;
   fix?: string | null;
+  /** Ducky can do the fix; `admin`: Windows asks for an administrator first. */
+  repair?: { id: string; admin: boolean } | null;
 }
 
 export interface Refusal {
@@ -23,9 +27,10 @@ export interface Refusal {
   fix?: string;
 }
 
-/** Panel methods: sandbox_check(mode) → {id}; sandbox_check_result(id) → lines so far and done. */
+/** Panel methods: sandbox_check(mode) → {id}; sandbox_check_result(id) → lines so far and done.
+ *  `fix:<repair>` runs a line's repair: a job of one line. */
 export interface CheckApi {
-  start(mode: CheckMode): Promise<{ id: string } | Refusal>;
+  start(mode: CheckMode | `fix:${string}`): Promise<{ id: string } | Refusal>;
   result(id: string): Promise<{ lines: CheckLine[]; done: boolean } | Refusal>;
 }
 
@@ -41,6 +46,20 @@ export const CHECK_NAMES: Record<string, string> = {
   stack: "Stack",
   kube: "Kubernetes file",
   cluster: "Real cluster",
+  // This PC's own lines come after a mode's; the rarer ones only when there is something to say.
+  internet: "Internet",
+  proxy: "Proxy",
+  certificate: "Certificates",
+  clock: "Clock",
+  disk: "Disk",
+  address: "Addresses",
+  security: "Security program",
+  place: "Project folder",
+  home: "Data folder",
+  root: "User",
+  virtualization: "Virtualization",
+  wsl: "WSL",
+  memory: "WSL memory",
 };
 const PLANNED: Record<CheckMode, number> = { quick: 4, full: 9, cluster: 10 };
 
@@ -179,9 +198,11 @@ export interface CheckDialogProps {
   pollMs?: number;
   /** Defaults to navigator.clipboard. */
   copy?: (text: string) => Promise<void>;
+  /** sandbox_reset: shows 'Reset…'. */
+  reset?: ResetDialogApi | null;
 }
 
-export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDialogProps) {
+export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy, reset }: CheckDialogProps) {
   const [cluster, setCluster] = useState(false);
   const [lines, setLines] = useState<CheckLine[]>([]);
   const [running, setRunning] = useState(false);
@@ -189,6 +210,9 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [fixing, setFixing] = useState<string | null>(null);
+  const [fixed, setFixed] = useState<string | null>(null);
+  const [resetting, setResetting] = useState(false);
   const run = useRef(0);
 
   useEffect(
@@ -198,34 +222,61 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
     [],
   );
 
+  /** Runs one job, its lines handed on as they come, and answers the last of them; null when
+   *  another job took over. */
+  const follow = async (what: CheckMode | `fix:${string}`, mine: number, onLines?: (lines: CheckLine[]) => void): Promise<CheckLine[] | null> => {
+    const started = await api.start(what);
+    if (isRefusal(started)) throw started;
+    for (;;) {
+      if (run.current !== mine) return null;
+      const r = await api.result(started.id);
+      if (run.current !== mine) return null;
+      if (isRefusal(r)) throw r;
+      onLines?.(r.lines);
+      if (r.done) return r.lines;
+      await new Promise((res) => setTimeout(res, pollMs));
+    }
+  };
+
   const start = async (mode: CheckMode) => {
     const mine = ++run.current;
     setMode(mode);
     setLines([]);
     setDone(false);
     setError(null);
+    setFixed(null);
     setCopied(false);
     setRunning(true);
     try {
-      const started = await api.start(mode);
-      if (isRefusal(started)) throw started;
-      for (;;) {
-        if (run.current !== mine) return;
-        const r = await api.result(started.id);
-        if (run.current !== mine) return;
-        if (isRefusal(r)) throw r;
-        setLines(r.lines);
-        if (r.done) {
-          setDone(true);
-          break;
-        }
-        await new Promise((res) => setTimeout(res, pollMs));
-      }
+      if (await follow(mode, mine, setLines)) setDone(true);
     } catch (e) {
       if (run.current === mine) setError(isRefusal(e) ? refusalLine(e) : thrownText(e));
     } finally {
       if (run.current === mine) setRunning(false);
     }
+  };
+
+  /** A line's repair, then the same check again: a repaired line turns green there. */
+  const repair = async (id: string) => {
+    const mine = ++run.current;
+    setFixing(id);
+    setError(null);
+    setFixed(null);
+    let text = "";
+    try {
+      const said = await follow(`fix:${id}`, mine);
+      if (!said) return;
+      const [line] = said;
+      if (!line?.ok) throw { ok: false, error: line?.text || "The fix didn't finish.", fix: line?.fix ?? undefined };
+      text = line.text;
+    } catch (e) {
+      if (run.current === mine) setError(isRefusal(e) ? refusalLine(e) : thrownText(e));
+      return;
+    } finally {
+      if (run.current === mine) setFixing(null);
+    }
+    await start(mode ?? "quick");
+    if (run.current === mine + 1) setFixed(`Fixed: ${text}.`);
   };
 
   const copyResults = async () => {
@@ -242,7 +293,9 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
   // What is still to come, so the whole check shows from the start.
   const planned = running && mode ? Object.keys(CHECK_NAMES).slice(0, PLANNED[mode]) : [];
   const waiting = planned.filter((id) => !lines.some((l) => l.id === id));
+  const busy = running || !!fixing;
 
+  if (resetting && reset) return <ResetDialog api={reset} onClose={() => setResetting(false)} />;
   return (
     <div className={styles.shade} onMouseDown={(e) => void (e.target === e.currentTarget && onClose())}>
     <div
@@ -257,18 +310,18 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
       <h2 className={styles.title}>Check this PC</h2>
       <div className={styles.controls}>
         <span className={styles.modes}>
-          <button type="button" autoFocus className={mode === "quick" ? styles.on : styles.mode} disabled={running} onClick={() => void start("quick")}>
+          <button type="button" autoFocus className={mode === "quick" ? styles.on : styles.mode} disabled={busy} onClick={() => void start("quick")}>
             Quick check
           </button>
-          <button type="button" className={mode && mode !== "quick" ? styles.on : styles.mode} disabled={running} onClick={() => void start(cluster ? "cluster" : "full")}>
+          <button type="button" className={mode && mode !== "quick" ? styles.on : styles.mode} disabled={busy} onClick={() => void start(cluster ? "cluster" : "full")}>
             Full check
           </button>
         </span>
         <label className={styles.option}>
-          <input type="checkbox" checked={cluster} disabled={running} onChange={(e) => setCluster(e.target.checked)} />
+          <input type="checkbox" checked={cluster} disabled={busy} onChange={(e) => setCluster(e.target.checked)} />
           also a real cluster
         </label>
-        {running && <span className={styles.progress}>{`${lines.length} of ${planned.length} done`}</span>}
+        {running && <span className={styles.progress}>{`${lines.length} of ${Math.max(planned.length, lines.length)} done`}</span>}
         {done && (
           <span className={styles.progress} role="status">
             {failed ? `${failed} of ${lines.length} failed.` : `All ${lines.length} passed.`}
@@ -278,8 +331,9 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
 
       {lines.length > 0 || waiting.length > 0 ? (
         <ul className={styles.lines} aria-label="Check results">
-          {lines.map((l) => (
-            <li key={l.id} data-line={l.id} data-ok={String(l.ok)}>
+          {lines.map((l, i) => (
+            // Two projects in a bad place are two lines with one id.
+            <li key={`${l.id}-${i}`} data-line={l.id} data-ok={String(l.ok)}>
               <span className={l.ok ? styles.ok : styles.fail} aria-label={l.ok ? "ok" : "failed"}>
                 {l.ok ? "✓" : "✗"}
               </span>
@@ -287,6 +341,18 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
               <span className={styles.said}>
                 {l.text}
                 {!l.ok && l.fix && <span className={styles.fix}>{l.fix}</span>}
+                {!l.ok && l.repair && (
+                  <button
+                    type="button"
+                    className={styles.repair}
+                    disabled={busy}
+                    aria-label={`Fix ${CHECK_NAMES[l.id] ?? l.id}`}
+                    title={l.repair.admin ? "Windows asks for an administrator first" : undefined}
+                    onClick={() => l.repair && void repair(l.repair.id)}
+                  >
+                    {fixing === l.repair.id ? "Fixing…" : l.repair.admin ? "Fix (asks for an administrator)" : "Fix"}
+                  </button>
+                )}
               </span>
             </li>
           ))}
@@ -297,10 +363,22 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
               <span className={styles.said}>{i ? "waiting" : "checking…"}</span>
             </li>
           ))}
+          {running && waiting.length === 0 && (
+            <li data-wait="pc">
+              <span className={styles.now} aria-hidden="true">◌</span>
+              <b>This PC itself</b>
+              <span className={styles.said}>checking its internet, clock and disk…</span>
+            </li>
+          )}
         </ul>
       ) : (
         <p className={styles.note}>
           Runs in a throwaway sandbox: your own sandboxes and files are never touched.
+        </p>
+      )}
+      {fixed && (
+        <p className={styles.note} role="status">
+          {fixed}
         </p>
       )}
       {error && (
@@ -310,7 +388,12 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
       )}
       {wsl && <WslCeiling {...wsl} />}
       <div className={styles.foot}>
-        {lines.length > 0 && !running && (
+        {reset && (
+          <button type="button" className={styles.ghost} disabled={busy} onClick={() => setResetting(true)}>
+            Reset…
+          </button>
+        )}
+        {lines.length > 0 && !busy && (
           <button type="button" className={styles.ghost} onClick={() => void copyResults()}>
             {copied ? "Copied" : "Copy results"}
           </button>

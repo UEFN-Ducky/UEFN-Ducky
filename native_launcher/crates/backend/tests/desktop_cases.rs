@@ -14,6 +14,16 @@ mod image;
 mod service;
 #[path = "desktop_cases/soak.rs"]
 mod soak;
+#[path = "desktop_cases/next_builds.rs"]
+mod next_builds;
+#[path = "desktop_cases/next_supply.rs"]
+mod next_supply;
+#[path = "desktop_cases/next_apps.rs"]
+mod next_apps;
+#[path = "desktop_cases/next_data.rs"]
+mod next_data;
+#[path = "desktop_cases/round_two.rs"]
+mod round_two;
 #[path = "walls_live/vm_teardown.rs"]
 mod vm_teardown;
 #[path = "walls_live/known.rs"]
@@ -46,6 +56,11 @@ const SUITES: &[Suite] = &[
     Suite { prefix: "data_", plain: "data_", live: "data::live::data_", skip: &[], discovery: "data::data_cases_are_discovered_and_every_filter_matches", live_needs_engine: true },
     Suite { prefix: "images_", plain: "images_", live: "images_live_", skip: &[], discovery: "image::images_cases_are_discoverable", live_needs_engine: true },
     Suite { prefix: "soak_", plain: "soak_", live: "soak_live_", skip: &[], discovery: "soak::soak_filters_each_match_cases", live_needs_engine: true },
+    Suite { prefix: "builds_", plain: "next_builds::builds_", live: "next_builds::builds_live_", skip: &[], discovery: "next_builds::builds_cases_are_discoverable", live_needs_engine: true },
+    Suite { prefix: "supply_", plain: "next_supply::supply_", live: "next_supply::supply_live_", skip: &[], discovery: "next_supply::supply_cases_are_discoverable", live_needs_engine: true },
+    Suite { prefix: "apps_", plain: "next_apps::apps_", live: "next_apps::apps_live_", skip: &[], discovery: "next_apps::apps_cases_are_discoverable", live_needs_engine: true },
+    // Not `data_`: that is the filter of the older data suite.
+    Suite { prefix: "kept_", plain: "next_data::kept_", live: "next_data::kept_live_", skip: &[], discovery: "next_data::kept_cases_are_discoverable", live_needs_engine: true },
 ];
 
 /// `fn <prefix>…` names in a source file (for modules that keep no case list of their own).
@@ -77,6 +92,17 @@ fn all_cases() -> Vec<(String, bool)> {
     for n in fns(include_str!("desktop_cases/soak.rs"), "soak_") {
         let live = n.starts_with("soak_live_");
         out.push((format!("soak::{n}"), live));
+    }
+    for (module, prefix, source) in [
+        ("next_builds", "builds_", include_str!("desktop_cases/next_builds.rs")),
+        ("next_supply", "supply_", include_str!("desktop_cases/next_supply.rs")),
+        ("next_apps", "apps_", include_str!("desktop_cases/next_apps.rs")),
+        ("next_data", "kept_", include_str!("desktop_cases/next_data.rs")),
+    ] {
+        for n in fns(source, prefix) {
+            let live = n.starts_with(&format!("{prefix}live_"));
+            out.push((format!("{module}::{n}"), live));
+        }
     }
     out
 }

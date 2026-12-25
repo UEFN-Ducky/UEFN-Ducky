@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_ROW_STATE, type SandboxPageProps } from "./pageContract";
 import { PageHarness, createFakeTransport, type FakeRow, type FakeTransport } from "./pageHarness";
 import ProjectList, {
@@ -227,6 +227,91 @@ describe("refresh, links and restart", () => {
     mount(transportWith(projects()));
     await flush();
     expect(screen.getByRole("button", { name: "All" }).getAttribute("aria-pressed")).toBe("true");
+  });
+});
+
+describe("order, shown facts and filters", () => {
+  const rows: ProjectRow[] = [
+    { id: "blog", name: "blog", state: "running", memMb: 120, cpuPct: 40, createdAt: 2, image: "node:22", endpoints: ["localhost:3000"], health: "healthy" },
+    {
+      id: "shop", name: "shop", kind: "compose", state: "running", memMb: 2150, cpuPct: 3, createdAt: 1, networks: ["shop-net"],
+      services: [{ id: "shop-db", name: "db", state: "running", image: "postgres:16", endpoints: ["localhost:5432"], volumes: ["shop-data"] }],
+    },
+    { id: "wiki", name: "wiki", state: "stopped", exitCode: 1, health: "unhealthy" },
+    { id: "idle", name: "idle", state: "stopped", engineState: "paused" },
+    { id: "done", name: "done", state: "stopped", exitCode: 0 },
+  ];
+  const order = () => screen.getAllByTestId(/^project-[a-z]+$/).map((e) => e.dataset.testid!.slice("project-".length));
+  const pick = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+  it("by memory the biggest eater is first, and the choice is there after a reload", () => {
+    const first = direct({ rows });
+    expect(order()).toEqual(["blog", "done", "idle", "shop", "wiki"]);
+    pick("Sort by", "memory");
+    expect(order().slice(0, 2)).toEqual(["shop", "blog"]);
+    expect(screen.getByTestId("project-shop").textContent).toContain("RAM 2.1 GB");
+    fireEvent.click(screen.getByLabelText("CPU"));
+    first.unmount();
+    direct({ rows });
+    expect((screen.getByLabelText("Sort by") as HTMLSelectElement).value).toBe("memory");
+    expect(order()[0]).toBe("shop");
+    expect(screen.getByTestId("project-shop").textContent).not.toContain("CPU");
+  });
+
+  it("pinned rows stay first in every order", () => {
+    direct({ rows });
+    fireEvent.click(screen.getByRole("button", { name: "Pin wiki" }));
+    for (const sort of ["name", "memory", "cpu", "age", "state"]) {
+      pick("Sort by", sort);
+      expect(order()[0]).toBe("wiki");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Pin wiki" }));
+    expect(order()[0]).not.toBe("wiki");
+  });
+
+  it("filters by health, pause and a stop with an error; a paused one is not called stopped", () => {
+    direct({ rows });
+    const shows = (filter: string, want: string[]) => {
+      pick("More filters", filter);
+      expect(order()).toEqual(want);
+    };
+    shows("unhealthy", ["wiki"]);
+    shows("healthy", ["blog"]);
+    shows("paused", ["idle"]);
+    shows("error", ["wiki"]);
+    expect(screen.getByTestId("project-wiki").textContent).toContain("exit 1");
+    fireEvent.click(screen.getByRole("button", { name: "Stopped" }));
+    expect(order()).toEqual(["done", "wiki"]);
+  });
+
+  it("image:, network:, volume: and port: narrow by that fact, also together with a name", () => {
+    const found = (q: string) => rows.filter((r) => matchesQuery(r, q)).map((r) => r.id);
+    expect(found("port:5432")).toEqual(["shop"]);
+    expect(found("image:node")).toEqual(["blog"]);
+    expect(found("network:shop")).toEqual(["shop"]);
+    expect(found("volume:data shop")).toEqual(["shop"]);
+    expect(found("volume:data blog")).toEqual([]);
+    expect(found("port:432")).toEqual([]);
+    expect(found("port:")).toHaveLength(rows.length);
+  });
+
+  it("disk is asked for only while it is shown, and not again on a poll", async () => {
+    const disk = vi.fn(async () => ({ shop: { ownMb: 12, imageMb: 420 }, blog: { ownMb: 900 } }));
+    const view = direct({ rows, disk });
+    await flush();
+    expect(disk).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText("Disk"));
+    await flush();
+    expect(disk).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("disk-shop").textContent).toBe("Disk 12 MB + image 420 MB");
+    view.rerender(
+      <ProjectList id="stacks" rows={rows.map((r) => ({ ...r }))} load="ready" rowState={EMPTY_ROW_STATE} onSelect={() => {}} commands={[]}
+        runCommand={async () => {}} narrow={false} captureFocus={() => () => {}} hash="" disk={disk} />,
+    );
+    await flush();
+    expect(disk).toHaveBeenCalledTimes(1);
+    pick("Sort by", "disk");
+    expect(order()[0]).toBe("blog");
   });
 });
 

@@ -3,9 +3,17 @@
 // directory or one file at a time, no polling, no file content collected on its own, and late
 // replies for a row or version no longer selected are dropped. Copy out writes only a new file in
 // this sandbox's own work folder (S7.25), after a preview; it never writes anywhere else.
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+// Into the container (`InspectWriteApi`): copy a file or folder in, edit, delete, a new folder.
+// What replaces or deletes asks first, and nothing is offered on a read-only mount.
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
 import type { SandboxRow } from "../../types/panel";
+import { dragHasOsFiles } from "../../utils/osFileDrag";
+import type { FileEditorApi } from "./FileEditor";
+import own from "./InspectFiles.module.css";
 import styles from "./InspectPane.module.css";
+
+// The editor loads only when a file is edited.
+const FileEditor = lazy(() => import("./FileEditor"));
 
 // ── API (served by sandbox_inspect / sandbox_files / sandbox_copy_out) ──
 
@@ -65,7 +73,52 @@ const REFUSED_TEXT: Record<"exists" | "too_large" | "denied", string> = {
   denied: "The walls block copying this file.",
 };
 
+/** A file or folder on this PC, by its real path. */
+export interface HostPick {
+  path: string;
+  name: string;
+  dir?: boolean;
+}
+
+export interface WriteRefusal {
+  ok: false;
+  /** "exists": the target is there already and `replace` was not given. */
+  code?: string;
+  error: string;
+  fix?: string;
+}
+
+/** The count of a delete or a folder copy; the same call with its `confirm` does the work. */
+export type Counted = { ok: true; text: string; confirm?: string } | WriteRefusal;
+
+export interface FileChanges {
+  files: { path: string; change: "added" | "changed" | "deleted" }[];
+  /** Not every change is named. */
+  truncated?: boolean;
+}
+
+/** Changes in the container, each the person's own click. Every call answers once its work ended. */
+export interface InspectWriteApi {
+  /** The app's file picker. Left out where no path of this PC exists (a browser on another PC). */
+  pickFiles?(): Promise<HostPick[]>;
+  /** The real paths of what was just dropped, by name. Left out like `pickFiles`. */
+  droppedPaths?(names: string[]): Promise<HostPick[]>;
+  /** Files are held over the list (true) or left it (false): the app's own drop must not take them. */
+  holdDrop?(over: boolean): void;
+  /** sandbox_transfer: `guestPath` is the file's full path in the container. */
+  copyIn(rowId: string, hostPath: string, guestPath: string, replace: boolean): Promise<{ ok: true; bytes: number } | WriteRefusal>;
+  /** sandbox_folder_copy "in": the folder lands in `guestDir`; no `confirm` = its size only. */
+  copyFolder(rowId: string, hostPath: string, guestDir: string, confirm: string): Promise<Counted>;
+  /** sandbox_file_delete; no `confirm` = its count only. */
+  remove(rowId: string, path: string, confirm: string): Promise<Counted>;
+  mkdir(rowId: string, path: string): Promise<{ ok: true } | WriteRefusal>;
+  changes(rowId: string, signal: AbortSignal): Promise<FileChanges>;
+  editor: FileEditorApi;
+}
+
 export interface InspectApi {
+  /** Left out: the pane only reads. */
+  write?: InspectWriteApi;
   summary(rowId: string, signal: AbortSignal): Promise<InspectSummary>;
   processes(rowId: string, cursor: string, signal: AbortSignal): Promise<InspectPage<InspectProcess>>;
   listDir(rowId: string, path: string, signal: AbortSignal): Promise<InspectDir>;
@@ -281,6 +334,83 @@ type CopyState =
 
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
+const isUnder = (path: string, dir: string) => dir === "/" || path === dir || path.startsWith(`${dir}/`);
+
+/** May `path` be written, as its innermost mount says? Unknown mounts (null): no. */
+export function writable(path: string, mounts: readonly InspectMount[] | null): boolean {
+  if (!mounts) return false;
+  const holds = mounts.filter((m) => isUnder(path, m.guest)).sort((a, b) => b.guest.length - a.guest.length)[0];
+  return !holds || !(holds.read_only || holds.denied);
+}
+
+/** What the start of the container didn't have: the file itself, or something in the folder. */
+function changeOf(path: string, dir: boolean, changes: FileChanges | null): string | undefined {
+  const itself = changes?.files.find((f) => f.path === path && f.change !== "deleted");
+  if (itself) return `${itself.change} since the start`;
+  return dir && changes?.files.some((f) => isUnder(f.path, path)) ? "holds changes since the start" : undefined;
+}
+
+/** The one line for a copy in, a delete or a new folder: how it goes, or a question. */
+type Strip =
+  | { step: "idle" }
+  | { step: "busy" | "done" | "error"; text: string }
+  | { step: "ask"; text: string; yes: string; answer: (ok: boolean) => void };
+
+/** The answer, or its refusal as an error. */
+function granted<T extends { ok: true }>(r: T | WriteRefusal): T {
+  if (r.ok) return r as T;
+  const no = r as WriteRefusal;
+  throw new Error([no.error, no.fix].filter(Boolean).join(" "));
+}
+
+interface MenuAt {
+  x: number;
+  y: number;
+  entry: InspectEntry;
+}
+
+/** The right-click menu: arrows move, Escape or a click elsewhere closes it. */
+function EntryMenu({ at, items, onClose }: { at: MenuAt; items: { label: string; run: () => void }[]; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    box.current?.querySelector("button")?.focus();
+    const away = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) close.current();
+    };
+    document.addEventListener("pointerdown", away);
+    return () => document.removeEventListener("pointerdown", away);
+  }, [at]);
+  const onKey = (e: KeyboardEvent) => {
+    const buttons = [...(box.current?.querySelectorAll("button") ?? [])];
+    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "Escape") onClose();
+    else if (e.key === "ArrowDown") buttons[(i + 1) % buttons.length]?.focus();
+    else if (e.key === "ArrowUp") buttons[(i - 1 + buttons.length) % buttons.length]?.focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  return (
+    <div ref={box} role="menu" aria-label={at.entry.name} className={own.menu} style={{ left: at.x, top: at.y }} onKeyDown={onKey}>
+      {items.map((item) => (
+        <button
+          key={item.label}
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onClose();
+            item.run();
+          }}
+        >
+          {item.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; version: string }) {
   const [dir, setDir] = useState("/");
   const [listing, setListing] = useState<Load<InspectDir>>({ state: "idle" });
@@ -291,21 +421,70 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
   const fileSlot = useSlot(version);
   const copySlot = useSlot(version);
   const listRef = useRef<HTMLUListElement>(null);
+  const write = api.write;
+  const [mounts, setMounts] = useState<InspectMount[] | null>(null);
+  const [changes, setChanges] = useState<FileChanges | null>(null);
+  const [changedOnly, setChangedOnly] = useState(false);
+  const [strip, setStrip] = useState<Strip>({ step: "idle" });
+  const [editing, setEditing] = useState<string | null>(null);
+  const [naming, setNaming] = useState<string | null>(null);
+  const [menu, setMenu] = useState<MenuAt | null>(null);
+  const [over, setOver] = useState(false);
+  const mountSlot = useSlot(version);
+  const changeSlot = useSlot(version);
+  /** The folder shown now: work that ends later lists it again, not the one it began in. */
+  const shownDir = useRef("/");
+  const working = useRef(false);
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+    };
+  }, []);
+
+  const list = useCallback(
+    (path: string) =>
+      void dirSlot(
+        (sig) => api.listDir(row.id, path, sig),
+        (r) => setListing(r.ok ? { state: "ready", value: r.value } : { state: "error", error: r.error }),
+      ),
+    [api, row.id, dirSlot],
+  );
 
   const openDir = useCallback(
     (path: string) => {
+      shownDir.current = path;
       setDir(path);
       setActive(0);
       setFile({ state: "idle" });
       setCopy({ step: "idle" });
+      setNaming(null);
+      setMenu(null);
       setListing({ state: "loading" });
-      void dirSlot(
-        (sig) => api.listDir(row.id, path, sig),
-        (r) => setListing(r.ok ? { state: "ready", value: r.value } : { state: "error", error: r.error }),
-      );
+      list(path);
     },
-    [api, row.id, dirSlot],
+    [list],
   );
+
+  const loadChanges = useCallback(() => {
+    if (!write) return;
+    // No change list (an engine without one): no dots, and the list works as before.
+    void changeSlot(
+      (sig) => write.changes(row.id, sig),
+      (r) => setChanges(r.ok ? r.value : null),
+    );
+  }, [write, row.id, changeSlot]);
+
+  useEffect(() => {
+    if (!write) return;
+    // Unread mounts hide nothing: the backend refuses a read-only one itself.
+    void mountSlot(
+      (sig) => api.summary(row.id, sig),
+      (r) => setMounts(r.ok ? r.value.mounts : []),
+    );
+    loadChanges();
+  }, [api, write, row.id, mountSlot, loadChanges]);
 
   const openFile = useCallback(
     (path: string) => {
@@ -323,12 +502,162 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
     openDir("/");
   }, [openDir, version]);
 
-  const entries = listing.state === "ready" && listing.value.kind === "dir" ? listing.value.entries : [];
+  const all = listing.state === "ready" && listing.value.kind === "dir" ? listing.value.entries : [];
+  const marks = new Map(all.map((e) => [e.name, changeOf(joinPath(dir, e.name), e.kind === "dir", changes)]));
+  const entries = changedOnly && changes ? all.filter((e) => marks.get(e.name)) : all;
+  const canWriteHere = !!write && listing.state === "ready" && listing.value.kind === "dir" && writable(dir, mounts);
 
   const choose = (e: InspectEntry) => {
     const path = joinPath(dir, e.name);
     if (e.kind === "dir") openDir(path);
+    // The open editor asks about its unsaved text before it takes the other file.
+    else if (editing !== null) setEditing(path);
     else openFile(path);
+  };
+
+  /** One change at a time; the folder and the dots are read again after it, also when it failed. */
+  const work = async (job: () => Promise<string | null>) => {
+    if (working.current) return;
+    working.current = true;
+    let end: Strip;
+    try {
+      const text = await job();
+      end = text ? { step: "done", text } : { step: "idle" };
+    } catch (e) {
+      end = { step: "error", text: errText(e) };
+    }
+    working.current = false;
+    if (gone.current) return;
+    setStrip(end);
+    list(shownDir.current);
+    loadChanges();
+  };
+  const say = (text: string) => setStrip({ step: "busy", text });
+  const ask = (text: string, yes: string) => new Promise<boolean>((answer) => setStrip({ step: "ask", text, yes, answer }));
+
+  /** Copies each pick into the folder shown when it began. */
+  const bring = async (to: InspectWriteApi, into: string, picks: HostPick[]): Promise<string | null> => {
+    const copied: string[] = [];
+    for (const p of picks) {
+      if (p.dir) {
+        say(`Measuring ${p.name}…`);
+        const size = granted(await to.copyFolder(row.id, p.path, into, ""));
+        if (!(await ask(size.text, "Copy"))) continue;
+        say(`Copying ${p.name}…`);
+        granted(await to.copyFolder(row.id, p.path, into, size.confirm ?? ""));
+      } else {
+        const target = joinPath(into, p.name);
+        say(`Copying ${p.name}…`);
+        let done = await to.copyIn(row.id, p.path, target, false);
+        if (!done.ok && done.code === "exists") {
+          if (!(await ask(`${target} is already there. Replace it?`, "Replace"))) continue;
+          say(`Copying ${p.name}…`);
+          done = await to.copyIn(row.id, p.path, target, true);
+        }
+        granted(done);
+      }
+      copied.push(p.name);
+    }
+    return copied.length ? `Copied ${copied.length > 3 ? `${copied.length} items` : copied.join(", ")} to ${into}` : null;
+  };
+
+  const pick = () => {
+    if (!write?.pickFiles) return;
+    const [to, into, choosePaths] = [write, dir, write.pickFiles];
+    void work(async () => bring(to, into, await choosePaths()));
+  };
+
+  const canDrop = canWriteHere && !!write?.droppedPaths;
+  const onDragOver = (ev: DragEvent) => {
+    if (!canDrop || !dragHasOsFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.dataTransfer.dropEffect = "copy";
+    if (over) return;
+    setOver(true);
+    write?.holdDrop?.(true);
+  };
+  const onDragLeave = (ev: DragEvent) => {
+    if (!over || ev.currentTarget.contains(ev.relatedTarget as Node | null)) return;
+    setOver(false);
+    write?.holdDrop?.(false);
+  };
+  const onDrop = (ev: DragEvent) => {
+    if (!canDrop || !write?.droppedPaths || !dragHasOsFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    setOver(false);
+    // Read now: the browser empties the drop once this handler returns.
+    const names = Array.from(ev.dataTransfer.files, (f) => f.name);
+    const folders = new Set(
+      Array.from(ev.dataTransfer.items ?? [], (i) => i.webkitGetAsEntry?.()).flatMap((e) => (e?.isDirectory ? [e.name] : [])),
+    );
+    const [to, into, pathsOf] = [write, dir, write.droppedPaths];
+    void work(async () => {
+      const picks = await pathsOf(names);
+      if (!picks.length) throw new Error("Ducky could not tell where that lies on this PC. Use Copy here… instead.");
+      return bring(to, into, picks.map((p) => ({ ...p, dir: p.dir ?? folders.has(p.name) })));
+    });
+  };
+
+  const remove = (path: string) => {
+    if (!write) return;
+    void work(async () => {
+      say(`Counting ${path}…`);
+      const count = granted(await write.remove(row.id, path, ""));
+      if (!(await ask(`${count.text}?`, "Delete"))) return null;
+      say(`Deleting ${path}…`);
+      const done = granted(await write.remove(row.id, path, count.confirm ?? ""));
+      setFile({ state: "idle" });
+      setEditing((at) => (at !== null && isUnder(at, path) ? null : at));
+      return done.text;
+    });
+  };
+
+  const makeFolder = () => {
+    const name = (naming ?? "").trim();
+    if (!write || !name) return;
+    if (name.includes("/")) return setStrip({ step: "error", text: "A folder's name has no / in it." });
+    const path = joinPath(dir, name);
+    setNaming(null);
+    void work(async () => {
+      say(`Making ${path}…`);
+      granted(await write.mkdir(row.id, path));
+      return `Made ${path}`;
+    });
+  };
+
+  const menuItems = (e: InspectEntry) => {
+    const path = joinPath(dir, e.name);
+    const items: { label: string; run: () => void }[] = [];
+    if (e.kind !== "dir") {
+      items.push({ label: "Edit", run: () => setEditing(path) });
+      // Its preview stands where the editor is: closing that is the person's own step.
+      if (editing === null) {
+        items.push({
+          label: "Download",
+          run: () => {
+            openFile(path);
+            startCopy(path);
+          },
+        });
+      }
+    }
+    if (writable(path, mounts)) items.push({ label: "Delete…", run: () => remove(path) });
+    if (canWriteHere) items.push({ label: "New folder…", run: () => setNaming("") });
+    return items;
+  };
+
+  const onMenu = (ev: MouseEvent<HTMLUListElement>) => {
+    if (!write) return;
+    // The menu key sends the list itself: the entry the arrows stand on.
+    const at = (ev.target as HTMLElement).closest<HTMLElement>("[data-i]");
+    const i = at ? Number(at.dataset.i) : active;
+    const entry = entries[i];
+    if (!entry) return;
+    ev.preventDefault();
+    setActive(i);
+    setMenu(menuItems(entry).length ? { x: ev.clientX, y: ev.clientY, entry } : null);
   };
 
   const onKey = (ev: KeyboardEvent<HTMLUListElement>) => {
@@ -344,11 +673,11 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
   };
 
   const filePath = file.state === "ready" ? file.value.path : "";
-  const startCopy = () => {
-    if (!filePath) return;
+  const startCopy = (path: string) => {
+    if (!path) return;
     setCopy({ step: "busy" });
     void copySlot(
-      (sig) => api.copyPreview(row.id, filePath, sig),
+      (sig) => api.copyPreview(row.id, path, sig),
       (r) =>
         setCopy(
           !r.ok
@@ -391,6 +720,80 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
           </span>
         ))}
       </nav>
+      {write && (
+        <div className={styles.toolbar}>
+          {canWriteHere && write.pickFiles && (
+            <button type="button" className={styles.button} onClick={pick} disabled={strip.step === "busy" || strip.step === "ask"}>
+              Copy here…
+            </button>
+          )}
+          {canWriteHere && (
+            <button type="button" className={styles.button} onClick={() => setNaming("")} disabled={strip.step === "busy" || strip.step === "ask"}>
+              New folder…
+            </button>
+          )}
+          {changes && (
+            <label className={own.switch}>
+              <input
+                type="checkbox"
+                role="switch"
+                checked={changedOnly}
+                onChange={(e) => {
+                  setChangedOnly(e.target.checked);
+                  setActive(0);
+                }}
+              />
+              Changed only
+            </label>
+          )}
+        </div>
+      )}
+      {changedOnly && changes?.truncated && <p className={styles.note}>Too many changes to name them all; some are missing here.</p>}
+      {naming !== null && (
+        <form
+          className={styles.confirm}
+          onSubmit={(e) => {
+            e.preventDefault();
+            makeFolder();
+          }}
+        >
+          <input
+            className={own.name}
+            aria-label="New folder's name"
+            autoFocus
+            value={naming}
+            onChange={(e) => setNaming(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setNaming(null)}
+          />
+          <button type="submit" className={styles.button} disabled={!naming.trim()}>
+            Create
+          </button>
+          <button type="button" className={styles.button} onClick={() => setNaming(null)}>
+            Cancel
+          </button>
+        </form>
+      )}
+      {strip.step === "ask" && (
+        <div className={styles.confirm} role="alert" data-testid="write-ask">
+          <span>{strip.text}</span>
+          <button type="button" className={styles.button} onClick={() => strip.answer(true)}>
+            {strip.yes}
+          </button>
+          <button type="button" className={styles.button} onClick={() => strip.answer(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {(strip.step === "busy" || strip.step === "done") && (
+        <p className={strip.step === "done" ? styles.ok : styles.muted} role="status">
+          {strip.text}
+        </p>
+      )}
+      {strip.step === "error" && (
+        <p className={styles.error} role="alert">
+          {strip.text}
+        </p>
+      )}
       {listing.state === "loading" && <p className={styles.muted}>Reading…</p>}
       {listing.state === "error" && <Retry error={listing.error} onRetry={() => openDir(dir)} />}
       {listing.state === "ready" && listing.value.kind === "denied" && (
@@ -399,7 +802,13 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
         </p>
       )}
       {listing.state === "ready" && listing.value.kind === "dir" && (
-        <>
+        <div
+          className={over ? `${own.drop} ${own.dropOver}` : own.drop}
+          data-testid="files-drop"
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
+        >
           {entries.length ? (
             <ul
               ref={listRef}
@@ -409,10 +818,12 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
               tabIndex={0}
               aria-activedescendant={entries[active] ? `inspect-entry-${active}` : undefined}
               onKeyDown={onKey}
+              onContextMenu={onMenu}
             >
               {entries.map((e, i) => (
                 <li
                   key={e.name}
+                  data-i={i}
                   id={`inspect-entry-${i}`}
                   role="option"
                   aria-selected={i === active}
@@ -424,25 +835,53 @@ function FilesTab({ row, api, version }: { row: SandboxRow; api: InspectApi; ver
                 >
                   <span className={styles.kind}>{e.kind === "dir" ? "▸" : e.kind === "link" ? "↪" : "·"}</span>
                   <span className={styles.mono}>{e.name}</span>
+                  {marks.get(e.name) && (
+                    <span className={own.dot} role="img" aria-label={marks.get(e.name)} title={marks.get(e.name)}>
+                      ●
+                    </span>
+                  )}
                   {e.kind !== "dir" && <span className={styles.size}>{sizeText(e.size)}</span>}
                 </li>
               ))}
             </ul>
           ) : (
-            <p className={styles.muted}>Empty folder.</p>
+            <p className={styles.muted}>{all.length ? "Nothing here changed since the start." : "Empty folder."}</p>
           )}
           {listing.value.truncated && <p className={styles.note}>Only the first entries are listed.</p>}
-        </>
+          {over && <p className={styles.muted}>Drop to copy into {dir}</p>}
+        </div>
+      )}
+      {menu && <EntryMenu at={menu} items={menuItems(menu.entry)} onClose={() => (setMenu(null), listRef.current?.focus())} />}
+      {write && editing !== null && (
+        <Suspense fallback={<p className={styles.muted}>Opening…</p>}>
+          <FileEditor
+            api={write.editor}
+            rowId={row.id}
+            path={editing}
+            onStay={(_, path) => setEditing(path)}
+            onClose={() => {
+              setEditing(null);
+              setFile({ state: "idle" });
+              list(shownDir.current);
+              loadChanges();
+            }}
+          />
+        </Suspense>
       )}
 
       {file.state === "loading" && <p className={styles.muted}>Opening…</p>}
       {file.state === "error" && <Retry error={file.error} onRetry={() => filePath && openFile(filePath)} />}
-      {file.state === "ready" && (
+      {file.state === "ready" && editing === null && (
         <section className={styles.viewer} aria-label="File">
           <div className={styles.toolbar}>
             <span className={styles.mono}>{file.value.path}</span>
+            {write && file.value.kind === "text" && (
+              <button type="button" className={styles.button} onClick={() => setEditing(filePath)}>
+                Edit
+              </button>
+            )}
             {file.value.kind !== "denied" && (
-              <button type="button" className={styles.button} onClick={startCopy} disabled={copy.step === "busy"}>
+              <button type="button" className={styles.button} onClick={() => startCopy(filePath)} disabled={copy.step === "busy"}>
                 Copy to work folder…
               </button>
             )}
@@ -541,7 +980,8 @@ export default function InspectPane({ row, api, hidden }: InspectPaneProps) {
       <div role="tabpanel">
         {tab === "summary" && <SummaryTab key={version} row={row} api={api} version={version} />}
         {tab === "processes" && <ProcessesTab key={version} row={row} api={api} version={version} />}
-        {tab === "files" && <FilesTab key={version} row={row} api={api} version={version} />}
+        {/* By the row alone: a newer version of it must not drop unsaved text or a running copy. */}
+        {tab === "files" && <FilesTab key={row.id} row={row} api={api} version={row.id} />}
       </div>
     </section>
   );

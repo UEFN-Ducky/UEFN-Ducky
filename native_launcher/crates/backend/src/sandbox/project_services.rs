@@ -14,26 +14,29 @@
 
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
-use std::io::{self, Read};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
+use super::builds::{reached_outside, CheckedFile};
 use super::inspect::{self, Node, NodeKind, RawProcess, Ticket};
 use super::kube_check::check_kube;
+use super::net_rules::{self, BuildNetwork};
 use super::operations::{Action, FileJournal, Job, JobState, Journal, MemJournal, Operations, Request};
 use super::settings::Budget as Row;
-use super::stack_check::check_compose;
+use super::stack_check::{check_with, Ctx};
 use super::inventory;
 use super::registry;
 use super::runtimes::Target;
 use super::tools::agent_reads::{self, Feed};
 use super::tools::{agent_actions, InventoryFeed};
-use super::vm::build::Recording;
+use super::vm::build::{contexts, Options, Recording};
 use super::vm::{budget, cluster, engine, CancelReason, Engine, EngineState, Generation, Health, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
 
 static OPS: OnceLock<Arc<Operations>> = OnceLock::new();
@@ -126,8 +129,11 @@ impl Verb {
 #[derive(Clone, Debug)]
 pub enum Input {
     None,
-    /// A resolved compose model, its project folder and the shared networks it joined.
-    Compose { model: Value, root: PathBuf, joined: Vec<String> },
+    /// A resolved compose model, the sandbox folder its paths stay in and the shared networks
+    /// its chat joined. `source` is the model as resolved from the files, with what a checked
+    /// copy no longer has (its links to AI models); Null when `model` is that itself. `file` is
+    /// the first compose file from the sandbox folder on, "" when there is none.
+    Compose { model: Value, root: PathBuf, joined: Vec<String>, source: Value, file: String },
     Kube { yaml: String, dir: PathBuf },
 }
 
@@ -192,7 +198,7 @@ pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<V
     own_images(&change, checks)?;
     let payload = match &change.input {
         Input::None => None,
-        Input::Compose { model, root, joined } => Some(compose_payload(model, root, joined, &change.owner)?),
+        Input::Compose { model, root, joined, source, file } => Some(compose_payload(model, root, joined, &change.owner, source, file)?),
         Input::Kube { yaml, dir } => Some(check_kube(yaml, dir, &change.owner)?),
     };
     if let Some(g) = grant {
@@ -210,8 +216,8 @@ pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<V
 
     // The stack ledger, as `stack_up` keeps it: the agent's clear and the tab's project actions
     // find the project (the page's apply wrote none, so a clear removed nothing).
-    if let (false, Input::Compose { .. }, Some(payload)) = (cfg!(test), &change.input, &payload) {
-        record_stack(&change.owner, payload)?;
+    if let (false, Input::Compose { file, .. }, Some(payload)) = (cfg!(test), &change.input, &payload) {
+        record_stack(&change.owner, payload, file)?;
     }
     let mut args = vec![change.verb.word().to_string(), change.resource.clone()];
     args.extend(change.args.iter().cloned());
@@ -264,17 +270,95 @@ fn own_images(change: &Change, checks: &dyn Checks) -> Result<(), String> {
 /// The checked compose copy a job carries, made Ducky's as `stack_up` makes its own: every
 /// service carries its chat (`stacks::attach_owner`), so the tab lists its rows under that
 /// chat and a clear finds them; a `build:` service is named [`build_image`], which
-/// [`jobs_recorded`] builds before `up` (compose's own default name was never built).
-fn compose_payload(model: &Value, root: &Path, joined: &[String], owner: &OwnerKey) -> Result<String, String> {
-    let mut checked = check_compose(model, root, joined)?;
+/// [`jobs_held`] builds before `up` (compose's own default name was never built).
+///
+/// `stacks::ready_model` then gives it what `stack_up` gives a stack: caps, the project's
+/// network rule, its devices and synced folders. An error starts nothing.
+fn compose_payload(model: &Value, root: &Path, joined: &[String], owner: &OwnerKey, source: &Value, file: &str) -> Result<String, String> {
+    if cfg!(test) {
+        // No VM and no person's settings in a unit test.
+        return payload_with(model, root, joined, owner, |_, checked| Ok(checked.clone()));
+    }
+    payload_with(model, root, joined, owner, |given, checked| {
+        use super::vm::Commands as _;
+        // While the machine sleeps no caps level is decided: the services would come up without caps.
+        super::vm::vm().wake().map_err(|error| error.to_string())?;
+        let cap_mb = super::resource_control::budgets().containers.memory_mb;
+        let file = root.join(if file.is_empty() { "compose.yaml" } else { file });
+        super::vm::stacks::ready_model(&owner.chat, &owner.sandbox, &file, &with_model_links(given, source), checked, super::vm::caps_level(), cap_mb).map(|(ready, _)| ready)
+    })
+}
+
+/// `given` with the links to AI models that `source` (the files as resolved) has: the check took
+/// them out of the copy the page keeps, and a start needs them.
+fn with_model_links(given: &Value, source: &Value) -> Value {
+    let mut given = given.clone();
+    let Some(models) = source.get("models").filter(|models| models.is_object()) else { return given };
+    given["models"] = models.clone();
+    for (name, service) in source.get("services").and_then(Value::as_object).into_iter().flatten() {
+        let linked = given.get_mut("services").and_then(|all| all.get_mut(name)).filter(|own| own.is_object());
+        if let (Some(links), Some(own)) = (service.get("models"), linked) {
+            own["models"] = links.clone();
+        }
+    }
+    given
+}
+
+/// The engine names of `chat`'s own volumes: what a file may use as `external`. A unit test
+/// never reads this install's.
+fn own_volumes(chat: &str) -> Vec<String> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    super::containers::live_volumes().map(|all| all.list(chat).into_iter().map(|v| v.engine).collect()).unwrap_or_default()
+}
+
+/// The page's model is its preview's checked copy, whose binds and files are the machine's
+/// paths already (`/ducky/data/…` on Windows): as this PC names them again, so the check and
+/// the synced folders see where they are. Checked after this, so it opens no other folder.
+fn on_this_pc(model: &Value) -> Value {
+    use super::vm::paths::MACHINE_ROOT;
+    let mut model = model.clone();
+    if !cfg!(windows) {
+        return model; // the same path in the machine
+    }
+    let root = super::paths::root();
+    let back = |path: Option<&mut Value>| {
+        let Some(path) = path else { return };
+        let below = path.as_str().and_then(|p| p.strip_prefix(MACHINE_ROOT)).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| root.join(rest.trim_start_matches('/')));
+        if let Some(below) = below {
+            *path = json!(below.to_string_lossy());
+        }
+    };
+    for service in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flat_map(|all| all.values_mut()) {
+        for volume in service.get_mut("volumes").and_then(Value::as_array_mut).into_iter().flatten().filter(|volume| volume["type"] == "bind") {
+            back(volume.get_mut("source"));
+        }
+    }
+    for top in ["secrets", "configs"] {
+        for item in model.get_mut(top).and_then(Value::as_object_mut).into_iter().flat_map(|all| all.values_mut()) {
+            back(item.get_mut("file"));
+        }
+    }
+    model
+}
+
+/// [`compose_payload`] with `ready` (given, checked) in the place of `stacks::ready_model`.
+fn payload_with(model: &Value, root: &Path, joined: &[String], owner: &OwnerKey, ready: impl FnOnce(&Value, &Value) -> Result<Value, String>) -> Result<String, String> {
+    let given = on_this_pc(model);
+    let volumes = own_volumes(&owner.chat);
+    let (mut checked, _) = check_with(&given, &Ctx { root, joined, volumes: &volumes })?;
+    // As `stack_up`: the chat's shared networks reach every service.
+    super::vm::stacks::attach_networks(&mut checked, joined);
     super::vm::stacks::attach_owner(&mut checked, &owner.chat);
     for (name, service) in checked.get_mut("services").and_then(Value::as_object_mut).into_iter().flatten() {
         if service.get("build").is_some_and(Value::is_object) {
             service["image"] = json!(build_image(owner, name));
-            service["pull_policy"] = json!("never");
         }
+        // As `stack_up`: compose fetches nothing itself, past the registry rules.
+        service["pull_policy"] = json!("never");
     }
-    Ok(checked.to_string())
+    Ok(ready(&given, &checked)?.to_string())
 }
 
 /// Where a compose service's build lands: the chat's own image name (`vm::build::image_name`),
@@ -283,13 +367,14 @@ fn build_image(owner: &OwnerKey, service: &str) -> String {
     format!("localhost/{}", super::vm::build::image_name(owner, service))
 }
 
-/// The owner's compose project in the stack ledger (`stacks::Stacks::record_up`).
-fn record_stack(owner: &OwnerKey, payload: &str) -> Result<(), String> {
+/// The owner's compose project in the stack ledger (`stacks::Stacks::record_up`), with the
+/// `file` it came from: its jobs and the services of an inactive profile are read there.
+fn record_stack(owner: &OwnerKey, payload: &str, file: &str) -> Result<(), String> {
     use super::vm::stacks::{production, project_name, Stack};
     let model: Value = serde_json::from_str(payload).map_err(|error| format!("the checked compose copy is not JSON: {error}"))?;
     let stacks = production()?;
     let services = model.get("services").and_then(Value::as_object).map(|s| s.keys().cloned().collect()).unwrap_or_default();
-    let stack = Stack { chat: owner.chat.clone(), name: owner.sandbox.clone(), project: project_name(&owner.chat, &owner.sandbox), digest: stacks.store_checked(&model)?, file: String::new(), services };
+    let stack = Stack { chat: owner.chat.clone(), name: owner.sandbox.clone(), project: project_name(&owner.chat, &owner.sandbox), digest: stacks.store_checked(&model)?, file: file.into(), services };
     stacks.record_up(stack)
 }
 
@@ -448,24 +533,105 @@ pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, Str
         ledgered = with_ledger_copy(job, owner);
         &ledgered
     };
+    let mut held = Held::default();
     if !cfg!(test) {
         store_payload(job)?;
         if let [verb, svc, rest @ ..] = job.args.as_slice() {
-            if verb == "up" || verb == "update" {
+            let copy = rest.last().filter(|a| a.starts_with('{'));
+            same_walls(owner, verb, svc, copy)?;
+            if copy.is_none() && matches!(verb.as_str(), "recover" | "start" | "restart") {
+                if let Some(steps) = off_the_open_network(job, owner, verb, svc)? {
+                    return Ok(steps);
+                }
+            }
+            if verb == "up" || verb == "update" || (verb == "build" && copy.is_some()) {
                 // `up --pull never` never fetches (and brings the service's dependencies up
                 // too): every image the project runs is pulled first, as `stack_up` pulls them.
-                super::vm::stacks::Images::pull(&super::tools::stack_images(owner), &run_images(rest.last()))?;
-                if let Some(build) = service_build(rest.last(), owner, svc) {
-                    ready_build(&build, owner)?;
+                pull_images(owner, &run_images(rest.last()))?;
+                held = ready_builds(rest.last(), owner, svc)?;
+            }
+            // A build of the job's own folder. No rule: as before, its files are not even read.
+            let from_files = (verb == "build" && copy.is_none()) || (matches!(verb.as_str(), "create" | "rebuild") && rest.first().is_some_and(|a| a == "--files"));
+            if let Some(folder) = job.cwd.as_deref().filter(|_| from_files) {
+                if !net_rules::rules_for(&owner.chat)?.is_open() {
+                    let file = super::build_checks::default_dockerfile(Path::new(folder));
+                    held = hold_build(owner, None, &dockerfile_text(&file)?, None)?.0;
                 }
+                held.marker = Some(next_marker(owner));
             }
         }
     }
-    jobs_recorded(job, owner, &super::containers::service_steps, recording.as_ref())
+    jobs_held(job, owner, &super::containers::service_steps, recording.as_ref(), &held)
 }
 
 /// The verbs that act on a compose project's service through its compose copy.
-const PROJECT_VERBS: [&str; 7] = ["up", "update", "recover", "start", "stop", "restart", "down"];
+const PROJECT_VERBS: [&str; 8] = ["up", "update", "build", "recover", "start", "stop", "restart", "down"];
+
+/// Before a verb that starts something: with a network rule its gate is up, and what starts was
+/// made behind it. The ledger's copy or a container may be older than the rule and would start
+/// open. Without a rule nothing is asked.
+fn same_walls(owner: &OwnerKey, verb: &str, svc: &str, copy: Option<&String>) -> Result<(), String> {
+    match (verb, copy) {
+        ("up" | "update" | "build" | "recover" | "start" | "restart", Some(copy)) => {
+            if behind_gate(copy, &net_rules::flags(&owner.chat, &owner.sandbox)?) {
+                return Ok(());
+            }
+            Err(format!("The project '{}' came up before this chat got its network rule. Start it again from its compose file; nothing was started.", owner.sandbox))
+        }
+        ("recover" | "start" | "restart", None) => net_rules::before_start(&owner.chat, &own_container(owner, svc)),
+        _ => Ok(()),
+    }
+}
+
+/// A lone container from before the home network was closed to containers never starts as it is:
+/// it is made again on the closed network and started, as the tab's Start does
+/// (`containers::start_live`), or refused with the reason. None: it is on no open network, and
+/// the usual step starts it. Else the one step left, which finds it running.
+fn off_the_open_network(job: &JobSpec, owner: &OwnerKey, verb: &str, svc: &str) -> Result<Option<Vec<JobSpec>>, String> {
+    let engine: &dyn Engine = &**super::vm::vm();
+    engine.wake().map_err(|error| error.to_string())?;
+    let container = own_container(owner, svc);
+    if !super::containers::on_open_network(engine, &owner.chat, &container)? {
+        return Ok(None);
+    }
+    let done = if verb == "restart" { super::containers::restart_live(&owner.chat, &container) } else { super::containers::start_live(&owner.chat, &container) };
+    if done["ok"] != true {
+        return Err(done["error"].as_str().unwrap_or("It was not started.").to_string());
+    }
+    let now = super::containers::container_now(&owner.chat, &container);
+    Ok(Some(vec![JobSpec { program: "podman".into(), args: vec!["start".into(), now], cwd: job.cwd.clone(), env: Vec::new(), timeout: job.timeout }]))
+}
+
+/// Whether the checked copy names the network the rule's `flags` do; no such flag is no rule.
+fn behind_gate(copy: &str, flags: &[String]) -> bool {
+    let Some(at) = flags.iter().position(|flag| flag == "--network") else { return true };
+    let model: Value = serde_json::from_str(copy).unwrap_or_default();
+    flags.get(at + 1).is_some_and(|gate| model["networks"].get(gate.as_str()).is_some())
+}
+
+/// Pulls the ones of `images` the VM lacks, by the rules of a single run (`run_image::RULES`):
+/// allowed images, and a registry the project may reach. The engine pulls, not a container, so
+/// the gate alone would not hold it.
+pub(crate) fn pull_images(owner: &OwnerKey, images: &[String]) -> Result<(), String> {
+    use super::vm::run_image::{image_ok, ready_image, RULES};
+    use super::vm::Commands as _;
+    super::vm::vm().wake().map_err(|error| error.to_string())?;
+    let built = super::builds::history(&owner.chat);
+    for image in images {
+        image_ok(image)?;
+        let full = super::containers::run_name(owner, image, &built)?;
+        ready_image(registry::shared(), &RULES, owner, &owner.sandbox, &full, super::builds::BASE_PULL_TIMEOUT).map_err(|why| format!("{image} can't be used: {why}"))?;
+    }
+    Ok(())
+}
+
+/// The rules for a pull the engine does as a step of a job, asked before it: the image is on the
+/// project's list, and its registry may be reached.
+fn may_pull(rules: &super::vm::run_image::Rules, owner: &OwnerKey, image: &str) -> Result<(), String> {
+    (rules.listed)(&owner.chat, image)?;
+    let r = registry::Reference::parse(image);
+    if r.is_local() { Ok(()) } else { (rules.may_reach)(&owner.chat, &owner.sandbox, &r.registry) }
+}
 
 /// A Compose page button on a project's service carries no compose copy: the stack ledger's
 /// (the apply wrote it) is added, so compose acts on that project and not on a lone
@@ -503,8 +669,55 @@ struct ServiceBuild {
     image: String,
     context: PathBuf,
     dockerfile: Option<PathBuf>,
+    /// The Dockerfile's text when the compose file holds it itself.
+    inline: Option<String>,
     /// `--target=` and `--build-arg=` flags, one word each.
     flags: Vec<String>,
+    no_cache: bool,
+    /// Every other key of its `build` part, as `sandbox_image_build` takes them.
+    options: Options,
+}
+
+/// A `build` part's keys beyond context, Dockerfile, target and arguments, in the shapes
+/// `stack_check::build_keys` leaves them in.
+fn build_options(build: &Map<String, Value>) -> Options {
+    let word = |value: &Value| value.as_str().map_or_else(|| if value.is_null() { String::new() } else { value.to_string() }, String::from);
+    let list = |value: Option<&Value>| -> Vec<String> {
+        match value {
+            Some(Value::Array(all)) => all.iter().map(word).collect(),
+            Some(Value::String(one)) => vec![one.clone()],
+            _ => Vec::new(),
+        }
+    };
+    let pairs = |key: &str| -> BTreeMap<String, String> {
+        match build.get(key) {
+            Some(Value::Object(map)) => map.iter().map(|(name, value)| (name.clone(), word(value))).collect(),
+            all => list(all).iter().map(|pair| pair.split_once('=').map_or((pair.clone(), String::new()), |(name, value)| (name.to_string(), value.to_string()))).collect(),
+        }
+    };
+    let ulimit = |(name, limit): (&String, &Value)| {
+        let side = |key: &str, other: &str| limit.get(key).or_else(|| limit.get(other)).unwrap_or(limit);
+        format!("{name}={}:{}", word(side("soft", "hard")), word(side("hard", "soft")))
+    };
+    let hosts: Vec<String> = match build.get("extra_hosts") {
+        Some(Value::Object(map)) => map.iter().flat_map(|(host, to)| list(Some(to)).into_iter().map(move |to| format!("{host}={to}"))).collect(),
+        all => list(all),
+    };
+    Options {
+        secrets: build.get("secrets").and_then(Value::as_array).into_iter().flatten().filter_map(|secret| secret["source"].as_str().or(secret.as_str())).map(String::from).collect(),
+        ssh: list(build.get("ssh")).into_iter().next(),
+        cache_repo: list(build.get("cache_from")).into_iter().next(),
+        platforms: list(build.get("platforms")),
+        labels: pairs("labels"),
+        contexts: pairs("additional_contexts"),
+        tags: list(build.get("tags")),
+        pull: build.get("pull") == Some(&Value::Bool(true)),
+        add_host: hosts,
+        shm_size: build.get("shm_size").map(word),
+        ulimits: build.get("ulimits").and_then(Value::as_object).into_iter().flatten().map(ulimit).collect(),
+        network: build.get("network").map(word),
+        ..Options::default()
+    }
 }
 
 /// `svc`'s build in the checked copy `payload`, when it has one.
@@ -521,26 +734,195 @@ fn service_build(payload: Option<&String>, owner: &OwnerKey, svc: &str) -> Optio
         }
     }
     let image = service["image"].as_str().map_or_else(|| build_image(owner, svc), String::from);
-    Some(ServiceBuild { image, context, dockerfile, flags })
+    let inline = build.get("dockerfile_inline").and_then(Value::as_str).map(String::from);
+    let no_cache = build.get("no_cache") == Some(&Value::Bool(true));
+    Some(ServiceBuild { image, context, dockerfile, inline, flags, no_cache, options: build_options(build) })
+}
+
+/// The services whose images `svc`'s build needs (`additional_contexts: service:<name>`), each
+/// before the one that builds on it, `svc` last. Empty when `svc` has no build.
+fn build_order(payload: Option<&String>, owner: &OwnerKey, svc: &str) -> Result<Vec<String>, String> {
+    let model: Value = payload.and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+    let needs: BTreeMap<String, Vec<String>> = model["services"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, _)| service_build(payload, owner, name).map(|build| (name.clone(), contexts::services(&build.options))))
+        .collect();
+    if !needs.contains_key(svc) {
+        return Ok(Vec::new());
+    }
+    let order = contexts::service_order(&needs)?;
+    let (mut wanted, mut next) = (BTreeSet::new(), vec![svc.to_string()]);
+    while let Some(name) = next.pop() {
+        next.extend(needs.get(&name).cloned().unwrap_or_default());
+        wanted.insert(name);
+    }
+    Ok(order.into_iter().filter(|name| wanted.contains(name)).collect())
+}
+
+/// [`ready_build`] for `svc` and every service its build builds on.
+fn ready_builds(payload: Option<&String>, owner: &OwnerKey, svc: &str) -> Result<Held, String> {
+    let order = build_order(payload, owner, svc)?;
+    let image = |name: &str| order.iter().any(|one| one == name).then(|| service_build(payload, owner, name)).flatten().map(|build| build.image);
+    let (mut all, mut first) = (Held::default(), Vec::new());
+    for name in &order {
+        let Some(build) = service_build(payload, owner, name) else { continue };
+        let held = ready_build(&build, owner, &image)?;
+        if name == svc {
+            all = held;
+        } else {
+            first.push((name.clone(), held));
+        }
+    }
+    all.first = first;
+    Ok(all)
+}
+
+/// A service runs on one platform: the VM's own (`host`) when its build names it, which needs no
+/// word, else the first it names.
+fn one_platform(platforms: &[String], host: &str) -> Vec<String> {
+    if platforms.iter().any(|platform| platform == host) { Vec::new() } else { platforms.iter().take(1).cloned().collect() }
 }
 
 /// What a service build needs before its steps run, as `sandbox_image_build` checks it: no link
 /// in the context leaves the chat's sandbox, the bases are allowed, and the ones the VM lacks
-/// are pulled through the registry's rules (`podman build --pull=never` never fetches).
-fn ready_build(build: &ServiceBuild, owner: &OwnerKey) -> Result<(), String> {
+/// are pulled through the registry's rules (`podman build --pull=never` never fetches); its
+/// secrets, key and registry login are in the VM's memory until the job ends ([`StepFiles`]).
+/// `built` is the image of a service this job builds before. Answers every flag the build gets
+/// from its keys and from the project's network rule.
+fn ready_build(build: &ServiceBuild, owner: &OwnerKey, built: &dyn Fn(&str) -> Option<String>) -> Result<Held, String> {
+    use super::vm::build::{bases_of, builder, option_args, seen_by_build, ssh, stage_for, staged_args, Call};
+    let engine: &dyn Engine = &**super::vm::vm();
+    let sandbox = super::paths::sandbox_dir(&owner.chat, false)?;
     super::builds::links_stay_inside(&build.context, &owner.chat)?;
-    let file = build.dockerfile.clone().unwrap_or_else(|| {
-        let default = build.context.join("Containerfile");
-        if default.is_file() { default } else { build.context.join("Dockerfile") }
-    });
-    let text = std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
-    let bases = super::vm::build::base_images(&text);
+    let text = match &build.inline {
+        Some(text) => text.clone(),
+        None => dockerfile_text(&build.dockerfile.clone().unwrap_or_else(|| super::build_checks::default_dockerfile(&build.context)))?,
+    };
+    let mut options = contexts::resolve(&build.options, &contexts::Place { sandbox: &sandbox, conv_id: &owner.chat, to_box: &seen_by_build, service: built })?;
+    if options.ssh.is_some() {
+        options.ssh = super::builds::saved_key(options.ssh.take(), &ssh::Keys::this_ducky().names()?)?;
+    }
+    let mut bases = bases_of(&text, &options);
+    // What this very job builds first is not there yet, and needs no registry.
+    let made: Vec<String> = contexts::services(&build.options).iter().filter_map(|name| built(name)).collect();
+    bases.retain(|base| !made.contains(base));
     super::tools::bases_ok(&bases)?;
-    super::builds::fetch_bases(registry::shared(), owner, &bases, &super::builds::history(&owner.chat))
+    let hist = super::builds::history(&owner.chat);
+    super::builds::fetch_bases(registry::shared(), owner, &bases, &hist)?;
+    if options.pull || !options.platforms.is_empty() {
+        let (_, host) = builder(engine, owner);
+        options.platforms = one_platform(&options.platforms, &host);
+        if !options.platforms.is_empty() {
+            super::emulation::ensure(&options.platforms, &host)?;
+        }
+        let lists = super::builds::fetch_more(registry::shared(), owner, &bases, &hist, &options, &host)?;
+        options.contexts.extend(lists);
+    }
+    let (mut held, network, dns) = hold_build(owner, build.dockerfile.as_deref(), &text, options.cache_repo.as_deref())?;
+    if build.inline.is_some() && held.dockerfile.is_none() {
+        let file = CheckedFile::write(&text)?;
+        held.dockerfile = Some(in_vm(&file.0)?);
+        keep_for_job(file);
+    }
+    let mut flags = option_args(&options, &owner.chat, &Call { network, dns, ..Call::default() })?;
+    let named: Vec<String> = bases.iter().filter(|base| !base.contains('$')).filter_map(|base| super::containers::run_name(owner, base, &hist).ok()).collect();
+    if let Some(staged) = stage_for(engine, owner, &options, &named)? {
+        flags.extend(staged_args(Some(&staged)));
+        flags = staged.fill(flags);
+        keep_for_job(staged);
+    }
+    held.network = flags;
+    held.marker = Some(next_marker(owner));
+    Ok(held)
+}
+
+/// The mark by which a cancel finds this one build in the VM (`vm::build::stop_job`). A service
+/// build has no number in the chat's history, so it counts from the clock: never one of those.
+fn next_marker(owner: &OwnerKey) -> String {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let last = LAST.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+    let number = if last < now { now } else { LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 };
+    super::vm::build::marker(owner, number)
+}
+
+fn dockerfile_text(file: &Path) -> Result<String, String> {
+    std::fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// What holds a service's build to its project's network rule and carries its own build keys.
+/// Empty without either: the build step is what it always was.
+#[derive(Debug, Default, PartialEq)]
+struct Held {
+    /// The checked copy of the Dockerfile, as the build in the VM reads it.
+    dockerfile: Option<String>,
+    /// `vm::build::network_args`, or all of `vm::build::option_args`, them among it.
+    network: Vec<String>,
+    /// `vm::build::marker`: a cancel ends the build in the VM by it.
+    marker: Option<String>,
+    /// The services to build before this one, in their order.
+    first: Vec<(String, Held)>,
+}
+
+/// `text`, the Dockerfile `named` (None: the folder's own), held to `owner`'s network rule, and
+/// that rule's network and name server. `cache`: the shared cache the build reads.
+fn hold_build(owner: &OwnerKey, named: Option<&Path>, text: &str, cache: Option<&str>) -> Result<(Held, BuildNetwork, Option<String>), String> {
+    // ponytail: a step list has no output of its own, so the notes go to Ducky's log.
+    for note in reached_outside(owner, named, text, cache)? {
+        eprintln!("[sandbox] {}'s service build: {note}", owner.sandbox);
+    }
+    // Asked last: a rule makes sure its gate is up, and the bases have woken the VM by now.
+    let network = net_rules::for_build(&owner.chat, &owner.sandbox);
+    let dns = if matches!(network, BuildNetwork::Helper(_)) { net_rules::build_dns(&owner.chat) } else { None };
+    let (held, file) = held_by(&network, dns.as_deref(), text)?;
+    if let Some(file) = file {
+        keep_for_job(file);
+    }
+    Ok((held, network, dns))
+}
+
+/// [`Held`] under `network`, with the file its Dockerfile is in (gone when that is dropped).
+fn held_by(network: &BuildNetwork, dns: Option<&str>, text: &str) -> Result<(Held, Option<CheckedFile>), String> {
+    if *network == BuildNetwork::Open {
+        return Ok((Held::default(), None));
+    }
+    let file = CheckedFile::write(text)?;
+    let dockerfile = in_vm(&file.0)?;
+    Ok((Held { dockerfile: Some(dockerfile), network: super::vm::build::network_args(network, dns), ..Held::default() }, Some(file)))
+}
+
+thread_local! {
+    /// What this thread's service job made for its steps.
+    static KEPT: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps `made` (a checked Dockerfile, a build's secrets in the VM) until its job is over: the
+/// steps only name it, and Podman reads it when the VM's job runner comes to them. The runner
+/// makes the steps and runs them on one thread, and holds a [`StepFiles`] meanwhile.
+fn keep_for_job(made: impl std::any::Any) {
+    KEPT.with(|kept| kept.borrow_mut().push(Box::new(made)));
+}
+
+/// Held by the VM's job runner around one service job: dropped, everything [`keep_for_job`] kept
+/// for it goes.
+pub struct StepFiles;
+
+impl Drop for StepFiles {
+    fn drop(&mut self) {
+        // Taken out first: a secret's removal is a call into the VM.
+        drop(KEPT.with(|kept| std::mem::take(&mut *kept.borrow_mut())));
+    }
+}
+
+/// A build's folder or file as the build in the VM sees it.
+fn in_vm(path: &Path) -> Result<String, String> {
+    super::vm::build::seen_by_build(path).ok_or_else(|| format!("Ducky's Linux VM can't see '{}'.", path.display()))
 }
 
 /// Writes the checked payload `submit` appended to the stack store, so the `-f` path
-/// [`jobs_recorded`] names exists when compose opens it. Its name must be the payload's own hash.
+/// [`jobs_held`] names exists when compose opens it. Its name must be the payload's own hash.
 fn store_payload(job: &JobSpec) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let Some(payload) = job.args.get(2..).and_then(<[String]>::last).filter(|a| a.starts_with('{')) else { return Ok(()) };
@@ -569,11 +951,16 @@ fn jobs_with(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>) -> R
     jobs_recorded(job, owner, image_steps, None)
 }
 
-/// [`service_jobs`] with the image steps and the index passed in. `None`, or an index that
-/// can't take the record, builds unrecorded: the image works as before and cleanup never
-/// offers it.
+#[cfg(test)]
 fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, recording: Option<&Recording>) -> Result<Vec<JobSpec>, String> {
-    use super::vm::build::{build_args, image_name, record_build};
+    jobs_held(job, owner, image_steps, recording, &Held::default())
+}
+
+/// [`service_jobs`] with the image steps, the index and the network rule's hold on a build
+/// passed in. No index, or one that can't take the record, builds unrecorded: the image works
+/// as before and cleanup never offers it.
+fn jobs_held(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, recording: Option<&Recording>, held: &Held) -> Result<Vec<JobSpec>, String> {
+    use super::vm::build::{build_args, image_name, marked_args, record_build, start};
     use super::vm::run_image::image_ok;
     use super::vm::stacks::{default_root, project_name};
     use sha2::{Digest, Sha256};
@@ -620,21 +1007,39 @@ fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, 
             None => args,
         }
     };
-    let build = || -> Result<JobSpec, String> {
-        if job.cwd.is_none() {
-            return Err(format!("{verb} {svc}: a build needs the project folder as the job's cwd"));
-        }
-        Ok(podman(recorded(build_args(&image_name(owner, svc), None, ".", rest.iter().any(|a| a == "--no-cache")))))
+    let no_cache = rest.iter().any(|a| a == "--no-cache");
+    let marked = |args: Vec<String>, held: &Held| match &held.marker {
+        Some(marker) => marked_args(args, marker),
+        None => args,
     };
-    // A `build:` service of the checked copy: built into its image before `up` reads it.
-    let built = || -> Result<Option<JobSpec>, String> {
-        let Some(b) = service_build(rest.last(), owner, svc) else { return Ok(None) };
-        let seen = |path: &Path| super::vm::paths::client_path(&path.to_string_lossy()).ok_or_else(|| format!("Ducky's Linux VM can't see '{}'.", path.display()));
-        let dockerfile = b.dockerfile.as_deref().map(seen).transpose()?;
-        let mut args = build_args(&b.image, dockerfile.as_deref(), &seen(&b.context)?, false);
-        let at = args.len() - 1;
-        args.splice(at..at, b.flags);
-        Ok(Some(podman(recorded(args))))
+    // Every build ends in `start`: inside the VM, on the bridge its rules hold.
+    let build = || -> Result<JobSpec, String> {
+        let Some(folder) = job.cwd.as_deref() else {
+            return Err(format!("{verb} {svc}: a build needs the project folder as the job's cwd"));
+        };
+        let args = build_args(&image_name(owner, svc), held.dockerfile.as_deref(), &in_vm(Path::new(folder))?, no_cache);
+        Ok(podman(start(marked(recorded(before_folder(args, held.network.clone())), held))))
+    };
+    // A `build:` service of the checked copy: built into its image, with its other tags.
+    let one = |name: &str, held: &Held| -> Result<Vec<JobSpec>, String> {
+        let Some(b) = service_build(rest.last(), owner, name) else { return Ok(Vec::new()) };
+        let dockerfile = match &held.dockerfile {
+            Some(checked) => Some(checked.clone()),
+            None => b.dockerfile.as_deref().map(in_vm).transpose()?,
+        };
+        let args = build_args(&b.image, dockerfile.as_deref(), &in_vm(&b.context)?, b.no_cache || (no_cache && name == svc));
+        let args = before_folder(args, b.flags.into_iter().chain(held.network.iter().cloned()).collect());
+        let tags = b.options.tags.iter().map(|tag| podman(vec!["tag".into(), b.image.clone(), image_name(owner, tag)]));
+        Ok(std::iter::once(podman(start(marked(recorded(args), held)))).chain(tags).collect())
+    };
+    // Before `up` reads it, and after the ones it builds on.
+    let built = || -> Result<Vec<JobSpec>, String> {
+        let mut steps = Vec::new();
+        for (name, held) in &held.first {
+            steps.extend(one(name, held)?);
+        }
+        steps.extend(one(svc, held)?);
+        Ok(steps)
     };
     Ok(match verb {
         "up" => built()?.into_iter().chain([podman(up(&[]))]).collect(),
@@ -654,7 +1059,17 @@ fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, 
         "pull" => {
             let reference = rest.first().map_or(svc, String::as_str);
             image_ok(reference)?;
+            may_pull(&super::vm::run_image::RULES, owner, reference)?;
             vec![podman(vec!["pull".into(), reference.into()])]
+        }
+        // A project's service: built, then made again from the project's copy, walls and all.
+        "build" if checked.is_some() => {
+            let mut steps = built()?;
+            if steps.is_empty() {
+                return Err(format!("build {svc}: its compose file has no build part; use update instead"));
+            }
+            steps.push(podman(up(&["--force-recreate", "--no-deps"])));
+            steps
         }
         "build" => vec![build()?],
         "create" | "rebuild" if rest.first().is_some_and(|a| a == "--files") => {
@@ -675,6 +1090,13 @@ fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, 
     })
 }
 
+/// `podman build` arguments with `more` ahead of the build folder, which comes last.
+fn before_folder(mut args: Vec<String>, more: Vec<String>) -> Vec<String> {
+    let at = args.len().saturating_sub(1);
+    args.splice(at..at, more);
+    args
+}
+
 /// The steps that put a service back when its job ended early: a `rebuild --image`
 /// (`containers::rebuild_undo`, with the job's cwd, env and timeout). Every other verb has
 /// none: its steps never leave the service down between them.
@@ -693,6 +1115,11 @@ pub fn undo_jobs(job: &JobSpec, owner: &OwnerKey) -> Vec<JobSpec> {
 /// A Podman call whose stdout is streamed. Production is [`CommandPodman`].
 pub trait Podman: Send + Sync {
     fn stream(&self, args: &[&str]) -> Result<Box<dyn Read>, String>;
+
+    /// A call that reads `input` on its stdin; Ok once it ended well.
+    fn feed(&self, _args: &[&str], _input: &mut dyn Read) -> Result<(), String> {
+        Err("this engine takes no input".into())
+    }
 }
 
 /// Podman through the VM's command builder (`EngineCmd::command`).
@@ -704,6 +1131,40 @@ impl Podman for CommandPodman {
         let out = child.stdout.take().ok_or("podman gave no output")?;
         let err = child.stderr.take();
         Ok(Box::new(ChildOut { child, out, err }))
+    }
+
+    // ponytail: stderr is read only after the input, as in `ChildOut`; fine for podman's short errors.
+    fn feed(&self, args: &[&str], input: &mut dyn Read) -> Result<(), String> {
+        let mut child = (self.0)(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("podman did not start: {e}"))?;
+        let sent = child.stdin.take().ok_or_else(|| "podman took no input".to_string()).and_then(|mut stdin| pump(input, &mut stdin));
+        if let Err(why) = sent {
+            // The source failed: podman must not take what came so far for the whole copy.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(why);
+        }
+        let out = child.wait_with_output().map_err(|e| format!("podman did not end: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!("podman exited {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// `input` into `out`. Only a failing `input` is an error: when podman stops reading, its own
+/// exit says why.
+fn pump(input: &mut dyn Read, out: &mut dyn Write) -> Result<(), String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("the copy stopped: {e}")),
+        };
+        if out.write_all(&buf[..n]).is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -740,9 +1201,10 @@ impl Drop for ChildOut {
 }
 
 /// [`inspect::Engine`] over the VM's Podman. Only `container inspect`, `top` and `cp <id>:<path> -`
-/// (the archive read, to stdout) are ever run: no exec, start or write, and nothing runs
-/// unless the engine is already Ready. The panel reaches it through `inspect::Ctx`; it is never
-/// an agent tool.
+/// (the archive read, to stdout) are ever run through `call`: no exec, start or write, and
+/// nothing runs unless the engine is already Ready. The panel reaches it through `inspect::Ctx`;
+/// it is never an agent tool. The one write is [`PodmanInspect::copy_in`], which `inspect::Engine`
+/// does not have: only `copy_in.rs` calls it, after its own checks.
 pub struct PodmanInspect {
     pub podman: Box<dyn Podman>,
     pub engine_id: String,
@@ -768,13 +1230,19 @@ fn missing(text: &str) -> bool {
     ["no such file", "could not find", "does not exist"].iter().any(|k| t.contains(k)) && !t.contains("no such container") && !t.contains("on the host")
 }
 
-/// The argv the client runs for a read. On Windows `podman.exe cp <src> -` maps `-` to a host
+/// The argv the client runs for a copy. On Windows `podman.exe cp <src> -` maps `-` to a host
 /// `/dev/stdout` that isn't there, so the archive is streamed by the machine's own Podman over
-/// `podman machine ssh` (one quoted remote line, as compose's guest calls do).
+/// `podman machine ssh` (one quoted remote line, as compose's guest calls do). A copy in
+/// (`cp - <dst>`) takes the same way, its archive on stdin, and so does a whole container's
+/// archive (`export`).
 fn route(os: engine::Os, machine: &str, args: &[&str]) -> Vec<String> {
     match (os, args) {
-        (engine::Os::Windows, ["cp", src, "-"]) => {
-            let line = ["podman", "cp", src, "-"].map(super::vm::names::sh_quote).join(" ");
+        (engine::Os::Windows, ["cp", from, to]) if *from == "-" || *to == "-" => {
+            let line = ["podman", "cp", from, to].map(super::vm::names::sh_quote).join(" ");
+            vec!["machine".into(), "ssh".into(), machine.into(), line]
+        }
+        (engine::Os::Windows, ["export", id]) => {
+            let line = ["podman", "export", id].map(super::vm::names::sh_quote).join(" ");
             vec!["machine".into(), "ssh".into(), machine.into(), line]
         }
         _ => args.iter().map(|a| a.to_string()).collect(),
@@ -795,6 +1263,19 @@ impl PodmanInspect {
             return Err(VmError::BadRequest { reason: "inspection only reads".into() });
         }
         self.podman.stream(args).map_err(engine_err)
+    }
+
+    /// Unpacks the archive `tar` into the folder `dir` of container `id`, running or stopped.
+    /// The caller has checked whose container it is and where `dir` leads (`copy_in.rs`).
+    pub fn copy_in(&self, id: &str, dir: &str, tar: &mut dyn Read) -> VmResult<()> {
+        exact(id)?;
+        if !dir.starts_with('/') || dir.chars().any(char::is_control) {
+            return Err(VmError::BadRequest { reason: "a copy needs an absolute folder in the container".into() });
+        }
+        if (self.state)() != EngineState::Ready {
+            return Err(VmError::Refused { reason: "the container engine is not running".into(), fix: "start the sandbox's services first".into() });
+        }
+        self.podman.feed(&["cp", "-", &format!("{id}:{dir}")], tar).map_err(engine_err)
     }
 
     /// The archive of `path` in container `id`, or None when the path or id is gone.
@@ -1004,6 +1485,7 @@ fn pax_path(body: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::vm::caps::CapsLevel;
     use crate::sandbox::vm::{Capacity, Commands, Health, Installer, InventorySnapshot, JobResult, Recovery, ResourceRef, Services, Storage};
     use std::collections::HashSet;
     use std::io::Cursor;
@@ -1205,7 +1687,7 @@ mod tests {
     fn an_invalid_compose_file_starts_nothing() {
         let (eng, ops, ck) = setup(&[]);
         let mut c = change(Verb::Up, "shop", 0);
-        c.input = Input::Compose { model: json!({"name": "shop", "volumes": {"data": {"external": true}}}), root: std::env::temp_dir(), joined: Vec::new() };
+        c.input = Input::Compose { model: json!({"name": "shop", "volumes": {"data": {"external": true}}}), root: std::env::temp_dir(), joined: Vec::new(), source: Value::Null, file: String::new() };
         let err = submit(&ops, &ck, c).unwrap_err();
         assert!(err.contains("external volume"), "{err}");
         assert!(eng.s().runs.is_empty() && ops.list("chat-1").is_empty());
@@ -1216,7 +1698,7 @@ mod tests {
         let (eng, ops, mut ck) = setup(&[]);
         let mine = crate::sandbox::vm::build::image_name(&me(), "api:1");
         let theirs = crate::sandbox::vm::build::image_name(&OwnerKey::new("chat-9", "box-1"), "api:1");
-        let compose = |image: &str| Input::Compose { model: json!({"name": "shop", "services": {"web": {"image": "nginx:1.27"}, "api": {"image": image}}}), root: std::env::temp_dir(), joined: Vec::new() };
+        let compose = |image: &str| Input::Compose { model: json!({"name": "shop", "services": {"web": {"image": "nginx:1.27"}, "api": {"image": image}}}), root: std::env::temp_dir(), joined: Vec::new(), source: Value::Null, file: String::new() };
         let mut c = change(Verb::Up, "shop", 0);
         c.input = compose(&theirs);
         let err = submit(&ops, &ck, c).unwrap_err();
@@ -1261,6 +1743,19 @@ mod tests {
         let err = submit(&ops, &ck, change(Verb::Update, "api", 0)).unwrap_err();
         assert!(err.contains("preview again"), "{err}");
         assert!(eng.s().runs.is_empty());
+    }
+
+    #[test]
+    fn a_pull_asks_the_projects_rules_first() {
+        use super::super::vm::run_image::{tests::{CLOSED, NO_RULES}, Rules};
+        let owner = OwnerKey::new("chat-1", "shop");
+        assert_eq!(may_pull(&NO_RULES, &owner, "redis:7"), Ok(()));
+        let off = Rules { listed: |_, image| Err(format!("{image} is not on the list.")), ..NO_RULES };
+        assert_eq!(may_pull(&off, &owner, "redis:7").unwrap_err(), "redis:7 is not on the list.");
+        assert!(may_pull(&CLOSED, &owner, "redis:7").unwrap_err().contains("may not reach docker.io"));
+        let source = include_str!("project_services.rs");
+        let arm = &source[source.find("        \"pull\" => {").unwrap()..];
+        assert!(arm.find("may_pull(").unwrap() < arm.find("podman(vec![\"pull\"").unwrap());
     }
 
     #[test]
@@ -1451,6 +1946,25 @@ mod tests {
         crate::sandbox::vm::stacks::project_name("chat-1", "shop")
     }
 
+    /// A project folder the machine sees; nothing has to be there.
+    fn folder() -> String {
+        crate::sandbox::paths::root().join("chat-1").join("work").join("shop").to_string_lossy().into_owned()
+    }
+
+    /// A build step's own words, out of what `vm::build::start` put around them. Panics for a
+    /// build that would start over the remote client or without its isolation.
+    fn plain(args: &[String]) -> Vec<String> {
+        let mut words: Vec<String> = if cfg!(windows) {
+            assert_eq!(args[..2], ["machine", "ssh"], "{args:?}");
+            let at = args[3].find("'podman' ").expect("podman in the machine's shell");
+            args[3][at..].trim_matches('\'').split("' '").skip(1).map(String::from).collect()
+        } else {
+            args.to_vec()
+        };
+        assert_eq!(words.remove(1), "--isolation=oci", "{args:?}");
+        words
+    }
+
     #[test]
     fn every_verb_maps_to_podman_jobs() {
         let compose = |tail: &[&str]| [&["compose", "-p", p().as_str()][..], tail].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -1473,11 +1987,11 @@ mod tests {
         assert!(cases_flat_has_no_volume_flag(&one(&["down", "shop"], None)));
 
         let image = crate::sandbox::vm::build::image_name(&shop(), "api");
-        let build = one(&["build", "api", "--no-cache"], Some("/sandbox/work/shop"));
-        assert_eq!(build[0].args, crate::sandbox::vm::build::build_args(&image, None, ".", true));
-        let rebuild = one(&["rebuild", "api", "--files", "Dockerfile"], Some("/sandbox/work/shop"));
+        let build = one(&["build", "api", "--no-cache"], Some(&folder()));
+        assert_eq!(plain(&build[0].args), crate::sandbox::vm::build::build_args(&image, None, &in_vm(Path::new(&folder())).unwrap(), true));
+        let rebuild = one(&["rebuild", "api", "--files", "Dockerfile"], Some(&folder()));
         assert_eq!(rebuild.len(), 2);
-        assert_eq!(rebuild[0].args[0], "build");
+        assert_eq!(plain(&rebuild[0].args)[0], "build");
         assert_eq!(rebuild[1].args, compose(&["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", "api"]));
 
         // The checked compose copy is read from stacks' store, never passed inline.
@@ -1509,7 +2023,7 @@ mod tests {
     fn the_grant_never_reaches_the_arguments() {
         let env = [("DUCKY_REGISTRY_GRANT", "g-secret-7")];
         for args in [&["pull", "cache", "redis:7"][..], &["up", "db"], &["build", "api"]] {
-            let jobs = service_jobs(&svc_job(args, Some("/sandbox/work/shop"), &env), &shop()).unwrap();
+            let jobs = service_jobs(&svc_job(args, Some(&folder()), &env), &shop()).unwrap();
             for j in &jobs {
                 assert!(!j.args.iter().any(|a| a.contains("g-secret-7")), "{:?}", j.args);
                 assert_eq!(j.env, vec![("DUCKY_REGISTRY_GRANT".to_string(), "g-secret-7".to_string())]);
@@ -1552,7 +2066,8 @@ mod tests {
     /// A checked copy for `shop`: `api` builds from `work/api` (target dev, one build arg),
     /// `web` runs an image. Answers the payload and `api`'s context.
     fn built_payload(tag: &str) -> (PathBuf, String, String) {
-        let root = std::env::temp_dir().join(format!("ducky-ps-{tag}-{}", std::process::id()));
+        // In the sandboxes' folder: a build in the VM sees no other.
+        let root = crate::sandbox::paths::ensure_root().unwrap().join(format!("ducky-ps-{tag}-{}", std::process::id()));
         let context = root.join("work").join("api");
         std::fs::create_dir_all(&context).unwrap();
         let context = context.to_string_lossy().into_owned();
@@ -1560,8 +2075,23 @@ mod tests {
             "api": {"build": {"context": context, "dockerfile": "Dockerfile", "target": "dev", "args": {"MODE": "fast"}}},
             "web": {"image": "nginx:1.27"},
         }});
-        let payload = compose_payload(&model, &root, &[], &shop()).unwrap();
+        let payload = compose_payload(&model, &root, &[], &shop(), &Value::Null, "").unwrap();
         (root, payload, context)
+    }
+
+    #[test]
+    fn a_start_gets_the_files_links_to_models_and_the_chats_networks() {
+        let source = json!({"services": {"web": {"models": {"llm": null}}, "gone": {"models": ["llm"]}}, "models": {"llm": {"model": "ai/smollm2"}}});
+        let given = json!({"name": "shop", "services": {"web": {"image": "nginx:1.27"}}});
+        let linked = with_model_links(&given, &source);
+        assert_eq!((&linked["models"]["llm"]["model"], &linked["services"]["web"]["models"]), (&json!("ai/smollm2"), &json!({"llm": null})));
+        assert!(linked["services"].get("gone").is_none(), "only services that run");
+        assert_eq!(with_model_links(&given, &Value::Null), given);
+        let root = std::env::temp_dir();
+        let text = payload_with(&given, &root, &["team".to_string()], &shop(), |_, checked| Ok(checked.clone())).unwrap();
+        let payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(payload["networks"]["ducky-net-team"]["external"], true);
+        assert!(payload["services"]["web"]["networks"].get("ducky-net-team").is_some());
     }
 
     #[test]
@@ -1598,7 +2128,7 @@ mod tests {
             assert_eq!(args[3], "-f", "{verb}: the project's copy");
             assert_eq!(args[5..], tail, "{verb}");
         }
-        assert_eq!(PROJECT_VERBS.len(), 7);
+        assert_eq!(PROJECT_VERBS.len(), 8);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1621,20 +2151,334 @@ mod tests {
         let (root, payload, context) = built_payload("build");
         let asked = std::sync::Mutex::new(Vec::new());
         let steps = fake_steps(&asked);
-        let dockerfile = Path::new(&context).join("Dockerfile").to_string_lossy().into_owned();
+        let dockerfile = in_vm(&Path::new(&context).join("Dockerfile")).unwrap();
+        let context = in_vm(Path::new(&context)).unwrap();
         let image = build_image(&shop(), "api");
         let want = ["build", "--pull=never", "-t", image.as_str(), "-f", dockerfile.as_str(), "--target=dev", "--build-arg=MODE=fast", context.as_str()];
-        for verb in ["up", "update"] {
+        for verb in ["up", "update", "build"] {
             let jobs = jobs_with(&svc_job(&[verb, "api", &payload], None, &[]), &shop(), &steps).unwrap();
             assert_eq!(jobs.len(), 2, "{verb}: build, then up");
-            assert_eq!(jobs[0].args.iter().map(String::as_str).collect::<Vec<_>>(), want, "{verb}");
+            assert_eq!(plain(&jobs[0].args), want, "{verb}");
             assert!(jobs[1].args.iter().any(|a| a == "up") && jobs[1].args.iter().any(|a| a == "--no-build"), "{verb}: {:?}", jobs[1].args);
         }
         // An image service: its `up` alone, as before.
         let jobs = jobs_with(&svc_job(&["up", "web", &payload], None, &[]), &shop(), &steps).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].args[0], "compose");
+        assert!(jobs_with(&svc_job(&["build", "web", &payload], None, &[]), &shop(), &steps).unwrap_err().contains("no build part"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `api`'s build step in `payload` under `held`, in its own words.
+    fn build_step(payload: &str, held: &Held) -> Vec<String> {
+        plain(&jobs_held(&svc_job(&["up", "api", payload], None, &[]), &shop(), &no_image_steps, None, held).unwrap()[0].args)
+    }
+
+    #[test]
+    fn a_compose_page_build_runs_in_the_vm() {
+        use crate::sandbox::vm::{build::start, engine::Os, paths::MACHINE_ROOT};
+        let (root, payload, _) = built_payload("in-vm");
+        let own = folder();
+        for (args, cwd) in [
+            (&["up", "api", payload.as_str()][..], None),
+            (&["update", "api", payload.as_str()][..], None),
+            (&["build", "api", payload.as_str()][..], None),
+            (&["build", "api"][..], Some(own.as_str())),
+            (&["rebuild", "api", "--files", "Dockerfile"][..], Some(own.as_str())),
+        ] {
+            let step = jobs_recorded(&svc_job(args, cwd, &[]), &shop(), &no_image_steps, None).unwrap().remove(0);
+            let words = plain(&step.args);
+            assert_eq!(step.args, start(words.clone()), "{args:?}: the one way every build starts");
+            if Os::current() == Os::Windows {
+                assert!(words.last().unwrap().starts_with(MACHINE_ROOT), "{args:?}: a folder of the machine, not of the PC: {words:?}");
+            }
+            assert_ne!(words.last().unwrap(), ".", "{args:?}: the machine's shell is in no project folder");
+        }
+        // A folder the machine can't see builds nothing.
+        if cfg!(windows) {
+            assert!(jobs_recorded(&svc_job(&["build", "api"], Some(r"C:\elsewhere\shop"), &[]), &shop(), &no_image_steps, None).unwrap_err().contains("can't see"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `stacks::ready_model` for `owner` at `level`, as the app calls it.
+    fn ready_at(owner: &OwnerKey, level: CapsLevel, given: &Value, checked: &Value) -> Result<Value, String> {
+        crate::sandbox::vm::stacks::ready_model(&owner.chat, &owner.sandbox, Path::new("compose.yaml"), given, checked, level, 1024).map(|(ready, _)| ready)
+    }
+
+    #[test]
+    fn the_page_and_the_tool_start_the_same_model() {
+        use crate::sandbox::vm::stacks::{project_name, stack_up, Ctx, Images, Runner, Stacks};
+
+        /// Compose that resolves to one model and keeps what `up` was handed.
+        struct Compose(String, Mutex<Vec<Value>>);
+        impl Runner for Compose {
+            fn resolve(&self, _: &Path, _: &str) -> Result<String, String> {
+                Ok(self.0.clone())
+            }
+            fn compose(&self, args: &[String], stdin: Option<&[u8]>, _: u64) -> Result<String, String> {
+                if args.iter().any(|a| a == "up") {
+                    self.1.lock().unwrap().push(serde_json::from_slice(stdin.unwrap()).unwrap());
+                }
+                Ok(String::new())
+            }
+            fn volume_create(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct Here;
+        impl Images for Here {
+            fn missing(&self, _: &[String]) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+            fn pull(&self, _: &[String]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // A chat of its own: nothing is saved for it on this PC.
+        let owner = OwnerKey::new(crate::api::uuid4(), "shop");
+        let dir = std::env::temp_dir().join(format!("ducky-ps-same-{}", owner.chat));
+        let sandbox = dir.join("sandbox");
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        std::fs::write(sandbox.join("work").join("compose.yaml"), "services: {}\n").unwrap();
+        let model = json!({"name": project_name(&owner.chat, "shop"), "services": {
+            "web": {"image": "nginx:1.27", "mem_limit": "512m", "ports": [{"mode": "ingress", "target": 80, "published": "8080", "protocol": "tcp"}]},
+            "db": {"image": "postgres:16", "cpus": 0.5},
+        }});
+
+        for level in [CapsLevel::Each, CapsLevel::Total, CapsLevel::Watched] {
+            let (me, feed, previews) = (agent_reads::Caller { chat: owner.chat.clone(), project: "p".into() }, Fixed(Vec::new()), agent_actions::Previews::default());
+            let (volumes, stacks) = (crate::sandbox::volumes::Volumes::in_memory(), Stacks::open(dir.join(format!("{level:?}"))).unwrap());
+            let runner = Compose(model.to_string(), Mutex::default());
+            let ctx = Ctx { me: &me, sandbox: &sandbox, feed: &feed, previews: &previews, volumes: &volumes, stacks: &stacks, runner: &runner, images: &Here, caps: level, cap_mb: 1024, now_ms: 1_000_000 };
+            let first = stack_up(&ctx, "work/compose.yaml", "shop", "");
+            let done = stack_up(&ctx, "work/compose.yaml", "shop", first["revision"].as_str().unwrap_or_else(|| panic!("{first}")));
+            assert_eq!(done["ok"], true, "{done}");
+            let tool = runner.1.lock().unwrap().pop().expect("an up ran");
+
+            let page = payload_with(&model, &sandbox.join("work"), &[], &owner, |given, checked| ready_at(&owner, level, given, checked)).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&page).unwrap(), tool, "{level:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_walls() {
+        let (root, first, context) = built_payload("walls");
+        let owner = OwnerKey::new(crate::api::uuid4(), "shop");
+        let model = json!({"name": "shop", "services": {"api": {"build": {"context": context}}, "web": {"image": "nginx:1.27"}}});
+        // What a start under a rule leaves in the ledger: caps, a device, the gate's network.
+        let copy = payload_with(&model, &root, &[], &shop(), |given, checked| {
+            let mut ready = ready_at(&owner, CapsLevel::Each, given, checked)?;
+            ready["services"]["api"]["devices"] = json!(["/dev/fuse"]);
+            ready["networks"] = json!({"ducky-out-1a2b": {"external": true, "name": "ducky-out-1a2b"}});
+            Ok(ready)
+        })
+        .unwrap();
+        let file = |verb: &str| {
+            let jobs = jobs_recorded(&svc_job(&[verb, "api", &copy], None, &[]), &shop(), &no_image_steps, None).unwrap();
+            let args = &jobs.last().unwrap().args;
+            args[args.iter().position(|a| a == "-f").expect("the project's copy") + 1].clone()
+        };
+        // The very file the start ran, so all that is in it.
+        assert_eq!(file("build"), file("up"));
+        assert_eq!(file("update"), file("up"));
+        let kept: Value = serde_json::from_str(&copy).unwrap();
+        assert_eq!((&kept["services"]["api"]["cpus"], &kept["services"]["api"]["devices"]), (&json!(1.0), &json!(["/dev/fuse"])));
+
+        // A copy from before the rule, or behind another network, starts nothing.
+        let flags = |gate: &str| ["--device", "/dev/fuse", "--network", gate].map(String::from);
+        assert!(behind_gate(&copy, &flags("ducky-out-1a2b")));
+        assert!(!behind_gate(&copy, &flags("ducky-out-9")));
+        assert!(!behind_gate(&first, &flags("ducky-out-1a2b")));
+        assert!(behind_gate(&first, &[]), "no rule");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_preview_names_its_binds_as_this_pc_does() {
+        let root = crate::sandbox::paths::root();
+        let given = json!({"services": {"web": {"volumes": [
+            {"type": "bind", "source": "/ducky/data/c/work/src", "target": "/src"},
+            {"type": "bind", "source": "/ducky/database", "target": "/x"},
+            {"type": "volume", "source": "/ducky/data", "target": "/y"}]}},
+            "secrets": {"key": {"file": "/ducky/data/c/key.txt"}}});
+        let back = on_this_pc(&given);
+        if cfg!(windows) {
+            let volumes = &back["services"]["web"]["volumes"];
+            assert_eq!(Path::new(volumes[0]["source"].as_str().unwrap()), root.join("c").join("work").join("src"));
+            assert_eq!((&volumes[1]["source"], &volumes[2]["source"]), (&json!("/ducky/database"), &json!("/ducky/data")));
+            assert_eq!(Path::new(back["secrets"]["key"]["file"].as_str().unwrap()), root.join("c").join("key.txt"));
+        } else {
+            assert_eq!(back, given);
+        }
+    }
+
+    #[test]
+    fn a_compose_build_obeys_the_network_rule() {
+        let (root, payload, context) = built_payload("net-rule");
+        let helper = BuildNetwork::Helper("/run/user/1000/netns/gate".into());
+        let closed = ["--network=none"];
+        for (network, dns, want) in [
+            (&helper, Some("10.213.0.2"), &["--network=ns:/run/user/1000/netns/gate", "--dns=10.213.0.2"][..]),
+            (&helper, None, &closed[..]),
+            (&BuildNetwork::None, None, &closed[..]),
+        ] {
+            let (held, _file) = held_by(network, dns, "FROM alpine\nRUN curl https://example.com\n").unwrap();
+            let args = build_step(&payload, &held);
+            assert_eq!(args.last(), Some(&in_vm(Path::new(&context)).unwrap()), "{args:?}");
+            assert_eq!(args[args.len() - 1 - want.len()..args.len() - 1], *want, "right ahead of the folder");
+            assert_eq!(args.iter().filter(|a| a.starts_with("--network")).count(), 1, "{args:?}");
+            // The build of the job's own folder is no way around it.
+            let own = plain(&jobs_held(&svc_job(&["build", "api"], Some(&folder()), &[]), &shop(), &no_image_steps, None, &held).unwrap()[0].args);
+            assert!(want.iter().all(|flag| own.iter().any(|a| a == flag)), "{own:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_compose_build_uses_the_checked_file() {
+        let (root, payload, context) = built_payload("checked-file");
+        let own = Path::new(&context).join("Dockerfile");
+        std::fs::write(&own, "FROM alpine\n").unwrap();
+        let (held, file) = held_by(&BuildNetwork::None, None, &dockerfile_text(&own).unwrap()).unwrap();
+        // Another one by the time Podman reads it.
+        std::fs::write(&own, "FROM alpine\nADD https://example.com/x /x\n").unwrap();
+        let args = build_step(&payload, &held);
+        let named: Vec<&String> = args.iter().enumerate().filter(|(at, _)| *at > 0 && args[at - 1] == "-f").map(|(_, a)| a).collect();
+        assert_eq!(named, [held.dockerfile.as_ref().unwrap()], "one Dockerfile, the checked one");
+        let file = file.unwrap();
+        let path = file.0.clone();
+        assert!(!path.starts_with(&root), "out of the sandbox's reach");
+        let running = StepFiles;
+        keep_for_job(file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "FROM alpine\n", "still there once the steps are made");
+        drop(running);
+        assert!(!path.exists(), "gone with its job");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A checked copy whose `api` builds with `keys` beside its context, and `base` without any.
+    fn keyed_payload(keys: Value) -> String {
+        let mut build = json!({"context": folder()});
+        build.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        json!({"name": "shop", "services": {"api": {"build": build}, "base": {"build": {"context": folder()}}, "web": {"image": "nginx:1.27"}}}).to_string()
+    }
+
+    #[test]
+    fn every_build_key_of_a_service_reaches_its_build() {
+        let payload = keyed_payload(json!({
+            "dockerfile_inline": "FROM alpine\n", "no_cache": true, "pull": true, "network": "none", "shm_size": "268435456",
+            "secrets": [{"source": "npm"}], "ssh": ["default"], "cache_from": ["ghcr.io/me/shop-cache"], "platforms": ["linux/arm64", "linux/amd64"],
+            "labels": {"team": "web"}, "tags": ["app:dev"], "ulimits": {"nproc": 100, "nofile": {"soft": 1024, "hard": 2048}},
+            "additional_contexts": {"assets": "docker-image://alpine:3"}, "extra_hosts": ["api.example=93.184.216.34"],
+        }));
+        let build = service_build(Some(&payload), &shop(), "api").unwrap();
+        assert_eq!((build.inline.as_deref(), build.no_cache), (Some("FROM alpine\n"), true));
+        let mut ulimits = build.options.ulimits.clone();
+        ulimits.sort();
+        assert_eq!(ulimits, ["nofile=1024:2048", "nproc=100:100"]);
+        let want = Options {
+            secrets: vec!["npm".into()], ssh: Some("default".into()), cache_repo: Some("ghcr.io/me/shop-cache".into()),
+            platforms: vec!["linux/arm64".into(), "linux/amd64".into()], labels: BTreeMap::from([("team".into(), "web".into())]),
+            contexts: BTreeMap::from([("assets".into(), "docker-image://alpine:3".into())]), tags: vec!["app:dev".into()], pull: true,
+            add_host: vec!["api.example=93.184.216.34".into()], shm_size: Some("268435456".into()), ulimits: build.options.ulimits.clone(),
+            network: Some("none".into()), ..Options::default()
+        };
+        assert_eq!(build.options, want);
+        // The builder takes them in these shapes, and `none` stays closed.
+        let mut options = build.options.clone();
+        options.contexts.clear();
+        let flags = super::super::vm::build::option_args(&options, "chat-1", &Default::default()).unwrap();
+        for flag in ["--network=none", "--shm-size=268435456", "--ulimit=nofile=1024:2048", "team=web", "--add-host=api.example:93.184.216.34"] {
+            assert!(flags.iter().any(|a| a == flag), "{flag} in {flags:?}");
+        }
+        // Its other tags follow the build, and a build without keys has none of this.
+        let jobs = jobs_with(&svc_job(&["up", "api", &payload], None, &[]), &shop(), &no_image_steps).unwrap();
+        assert!(plain(&jobs[0].args).iter().any(|a| a == "--no-cache"));
+        assert_eq!(jobs[1].args, ["tag".to_string(), build_image(&shop(), "api"), crate::sandbox::vm::build::image_name(&shop(), "app:dev")]);
+        assert_eq!(service_build(Some(&payload), &shop(), "base").unwrap().options, Options::default());
+    }
+
+    #[test]
+    fn a_service_is_built_after_the_one_it_builds_on() {
+        let on = |name: &str| keyed_payload(json!({"additional_contexts": {"base": format!("service:{name}")}}));
+        let payload = on("base");
+        assert_eq!(build_order(Some(&payload), &shop(), "api").unwrap(), ["base", "api"]);
+        assert_eq!(build_order(Some(&payload), &shop(), "base").unwrap(), ["base"], "never one nobody asked for");
+        assert!(build_order(Some(&payload), &shop(), "web").unwrap().is_empty());
+        assert!(build_order(Some(&on("web")), &shop(), "api").unwrap_err().contains("no service 'web' with a build"));
+        let held = Held { first: vec![("base".into(), Held::default())], ..Held::default() };
+        let jobs = jobs_held(&svc_job(&["up", "api", &payload], None, &[]), &shop(), &no_image_steps, None, &held).unwrap();
+        let built: Vec<String> = jobs[..2].iter().map(|job| plain(&job.args)[3].clone()).collect();
+        assert_eq!(built, [build_image(&shop(), "base"), build_image(&shop(), "api")]);
+        assert_eq!(jobs.len(), 3);
+    }
+
+    #[test]
+    fn a_service_build_carries_a_mark_a_cancel_finds() {
+        let held = Held { marker: Some(next_marker(&shop())), ..Held::default() };
+        let payload = keyed_payload(json!({}));
+        let jobs = jobs_held(&svc_job(&["up", "api", &payload], None, &[]), &shop(), &no_image_steps, None, &held).unwrap();
+        let stop = crate::sandbox::vm::build::stop_job(&jobs[0]).expect("the build has its stop");
+        assert!(stop.args.last().unwrap().contains(held.marker.as_deref().unwrap()));
+        assert!(crate::sandbox::vm::build::stop_job(&jobs[1]).is_none(), "compose is no build");
+        assert_ne!(next_marker(&shop()), next_marker(&shop()));
+    }
+
+    #[test]
+    fn a_service_is_built_for_the_one_platform_it_runs_on() {
+        let both = ["linux/arm64", "linux/amd64"].map(String::from);
+        assert!(one_platform(&both, "linux/amd64").is_empty(), "the VM's own needs no word");
+        assert_eq!(one_platform(&both[..1], "linux/amd64"), ["linux/arm64"]);
+    }
+
+    #[test]
+    fn a_project_without_a_rule_builds_as_before() {
+        let (root, payload, _) = built_payload("no-rule");
+        let (held, file) = held_by(&BuildNetwork::Open, None, "FROM alpine\n").unwrap();
+        assert_eq!(held, Held::default());
+        assert!(file.is_none(), "nothing is written");
+        let args = build_step(&payload, &held);
+        assert!(!args.iter().any(|a| a.starts_with("--network") || a.starts_with("--dns")), "{args:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_compose_service_is_capped() {
+        let root = std::env::temp_dir();
+        let owner = OwnerKey::new(crate::api::uuid4(), "shop");
+        let model = json!({"name": "shop", "services": {"web": {"image": "nginx:1.27", "mem_limit": "512m"}, "db": {"image": "postgres:16"}}});
+        let services = |level: CapsLevel| -> Value {
+            let text = payload_with(&model, &root, &[], &owner, |given, checked| ready_at(&owner, level, given, checked)).unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["services"].take()
+        };
+        let each = services(CapsLevel::Each);
+        for name in ["web", "db"] {
+            assert_eq!(each[name]["cpus"], 1.0, "{name}");
+            assert!(each[name]["pids_limit"].as_u64().is_some_and(|n| n > 0), "{name}");
+            assert!(!each[name]["mem_limit"].is_null(), "{name}");
+            assert_eq!(each[name]["memswap_limit"], each[name]["mem_limit"], "{name}: no swap beyond its memory");
+        }
+        assert_eq!(services(CapsLevel::Total)["web"]["cpus"], 1.0);
+        // The engine refuses a capped container there; the watchdog holds it.
+        let watched = services(CapsLevel::Watched);
+        assert!(watched["web"]["mem_limit"].is_null() && watched["web"]["cpus"].is_null(), "{watched}");
+    }
+
+    #[test]
+    fn what_the_project_allows_reaches_the_payload_and_a_refusal_stops_it() {
+        let root = std::env::temp_dir();
+        let model = json!({"name": "shop", "services": {"web": {"image": "nginx:1.27"}}});
+        let text = payload_with(&model, &root, &[], &shop(), |_, checked| {
+            let mut ready = checked.clone();
+            ready["services"]["web"]["devices"] = json!(["/dev/fuse"]);
+            Ok(ready)
+        })
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["services"]["web"]["devices"], json!(["/dev/fuse"]));
+        assert_eq!(payload_with(&model, &root, &[], &shop(), |_, _| Err("The gate is not up.".into())), Err("The gate is not up.".to_string()));
     }
 
     #[test]
@@ -1732,7 +2576,9 @@ mod tests {
         use crate::sandbox::resources::{Kind, State};
         use crate::sandbox::vm::build::{build_args, confirm_reported, image_name};
         let at = recording("argv");
-        let jobs = jobs_recorded(&svc_job(&["build", "api"], Some("/sandbox/work/shop"), &[]), &shop(), &no_image_steps, Some(&at)).unwrap();
+        let folder = folder();
+        let seen = in_vm(Path::new(&folder)).unwrap();
+        let jobs = jobs_recorded(&svc_job(&["build", "api"], Some(&folder), &[]), &shop(), &no_image_steps, Some(&at)).unwrap();
         let records = image_records(&at);
         assert_eq!(records.len(), 1);
         let record = &records[0];
@@ -1743,8 +2589,8 @@ mod tests {
         let service_tag = image_name(&shop(), "api");
         let label = format!("{}={}", crate::sandbox::storage::TOKEN_LABEL, record.token);
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].args, ["build", "--pull=never", "-t", service_tag.as_str(), "--label", label.as_str(), "-t", record.name.as_str(), "."]);
-        assert_eq!(jobs[0].cwd.as_deref(), Some("/sandbox/work/shop"));
+        assert_eq!(plain(&jobs[0].args), ["build", "--pull=never", "-t", service_tag.as_str(), "--label", label.as_str(), "-t", record.name.as_str(), seen.as_str()]);
+        assert_eq!(jobs[0].cwd.as_deref(), Some(folder.as_str()));
 
         // A failed build never produced the image: nothing reports it, the record stays an intent.
         assert_eq!(confirm_reported(&at, &[]), Ok(0));
@@ -1755,18 +2601,18 @@ mod tests {
         assert_eq!((ready.state, ready.id.as_deref()), (State::Ready, Some("sha-1")));
 
         // Unrecorded (no index passed): the argv as before.
-        let plain = jobs_recorded(&svc_job(&["build", "api"], Some("/sandbox/work/shop"), &[]), &shop(), &no_image_steps, None).unwrap();
-        assert_eq!(plain[0].args, build_args(&service_tag, None, ".", false));
+        let unrecorded = jobs_recorded(&svc_job(&["build", "api"], Some(&folder), &[]), &shop(), &no_image_steps, None).unwrap();
+        assert_eq!(plain(&unrecorded[0].args), build_args(&service_tag, None, &seen, false));
     }
 
     #[test]
     #[allow(clippy::disallowed_methods)] // damages the test's own index file
     fn a_rebuild_from_files_is_recorded_and_a_damaged_index_still_builds() {
         let at = recording("rebuild");
-        let job = svc_job(&["rebuild", "api", "--files", "Dockerfile"], Some("/sandbox/work/shop"), &[]);
+        let job = svc_job(&["rebuild", "api", "--files", "Dockerfile"], Some(&folder()), &[]);
         let jobs = jobs_recorded(&job, &shop(), &no_image_steps, Some(&at)).unwrap();
         assert_eq!(jobs.len(), 2);
-        assert!(jobs[0].args.iter().any(|a| a.starts_with("ducky.token=")), "{:?}", jobs[0].args);
+        assert!(plain(&jobs[0].args).iter().any(|a| a.starts_with("ducky.token=")), "{:?}", jobs[0].args);
         assert!(!jobs[1].args.iter().any(|a| a.starts_with("ducky.token=")), "only the build carries the label");
         assert_eq!(image_records(&at).len(), 1);
         // No build, no record.
@@ -1777,7 +2623,7 @@ mod tests {
         std::fs::write(&at.index, "{nope").unwrap();
         let unrecorded = jobs_recorded(&job, &shop(), &no_image_steps, Some(&at)).unwrap();
         let image = crate::sandbox::vm::build::image_name(&shop(), "api");
-        assert_eq!(unrecorded[0].args, crate::sandbox::vm::build::build_args(&image, None, ".", false));
+        assert_eq!(plain(&unrecorded[0].args), crate::sandbox::vm::build::build_args(&image, None, &in_vm(Path::new(&folder())).unwrap(), false));
     }
 
     // --- inspection ----------------------------------------------------------------------
@@ -1915,6 +2761,78 @@ mod tests {
         );
         assert_eq!(route(engine::Os::Linux, "m", &["cp", &src, "-"]), ["cp", src.as_str(), "-"]);
         assert_eq!(route(engine::Os::Windows, "m", &["top", ID, "pid", "args"]), ["top", ID, "pid", "args"]);
+        assert_eq!(route(engine::Os::Windows, "m", &["export", ID]), ["machine", "ssh", "m", &format!("'podman' 'export' '{ID}'")]);
+        assert_eq!(route(engine::Os::Linux, "m", &["export", ID]), ["export", ID]);
+    }
+
+    /// Keeps what a copy in sent: its arguments and its stdin.
+    #[derive(Default)]
+    struct Taker(Arc<Mutex<Vec<(Vec<String>, Vec<u8>)>>>);
+
+    impl Podman for Taker {
+        fn stream(&self, args: &[&str]) -> Result<Box<dyn Read>, String> {
+            panic!("a copy in reads nothing: {args:?}")
+        }
+        fn feed(&self, args: &[&str], input: &mut dyn Read) -> Result<(), String> {
+            let mut body = Vec::new();
+            input.read_to_end(&mut body).map_err(|e| e.to_string())?;
+            self.0.lock().unwrap().push((args.iter().map(|a| a.to_string()).collect(), body));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn copy_in_streams_a_tar_to_one_container() {
+        let engine = |state: EngineState| {
+            let taker = Taker::default();
+            let sent = taker.0.clone();
+            (PodmanInspect { podman: Box::new(taker), engine_id: "podman-1".into(), state: Box::new(move || state.clone()) }, sent)
+        };
+        let (eng, sent) = engine(EngineState::Ready);
+        let body = tar(&[("app.conf", b'0', b"port = 1")]);
+        eng.copy_in(ID, "/etc", &mut Cursor::new(body.clone())).unwrap();
+        assert_eq!(*sent.lock().unwrap(), [(vec!["cp".to_string(), "-".into(), format!("{ID}:/etc")], body)]);
+        // An id prefix, a relative folder and a sleeping engine send nothing.
+        assert!(eng.copy_in("aaaa", "/etc", &mut io::empty()).is_err());
+        assert!(eng.copy_in(ID, "etc", &mut io::empty()).is_err());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let (asleep, sent) = engine(EngineState::Sleeping);
+        assert!(asleep.copy_in(ID, "/etc", &mut io::empty()).is_err());
+        assert!(sent.lock().unwrap().is_empty());
+        // Windows: the machine's own Podman reads the archive, id and folder as one quoted word.
+        assert_eq!(route(engine::Os::Windows, "vm", &["cp", "-", &format!("{ID}:/etc")]), ["machine", "ssh", "vm", &format!("'podman' 'cp' '-' '{ID}:/etc'")]);
+        assert_eq!(route(engine::Os::Windows, "vm", &["cp", "-", &format!("{ID}:/it's")])[3], format!(r"'podman' 'cp' '-' '{ID}:/it'\''s'"));
+        assert_eq!(route(engine::Os::Linux, "vm", &["cp", "-", "x:/etc"]), ["cp", "-", "x:/etc"]);
+    }
+
+    #[test]
+    fn the_read_gate_still_refuses_a_write() {
+        let (eng, calls) = podman(true);
+        for argv in [vec!["cp", "-", "x:/etc"], vec!["cp", "/tmp/a", "x:/etc"], vec!["exec", ID, "sh"], vec!["start", ID]] {
+            assert!(eng.call(&argv).is_err(), "{argv:?}");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_source_that_fails_stops_the_copy_and_a_podman_that_stops_reading_does_not() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("the file got shorter"))
+            }
+        }
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(pump(&mut Broken, &mut Vec::new()).unwrap_err().contains("got shorter"));
+        assert!(pump(&mut Cursor::new(b"x"), &mut Closed).is_ok(), "podman's exit says why");
     }
 
     #[test]

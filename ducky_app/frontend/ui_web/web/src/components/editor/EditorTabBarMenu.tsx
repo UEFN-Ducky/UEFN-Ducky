@@ -13,30 +13,16 @@ interface EditorTabBarMenuProps {
   onToggleGroupLock?: () => void;
 }
 
-export function EditorTabBarMenu({
+/** The tab bar's actions, also on a right-click beside a focus window's tabs (FocusHeaderBar). */
+export function editorTabBarItems({
   hasDirtyTabs,
   groupLocked = false,
   onSaveAll,
   onCloseAll,
   onCloseSaved,
   onToggleGroupLock,
-}: EditorTabBarMenuProps) {
-  const [open, setOpen] = useState(false);
-  const [menuPos, setMenuPos] = useState<{ x: number; y: number; from: { x: number; y: number } } | null>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const pop = useMenuPop(open);
-
-  // Closing keeps the last spot so the menu zooms back into the button.
-  useLayoutEffect(() => {
-    if (!open || !buttonRef.current) return;
-    const rect = buttonRef.current.getBoundingClientRect();
-    const panelW = 220;
-    let left = rect.right - panelW;
-    if (left < 8) left = 8;
-    setMenuPos({ x: left, y: rect.bottom + 4, from: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } });
-  }, [open]);
-
-  const items: ContextMenuItem[] = [
+}: EditorTabBarMenuProps): ContextMenuItem[] {
+  return [
     {
       id: "save-all",
       label: "Save All",
@@ -64,6 +50,32 @@ export function EditorTabBarMenu({
       onClick: onToggleGroupLock,
     },
   ];
+}
+
+export function EditorTabBarMenu({
+  hasDirtyTabs,
+  groupLocked = false,
+  onSaveAll,
+  onCloseAll,
+  onCloseSaved,
+  onToggleGroupLock,
+}: EditorTabBarMenuProps) {
+  const [open, setOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number; from: { x: number; y: number } } | null>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const pop = useMenuPop(open);
+
+  // Closing keeps the last spot so the menu zooms back into the button.
+  useLayoutEffect(() => {
+    if (!open || !buttonRef.current) return;
+    const rect = buttonRef.current.getBoundingClientRect();
+    const panelW = 220;
+    let left = rect.right - panelW;
+    if (left < 8) left = 8;
+    setMenuPos({ x: left, y: rect.bottom + 4, from: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } });
+  }, [open]);
+
+  const items = editorTabBarItems({ hasDirtyTabs, groupLocked, onSaveAll, onCloseAll, onCloseSaved, onToggleGroupLock });
 
   return (
     <>

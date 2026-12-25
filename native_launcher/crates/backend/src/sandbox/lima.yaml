@@ -7,7 +7,7 @@ base:
 - template:_images/fedora
 cpus: @CPUS@
 memory: 2GiB
-disk: 20GiB
+disk: @DISK@GiB
 containerd:
   system: false
   user: false

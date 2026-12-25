@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::super::walls::policy::PRIVATE_RANGES;
 use super::super::{paths, runtimes, wsl};
+use super::engine::MachineOptions;
 
 pub const CPUS: u32 = 2;
 pub const MEMORY_MB: u32 = 2048;
@@ -36,7 +38,7 @@ static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The machine's private home, data and temp; outside the sandboxes folder it mounts.
 pub fn data_dir() -> PathBuf {
-    crate::app_data_dir().join("vm").join("podman")
+    MachineOptions::this_ducky().data_dir.join("vm").join("podman")
 }
 
 /// This install's machine name, made once and kept in `data`: the pipe and the WSL distro
@@ -83,9 +85,9 @@ pub fn keep_name(data: &Path, name: &str) {
 }
 
 /// `machine init` arguments: rootless (never `--rootful`), with the machine's own limits.
-pub fn init_args(name: &str) -> Vec<String> {
+pub fn init_args(name: &str, options: &MachineOptions) -> Vec<String> {
     let mut args: Vec<String> = ["machine", "init", name, "--now"].map(String::from).into();
-    for (flag, value) in [("--cpus", CPUS), ("--memory", MEMORY_MB), ("--disk-size", DISK_GB)] {
+    for (flag, value) in [("--cpus", CPUS), ("--memory", MEMORY_MB), ("--disk-size", options.disk_gb)] {
         args.push(flag.into());
         args.push(value.to_string());
     }
@@ -217,9 +219,200 @@ async fn blocked_or_stopped(podman: &Podman) -> Value {
 pub async fn block_host_again() -> Value {
     let _held = LOCK.lock().await;
     match existing().await {
-        Some(podman) => blocked_or_stopped(&podman).await,
+        Some(podman) => {
+            // The first check by a new version restarts the engine for its new settings, and a
+            // machine that can't be closed is stopped: what ran is written down before either.
+            note_running(&podman).await;
+            let host = blocked_or_stopped(&podman).await;
+            if host["host_blocked"] != true {
+                return host;
+            }
+            let host = lan_or_stopped(&podman, host).await;
+            if host["host_blocked"] == true {
+                settle_note(&podman).await;
+            }
+            host
+        }
         None => host_status(Err("Ducky's Podman machine is not set up yet".into())),
     }
+}
+
+/// What ran in the machine before a check or a start that may stop it: `[{id, name, chat,
+/// network}]`. Read, and gone, with [`take_stopped`].
+const RAN: &str = "ran-before-stop.json";
+
+/// The running containers in a `podman container inspect` answer that a stop must not end for
+/// good: a stack's services, the containers made to stay and those of a played pod. Never a
+/// single run (started again it would run its command twice), nor a chat's box (its next use
+/// starts it). `pods` is `kube_play::pod_owners`: kube play labels nothing, so a pod's
+/// container is known by its pod alone, and its network is the one its pod's infra container has.
+fn kept_running(inspect: &str, pods: &[(String, String)]) -> Vec<Value> {
+    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(inspect.trim()) else { return Vec::new() };
+    list.iter()
+        .filter(|c| c["State"]["Running"] == true && c["IsInfra"] != true)
+        .filter_map(|c| {
+            let name = c["Name"].as_str().unwrap_or_default().trim_start_matches('/');
+            let labels = &c["Config"]["Labels"];
+            if ["com.docker.compose.project", "ducky.container"].iter().any(|label| labels[*label].is_string()) {
+                let chat = labels["ducky.chat"].as_str().unwrap_or_default();
+                return Some(json!({"id": c["Id"], "name": name, "chat": chat, "network": c["HostConfig"]["NetworkMode"]}));
+            }
+            c["Pod"].as_str().filter(|pod| !pod.is_empty())?;
+            let (_, chat) = pods.iter().find(|(pod, _)| name.strip_prefix(pod.as_str()).is_some_and(|rest| rest.starts_with('-')))?;
+            let infra = c["HostConfig"]["NetworkMode"].as_str().and_then(|mode| mode.strip_prefix("container:"));
+            // Not found: no network, so it is named and never started by itself.
+            let network = list.iter().find(|other| infra.is_some() && other["Id"].as_str() == infra).map(|other| other["HostConfig"]["NetworkMode"].clone());
+            Some(json!({"id": c["Id"], "name": name, "chat": chat, "network": network}))
+        })
+        .collect()
+}
+
+/// How long ago a container may have ended to be named by [`down_now`].
+const ENDED_LATELY: u64 = 600;
+
+/// The containers made to stay (as in [`kept_running`]) that ended lately, by the names a
+/// person gave, from `podman ps -a --pod --format json`.
+fn ended_lately(ps: &str, now: u64) -> Vec<String> {
+    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(ps.trim()) else { return Vec::new() };
+    list.iter()
+        .filter(|c| c["State"] == "exited" && c["IsInfra"] != true)
+        .filter(|c| c["ExitedAt"].as_u64().is_some_and(|at| now.saturating_sub(at) < ENDED_LATELY))
+        .filter_map(|c| {
+            let label = |key: &str| c["Labels"][key].as_str().filter(|value| !value.is_empty());
+            if let Some(own) = label("ducky.container") {
+                return Some(own.to_string());
+            }
+            if let Some(project) = label("com.docker.compose.project") {
+                // `ducky-<chat's mark>-shop`, as `stacks` names a chat's project.
+                let stack = project.strip_prefix("ducky-").and_then(|rest| rest.split_once('-')).map_or(project, |(_, stack)| stack);
+                return Some(format!("{stack}/{}", label("com.docker.compose.service").unwrap_or_default()));
+            }
+            c["PodName"].as_str().filter(|pod| !pod.is_empty())?;
+            let name = c["Names"][0].as_str()?;
+            // `ducky-<the chat's first 8 letters>-shop-cache`, as `kube_check::prefix` names it.
+            let own = name.strip_prefix("ducky-").and_then(|rest| rest.get(8..)?.strip_prefix('-')).filter(|own| !own.is_empty());
+            Some(own.unwrap_or(name).to_string())
+        })
+        .collect()
+}
+
+/// For the answer of the person's start of the VM: what is not running although it was lately.
+/// The machine can go down with no check or start of this Ducky's: Windows ends it seconds after
+/// a Ducky that held it is gone (seen live with 1.2.554: 11 to 21 s), so an update takes the
+/// person's containers down and no note of [`note_running`] tells of it. They are named, not
+/// started: which project starts with Ducky is the person's setting.
+pub async fn down_now() -> Option<Value> {
+    let ps = podman_cmd(&["ps", "-a", "--pod", "--format", "json"]).await.ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let down = ended_lately(&ps, now);
+    let note = format!("Not running now: {}. They ended in the last 10 minutes, with the sandbox VM or before it. Start them when you need them.", down.join(", "));
+    (!down.is_empty()).then(|| json!({"started_again": [], "still_stopped": down, "note": note}))
+}
+
+async fn running(podman: &Podman) -> Result<Vec<Value>, String> {
+    let ids = podman.run(&["ps", "--quiet", "--no-trunc"].map(String::from), 60).await?;
+    let ids: Vec<String> = ids.split_whitespace().map(String::from).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pods = super::kube_play::pod_owners(&super::kube_play::runtime_dir());
+    Ok(kept_running(&podman.run(&["container".to_string(), "inspect".to_string()].into_iter().chain(ids).collect::<Vec<_>>(), 60).await?, &pods))
+}
+
+/// [`RAN`] in `data` with `more`: an earlier note nobody read yet stays.
+#[allow(clippy::disallowed_methods)] // one small file, before a stop
+fn note_in(data: &Path, more: Vec<Value>) {
+    let mut all = read_note(data);
+    all.extend(more.into_iter().filter(|c| !all.iter().any(|had| had["id"] == c["id"])).collect::<Vec<_>>());
+    let _ = if all.is_empty() { std::fs::remove_file(data.join(RAN)) } else { std::fs::write(data.join(RAN), Value::Array(all).to_string()) };
+}
+
+#[allow(clippy::disallowed_methods)] // one small file
+fn read_note(data: &Path) -> Vec<Value> {
+    std::fs::read_to_string(data.join(RAN)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+async fn note_running(podman: &Podman) {
+    if let Ok(now) = running(podman).await {
+        note_in(&data_dir(), now);
+    }
+}
+
+/// The machine stayed up: only what no longer runs stays noted. Unread, all of it stays: a
+/// start of a container that runs changes nothing.
+async fn settle_note(podman: &Podman) {
+    if read_note(&data_dir()).is_empty() {
+        return;
+    }
+    if let Ok(now) = running(podman).await {
+        let gone = still_gone(take_stopped(), &now);
+        note_in(&data_dir(), gone);
+    }
+}
+
+fn still_gone(noted: Vec<Value>, now: &[Value]) -> Vec<Value> {
+    noted.into_iter().filter(|c| !now.iter().any(|up| up["id"] == c["id"])).collect()
+}
+
+/// The containers a check or a start took down with the machine; asked once.
+pub fn take_stopped() -> Vec<Value> {
+    let noted = read_note(&data_dir());
+    if !noted.is_empty() {
+        forget_stopped();
+    }
+    noted
+}
+
+/// A stop that was meant (the person's, the idle one): nothing comes back by itself.
+#[allow(clippy::disallowed_methods)] // one small file
+pub fn forget_stopped() {
+    let _ = std::fs::remove_file(data_dir().join(RAN));
+}
+
+/// Starts `stopped` again and says what came back. `may` is the project's network rule. A
+/// container on a network the home-network rules don't hold (Podman's old default, `pasta`) is
+/// not started by itself: it would reach the home network. A service that needs another one gets
+/// a second try after it.
+pub fn start_again(stopped: &[Value], may: &dyn Fn(&str, &str) -> Result<(), String>, start: &dyn Fn(&str) -> Result<(), String>) -> Value {
+    let (mut again, mut left): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut waiting: Vec<&Value> = stopped.iter().collect();
+    for last in [false, true] {
+        for one in std::mem::take(&mut waiting) {
+            let said = |key: &str| one[key].as_str().unwrap_or_default();
+            let ruled = if !["bridge", "none"].contains(&said("network")) {
+                Err("it was made before containers were kept off the home network. Make it again".to_string())
+            } else if said("chat").is_empty() {
+                Ok(())
+            } else {
+                may(said("chat"), said("name"))
+            };
+            match ruled.and_then(|()| start(said("id"))) {
+                Ok(()) => again.push(said("name").to_string()),
+                Err(why) if last => left.push(format!("{} ({})", said("name"), why.trim().trim_end_matches('.'))),
+                Err(_) => waiting.push(one),
+            }
+        }
+    }
+    let mut note = String::from("Containers stopped while Ducky set the sandbox VM up again.");
+    if !again.is_empty() {
+        note += &format!(" Started again: {}.", again.join(", "));
+    }
+    if !left.is_empty() {
+        note += &format!(" Still stopped: {}.", left.join(", "));
+    }
+    json!({"started_again": again, "still_stopped": left, "note": note})
+}
+
+/// A program whose stdin and stdout are Podman's API in the machine, over the connection every
+/// other call here takes. For when the machine's Windows pipe is not there: a helper beside the
+/// machine (win-sshproxy) serves it, and it can be gone while the machine runs.
+pub async fn api_stdio() -> Result<tokio::process::Child, String> {
+    let podman = existing().await.ok_or("Ducky's Podman machine is not set up yet.")?;
+    let args = ["system", "dial-stdio"].map(String::from);
+    let mut command = tokio::process::Command::new(&podman.exe);
+    super::engine::no_window(command.as_std_mut());
+    command.args(&args).envs(call_env(&podman.env, &podman.name, &args)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    command.spawn().map_err(|error| format!("podman system dial-stdio: {error}"))
 }
 
 /// The PC's own addresses (every adapter, the WSL one included).
@@ -248,7 +441,7 @@ struct Podman {
 }
 
 impl Podman {
-    /// Runs podman; Ok(stdout) on success, else Err(the tail of what it said).
+    /// Runs podman; Ok(stdout) on success, else Err(what it said, its error first).
     async fn run(&self, args: &[String], seconds: u64) -> Result<String, String> {
         let mut command = tokio::process::Command::new(&self.exe);
         // stdin closed: a prompt podman would wait on gets end-of-input, never a hang.
@@ -260,8 +453,7 @@ impl Podman {
             Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
             Ok(Ok(out)) => {
                 let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-                let said = said.trim();
-                Err(format!("podman {shown}: {}", said.chars().skip(said.chars().count().saturating_sub(600)).collect::<String>()))
+                Err(format!("podman {shown}: {}", super::said::telling(&said, 600)))
             }
             Ok(Err(error)) => Err(format!("podman {shown}: {error}")),
             Err(_) => Err(format!("podman {shown} took longer than {seconds} s")),
@@ -301,6 +493,22 @@ impl Podman {
         let _ = self.run(&self.machine("stop"), 180).await;
         self.start().await
     }
+}
+
+/// The end of a `machine init --now`: its machine can be made and its first start still fail
+/// (the ssh port `init` chose was taken by the time sshd wanted it). A start chooses a free port,
+/// so a machine that is there gets one more. `again` stops it first: one half up answers a
+/// start with "already running".
+pub async fn up_after_init(
+    init: Result<String, String>,
+    there: impl std::future::Future<Output = bool>,
+    again: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let Err(error) = init else { return Ok(()) };
+    if !there.await {
+        return Err(error);
+    }
+    again.await.map_err(|second| format!("{second} (its first start: {error})"))
 }
 
 /// Whether a `podman machine inspect` answer says the machine runs; an unread answer says not.
@@ -561,12 +769,25 @@ pub const NO_FIREWALL_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky
 
 /// Root script: write the drop-in once. Prints `ducky-dropin-new` only when it changed.
 pub fn no_firewall_script() -> String {
-    let body = "[network]\nfirewall_driver=\"none\"\n";
+    dropin_script(NO_FIREWALL_DROPIN, "[network]\nfirewall_driver=\"none\"\n")
+}
+
+fn dropin_script(file: &str, body: &str) -> String {
     format!(
-        "mkdir -p /etc/containers/containers.conf.d; if [ \"$(cat {NO_FIREWALL_DROPIN} 2>/dev/null)\" = \"$(printf '%s' '{}')\" ]; then echo ducky-dropin-kept; else printf '%s' '{}' > {NO_FIREWALL_DROPIN} && echo ducky-dropin-new; fi",
+        "mkdir -p /etc/containers/containers.conf.d; if [ \"$(cat {file} 2>/dev/null)\" = \"$(printf '%s' '{}')\" ]; then echo ducky-dropin-kept; else printf '%s' '{}' > {file} && echo ducky-dropin-new; fi",
         body.trim_end(),
         body
     )
+}
+
+pub const BRIDGE_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky-bridge.conf";
+
+/// Root script: a container that names no network joins Podman's default bridge, so it passes
+/// [`lan_script`]'s rules. Rootless Podman's own default (pasta) gives it a namespace of its
+/// own, with no rule in it: it reached the home network (tried live, Podman 6.2.1). Not for a
+/// build's RUN steps: only `podman build --isolation oci` inside the machine puts them there.
+pub fn bridge_default_script() -> String {
+    dropin_script(BRIDGE_DROPIN, "[containers]\nnetns=\"bridge\"\n")
 }
 
 /// User script: stop the engine so it reads the drop-in; [`engine_up`] starts it again.
@@ -580,9 +801,137 @@ pub const PROBE_NETWORK: &str = "ducky-probe";
 
 /// User script: without Podman's firewall nothing stops one bridge network reaching another,
 /// so Ducky drops whatever is routed between two Podman bridges in the rootless network
-/// namespace. Traffic inside one bridge is switched, not routed, and stays. Prints
-/// `ducky-bridges-isolated` when in place.
-pub const BETWEEN_BRIDGES_SCRIPT: &str = "podman unshare --rootless-netns sh -c \"nft delete table inet ducky_bridges 2>/dev/null; nft add table inet ducky_bridges && nft add chain inet ducky_bridges ducky_fwd '{ type filter hook forward priority -10; policy accept; }' && nft add rule inet ducky_bridges ducky_fwd iifname 'podman*' oifname 'podman*' drop && echo ducky-bridges-isolated\"";
+/// namespace. Traffic inside one bridge is switched, but still comes through this chain
+/// (`bridge-nf-call-iptables` is 1 in WSL, seen live), so each bridge to itself passes first:
+/// by name, since nft can't compare the two. Podman names its bridges `podman0`, `podman1`, …
+/// and takes the lowest free one. Prints `ducky-bridges-isolated` when in place.
+// ponytail: 256 networks at once; a bridge past that can't talk to itself.
+pub const BETWEEN_BRIDGES_SCRIPT: &str = r#"podman unshare --rootless-netns sh -c 'same=$(i=0; while [ $i -lt 256 ]; do printf "\"podman%s\" . \"podman%s\", " $i $i; i=$((i+1)); done); printf "%s\n" "table inet ducky_bridges" "delete table inet ducky_bridges" "table inet ducky_bridges {" "chain ducky_fwd {" "type filter hook forward priority -10; policy accept;" "iifname . oifname { $same } accept" "iifname \"podman*\" oifname \"podman*\" drop" "}" "}" | nft -f - && echo ducky-bridges-isolated'"#;
+
+/// Root script: what [`lan_script`]'s rules need in the kernel; a rootless user can't load it.
+/// Built in or absent, it says nothing: rules that don't load are seen when they are read back.
+pub const LAN_MODULES_SCRIPT: &str = "for m in nft_ct nft_reject_inet; do modprobe $m 2>/dev/null; done; true";
+
+/// Run inside the rootless network namespace: load the table, write what is loaded to
+/// `ducky-lan` in the user's runtime folder, then stay (see [`lan_script`]).
+fn lan_holder() -> String {
+    let rejects: Vec<String> = PRIVATE_RANGES.iter().map(|range| format!("'{} daddr {range} reject'", if range.contains(':') { "ip6" } else { "ip" })).collect();
+    [
+        "f=$XDG_RUNTIME_DIR/ducky-lan; ns=$(awk '/^nameserver/ {print $2}' /etc/resolv.conf); ",
+        // Answers to a published port, IPv6 neighbour discovery, and what goes to a bridge:
+        // between two bridges Podman's isolation or BETWEEN_BRIDGES_SCRIPT decides, in its own table.
+        "rules() { printf '%s\\n' 'ct state established,related accept' 'icmpv6 type { 135, 136 } accept' 'oifname \"podman*\" accept'; ",
+        "for a in $ns; do case $a in *[!0-9a-fA-F:.]*) ;; \
+         *:*) echo \"ip6 daddr $a meta l4proto { tcp, udp } th dport 53 accept\" ;; \
+         *) echo \"ip daddr $a meta l4proto { tcp, udp } th dport 53 accept\" ;; esac; done; ",
+        "printf '%s\\n' ",
+        rejects.join(" ").as_str(),
+        "; }; ",
+        "{ { printf '%s\\n' 'table inet ducky_lan' 'delete table inet ducky_lan' 'table inet ducky_lan {' 'chain ducky_lan_out {' 'type filter hook forward priority -5; policy accept;'; rules; printf '%s\\n' '}' '}'; } | nft -f - ",
+        "&& nft list table inet ducky_lan | sed -n 's/.*daddr \\([^ ]*\\) reject.*/ducky-lan:\\1/p'; } > $f.part 2>&1; ",
+        "echo $$ > $f.pid; mv $f.part $f; exec sleep infinity",
+    ]
+    .concat()
+}
+
+/// User script: containers on Podman's bridges can't reach the home network ([`PRIVATE_RANGES`]).
+/// The rules live in the rootless network namespace, never in the machine's own: every WSL
+/// distro shares that one, so the person's Ubuntu and Docker Desktop would lose their home and
+/// company network with it. Pulls run outside the namespace and keep both.
+///
+/// Podman deletes that namespace, rules and all, when its last user leaves (`rootlessnetns`'
+/// ref count; a `podman unshare --rootless-netns` counts while it runs), and at a start no
+/// container is there yet. So the shell that loaded the rules stays as a `sleep`: it holds the
+/// namespace for as long as the machine runs. The new holder is in before the old one goes.
+/// Prints `ducky-lan:<range>` for each reject that is loaded, else what went wrong.
+pub fn lan_script() -> String {
+    format!(
+        "export XDG_RUNTIME_DIR=/run/user/$(id -u); f=$XDG_RUNTIME_DIR/ducky-lan; old=$(cat $f.pid 2>/dev/null); rm -f $f; \
+         setsid nohup podman unshare --rootless-netns sh -c {} > $f.log 2>&1 < /dev/null & \
+         i=0; while [ ! -e $f ] && [ $i -lt 60 ]; do sleep 0.5; i=$((i+1)); done; \
+         [ -n \"$old\" ] && [ \"$(cat /proc/$old/comm 2>/dev/null)\" = sleep ] && kill $old; \
+         cat $f 2>/dev/null || tail -n 5 $f.log; true",
+        wsl::quote(&lan_holder())
+    )
+}
+
+/// What [`lan_script`] printed: Ok only when every range was read back.
+pub fn lan_closed(said: &str) -> Result<(), String> {
+    let loaded: Vec<&str> = said.lines().filter_map(|line| line.trim().strip_prefix("ducky-lan:")).collect();
+    let missing: Vec<&str> = PRIVATE_RANGES.iter().copied().filter(|range| !loaded.contains(range)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let why: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("ducky-lan:")).collect();
+    let why = if why.is_empty() { String::new() } else { format!(" ({})", why.join(" ")) };
+    Err(format!("no rule for {}{why}", missing.join(", ")))
+}
+
+/// `host` (a block that holds) with the home network's answer: open, the machine is not blocked.
+pub fn with_lan(mut host: Value, lan: Result<(), String>) -> Value {
+    match lan {
+        Ok(()) => host["host_block"] = json!(format!("{}; the PC and the home network are rejected for running containers", host["host_block"].as_str().unwrap_or_default())),
+        Err(error) => {
+            host["host_blocked"] = json!(false);
+            host["host_block"] = json!(format!("the home network is not closed to containers: {error}"));
+        }
+    }
+    host
+}
+
+/// For a kind node (`podman exec -i <node> nft -f -`), after each start of it: a cluster's pods
+/// can't reach the home network. A rootful cluster's bridge sits in the namespace every WSL
+/// distro shares, so the rules go into the node's own, and no distro of the person's is in one.
+/// `node_net` is the subnet of the cluster's own network (its nodes and its DNS), which passes
+/// with kind's pod and service ranges. The output chain is for pods on the node's network
+/// (`hostNetwork`), which the forward chain does not see.
+pub fn node_lan_rules(node_net: &str) -> String {
+    let family = |range: &str| if range.contains(':') { "ip6" } else { "ip" };
+    let mut rules = String::from("ct state established,related accept\nicmpv6 type { 135, 136 } accept\n");
+    for range in [node_net, KIND_PODS, KIND_SERVICES] {
+        rules += &format!("{} daddr {range} accept\n", family(range));
+    }
+    for range in PRIVATE_RANGES {
+        rules += &format!("{} daddr {range} reject\n", family(range));
+    }
+    format!(
+        "table inet ducky_lan\ndelete table inet ducky_lan\ntable inet ducky_lan {{\n\
+         chain ducky_lan_pods {{\ntype filter hook forward priority -5; policy accept;\n{rules}}}\n\
+         chain ducky_lan_node {{\ntype filter hook output priority -5; policy accept;\noifname \"lo\" accept\n{rules}}}\n}}\n"
+    )
+}
+
+/// kind's own ranges for pods and services (`networking` in its config leaves them out).
+const KIND_PODS: &str = "10.244.0.0/16";
+const KIND_SERVICES: &str = "10.96.0.0/16";
+
+/// What `podman exec <node> nft list table inet ducky_lan` answered: Ok only when every range
+/// is rejected in both chains of [`node_lan_rules`].
+pub fn node_lan_closed(listed: &str) -> Result<(), String> {
+    let missing: Vec<&str> = PRIVATE_RANGES.iter().copied().filter(|range| listed.matches(&format!("daddr {range} reject")).count() < 2).collect();
+    if missing.is_empty() { Ok(()) } else { Err(format!("no rule for {} in the cluster's node", missing.join(", "))) }
+}
+
+async fn block_lan(machine: &impl Machine) -> Result<(), String> {
+    let _ = machine.sh(true, LAN_MODULES_SCRIPT).await;
+    if machine.sh(true, &bridge_default_script()).await?.contains("ducky-dropin-new") {
+        // The engine reads its settings when it starts.
+        let _ = machine.sh(false, STOP_ENGINE).await;
+        engine_up(machine).await?;
+    }
+    lan_closed(&machine.sh(false, &lan_script()).await?)
+}
+
+/// [`block_lan`] on a machine whose host block holds; one it can't close is stopped, as in
+/// [`blocked_or_stopped`].
+async fn lan_or_stopped(podman: &Podman, host: Value) -> Value {
+    let host = with_lan(host, block_lan(podman).await);
+    if host["host_blocked"] != true {
+        let _ = tokio::fs::remove_file(data_dir().join(READY)).await;
+        let _ = podman.run(&podman.machine("stop"), 180).await;
+    }
+    host
+}
 
 /// S6.2d: on a kernel without a fib module, run Podman without its firewall, prove a
 /// network can be made, and put Ducky's between-bridges drop in place. Any step failing
@@ -687,6 +1036,17 @@ async fn hide_drives(podman: &Podman, root: &Path) -> bool {
 /// WSL ignores `machine init --cpus/--memory` (S1.5 saw 8 CPUs and 11.9 GB): Windows holds them.
 pub const LIMITS_NOTE: &str = "Windows holds this machine's CPU and memory (WSL ignores Podman's --cpus and --memory).";
 
+/// The engine client this start uses, with its version: the one the machine runs on
+/// (`upgrade`'s record) until `upgrade::switch` moved it, else the pinned one. A start with a
+/// pin that waits or failed would be the switch without its checks.
+#[allow(clippy::disallowed_methods)] // a stat and a small file, once per start
+fn client_bin(pinned: PathBuf, record: Option<super::upgrade::Record>) -> (PathBuf, String) {
+    match record.map(|record| (record.current.dir.join("usr").join("bin"), record.current.version)) {
+        Some((bin, version)) if bin.join("podman.exe").is_file() => (bin, version),
+        _ => (pinned, wsl::PODMAN_VERSION.into()),
+    }
+}
+
 /// S6.2: Podman's zip, then Ducky's machine (created once, started when stopped), drives
 /// hidden once, bridge modules loaded and host addresses rejected every time, the engine
 /// checked (hand-started once when another distro holds the session). Answers like
@@ -696,7 +1056,9 @@ pub const LIMITS_NOTE: &str = "Windows holds this machine's CPU and memory (WSL 
 pub async fn ensure_ready() -> Value {
     let _held = LOCK.lock().await;
     let wsl_state = wsl::state().await;
-    if let Err(reason) = wsl::gate(wsl_state) {
+    // It may ask Windows why (a PowerShell call): off this thread.
+    let gate = tokio::task::spawn_blocking(move || wsl::gate(wsl_state)).await.unwrap_or_else(|error| Err(error.to_string()));
+    if let Err(reason) = gate {
         return json!({"ok": false, "runtime": "podman", "error": reason, "wsl": wsl_state.label()});
     }
     if let Some(reason) = missing_tool(&system32()) {
@@ -706,7 +1068,12 @@ pub async fn ensure_ready() -> Value {
     if zip["ok"] != true {
         return zip;
     }
-    let bin = Path::new(zip["path"].as_str().unwrap_or_default()).join("usr").join("bin");
+    let pinned = Path::new(zip["path"].as_str().unwrap_or_default()).join("usr").join("bin");
+    let record = super::upgrade::read_record(&super::upgrade::record_path(&MachineOptions::this_ducky().data_dir));
+    let (bin, version) = client_bin(pinned, record);
+    // Before the machine starts: Windows keeps a running program's file as it is.
+    let programs = bin.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::sandbox::label::tools_in(&programs)).await;
     let data = data_dir();
     for sub in ["home", "data", "temp", "appdata"] {
         let _ = tokio::fs::create_dir_all(data.join(sub)).await;
@@ -714,8 +1081,18 @@ pub async fn ensure_ready() -> Value {
     let at = data.clone();
     let name = tokio::task::spawn_blocking(move || machine_name(&at)).await.unwrap_or_default();
     let podman = Podman { exe: bin.join("podman.exe"), env: machine_env(&data, &bin), name };
-    let made = podman.run(&podman.machine("inspect"), 60).await.is_ok();
-    let up = if made { podman.start().await } else { podman.run(&init_args(&podman.name), INIT_SECONDS).await.map(|_| ()) };
+    let inspected = podman.run(&podman.machine("inspect"), 60).await;
+    let made = inspected.is_ok();
+    if inspected_running(&inspected) {
+        // It runs already, with whatever a step below may take down.
+        note_running(&podman).await;
+    }
+    let up = if made {
+        podman.start().await
+    } else {
+        let init = podman.run(&init_args(&podman.name, &MachineOptions::this_ducky()), INIT_SECONDS).await;
+        up_after_init(init, async { podman.run(&podman.machine("inspect"), 60).await.is_ok() }, podman.start_again()).await
+    };
     if let Err(error) = up {
         return json!({"ok": false, "runtime": "podman", "error": format!("Setting up Ducky's Podman machine failed: {error}")});
     }
@@ -759,6 +1136,15 @@ pub async fn ensure_ready() -> Value {
     if let Err(answer) = engine_up(&podman).await {
         return json!({"ok": false, "runtime": "podman", "machine": podman.name, "error": answer});
     }
+    // On every kernel, and before no_firewall_mode: its rules last only while the namespace is held.
+    let host = lan_or_stopped(&podman, host).await;
+    if host["host_blocked"] != true {
+        return json!({
+            "ok": false, "runtime": "podman", "machine": podman.name, "drives_hidden": hidden,
+            "host_blocked": false, "host_block": host["host_block"],
+            "error": format!("Ducky's Linux VM was stopped: {}.", host["host_block"].as_str().unwrap_or_default()),
+        });
+    }
     if !absent_modules(&fib).is_empty() {
         // Rebuilt with the host table on every run: the rootless namespace's rules don't last.
         (bridges, bridges_why) = no_firewall_mode(&podman).await;
@@ -769,8 +1155,9 @@ pub async fn ensure_ready() -> Value {
     let wsl_version = wsl::version().await;
     let _ = tokio::fs::write(data.join(EXE), podman.exe.to_string_lossy().as_bytes()).await;
     let _ = tokio::fs::write(data.join(READY), &podman.name).await;
+    settle_note(&podman).await;
     json!({
-        "ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": wsl::PODMAN_VERSION,
+        "ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": version,
         "machine": podman.name, "drives_hidden": hidden, "host_blocked": true, "host_block": host["host_block"],
         "bridges_ready": bridges, "bridges_why": bridges_why, "limits": LIMITS_NOTE, "already": made,
         "registries": registries,
@@ -821,7 +1208,10 @@ pub async fn update_wsl(click: &wsl::LocalClick) -> Value {
     let answer = wsl::update_wsl(click).await;
     after_update(answer, ran, || async {
         match &podman {
-            Some(podman) => podman.start_again().await.is_ok(),
+            Some(podman) => {
+                let may = tokio::task::spawn_blocking(super::engine::may_start).await;
+                matches!(may, Ok(Ok(()))) && podman.start_again().await.is_ok()
+            }
             None => false,
         }
     })
@@ -856,9 +1246,52 @@ mod tests {
 
     #[test]
     fn machine_init_is_rootless_with_its_limits() {
-        let args = init_args("uefn-ducky-1a2b3c4d");
+        let args = init_args("uefn-ducky-1a2b3c4d", &MachineOptions::default());
         assert_eq!(args, ["machine", "init", "uefn-ducky-1a2b3c4d", "--now", "--cpus", "2", "--memory", "2048", "--disk-size", "20"]);
         assert!(!args.iter().any(|arg| arg.contains("rootful") || arg.contains("privileged") || arg.starts_with("-v") || arg == "--volume"));
+    }
+
+    #[tokio::test]
+    async fn a_made_machine_whose_first_start_failed_is_started_once_more() {
+        let starts = std::cell::Cell::new(0);
+        let start = |answer: Result<(), String>| {
+            let starts = &starts;
+            async move {
+                starts.set(starts.get() + 1);
+                answer
+            }
+        };
+        let init = || Err("ssh never came up".to_string());
+        assert_eq!(up_after_init(Ok(String::new()), async { true }, start(Ok(()))).await, Ok(()));
+        assert_eq!(up_after_init(init(), async { false }, start(Ok(()))).await, Err("ssh never came up".into()), "nothing was made");
+        assert_eq!(starts.get(), 0);
+        assert_eq!(up_after_init(init(), async { true }, start(Ok(()))).await, Ok(()));
+        let both = up_after_init(init(), async { true }, start(Err("still down".into()))).await.unwrap_err();
+        assert!(both.starts_with("still down") && both.contains("ssh never came up"), "{both}");
+        assert_eq!(starts.get(), 2);
+    }
+
+    #[test]
+    fn a_chosen_disk_size_goes_into_machine_init() {
+        let chosen = init_args("m", &MachineOptions { disk_gb: 60, ..Default::default() });
+        assert_eq!(chosen[chosen.len() - 2..], ["--disk-size", "60"]);
+        let default = init_args("m", &MachineOptions::default());
+        assert_eq!(chosen[..chosen.len() - 1], default[..default.len() - 1], "nothing else changes");
+    }
+
+    #[test]
+    fn a_start_uses_the_client_the_machine_runs_on() {
+        use super::super::upgrade::{Client, Record};
+        let (dir, pinned) = (scratch(), PathBuf::from("pinned"));
+        let record = || Some(Record { current: Client { version: "5.4.0".into(), dir: dir.clone() }, rollback: None });
+        let fallback = (pinned.clone(), wsl::PODMAN_VERSION.to_string());
+        assert_eq!(client_bin(pinned.clone(), None), fallback, "a first start");
+        assert_eq!(client_bin(pinned.clone(), record()), fallback, "its folder is gone");
+        let bin = dir.join("usr").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("podman.exe"), "").unwrap();
+        assert_eq!(client_bin(pinned, record()), (bin, "5.4.0".to_string()), "until the switch moved it");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -937,7 +1370,7 @@ mod tests {
         // Both chains get the same rules, loaded as one file (all or none), then read back.
         assert!(script.contains("'chain ducky_out {' 'type filter hook output") && script.contains("'chain ducky_fwd {' 'type filter hook forward"));
         // `fwd` is nft's own word: a chain of that name is a syntax error (the old script's stop).
-        for script in [script.as_str(), BETWEEN_BRIDGES_SCRIPT] {
+        for script in [script.as_str(), BETWEEN_BRIDGES_SCRIPT, node_lan_rules("10.89.0.0/24").as_str()] {
             assert!(!script.contains("chain fwd") && !script.contains(" fwd "), "{script}");
         }
         assert_eq!(script.matches("; rules; ").count(), 2, "{script}");
@@ -1008,6 +1441,240 @@ mod tests {
         let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
         let refused = body.find("if host[\"host_blocked\"] != true").unwrap();
         assert!(refused < body.find("engine_up(&podman)").unwrap() && body[refused..].find("\"ok\": false").unwrap() < 200);
+    }
+
+    /// What the holder prints when every range is loaded.
+    fn all_ranges() -> String {
+        PRIVATE_RANGES.iter().map(|range| format!("ducky-lan:{range}\n")).collect()
+    }
+
+    #[test]
+    fn the_home_ranges_are_rejected_for_containers() {
+        let holder = lan_holder();
+        for range in PRIVATE_RANGES {
+            let family = if range.contains(':') { "ip6" } else { "ip" };
+            assert!(holder.contains(&format!("'{family} daddr {range} reject'")), "{range}\n{holder}");
+        }
+        let at = |text: &str| holder.find(text).unwrap_or_else(|| panic!("{text}\n{holder}"));
+        // Answers, neighbour discovery and traffic to a bridge pass before the first reject.
+        for pass in ["ct state established,related accept", "icmpv6 type { 135, 136 } accept", "oifname \"podman*\" accept", "dport 53 accept"] {
+            assert!(at(pass) < at(" reject'"), "{pass}");
+        }
+        assert!(holder.contains("type filter hook forward") && holder.contains("| nft -f - && nft list table inet ducky_lan"));
+        // The shell that loaded the rules stays: Podman deletes the namespace with its last user.
+        assert!(holder.ends_with("exec sleep infinity"));
+        let script = lan_script();
+        assert!(script.contains("setsid nohup podman unshare --rootless-netns sh -c ") && script.contains("< /dev/null &"));
+        assert!(script.find("setsid nohup").unwrap() < script.find("kill $old").unwrap(), "the new holder is in before the old one goes");
+        for script in [&holder, &script] {
+            assert!(!script.contains('\n') && !script.contains("chain fwd") && !script.contains(" fwd "), "{script}");
+        }
+        // At every start, on every kernel, before the rules that need the held namespace.
+        let source = include_str!("windows.rs");
+        let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        let lan = body.find("lan_or_stopped(&podman, host)").unwrap();
+        assert!(body.find("engine_up(&podman)").unwrap() < lan && lan < body.find("if !absent_modules(&fib)").unwrap());
+        let again = &source[source.find("pub async fn block_host_again").unwrap()..];
+        assert!(again[..again.find("\n}\n").unwrap()].contains("lan_or_stopped(&podman, host)"), "a machine left running too");
+    }
+
+    #[tokio::test]
+    async fn the_shared_wsl_namespace_gets_no_home_range() {
+        let pc: Vec<IpAddr> = vec!["192.168.86.231".parse().unwrap()];
+        for script in [host_block_script(&pc), LAN_MODULES_SCRIPT.to_string()] {
+            for range in PRIVATE_RANGES {
+                assert!(!script.contains(range), "{range} in a root script: {script}");
+            }
+        }
+        // The ranges are sent as the user, inside the rootless namespace only.
+        let fake = Fake::with(vec![Ok("up".into())], Box::new(|_, _: &str| Ok(all_ranges())));
+        assert_eq!(block_lan(&fake).await, Ok(()));
+        let with_ranges: Vec<_> = fake.scripts().into_iter().filter(|(_, script)| script.contains(PRIVATE_RANGES[0])).collect();
+        assert_eq!(with_ranges.len(), 1);
+        assert!(!with_ranges[0].0, "never root");
+        let (before, _) = with_ranges[0].1.split_once("podman unshare --rootless-netns sh -c '").unwrap();
+        assert!(!before.contains("nft"), "{before}");
+    }
+
+    #[tokio::test]
+    async fn the_default_network_passes_the_chain() {
+        let script = bridge_default_script();
+        assert!(script.contains(BRIDGE_DROPIN) && script.contains("[containers]\nnetns=\"bridge\"\n"), "{script}");
+        assert_ne!(BRIDGE_DROPIN, NO_FIREWALL_DROPIN);
+        assert_ne!(BRIDGE_DROPIN, NO_PIDS_DROPIN, "each setting has its own file: one never drops another");
+        let says = |dropin: &'static str| -> Says { Box::new(move |_, script: &str| Ok(if script.contains(BRIDGE_DROPIN) { dropin.into() } else { all_ranges() })) };
+        // New: the engine restarts once to read it, before the rules are loaded.
+        let fake = Fake::with(vec![Ok("up".into())], says("ducky-dropin-new"));
+        assert_eq!(block_lan(&fake).await, Ok(()));
+        let sent = fake.scripts();
+        let at = |wanted: &str| sent.iter().position(|(_, script)| script == wanted).unwrap();
+        assert!(sent[at(&script)].0, "root writes it");
+        assert!(at(&script) < at(STOP_ENGINE) && at(STOP_ENGINE) < at(&lan_script()));
+        // Kept: nothing restarts.
+        let kept = Fake::with(vec![Ok("up".into())], says("ducky-dropin-kept"));
+        assert_eq!(block_lan(&kept).await, Ok(()));
+        assert!(!kept.scripts().iter().any(|(_, script)| script == STOP_ENGINE));
+        // Not written: a plain container would skip the rules, so the machine is not ready.
+        let refused = Fake::with(vec![Ok("up".into())], Box::new(|_, script: &str| if script.contains(BRIDGE_DROPIN) { Err("read-only file system".into()) } else { Ok(all_ranges()) }));
+        assert!(block_lan(&refused).await.is_err());
+    }
+
+    #[test]
+    fn the_cluster_rule_names_its_own_subnet() {
+        let rules = node_lan_rules("10.89.7.0/24");
+        let (pods, node) = rules.split_once("chain ducky_lan_node").unwrap();
+        for chain in [pods, node] {
+            for own in ["10.89.7.0/24", KIND_PODS, KIND_SERVICES] {
+                let pass = chain.find(&format!("ip daddr {own} accept\n")).unwrap_or_else(|| panic!("{own}\n{chain}"));
+                assert!(pass < chain.find(" reject\n").unwrap(), "{own} before the first reject");
+            }
+            assert_eq!(chain.matches(" reject\n").count(), PRIVATE_RANGES.len());
+        }
+        assert!(pods.contains("hook forward") && node.contains("hook output") && node.contains("oifname \"lo\" accept"));
+        assert!(!rules.contains("podman"), "the person's own Podman uses that name");
+        assert_eq!(rules.matches('{').count(), rules.matches('}').count());
+        // Read back: both chains, every range.
+        assert_eq!(node_lan_closed(&rules), Ok(()));
+        assert!(node_lan_closed(pods).unwrap_err().contains(PRIVATE_RANGES[0]), "a hostNetwork pod would get out");
+        assert!(node_lan_closed("").is_err());
+    }
+
+    #[test]
+    fn only_port_53_of_the_name_server_passes() {
+        let holder = lan_holder();
+        // The servers of the namespace's own resolv.conf, and nothing but an address.
+        assert!(holder.contains("/etc/resolv.conf") && holder.contains("*[!0-9a-fA-F:.]*) ;;"));
+        let accepts: Vec<&str> = holder.split("echo \"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        assert_eq!(accepts, ["ip6 daddr $a meta l4proto { tcp, udp } th dport 53 accept", "ip daddr $a meta l4proto { tcp, udp } th dport 53 accept"]);
+        assert_eq!(holder.matches("daddr $a").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_range_is_not_ready() {
+        assert_eq!(lan_closed(&all_ranges()), Ok(()));
+        for range in PRIVATE_RANGES {
+            let said = all_ranges().replace(&format!("ducky-lan:{range}\n"), "");
+            let why = lan_closed(&said).unwrap_err();
+            assert!(why.contains(range), "{why}");
+            let fake = Fake::new(vec![Ok("up".into())], Ok(said));
+            let host = with_lan(host_status(Ok(8)), block_lan(&fake).await);
+            assert_eq!(host["host_blocked"], false);
+            assert!(host["host_block"].as_str().unwrap().contains("home network is not closed"), "{host}");
+        }
+        // Nothing loaded: nft's own words are in the answer.
+        let why = lan_closed("/dev/stdin:6:1-28: Error: Could not process rule\n").unwrap_err();
+        assert!(why.contains(PRIVATE_RANGES[0]) && why.contains("Could not process rule"), "{why}");
+        assert!(lan_closed("").is_err());
+        let closed = with_lan(host_status(Ok(8)), Ok(()));
+        assert_eq!(closed["host_blocked"], true);
+        assert!(closed["host_block"].as_str().unwrap().contains("home network"));
+    }
+
+    /// `podman container inspect` as Podman 6 prints it, cut to what is read.
+    fn up_container(id: &str, name: &str, network: &str, labels: Value) -> Value {
+        json!({"Id": id, "Name": name, "State": {"Status": "running", "Running": true}, "Config": {"Labels": labels}, "HostConfig": {"NetworkMode": network}})
+    }
+
+    #[test]
+    fn what_ran_before_an_update_is_noted_and_a_single_run_is_not() {
+        let stack = |chat: &str| json!({"com.docker.compose.project": "ducky-1-shop", "ducky.chat": chat});
+        let mut ended = up_container("e", "ducky-1-shop-old", "bridge", stack("c1"));
+        ended["State"]["Running"] = json!(false);
+        let said = json!([
+            up_container("a", "/ducky-1-shop-web", "bridge", stack("c1")),
+            up_container("b", "ducky-c1-notes", "pasta", json!({"ducky.container": "notes", "ducky.chat": "c1"})),
+            up_container("r", "ducky-c1-run-3", "bridge", json!({"ducky.run": "7", "ducky.chat": "c1"})),
+            up_container("x", "ducky-c1", "bridge", json!({"ducky.box": "1", "ducky.chat": "c1"})),
+            ended,
+        ]);
+        let kept = kept_running(&said.to_string(), &[]);
+        assert_eq!(kept.iter().map(|c| c["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(kept[0], json!({"id": "a", "name": "ducky-1-shop-web", "chat": "c1", "network": "bridge"}));
+        assert!(kept_running("", &[]).is_empty() && kept_running("Error: no such container", &[]).is_empty());
+
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        note_in(&dir, kept.clone());
+        note_in(&dir, vec![kept[0].clone()]);
+        assert_eq!(read_note(&dir), kept, "each once");
+        // The machine stayed up and one of them went down with the engine.
+        assert_eq!(still_gone(kept.clone(), &kept[..1]), [kept[1].clone()]);
+        std::fs::remove_file(dir.join(RAN)).unwrap();
+        note_in(&dir, Vec::new());
+        assert!(!dir.join(RAN).exists(), "nothing ran: no note");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_played_pods_container_is_noted_with_its_pods_network_and_chat() {
+        // As Podman 6.2.1 answered live: no label anywhere, the network is the infra container's.
+        let member = |id: &str, name: &str| {
+            let mut c = up_container(id, name, "container:i1", Value::Null);
+            c["Pod"] = json!("p1");
+            c
+        };
+        let mut infra = up_container("i1", "3ca44e1448c5-infra", "bridge", Value::Null);
+        (infra["Pod"], infra["IsInfra"]) = (json!("p1"), json!(true));
+        let owners = [("ducky-c1-shop".to_string(), "c1".to_string())];
+        let said = json!([infra, member("m", "ducky-c1-shop-cache"), member("o", "someone-elses-cache")]).to_string();
+        assert_eq!(kept_running(&said, &owners), [json!({"id": "m", "name": "ducky-c1-shop-cache", "chat": "c1", "network": "bridge"})]);
+        assert!(kept_running(&said, &[]).is_empty(), "a pod no chat played");
+        // Its infra container is not in the answer: noted, and start_again only names it.
+        let alone = kept_running(&json!([member("m", "ducky-c1-shop-cache")]).to_string(), &owners);
+        assert_eq!(alone[0]["network"], Value::Null);
+        assert_eq!(start_again(&alone, &|_, _| Ok(()), &|_| panic!("never started"))["started_again"], json!([]));
+    }
+
+    #[test]
+    fn what_went_down_with_the_vm_is_named_by_the_persons_names() {
+        let row = |name: &str, state: &str, ended: u64, labels: Value| json!({"Names": [name], "State": state, "ExitedAt": ended, "IsInfra": false, "Labels": labels, "PodName": ""});
+        let service = json!({"com.docker.compose.project": "ducky-45a4f329-my-shop", "com.docker.compose.service": "cache"});
+        let mut pod = row("ducky-1a2b3c4d-web-app", "exited", 990, Value::Null);
+        pod["PodName"] = json!("ducky-1a2b3c4d-web");
+        let mut infra = pod.clone();
+        infra["IsInfra"] = json!(true);
+        let ps = json!([
+            row("ducky-45a4f329-my-shop-cache-1", "exited", 995, service.clone()),
+            row("ducky-c1-lonely-1", "exited", 995, json!({"ducky.container": "lonely"})),
+            row("ducky-c1-up-1", "running", 0, json!({"ducky.container": "up"})),
+            row("ducky-c1-old-1", "exited", 1000 - ENDED_LATELY, json!({"ducky.container": "old"})),
+            row("ducky-c1-run-3", "exited", 995, json!({"ducky.run": "7"})),
+            pod, infra,
+        ]);
+        assert_eq!(ended_lately(&ps.to_string(), 1000), ["my-shop/cache", "lonely", "web-app"]);
+        assert!(ended_lately("", 1000).is_empty());
+    }
+
+    #[test]
+    fn what_a_stop_took_down_runs_again_or_is_named() {
+        let one = |id: &str, network: &str, chat: &str| json!({"id": id, "name": format!("shop-{id}"), "network": network, "chat": chat});
+        let asked = std::cell::RefCell::new(Vec::new());
+        // As Podman answers: web can't start before the database it shares a network with.
+        let start = |id: &str| {
+            let mut asked = asked.borrow_mut();
+            asked.push(id.to_string());
+            if id == "web" && !asked.iter().any(|a| a == "db") { Err("dependency not running".to_string()) } else { Ok(()) }
+        };
+        let may = |chat: &str, _: &str| if chat == "closed" { Err("it is from before this project's network rule.".to_string()) } else { Ok(()) };
+        let out = start_again(&[one("web", "bridge", "c1"), one("db", "bridge", "c1"), one("old", "pasta", "c1"), one("ruled", "bridge", "closed")], &may, &start);
+        assert_eq!(out["started_again"], json!(["shop-db", "shop-web"]));
+        assert_eq!(*asked.borrow(), ["web", "db", "web"], "the home network and the project's rule come first");
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("Started again: shop-db, shop-web.") && note.contains("shop-old (it was made before") && note.contains("shop-ruled (it is from before this project's network rule)"), "{note}");
+    }
+
+    #[test]
+    fn whatever_may_stop_a_running_machine_notes_it_first() {
+        let source = include_str!("windows.rs");
+        let body = |head: &str| {
+            let body = &source[source.find(head).unwrap()..];
+            &body[..body.find("\n}\n").unwrap()]
+        };
+        let again = body("pub async fn block_host_again");
+        assert!(again.find("note_running(&podman)").unwrap() < again.find("blocked_or_stopped(&podman)").unwrap());
+        let ready = body("pub async fn ensure_ready");
+        assert!(ready.find("note_running(&podman)").unwrap() < ready.find("podman.start()").unwrap());
+        assert!(ready.find("settle_note(&podman)").unwrap() > ready.rfind("\"ok\": false").unwrap(), "only a start that worked drops what still runs");
     }
 
     #[test]
@@ -1109,8 +1776,14 @@ mod tests {
         let drop = fake.scripts().into_iter().find(|(_, s)| s == BETWEEN_BRIDGES_SCRIPT).expect("the drop is placed");
         assert!(!drop.0, "rootless namespace: the user, not root");
         assert!(BETWEEN_BRIDGES_SCRIPT.contains("podman unshare --rootless-netns"));
-        assert!(BETWEEN_BRIDGES_SCRIPT.contains("hook forward") && BETWEEN_BRIDGES_SCRIPT.contains("iifname 'podman*' oifname 'podman*' drop"));
-        assert!(BETWEEN_BRIDGES_SCRIPT.contains("nft delete table inet ducky_bridges"), "rebuilt, never stacked");
+        let drop = r#"iifname \"podman*\" oifname \"podman*\" drop"#;
+        assert!(BETWEEN_BRIDGES_SCRIPT.contains("hook forward") && BETWEEN_BRIDGES_SCRIPT.contains(drop));
+        assert!(BETWEEN_BRIDGES_SCRIPT.contains("\"delete table inet ducky_bridges\""), "rebuilt, never stacked");
+        // The services of one stack still reach each other: a bridge to itself passes first.
+        let same = BETWEEN_BRIDGES_SCRIPT.find("iifname . oifname { $same } accept").unwrap();
+        assert!(same < BETWEEN_BRIDGES_SCRIPT.find(drop).unwrap());
+        assert!(BETWEEN_BRIDGES_SCRIPT.contains(r#"\"podman%s\" . \"podman%s\", " $i $i"#), "the same bridge on both sides");
+        assert_eq!(BETWEEN_BRIDGES_SCRIPT.matches('\'').count(), 2, "one shell word for the namespace's shell");
     }
 
     #[tokio::test]
@@ -1449,6 +2122,9 @@ mod tests {
         let Some(reason) = state.reason() else {
             return; // this PC has WSL; the gate itself is covered in wsl::tests
         };
+        if state == wsl::WslState::NoVirtualization {
+            return; // Windows names its own reason then (wsl::tests)
+        }
         let answer = ensure_ready().await;
         assert_eq!(answer["ok"], false);
         assert_eq!(answer["error"], reason);

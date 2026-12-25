@@ -93,6 +93,7 @@ CORE_RULES = (
     "asked for is done, or the rest is blocked on something only they can do (then ask it "
     "with `ducky_ask_user`). A message they send mid-turn adds to the task: do it, then go back "
     "to the unfinished work. Before ending, check each thing they asked for this turn. "
+    "A failed call or tool lookup is no reason to stop: fix the call or take another tool. "
     "A background run or a context checkpoint is no reason to stop: start other work, or end "
     "with one line `WAITING: <the run>` and Ducky starts you when it ends.\n"
     "- **Context checkpoints (HARD):** a `[Ducky context checkpoint]` note comes first: answer "

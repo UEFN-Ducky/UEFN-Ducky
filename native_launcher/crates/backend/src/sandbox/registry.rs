@@ -81,6 +81,14 @@ impl Reference {
         format!("{}{tag}{digest}", self.scope())
     }
 
+    /// The name one list with several of its platforms gets in the VM's store: its own, or for an
+    /// image named by its digest, which no list made here can have, one of Ducky's.
+    fn list_name(&self) -> String {
+        let Some(digest) = &self.digest else { return self.source() };
+        let short: String = digest.rsplit(':').next().unwrap_or_default().chars().take(12).collect();
+        format!("localhost/ducky-base/{}:{short}", self.repository.rsplit('/').next().unwrap_or_default())
+    }
+
     /// Built in the VM (S7.2): never fetched from a registry.
     pub fn is_local(&self) -> bool {
         self.registry == "localhost"
@@ -248,6 +256,16 @@ pub trait Client: Send + Sync {
     fn info(&self, _r: &Reference) -> Option<Value> {
         None
     }
+    /// Pull `r` once per platform (the VM's own first) and keep them all as one list, under
+    /// [`Reference::list_name`]: a build with `--pull=never` then finds the right one for each
+    /// platform. The manifests that landed.
+    fn gather(&self, _r: &Reference, _platforms: &[String], _auth: Option<&Secret>, _timeout: Duration) -> Result<Vec<Manifest>, PullError> {
+        Err(PullError::Other("This engine can't fetch an image for several platforms.".into()))
+    }
+    /// Push the local image `name` to `to`, a list with each of its platforms; the platforms pushed.
+    fn push(&self, _name: &str, _to: &Reference, _auth: &Secret, _timeout: Duration) -> Result<Vec<String>, PullError> {
+        Err(PullError::Other("This engine can't push images.".into()))
+    }
 }
 
 /// When Ducky asks the registry.
@@ -411,6 +429,83 @@ impl Registry {
         }
     }
 
+    /// The base image of a build for `platforms`, fetched for each of them through the project's
+    /// grant, as [`Resolver::pull`] does for this PC's own. An image built here is left alone.
+    /// One named by its digest may be the index of all its platforms: its list can't have that
+    /// name, so the name it got is answered, for the build to use in its place.
+    pub fn pull_platforms(&self, owner: &OwnerKey, image: &str, platforms: &[String], timeout: Duration) -> Result<Option<String>, Unresolved> {
+        let r = Reference::parse(image);
+        if r.is_local() {
+            return Ok(None);
+        }
+        if self.policy == Policy::Offline {
+            return Err(Unresolved::NotCached);
+        }
+        let (auth, store_off) = match self.grant(owner, &r.scope()) {
+            Ok(auth) => (auth, None),
+            Err(why) => (None, Some(why)),
+        };
+        let got = self.client.gather(&r, platforms, auth.as_ref(), timeout).map_err(|e| match e {
+            PullError::NotFound => Unresolved::Failed(format!("{} has no image for {}.", r.source(), platforms.join(" or "))),
+            e => self.explain(&r, e, auth.is_some(), store_off.as_deref()),
+        })?;
+        for m in got.iter().filter(|_| auth.is_some()) {
+            self.mark_private(&m.digest, &r.scope());
+        }
+        Ok((r.digest.is_some() && platforms.len() > 1).then(|| r.list_name()))
+    }
+
+    /// The newest image behind `image`'s tag, fetched although one is here (a build's `pull`). An
+    /// image built here and one named by its digest have no newer one.
+    pub fn pull_newer(&self, owner: &OwnerKey, image: &str) -> Result<(), Unresolved> {
+        let r = Reference::parse(image);
+        if r.is_local() || r.digest.is_some() {
+            return Ok(());
+        }
+        if self.policy == Policy::Offline {
+            return Err(Unresolved::NotCached);
+        }
+        self.fetch(owner, &r).map(drop)
+    }
+
+    /// The content of a login file for `image`'s registry (`podman build --authfile`): the
+    /// project's own login, or none. Never empty text: without a file Podman reads the person's
+    /// logins. It goes into the VM's memory for one build only (`vm::build::stage_for`).
+    pub fn login_file(&self, owner: &OwnerKey, image: &str) -> Secret {
+        let r = Reference::parse(image);
+        let auth = self.grant(owner, &r.scope()).unwrap_or_else(|why| {
+            tracing::warn!("a build goes on without its registry login: {}", off(&why));
+            None
+        });
+        Secret::new(login_text(&r.registry, auth.as_ref()))
+    }
+
+    /// Push one of this chat's own images (`ducky-<short>/…`) to `to` (`registry/repository:tag`)
+    /// with the project's login; the platforms that are there now. It leaves this PC: call it
+    /// only on the person's word, never on an agent's own.
+    pub fn push(&self, owner: &OwnerKey, image: &str, to: &str, timeout: Duration) -> Result<Vec<String>, String> {
+        let name = image.strip_prefix("localhost/").unwrap_or(image);
+        if !name.starts_with(&format!("ducky-{}/", super::vm::build::short(owner))) {
+            return Err(format!("Only this chat's own images (built or imported here) can be pushed; {image} isn't one."));
+        }
+        let r = Reference::parse(to);
+        if r.is_local() || r.digest.is_some() || r.scope().starts_with("docker.io/library/") {
+            return Err(format!("'{to}' is no place to push to: name the registry, your repository and a tag, like ghcr.io/me/shop:1."));
+        }
+        let registry = &r.registry;
+        let auth = self.grant(owner, &r.scope()).map_err(|why| off(&why))?.ok_or_else(|| format!("Connect {registry} in the Sandbox tab's Images page first: this project has no login for it."))?;
+        self.client.push(&format!("localhost/{name}"), &r, &auth, timeout).map_err(|error| match error {
+            PullError::Denied => format!("{registry} refused the push to {}: the login may not write there.", r.scope()),
+            PullError::Expired => format!("Access to {registry} expired. Reconnect {registry} in the Sandbox tab's Images page."),
+            PullError::RateLimited { retry_after } => format!("{registry} is limiting requests right now; try again in {} s.", retry_after.as_secs().max(1)),
+            PullError::Tls(why) => format!("{registry}'s certificate isn't trusted by this PC ({why}). Ducky never pushes without a valid certificate."),
+            PullError::NotFound => format!("{image} isn't on this PC, or {registry} has no repository {}.", r.repository),
+            PullError::Offline => format!("{registry} can't be reached."),
+            PullError::Interrupted => format!("The push to {} was interrupted; run it again.", r.source()),
+            PullError::Other(why) => why,
+        })
+    }
+
     fn fetch(&self, owner: &OwnerKey, r: &Reference) -> Result<Manifest, Unresolved> {
         let (auth, store_off) = match self.grant(owner, &r.scope()) {
             Ok(auth) => (auth, None),
@@ -518,7 +613,13 @@ impl PodmanClient {
     fn pull_and_read(&self, r: &Reference, name: &str, platform: &str, auth: Option<&Secret>, timeout: Duration) -> Result<(String, String), PullError> {
         let file = AuthFile::write(&self.auth_dir, &r.registry, auth)?;
         let started = Instant::now();
-        let mut args: Vec<String> = ["pull", "-q", "--tls-verify=true", "--platform", platform, "--authfile"].iter().map(|a| a.to_string()).collect();
+        let mut args: Vec<String> = ["pull", "-q"].map(String::from).into();
+        // Over https with a valid certificate, unless the person said yes to a plain mirror: the
+        // word would overrule the VM's own list, where the registry itself stays on https.
+        if !super::mirrors::plain_http(&r.registry) {
+            args.push("--tls-verify=true".into());
+        }
+        args.extend(["--platform", platform, "--authfile"].map(String::from));
         args.push(file.path_str());
         args.push(name.into());
         let mut retried = false;
@@ -569,6 +670,16 @@ impl PodmanClient {
         Some(json!({"id": id, "platform": platform, "size": size, "layers": layers}))
     }
 
+    /// One short Podman call: its stdout, or its last words.
+    fn call(&self, args: &[&str]) -> Result<String, PullError> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        match (self.run)(&args, INSPECT_TIMEOUT) {
+            Ok((true, out, _)) => Ok(out),
+            Ok((false, _, stderr)) => Err(PullError::Other(format!("podman {}: {}", args[0], last_line(&stderr)))),
+            Err(why) => Err(PullError::Other(format!("podman {}: {why}", args[0]))),
+        }
+    }
+
     /// `podman image inspect --format <format> <name>`, or what Podman said when it found nothing.
     fn inspect_why(&self, name: &str, format: &str, timeout: Duration) -> Result<String, String> {
         let args: Vec<String> = ["image", "inspect", "--format", format, name].iter().map(|a| a.to_string()).collect();
@@ -609,6 +720,67 @@ impl Client for PodmanClient {
         self.cached_for_use(r, digest)
     }
 
+    fn gather(&self, r: &Reference, platforms: &[String], auth: Option<&Secret>, timeout: Duration) -> Result<Vec<Manifest>, PullError> {
+        let (name, started) = (r.source(), Instant::now());
+        let (mut got, mut ids) = (Vec::new(), Vec::new());
+        // A digest stays the name of what came last: the VM's own, or a run of it would get another.
+        let order: Vec<&String> = if r.digest.is_some() { platforms.iter().rev().collect() } else { platforms.iter().collect() };
+        for wanted in order {
+            let left = timeout.saturating_sub(started.elapsed());
+            let (digest, platform) = self.pull_and_read(r, &name, wanted, auth, left)?;
+            if platform != *wanted && r.digest.is_some() {
+                return Err(PullError::Other(format!("{name} is pinned to one platform's image. Name it by its tag to build for {}.", platforms.join(" and "))));
+            }
+            if platform != *wanted {
+                return Err(PullError::Other(format!("{name} has no {wanted} build (the registry offered {platform}).")));
+            }
+            // By id: the next pull takes the name away from this one.
+            ids.push(self.inspect_why(&name, "{{.Id}}", INSPECT_TIMEOUT).map_err(PullError::Other)?.trim_start_matches("sha256:").to_string());
+            got.push(Manifest { digest, platform });
+        }
+        if let [_, _, ..] = ids.as_slice() {
+            // A list can't be made under a name that is taken.
+            let list = r.list_name();
+            if r.digest.is_some() {
+                // Ducky's own name, from an earlier build; mostly there is none.
+                let _ = self.call(&["manifest", "rm", &list]);
+            } else {
+                self.call(&["untag", &name, &name])?;
+            }
+            let mut create = vec!["manifest", "create", list.as_str()];
+            create.extend(ids.iter().map(String::as_str));
+            if let Err(error) = self.call(&create) {
+                let _ = self.call(&["manifest", "rm", &list]);
+                if r.digest.is_none() {
+                    let _ = self.call(&["tag", &ids[0], &name]);
+                }
+                return Err(error);
+            }
+        }
+        Ok(got)
+    }
+
+    fn push(&self, name: &str, to: &Reference, auth: &Secret, timeout: Duration) -> Result<Vec<String>, PullError> {
+        let list = self.call(&["manifest", "exists", name]).is_ok();
+        // Read before the push: what is said to be there is what was sent.
+        let platforms: Vec<String> = if list {
+            super::vm::build::platforms::read(&self.call(&["manifest", "inspect", name])?).into_keys().collect()
+        } else {
+            vec![self.inspect_why(name, "{{.Os}}/{{.Architecture}}", INSPECT_TIMEOUT).map_err(PullError::Other)?]
+        };
+        let file = AuthFile::write(&self.auth_dir, &to.registry, Some(auth))?;
+        // A plain `podman push` of a list sends this PC's image only.
+        let verb: &[&str] = if list { &["manifest", "push", "--all"] } else { &["push"] };
+        let mut args: Vec<String> = verb.iter().chain(&["--quiet", "--tls-verify=true", "--authfile"]).map(|a| a.to_string()).collect();
+        args.extend([file.path_str(), name.to_string(), format!("docker://{}", to.source())]);
+        match (self.run)(&args, timeout) {
+            Ok((true, _, _)) => Ok(platforms),
+            Ok((false, _, stderr)) => Err(classify(&stderr, Some(auth))),
+            Err(why) if why == TIMED_OUT => Err(PullError::Interrupted),
+            Err(why) => Err(PullError::Other(scrub(&why, Some(auth)))),
+        }
+    }
+
     // The run path wakes its engine and then resolves; `ready` is a fresh probe of the machine
     // that can still read "not up" then, and a local build would read as missing.
     fn cached_for_use(&self, r: &Reference, digest: Option<&str>) -> Option<String> {
@@ -626,6 +798,17 @@ impl Client for PodmanClient {
     }
 }
 
+/// A Docker-format auth file's content for one registry; `{"auths":{}}` without a login.
+fn login_text(registry: &str, auth: Option<&Secret>) -> String {
+    let entry = |secret: &Secret| json!({ "auth": base64::engine::general_purpose::STANDARD.encode(secret.expose()) });
+    // A mirror's own sign-in stands under its own host: neither ever sees the other's.
+    let mut auths: serde_json::Map<String, Value> = super::mirrors::logins_for(registry).iter().map(|(host, login)| (host.clone(), entry(login))).collect();
+    if let Some(secret) = auth {
+        auths.insert(registry.to_string(), entry(secret));
+    }
+    json!({ "auths": auths }).to_string()
+}
+
 /// A Docker-format auth file for one registry, private to this user, gone on drop. A public
 /// pull gets an empty one (`{"auths":{}}`), so Podman never falls back to the person's logins.
 struct AuthFile(PathBuf);
@@ -641,11 +824,7 @@ impl AuthFile {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
         folder.create(dir).map_err(failed)?;
-        let mut auths = serde_json::Map::new();
-        if let Some(secret) = auth {
-            auths.insert(registry.to_string(), json!({ "auth": base64::engine::general_purpose::STANDARD.encode(secret.expose()) }));
-        }
-        let body = json!({ "auths": auths }).to_string();
+        let body = login_text(registry, auth);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -710,6 +889,9 @@ fn engine_ready() -> bool {
 // the guest over stdin.
 pub(crate) fn podman_runner() -> Runner {
     Box::new(|args: &[String], timeout: Duration| {
+        if args.first().is_some_and(|verb| verb == "pull") {
+            return watched_pull(args, timeout);
+        }
         use std::io::{Read as _, Write as _};
         use std::process::Stdio;
         let vm = super::vm::engine::global();
@@ -749,6 +931,73 @@ pub(crate) fn podman_runner() -> Runner {
             None => Err(TIMED_OUT.into()),
         }
     })
+}
+
+/// A refusal of another module as one sentence: what is wrong, then its way out.
+fn sentence(no: &Value) -> String {
+    format!("{} {}", no["error"].as_str().unwrap_or_default(), no["fix"].as_str().unwrap_or_default()).trim().to_string()
+}
+
+/// `podman pull …`, looked after while it runs: the VM's proxy is this PC's of now, a nearly full
+/// disk stops it, one that went silent is tried once more, and a failure on the internet says
+/// which one it was. An error is the sentence to show; Podman's other failures are its own answer.
+fn watched_pull(args: &[String], timeout: Duration) -> Result<(bool, String, String), String> {
+    use super::health_watch::{self as watch, Cause};
+    use super::vm::engine;
+    use std::sync::atomic::AtomicBool;
+    let image = args.last().cloned().unwrap_or_default();
+    let registry = Reference::parse(&image).registry;
+    if let Some(Err(why)) = super::vm::on_own_thread(super::proxy::vm_in_step()) {
+        tracing::warn!(target: "sandbox_vm", %why, "the VM's proxy is not this PC's of now");
+    }
+    let (stop, told) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(Mutex::new(String::new())));
+    let end = {
+        let (stop, told) = (stop.clone(), told.clone());
+        move |why: &str| {
+            *told.lock().unwrap_or_else(|p| p.into_inner()) = why.to_string();
+            stop.store(true, Ordering::SeqCst);
+        }
+    };
+    // Nothing to tidy: Podman drops the layers of a pull that was cut off.
+    let running = watch::big_job("pull", &image, Box::new(end), Box::new(|| {})).map_err(|no| sentence(&no))?;
+    let vm = engine::global();
+    let deadline = Instant::now() + timeout;
+    let mut again = false;
+    loop {
+        let (cmd, call, file) = engine::podman_with_host_file(vm.os(), &engine::Paths::this_ducky(), vm.machine(), args, "--authfile")
+            .map_err(|e| format!("Ducky couldn't read the registry login file: {e}"))?;
+        let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
+        let ran = watch::once_more(&format!("The download of {image}"), || watch::run_download(cmd.command(&call), file.clone(), left(), &stop, &|| running.beat()));
+        if running.stopped() {
+            return Err(told.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        }
+        let ran = ran?;
+        if ran.ok {
+            watch::download_worked();
+            return Ok((true, ran.stdout, ran.stderr));
+        }
+        // A VM that is not up fails the dial too: that is not the internet, and the caller says so.
+        if !engine_ready() {
+            return Ok((false, ran.stdout, ran.stderr));
+        }
+        if let Some(no) = super::mirrors::explain(&registry, &ran.stderr) {
+            return Err(sentence(&no));
+        }
+        match watch::cause_of(&ran.stderr, watch::pc_sees()) {
+            None => return Ok((false, ran.stdout, ran.stderr)),
+            // One failed dial is not "offline": see `pull_and_read`.
+            Some(Cause::NoNetwork | Cause::NoNames | Cause::AddressDown) if !again && Instant::now() + OFFLINE_RETRY < deadline => {
+                again = true;
+                std::thread::sleep(OFFLINE_RETRY);
+            }
+            Some(_) => {
+                return match watch::download_failed(&ran.stderr, &image, &registry, &[]) {
+                    Some(no) => Err(sentence(&no)),
+                    None => Ok((false, ran.stdout, ran.stderr)),
+                };
+            }
+        }
+    }
 }
 
 fn off(why: &str) -> String {
@@ -791,6 +1040,11 @@ impl Resolver for Registry {
         check_pin(&r, &digest)?;
         self.authorize(owner, &digest)?;
         Ok(Resolved { id: digest, cached: hit })
+    }
+
+    /// What the VM's store has, asked no registry: a private one still needs this project's grant.
+    fn in_store(&self, owner: &OwnerKey, image: &str) -> bool {
+        self.peek(owner, image).is_ok()
     }
 
     fn pull(&self, owner: &OwnerKey, image: &str, resolved: &Resolved, timeout: Duration) -> Result<(), Unresolved> {
@@ -994,6 +1248,16 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_is_one_sentence_with_its_way_out() {
+        assert_eq!(sentence(&json!({"error": "No internet.", "fix": "Connect this PC."})), "No internet. Connect this PC.");
+        assert_eq!(sentence(&json!({"error": "No internet."})), "No internet.");
+        // Every real pull goes through the watch, and only a pull.
+        let source = include_str!("registry.rs");
+        let runner = &source[source.find("pub(crate) fn podman_runner()").unwrap()..];
+        assert!(runner.find("return watched_pull(args, timeout);").unwrap() < runner.find("cmd.command(&args)").unwrap());
+    }
+
+    #[test]
     fn references_split_registry_repository_tag_and_digest() {
         let r = Reference::parse("alpine");
         assert_eq!((r.registry.as_str(), r.repository.as_str(), r.tag.as_deref(), r.digest), ("docker.io", "library/alpine", Some("latest"), None));
@@ -1018,6 +1282,43 @@ mod tests {
         vault.map.lock().unwrap().insert(grant_key("A", API), Secret::new(format!("u:{CANARY}")));
         get(&reg, &chat("a1"), &format!("{API}:1")).unwrap();
         assert!(matches!(reg.peek(&chat("c1"), &format!("{API}:1")), Err(Unresolved::NoGrant { .. })));
+    }
+
+    #[test]
+    fn an_image_already_here_needs_no_registry() {
+        let fake = Fake::with(&[("docker.io/library/nginx", "sha256:n1", false)]);
+        let reg = registry(&fake, &Arc::new(MemVault::default()));
+        assert!(!reg.in_store(&chat("a1"), "nginx:1"));
+        get(&reg, &chat("a1"), "nginx:1").unwrap();
+        let calls = *fake.calls.lock().unwrap();
+        assert!(reg.in_store(&chat("a1"), "nginx:1"));
+        assert_eq!(*fake.calls.lock().unwrap(), calls, "no registry was asked");
+    }
+
+    #[test]
+    fn a_newer_base_is_asked_for_although_one_is_here() {
+        let fake = Fake::with(&[("docker.io/library/nginx", "sha256:n1", false)]);
+        let reg = registry(&fake, &Arc::new(MemVault::default()));
+        get(&reg, &chat("a1"), "nginx:1").unwrap();
+        let calls = || *fake.calls.lock().unwrap();
+        let before = calls();
+        reg.pull_newer(&chat("a1"), "nginx:1").unwrap();
+        assert_eq!(calls(), before + 1);
+        // Nothing newer stands behind these.
+        reg.pull_newer(&chat("a1"), "nginx@sha256:n1").unwrap();
+        reg.pull_newer(&chat("a1"), "localhost/ducky-a1/app:1").unwrap();
+        assert_eq!(calls(), before + 1);
+    }
+
+    #[test]
+    fn a_builds_login_file_is_the_projects_or_empty() {
+        let (fake, vault) = (Fake::with(&[]), Arc::new(MemVault::default()));
+        let reg = registry(&fake, &vault);
+        assert_eq!(reg.login_file(&chat("a1"), "ghcr.io/me/cache").expose(), r#"{"auths":{}}"#);
+        vault.map.lock().unwrap().insert(grant_key("A", "ghcr.io"), Secret::new(format!("me:{CANARY}")));
+        let file: Value = serde_json::from_str(reg.login_file(&chat("a1"), "ghcr.io/me/cache").expose()).unwrap();
+        assert_eq!(file["auths"]["ghcr.io"]["auth"], base64::engine::general_purpose::STANDARD.encode(format!("me:{CANARY}")));
+        assert_eq!(reg.login_file(&chat("c1"), "ghcr.io/me/cache").expose(), r#"{"auths":{}}"#, "another project's");
     }
 
     #[test]
@@ -1231,6 +1532,123 @@ mod tests {
         let (client, calls) = podman_fake(true, &dir);
         client.pull(&r, "sha256:p1", "linux/amd64", None, Duration::from_secs(60)).unwrap();
         assert_eq!(calls.lock().unwrap()[0].1.as_deref(), Some(r#"{"auths":{}}"#), "a public pull reads no credentials");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    type Calls = Arc<Mutex<Vec<(Vec<String>, Option<String>)>>>;
+
+    /// A registry over a Podman whose store holds the list `localhost/ducky-a1/shop:1` (both
+    /// platforms) and the plain image `localhost/ducky-a1/one:1`. A pull lands as asked.
+    fn list_registry(dir: &Path) -> (Registry, Calls) {
+        let calls: Calls = Arc::default();
+        let seen = calls.clone();
+        let landed = Mutex::new(String::new());
+        let run: Runner = Box::new(move |args: &[String], _| {
+            let file = args.iter().position(|a| a == "--authfile").and_then(|i| std::fs::read_to_string(&args[i + 1]).ok());
+            seen.lock().unwrap().push((args.to_vec(), file));
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = match words.as_slice() {
+                ["manifest", "exists", name] if !name.ends_with("shop:1") => return Ok((false, String::new(), String::new())),
+                ["manifest", "inspect", _] => json!({"manifests": [
+                    {"digest": "sha256:x", "platform": {"os": "linux", "architecture": "amd64"}},
+                    {"digest": "sha256:a", "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+                ]})
+                .to_string(),
+                ["pull", _, _, _, platform, ..] => {
+                    *landed.lock().unwrap() = platform.to_string();
+                    String::new()
+                }
+                ["image", "inspect", _, format, _] => {
+                    let platform = landed.lock().unwrap().clone();
+                    match *format {
+                        "{{.Id}}" => format!("sha256:id-{}", platform.replace('/', "-")),
+                        "{{.Os}}/{{.Architecture}}" => "linux/amd64".into(),
+                        _ => format!("sha256:{} {platform}", platform.replace('/', "-")),
+                    }
+                }
+                _ => String::new(),
+            };
+            Ok((true, out, String::new()))
+        });
+        let client = PodmanClient::new(dir.to_path_buf(), run, Box::new(|| true));
+        let reg = Registry::new(Box::new(client), Box::new(SharedVault(Arc::default())), Box::new(|_: &OwnerKey| Some("A".into())), None);
+        (reg, calls)
+    }
+
+    #[test]
+    fn a_list_is_pushed_with_each_platform() {
+        let dir = std::env::temp_dir().join(format!("ducky-push-{}", std::process::id()));
+        let (reg, calls) = list_registry(&dir);
+        let minute = Duration::from_secs(60);
+        let refused = reg.push(&chat("a1"), "ducky-a1/shop:1", "registry.example/team/shop:1", minute).unwrap_err();
+        assert!(refused.contains("Connect registry.example") && calls.lock().unwrap().is_empty(), "{refused}");
+        reg.connect_login("A", "registry.example", "bob", &Secret::new(CANARY));
+
+        let sent = reg.push(&chat("a1"), "ducky-a1/shop:1", "registry.example/team/shop:1", minute).unwrap();
+        assert_eq!(sent, ["linux/amd64", "linux/arm64"]);
+        let (args, file) = calls.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(args[..5], ["manifest", "push", "--all", "--quiet", "--tls-verify=true"]);
+        assert_eq!(args[7..], ["localhost/ducky-a1/shop:1", "docker://registry.example/team/shop:1"]);
+        // `--authfile` with a file of the PC: `podman_with_host_file` takes it into the VM.
+        assert_eq!(args[5], "--authfile");
+        assert!(file.expect("the login was there during the push").contains("registry.example"));
+        assert!(!Path::new(&args[6]).exists(), "and is gone after it");
+        no_canary(&args);
+
+        // One platform goes out the plain way.
+        assert_eq!(reg.push(&chat("a1"), "ducky-a1/one:1", "registry.example/team/one:1", minute).unwrap(), ["linux/amd64"]);
+        assert_eq!(calls.lock().unwrap().last().unwrap().0[0], "push");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_chats_own_image_goes_out_and_only_to_a_named_repository() {
+        let (reg, calls) = list_registry(&std::env::temp_dir());
+        reg.connect_login("A", "docker.io", "bob", &Secret::new(CANARY));
+        let push = |image: &str, to: &str| reg.push(&chat("a1"), image, to, Duration::from_secs(60)).unwrap_err();
+        for image in ["docker.io/library/alpine:3", "ducky-b2/shop:1", "localhost/ducky-b2/shop:1", "--all"] {
+            assert!(push(image, "docker.io/me/shop:1").contains("own images"), "{image}");
+        }
+        for to in ["shop:1", "localhost/shop:1", "docker.io/me/shop@sha256:ab"] {
+            assert!(push("ducky-a1/shop:1", to).contains("no place to push to"), "{to}");
+        }
+        assert!(calls.lock().unwrap().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn a_base_is_fetched_for_each_platform_and_kept_as_one_list() {
+        let dir = std::env::temp_dir().join(format!("ducky-gather-{}", std::process::id()));
+        let (reg, calls) = list_registry(&dir);
+        let both = ["linux/amd64".to_string(), "linux/arm64".to_string()];
+        let minute = Duration::from_secs(60);
+        reg.pull_platforms(&chat("a1"), "alpine:3", &both, minute).unwrap();
+        let ran: Vec<Vec<String>> = calls.lock().unwrap().iter().map(|(args, _)| args.clone()).collect();
+        assert_eq!(ran.iter().filter(|a| a[0] == "pull").map(|a| a[4].as_str()).collect::<Vec<_>>(), both);
+        assert_eq!(ran.last().unwrap()[..], ["manifest", "create", "docker.io/library/alpine:3", "id-linux-amd64", "id-linux-arm64"]);
+        assert_eq!(ran[ran.len() - 2][0], "untag", "the name is free before the list takes it");
+
+        // One platform needs no list; an image built here is never fetched.
+        calls.lock().unwrap().clear();
+        reg.pull_platforms(&chat("a1"), "alpine:3", &both[1..], minute).unwrap();
+        reg.pull_platforms(&chat("a1"), "localhost/ducky-a1/shop:1", &both, minute).unwrap();
+        assert!(calls.lock().unwrap().iter().all(|(args, _)| args[0] == "pull" || args[0] == "image"));
+
+        // The digest of an index holds every platform: its list gets a name of Ducky's own, and
+        // the VM's own image is pulled last, so the digest still names that one.
+        calls.lock().unwrap().clear();
+        let index = format!("python@sha256:{}", "ab12".repeat(16));
+        assert_eq!(reg.pull_platforms(&chat("a1"), &index, &both, minute).unwrap().as_deref(), Some("localhost/ducky-base/python:ab12ab12ab12"));
+        let ran: Vec<Vec<String>> = calls.lock().unwrap().iter().map(|(args, _)| args.clone()).collect();
+        assert_eq!(ran.iter().filter(|a| a[0] == "pull").map(|a| a[4].as_str()).collect::<Vec<_>>(), ["linux/arm64", "linux/amd64"]);
+        assert_eq!(ran.last().unwrap()[..], ["manifest", "create", "localhost/ducky-base/python:ab12ab12ab12", "id-linux-arm64", "id-linux-amd64"]);
+        assert!(!ran.iter().any(|a| a[0] == "untag"), "the pinned name stays");
+
+        // The digest of one platform's image: Podman pulls that one, whatever platform is asked for.
+        let run: Runner = Box::new(|args: &[String], _| Ok((true, if args[0] == "image" { "sha256:one linux/amd64".into() } else { String::new() }, String::new())));
+        let client = PodmanClient::new(dir.clone(), run, Box::new(|| true));
+        let one = Registry::new(Box::new(client), Box::new(SharedVault(Arc::default())), Box::new(|_: &OwnerKey| None), None);
+        let pinned = one.pull_platforms(&chat("a1"), "alpine@sha256:ab", &both, minute);
+        assert!(matches!(pinned, Err(Unresolved::Failed(why)) if why.contains("pinned to one platform")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

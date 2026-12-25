@@ -6,6 +6,10 @@
 //! `{id, ok, text, fix}`; a failed line's `fix` is the sentence the app shows elsewhere
 //! (`walls_why`, `caps_why`). What the check made is removed at the end, pass or fail, and
 //! nothing else is touched: never the person's own sandboxes or files.
+//!
+//! After the mode's lines come this PC's own ([`pc_lines`]): the internet, a proxy, the clock,
+//! the disk and what else gets in a sandbox's way. A line Ducky can repair names its repair
+//! ([`repair_of`]); `sandbox_check(mode="fix:<repair>")` runs it as a job of one line.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -100,6 +104,10 @@ pub trait Runner: Send {
     fn step(&mut self, id: &str, ctx: &Ctx) -> Result<String, Failed>;
     /// The walls level word for counting (`native`, `vm`, `missing`, `off`).
     fn level(&self) -> String;
+    /// The lines about this PC itself, after the mode's own.
+    fn pc(&mut self) -> Vec<Line> {
+        Vec::new()
+    }
 }
 
 /// A step the owner connects: `walls` (S2.9 `walls::level`: native/VM text, `walls_why` as
@@ -137,6 +145,24 @@ impl Runner for Real {
 
     fn level(&self) -> String {
         LEVEL.get().map_or("unknown", |level| level()).into()
+    }
+}
+
+/// The dashboard's check: [`Real`]'s steps and this PC's own lines. The command keeps to the
+/// steps: its exit code judges the sandbox, not somebody's internet.
+struct Dashboard;
+
+impl Runner for Dashboard {
+    fn step(&mut self, id: &str, ctx: &Ctx) -> Result<String, Failed> {
+        Real.step(id, ctx)
+    }
+
+    fn level(&self) -> String {
+        Real.level()
+    }
+
+    fn pc(&mut self) -> Vec<Line> {
+        pc_lines(&Pc::read())
     }
 }
 
@@ -204,6 +230,10 @@ pub fn run_in(root: &Path, mode: Mode, runner: &mut dyn Runner, mut on_line: imp
                 Line { id: id.into(), ok: false, text: failed.text, fix: failed.fix }
             }
         };
+        on_line(&line);
+        lines.push(line);
+    }
+    for line in runner.pc() {
         on_line(&line);
         lines.push(line);
     }
@@ -624,8 +654,19 @@ fn image_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::Ow
     let _ = podman(engine, owner, &["rm", "-f", name], JOB_LIMIT);
     match ran {
         Ok(out) if out.exit_code == 0 && String::from_utf8_lossy(&out.stdout).contains("ok") => Ok("alpine runs".into()),
-        Ok(out) => Err(Failed::new(format!("alpine exited {}", out.exit_code), IMAGE_FIX)),
-        Err(e) => Err(Failed::new(e.to_string(), IMAGE_FIX)),
+        Ok(out) => Err(no_image(&String::from_utf8_lossy(&out.stderr), format!("alpine exited {}", out.exit_code))),
+        Err(e) => Err(no_image(&e.to_string(), e.to_string())),
+    }
+}
+
+/// The image line's failure: which of the internet's troubles it was, when it was one.
+fn no_image(said: &str, else_text: String) -> Failed {
+    use super::health_watch::{cause_of, missing, pc_sees, way_back, Seen};
+    // The PC is looked at only when the words are about the internet at all.
+    let cause = cause_of(said, Seen { online: true, names: true }).and_then(|_| cause_of(said, pc_sees()));
+    match cause {
+        Some(cause) => Failed::new(missing(cause, "alpine", "docker.io", &[]), way_back(cause)),
+        None => Failed::new(else_text, IMAGE_FIX),
     }
 }
 
@@ -778,6 +819,529 @@ fn pod_verdict(applied: &Value, waited: &Value, logs: &Value, token: &str) -> Re
     }
 }
 
+// ---- this PC itself -------------------------------------------------------------------------
+
+pub const WSL_OLD_FIX: &str = "Update WSL. Windows asks for an administrator first.";
+pub const WSL_MISSING_FIX: &str = "Turn on WSL. Windows asks for an administrator first, then restart the PC.";
+pub const FIRMWARE_FIX: &str = "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS or UEFI settings, then start Windows again.";
+pub const PLATFORM_FIX: &str = "Turn on the Windows feature 'Virtual Machine Platform'. Windows asks for an administrator first, then restart the PC.";
+pub const HYPERVISOR_FIX: &str = "Some games and older VM programs turn Windows' hypervisor off. As an administrator run: bcdedit /set hypervisorlaunchtype auto. Then restart the PC.";
+pub const VM_CLOCK_FIX: &str = "Set the Linux VM's clock to this PC's.";
+const PC_CLOCK_FIX: &str = "Turn on 'Set time automatically' in this PC's date and time settings, then check again.";
+const CERTIFICATE_FIX: &str = "Add your company's or security program's certificate in the Sandbox tab's settings, then check again.";
+const PROXY_FIX: &str = "Start the proxy, or correct its address in this PC's network settings, then check again.";
+const CLASH_FIX: &str = "Change the address range of that network or VPN, or turn the VPN off while containers run.";
+const DISK_FIX: &str = "Free some space on the Sandbox tab's Storage page, then check again.";
+const PLACE_FIX: &str = "Move the project to a folder on this PC's own disk: watching files and file locks don't work well there.";
+const ECRYPTFS_FIX: &str = "Move Ducky's data to a folder outside the encrypted home folder: long file names don't fit there.";
+const ROOT_FIX: &str = "Start Ducky as your normal user: as root its sandboxes lose a part of their walls.";
+
+/// Why Windows runs no virtual machine; each has its own fix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoVm {
+    /// Off in the firmware.
+    Firmware,
+    /// The Windows feature 'Virtual Machine Platform' is missing.
+    Platform,
+    /// Windows doesn't start its hypervisor (`hypervisorlaunchtype` is off).
+    Hypervisor,
+    /// Another program holds the CPU's virtualization.
+    HeldBy(String),
+}
+
+impl NoVm {
+    /// The reason and its fix.
+    fn sentence(&self) -> (String, String) {
+        let (why, fix) = match self {
+            NoVm::Firmware => ("virtualization is off in the PC's firmware", FIRMWARE_FIX),
+            NoVm::Platform => ("the Windows feature 'Virtual Machine Platform' is missing", PLATFORM_FIX),
+            NoVm::Hypervisor => ("Windows doesn't start its hypervisor", HYPERVISOR_FIX),
+            NoVm::HeldBy(program) => {
+                let fix = format!("Turn off 'hardware-assisted virtualization' in {program}'s settings, then restart the PC.");
+                return (format!("{program} holds the CPU's virtualization"), fix);
+            }
+        };
+        (why.into(), fix.into())
+    }
+
+    pub fn failed(&self) -> Failed {
+        let (why, fix) = self.sentence();
+        Failed::new(why, fix)
+    }
+}
+
+/// What Windows says about virtual machines and security programs. None: not known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Windows {
+    pub hypervisor: Option<bool>,
+    pub firmware: Option<bool>,
+    pub platform: Option<bool>,
+    pub security: Vec<String>,
+}
+
+/// Security programs known to hold the CPU's virtualization.
+const HOLDERS: [&str; 2] = ["avast", "avg"];
+
+impl Windows {
+    /// From [`WINDOWS_FACTS`]' `key=value` lines.
+    fn from_said(said: &str) -> Windows {
+        let mut out = Windows::default();
+        for (key, value) in said.lines().filter_map(|line| line.trim().split_once('=')) {
+            let truth = match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "2" | "3" => Some(false),
+                _ => None,
+            };
+            match key {
+                "hypervisor" => out.hypervisor = truth,
+                "firmware" => out.firmware = truth,
+                "platform" => out.platform = truth,
+                "security" if !value.trim().is_empty() => out.security.push(value.trim().to_string()),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Why no VM runs, or None when one can or nobody knows. With the hypervisor running the
+    /// CPU reports its firmware switch as off, so that is asked only without one.
+    pub fn no_vm(&self) -> Option<NoVm> {
+        if self.hypervisor != Some(true) && self.firmware == Some(false) {
+            return Some(NoVm::Firmware);
+        }
+        if self.platform == Some(false) {
+            return Some(NoVm::Platform);
+        }
+        if self.hypervisor != Some(false) || self.firmware != Some(true) {
+            return None;
+        }
+        let holder = self.security.iter().find(|name| name.to_lowercase().split_whitespace().next().is_some_and(|first| HOLDERS.contains(&first)));
+        Some(holder.map_or(NoVm::Hypervisor, |name| NoVm::HeldBy(name.clone())))
+    }
+}
+
+/// Reads only, and needs no administrator (`bcdedit` would: the hypervisor's launch type is
+/// told from what runs).
+const WINDOWS_FACTS: &str = "'hypervisor=' + (Get-CimInstance Win32_ComputerSystem).HypervisorPresent; \
+    'firmware=' + (Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled; \
+    'platform=' + (Get-CimInstance Win32_OptionalFeature | Where-Object Name -eq 'VirtualMachinePlatform').InstallState; \
+    Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | ForEach-Object { 'security=' + $_.displayName }";
+
+fn windows_facts() -> Windows {
+    if !cfg!(windows) {
+        return Windows::default();
+    }
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let mut cmd = std::process::Command::new(system.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_FACTS]);
+    // Its own modules, not PowerShell 7's, when Ducky was started from there.
+    cmd.env_remove("PSModulePath");
+    super::vm::engine::run_limited(cmd, std::time::Duration::from_secs(30)).map(|ran| Windows::from_said(&ran.stdout)).unwrap_or_default()
+}
+
+/// Why Windows runs no VM, and its fix, for a PC whose WSL says virtualization is missing. Asked
+/// once per run of Ducky (a PowerShell call): each of the fixes ends with a restart. Blocks.
+pub fn why_no_vm() -> Option<(String, String)> {
+    static WHY: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+    WHY.get_or_init(|| windows_facts().no_vm().map(|no| no.sentence())).clone()
+}
+
+/// What one HTTPS call to Docker Hub's address told: any answer will do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Web {
+    pub answered: bool,
+    /// The other side's clock.
+    pub date: Option<i64>,
+    /// Why there was no answer, every cause in it.
+    pub error: String,
+}
+
+fn web() -> Web {
+    let ask = || -> Result<Web, String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|e| said_by(&e))?;
+            let answer = client.get("https://registry-1.docker.io/v2/").send().await.map_err(|e| said_by(&e))?;
+            let date = answer.headers().get("date").and_then(|d| d.to_str().ok()).and_then(http_date);
+            Ok(Web { answered: true, date, error: String::new() })
+        })
+    };
+    ask().unwrap_or_else(|error| Web { error, ..Web::default() })
+}
+
+/// An error with the ones behind it: the certificate's own words are the last of them.
+fn said_by(error: &dyn std::error::Error) -> String {
+    let mut said = error.to_string();
+    let mut next = error.source();
+    while let Some(why) = next {
+        said.push_str(&format!(": {why}"));
+        next = why.source();
+    }
+    said
+}
+
+/// `Thu, 24 Dec 2026 12:00:00 GMT` in seconds since 1970.
+fn http_date(text: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = words.as_slice() else { return None };
+    let (day, year): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    let month = MONTHS.iter().position(|m| m == month)? as i64 + 1;
+    let clock: Vec<i64> = time.split(':').map(|part| part.parse().ok()).collect::<Option<_>>()?;
+    let [h, m, s] = clock.as_slice() else { return None };
+    // Days since 1970 with the year beginning in March, so a leap day is its last.
+    let (y, shifted) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * shifted + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + s)
+}
+
+/// The proxy this PC goes through: `(its address without a login, whether it answers)`.
+fn proxy() -> Option<(String, bool)> {
+    let given = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()));
+    let address = proxy_address(&given.or_else(windows_proxy)?)?;
+    let answers = std::net::ToSocketAddrs::to_socket_addrs(address.as_str())
+        .is_ok_and(|mut found| found.any(|at| std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(3)).is_ok()));
+    Some((address, answers))
+}
+
+/// `host:port` of a proxy as people write it (`http://name:password@host:8080/`,
+/// `http=a:1;https=b:2`). A login never leaves this function.
+fn proxy_address(given: &str) -> Option<String> {
+    let one = given.split(';').find_map(|part| part.trim().strip_prefix("https=")).or_else(|| given.split(';').next())?;
+    let one = one.trim().strip_prefix("http=").unwrap_or(one.trim());
+    let (scheme, rest) = one.split_once("://").unwrap_or(("http", one));
+    let host = rest.rsplit('@').next()?.split('/').next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = match scheme {
+        "https" => 443,
+        s if s.starts_with("socks") => 1080,
+        _ => 80,
+    };
+    let has_port = host.rsplit_once(':').is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    Some(if has_port { host.to_string() } else { format!("{host}:{port}") })
+}
+
+/// The proxy in Windows' own settings, when it is on.
+#[cfg(windows)]
+fn windows_proxy() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let (enable, server) = (wide("ProxyEnable"), wide("ProxyServer"));
+    let (mut on, mut size) = (0u32, 4u32);
+    // SAFETY: the names end in NUL and `on` holds the 4 bytes `size` says.
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), enable.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut on as *mut u32).cast(), &mut size) };
+    if read != 0 || on == 0 {
+        return None;
+    }
+    let (mut text, mut bytes) = (vec![0u16; 1024], 2048u32);
+    // SAFETY: the names end in NUL and `text` holds `bytes` bytes.
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), server.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr().cast(), &mut bytes) };
+    (read == 0).then(|| String::from_utf16_lossy(&text[..(bytes as usize / 2).min(text.len())]).trim_end_matches('\0').to_string()).filter(|s| !s.is_empty())
+}
+
+#[cfg(not(windows))]
+fn windows_proxy() -> Option<String> {
+    None
+}
+
+/// Why a folder works badly for a project, or None.
+fn bad_place(path: &str, network_drive: bool) -> Option<&'static str> {
+    let plain = path.replace('/', r"\").to_lowercase();
+    let plain = plain.strip_prefix(r"\\?\unc\").map_or(plain.clone(), |rest| format!(r"\\{rest}"));
+    if plain.starts_with(r"\\wsl.localhost\") || plain.starts_with(r"\\wsl$\") {
+        Some("inside a WSL distro")
+    } else if (plain.starts_with(r"\\") && !plain.starts_with(r"\\?\") && path.starts_with('\\')) || network_drive {
+        Some("on a network drive")
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn on_network_drive(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let text = path.to_string_lossy();
+    let [letter, b':', ..] = text.as_bytes() else { return false };
+    let root: Vec<u16> = format!("{}:\\", *letter as char).encode_utf16().chain([0]).collect();
+    // SAFETY: `root` ends in NUL.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn on_network_drive(_path: &Path) -> bool {
+    false
+}
+
+/// The projects sandboxes have a worktree of: the ones containers work on.
+fn projects() -> Vec<String> {
+    let mut out: Vec<String> = super::paths::list_sandboxes()
+        .iter()
+        .filter_map(|row| row["path"].as_str())
+        .flat_map(|sandbox| super::gitops::records(Path::new(sandbox)))
+        .filter_map(|row| row["repo"].as_str().map(String::from))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether `folder` is on an eCryptfs mount, by `/proc/mounts`: the longest mount above it.
+fn on_ecryptfs(mounts: &str, folder: &Path) -> bool {
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            let (at, kind) = (words.nth(1)?, words.next()?);
+            folder.starts_with(at).then_some((at.len(), kind))
+        })
+        .max_by_key(|(len, _)| *len)
+        .is_some_and(|(_, kind)| kind == "ecryptfs")
+}
+
+/// `.wslconfig` tells WSL to keep the memory a build used. WSL's own default gives it back.
+fn keeps_memory(wslconfig: &str) -> bool {
+    wslconfig.lines().filter_map(|line| line.split(['#', ';']).next()?.split_once('=')).any(|(key, value)| {
+        key.trim().eq_ignore_ascii_case("autoMemoryReclaim") && value.trim().trim_matches('"').eq_ignore_ascii_case("disabled")
+    })
+}
+
+/// Podman's own address ranges: `10.88.0.0/16`, and the networks it makes from `10.89.0.0` on.
+fn clashes(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v4) if v4.octets()[0] == 10 && (88..=89).contains(&v4.octets()[1]))
+}
+
+/// What [`pc_lines`] judges. Read once by [`Pc::read`]; tests make their own.
+#[derive(Clone, Debug)]
+pub struct Pc {
+    pub seen: super::health_watch::Seen,
+    pub web: Web,
+    /// This PC's own clock when `web` answered.
+    pub now: i64,
+    pub proxy: Option<(String, bool)>,
+    pub vm_clock_off: Option<i64>,
+    pub disk: Option<super::health_watch::Place>,
+    pub address: Option<std::net::IpAddr>,
+    pub windows: Windows,
+    pub wsl: Option<super::wsl::WslState>,
+    pub wslconfig: String,
+    /// A project's folder, and whether its drive is a network's.
+    pub projects: Vec<(String, bool)>,
+    pub encrypted_home: bool,
+    pub root: bool,
+}
+
+impl Pc {
+    /// This PC now. The slow reads run side by side.
+    #[allow(clippy::disallowed_methods)] // sync: a check runs on a blocking thread
+    pub fn read() -> Pc {
+        use super::health_watch;
+        let (web, seen, windows, wsl, proxy) = std::thread::scope(|s| {
+            let web = s.spawn(web);
+            let seen = s.spawn(health_watch::pc_sees);
+            let windows = s.spawn(windows_facts);
+            let proxy = s.spawn(proxy);
+            let wsl = s.spawn(|| cfg!(windows).then(|| tokio::runtime::Builder::new_current_thread().enable_all().build().ok().map(|rt| rt.block_on(super::wsl::state()))).flatten());
+            (
+                web.join().unwrap_or_default(),
+                seen.join().unwrap_or(health_watch::Seen { online: true, names: true }),
+                windows.join().unwrap_or_default(),
+                wsl.join().ok().flatten(),
+                proxy.join().ok().flatten(),
+            )
+        });
+        let home = std::env::var_os("USERPROFILE").filter(|_| cfg!(windows)).map(PathBuf::from);
+        #[cfg(unix)]
+        // SAFETY: reads this process's own user id.
+        let root = unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        let root = false;
+        Pc {
+            seen,
+            web,
+            now: super::paths::now() as i64,
+            proxy,
+            vm_clock_off: health_watch::vm_clock_off(),
+            disk: health_watch::pc_place(),
+            address: health_watch::way_out(),
+            windows,
+            wsl,
+            wslconfig: home.and_then(|home| std::fs::read_to_string(home.join(".wslconfig")).ok()).unwrap_or_default(),
+            projects: projects().into_iter().map(|p| (p.clone(), on_network_drive(Path::new(&p)))).collect(),
+            encrypted_home: on_ecryptfs(&std::fs::read_to_string("/proc/mounts").unwrap_or_default(), &crate::app_data_dir()),
+            root,
+        }
+    }
+}
+
+/// A clock this far off (seconds) breaks certificates and logins.
+const CLOCK_OFF: i64 = 120;
+
+/// The lines about this PC. What is in order is said shortly or, for the rarer things (a
+/// project's place, WSL, virtualization, `.wslconfig`), not at all.
+pub fn pc_lines(pc: &Pc) -> Vec<Line> {
+    use super::health_watch::{size, span, way_back, Cause, WAIT_AT};
+    use super::wsl::WslState;
+    let mut out: Vec<Line> = Vec::new();
+    let mut say = |id: &str, result: Result<String, Failed>| {
+        out.push(match result {
+            Ok(text) => Line { id: id.into(), ok: true, text, fix: String::new() },
+            Err(f) => Line { id: id.into(), ok: false, text: f.text, fix: f.fix },
+        });
+    };
+    // An answer counts more than the look at the names: a proxy finds them itself.
+    let internet = match (pc.web.answered || pc.seen.names, pc.seen.online) {
+        (true, _) => Ok("this PC reaches the internet".to_string()),
+        (_, false) => Err(Failed::new("no internet: what is on this PC still runs, nothing new comes in", way_back(Cause::NoNetwork))),
+        _ => Err(Failed::new("the internet is there, but names aren't found", way_back(Cause::NoNames))),
+    };
+    let online = internet.is_ok();
+    say("internet", internet);
+    say("proxy", match &pc.proxy {
+        None => Ok("no proxy".into()),
+        Some((address, true)) => Ok(format!("the proxy {address} answers")),
+        Some((address, false)) => Err(Failed::new(format!("the proxy {address} doesn't answer"), PROXY_FIX)),
+    });
+    let said = pc.web.error.to_lowercase();
+    let untrusted = said.contains("certificate");
+    let dated = untrusted && (said.contains("expired") || said.contains("not valid yet") || said.contains("notvalidyet"));
+    if pc.web.answered {
+        say("certificate", Ok("secure connections are trusted".into()));
+    } else if dated {
+        say("certificate", Err(Failed::new("certificates look out of date: this PC's date may be wrong", PC_CLOCK_FIX)));
+    } else if untrusted {
+        say("certificate", Err(Failed::new("something between this PC and the internet signs with its own certificate", CERTIFICATE_FIX)));
+    } else if online {
+        say("certificate", Err(Failed::new("Docker Hub gave no answer to a secure connection", way_back(Cause::AddressDown))));
+    }
+    let off = pc.web.date.map(|theirs| pc.now - theirs).filter(|off| off.abs() > CLOCK_OFF);
+    let which = |off: i64| if off < 0 { "behind" } else { "ahead" };
+    say("clock", match (off, pc.vm_clock_off) {
+        (Some(off), _) => Err(Failed::new(format!("this PC's clock is {} {}", span(off.unsigned_abs()), which(off)), PC_CLOCK_FIX)),
+        (None, Some(off)) => Err(Failed::new(format!("the Linux VM's clock is {} {}", span(off.unsigned_abs()), which(off)), VM_CLOCK_FIX)),
+        (None, None) if pc.web.date.is_some() => Ok("the clock is right".into()),
+        // Nothing to compare it with: not a pass.
+        (None, None) => Err(Failed::new(format!("{NOT_RUN}no answer from the internet to compare the clock with"), way_back(Cause::NoNetwork))),
+    });
+    if let Some(disk) = &pc.disk {
+        let free = format!("{} free on {}", size(disk.free), disk.name);
+        say("disk", if disk.free < WAIT_AT { Err(Failed::new(format!("only {free}: pulls, builds and backups wait"), DISK_FIX)) } else { Ok(free) });
+    }
+    if let Some(address) = pc.address {
+        say("address", if clashes(address) { Err(Failed::new(format!("this PC's address {address} is in the range containers use"), CLASH_FIX)) } else { Ok("no address clash with containers".into()) });
+    }
+    if !pc.windows.security.is_empty() {
+        say("security", Ok(format!("{} is on", pc.windows.security.join(", "))));
+    }
+    for (project, network) in &pc.projects {
+        if let Some(why) = bad_place(project, *network) {
+            say("place", Err(Failed::new(format!("{project} is {why}"), PLACE_FIX)));
+        }
+    }
+    if pc.encrypted_home {
+        say("home", Err(Failed::new("Ducky's data is in an encrypted home folder (eCryptfs)", ECRYPTFS_FIX)));
+    }
+    if pc.root {
+        say("root", Err(Failed::new("Ducky runs as root", ROOT_FIX)));
+    }
+    if let Some(why) = pc.windows.no_vm() {
+        say("virtualization", Err(why.failed()));
+    }
+    match pc.wsl {
+        Some(WslState::Old) => say("wsl", Err(Failed::new("WSL is too old", WSL_OLD_FIX))),
+        Some(WslState::NotInstalled) => say("wsl", Err(Failed::new("WSL isn't on this PC", WSL_MISSING_FIX))),
+        _ => {}
+    }
+    if keeps_memory(&pc.wslconfig) {
+        say("memory", Ok("WSL keeps the memory a build used: your .wslconfig says autoMemoryReclaim=disabled. Without that line WSL gives it back by itself.".into()));
+    }
+    out
+}
+
+// ---- the repairs ------------------------------------------------------------------------------
+
+/// The repair behind a failed line's Fix button and whether Windows asks for an administrator;
+/// None when only the person can do it.
+pub fn repair_of(line: &Line) -> Option<(&'static str, bool)> {
+    if line.ok {
+        return None;
+    }
+    match line.fix.as_str() {
+        WSL_OLD_FIX | CLUSTER_WSL_FIX => Some(("update_wsl", true)),
+        WSL_MISSING_FIX | PLATFORM_FIX => Some(("enable_wsl", true)),
+        VM_CLOCK_FIX => Some(("clock", false)),
+        ENGINE_FIX | ENGINE_SETUP_FIX => Some(("engine", false)),
+        STACK_FIX => Some(("names", false)),
+        _ => None,
+    }
+}
+
+const TRY_AGAIN: &str = "Check again; if it stays, use Reset in the Sandbox tab.";
+
+/// Run one repair. Only from the person's click: `sandbox_check` is no agent tool.
+fn repair(which: &str) -> Result<String, Failed> {
+    use super::{health_watch, vm, wsl};
+    let answered = |answer: Value, done: &str| {
+        if answer["ok"] == true {
+            Ok(done.to_string())
+        } else {
+            Err(Failed::new(answer["error"].as_str().unwrap_or("Windows didn't finish it"), "Press Fix again and answer Windows' question with Yes."))
+        }
+    };
+    let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| Failed::new(e.to_string(), TRY_AGAIN));
+    match which {
+        "update_wsl" => {
+            let click = wsl::LocalClick::from_panel(true).map_err(|e| Failed::new(e, TRY_AGAIN))?;
+            answered(runtime()?.block_on(vm::windows::update_wsl(&click)), "WSL is updated")
+        }
+        "enable_wsl" => answered(runtime()?.block_on(wsl::enable_wsl()), "WSL is turned on: restart the PC to finish"),
+        "clock" if health_watch::set_vm_clock() => Ok("the Linux VM's clock is set".into()),
+        "clock" => Err(Failed::new("the Linux VM's clock could not be set", health_watch::STOP_AND_START)),
+        // The start writes the machine's files, its mount and its firewall again.
+        "engine" => {
+            if vm::engine::started().is_some() {
+                vm::engine::global().stop_for_person().map_err(|e| Failed::new(e.to_string(), TRY_AGAIN))?;
+            }
+            vm::vm().set_up_blocking().map(|()| "the Linux VM's files are made again and it runs".to_string()).map_err(|e| Failed::new(e.to_string(), TRY_AGAIN))
+        }
+        "names" => {
+            let (Some(networks), Some(containers)) = (health_watch::podman(&["network", "ls", "--format", "json"]), health_watch::podman(&["ps", "-a", "--format", "json"])) else {
+                return Err(Failed::new("the Linux VM gives no answer", ENGINE_FIX));
+            };
+            // Without a force: Podman itself refuses one that is in use after all.
+            let gone = stale_networks(&networks, &containers).iter().filter(|name| health_watch::podman(&["network", "rm", name]).is_some()).count();
+            Ok(format!("{gone} left-over network names cleared"))
+        }
+        other => Err(Failed::new(format!("there is no repair called {other}"), TRY_AGAIN)),
+    }
+}
+
+/// Networks nothing can use any more: this check's own, and those of a compose project with no
+/// container left (its next start makes them again). A network the person made has neither mark.
+fn stale_networks(networks: &str, containers: &str) -> Vec<String> {
+    const PROJECT: &str = "com.docker.compose.project";
+    let rows = |json: &str| serde_json::from_str::<Vec<Value>>(json.trim()).unwrap_or_default();
+    // An unreadable list of containers proves nothing unused.
+    let Ok(containers) = serde_json::from_str::<Vec<Value>>(containers.trim()) else { return Vec::new() };
+    let field = |row: &Value, a: &str, b: &str| row[a].as_str().or_else(|| row[b].as_str()).map(String::from);
+    rows(networks)
+        .iter()
+        .filter_map(|n| {
+            let name = field(n, "name", "Name")?;
+            let labels = if n["labels"].is_object() { &n["labels"] } else { &n["Labels"] };
+            let used = containers.iter().any(|c| c["Networks"].as_array().into_iter().flatten().any(|used| used == name.as_str()));
+            let left_over = match labels[PROJECT].as_str() {
+                Some(project) => !containers.iter().any(|c| c["Labels"][PROJECT] == project),
+                None => name.starts_with(CHECK_PREFIX),
+            };
+            (!used && left_over).then_some(name)
+        })
+        .collect()
+}
+
 // ---- the command --------------------------------------------------------------------------
 
 /// 0 only when every line is ok.
@@ -846,6 +1410,8 @@ struct Job {
     done: bool,
     /// Start order: how many jobs existed when this one was added (jobs are never removed).
     n: usize,
+    /// A repair, not a check: left out of [`recent`].
+    repair: bool,
 }
 
 type Jobs = Mutex<HashMap<String, Arc<Mutex<Job>>>>;
@@ -858,13 +1424,7 @@ fn jobs() -> &'static Jobs {
 /// Start a check on its own thread with `runner`; answers its id.
 // ponytail: finished jobs stay until the app closes (a few lines each); prune if people run hundreds.
 pub fn start_in(root: PathBuf, mode: Mode, mut runner: Box<dyn Runner>) -> String {
-    let id = format!("check-{}", hex8());
-    let job = Arc::new(Mutex::new(Job::default()));
-    {
-        let mut all = jobs().lock().unwrap_or_else(|e| e.into_inner());
-        job.lock().unwrap_or_else(|e| e.into_inner()).n = all.len();
-        all.insert(id.clone(), job.clone());
-    }
+    let (id, job) = add_job(false);
     std::thread::spawn(move || {
         let _done = DoneOnDrop(job.clone());
         let level = runner.level();
@@ -874,6 +1434,37 @@ pub fn start_in(root: PathBuf, mode: Mode, mut runner: Box<dyn Runner>) -> Strin
         });
     });
     id
+}
+
+fn add_job(repair: bool) -> (String, Arc<Mutex<Job>>) {
+    let id = format!("{}-{}", if repair { "fix" } else { "check" }, hex8());
+    let mut all = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    let job = Arc::new(Mutex::new(Job { repair, n: all.len(), ..Job::default() }));
+    all.insert(id.clone(), job.clone());
+    (id, job)
+}
+
+/// Start repair `which` on its own thread; its one line is how it ended.
+fn start_repair(which: String, run: fn(&str) -> Result<String, Failed>) -> String {
+    let (id, job) = add_job(true);
+    std::thread::spawn(move || {
+        let _done = DoneOnDrop(job.clone());
+        let line = match run(&which) {
+            Ok(text) => Line { id: which, ok: true, text, fix: String::new() },
+            Err(f) => Line { id: which, ok: false, text: f.text, fix: f.fix },
+        };
+        job.lock().unwrap_or_else(|e| e.into_inner()).lines.push(line);
+    });
+    id
+}
+
+/// A line as the dashboard gets it: with `repair: {id, admin}` when Ducky can do its fix.
+fn shown(line: &Line) -> Value {
+    let mut out = json!(line);
+    if let Some((id, admin)) = repair_of(line) {
+        out["repair"] = json!({"id": id, "admin": admin});
+    }
+    out
 }
 
 /// Marks the job done when the thread ends, a panicking step included.
@@ -890,16 +1481,25 @@ impl Drop for DoneOnDrop {
 /// Jobs live in memory only, so the list is empty again after the app restarts.
 pub fn recent() -> Vec<String> {
     let all = jobs().lock().unwrap_or_else(|e| e.into_inner());
-    let mut ids: Vec<(usize, String)> =
-        all.iter().map(|(id, job)| (job.lock().unwrap_or_else(|e| e.into_inner()).n, id.clone())).collect();
+    let mut ids: Vec<(usize, String)> = all
+        .iter()
+        .filter_map(|(id, job)| {
+            let job = job.lock().unwrap_or_else(|e| e.into_inner());
+            (!job.repair).then(|| (job.n, id.clone()))
+        })
+        .collect();
     ids.sort_by(|a, b| b.0.cmp(&a.0));
     ids.into_iter().take(20).map(|(_, id)| id).collect()
 }
 
-/// Panel `sandbox_check(mode)`: `{id}`.
+/// Panel `sandbox_check(mode)`: `{id}`. `fix:<repair>` runs a line's repair instead of a check;
+/// it is read with `sandbox_check_result` too.
 pub fn sandbox_check(args: &Value) -> Value {
+    if let Some(which) = args["mode"].as_str().and_then(|mode| mode.strip_prefix("fix:")) {
+        return json!({"id": start_repair(which.to_string(), repair)});
+    }
     let mode = Mode::parse(args["mode"].as_str());
-    json!({"id": start_in(super::paths::root(), mode, Box::new(Real))})
+    json!({"id": start_in(super::paths::root(), mode, Box::new(Dashboard))})
 }
 
 /// Panel `sandbox_check_result(id)`: `{id, lines, done}` (the lines so far).
@@ -909,7 +1509,7 @@ pub fn sandbox_check_result(args: &Value) -> Value {
     match job {
         Some(job) => {
             let job = job.lock().unwrap_or_else(|e| e.into_inner());
-            json!({"id": id, "lines": job.lines, "done": job.done})
+            json!({"id": id, "lines": job.lines.iter().map(shown).collect::<Vec<_>>(), "done": job.done})
         }
         None => json!({"id": id, "error": "no such check", "lines": [], "done": true}),
     }
@@ -1381,6 +1981,190 @@ mod tests {
         connect_production();
         let queue: fn(Value) = crate::api::usage_events::queue_check;
         assert_eq!(COUNT.get().map(|f| *f as usize), Some(queue as usize));
+    }
+
+    // ── this PC's own lines ──
+
+    use super::super::health_watch::{Place, Seen};
+    use super::super::wsl::WslState;
+
+    /// A PC with nothing in the way.
+    fn good_pc() -> Pc {
+        Pc {
+            seen: Seen { online: true, names: true },
+            web: Web { answered: true, date: Some(1_000_000), error: String::new() },
+            now: 1_000_003,
+            proxy: None,
+            vm_clock_off: None,
+            disk: Some(Place { name: "C".into(), free: 90 << 30 }),
+            address: Some("192.168.1.5".parse().unwrap()),
+            windows: Windows { hypervisor: Some(true), firmware: Some(false), platform: Some(true), security: vec!["Windows Defender".into()] },
+            wsl: Some(WslState::Ready),
+            wslconfig: String::new(),
+            projects: vec![(r"C:\code\shop".into(), false)],
+            encrypted_home: false,
+            root: false,
+        }
+    }
+
+    fn line_of(pc: &Pc, id: &str) -> Option<Line> {
+        pc_lines(pc).into_iter().find(|l| l.id == id)
+    }
+
+    #[test]
+    fn a_pc_in_order_passes_every_line() {
+        let lines = pc_lines(&good_pc());
+        assert!(lines.iter().all(|l| l.ok), "{lines:?}");
+        let ids: Vec<&str> = lines.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["internet", "proxy", "certificate", "clock", "disk", "address", "security"], "the rarer things are silent");
+    }
+
+    #[test]
+    fn each_trouble_has_its_line_and_its_fix() {
+        let failed = |pc: Pc, id: &str, says: &str| {
+            let line = line_of(&pc, id).unwrap_or_else(|| panic!("no line {id}"));
+            assert!(!line.ok && !line.fix.is_empty() && line.text.contains(says), "{line:?}");
+        };
+        let dead = Web { answered: false, date: None, error: "dns error".into() };
+        failed(Pc { seen: Seen { online: false, names: false }, web: dead.clone(), ..good_pc() }, "internet", "no internet");
+        failed(Pc { seen: Seen { online: true, names: false }, web: dead.clone(), ..good_pc() }, "internet", "names");
+        failed(Pc { proxy: Some(("proxy.corp:8080".into(), false)), ..good_pc() }, "proxy", "proxy.corp:8080");
+        let signed = Web { error: "error sending request: invalid peer certificate: UnknownIssuer".into(), ..dead.clone() };
+        failed(Pc { web: signed, ..good_pc() }, "certificate", "its own certificate");
+        let expired = Web { error: "invalid peer certificate: Expired".into(), ..dead };
+        failed(Pc { web: expired, ..good_pc() }, "certificate", "date");
+        failed(Pc { now: 1_000_000 - 7 * 3600, ..good_pc() }, "clock", "this PC's clock is 7 h behind");
+        failed(Pc { vm_clock_off: Some(-600), ..good_pc() }, "clock", "the Linux VM's clock is 10 min behind");
+        failed(Pc { disk: Some(Place { name: "C".into(), free: 1 << 30 }), ..good_pc() }, "disk", "only 1 GB free on C");
+        failed(Pc { address: Some("10.88.3.4".parse().unwrap()), ..good_pc() }, "address", "10.88.3.4");
+        failed(Pc { encrypted_home: true, ..good_pc() }, "home", "eCryptfs");
+        failed(Pc { root: true, ..good_pc() }, "root", "root");
+        assert!(!clashes("10.8.0.2".parse().unwrap()) && clashes("10.89.0.7".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_wsl_share_is_named() {
+        for (path, network, says) in [
+            (r"\\wsl.localhost\Ubuntu\home\kim\shop", false, Some("inside a WSL distro")),
+            (r"\\wsl$\Ubuntu\home\kim\shop", false, Some("inside a WSL distro")),
+            (r"\\?\UNC\wsl.localhost\Ubuntu\shop", false, Some("inside a WSL distro")),
+            (r"\\nas\code\shop", false, Some("on a network drive")),
+            (r"Z:\shop", true, Some("on a network drive")),
+            (r"C:\code\shop", false, None),
+            (r"\\?\C:\code\shop", false, None),
+            ("/home/kim/shop", false, None),
+        ] {
+            assert_eq!(bad_place(path, network), says, "{path}");
+        }
+        let pc = Pc { projects: vec![(r"\\wsl.localhost\Ubuntu\shop".into(), false)], ..good_pc() };
+        assert!(line_of(&pc, "place").unwrap().text.starts_with(r"\\wsl.localhost\Ubuntu\shop is inside"));
+        let mounts = "/dev/sda1 / ext4 rw 0 0\n/home/.ecryptfs/kim/.Private /home/kim ecryptfs rw 0 0\n";
+        assert!(on_ecryptfs(mounts, Path::new("/home/kim/.local/share/ducky")));
+        assert!(!on_ecryptfs(mounts, Path::new("/home/ann/.local/share/ducky")));
+    }
+
+    #[test]
+    fn three_virtualization_causes_have_three_fixes() {
+        let facts = |hypervisor, firmware, platform, security: &[&str]| Windows { hypervisor: Some(hypervisor), firmware: Some(firmware), platform: Some(platform), security: security.iter().map(|s| s.to_string()).collect() };
+        let firmware = facts(false, false, true, &[]).no_vm().unwrap();
+        let platform = facts(false, true, false, &[]).no_vm().unwrap();
+        let hypervisor = facts(false, true, true, &["Windows Defender"]).no_vm().unwrap();
+        assert_eq!((&firmware, &platform, &hypervisor), (&NoVm::Firmware, &NoVm::Platform, &NoVm::Hypervisor));
+        // The fourth: another program holds it.
+        let held = facts(false, true, true, &["Avast Antivirus"]).no_vm().unwrap();
+        assert_eq!(held, NoVm::HeldBy("Avast Antivirus".into()));
+        let mut fixes: Vec<String> = [&firmware, &platform, &hypervisor, &held].iter().map(|why| why.failed().fix).collect();
+        assert!(fixes[1..].iter().all(|fix| !fix.contains("BIOS")), "only the firmware's own cause sends anybody there");
+        fixes.sort();
+        fixes.dedup();
+        assert_eq!(fixes.len(), 4);
+        // A running hypervisor makes the CPU report its firmware switch as off: nothing is wrong.
+        assert_eq!(facts(true, false, true, &["Avast Antivirus"]).no_vm(), None);
+        assert_eq!(Windows::default().no_vm(), None, "not known is not off");
+        let said = "hypervisor=False\r\nfirmware=True\r\nplatform=2\r\nsecurity=Windows Defender\r\nsecurity=Avast Antivirus\r\n";
+        assert_eq!(Windows::from_said(said), facts(false, true, false, &["Windows Defender", "Avast Antivirus"]));
+    }
+
+    #[test]
+    fn the_default_memory_setting_is_silent() {
+        for quiet in ["", "[wsl2]\nmemory=8GB\n", "[experimental]\nautoMemoryReclaim=dropCache\n", "[experimental]\n# autoMemoryReclaim=disabled\n"] {
+            assert_eq!(line_of(&Pc { wslconfig: quiet.into(), ..good_pc() }, "memory"), None, "{quiet}");
+        }
+        let line = line_of(&Pc { wslconfig: "[experimental]\r\nautoMemoryReclaim = Disabled # mine\r\n".into(), ..good_pc() }, "memory").unwrap();
+        assert!(line.ok && line.text.contains("autoMemoryReclaim=disabled"), "advice, not a failure");
+        // The file is read, never written.
+        let code = include_str!("check.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(code.matches("join(\".wslconfig\")").count(), 1);
+        assert!(code.contains("read_to_string(home.join(\".wslconfig\"))"));
+    }
+
+    #[test]
+    fn a_line_names_its_repair_and_says_when_windows_asks_first() {
+        let old = line_of(&Pc { wsl: Some(WslState::Old), ..good_pc() }, "wsl").unwrap();
+        assert_eq!(old.text, "WSL is too old");
+        assert_eq!(shown(&old)["repair"], json!({"id": "update_wsl", "admin": true}));
+        assert!(old.fix.contains("administrator"));
+        let clock = line_of(&Pc { vm_clock_off: Some(-600), ..good_pc() }, "clock").unwrap();
+        assert_eq!(repair_of(&clock), Some(("clock", false)));
+        let full = line_of(&Pc { disk: Some(Place { name: "C".into(), free: 0 }), ..good_pc() }, "disk").unwrap();
+        assert_eq!(shown(&full).get("repair"), None, "what to delete is the person's choice");
+        for (fix, admin) in [(WSL_OLD_FIX, true), (WSL_MISSING_FIX, true), (PLATFORM_FIX, true), (ENGINE_FIX, false), (STACK_FIX, false)] {
+            let line = Line { id: "x".into(), ok: false, text: String::new(), fix: fix.into() };
+            assert_eq!(repair_of(&line).unwrap().1, admin, "{fix}");
+            assert!(!admin || fix.contains("administrator"), "{fix}");
+        }
+    }
+
+    #[test]
+    fn a_repair_is_a_job_of_one_line_and_no_check() {
+        let id = start_repair("clock".into(), |which| Ok(format!("{which} set")));
+        let mut answer = Value::Null;
+        for _ in 0..200 {
+            answer = sandbox_check_result(&json!({"id": id}));
+            if answer["done"] == true {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(answer["lines"], json!([{"id": "clock", "ok": true, "text": "clock set", "fix": ""}]));
+        assert!(!recent().contains(&id));
+        assert!(repair("format C").unwrap_err().text.contains("no repair"));
+    }
+
+    #[test]
+    fn only_networks_nothing_can_use_are_cleared() {
+        let networks = r#"[
+            {"name":"podman","labels":{}},
+            {"name":"ducky-check-1a2b","labels":{}},
+            {"name":"shop_default","labels":{"com.docker.compose.project":"shop"}},
+            {"name":"old_default","labels":{"com.docker.compose.project":"old"}},
+            {"name":"mine","labels":{}}
+        ]"#;
+        let containers = r#"[{"Names":["ducky-shop-web"],"State":"exited","Networks":[],"Labels":{"com.docker.compose.project":"shop"}}]"#;
+        assert_eq!(stale_networks(networks, containers), ["ducky-check-1a2b", "old_default"]);
+        assert!(stale_networks(networks, "not json").is_empty(), "an unread list proves nothing unused");
+    }
+
+    #[test]
+    fn a_proxy_is_shown_without_its_login() {
+        for (given, want) in [("http://kim:secret@proxy.corp:8080/", "proxy.corp:8080"), ("proxy.corp", "proxy.corp:80"), ("http=a:1;https=b:2", "b:2"), ("socks5://10.0.0.1", "10.0.0.1:1080")] {
+            assert_eq!(proxy_address(given).as_deref(), Some(want), "{given}");
+        }
+        assert_eq!(proxy_address(""), None);
+    }
+
+    #[test]
+    fn the_other_sides_date_is_read() {
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:10 GMT"), Some(10));
+        assert_eq!(http_date("Thu, 24 Dec 2026 12:00:00 GMT"), Some(1_798_113_600));
+        assert_eq!(http_date("yesterday"), None);
+    }
+
+    #[test]
+    fn an_image_that_cannot_come_says_which_trouble_it_was() {
+        assert_eq!(no_image("", "alpine exited 1".into()), Failed::new("alpine exited 1", IMAGE_FIX));
+        let limited = no_image("toomanyrequests: You have reached your pull rate limit", String::new());
+        assert!(limited.text.contains("limits downloads") && limited.fix != IMAGE_FIX, "{limited:?}");
     }
 
     /// The contract other lanes build on: line, panel and count shapes.

@@ -29,6 +29,10 @@ pub const NO_LETTER: &str = "No drive letter is free";
 /// The letter a sandbox had last time, in its own folder.
 const SAVED: &str = ".drive-letter";
 const WAIT: Duration = Duration::from_secs(60);
+/// Idle sandboxes never hold the last letters of the PC: this many stay free always, alone or
+/// not, so another Ducky gets one even though this one is quiet (a second Ducky that never got a
+/// letter records none, so it can't be counted: the reserve can't depend on seeing it). S1.18b.
+const RESERVE_FOR_OTHERS: usize = 2;
 
 /// One recorded mapping.
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +243,7 @@ impl Drives {
         let mut rechecked = false;
         loop {
             if let Some(letter) = self.take(&mut state, path, saved, shared)? {
+                self.yield_idle(&mut state);
                 self.save(&state);
                 return Ok(Lease { letter: Some(letter), path: path.to_path_buf(), drives: Some(Arc::clone(self)) });
             }
@@ -333,8 +338,34 @@ impl Drives {
                 }
             }
         }
+        self.yield_idle(&mut state);
         drop(state);
         self.freed.notify_all();
+    }
+
+    /// Idle sandboxes give letters back, the one idle the longest first, until
+    /// [`RESERVE_FOR_OTHERS`] of the pool are free. A running sandbox (a user) and a shared
+    /// tools/build folder always keep theirs. The reserve holds whether or not another Ducky is
+    /// seen; with a tiny pool it shrinks so one sandbox can still keep a letter (the tests).
+    fn yield_idle(&self, state: &mut State) {
+        let reserve = RESERVE_FOR_OTHERS.min(self.letters.len().saturating_sub(1));
+        loop {
+            let used = state.dos.used();
+            if self.letters.iter().filter(|letter| !used.contains(letter)).count() >= reserve {
+                break;
+            }
+            let Some(at) = state
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.users == 0 && !slot.shared)
+                .min_by_key(|(_, slot)| slot.idle_since)
+                .map(|(at, _)| at)
+            else {
+                break; // nothing idle to give back: every letter is busy or shared
+            };
+            self.unmap_slot(state, at);
+        }
     }
 
     /// `path`'s sandbox is going away: its letter is unmapped now when idle, else when its
@@ -753,7 +784,8 @@ mod tests {
 
     #[test]
     fn a_cleared_sandbox_gives_its_idle_letter_back_at_once() {
-        let (drives, pc, ledger) = recorded_setup("ST", |_| false, &[], &[]);
+        // Four letters: with S and T taken two stay free, so the reserve takes none back.
+        let (drives, pc, ledger) = recorded_setup("STUV", |_| false, &[], &[]);
         drop(drives.lease(&sbx("a"), None, false).unwrap());
         let tools = drives.lease(&own_root().join("tools"), None, true).unwrap();
         assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")), "idle: it stays mapped");
@@ -801,8 +833,8 @@ mod tests {
 
     #[test]
     fn a_letter_another_process_took_in_between_is_skipped() {
-        // A and B both see H free; A maps H, B's `subst H:` fails, B leases I.
-        let (drives, pc) = setup("HIJ", "", 10);
+        // A and B both see H free; A maps H, B's `subst H:` fails, B leases I (J and K stay free).
+        let (drives, pc) = setup("HIJK", "", 10);
         pc.lock().unwrap().race.insert('H', sbx("theirs"));
         assert_eq!(drives.lease(&sbx("b"), None, false).unwrap().letter(), Some('I'));
         let maps = pc.lock().unwrap().maps.clone();
@@ -958,6 +990,47 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_sandbox_yields_its_letter_to_another_live_ducky_but_a_busy_one_keeps_it() {
+        // Another Ducky runs on this PC (it records a letter of its own, off our pool), so this
+        // one leaves letters free for it: an idle sandbox hands its letter back, a running one
+        // keeps it. One Ducky holding every letter for idle sandboxes was the S1.18b bug.
+        let other = row('Z', sbx("other"), LIVE);
+        let (drives, pc, _ledger) = recorded_setup("ST", |pid| pid == LIVE, &[], std::slice::from_ref(&other));
+        let busy = drives.lease(&sbx("a"), None, false).unwrap(); // S: stays running
+        let idle = drives.lease(&sbx("b"), None, false).unwrap(); // T
+        drop(idle); // T goes idle: with another Ducky present, its letter is handed back
+        let maps = pc.lock().unwrap().maps.clone();
+        assert_eq!(maps.get(&busy.letter().unwrap()), Some(&sbx("a")), "a running sandbox keeps its letter");
+        assert!(!maps.values().any(|path| path == &sbx("b")), "the idle sandbox's letter was handed back");
+        drop(busy);
+    }
+
+    #[test]
+    fn a_ducky_that_starts_later_finds_letters_beside_a_quiet_one() {
+        let letters = "EFGHIJKLMNOPQRSTUVWXYZ";
+        let (first, pc, ledger) = recorded_setup(letters, |_| true, &[], &[]);
+        let running = first.lease(&sbx("running"), None, false).unwrap();
+        for n in 0..30 {
+            drop(first.lease(&sbx(&format!("idle-{n}")), None, false).unwrap());
+        }
+        assert_eq!(pc.lock().unwrap().maps.len(), letters.len() - RESERVE_FOR_OTHERS);
+        // The first one does nothing from here on.
+        let record = Record { ledger: Box::new(ledger.clone()), pid: LIVE, alive: |_| true };
+        let second = Drives::recorded(Box::new(Fake(Arc::clone(&pc))), letters.chars().collect(), Duration::from_millis(10), Some(record));
+        let held: Vec<Lease> = (0..RESERVE_FOR_OTHERS).map(|n| second.lease(&test_sbx(1, &n.to_string()), None, false).unwrap()).collect();
+        assert_eq!(held.len(), RESERVE_FOR_OTHERS);
+        assert_eq!(pc.lock().unwrap().maps.get(&running.letter().unwrap()), Some(&sbx("running")), "a running program keeps its letter");
+    }
+
+    #[test]
+    fn an_idle_letter_stays_mapped_when_this_ducky_is_alone() {
+        // No other live Ducky: idle letters stay mapped so the next run reuses the build cache.
+        let (drives, pc, _ledger) = recorded_setup("ST", |_| false, &[], &[]);
+        drop(drives.lease(&sbx("a"), None, false).unwrap());
+        assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")), "idle mapping stays when alone");
+    }
+
+    #[test]
     fn a_letter_a_live_ducky_took_over_is_not_unmapped_with_the_gone_ones_row() {
         // The gone process mapped T to the shared tools folder; a live one uses that same T now.
         let tools = own_root().join("tools");
@@ -989,8 +1062,8 @@ mod tests {
 
     #[test]
     fn a_normal_exit_unmaps_every_letter_and_clears_the_record() {
-        let (drives, pc, ledger) = recorded_setup("ST", |_| false, &[], &[]);
-        // Released and idle: it stays mapped for the sandbox's next run.
+        let (drives, pc, ledger) = recorded_setup("STUV", |_| false, &[], &[]);
+        // Released and idle, with two letters free: it stays mapped for the sandbox's next run.
         drop(drives.lease(&sbx("a"), None, false).unwrap());
         assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")));
         // Still held when the backend stops.

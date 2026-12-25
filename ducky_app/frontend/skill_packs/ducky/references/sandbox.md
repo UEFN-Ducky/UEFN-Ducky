@@ -27,6 +27,7 @@ Use it for ALL scratch work: never the project, never the OS temp folder.
 - The shared Rust build folder is only used by a sandbox that holds a worktree. Never run code you
   don't trust in such a sandbox: use `sandbox_run(image=…)`, or clone it in another chat.
 - Stacks, networks, Kubernetes: `skill_read_subskill("ducky", "sandbox_projects")`. Memory and CPU: `"sandbox_limits"`.
+  From a Docker command to Ducky's way: `"sandbox_from_docker"`.
 
 ## How your sandbox is walled
 
@@ -75,6 +76,7 @@ engine. Run in an image with `sandbox_run(command, image="<image>")` and build o
 ## Tools
 
 - `sandbox_setup(runtime)`: node, python (3.12 via uv), uv, git. Portable, pinned, checked; once per PC.
+  `dotnet` on Windows first shows the person Microsoft's terms on a card; nobody else can agree to them.
 - `sandbox_clone(repo, ref)`: a public repo into `work`. `sandbox_fetch(url, sha256)`: one file into `downloads`.
 - `sandbox_worktree(repo_path, commit, copy=[...], copy_from=...)`: a clean checkout of one of
   the person's projects at a commit (no other chat's uncommitted files), plus listed ignored files.

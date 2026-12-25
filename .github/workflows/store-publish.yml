@@ -155,8 +155,8 @@ jobs:
           cache: npm
           cache-dependency-path: ducky_app/frontend/ui_web/web/package-lock.json
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { workspaces: native_launcher }
+      # No Rust cache in any job that builds what ships: build_exes.py compiles in its own folders,
+      # which no test cache fills, and keeps finished programs there, which must come from this run.
       - name: System packages
         run: |
           sudo apt-get update
@@ -497,9 +497,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      # Saved even when the tests fail: a red run still leaves the next build warm.
+      # Saved even when the tests fail: a red run still leaves the next build warm. The key is named
+      # as in windows-tests.yml; that workflow's RUST_TOOLCHAIN variable keeps the two apart, since
+      # this job builds without LTO and could not use the other's crates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { workspaces: native_launcher, cache-on-failure: true }
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: windows-tests, save-if: "${{ github.ref == 'refs/heads/main' }}" }
 
       - name: Python venv and panel packages
         shell: bash

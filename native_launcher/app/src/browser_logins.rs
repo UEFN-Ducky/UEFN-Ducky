@@ -10,8 +10,9 @@ use webview2_com::ClearBrowsingDataCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::Interface;
 
+use super::ask::Ask;
 use super::environment::profile_dir;
-use super::{guard, lock, profiles, session, with};
+use super::{google, guard, lock, profiles, session, with};
 
 const SIGN_OUT: &str = "Sign out of every website in the Browser on this PC?";
 /// The same for a profile the person added.
@@ -83,17 +84,43 @@ fn clear_kinds(kind: &str) -> Option<(COREWEBVIEW2_BROWSING_DATA_KINDS, &'static
 /// page at all, its folders are wiped. Signing out of every site asks the person first: any agent
 /// or plugin can call this.
 pub(super) fn clear_browsing_data(call_id: &str, kind: &str, profile: &str) -> Option<Value> {
+    if clear_kinds(kind).is_none() || !signs_out(kind) {
+        return clear(call_id, kind, profile);
+    }
+    if lock::locked() {
+        return Some(json!({"ok": false, "error": STILL_LOCKED, "kinds": kind}));
+    }
+    let plain = if profile.is_empty() { SIGN_OUT } else { SIGN_OUT_ADDED };
+    let what = if kind == "all" { "Cookies, logins, history and the cache are deleted." } else { "Cookies are deleted." };
+    let fields = json!({"title": plain, "lines": [what], "ok": "Clear and sign out", "danger": true});
+    let (id, kind, profile) = (call_id.to_string(), kind.to_string(), profile.to_string());
+    let account = with(|p| p.account.clone());
+    guard::ask(Ask { kind: "confirm", pane: String::new(), fields, plain: plain.into() }, move |yes| {
+        if let Some(answer) = refused(yes, account.as_deref(), &kind).or_else(|| clear(&id, &kind, &profile)) {
+            super::super::answer(&id, Ok(answer));
+        }
+    });
+    None
+}
+
+/// Why the person's answer clears nothing: a no, or what came while it was asked. `account`: whose
+/// logins the question was about.
+fn refused(yes: bool, account: Option<&str>, kind: &str) -> Option<Value> {
+    let why = if !yes || with(|p| p.account.as_deref() != account) {
+        "cancelled"
+    } else if lock::locked() {
+        STILL_LOCKED
+    } else {
+        return None;
+    };
+    Some(json!({"ok": false, "error": why, "kinds": kind}))
+}
+
+/// Clear it now. None: answered when WebView2 has.
+fn clear(call_id: &str, kind: &str, profile: &str) -> Option<Value> {
     let Some((kinds, names)) = clear_kinds(kind) else {
         return Some(json!({"ok": false, "error": format!("unknown kinds: '{kind}'")}));
     };
-    if signs_out(kind) {
-        if lock::locked() {
-            return Some(json!({"ok": false, "error": STILL_LOCKED, "kinds": kind}));
-        }
-        if !guard::confirmed(if profile.is_empty() { SIGN_OUT } else { SIGN_OUT_ADDED }) {
-            return Some(json!({"ok": false, "error": "cancelled", "kinds": kind}));
-        }
-    }
     let pages = with(|p| p.list.iter().map(|x| (x.ready, x.private, x.profile.clone(), x.webview.clone())).collect::<Vec<_>>());
     let wv = match through(pages, profile) {
         Through::Page(wv) => Some(wv),
@@ -112,6 +139,7 @@ pub(super) fn clear_browsing_data(call_id: &str, kind: &str, profile: &str) -> O
                     if signs_out(&k) {
                         session::forget(&whose);
                         session::changed(); // a note under way could still bring them back
+                        google::forget(&whose);
                     }
                     json!({"ok": true, "via": "webview2", "kinds": k})
                 }
@@ -145,6 +173,7 @@ fn wipe_profile(dir: &Path, profile: &str, kind: &str, names: &[&str]) -> Value 
     let out = wipe(&profiles::folder(&dir.join("EBWebView"), profile), kind, names);
     if signs_out(kind) {
         session::forget_in(dir, profile);
+        google::forget_in(dir, profile);
     }
     out
 }
@@ -223,6 +252,17 @@ mod tests {
     fn only_signing_out_asks_first() {
         assert!(signs_out("cookies") && signs_out("all"));
         assert!(!signs_out("cache") && !signs_out("history"));
+    }
+
+    #[test]
+    fn only_a_yes_of_the_same_account_signs_out() {
+        with(|p| p.account = None);
+        assert_eq!(refused(false, None, "cookies"), Some(json!({"ok": false, "error": "cancelled", "kinds": "cookies"})));
+        assert_eq!(refused(true, None, "cookies"), None);
+        with(|p| p.account = Some("a_2".into()));
+        assert_eq!(refused(true, Some("a_1"), "all").unwrap()["error"], json!("cancelled"), "someone else signed in");
+        with(|p| p.account = None);
+        assert_eq!(refused(true, Some("a_1"), "all").unwrap()["error"], json!("cancelled"));
     }
 
     #[test]

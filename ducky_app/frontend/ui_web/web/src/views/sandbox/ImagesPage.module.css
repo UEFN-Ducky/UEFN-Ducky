@@ -58,6 +58,15 @@
   overflow-wrap: anywhere;
 }
 
+/* A long name takes a second line, never the edge of the page. */
+.name button {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
+}
+
 .table .inUse {
   color: var(--green);
 }

@@ -65,8 +65,13 @@ import {
   makeInspectApi,
   NO_ROW_CHAT,
   withMeters,
+  withoutRows,
   toActivityJob,
 } from "./SandboxView";
+import {
+  NO_CHAT_FOR_BUILD, NO_STACK_CONTAINERS, containersApi, filesApi, imagesApi, makeBuildsApi, makeGpuApi, networkApi, placeApi, stackLogs, stacksApi, systemApi,
+} from "./sandbox/sandboxApi";
+import { ImagesShell } from "./sandbox/shellPages";
 import { totalsText } from "./sandbox/StatsPane";
 import ClustersPage, { NO_KUBE_CHAT, panelKubeApi } from "./sandbox/KubernetesPane";
 import { EMPTY_ROW_STATE } from "./sandbox/pageContract";
@@ -244,6 +249,53 @@ it("clears selected sandboxes without removing named data", async () => {
   expect(asked.message).toContain("212 MB");
   expect(asked.message).toContain("Keeps 1 named volume: pgdata");
   expect(api.sandbox_action).not.toHaveBeenCalled();
+});
+
+const clearBoth = async () => {
+  render(<SandboxView />);
+  fireEvent.click(await screen.findByLabelText("Select Chat padding and bullets"));
+  fireEvent.click(screen.getByLabelText("Select Empty chat"));
+  // The list asked after the clear never answers: what changes on screen comes from the clear itself.
+  api.sandbox_rows.mockReturnValue(new Promise(() => {}));
+  fireEvent.click(screen.getByRole("button", { name: /Clear 2/ }));
+};
+const C1_ROWS = ROWS.filter((r) => r.conv_id === "c1").map((r) => r.id);
+
+it("cleared_rows_go_at_once", async () => {
+  api.sandbox_delete.mockImplementation((async (conv: string) => ({ ok: true, gone: conv === "c1" ? C1_ROWS : ["sb-2"] })) as never);
+  await clearBoth();
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Chat padding and bullets" })).toBeNull());
+  expect(screen.queryByRole("region", { name: "Empty chat" })).toBeNull();
+  // Listed once at the start and once right after the clear.
+  await waitFor(() => expect(api.sandbox_rows).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("toolbar", { name: "Selected sandboxes" })).toBeNull();
+  api.sandbox_delete.mockImplementation(async () => ({ ok: true }));
+});
+
+it("a_failed_clear_keeps_its_rows", async () => {
+  api.sandbox_delete.mockImplementation((async (conv: string) =>
+    conv === "c1" ? { ok: true, gone: C1_ROWS } : { ok: false, code: "busy", error: "A command is still running." }) as never);
+  await clearBoth();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Clear failed (1 of 2): Empty chat: A command is still running.");
+  expect(screen.queryByRole("region", { name: "Chat padding and bullets" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Empty chat" })).toBeTruthy();
+  // It stays ticked, and Retry asks for it alone.
+  expect((screen.getByLabelText("Select Empty chat") as HTMLInputElement).checked).toBe(true);
+  api.sandbox_delete.mockClear();
+  fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(api.sandbox_delete.mock.calls).toEqual([["c2"]]));
+  api.sandbox_delete.mockImplementation(async () => ({ ok: true }));
+});
+
+it("a project or network row goes with its last container, and stays while one is left", () => {
+  const rows = fromWire(SHOP);
+  const some = withoutRows(rows, ["ctr-web", "ctr-db"]);
+  expect(some.some((r) => r.id === "stack:c1/shop")).toBe(true);
+  const all = withoutRows(rows, ["ctr-web", "ctr-api", "ctr-db"]);
+  expect(all.some((r) => r.id === "stack:c1/shop" || r.id === "shop_default")).toBe(false);
+  // The shared network still has the other chat's container.
+  expect((all.find((r) => r.id === "ducky-net-team") as { members?: { id: string }[] } | undefined)?.members?.map((m) => m.id)).toEqual(["ctr-other"]);
 });
 
 it("shows a failed call with Retry", async () => {
@@ -464,7 +516,8 @@ it("uses theme variables only, with visible focus, so dark and light themes both
 
 // ── view-link: pages, adapters and the transport ──
 
-const PAGE_TITLES = ["Run image", "Images", "Projects", "Networks", "Clusters", "Use and limits", "Builds", "Volumes", "Storage"];
+const PAGE_TITLES = ["Run image", "Images", "Projects", "Networks", "Clusters", "Use and limits", "Builds", "Volumes", "Storage", "Models",
+  "Templates", "Usage", "All logs", "Developer tools", "Settings"];
 
 it("the logs adapter maps next to cursor", async () => {
   api.sandbox_logs.mockResolvedValueOnce({ ok: true, generation: 7, items: [{ at: 5, stream: "stdout", text: "a" }], next_cursor: "c2" });
@@ -490,11 +543,12 @@ it("enters each page from a stopped project without a page failing", async () =>
     fireEvent.click(within(strip).getByRole("tab", { name: title }));
     const panel = screen.getByRole("tabpanel", { name: title });
     await waitFor(() => expect(panel.textContent).not.toMatch(new RegExp(`^Loading ${title}`)), { timeout: 4000 });
+    await act(async () => {});
     expect(panel.textContent).not.toMatch(/stopped: |didn't load/);
   }
   fireEvent.click(within(strip).getByRole("tab", { name: "Sandboxes" }));
   expect(screen.getByText("web")).toBeTruthy();
-}, 30000);
+}, 60000);
 
 it("at 200% zoom and narrow the page strip stays and arrows move between pages", async () => {
   const { container } = render(<SandboxView widthPx={450} />);
@@ -514,8 +568,9 @@ it("at 200% zoom and narrow the page strip stays and arrows move between pages",
   expect(document.activeElement).toBe(runImage);
   expect(runImage.getAttribute("aria-selected")).toBe("true");
   fireEvent.keyDown(runImage, { key: "End" });
-  expect(screen.getByRole("tab", { name: "Storage" }).getAttribute("aria-selected")).toBe("true");
-  fireEvent.keyDown(screen.getByRole("tab", { name: "Storage" }), { key: "Home" });
+  const last = screen.getByRole("tab", { name: PAGE_TITLES[PAGE_TITLES.length - 1] });
+  expect(last.getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(last, { key: "Home" });
   expect(screen.getByText("ducky-ui-dev")).toBeTruthy();
 });
 
@@ -536,6 +591,20 @@ it("names chats and users of an image, and offers no Start on an engine that run
   // The header's search narrows the images too.
   fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "postgres" } });
   expect(screen.queryByText("shop-api:dev")).toBeNull();
+});
+
+it("a VM still being set up is told by the engine bar as a note, a real refusal as an error", async () => {
+  api.sandbox_overview.mockResolvedValue({ ...SANDBOX_FIXTURES.success.overview, vm: { state: "stopped" } } as never);
+  api.sandbox_vm_start
+    .mockResolvedValueOnce({ ok: false, code: "setting_up", error: "Setting up the sandbox VM. Try again shortly." } as never)
+    .mockResolvedValueOnce({ ok: false, code: "unsupported", error: "This PC needs WSL." } as never);
+  render(<SandboxView widthPx={1200} />);
+  const bar = await screen.findByRole("region", { name: "Sandbox engine" });
+  fireEvent.click(within(bar).getByRole("button", { name: "Start" }));
+  expect((await within(bar).findByText("Setting up the sandbox VM. Try again shortly.")).getAttribute("role")).toBe("status");
+  expect(within(bar).queryByRole("alert")).toBeNull();
+  fireEvent.click(await within(bar).findByRole("button", { name: "Start" }));
+  expect((await within(bar).findByRole("alert")).textContent).toBe("This PC needs WSL.");
 });
 
 it("the engine bar starts and stops the VM and opens the budgets with the saved idle minutes", async () => {
@@ -606,6 +675,72 @@ it("the transport maps page rows and commands to the backend", async () => {
   expect(open).toHaveBeenCalledWith("stack-1", "logs");
   // A command this Ducky doesn't serve yet is refused with a fix, never sent elsewhere.
   await expect(transport.run("stacks", "delete-volumes", ["stack-1"], signal)).rejects.toThrow(/can't do "delete volumes" yet/);
+});
+
+it("a build carries the chat whose folder it reads; without one nothing is sent", async () => {
+  const start = vi.fn(async (): Promise<Reply> => ({ ok: true, build: {} }));
+  serve({ sandbox_build_start: start });
+  const request = { context: ".", dockerfile: "Dockerfile", tag: "app:dev", cache: "normal" as const };
+  await makeBuildsApi(() => "c1").start(request, new AbortController().signal);
+  expect(start.mock.calls).toEqual([[request, "c1"]]);
+  expect(await makeBuildsApi(() => "").start(request, new AbortController().signal)).toMatchObject({ ok: false, error: NO_CHAT_FOR_BUILD });
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it("a log's From and Until go to the backend; a plain look sends neither", async () => {
+  api.sandbox_logs.mockClear();
+  await panelFetchLogs({ rowId: "svc-web", offset: -1 });
+  await panelFetchLogs({ rowId: "svc-web", next: "c2", from: "42m" });
+  await panelFetchLogs({ rowId: "svc-web", until: "2026-12-24T11:02:00.000Z" });
+  expect(api.sandbox_logs.mock.calls).toEqual([
+    ["svc-web", "", 500], ["svc-web", "c2", 500, "42m", ""], ["svc-web", "", 500, "", "2026-12-24T11:02:00.000Z"],
+  ]);
+});
+
+it("the GPU card is handed its project's name, and a drop over a container's files is held", async () => {
+  expect(makeGpuApi("c1", "Demo").project).toBe("Demo");
+  const target = vi.fn(async () => undefined);
+  serve({ set_import_drop_target: target });
+  const write = makeInspectApi("c1").write!;
+  write.holdDrop!(true);
+  write.holdDrop!(false);
+  expect(target.mock.calls).toEqual([[":chat-attach:"], [""]]);
+});
+
+it("project rows carry the engine's own words: paused, exit code, age, networks and volumes", () => {
+  const wire = (id: string, service: string, state: string, detail: Record<string, unknown>) =>
+    ({ id, kind: "service", name: `shop-${service}-1`, conv_id: "c1", state, stale: false, detail: JSON.stringify({ project: "shop", service, ...detail }) }) as unknown as SandboxRow;
+  const both = [
+    wire("w", "web", "paused", { created: 1_700_000_300, networks: ["shop_default"], volumes: ["shop_cache"] }),
+    wire("d", "db", "paused", { created: 1_700_000_100, networks: ["shop_default"], volumes: ["shop_db"] }),
+  ];
+  const [paused] = rowsForPage("stacks", fromWire(both)) as ProjectRow[];
+  expect(paused).toMatchObject({ engineState: "paused", createdAt: 1_700_000_100_000, networks: ["shop_default"], volumes: ["shop_cache", "shop_db"] });
+  // One of them ended: the project is not paused, and the exit code stands on that one.
+  const [mixed] = rowsForPage("stacks", fromWire([both[0], wire("d", "db", "exited", { exit_code: 1 })])) as ProjectRow[];
+  expect(mixed.engineState).toBeUndefined();
+  expect(mixed.exitCode).toBeUndefined();
+  expect(mixed.services?.map((s) => s.exitCode)).toEqual([undefined, 1]);
+});
+
+it("an image row carries its names, platform and layers; a half-known layer list is left out", () => {
+  const image = (detail: Record<string, unknown>) => ({ ...fixtureRow({ id: "i", kind: "image", name: "api:1" }), detail: JSON.stringify(detail) }) as SandboxRow;
+  const layers = [{ digest: "sha256:a", size_mb: 80 }];
+  expect(rowsForPage("images", [image({ names: ["api:1", "api:dev"], platform: "linux/arm64", layers })])[0]).toMatchObject({ names: ["api:1", "api:dev"], platform: "linux/arm64", layers });
+  expect((rowsForPage("images", [image({ layers: [...layers, { digest: "sha256:b" }] })])[0] as { layers?: unknown }).layers).toBeUndefined();
+});
+
+it("Run on an image opens Run image with it filled in", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, next_cursor: null, items: [...ROWS, fixtureRow({ id: "img-1", kind: "image", name: "node:22", conv_id: "c1" })] });
+  const detail = { id: "sha256:1", name: "node:22", tags: ["node:22"], digest: "", size: 1, platform: "linux/amd64", foreign: false, created: 0, command: [], entrypoint: [], ports: [], env: [], labels: [], user: "", folder: "", layers: [], used_by: [], own: false };
+  serve({ sandbox_image_detail: vi.fn(async () => ({ ok: true, image: detail })) });
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("tab", { name: "Images" }));
+  fireEvent.click(await screen.findByRole("button", { name: "node:22" }, { timeout: 4000 }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Run/ }, { timeout: 4000 }));
+  expect(await screen.findByDisplayValue("node:22", {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.getByRole("tabpanel", { name: "Run image" })).toBeTruthy();
 });
 
 // ── Hand-off: the chat with Run image's create, the project with Compare ──
@@ -779,36 +914,15 @@ it("no chat shows the pick-a-chat state and calls nothing", async () => {
   expect(api.sandbox_compose_services).not.toHaveBeenCalled();
 });
 
-// ── OS14: the sandbox OS picker ──
+// ── OS14: the sandbox OS picker (its own cases are in sandbox/OsPicker.test.tsx) ──
 
-const openApp = () => render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
-
-it("the OS picker lists this PC and the Linux choices", async () => {
-  openApp();
-  const select = (await screen.findByLabelText("Operating system")) as HTMLSelectElement;
+it("the pane shows the OS picker for the row's chat", async () => {
+  render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
+  expect(await screen.findByLabelText("Operating system")).toBeTruthy();
   expect(api.sandbox_os_get).toHaveBeenCalledWith("c1");
-  expect([...select.options].map((o) => o.textContent)).toEqual(["This PC (Windows)", "Ubuntu 24.04", "Debian 12", "Fedora 41", "Alpine 3.21"]);
-  expect(select.value).toBe("");
-  expect(screen.getByText(/Linux runs in Ducky's Linux VM/)).toBeTruthy();
-  expect(screen.queryByText(/isn't set up on this PC yet/)).toBeNull();
-});
-
-it("changing the OS sends the chat", async () => {
-  openApp();
-  const select = (await screen.findByLabelText("Operating system")) as HTMLSelectElement;
-  fireEvent.change(select, { target: { value: "ubuntu" } });
+  fireEvent.click(screen.getByRole("radio", { name: "Ubuntu 24.04" }));
   // Positional (os, chat_id): the panel binds them as {os: "ubuntu", chat_id: "c1"}.
   await waitFor(() => expect(api.sandbox_os_set).toHaveBeenCalledWith("ubuntu", "c1"));
-  await waitFor(() => expect(api.sandbox_os_get).toHaveBeenCalledTimes(2));
-});
-
-it("a refusal restores the saved OS", async () => {
-  api.sandbox_os_set.mockResolvedValueOnce({ ok: false, code: "busy", error: "A command is still running." });
-  openApp();
-  const select = (await screen.findByLabelText("Operating system")) as HTMLSelectElement;
-  fireEvent.change(select, { target: { value: "debian" } });
-  expect(await screen.findByText("A command is still running.")).toBeTruthy();
-  expect(select.value).toBe("");
 });
 
 it("no chat shows no picker", async () => {
@@ -827,28 +941,7 @@ const NO_OS = "Choosing a Linux OS for a sandbox is not in this version of Ducky
 const NO_STACKS = "Compose stacks are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
 const NO_KUBE = "Kubernetes files are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
 const NO_CLUSTER = "A Kubernetes cluster is not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
-const SAVED_OS = "Choosing a Linux OS for a sandbox is not in this version of Ducky, and this sandbox was set to one earlier. Nothing ran. Switch it back to this PC: sandbox_os with os=\"pc\", or the Sandbox tab.";
 const LEFT_OUT = { os: NO_OS, stacks: NO_STACKS, kube: NO_KUBE, cluster: NO_CLUSTER };
-
-it("a Linux OS left out: no picker for a sandbox on this PC", async () => {
-  api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, choices: [], note: NO_OS, not_in_this_version: LEFT_OUT });
-  openApp();
-  await waitFor(() => expect(api.sandbox_os_get).toHaveBeenCalledWith("c1"));
-  await act(async () => {});
-  expect(screen.queryByLabelText("Operating system")).toBeNull();
-  expect(screen.queryByText(/Linux runs in Ducky's Linux VM/)).toBeNull();
-  expect(screen.queryByRole("button", { name: "Switch back to this PC" })).toBeNull();
-});
-
-it("a sandbox set to Linux earlier shows the sentence and goes back to this PC", async () => {
-  api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, os: "ubuntu", choices: [], note: SAVED_OS, not_in_this_version: LEFT_OUT });
-  api.sandbox_os_set.mockResolvedValue({ ok: true, os: "" });
-  openApp();
-  expect(await screen.findByText(SAVED_OS)).toBeTruthy();
-  expect(screen.queryByLabelText("Operating system")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Switch back to this PC" }));
-  await waitFor(() => expect(api.sandbox_os_set).toHaveBeenCalledWith("", "c1"));
-});
 
 it("stacks and clusters left out: their pages show the sentence and offer no control", async () => {
   api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, choices: [], note: NO_OS, not_in_this_version: LEFT_OUT });
@@ -866,10 +959,19 @@ it("stacks and clusters left out: their pages show the sentence and offer no con
   expect(api.sandbox_compose_apply).not.toHaveBeenCalled();
 });
 
+it("the Clusters page says it is loading while it asks what this Ducky has", async () => {
+  api.sandbox_os_get.mockReturnValue(new Promise(() => undefined));
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("tab", { name: "Clusters" }));
+  const clusters = screen.getByRole("tabpanel", { name: "Clusters" });
+  await waitFor(() => expect(within(clusters).getByRole("status").textContent).toBe("Loading…"), { timeout: 4000 });
+});
+
 // ── The rows as `sandbox_rows` sends them: one `service` row per container, its project in `detail` ──
 
 const wire = (id: string, name: string, state: SandboxRow["state"], detail: Record<string, unknown>, conv_id = "c1"): SandboxRow =>
-  ({ ...fixtureRow({ id, kind: "service", name, conv_id, state, ports: undefined, image: undefined }), detail: JSON.stringify(detail) }) as SandboxRow;
+  ({ ...fixtureRow({ id, kind: "service", name, conv_id, state, project: undefined, ports: undefined, image: undefined }), detail: JSON.stringify(detail) }) as SandboxRow;
 const SHOP = [
   wire("ctr-web", "shop-web-1", "running", {
     project: "shop", service: "web", image: "node:22", ports: [8080], networks: ["shop_default"], health: "healthy",
@@ -898,12 +1000,13 @@ it("wire rows become one project over its containers, and networks list who is o
   // Podman's default bridge is no network row; a shared one lists both chats' containers.
   expect(rows.filter((r) => r.kind === "network").map((r) => r.name).sort()).toEqual(["ducky-net-team", "shop_default"]);
   const [team] = rowsForPage("networks", rows).filter((n) => n.id === "ducky-net-team") as NetworkRow[];
-  expect(team).toMatchObject({ kind: "shared", sandboxes: ["c1", "c2"], participants: [{ project: "shop", joined: true }, { project: "blog", joined: true }] });
+  expect(team).toMatchObject({ kind: "shared", sandboxes: ["Chat sandbox", "Chat sandbox"], participants: [{ project: "shop", joined: true }, { project: "blog", joined: true }] });
   expect(team.services.map((s) => `${s.project}/${s.name}`)).toEqual(["shop/api", "blog/web"]);
   // Aliases and container ports per member; depends_on becomes the dependency list (a service of the same project).
   const [own] = rowsForPage("networks", rows).filter((n) => n.id === "shop_default") as NetworkRow[];
   expect(own.services.map((s) => [s.name, s.aliases, s.containerPort, s.hostPort, s.dependsOn])).toEqual([
-    ["web", ["shop-web-1"], 80, 8080, ["ctr-api"]], ["api", ["shop-api-1"], 3000, null, ["ctr-db"]], ["db", [], null, null, []],
+    // Its engine name is an alias to Podman only: it says nothing the service's name doesn't.
+    ["web", [], 80, 8080, ["ctr-api"]], ["api", [], 3000, null, ["ctr-db"]], ["db", [], null, null, []],
   ]);
   // The projects page: the stack with its containers' images and ports, and the lone container.
   const projects = rowsForPage("stacks", rows) as ProjectRow[];
@@ -913,6 +1016,17 @@ it("wire rows become one project over its containers, and networks list who is o
   // Any unhealthy container makes the project unhealthy.
   expect(projects.find((p) => p.id === shop.id)?.health).toBe("unhealthy");
   expect(projects.find((p) => p.id === "ctr-solo")).toMatchObject({ kind: "image", image: "redis:7", endpoints: ["localhost:6379"] });
+});
+
+it("a container Ducky stopped for its memory says why, on its own row and its project's", () => {
+  const why = "shop used 0.6 GB, over its memory budget of 0.5 GB, so its newest container (shop-db-1) was stopped.";
+  const rows = rowsForPage("stacks", fromWire([
+    wire("ctr-web", "shop-web-1", "running", { project: "shop", service: "web", stopped_why: null }),
+    wire("ctr-db", "shop-db-1", "stopped", { project: "shop", service: "db", stopped_why: why }),
+    wire("ctr-solo", "redis-1", "stopped", { stopped_why: why }),
+    wire("ctr-up", "redis-2", "running", { stopped_why: why }),
+  ])) as ProjectRow[];
+  expect(rows.map((r) => [r.id, r.error])).toEqual(expect.arrayContaining([["stack:c1/shop", why], ["ctr-solo", why], ["ctr-up", undefined]]));
 });
 
 it("a project's health rolls up: unhealthy, then starting, then healthy", () => {
@@ -949,6 +1063,280 @@ it("stacks offered: the Projects page lists the project and opens it to its cont
   const services = within(row).getByRole("list", { name: "shop services" });
   expect(within(services).getAllByRole("listitem").map((li) => li.querySelector("span")?.textContent)).toEqual(["web", "api", "db"]);
   expect(services.textContent).toContain("postgres:16");
+});
+
+// ── The detail cards: each under its row kind, its calls bound to the row or its chat ──
+
+/** Serves panel methods the default mock leaves out, until the test ends. */
+const extra: string[] = [];
+const serve = (methods: Record<string, (...args: never[]) => unknown>) => {
+  for (const [name, fn] of Object.entries(methods)) {
+    (api as unknown as Record<string, unknown>)[name] = fn;
+    extra.push(name);
+  }
+};
+afterEach(() => {
+  for (const name of extra.splice(0)) delete (api as unknown as Record<string, unknown>)[name];
+});
+const openRow = (row_id: string, widthPx = 1200) => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [ROWS[0], ...SHOP], next_cursor: null });
+  render(<SandboxView widthPx={widthPx} route={{ tab: "sandboxes", view: "rows", row_id }} />);
+};
+
+it("a running service's Details shows Ports with 'Open on this PC', also at 360 px", async () => {
+  const port = { port: 3000, pc_port: null, how: null, listening: true, name: null, asked: false, lan: null };
+  const open_port = vi.fn(async (action: string) => ({ ok: true, service: "api", running: true, ports: [action === "open" ? { ...port, pc_port: 61000, how: "tab" } : port] }));
+  serve({ sandbox_open_port: open_port });
+  openRow("ctr-api", 360);
+  const card = await screen.findByRole("region", { name: "Ports" }, { timeout: 4000 });
+  fireEvent.click(await within(card).findByRole("button", { name: "Open on this PC" }));
+  expect(await within(card).findByText("127.0.0.1:61000")).toBeTruthy();
+  expect(open_port.mock.calls).toEqual([["list", "ctr-api"], ["open", "ctr-api", 3000]]);
+  // What the whole chat is allowed isn't repeated on each container.
+  expect(screen.queryByLabelText("GPU access")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Revisions" })).toBeNull();
+});
+
+it("a call the connection dropped is a refusal the card shows, not a crash", async () => {
+  // What a phone's panel API answers then (usePanelApi).
+  serve({ sandbox_open_port: vi.fn(async () => undefined) });
+  openRow("ctr-api");
+  const card = await screen.findByRole("region", { name: "Ports" }, { timeout: 4000 });
+  expect((await within(card).findByRole("alert")).textContent).toContain("Ducky did not answer.");
+  expect(screen.queryByText(/Ports stopped/)).toBeNull();
+});
+
+it("a project's Details shows its own revisions, reading past other projects' pages", async () => {
+  const rev = (id: string, row_project: string, chat_id = "c1") => ({
+    id, chat_id, project: row_project, row_project, generation: 1, newest: true, at: 1_797_000_000, summary: `applied ${id}`, state: "healthy", services: ["web"], images: {}, fields: {},
+  });
+  const revisions = vi.fn(async (cursor: string) =>
+    cursor ? { ok: true, generation: 7, items: [rev("mine", "shop"), rev("other-chat", "shop", "c2")], next_cursor: null } : { ok: true, generation: 7, items: [rev("blog", "blog")], next_cursor: "p2" });
+  serve({ sandbox_revisions: revisions });
+  openRow("stack:c1/shop");
+  const card = await screen.findByRole("region", { name: "Revisions" }, { timeout: 4000 });
+  expect(await within(card).findByText("applied mine")).toBeTruthy();
+  expect(card.textContent).not.toMatch(/applied (blog|other-chat)/);
+  expect(revisions.mock.calls.map((c) => c[0])).toEqual(["", "p2"]);
+});
+
+it("a sandbox's Details shows its synced folders, GPU and devices for its chat; one this Ducky lacks stays away", async () => {
+  const sync = vi.fn(async () => ({ ok: true, folders: [] }));
+  const gpu = vi.fn(async () => ({ ok: true, project: "Demo", allowed: false, state: "ready", gpu: "RTX", driver: "1", memory_mb: 8192 }));
+  serve({ sandbox_sync: sync, sandbox_gpu: gpu }); // no sandbox_devices
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Details for Chat padding and bullets" }));
+  expect(await screen.findByRole("region", { name: "Synced folders" }, { timeout: 4000 })).toBeTruthy();
+  expect(await screen.findByLabelText("GPU access", {}, { timeout: 4000 })).toBeTruthy();
+  expect(sync).toHaveBeenCalledWith("list", "", "c1");
+  expect(gpu).toHaveBeenCalledWith("look", "c1");
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Devices" })).toBeNull());
+  cleanup();
+  forgetSandboxSelection();
+  const devices = vi.fn(async () => ({ ok: true, devices: [{ id: "fuse", use_for: "mounting", means: "It can mount.", allowed: true }] }));
+  serve({ sandbox_devices: devices });
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Details for Chat padding and bullets" }));
+  expect(await screen.findByText("device: fuse", {}, { timeout: 4000 })).toBeTruthy();
+  expect(devices).toHaveBeenCalledWith("list", "", "c1");
+});
+
+// ── Models, Settings and what opens from it ──
+
+const SETTINGS = {
+  sandbox_memory_budget_gb: 0, sandbox_cpu_budget: 0, sandbox_cluster_memory_gb: 0, sandbox_cluster_cpu_budget: 0, sandbox_apps_memory_gb: 0, sandbox_apps_cpu_budget: 0,
+  sandbox_idle_stop_minutes: 10, sandbox_project_budgets: {}, sandbox_cleanup_days: 0, sandbox_cleanup_gb: 0, sandbox_autostart: [], sandbox_notices: {},
+  sandbox_data_dir: "D:/Ducky", sandbox_vm_disk_gb: 0, sandbox_slow_vm: false, sandbox_proxy: {}, sandbox_certs: [], sandbox_mirrors: {},
+  sandbox_home_ports: false, sandbox_own_kubectl: false, sandbox_engine_door: false,
+};
+const settingsReply = (over = {}) => ({ ok: true, generation: 41, settings: { ...SETTINGS, ...over }, automatic: {}, projects_use: {} });
+const openPage = async (title: string) => {
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("tab", { name: title }));
+  return screen.getByRole("tabpanel", { name: title });
+};
+
+it("Settings, Data location, Change… opens the dialog with the present folder, and the page reads again after it", async () => {
+  const get = vi.fn(async () => settingsReply());
+  serve({
+    sandbox_settings_get: get,
+    sandbox_place: vi.fn(async () => ({ ok: true, folder: "D:/Ducky", missing: null, parts: { vm: 22e9, sandboxes: 8e9, backups: 1e9 }, job: null, old: null })),
+  });
+  const page = await openPage("Settings");
+  const change = await within(page).findByRole("button", { name: "Change location" }, { timeout: 4000 });
+  change.focus();
+  fireEvent.click(change);
+  const dialog = await screen.findByRole("dialog", { name: "Data location" }, { timeout: 4000 });
+  expect(await within(dialog).findByText("D:/Ducky")).toBeTruthy();
+  expect(get).toHaveBeenCalledTimes(1);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("cleanup, project move and the person's distros open from Settings; Escape closes and focus goes back", async () => {
+  api.sandbox_overview.mockResolvedValue({ ...SANDBOX_FIXTURES.success.overview, os: "windows" } as never);
+  serve({
+    sandbox_settings_get: vi.fn(async () => settingsReply()),
+    sandbox_own_distro: vi.fn(async () => ({ ok: true, distros: [] })),
+    sandbox_project_move: vi.fn(async () => ({ ok: true, projects: [], chats: [] })),
+  });
+  const page = await openPage("Settings");
+  for (const [button, title] of [["Your WSL distros…", "Your WSL distros"], ["Cleanup and start…", "Cleanup and start"]]) {
+    const opener = await within(page).findByRole("button", { name: button }, { timeout: 4000 });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole("dialog", { name: title }, { timeout: 4000 });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  }
+  fireEvent.click(within(page).getByRole("button", { name: "Export or import a project…" }));
+  expect(await screen.findByRole("dialog", {}, { timeout: 4000 })).toBeTruthy();
+});
+
+it("a way in from outside is asked about first; a No saves nothing", async () => {
+  const set = vi.fn(async () => settingsReply({ sandbox_home_ports: true }));
+  serve({ sandbox_settings_get: vi.fn(async () => settingsReply()), sandbox_settings_set: set });
+  const page = await openPage("Settings");
+  confirm.mockResolvedValueOnce(false);
+  const change = await within(page).findByRole("button", { name: "Change ports on the home network" }, { timeout: 4000 });
+  fireEvent.click(change);
+  await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+  await act(async () => {});
+  expect(set).not.toHaveBeenCalled();
+  fireEvent.click(within(page).getByRole("button", { name: "Change ports on the home network" }));
+  await waitFor(() => expect(set).toHaveBeenCalledWith({ sandbox_home_ports: true }, 41));
+});
+
+it("the Models page lists the models and offers the projects to link", async () => {
+  const models = vi.fn(async () => ({ ok: true, models: [], address: "http://127.0.0.1:7788/v1", key: "dk-12345", budget_mb: 8192, links: [] }));
+  serve({ sandbox_models: models });
+  const page = await openPage("Models");
+  expect(await within(page).findByText("http://127.0.0.1:7788/v1", {}, { timeout: 4000 })).toBeTruthy();
+  expect(models).toHaveBeenCalledWith("list");
+});
+
+it("Migrate calls sandbox_vm_migrate; the slow VM notice is asked for on Linux only", async () => {
+  const migrate = vi.fn(async () => ({ ok: true }));
+  const slow = vi.fn(async () => ({ ok: true, needed: true, on: false, slow: false, virtualization_fix: "Turn it on in the BIOS.", qemu_fix: "" }));
+  serve({ sandbox_vm_migrate: migrate, sandbox_slow_vm: slow });
+  const vm = { state: "running", running: [], upgrade: { state: "waiting", from_version: "5.4", to_version: "5.6" } };
+  api.sandbox_overview.mockResolvedValue({ ...SANDBOX_FIXTURES.success.overview, os: "windows", vm } as never);
+  render(<SandboxView widthPx={1200} />);
+  const bar = await screen.findByRole("region", { name: "Sandbox engine" }, { timeout: 4000 });
+  fireEvent.click(await within(bar).findByRole("button", { name: "Migrate…" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Migrate" }));
+  await waitFor(() => expect(migrate).toHaveBeenCalledTimes(1));
+  expect(slow).not.toHaveBeenCalled();
+  cleanup();
+  api.sandbox_overview.mockResolvedValue({ ...SANDBOX_FIXTURES.success.overview, os: "linux", vm: null } as never);
+  render(<SandboxView widthPx={1200} />);
+  expect(await screen.findByRole("region", { name: "Slow VM" }, { timeout: 4000 })).toBeTruthy();
+  expect(slow).toHaveBeenCalledWith(null);
+});
+
+// ── The page switch in groups, the row's menu, quick search and the allowed images ──
+
+it("More lists its pages in five groups, and a page asks for nothing before it opens", async () => {
+  const usage = vi.fn(async () => ({ ok: false, code: "disconnected", error: "The meter is off." }));
+  const templates = vi.fn(async () => ({ ok: true, templates: [], default: null }));
+  serve({ sandbox_usage: usage, sandbox_templates: templates });
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+  const strip = screen.getByRole("tablist", { name: "Sandbox pages" });
+  for (const group of ["Apps", "Images and builds", "Data", "Network", "System"]) expect(within(strip).getByText(group)).toBeTruthy();
+  expect(within(strip).getAllByRole("tab")).toHaveLength(PAGE_TITLES.length + 1);
+  expect(usage).not.toHaveBeenCalled();
+  expect(templates).not.toHaveBeenCalled();
+  fireEvent.click(within(strip).getByRole("tab", { name: "Usage" }));
+  await waitFor(() => expect(usage).toHaveBeenCalled(), { timeout: 4000 });
+  expect(templates).not.toHaveBeenCalled();
+});
+
+const menuOf = async (name: string) => {
+  fireEvent.click(await screen.findByRole("button", { name: `More actions for ${name}` }));
+  return screen.getByRole("menu", { name: `Actions for ${name}` });
+};
+
+it("a container's rare actions are under More: Pause runs, Kill asks first, a stack's service can't be renamed", async () => {
+  const state = vi.fn(async () => ({ ok: true }));
+  serve({ sandbox_container_state: state });
+  openRow("ctr-solo");
+  fireEvent.click(within(await menuOf("redis-1")).getByRole("menuitem", { name: "Pause redis-1" }));
+  await waitFor(() => expect(state).toHaveBeenCalledWith("ctr-solo", "pause"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Stop redis-1" })).toHaveProperty("disabled", false));
+  confirm.mockResolvedValueOnce(false);
+  fireEvent.click(within(await menuOf("redis-1")).getByRole("menuitem", { name: "Kill redis-1" }));
+  await act(async () => {});
+  expect(state).toHaveBeenCalledTimes(1);
+  const service = await menuOf("api");
+  expect(within(service).queryByRole("menuitem", { name: /Rename|Edit settings/ })).toBeNull();
+  expect(within(service).getByRole("menuitem", { name: "Save api as an image…" })).toBeTruthy();
+});
+
+it("Rename keeps its dialog open with the reason, and closes when it worked", async () => {
+  const rename = vi.fn(async (_row: string, name: string) => (name === "taken" ? { ok: false, code: "busy", error: "The name taken is in use." } : { ok: true }));
+  serve({ sandbox_container_rename: rename });
+  openRow("ctr-solo");
+  fireEvent.click(within(await menuOf("redis-1")).getByRole("menuitem", { name: "Rename redis-1…" }));
+  const dialog = await screen.findByRole("dialog", { name: "Rename redis-1" }, { timeout: 4000 });
+  const field = within(dialog).getByLabelText("New name") as HTMLInputElement;
+  expect(field.value).toBe("redis-1");
+  fireEvent.change(field, { target: { value: "taken" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Rename" }));
+  expect(await within(dialog).findByText("The name taken is in use.")).toBeTruthy();
+  fireEvent.change(field, { target: { value: "cache" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Rename" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(rename.mock.calls).toEqual([["ctr-solo", "taken"], ["ctr-solo", "cache"]]);
+});
+
+it("quick search finds a container and shows its details, from another page too", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [ROWS[0], ...SHOP], next_cursor: null });
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("redis-1");
+  fireEvent.click(screen.getByRole("tab", { name: "Volumes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Search everything in the Sandbox tab" }, { timeout: 4000 }));
+  fireEvent.change(await screen.findByRole("combobox"), { target: { value: "redis" } });
+  fireEvent.click(await screen.findByRole("option", { name: /redis-1/ }));
+  expect(await screen.findByRole("region", { name: "Details for redis-1" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "Sandboxes" }).getAttribute("aria-selected")).toBe("true");
+});
+
+it("the allowed images stand on the Images page, for the picked project", async () => {
+  const allowed = vi.fn(async () => ({ ok: true, images: [], refused: [] }));
+  serve({ sandbox_allowed_images: allowed });
+  await openPage("Images");
+  await waitFor(() => expect(allowed).toHaveBeenCalledWith("list", "", "c1"), { timeout: 4000 });
+  fireEvent.change(screen.getByRole("combobox", { name: /^Project/ }), { target: { value: "c2" } });
+  await waitFor(() => expect(allowed).toHaveBeenCalledWith("list", "", "c2"));
+});
+
+it("a run the project's list refuses is reported with its image; any other refusal isn't", async () => {
+  const notAllowed = vi.fn();
+  const runImage = makeRunImageApi({ chatId: () => "c1", generation: () => 7, reload: vi.fn(), notAllowed });
+  api.sandbox_container_create.mockResolvedValueOnce({ ok: false, code: "busy", error: "The name api is taken." });
+  await runImage.sandbox_container_create(SPEC, 7);
+  expect(notAllowed).not.toHaveBeenCalled();
+  // As `signatures.rs` says it.
+  api.sandbox_container_create.mockResolvedValueOnce({ ok: false, code: "forbidden",
+    error: "nginx:1.27 is not on this project's list of allowed images. The person can allow it in the Sandbox tab, under Allowed images." });
+  await runImage.sandbox_container_create(SPEC, 7);
+  expect(notAllowed.mock.calls).toEqual([["nginx:1.27"]]);
+});
+
+it("the refused image stands above the list and is allowed with one press, for the chat it was refused in", async () => {
+  const allowed = vi.fn(async () => ({ ok: true, images: [], refused: [] }));
+  serve({ sandbox_allowed_images: allowed });
+  const onAsked = vi.fn();
+  const page = { id: "images" as const, rows: [], load: "ready" as const, rowState: EMPTY_ROW_STATE, onSelect: () => {}, commands: [], runCommand: async () => {}, narrow: false, captureFocus: () => () => {} };
+  render(<ImagesShell {...page} allowed={{ chats: [{ id: "c1", title: "One" }, { id: "c2", title: "Two" }], chatId: "c1", asked: { image: "nginx:1.27", chat: "c2" }, onAsked }} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Allow nginx:1.27" }));
+  await waitFor(() => expect(onAsked).toHaveBeenCalledTimes(1));
+  expect(allowed).toHaveBeenCalledWith("add", "nginx:1.27", "c2");
 });
 
 // ── A row exactly as `rows::rows_with` sends it: no `updated`, `budget` or `meter`; `stale` is its list's age ──
@@ -1115,6 +1503,29 @@ it("compare sends the row's project", async () => {
   expect(api.sandbox_change_compare).toHaveBeenLastCalledWith("shop-b", "db");
 });
 
+it("adapters_send_arguments_in_contract_order", async () => {
+  const cases: [string, () => Promise<unknown>, unknown[]][] = [
+    ["sandbox_place", () => placeApi.move("D:/Ducky"), ["move", "D:/Ducky"]],
+    ["sandbox_devices", () => systemApi.devices("allow", "fuse", "c1"), ["allow", "fuse", "c1"]],
+    ["sandbox_container_edit", () => containersApi.edit("ctr-web", { ports: [] }, 7), ["ctr-web", { ports: [] }, 7]],
+    ["sandbox_file_write", () => filesApi.write("ctr-web", "/a.txt", "hi", "seen-1"), ["ctr-web", "/a.txt", "hi", "seen-1"]],
+    ["sandbox_init_project", () => stacksApi.init("write", "c1", { kind: "node" }), ["write", "c1", { kind: "node" }]],
+    ["sandbox_stack_scale", () => stacksApi.scale("shop", "web", 3, "c1"), ["shop", "web", 3, "c1"]],
+    ["sandbox_signature_rules", () => imagesApi.signatureRules("add", "nginx", "me", "c1"), ["add", "nginx", "me", "c1"]],
+    ["sandbox_connections", () => networkApi.connections("c1", "next"), ["c1", "next"]],
+  ];
+  const panel = api as unknown as Record<string, unknown>;
+  for (const [name, call, args] of cases) {
+    const fn = vi.fn(async () => ({ ok: true }));
+    panel[name] = fn;
+    expect(await call()).toEqual({ ok: true });
+    expect(fn.mock.calls).toEqual([args]);
+    delete panel[name];
+    // A Ducky without the method answers `unsupported`; the card hides itself.
+    expect(await call()).toMatchObject({ ok: false, code: "unsupported" });
+  }
+});
+
 // ── R5: figures the tab showed wrong ──
 
 it("Use and limits: each row gets its meter from sandbox_metrics, so nothing reads CPU — · —", () => {
@@ -1184,6 +1595,196 @@ it("rows read by the names their chat gave them, under the chat's title, with th
 it("Activity: a tab job the backend lists shows its action, times and outcome", () => {
   const job = toActivityJob({ id: "tab-sandbox_action-stop-stack:c1/shop-7", row_id: "stack:c1/shop", action: "stop", state: "done", started: 100, ended: 130 } as never);
   expect(job).toMatchObject({ kind: "stop", label: "stop", phase: "finished", outcome: "ok", startedAt: 100_000, endedAt: 130_000 });
+});
+
+// ── What the tab got wrong with a real engine's rows ──
+
+it("a project's Logs ask its service's own container, never the project's row", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [ROWS[0], ...SHOP], next_cursor: null });
+  api.sandbox_logs.mockResolvedValue({ ok: true, generation: 7, items: [{ at: 5, stream: "stdout", text: "GET /cart" }], next_cursor: null });
+  render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "stack:c1/shop", pane: "logs" }} />);
+  expect(await screen.findByText(/GET \/cart/, {}, { timeout: 4000 })).toBeTruthy();
+  expect([...new Set((api.sandbox_logs.mock.calls as unknown[][]).map((c) => c[0]))]).toEqual(["ctr-web"]);
+});
+
+it("copies of a service are told apart by their container, and a project without containers says so", async () => {
+  const copy = (n: number) => ({ ...fixtureRow({ id: `ctr-${n}`, kind: "container", name: "web", conv_id: "c1" }), container: `ducky-1a2b3c4d-shop-web-${n}` });
+  const logs = stackLogs([copy(1), copy(2)]);
+  expect(logs.names).toEqual(["shop-web-1", "shop-web-2"]);
+  await logs.fetchLogs({ rowId: "stack:c1/shop", service: "shop-web-2", offset: -1 });
+  expect(api.sandbox_logs).toHaveBeenLastCalledWith("ctr-2", "", 500);
+  expect(await stackLogs([]).fetchLogs({ rowId: "stack:c1/shop", offset: -1 })).toEqual({ ok: false, error: NO_STACK_CONTAINERS });
+  expect(api.sandbox_logs).toHaveBeenCalledTimes(1);
+});
+
+it("the picked service goes along with a stack's or pod's own row, for its lines and for the saved file", async () => {
+  // As `panel_logs_within` answers for one container of the group.
+  api.sandbox_logs.mockResolvedValue({ ok: true, generation: 7, items: [{ at: 5, stream: "stdout", text: "ready" }], next_cursor: "9f.s5.1" });
+  expect(await panelFetchLogs({ rowId: "stack:c1/shop", service: "db", offset: -1 })).toMatchObject({ ok: true, next: "9f.s5.1" });
+  await panelFetchLogs({ rowId: "pod:c1/web", service: "app", next: "9f.s5.1" });
+  // No service picked: the whole group. A container has none to name.
+  await panelFetchLogs({ rowId: "stack:c1/shop", offset: -1 });
+  await panelFetchLogs({ rowId: "ctr-web", service: "web", offset: -1 });
+  expect((api.sandbox_logs.mock.calls as unknown[][]).slice(-4).map((c) => [c[0], c[1]])).toEqual([
+    ["stack:c1/shop/db", ""], ["pod:c1/web/app", "9f.s5.1"], ["stack:c1/shop", ""], ["ctr-web", ""],
+  ]);
+
+  const save = vi.fn(async (): Promise<Reply> => ({ ok: true, job: { id: "save-1", state: "done", path: "C:/logs/shop-db.log", lines: 2, bytes: 20 } }));
+  const served = api as unknown as Record<string, unknown>;
+  served.sandbox_log_save = save;
+  try {
+    const { panelSaveLog } = await import("./sandbox/LogsPane");
+    expect(await panelSaveLog({ rowId: "stack:c1/shop", service: "db", times: false }, new AbortController().signal)).toMatchObject({ ok: true, lines: 2 });
+    expect(save).toHaveBeenCalledWith("stack:c1/shop/db", { times: false });
+  } finally {
+    delete served.sandbox_log_save;
+  }
+});
+
+it("a container's Summary reads the backend's own answer; one it can't read says why", async () => {
+  // As `sandbox_inspect` answers: the fields themselves, with no `ok` around them.
+  const facts = { digest: "sha256:feed", health: "none", has_shell: true, mounts: [{ host: "work/web", guest: "/app", read_only: true }] };
+  const inspect = vi.fn(async (): Promise<Reply> => ({ ...facts, image: "localhost/ducky-1a2b3c4d/shop-web:1", state: "running", running: true }));
+  serve({ sandbox_inspect: inspect });
+  const signal = new AbortController().signal;
+  expect(await makeInspectApi("c1").summary("ctr-web", signal)).toEqual({ ...facts, image: "shop-web:1" });
+  expect(inspect.mock.calls).toEqual([["ctr-web"]]);
+  inspect.mockResolvedValue({ unavailable: "the container is stopped" });
+  await expect(makeInspectApi("c1").summary("ctr-web", signal)).rejects.toThrow("This can't be read now: the container is stopped.");
+});
+
+it("going from page to page never draws one page with another's rows", async () => {
+  const image = fixtureRow({ id: "img-1", kind: "image", name: "node:22", conv_id: "c1" });
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [ROWS[0], ...SHOP, image], next_cursor: null });
+  render(<SandboxView widthPx={1200} />);
+  const tab = async (name: string) => {
+    fireEvent.click(await screen.findByRole("tab", { name }));
+    return screen.getByRole("tabpanel", { name });
+  };
+  // Both pages' code is loaded once, so the next visit draws at once.
+  await waitFor(async () => expect((await tab("Networks")).textContent).toContain("shop_default"), { timeout: 4000 });
+  await waitFor(async () => expect((await tab("Projects")).textContent).toContain("shop (3 containers)"), { timeout: 4000 });
+  await tab("Images");
+  expect(await screen.findByText("node:22", {}, { timeout: 4000 })).toBeTruthy();
+  api.sandbox_rows.mockReturnValue(new Promise(() => {}));
+  for (const name of ["Networks", "Projects"]) {
+    const panel = await tab(name);
+    await act(async () => {});
+    expect(panel.textContent).not.toMatch(/stopped: |is not iterable/);
+    expect(panel.textContent).not.toContain("img-1");
+    expect(within(panel).queryByText("node:22")).toBeNull();
+    await tab("Images");
+  }
+});
+
+it("an image is one row, by the name a person gave it, however often the engine lists it", () => {
+  const names = ["localhost/ducky-image-7f3a:latest", "localhost/ducky-1a2b3c4d/plain:1"];
+  const rows = fromWire([
+    ...names.map((name) => ({ ...fixtureRow({ id: "img", kind: "image", name, conv_id: "c1" }), detail: JSON.stringify({ names }) }) as SandboxRow).reverse(),
+    wire("ctr", "web", "running", { image: names[1] }),
+  ]);
+  expect(rowsForPage("images", rows)).toEqual([expect.objectContaining({ id: "img", name: names[1], in_use_by: ["web"] })]);
+});
+
+it("a chat's cluster has a plain name, and a meter at 0 is no measurement", () => {
+  const own = "ducky-realcalls-00-3ad8b4ba";
+  const rows = fromWire([{ ...fixtureRow({ id: "k1", kind: "cluster", name: own, conv_id: "c1" }), meter: undefined }]);
+  expect(rows[0].name).toBe("cluster");
+  const now = (memory_mb: number) => ({ rows: [{ name: own, sandbox: "c1", cpu_percent: 0, memory_mb }] });
+  expect(withMeters(rows, now(0))[0].meter).toBeUndefined();
+  expect(withMeters(rows, now(900))[0].meter?.memory_mb).toBe(900);
+});
+
+it("a container's Details show neither the chat's operating system nor the chat's walls", async () => {
+  const rules = vi.fn(async () => ({ ok: true }));
+  serve({ sandbox_rules: rules });
+  openRow("ctr-web");
+  expect(await screen.findByRole("region", { name: "Details for web" })).toBeTruthy();
+  await act(async () => {});
+  expect(screen.queryByLabelText("Operating system")).toBeNull();
+  expect(rules).not.toHaveBeenCalled();
+});
+
+it("a service in the list says its state in words", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [ROWS[0], ...SHOP.slice(0, 3)], next_cursor: null });
+  render(<SandboxView widthPx={1200} />);
+  const line = async (name: string) => (await screen.findByText(name)).closest("li")!;
+  expect((await line("web")).textContent).toContain("running · :8080");
+  expect((await line("db")).textContent).toContain("stopped");
+  expect((await line("db")).querySelector(".sandbox-tab__dot")?.getAttribute("aria-hidden")).toBe("true");
+});
+
+it("a use against its cap names both units", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, next_cursor: null, items: [
+    ROWS[0], fixtureRow({ id: "small", kind: "container", name: "small", conv_id: "c1", ports: [], meter: meter(10), limits: { memory_mb: 256, cpus: 1, enforced_by: "os" } }),
+  ] });
+  render(<SandboxView widthPx={1200} />);
+  expect(await screen.findByText("CPU 1% · 10 MB of 256 MB")).toBeTruthy();
+});
+
+it("More pages by keyboard: opening goes to its pages, Escape and a pick go back to the button", async () => {
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  const more = screen.getByRole("button", { name: "More pages" });
+  more.focus();
+  fireEvent.click(more);
+  const first = screen.getByRole("tab", { name: "Run image" });
+  expect(document.activeElement).toBe(first);
+  // The list itself is no stop of its own.
+  expect((first.parentElement as HTMLElement).tabIndex).toBe(-1);
+  fireEvent.keyDown(first, { key: "Escape" });
+  expect(more.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(more);
+  fireEvent.click(more);
+  fireEvent.click(screen.getByRole("tab", { name: "Networks" }));
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Networks, more pages" }));
+});
+
+it("one failure stands once on a page, in words with a next step", async () => {
+  const down = vi.fn(async () => Promise.reject(new TypeError("Failed to fetch")));
+  api.sandbox_rows.mockImplementation(down as never);
+  serve({ sandbox_volumes: down });
+  render(<SandboxView widthPx={1200} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("Ducky did not answer. Check the connection to your PC, then try again.");
+  fireEvent.click(screen.getByRole("tab", { name: "Volumes" }));
+  await waitFor(() => expect(screen.getByRole("tabpanel", { name: "Volumes" }).textContent).toContain("Ducky did not answer."), { timeout: 4000 });
+  expect(screen.getAllByText(/Ducky did not answer\./)).toHaveLength(1);
+  expect(document.body.textContent).not.toContain("Failed to fetch");
+});
+
+it("a container that is gone is named in words, never by its 64 letters", async () => {
+  const id = "adeeb8a654c2".padEnd(64, "0");
+  render(<SandboxView route={{ tab: "sandboxes", view: "rows", row_id: id }} />);
+  const missing = await screen.findByRole("region", { name: "Missing item" });
+  expect(missing.textContent).toContain("The container you had open is no longer listed.");
+  expect(document.body.textContent).not.toContain(id);
+});
+
+it("Usage names a row as the list does, and offers no Stop on one that ended", async () => {
+  const use = { kind: "container", sandbox: "c1", budget: "containers", cpu_percent: 1, memory_mb: 10, peak_mb: 10, pids: 1, series: [], marks: [] };
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, next_cursor: null, items: [
+    ROWS[0], wire("ctr-new", "ducky-1a2b3c4d-renamed-1", "running", { given: "renamed" }), wire("ctr-run", "ducky-1a2b3c4d-run-2", "stopped", {}),
+  ] });
+  serve({ sandbox_usage: vi.fn(async () => ({
+    ok: true, generation: 7, range: "10m", at_ms: 1_797_000_000_000, containers: true, total: { cpu_percent: 2, memory_mb: 20, pids: 2 }, budgets: [], series: [],
+    rows: [{ ...use, name: "ducky-1a2b3c4d-renamed-1" }, { ...use, name: "ducky-1a2b3c4d-run-2" }],
+  })) });
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("tab", { name: "Usage" }));
+  expect(await screen.findByRole("button", { name: "Stop renamed" }, { timeout: 4000 })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Stop run-2" })).toBeNull();
+  expect(screen.getByText("ended")).toBeTruthy();
+});
+
+it("at 360 px the page switch, the engine bar and the tables stay inside the tab", () => {
+  // No layout in jsdom: the rules that keep them inside are read from the files.
+  const css = (name: string) => readFileSync(`src/views/sandbox/${name}.module.css`, "utf8");
+  const single = '[data-layout="single"]';
+  expect(sandboxCss).toContain(`.sandbox-tab${single} .sandbox-tab__more-pages > .sandbox-tab__page-tab`);
+  expect(css("EngineBar")).toContain(`:global(.sandbox-tab${single}) .bar`);
+  expect(css("UsagePage")).toContain(`:global(.sandbox-tab${single}) .table td[data-label]::before`);
+  expect(css("VolumesPage")).toContain(`:global(.sandbox-tab${single}) .toolbar`);
+  expect(css("ImagesPage")).toMatch(/\.name button \{[^}]*white-space: normal/);
 });
 
 it("a project Start from the Projects page follows its job and lists again when it ends", async () => {

@@ -3,10 +3,12 @@
 // suggested recovery, and local diagnostics behind a redacted preview.
 //
 // The pane talks only to `ActivityApi`; the app maps it onto the backend methods
-// sandbox_jobs, sandbox_job_cancel, sandbox_timeline and sandbox_diagnostic_preview.
+// sandbox_jobs, sandbox_job_cancel, sandbox_timeline, sandbox_diagnostic_preview,
+// sandbox_diagnostics_save and sandbox_notices.
 // Jobs are keyed by id: reopening or reconnecting shows each job once, and a
 // retry carries the failed job's id so the backend can refuse a second launch.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { setVisibleInterval } from "../../utils/visibleInterval";
 import styles from "./ActivityPane.module.css";
 
 export type JobPhase = "queued" | "active" | "finished";
@@ -99,6 +101,72 @@ export interface ActivityApi {
   checkPc(signal: AbortSignal): Promise<PcCheck>;
   /** Last-healthy comparison (backend sandbox/changes.rs); absent until the app wires it. */
   recovery?: RecoveryApi;
+  /** What the person was told, and what they are told about (sandbox/notices.rs); absent until the app wires it. */
+  notices?: NoticesApi;
+  /** The parts of the diagnostics file. */
+  diagnosticParts?(signal: AbortSignal): Promise<DiagnosticPart[]>;
+  /** Asks where and writes the ticked parts there; `saved` is false when the person closed the dialog. */
+  saveDiagnostics?(parts: readonly string[], signal: AbortSignal): Promise<{ saved: boolean; path?: string; bytes?: number }>;
+}
+
+export interface DiagnosticPart {
+  id: string;
+  label: string;
+  file: string;
+  bytes: number;
+}
+
+export interface SandboxNotice {
+  id: number;
+  /** The row it is about ('' = none). */
+  row: string;
+  kind: string;
+  text: string;
+  error: boolean;
+  /** How often its cause happened. */
+  count: number;
+  at_ms: number;
+  /** The job to open ('' = none). */
+  job: string;
+}
+
+export interface NoticeSwitch {
+  id: string;
+  label: string;
+  on: boolean;
+}
+
+export interface NoticesReply {
+  notices: SandboxNotice[];
+  switches: NoticeSwitch[];
+}
+
+export interface NoticesApi {
+  list(signal: AbortSignal): Promise<NoticesReply>;
+  set(id: string, on: boolean): Promise<NoticesReply>;
+  clear(): Promise<NoticesReply>;
+  /** The Sandbox tab is in front (or no longer): nothing is announced over it. */
+  front(on: boolean): Promise<unknown>;
+}
+
+const FRONT_EVERY_MS = 5000;
+
+/** Tells the backend the Sandbox tab is in front while the calling component is on screen and the window is
+ * visible. It forgets by itself after 15 s, so a window that closed never silences anything. */
+export function useNoticesFront(notices: Pick<NoticesApi, "front"> | undefined): void {
+  useEffect(() => {
+    if (!notices) return;
+    const say = (on: boolean) => void notices.front(on).catch(() => undefined);
+    if (!document.hidden) say(true);
+    const stop = setVisibleInterval(() => say(true), FRONT_EVERY_MS);
+    const onHide = () => document.hidden && say(false);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onHide);
+      say(false);
+    };
+  }, [notices]);
 }
 
 // Mirrors changes.rs JSON: compare / propose / apply / undo / verdict.
@@ -332,6 +400,7 @@ export function clock(ms: number): string {
 // ---------------------------------------------------------------------------
 
 type Action = "cancel" | "retry";
+const NOTICES_EVERY_MS = 10_000;
 
 export default function ActivityPane({
   api,
@@ -508,8 +577,89 @@ export default function ActivityPane({
 
       {selected && <FailureDetail key={selected.id} api={api} job={selected} now={now} onOpenLink={onOpenLink} />}
 
+      {api.notices && <Notices api={api.notices} now={t} hasJob={(id) => jobs.has(id)} onOpenJob={setSelectedId} />}
       <Diagnostics api={api} copy={copy} />
     </section>
+  );
+}
+
+/** What the person was told while they were elsewhere, and a switch per kind. */
+function Notices({ api, now, hasJob, onOpenJob }: { api: NoticesApi; now: number; hasJob(id: string): boolean; onOpenJob(id: string): void }) {
+  const [reply, setReply] = useState<NoticesReply>();
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    const ac = new AbortController();
+    const ask = () =>
+      void api.list(ac.signal).then(
+        (r) => !ac.signal.aborted && setReply(r),
+        () => undefined, // the jobs strip says already when Ducky doesn't answer
+      );
+    ask();
+    const stop = setVisibleInterval(ask, NOTICES_EVERY_MS);
+    return () => {
+      ac.abort();
+      stop();
+    };
+  }, [api]);
+
+  const change = async (key: string, call: () => Promise<NoticesReply>) => {
+    setBusy(key);
+    setError(undefined);
+    try {
+      setReply(await call());
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  if (!reply) return null;
+  return (
+    <div className={styles.diagnostics}>
+      <div className={styles.header}>
+        <h4 className={styles.title}>Notices</h4>
+        {reply.notices.length > 0 && (
+          <button type="button" disabled={!!busy} onClick={() => void change("clear", () => api.clear())}>
+            Clear
+          </button>
+        )}
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {reply.notices.length === 0 ? (
+        <p className={styles.muted}>Nothing to tell. A long job's end or a crash shows up here.</p>
+      ) : (
+        <ul className={styles.checks} aria-label="Notices">
+          {reply.notices.map((n) => (
+            <li key={n.id} data-ok={!n.error}>
+              {n.job && hasJob(n.job) ? (
+                <button type="button" className={styles.link} onClick={() => onOpenJob(n.job)}>
+                  {redact(n.text).text}
+                </button>
+              ) : (
+                redact(n.text).text
+              )}
+              <span className={styles.muted}>
+                {n.count > 1 ? ` · ${n.count} times` : ""} · {formatElapsed(now - n.at_ms)} ago
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <details>
+        <summary>What to tell me about</summary>
+        <fieldset className={styles.filters} aria-label="Notice kinds">
+          {reply.switches.map((s) => (
+            <label key={s.id}>
+              <input type="checkbox" checked={s.on} disabled={!!busy} onChange={() => void change(s.id, () => api.set(s.id, !s.on))} /> {s.label}
+            </label>
+          ))}
+        </fieldset>
+        <p className={styles.muted}>Failures and crashes are always told. Jobs count once they take over 30 seconds.</p>
+      </details>
+    </div>
   );
 }
 
@@ -933,13 +1083,14 @@ function HealthyComparison({
 function Diagnostics({ api, copy }: { api: ActivityApi; copy: (t: string) => Promise<void> }) {
   const [preview, setPreview] = useState<{ text: string; count: number; data: DiagnosticPreview }>();
   const [check, setCheck] = useState<PcCheck>();
-  const [busy, setBusy] = useState<"check" | "preview" | "copy" | null>(null);
+  const [parts, setParts] = useState<{ list: DiagnosticPart[]; off: ReadonlySet<string> }>();
+  const [busy, setBusy] = useState<"check" | "preview" | "copy" | "parts" | "save" | null>(null);
   const [status, setStatus] = useState<string>();
   const acRef = useRef<AbortController | null>(null);
 
   useEffect(() => () => acRef.current?.abort(), []);
 
-  const run = async <T,>(kind: "check" | "preview", fn: (s: AbortSignal) => Promise<T>, done: (v: T) => void) => {
+  const run = async <T,>(kind: "check" | "preview" | "parts" | "save", fn: (s: AbortSignal) => Promise<T>, done: (v: T) => void) => {
     acRef.current?.abort();
     const ac = new AbortController();
     acRef.current = ac;
@@ -983,7 +1134,49 @@ function Diagnostics({ api, copy }: { api: ActivityApi; copy: (t: string) => Pro
         >
           Copy diagnostics…
         </button>
+        {api.diagnosticParts && api.saveDiagnostics && (
+          <button type="button" disabled={busy !== null}
+            onClick={() => void run("parts", (s) => api.diagnosticParts!(s), (list) => setParts({ list, off: new Set() }))}>
+            {busy === "parts" ? "Reading…" : "Save diagnostics…"}
+          </button>
+        )}
       </div>
+      {parts && (
+        <div className={styles.preview} role="dialog" aria-label="Save diagnostics">
+          <p className={styles.muted}>One file, saved where you pick. It is never sent, and holds no names, folders or keys.</p>
+          <ul className={styles.checks} aria-label="Parts">
+            {parts.list.map((p) => (
+              <li key={p.id}>
+                <label>
+                  <input type="checkbox" checked={!parts.off.has(p.id)}
+                    onChange={() => {
+                      const off = new Set(parts.off);
+                      if (!off.delete(p.id)) off.add(p.id);
+                      setParts({ list: parts.list, off });
+                    }} />{" "}
+                  {p.label}
+                </label>{" "}
+                <span className={styles.muted}>{p.bytes < 1024 ? `${p.bytes} B` : `${Math.round(p.bytes / 1024)} KB`}</span>
+              </li>
+            ))}
+          </ul>
+          <div className={styles.header}>
+            <button type="button" disabled={busy !== null || parts.list.every((p) => parts.off.has(p.id))}
+              onClick={() =>
+                void run("save", (s) => api.saveDiagnostics!(parts.list.filter((p) => !parts.off.has(p.id)).map((p) => p.id), s), (r) => {
+                  if (!r.saved) return; // the dialog was closed: the choice stays
+                  setParts(undefined);
+                  setStatus(`Saved to ${r.path ?? "the file you picked"}.`);
+                })
+              }>
+              {busy === "save" ? "Saving…" : "Save…"}
+            </button>
+            <button type="button" onClick={() => setParts(undefined)}>
+              Not now
+            </button>
+          </div>
+        </div>
+      )}
       {status && <p role="alert">{status}</p>}
       {check && (
         <ul className={styles.checks} aria-label="PC check">

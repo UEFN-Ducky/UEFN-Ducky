@@ -54,12 +54,13 @@ fn hold(_name: &str) -> Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::vm::engine::MachineOptions;
     use crate::sandbox::vm::{cluster, windows};
 
     #[test]
     fn only_a_call_that_starts_a_machine_holds_the_name() {
         assert!(starts_a_machine(&windows::start_args("m")));
-        assert!(starts_a_machine(&windows::init_args("m")));
+        assert!(starts_a_machine(&windows::init_args("m", &MachineOptions::default())));
         assert!(starts_a_machine(&cluster::windows_init_args("m-k8s")));
         assert!(starts_a_machine(&["machine", "start", "m-k8s"]));
         for other in [&["machine", "stop", "m"][..], &["machine", "init", "m"], &["machine", "ssh", "m", "start"], &["start", "box"], &["info"], &[]] {

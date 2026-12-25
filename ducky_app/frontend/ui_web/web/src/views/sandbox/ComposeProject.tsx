@@ -3,6 +3,8 @@
 // `sandbox_service_action`); walled code never reaches a container engine.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import styles from "./ComposeProject.module.css";
+import StackActions, { type StackActionsApi } from "./StackActions";
+import WatchBar, { type WatchBarApi } from "./WatchBar";
 
 export interface ComposeInputs {
   /** Sandbox-local compose files, base first; later files override earlier ones. */
@@ -38,6 +40,12 @@ export interface ComposePreview {
   services: ServicePreview[];
   conflicts: string[];
   capacity: { memoryMb: number; cpus: number; fits: boolean; note?: string };
+  /** What Ducky runs differently from the file, one sentence each. */
+  notes?: string[];
+  /** `web.ports from compose.override.yaml`, for a project of more than one file. */
+  origins?: string[];
+  /** The profiles that count: the chosen ones, else those the .env names. */
+  profiles?: string[];
 }
 
 export type ApplyStage = { service: string; step: "pull" | "build" | "stop" | "start" | "health"; status: "running" | "done" | "failed" };
@@ -79,6 +87,10 @@ export interface ComposeApi {
   serviceAction(service: string, action: ServiceAction): Promise<ActionResult>;
   /** The chat's compose files (`sandbox_compose_files`); absent or failing, the typed field still works. */
   files?(signal: AbortSignal): Promise<{ files: string[]; truncated: boolean }>;
+  /** Watch mode of the chat's started projects (`sandbox_watch`). Keep it one object: effects are keyed on it. */
+  watch?: WatchBarApi;
+  /** One-off jobs, copies and clock jobs of the chat's started projects. One object too. */
+  stackActions?: StackActionsApi;
 }
 
 export interface ComposeProjectProps {
@@ -120,6 +132,9 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
   const [added, setAdded] = useState<string[]>([]);
   const [listed, setListed] = useState<{ files: string[]; truncated: boolean }>({ files: [], truncated: false });
   const [refresh, setRefresh] = useState(0);
+  /** The chat's started projects, as WatchBar lists them: each has its jobs and copies. */
+  const [started, setStarted] = useState<readonly string[]>([]);
+  const onProjects = useCallback((names: string[]) => setStarted((old) => (old.join("\n") === names.join("\n") ? old : names)), []);
   const files = [...new Set([...availableFiles, ...listed.files, ...added])];
   const typedFile = typed.trim();
 
@@ -320,6 +335,20 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
             Needs {current.capacity.memoryMb} MB and {current.capacity.cpus} CPU{current.capacity.fits ? "" : " — over the container budget"}
             {current.capacity.note ? `. ${current.capacity.note}` : ""}
           </p>
+          {!!current.profiles?.length && <p>Profiles: {current.profiles.join(", ")}</p>}
+          {!!current.notes?.length && (
+            <ul aria-label="Notes">
+              {current.notes.map((n) => <li key={n}>{n}</li>)}
+            </ul>
+          )}
+          {!!current.origins?.length && (
+            <details>
+              <summary>Where each setting comes from</summary>
+              <ul aria-label="Origins">
+                {current.origins.map((o) => <li key={o}>{o}</li>)}
+              </ul>
+            </details>
+          )}
         </section>
       )}
 
@@ -414,6 +443,14 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
           </div>
         )}
       </section>
+
+      {api.watch && <WatchBar api={api.watch} refresh={gen} onProjects={onProjects} />}
+      {started.map((project) => api.stackActions && (
+        <div key={project} role="group" aria-label={`Jobs of ${project}`}>
+          {started.length > 1 && <h3>{project}</h3>}
+          <StackActions api={api.stackActions} project={project} />
+        </div>
+      ))}
     </div>
   );
 }

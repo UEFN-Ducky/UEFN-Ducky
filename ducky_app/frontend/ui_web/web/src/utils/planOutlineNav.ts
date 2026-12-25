@@ -37,12 +37,16 @@ export function planAtFocus(plan: ChatPlan, focusId: string | null | undefined):
   };
 }
 
+/**
+ * The one count of a plan's steps, the same as the backend's: a node with children is a title and
+ * counts nowhere; a cancelled step is neither done nor in the total.
+ */
 export function progressForNodes(nodes: PlanNode[] | undefined): PlanProgress {
-  const flat: PlanNode[] = [];
+  const steps: PlanNode[] = [];
   const walk = (list: PlanNode[]) => {
     for (const n of list) {
-      flat.push(n);
       if (n.children?.length) walk(n.children);
+      else steps.push(n);
     }
   };
   walk(nodes || []);
@@ -50,14 +54,14 @@ export function progressForNodes(nodes: PlanNode[] | undefined): PlanProgress {
   let cancelled = 0;
   let in_progress = 0;
   let pending = 0;
-  for (const n of flat) {
+  for (const n of steps) {
     const s = (n.status || "pending").toLowerCase();
     if (s === "completed") completed += 1;
     else if (s === "cancelled") cancelled += 1;
     else if (s === "in_progress") in_progress += 1;
     else pending += 1;
   }
-  return { total: flat.length - cancelled, completed, cancelled, in_progress, pending };
+  return { total: steps.length - cancelled, completed, cancelled, in_progress, pending };
 }
 
 function flashEl(el: HTMLElement): void {

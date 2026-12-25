@@ -758,7 +758,7 @@ class PlanArgRecoveryTests(unittest.TestCase):
         self.assertEqual(plan["nodes"][0]["id"], "prep")
         self.assertEqual(plan["nodes"][0]["children"][0]["status"], "completed")
         prog = plans.todo_progress(plan)
-        self.assertGreater(prog["total"], 0)
+        self.assertEqual((prog["completed"], prog["total"]), (1, 2))  # p1 of p1 and g1, no titles
 
     def test_load_heals_and_persists_mangled_plan(self) -> None:
         # Legacy on-disk contract (<project>/.ducky/plans/*.json); rows are covered by

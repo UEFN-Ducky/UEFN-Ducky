@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -267,6 +268,29 @@ def _npm_audit(root: Path) -> tuple[str, bool]:
 # version is in Cargo.lock.
 ALLOWED_CARGO_ADVISORIES: dict[str, str] = {}
 
+# cargo audit's warnings (unmaintained, unsound, yanked) never fail it. The ones looked at, by
+# RustSec id (a yanked crate has none: its name), each with why it stays. Any other is printed
+# as new. Remove an entry when its crate leaves Cargo.lock.
+KNOWN_CARGO_WARNINGS: dict[str, str] = {
+    # tao >=0.37.2 has the fix; we are on 0.34, so it needs a build and a look at its change notes.
+    "RUSTSEC-2026-0717": "Linux only, when no X11 display opens; fixed in tao 0.37.2, a major step",
+    "RUSTSEC-2024-0429": "Linux only, in glib's VariantStrIter, which our code never uses; gtk 0.18 needs glib 0.18",
+    "RUSTSEC-2026-0097": "rand 0.7.3 only, from wry's Android part, which we don't build",
+    "RUSTSEC-2025-0057": "fxhash, from wry's Android part, which we don't build",
+    "RUSTSEC-2026-0543": "chrono, no successor version; watch mxc-sdk and lopdf for a move to another crate",
+    "RUSTSEC-2026-0192": "ttf-parser, no successor version; watch ab_glyph for a move to skrifa",
+    # zbus 6 took these three in: they go once keyring, ksni and rfd use it.
+    "RUSTSEC-2026-0370": "zvariant, Linux only; watch keyring, ksni and rfd for zbus 6",
+    "RUSTSEC-2026-0371": "zbus_names, Linux only; watch keyring, ksni and rfd for zbus 6",
+    "RUSTSEC-2026-0372": "zvariant_derive, runs while building; watch keyring, ksni and rfd for zbus 6",
+    "RUSTSEC-2024-0436": "paste, runs while building; watch tokenizers",
+    "RUSTSEC-2024-0370": "proc-macro-error, runs while building; from gtk 0.18's macros",
+}
+
+# One target per system we ship. A crate no `cargo tree` of these lists (a test, build or
+# macro crate, or one for Android) is not in what users run.
+SHIPPED_TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin")
+
 
 def _cargo_targets(root: Path) -> list[Path]:
     """Cargo.lock files that ship: not build output, not a vendored crate (its own lock
@@ -286,6 +310,52 @@ def _ensure_cargo_audit() -> str | None:
     return cargo
 
 
+def _cargo_shipped(cwd: Path) -> set[tuple[str, str]] | None:
+    """(name, version) of every crate linked into what we ship, or None when cargo can't say."""
+    cargo = shutil.which("cargo") or "cargo"
+    shipped: set[tuple[str, str]] = set()
+    for target in SHIPPED_TARGETS:
+        code, out = _run([cargo, "tree", "--workspace", "--locked", "--target", target,
+                          "-e", "no-dev,no-build,no-proc-macro", "--prefix", "none"], cwd=cwd)
+        if code != 0:
+            return None
+        for line in out.splitlines():
+            words = line.split()
+            if len(words) > 1 and words[1].startswith("v"):
+                shipped.add((words[0], words[1][1:]))
+    return shipped
+
+
+def _cargo_warnings(raw: str, lock_text: str, shipped: set[tuple[str, str]] | None) -> tuple[list[str], int, list[str]]:
+    """From a ``cargo audit --json`` report: one line per warning (shipping ones first), how
+    many ship, and the ones KNOWN_CARGO_WARNINGS doesn't name."""
+    parents: dict[tuple[str, str], set[str]] = {}
+    packages = tomllib.loads(lock_text).get("package", [])
+    versions: dict[str, list[str]] = {}
+    for p in packages:
+        versions.setdefault(p["name"], []).append(p["version"])
+    for p in packages:
+        for dep in p.get("dependencies", []):
+            name, _, rest = dep.partition(" ")
+            for version in [rest.split()[0]] if rest else versions.get(name, []):
+                parents.setdefault((name, version), set()).add(p["name"])
+    rows: list[tuple[bool, str]] = []
+    new: list[str] = []
+    for kind, items in (json.loads(raw).get("warnings") or {}).items():
+        for item in items:
+            pkg = (item["package"]["name"], item["package"]["version"])
+            rid = (item.get("advisory") or {}).get("id") or pkg[0]
+            ships = shipped is not None and pkg in shipped
+            where = "ships" if ships else "does not ship" if shipped is not None else "ships: unknown"
+            via = ", ".join(sorted(parents.get(pkg, ()))) or "?"
+            label = f"{pkg[0]} {pkg[1]}: {kind}" + (f" {rid}" if rid != pkg[0] else "")
+            why = KNOWN_CARGO_WARNINGS.get(rid)
+            rows.append((not ships, f"{label}, {where}, from {via}" + (f" ({why})" if why else "")))
+            if not why:
+                new.append(label)
+    return [line for _, line in sorted(rows)], sum(not hidden for hidden, _ in rows), sorted(new)
+
+
 def _cargo_audit(root: Path) -> tuple[str, bool]:
     locks = _cargo_targets(root)
     if not locks:
@@ -295,14 +365,31 @@ def _cargo_audit(root: Path) -> tuple[str, bool]:
         return "cargo not on PATH", False
     ignore = [arg for rid in sorted(ALLOWED_CARGO_ADVISORIES) for arg in ("--ignore", rid)]
     failed: list[str] = []
+    lines: list[str] = []
+    new: list[str] = []
+    ship_n = 0
+    ships_known = True
     for lock in locks:
-        code, out = _run([cargo, "audit", "--file", str(lock), *ignore], cwd=lock.parent)
+        cmd = [cargo, "audit", "--file", str(lock), *ignore]
+        code, out = _run([*cmd, "--json"], cwd=lock.parent)
         if code != 0:
+            code, out = _run(cmd, cwd=lock.parent)  # the same report, readable
             failed.append(f"{lock.relative_to(root).as_posix()}:\n{out or f'exit {code}'}")
+            continue
+        shipped = _cargo_shipped(lock.parent)
+        ships_known = ships_known and shipped is not None
+        report = out[out.find("{"): out.rfind("}") + 1]  # cargo's own notices around the report
+        found, ships, unknown = _cargo_warnings(report, lock.read_text(encoding="utf-8"), shipped)
+        lines += found
+        new += unknown
+        ship_n += ships
     if failed:
         return "\n".join(failed), False
-    warning = f" WARNING: allowed: {', '.join(sorted(ALLOWED_CARGO_ADVISORIES))}" if ALLOWED_CARGO_ADVISORIES else ""
-    return f"ok ({len(locks)}){warning}", True
+    msg = f"ok ({len(locks)}), {len(lines)} warnings ({ship_n if ships_known else 'unknown how many'} ship)"
+    msg += "".join(f"\n    {line}" for line in lines)
+    notes = [f"allowed: {', '.join(sorted(ALLOWED_CARGO_ADVISORIES))}"] if ALLOWED_CARGO_ADVISORIES else []
+    notes += [f"new, look at each: {'; '.join(new)}"] if new else []
+    return msg + (f"\n    WARNING: {'. '.join(notes)}" if notes else ""), True
 
 
 def _self_check() -> None:
@@ -352,6 +439,17 @@ def _self_check() -> None:
         got = [p.relative_to(root).as_posix() for p in _cargo_targets(root)]
         assert got == ["native_launcher/Cargo.lock"], got
         assert _cargo_audit(Path(td) / "none") == ("skip (no Cargo.lock)", True)
+    report = json.dumps({"warnings": {"yanked": [{"package": {"name": "a-crate", "version": "1.0.0"}, "advisory": None}]}})
+    lock = (
+        '[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = ["a-crate 1.0.0"]\n'
+        '[[package]]\nname = "a-crate"\nversion = "1.0.0"\n'
+        '[[package]]\nname = "a-crate"\nversion = "2.0.0"\n'
+    )
+    row = "a-crate 1.0.0: yanked"
+    assert _cargo_warnings(report, lock, {("a-crate", "1.0.0")}) == ([f"{row}, ships, from app"], 1, [row])
+    assert _cargo_warnings(report, lock, {("a-crate", "2.0.0")}) == ([f"{row}, does not ship, from app"], 0, [row])
+    assert _cargo_warnings(report, lock, None)[0] == [f"{row}, ships: unknown, from app"]
+    assert _cargo_warnings('{"warnings": {}}', lock, set()) == ([], 0, [])
     print("self-check: ok")
 
 
@@ -398,7 +496,7 @@ def main() -> int:
         return 1
     for line in warned:
         print(f"WARNING: {line}")
-    print("ok: no secrets, no known dep CVEs" + (f" except {len(warned)} allowed above" if warned else ""))
+    print("ok: no secrets, no known dep CVEs" + (f", {len(warned)} warned about above" if warned else ""))
     return 0
 
 

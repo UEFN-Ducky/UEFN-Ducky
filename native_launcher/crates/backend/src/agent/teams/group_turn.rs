@@ -38,7 +38,7 @@ static ROUNDTABLE: LazyLock<Regex> = LazyLock::new(|| {
 static LEADER_MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[^\w@])@(?:leader|lead)\b").expect("a valid pattern"));
 static SENDER_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[ducky:agent-message\] from (?:(.*?) \(chat [^)\s]+\)|chat (\S+))").expect("a valid pattern"));
 static FENCE_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?untrusted:[\w-]+>>>)$").expect("a valid pattern"));
+    LazyLock::new(|| Regex::new(r"^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?(?:untrusted:[\w-]+|agent-text)>>>)$").expect("a valid pattern"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z]{4,}").expect("a valid pattern"));
 
 // --------------------------------------------------------------------------- pure parts
@@ -303,6 +303,8 @@ pub fn turn_origin(plain: &str) -> (String, String) {
             if line.starts_with(MESSAGE) {
                 if line.contains("assignment from your group leader") {
                     kind = "Assignment from";
+                } else if line.contains("Urgent, from your group leader") {
+                    kind = "Urgent from";
                 } else if line.contains("This answers your request") && kind != "Assignment from" {
                     kind = "Answer from";
                 }

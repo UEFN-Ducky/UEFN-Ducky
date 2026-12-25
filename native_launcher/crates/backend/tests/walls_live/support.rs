@@ -115,7 +115,9 @@ impl DataRoot {
             cmd.env_remove(&name);
         }
         let (home, local, roaming, tmp) = (self.home(), self.path.join("local"), self.path.join("roaming"), self.path.join("tmp"));
+        // The run's own sandboxes folder (`walls_row.py` gives one) is not this root's.
         cmd.env("DUCKY_TESTS_ISOLATED_APPDATA", "1")
+            .env_remove("DUCKY_TESTS_SANDBOX_BASE")
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("LOCALAPPDATA", &local)
@@ -169,12 +171,20 @@ impl Drop for DataRoot {
 /// A child (made by [`DataRoot::command`]) that uses the Linux VM set up in `data`
 /// (`WALLS_LIVE_DATA`): Ducky's data is there, and its sandboxes are where that VM shows them.
 pub fn in_vm_data(cmd: &mut Command, data: &Path) {
-    in_vm_data_with(cmd, data, &backend::sandbox::paths::root());
+    in_vm_data_with(cmd, data, &own_sandboxes().unwrap_or_else(|why| panic!("walls-live: {why}")));
+}
+
+/// This test process's own sandboxes folder, refused when it is an installed Ducky's: a child
+/// given that one cleared the person's sandboxes (`vm_teardown::refuse_real`).
+pub fn own_sandboxes() -> Result<PathBuf, String> {
+    let root = backend::sandbox::paths::root();
+    crate::vm_teardown::refuse_real(None, Some(&root)).map(|()| root)
 }
 
 /// The VM shows one sandboxes folder at `/ducky/data`: the one of the process that set it up
 /// or woke it last (this test process, its `guests::` cases). On Windows that is the Windows
-/// layout's (`%ProgramData%\UEFN-Ducky-<SID>\sandboxes`), while an isolated child put its
+/// layout's (`%ProgramData%\UEFN-Ducky-<SID>\sandboxes`; on a PC with a Ducky of its own the run
+/// has a throwaway one, [`own_sandboxes`]), while an isolated child put its
 /// sandboxes in its app data: every box and image mount of the child failed `statfs
 /// /ducky/data/<its sandbox>/logs: no such file or directory` (CI round 5, vm-fallback-x64).
 /// The child keeps its sandboxes in `shown` (`DUCKY_TESTS_SANDBOX_BASE`, honoured because the

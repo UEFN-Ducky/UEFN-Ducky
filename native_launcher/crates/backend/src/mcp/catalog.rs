@@ -491,7 +491,7 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
         args: &[("revision", "string", true)], streams: true, cancellable: true, timeout_s: 300, max_output_chars: 8_000 },
     SandboxTool { name: "sandbox_service_action", step: "S8.47", live: true, access: Access::Mutate,
         preview: NeedsPreview::When("action", &["rebuild"]),
-        args: &[("name", "string", true), ("action", "string", true), ("revision", "string", false)],
+        args: &[("name", "string", true), ("action", "string", true), ("revision", "string", false), ("to", "string", false), ("signal", "string", false)],
         streams: true, cancellable: true, timeout_s: 300, max_output_chars: 8_000 },
     SandboxTool { name: "sandbox_job_cancel", step: "S8.47", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("id", "integer", true)], streams: false, cancellable: false, timeout_s: 15, max_output_chars: 2_000 },
@@ -515,7 +515,9 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
         streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
     // `builds::parse`: context and dockerfile inside the sandbox, timeout_s up to 6 h (default 30 min).
     SandboxTool { name: "sandbox_image_build", step: "S7.2", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
-        args: &[("context", "string", true), ("tag", "string", true), ("dockerfile", "string", false), ("timeout_s", "number", false), ("no_cache", "boolean", false)],
+        args: &[("context", "string", true), ("tag", "string", true), ("dockerfile", "string", false), ("timeout_s", "number", false), ("no_cache", "boolean", false),
+            // `secrets`: names saved in the tab, never values (`tools::build_names_ok`).
+            ("secrets", "array", false), ("ssh", "boolean", false), ("cache_repo", "string", false), ("platforms", "array", false)],
         // 1800 with no `_`: the parity test reads this table with `timeout_s: (\d+)`.
         streams: false, cancellable: false, timeout_s: 1800, max_output_chars: 12_000 },
     // `vm::kube_play::TOOLS`: podman kube play on the chat's own network.
@@ -525,17 +527,62 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
         args: &[("file", "string", true)], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
     // The chat's one cluster: always `cluster::cluster_name(owner)`, never a name argument.
     SandboxTool { name: "sandbox_k8s_start", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
-        args: &[], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
+        args: &[("version", "string", false), ("nodes", "integer", false)], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
     SandboxTool { name: "sandbox_k8s", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("command", "string", true)], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 20_000 },
     SandboxTool { name: "sandbox_k8s_load", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("tag", "string", false), ("image", "string", false)], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
+    // Stops and keeps it; `remove` deletes it.
     SandboxTool { name: "sandbox_k8s_stop", step: "S7.9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
-        args: &[], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
+        args: &[("remove", "boolean", false)], streams: false, cancellable: false, timeout_s: 300, max_output_chars: 8_000 },
     // OS13: no `os` reads the chat's sandbox OS and the choices; `os` sets it after the Allow card.
     SandboxTool { name: "sandbox_os", step: "OS13", live: true, access: Access::ReadUnless(&["os"]), preview: NeedsPreview::Never,
         args: &[("os", "string", false)], streams: false, cancellable: false, timeout_s: 60, max_output_chars: 4_000 },
+    // Containers: each acts on one container or service of the calling chat.
+    SandboxTool { name: "sandbox_copy_in", step: "at-table", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("name", "string", true), ("path", "string", true), ("target", "string", true), ("replace", "boolean", false)],
+        streams: false, cancellable: false, timeout_s: 300, max_output_chars: 4_000 },
+    SandboxTool { name: "sandbox_publish", step: "at-table", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("name", "string", true), ("port", "integer", true)],
+        streams: false, cancellable: false, timeout_s: 60, max_output_chars: 4_000 },
+    SandboxTool { name: "sandbox_debug", step: "at-table", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("name", "string", true), ("command", "string", true)],
+        streams: false, cancellable: false, timeout_s: 300, max_output_chars: 20_000 },
+    // Images: both only read; `kind` is one of `IMAGE_REPORT_KINDS`.
+    SandboxTool { name: "sandbox_image_search", step: "at-table", live: true, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("query", "string", true)], streams: false, cancellable: false, timeout_s: 60, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_image_report", step: "at-table", live: true, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("image", "string", true), ("kind", "string", true)],
+        streams: false, cancellable: false, timeout_s: 600, max_output_chars: 12_000 },
+    // `on` is optional (default true): a required argument must be truthy (`given`), and false turns the watch off.
+    SandboxTool { name: "sandbox_stack_watch", step: "at-table", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("name", "string", true), ("on", "boolean", false)],
+        streams: false, cancellable: false, timeout_s: 60, max_output_chars: 4_000 },
+    SandboxTool { name: "sandbox_revisions", step: "at-table", live: true, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("service", "string", true), ("cursor", "string", false)], streams: false, cancellable: false, timeout_s: 60, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_models", step: "at-table", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("action", "string", true), ("model", "string", false)],
+        streams: false, cancellable: false, timeout_s: 1800, max_output_chars: 8_000 },
+    // `job` follows or (with `cancel`) ends a job this chat started; without it one is run.
+    SandboxTool { name: "sandbox_stack_job", step: "75c9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("stack", "string", true), ("service", "string", false), ("command", "string", false), ("start_needed", "boolean", false),
+            ("job", "string", false), ("cancel", "boolean", false)],
+        streams: false, cancellable: false, timeout_s: 600, max_output_chars: 20_000 },
+    SandboxTool { name: "sandbox_k8s_port", step: "75c9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("service", "string", true), ("port", "integer", true), ("close", "boolean", false)],
+        streams: false, cancellable: false, timeout_s: 300, max_output_chars: 4_000 },
+    // No `name` lists the templates.
+    SandboxTool { name: "sandbox_template", step: "75c9", live: true, access: Access::ReadUnless(&["name"]), preview: NeedsPreview::Never,
+        args: &[("name", "string", false)], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_connections", step: "75c9", live: true, access: Access::Read, preview: NeedsPreview::Never,
+        args: &[("cursor", "string", false)], streams: false, cancellable: false, timeout_s: 60, max_output_chars: 12_000 },
+    SandboxTool { name: "sandbox_image_save", step: "75c9", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("name", "string", true), ("tag", "string", true)],
+        streams: false, cancellable: false, timeout_s: 600, max_output_chars: 4_000 },
 ];
+
+/// What `sandbox_image_report` can report on.
+pub const IMAGE_REPORT_KINDS: &[&str] = &["vulnerabilities", "sbom", "signature", "base"];
 
 /// `sandbox_os`'s description: its contract row and Python docstring say the same.
 pub const SANDBOX_OS_DESCRIPTION: &str = "Read or set the operating system this chat's sandbox runs as. No argument: \
@@ -579,12 +626,27 @@ pub const REFUSES: &[(&str, &str)] = &[
     ("sandbox_k8s_start", "Refuses on a PC that can't run clusters, with the fix."),
     ("sandbox_k8s", "Refuses another chat's cluster and anything but one kubectl or helm command."),
     ("sandbox_k8s_load", "Refuses images this chat didn't build."),
-    ("sandbox_k8s_stop", "Refuses while the cluster keeps data in named volumes."),
+    ("sandbox_k8s_stop", "remove=true deletes it; refused while it holds persistent volume claims."),
     ("sandbox_os", "Refuses any other os, and setting it in Ask and Plan mode."),
+    ("sandbox_copy_in", "Refuses another chat's container, and a path outside this chat's sandbox."),
+    ("sandbox_publish", "Refuses another chat's service; never opens a port beyond this PC."),
+    ("sandbox_debug", "Refuses another chat's container, and Ask and Plan mode."),
+    ("sandbox_image_search", "Refuses an empty query; never pulls an image."),
+    ("sandbox_image_report", "Refuses another chat's image, and any kind but vulnerabilities, sbom, signature or base."),
+    ("sandbox_stack_watch", "Refuses another chat's stack, and Ask and Plan mode."),
+    ("sandbox_revisions", "Refuses services this chat doesn't own; never answers secret values."),
+    ("sandbox_models", "Refuses an unknown action, and Ask and Plan mode."),
+    ("sandbox_stack_job", "Refuses another chat's stack, and turning a clock job on or off."),
+    ("sandbox_k8s_port", "Refuses another chat's cluster; never opens a port beyond this PC."),
+    ("sandbox_template", "Refuses saving, sharing and deleting a template: those are the person's."),
+    ("sandbox_connections", "Refuses other chats' connections; paths and logins are never kept."),
+    ("sandbox_image_save", "Refuses another chat's container; volumes are not part of the image."),
 ];
 
 /// `agent_actions::SERVICE_ACTIONS`. No delete, prune or volume removal: never through MCP.
 pub const SERVICE_ACTIONS: &[&str] = &["start", "stop", "restart", "rebuild", "recover"];
+/// `sandbox_service_action`'s other actions, done at once without a job (`container_life::agent`).
+pub const CONTAINER_ACTIONS: &[&str] = &["pause", "resume", "kill", "rename"];
 
 /// Names an agent tool must never have: an engine or a delete reached around the scoped tools.
 pub const UNSCOPED_NAMES: &[&str] = &[
@@ -650,7 +712,7 @@ pub fn gate(name: &str, args: &Value, caller: Option<&Caller>, target: Option<&T
     let known: BTreeSet<&str> = tool.args.iter().map(|(n, ..)| *n).chain(["pretty"]).chain(UNSCOPED_ARGS.iter().copied()).collect();
     if args.as_object().is_some_and(|o| o.keys().any(|k| !known.contains(k.as_str())))
         || tool.args.iter().any(|(n, _, required)| *required && !given(args, n))
-        || (name == "sandbox_service_action" && !SERVICE_ACTIONS.contains(&args["action"].as_str().unwrap_or("")))
+        || (name == "sandbox_service_action" && !SERVICE_ACTIONS.iter().chain(CONTAINER_ACTIONS).any(|a| args["action"] == *a))
     {
         return Err("bad_request");
     }
@@ -720,6 +782,10 @@ pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
     ("sandbox_container_create", r#"{"revision": "rev2"}"#),
     ("sandbox_service_action", r#"{"name": "shop/api", "action": "rebuild", "revision": "rev2"}"#),
     ("sandbox_service_action", r#"{"name": "shop/api", "action": "stop"}"#),
+    ("sandbox_service_action", r#"{"name": "shop", "action": "pause"}"#),
+    ("sandbox_service_action", r#"{"name": "shop", "action": "resume"}"#),
+    ("sandbox_service_action", r#"{"name": "shop/api", "action": "kill", "signal": "TERM"}"#),
+    ("sandbox_service_action", r#"{"name": "mail", "action": "rename", "to": "mail-old"}"#),
     ("sandbox_job_cancel", r#"{"id": 7}"#),
     ("sandbox_stack_up", r#"{"file": "work/compose.yaml", "name": "shop"}"#),
     ("sandbox_stack_up", r#"{"file": "work/compose.yaml", "name": "shop", "revision": "rev2"}"#),
@@ -729,15 +795,34 @@ pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
     ("sandbox_volume_attach", r#"{"volume": "shop/db", "target": "backup-tool", "mode": "rw", "path": "/data"}"#),
     ("sandbox_volume_detach", r#"{"volume": "shop/db", "target": "report/api"}"#),
     ("sandbox_image_build", r#"{"context": "work/api", "tag": "shop-api:2", "no_cache": true}"#),
+    ("sandbox_image_build", r#"{"context": "work/api", "tag": "shop-api:2", "secrets": ["npm"], "ssh": true, "platforms": ["linux/amd64"]}"#),
     ("sandbox_kube_apply", r#"{"file": "work/k8s/shop.yaml"}"#),
     ("sandbox_kube_delete", r#"{"file": "work/k8s/shop.yaml"}"#),
     ("sandbox_k8s_start", r#"{}"#),
+    ("sandbox_k8s_start", r#"{"version": "1.36", "nodes": 2}"#),
     ("sandbox_k8s", r#"{"command": "kubectl get pods"}"#),
     ("sandbox_k8s_load", r#"{"tag": "shop-api:2"}"#),
     ("sandbox_k8s_stop", r#"{}"#),
+    ("sandbox_k8s_stop", r#"{"remove": true}"#),
     ("sandbox_os", r#"{}"#),
     ("sandbox_os", r#"{"os": "ubuntu"}"#),
     ("sandbox_os", r#"{"os": "pc"}"#),
+    ("sandbox_copy_in", r#"{"name": "web", "path": "work/app.conf", "target": "/etc/app.conf"}"#),
+    ("sandbox_publish", r#"{"name": "shop/api", "port": 8080}"#),
+    ("sandbox_debug", r#"{"name": "shop/api", "command": "ps aux"}"#),
+    ("sandbox_image_search", r#"{"query": "postgres"}"#),
+    ("sandbox_image_report", r#"{"image": "alpine:3.10", "kind": "vulnerabilities"}"#),
+    ("sandbox_stack_watch", r#"{"name": "shop", "on": true}"#),
+    ("sandbox_stack_watch", r#"{"name": "shop", "on": false}"#),
+    ("sandbox_revisions", r#"{"service": "shop/api"}"#),
+    ("sandbox_models", r#"{"action": "list"}"#),
+    ("sandbox_stack_job", r#"{"stack": "shop", "service": "api", "command": "npm run migrate"}"#),
+    ("sandbox_stack_job", r#"{"stack": "shop", "job": "12", "cancel": true}"#),
+    ("sandbox_k8s_port", r#"{"service": "web", "port": 80}"#),
+    ("sandbox_template", r#"{}"#),
+    ("sandbox_template", r#"{"name": "web-tools"}"#),
+    ("sandbox_connections", r#"{}"#),
+    ("sandbox_image_save", r#"{"name": "api", "tag": "shop/api:fixed"}"#),
 ];
 
 #[cfg(test)]
@@ -916,6 +1001,8 @@ mod sandbox_contract_tests {
             }
         }
         assert_eq!(SERVICE_ACTIONS, crate::sandbox::tools::agent_actions::SERVICE_ACTIONS);
+        let listed: Vec<&str> = crate::tools::CONTRACT["sandbox_service_action"]["input"]["properties"]["action"]["enum"].as_array().expect("an enum").iter().filter_map(Value::as_str).collect();
+        assert_eq!(listed, [SERVICE_ACTIONS, CONTAINER_ACTIONS].concat());
     }
 
     #[test]
@@ -929,10 +1016,15 @@ mod sandbox_contract_tests {
         for (name, schema) in schemas.as_object().into_iter().flatten() {
             let tool = sandbox_tool(name).unwrap_or_else(|| panic!("{name} is not in SANDBOX_TOOLS"));
             let input = &crate::tools::CONTRACT.get(name).unwrap_or_else(|| panic!("{name} is not in tool_contract.json"))["input"];
-            assert_eq!(keys(&input["properties"]), keys(&schema["properties"]), "{name}'s arguments");
+            // Kill's signal and rename's new name are `CONTAINER_ACTIONS`': no job, so not in `agent_actions`.
+            let mut wanted = keys(&schema["properties"]);
+            if name == "sandbox_service_action" {
+                wanted.extend(["signal".to_string(), "to".to_string()]);
+            }
+            assert_eq!(keys(&input["properties"]), wanted, "{name}'s arguments");
             assert_eq!(required(input), required(schema), "{name}'s required arguments");
             let ours: BTreeSet<String> = tool.args.iter().map(|(n, ..)| n.to_string()).chain(["pretty".to_string()]).collect();
-            assert_eq!(ours, keys(&schema["properties"]), "{name}: SANDBOX_TOOLS args");
+            assert_eq!(ours, wanted, "{name}: SANDBOX_TOOLS args");
             assert_eq!(is_read_call(tool, &json!({})), crate::sandbox::tools::agent_reads::READ_ONLY_TOOLS.contains(&name.as_str()), "{name}: read or action");
         }
         // sandbox_stats and sandbox_limits have no schemas(): their contract rows must take
@@ -1029,6 +1121,28 @@ mod sandbox_contract_tests {
             assert_eq!(row["input"]["properties"]["os"]["type"], "string");
             assert!(row["input"]["required"].as_array().is_none_or(|r| r.is_empty()));
         }
+    }
+
+    #[test]
+    fn the_new_tools_are_declared_with_a_refusal_line() {
+        let new = [
+            ("sandbox_copy_in", false), ("sandbox_publish", false), ("sandbox_debug", false), ("sandbox_image_search", true),
+            ("sandbox_image_report", true), ("sandbox_stack_watch", false), ("sandbox_revisions", true), ("sandbox_models", false),
+        ];
+        for (name, read) in new {
+            let tool = sandbox_tool(name).unwrap_or_else(|| panic!("{name} is not in SANDBOX_TOOLS"));
+            assert_eq!(tool.access, if read { Access::Read } else { Access::Mutate }, "{name}");
+            assert_eq!(REFUSES.iter().filter(|(n, line)| *n == name && line.contains("efuses")).count(), 1, "{name}");
+            assert!(SANDBOX_REQUESTS.iter().any(|(n, _)| *n == name), "{name} has no example");
+        }
+        // The refusal names every kind a report takes.
+        let report = REFUSES.iter().find(|(n, _)| *n == "sandbox_image_report").expect("a refusal line").1;
+        assert!(IMAGE_REPORT_KINDS.iter().all(|kind| report.contains(kind)), "{report}");
+        // Another chat's service is never published, and Ask and Plan change nothing.
+        let theirs = Target { owner_conv: "c2", project: "p1" };
+        let publish = || json!({"name": "shop/api", "port": 8080});
+        assert_eq!(call("sandbox_publish", publish(), &ME, Some(&theirs), None), Err("not_found"));
+        assert_eq!(call("sandbox_publish", publish(), &Caller { mode: "plan", ..ME }, Some(&MINE), None), Err("mode_read_only"));
     }
 
     #[test]

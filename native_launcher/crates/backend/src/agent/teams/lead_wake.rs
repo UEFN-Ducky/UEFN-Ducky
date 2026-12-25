@@ -192,7 +192,7 @@ impl Leads {
                 let members_busy = team_busy.iter().any(|c| **c != lead);
                 if members_busy && !long_job && now - st.progress_at >= STALL_S && now >= st.next_stall && !(seen.stopped)(&lead) {
                     let minutes = ((now - st.progress_at) / 60.0) as i64;
-                    let total = ["pending", "in_progress", "completed", "cancelled"].iter().map(|k| count(plan, k)).sum();
+                    let total = ["pending", "in_progress", "completed"].iter().map(|k| count(plan, k)).sum();
                     acts.push(Act::Wake(lead.clone(), stall_text(minutes, done, total) + &details(plan, members, seen.busy)));
                     acts.push(Act::Tell(lead.clone(), format!("No plan step finished in {minutes} minutes of work.")));
                     st.next_stall = now + STALL_S;

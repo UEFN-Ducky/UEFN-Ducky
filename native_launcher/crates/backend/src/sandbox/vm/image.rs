@@ -3,6 +3,8 @@
 //! The tag follows the recipe's hash, so a changed recipe builds a new image.
 //! One recipe per Linux OS (OS1): Debian (the default, `box.Containerfile`),
 //! Ubuntu, Fedora and Alpine, each pinned to its multi-arch index digest.
+//! Every image holds an SSH server that nothing starts and no host key: `ssh_door` makes
+//! the key and starts the server in the one box that asks for it.
 
 use super::contracts::{Commands, JobSpec, OperationKey, OwnerKey};
 use sha2::{Digest, Sha256};
@@ -14,7 +16,9 @@ use std::time::{Duration, Instant};
 /// makes the same image with `podman run` and `podman commit`.
 pub const RECIPE: &str = include_str!("../box.Containerfile");
 
-const REPO: &str = "ducky-box";
+pub(super) const REPO: &str = "ducky-box";
+/// What every image Ducky builds for its boxes carries (`podman images --filter label=…`).
+pub const LABEL: &str = "ducky.box=1";
 const WORKDIR: &str = "/sandbox/work";
 const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,7 +37,9 @@ pub struct BoxOs {
     pub label: &'static str,
     /// The `FROM` image, pinned to its multi-arch index digest.
     pub from: &'static str,
-    /// The `RUN` line that installs bash, CA certificates, curl, git, nc and ps.
+    /// The `RUN` line that installs bash, CA certificates, curl, git, nc, ps and the SSH
+    /// server, and removes the host keys its package may have made: a key in the image would
+    /// be the same in every sandbox.
     pub install: &'static str,
     /// `"apt"`, `"dnf"` or `"apk"`.
     pub packages: &'static str,
@@ -41,21 +47,21 @@ pub struct BoxOs {
 
 /// A mirror hiccup is tried again: apt's own per-file retries, then the whole fetch up to
 /// three times, 15 s apart. The third failure ends the build with apt's error.
-const APT: &str = "for try in 1 2 3; do apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 -y --no-install-recommends bash ca-certificates curl git netcat-openbsd procps && break; [ $try = 3 ] && exit 1; sleep 15; done && rm -rf /var/lib/apt/lists/*";
+const APT: &str = "for try in 1 2 3; do apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 -y --no-install-recommends bash ca-certificates curl git netcat-openbsd openssh-server procps && break; [ $try = 3 ] && exit 1; sleep 15; done && rm -rf /var/lib/apt/lists/* && rm -f /etc/ssh/ssh_host_*";
 
-/// Digests read from Docker Hub on 2026-12-13 (OCI image index, x64 and ARM64).
+/// Digests read from Docker Hub on 2026-12-24 (OCI image index, x64 and ARM64).
 pub const BOX_OSES: &[BoxOs] = &[
     BoxOs {
         id: "debian",
         label: "Debian (stable)",
-        from: "docker.io/library/debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab",
+        from: "docker.io/library/debian:stable-slim@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db",
         install: APT,
         packages: "apt",
     },
     BoxOs {
         id: "ubuntu",
         label: "Ubuntu 24.04",
-        from: "docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
+        from: "docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09",
         install: APT,
         packages: "apt",
     },
@@ -63,14 +69,14 @@ pub const BOX_OSES: &[BoxOs] = &[
         id: "fedora",
         label: "Fedora 45",
         from: "docker.io/library/fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c",
-        install: "dnf install -y bash ca-certificates curl git nmap-ncat procps-ng && dnf clean all",
+        install: "dnf install -y bash ca-certificates curl git nmap-ncat openssh-server procps-ng && dnf clean all && rm -f /etc/ssh/ssh_host_*",
         packages: "dnf",
     },
     BoxOs {
         id: "alpine",
         label: "Alpine 3.25",
-        from: "docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
-        install: "apk add --no-cache bash ca-certificates curl git netcat-openbsd procps",
+        from: "docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
+        install: "apk add --no-cache bash ca-certificates curl git netcat-openbsd openssh-server procps && rm -f /etc/ssh/ssh_host_*",
         packages: "apk",
     },
 ];
@@ -90,7 +96,7 @@ pub fn recipe_for(os: &BoxOs) -> String {
     format!(
         "# The image every VM sandbox box starts from. Pinned to the multi-arch\n\
          # manifest list (OCI index) so x64 and ARM64 hosts both resolve it.\n\
-         FROM {}\nRUN {}\nWORKDIR {WORKDIR}\n",
+         FROM {}\nRUN {}\nLABEL {LABEL}\nWORKDIR {WORKDIR}\n",
         os.from, os.install
     )
 }
@@ -177,13 +183,14 @@ fn tag_for(recipe: &str) -> String {
     tag_in(debian(), recipe)
 }
 
-/// `tag` (without `localhost/`) is a box image of `os`.
+/// `tag` (without `localhost/`) is a box image of `os`: the exact repo and [`tag_in`]'s shape.
 fn is_os_tag(tag: &str, os: &BoxOs) -> bool {
-    let Some(rest) = tag.strip_prefix("ducky-box:") else { return false };
-    match os.id {
-        "debian" => rest.len() == 12 && rest.chars().all(|c| c.is_ascii_hexdigit()),
-        id => rest.strip_prefix(id).is_some_and(|r| r.starts_with('-')),
-    }
+    let Some(rest) = tag.strip_prefix(REPO).and_then(|rest| rest.strip_prefix(':')) else { return false };
+    let hash = match os.id {
+        "debian" => Some(rest),
+        id => rest.strip_prefix(id).and_then(|r| r.strip_prefix('-')),
+    };
+    hash.is_some_and(|h| h.len() == 12 && h.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// Debian's box image ([`ensure_box_image_for`]).
@@ -258,11 +265,12 @@ fn build(engine: &dyn Commands, os: &BoxOs, tag: &str) -> Result<BoxImage, Strin
     let id = job(engine, "mine", "podman", &["ps", "-a", "-q", "--filter", &format!("label={mine}")], QUICK_TIMEOUT)
         .map(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_string())
         .unwrap_or_default();
+    let label = format!("LABEL {LABEL}");
     let workdir = format!("WORKDIR {WORKDIR}");
     // `CMD`: without it the image's command would be the install line. `--pause=false`: the
     // install has ended (asked with `wait`: an attached run can return early under load), and
     // pausing a container needs cgroup rights a rootless machine may not have.
-    let commit = ["commit", "--pause=false", "--change", workdir.as_str(), "--change", r#"CMD ["bash"]"#, id.as_str(), tag];
+    let commit = ["commit", "--pause=false", "--change", label.as_str(), "--change", workdir.as_str(), "--change", r#"CMD ["bash"]"#, id.as_str(), tag];
     let ok = |(code, last): (i32, String)| if code == 0 { Ok(last) } else { Err(last) };
     // An attached `run` waits for its container over the VM connection: when that drops
     // (`wait for container: …/wait": EOF`) the install still runs in the VM, so it is waited
@@ -354,14 +362,22 @@ fn builder_name(tag: &str) -> String {
 }
 
 /// Best effort: an old image of the same OS left behind only costs disk until next time.
+/// Ducky's images are found by their label, those of a Ducky before the label by their exact
+/// repo. The name is checked either way: an image a person built FROM Ducky's has its label too.
 fn remove_older(engine: &dyn Commands, os: &BoxOs, keep: &str) {
-    let list = ["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", "reference=ducky-box"];
-    let Ok(out) = job(engine, "list", "podman", &list, QUICK_TIMEOUT) else { return };
-    for name in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
-        let bare = name.strip_prefix("localhost/").unwrap_or(name);
-        if is_os_tag(bare, os) && bare != keep {
-            let _ = run(engine, "rmi", "podman", &["rmi", name], QUICK_TIMEOUT);
+    let mut old = std::collections::BTreeSet::new();
+    for filter in [format!("label={LABEL}"), format!("reference={REPO}")] {
+        let list = ["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", filter.as_str()];
+        let Ok(out) = job(engine, "list", "podman", &list, QUICK_TIMEOUT) else { continue };
+        for name in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+            let bare = name.strip_prefix("localhost/").unwrap_or(name);
+            if is_os_tag(bare, os) && bare != keep {
+                old.insert(name.to_string());
+            }
         }
+    }
+    for name in &old {
+        let _ = run(engine, "rmi", "podman", &["rmi", name], QUICK_TIMEOUT);
     }
 }
 
@@ -745,12 +761,12 @@ mod tests {
             // From here by its own id, never by the shared name.
             assert_eq!(steps[2], ["ps", "-a", "-q", "--filter", mine.as_str()]);
             assert_eq!(steps[3], ["wait", "c0ffee"]);
-            assert_eq!(steps[4], ["commit", "--pause=false", "--change", "WORKDIR /sandbox/work", "--change", r#"CMD ["bash"]"#, "c0ffee", tag.as_str()]);
+            assert_eq!(steps[4], ["commit", "--pause=false", "--change", "LABEL ducky.box=1", "--change", "WORKDIR /sandbox/work", "--change", r#"CMD ["bash"]"#, "c0ffee", tag.as_str()]);
             assert_eq!(steps[5], ["rm", "-f", "--ignore", "c0ffee"]);
             // The recipe's own lines are what ran: nothing in it is left out of the build.
             let recipe = recipe_for(os);
             assert!(recipe.contains(&format!("FROM {}\n", os.from)) && recipe.contains(&format!("RUN {}\n", os.install)) && recipe.ends_with("WORKDIR /sandbox/work\n"));
-            assert_eq!(recipe.lines().filter(|l| !l.starts_with('#')).count(), 3, "a new recipe line needs its build step");
+            assert_eq!(recipe.lines().filter(|l| !l.starts_with('#')).count(), 4, "a new recipe line needs its build step");
         }
     }
 
@@ -790,6 +806,23 @@ mod tests {
         assert!(box_image_for(box_os("ubuntu").unwrap()).starts_with("ducky-box:ubuntu-"));
     }
 
+    /// What Docker Hub answered as `application/vnd.oci.image.index.v1+json` with amd64 and
+    /// arm64 in it, on 2026-12-24. A new pin is read the same way and changed here too: one
+    /// platform's own digest looks the same and would break the other platform.
+    #[test]
+    fn each_pin_is_an_index_digest() {
+        let indexes = [
+            ("debian", "docker.io/library/debian:stable-slim", "09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db"),
+            ("ubuntu", "docker.io/library/ubuntu:24.04", "541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"),
+            ("fedora", "docker.io/library/fedora:45", "a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c"),
+            ("alpine", "docker.io/library/alpine:3.25", "deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"),
+        ];
+        assert_eq!(indexes.len(), BOX_OSES.len());
+        for (id, image, digest) in indexes {
+            assert_eq!(box_os(id).unwrap().from, format!("{image}@sha256:{digest}"), "{id}");
+        }
+    }
+
     #[test]
     fn building_ubuntu_keeps_the_debian_image() {
         let _s = serial();
@@ -802,6 +835,42 @@ mod tests {
         assert!(left.contains(&"ducky-box:fedora-111111111111".to_string()), "another OS was removed");
         assert!(!left.contains(&old_ubuntu.to_string()), "the old Ubuntu image stayed");
         assert!(left.contains(&box_image_for(ubuntu)));
+    }
+
+    #[test]
+    fn the_recipe_carries_the_label() {
+        for os in BOX_OSES {
+            assert!(recipe_for(os).lines().any(|l| l == "LABEL ducky.box=1"), "{}", os.id);
+        }
+        assert!(recipe_lf(RECIPE).lines().any(|l| l == "LABEL ducky.box=1"));
+    }
+
+    #[test]
+    fn no_host_key_is_in_the_image() {
+        for os in BOX_OSES {
+            let (install, after) = os.install.split_once("openssh-server").unwrap_or_else(|| panic!("{} lacks the SSH server", os.id));
+            // Removed in the same step that installs it, last, and only when the install worked.
+            assert!(after.ends_with(" && rm -f /etc/ssh/ssh_host_*"), "{}", os.id);
+            // Nothing makes a key or starts the server.
+            for never in ["ssh-keygen", "/sshd", "service ", "systemctl", "rc-"] {
+                assert!(!install.contains(never) && !after.contains(never), "{}: {never}", os.id);
+            }
+        }
+    }
+
+    #[test]
+    fn older_images_are_found_by_label_and_by_the_old_name() {
+        let _s = serial();
+        let own = ["ducky-boxer:1", "ducky-box-tools:000000000000", "ducky-box:mine", "shop/ducky-box:000000000000"];
+        let podman = Podman::new(&[own[0], own[1], own[2], own[3], "ducky-box:000000000000"], 0);
+        assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
+        let mut left: Vec<String> = own.iter().map(|s| s.to_string()).collect();
+        left.push(box_image());
+        assert_eq!(*podman.images.lock().unwrap(), left, "only Ducky's own old image goes");
+        let jobs = podman.jobs.lock().unwrap().clone();
+        let filters: Vec<&str> = jobs.iter().filter(|j| j[1] == "images").map(|j| j[5].as_str()).collect();
+        assert_eq!(filters, ["label=ducky.box=1", "reference=ducky-box"]);
+        assert_eq!(podman.count("rmi"), 1, "an image both lists name is removed once");
     }
 
     #[test]

@@ -71,6 +71,26 @@ describe("shell commands in the running status", () => {
     expect(shortPathName("a/" + "x".repeat(80) + ".tsx").length).toBeLessThanOrEqual(36);
   });
 
+  it("says what a sandbox tool does to which container, stack or image", () => {
+    const line = (name: string, args: Record<string, unknown>, done = false) => {
+      const call = { id: 1, role: "tool", text: "", tool: { name, arguments: args, status: "pending" } } as unknown as ChatMessage;
+      const result = { id: 2, role: "success", text: "" } as unknown as ChatMessage;
+      return buildActivityLines(done ? [call, result] : [call], "")[0].text;
+    };
+    expect(line("mcp__uefn__sandbox_stack_watch", { name: "web", on: true })).toBe("Watching web");
+    expect(line("sandbox_stack_watch", { name: "web", on: false })).toBe("Stack watch · web");
+    expect(line("sandbox_stack_watch", { name: "web" }, true)).toBe("Stack watch · web");
+    expect(line("sandbox_debug", { name: "shop/api", command: "ps aux" })).toBe("Debugging shop/api");
+    expect(line("sandbox_copy_in", { name: "web", path: "work/app.conf", target: "/etc/app.conf" })).toBe("Copying app.conf");
+    expect(line("sandbox_publish", { name: "web", port: 8080 })).toBe("Opening a port of web");
+    expect(line("sandbox_image_search", { query: "postgres" })).toBe("Search Docker Hub · postgres");
+    expect(line("sandbox_image_report", { image: "alpine:3.10", kind: "sbom" })).toBe("Checking alpine:3.10");
+    expect(line("sandbox_revisions", { service: "shop/api" })).toBe("Reading revisions of shop/api");
+    expect(line("sandbox_models", { action: "list" })).toBe("Local AI models");
+    expect(line("sandbox_stack_job", { stack: "shop", service: "api", command: "npm run migrate" })).toBe("Running a job in shop");
+    expect(line("sandbox_template", {})).toBe("Sandbox templates");
+  });
+
   it("names the new file tools", () => {
     expect(humanToolLabel("mcp__uefn__workspace_search")).toBe("Search File Content");
     expect(humanToolLabel("workspace_replace_lines")).toBe("Edit file");

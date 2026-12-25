@@ -84,8 +84,32 @@ pub fn mounts_label(volumes: &[String]) -> String {
     Sha256::digest(volumes.join("\n").as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The `podman run` arguments that make the box from `image`.
-pub fn run_args(spec: &BoxSpec, image: &str) -> Vec<String> {
+/// The network a box is on: the VM's default, a bridge, which the rules that close the PC's and
+/// the home network cover. A box from before that is on Podman's old default (pasta), which they
+/// don't. Its label was made without this word, so it differs and the box is made again.
+const NETWORK: &str = "network=bridge";
+
+/// The [`CAPS_LABEL`] value: the caps, the project's own flags and the network, so a flag allowed
+/// or taken back, or an old network, makes the box again.
+fn caps_label(limits: &[String], extra: &[String]) -> String {
+    let mut parts = [limits, extra].concat();
+    parts.push(NETWORK.into());
+    mounts_label(&parts)
+}
+
+/// Said once after a chat's box was made again over an older one.
+pub const REMADE: &str = "The Linux sandbox was set up again. Your work folder, home folder and volumes are as they were; programs installed into the old one have to be installed again.";
+/// Chats whose box was made again and that were not told yet.
+static UNTOLD: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// [`REMADE`] when `conv_id`'s box was made again since the last ask; read once.
+pub fn take_remade(conv_id: &str) -> Option<&'static str> {
+    UNTOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(conv_id).then_some(REMADE)
+}
+
+/// The `podman run` arguments that make the box from `image`. `extra`: the flags the person
+/// allowed for the chat (`extras::flags`), none by default.
+pub fn run_args(spec: &BoxSpec, extra: &[String], image: &str) -> Vec<String> {
     let volumes = spec.volumes();
     let limits = spec.limits();
     let mut args: Vec<String> = vec![
@@ -100,7 +124,7 @@ pub fn run_args(spec: &BoxSpec, image: &str) -> Vec<String> {
         "--label".into(),
         format!("{IMAGE_LABEL}={image}"),
         "--label".into(),
-        format!("{CAPS_LABEL}={}", mounts_label(&limits)),
+        format!("{CAPS_LABEL}={}", caps_label(&limits, extra)),
         // What every reader takes for an idle box (`rows::parse_ps`, the idle stop): it waits
         // for work and never keeps the VM up.
         "--label".into(),
@@ -112,7 +136,9 @@ pub fn run_args(spec: &BoxSpec, image: &str) -> Vec<String> {
     for volume in volumes {
         args.extend(["-v".to_string(), volume]);
     }
-    args.extend(["-w".to_string(), format!("{BOX_ROOT}/work"), image.to_string(), "sleep".into(), "infinity".into()]);
+    args.extend(["-w".to_string(), format!("{BOX_ROOT}/work")]);
+    args.extend(extra.iter().cloned());
+    args.extend([image.to_string(), "sleep".into(), "infinity".into()]);
     args
 }
 
@@ -127,17 +153,31 @@ pub enum BoxReady {
 /// Make sure `spec`'s box runs: made when missing (or when its mounts or image changed),
 /// started when stopped. Errors are the person-facing sentence.
 pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, String> {
-    let image = match image::ensure_box_image_for(engine, spec.os)? {
-        BoxImage::SettingUp => return Ok(BoxReady::SettingUp),
-        BoxImage::Ready(tag) => tag,
+    // A box is the chat's own sandbox: its project is the chat.
+    let mut extra = crate::sandbox::extras::flags(spec.conv_id, spec.conv_id)?;
+    // Part of the box's label: switching a certificate on or off makes the box again.
+    extra.extend(crate::sandbox::certs::run_flags());
+    ensure_box_with(engine, spec, &extra, crate::sandbox::templates::image_for(spec.conv_id))
+}
+
+/// [`ensure_box`] with the project's flags and its template's image given (None: the image of
+/// its Linux).
+fn ensure_box_with(engine: &dyn Commands, spec: &BoxSpec, extra: &[String], template: Option<String>) -> Result<BoxReady, String> {
+    let image = match template {
+        Some(image) => image,
+        None => match image::ensure_box_image_for(engine, spec.os)? {
+            BoxImage::SettingUp => return Ok(BoxReady::SettingUp),
+            BoxImage::Ready(tag) => tag,
+        },
     };
     make_folders(spec.sandbox);
     let name = box_name(spec.conv_id);
-    let (want, want_caps) = (mounts_label(&spec.volumes()), mounts_label(&spec.limits()));
+    let (want, want_caps) = (mounts_label(&spec.volumes()), caps_label(&spec.limits(), extra));
     let format = format!(
         "{{{{.State.Running}}}} {{{{index .Config.Labels \"{MOUNTS_LABEL}\"}}}} {{{{index .Config.Labels \"{IMAGE_LABEL}\"}}}} {{{{index .Config.Labels \"{CAPS_LABEL}\"}}}}"
     );
     let seen = podman(engine, &["container", "inspect", "--format", &format, &name])?;
+    let mut replaced = false;
     if seen.exit_code == 0 {
         let said = String::from_utf8_lossy(&seen.stdout);
         let words: Vec<&str> = said.split_whitespace().collect();
@@ -158,16 +198,21 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
                 }
             }
         } else {
+            // Never `-v`: only the box goes, what it mounts stays.
             ok(podman(engine, &["rm", "-f", &name])?, "replaced")?;
+            replaced = true;
         }
     }
-    let args = run_args(spec, &image);
+    let args = run_args(spec, extra, &image);
     let made = podman(engine, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
     // S1.10: rootless crun under cgroupfs refuses any limit. Said once, never retried in a loop.
     if made.exit_code == 126 && String::from_utf8_lossy(&made.stderr).contains("cannot set limits without cgroups") {
         return Err(NO_CAPS.into());
     }
     ok(made, "made")?;
+    if replaced {
+        UNTOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(spec.conv_id.to_string());
+    }
     Ok(BoxReady::Ready(name))
 }
 
@@ -323,7 +368,7 @@ mod tests {
     }
 
     fn current(spec: &BoxSpec) -> (String, String, String) {
-        (mounts_label(&spec.volumes()), image::box_image_for(spec.os), mounts_label(&spec.limits()))
+        (mounts_label(&spec.volumes()), image::box_image_for(spec.os), caps_label(&spec.limits(), &[]))
     }
 
     fn ubuntu(root: &Path) -> BoxSpec<'_> {
@@ -394,7 +439,7 @@ mod tests {
     #[test]
     fn a_box_mounts_the_work_folders_never_the_root() {
         let root = PathBuf::from("/data/sandboxes/chat-1");
-        let args = run_args(&spec(&root), "ducky-box:000000000000");
+        let args = run_args(&spec(&root), &[], "ducky-box:000000000000");
         let volumes: Vec<&String> = args.iter().zip(args.iter().skip(1)).filter(|(f, _)| *f == "-v").map(|(_, v)| v).collect();
         let root_text = root.to_string_lossy().into_owned();
         for (name, read_only) in FOLDERS {
@@ -422,7 +467,7 @@ mod tests {
     #[test]
     fn a_box_on_a_watched_machine_has_no_cap_flags() {
         let root = PathBuf::from("/data/sandboxes/chat-1");
-        let args = run_args(&spec(&root), "ducky-box:000000000000");
+        let args = run_args(&spec(&root), &[], "ducky-box:000000000000");
         assert!(!args.iter().any(|a| a.starts_with("--memory") || a.starts_with("--cpus") || a.starts_with("--pids-limit")));
         never_privileged(&args);
     }
@@ -431,7 +476,7 @@ mod tests {
     fn a_box_elsewhere_keeps_its_caps() {
         let root = PathBuf::from("/data/sandboxes/chat-1");
         for level in [CapsLevel::Total, CapsLevel::Each] {
-            let args = run_args(&BoxSpec { caps: level, ..spec(&root) }, "ducky-box:000000000000");
+            let args = run_args(&BoxSpec { caps: level, ..spec(&root) }, &[], "ducky-box:000000000000");
             for flag in ["--memory=4096m", "--cpus=2", "--pids-limit=2048"] {
                 assert!(args.iter().any(|a| a == flag), "{level:?} lacks {flag}");
             }
@@ -444,7 +489,7 @@ mod tests {
         let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = PathBuf::from("/data/sandboxes/chat-1");
         let (mounts, image, _) = current(&spec(&root));
-        let capped = mounts_label(&BoxSpec { caps: CapsLevel::Total, ..spec(&root) }.limits());
+        let capped = caps_label(&BoxSpec { caps: CapsLevel::Total, ..spec(&root) }.limits(), &[]);
         let podman = Podman::new(Some((true, mounts, image, capped)));
         assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
         assert_eq!(podman.verbs(), ["container", "rm", "run"]);
@@ -457,6 +502,100 @@ mod tests {
         let podman = Podman { refuse_caps: true, ..Podman::new(None) };
         assert_eq!(ensure_box(&podman, &BoxSpec { caps: CapsLevel::Total, ..spec(&root) }), Err(NO_CAPS.into()));
         assert_eq!(podman.verbs(), ["container", "run"]);
+    }
+
+    #[test]
+    fn no_allowance_changes_no_argument() {
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let spec = spec(&root);
+        let plain = run_args(&spec, &[], "img");
+        assert_eq!(plain[plain.len() - 5..], ["-w", "/sandbox/work", "img", "sleep", "infinity"]);
+        assert!(plain.contains(&format!("{CAPS_LABEL}={}", caps_label(&spec.limits(), &[]))));
+        let fuse = ["--device".to_string(), "/dev/fuse".into()];
+        let with = run_args(&spec, &fuse, "img");
+        assert_eq!(with[with.len() - 5..], ["--device", "/dev/fuse", "img", "sleep", "infinity"]);
+    }
+
+    #[test]
+    fn a_box_with_the_old_network_is_made_again() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-old-net");
+        let old = BoxSpec { conv_id: "chat-old-net", ..spec(&root) };
+        let (mounts, image, now) = current(&old);
+        // As version 1.2.470 labelled it: the caps alone. Running or stopped, it is not kept.
+        let before = mounts_label(&old.limits());
+        assert_ne!(before, now);
+        for running in [true, false] {
+            let podman = Podman::new(Some((running, mounts.clone(), image.clone(), before.clone())));
+            assert_eq!(ensure_box(&podman, &old), Ok(BoxReady::Ready("ducky-chat-old-net".into())));
+            assert_eq!(podman.verbs(), ["container", "rm", "run"], "never started on the open network");
+            let jobs = podman.jobs.lock().unwrap();
+            assert!(jobs[2].contains(&format!("{CAPS_LABEL}={now}")));
+            // On the VM's default network, the closed one: no flag names another.
+            assert!(!jobs[2].iter().any(|a| a.starts_with("--net")), "{:?}", jobs[2]);
+        }
+        assert_eq!(take_remade("chat-old-net"), Some(REMADE));
+        assert_eq!(take_remade("chat-old-net"), None, "said once");
+        // The new box stays.
+        let podman = Podman::new(Some((true, mounts, image, now)));
+        assert!(ensure_box(&podman, &old).is_ok());
+        assert_eq!((podman.verbs(), take_remade("chat-old-net")), (vec!["container".to_string()], None));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_work_folder_stays() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("ducky-box-stays-{}", std::process::id()));
+        for folder in ["work", "home"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("mine.txt"), folder).unwrap();
+        }
+        let (mounts, image, _) = current(&spec(&root));
+        let podman = Podman::new(Some((true, mounts, image, mounts_label(&spec(&root).limits()))));
+        assert!(ensure_box(&podman, &spec(&root)).is_ok());
+        let jobs = podman.jobs.lock().unwrap();
+        assert_eq!(jobs[1], ["rm", "-f", "ducky-chat-1"], "no volume goes with it");
+        for folder in ["work", "home"] {
+            assert_eq!(std::fs::read_to_string(root.join(folder).join("mine.txt")).unwrap(), folder);
+            assert!(jobs[2].iter().any(|a| a.ends_with(&format!(":{BOX_ROOT}/{folder}"))), "mounted into the new one");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flag_allowed_or_taken_back_makes_the_box_again() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let fuse = ["--device".to_string(), "/dev/fuse".into()];
+        let (mounts, image, caps) = current(&spec(&root));
+        let podman = Podman::new(Some((true, mounts.clone(), image.clone(), caps)));
+        assert!(ensure_box_with(&podman, &spec(&root), &fuse, None).is_ok());
+        assert_eq!(podman.verbs(), ["container", "rm", "run"]);
+        let had = caps_label(&spec(&root).limits(), &fuse);
+        let podman = Podman::new(Some((true, mounts, image, had)));
+        assert!(ensure_box_with(&podman, &spec(&root), &fuse, None).is_ok());
+        assert_eq!(podman.verbs(), ["container"], "the same flags: the same box");
+        assert!(ensure_box_with(&podman, &spec(&root), &[], None).is_ok());
+        assert_eq!(podman.verbs(), ["container", "container", "rm", "run"]);
+    }
+
+    #[test]
+    fn a_box_starts_from_its_chats_template() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let template = "localhost/ducky-template:0123456789ab".to_string();
+        // The box of its plain Linux makes way for the template's.
+        let (mounts, image, caps) = current(&spec(&root));
+        let podman = Podman::new(Some((true, mounts.clone(), image, caps.clone())));
+        assert!(ensure_box_with(&podman, &spec(&root), &[], Some(template.clone())).is_ok());
+        assert_eq!(podman.verbs(), ["container", "rm", "run"]);
+        let run = podman.jobs.lock().unwrap()[2].clone();
+        assert_eq!(run[run.len() - 3..], [template.clone(), "sleep".to_string(), "infinity".to_string()]);
+        // Already its template's: the same box stays.
+        let podman = Podman::new(Some((true, mounts, template.clone(), caps)));
+        assert!(ensure_box_with(&podman, &spec(&root), &[], Some(template)).is_ok());
+        assert_eq!(podman.verbs(), ["container"]);
     }
 
     #[test]

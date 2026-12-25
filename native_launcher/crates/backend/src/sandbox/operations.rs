@@ -20,6 +20,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -120,7 +121,8 @@ pub struct Outcome {
 
 impl From<JobResult> for Outcome {
     fn from(r: JobResult) -> Self {
-        let text = |b: &[u8]| clip(&scrub(&String::from_utf8_lossy(b)), MAX_OUTPUT);
+        // The end of the output: that is where a job says how it went.
+        let text = |b: &[u8]| tail(&scrub(&String::from_utf8_lossy(b)), MAX_OUTPUT);
         Outcome { exit_code: r.exit_code, stdout: text(&r.stdout[..]), stderr: text(&r.stderr[..]) }
     }
 }
@@ -267,6 +269,8 @@ struct Rec {
     progress: VecDeque<String>,
     journal_error: Option<String>,
     cancel: bool,
+    /// When it began to run, in this run of Ducky; the journal keeps no times.
+    began: Option<Instant>,
 }
 
 impl Rec {
@@ -384,6 +388,7 @@ impl Operations {
             let mut g = self.lock();
             let rec = g.jobs.get_mut(&id).expect("admitted");
             rec.state = JobState::Running;
+            rec.began = Some(Instant::now());
             self.write(rec);
             rec.snapshot()
         };
@@ -469,6 +474,7 @@ impl Operations {
                 rec.state = JobState::Queued;
                 rec.cancel = false;
                 self.write(rec);
+                super::notices::job_started(&rec.owner.chat, &rec.owner.sandbox);
                 return Ok(Admitted::Go(id));
             }
         }
@@ -491,9 +497,11 @@ impl Operations {
             progress: VecDeque::new(),
             journal_error: None,
             cancel: false,
+            began: None,
         };
         // Unjournaled work could run twice after an exit: refuse it instead.
         self.journal.append(&encode(&rec)).map_err(|e| OpError::Journal(e.to_string()))?;
+        super::notices::job_started(&rec.owner.chat, &rec.owner.sandbox);
         g.next += 1;
         g.by_key.insert(req.key, id);
         g.jobs.insert(id, rec);
@@ -519,6 +527,7 @@ impl Operations {
             }
             let rec = g.jobs.get_mut(&id).expect("live");
             rec.state = JobState::Running;
+            rec.began = Some(Instant::now());
             self.write(rec);
             let (key, owner, gen) = (rec.key.clone(), rec.owner.clone(), rec.generation);
             drop(g);
@@ -571,6 +580,7 @@ impl Operations {
         self.write(rec);
         let job = rec.snapshot();
         let generation = rec.generation;
+        let seconds = rec.began.map_or(0.0, |at| at.elapsed().as_secs_f64());
         self.prune(&mut g);
         self.turn.notify_all();
         drop(g);
@@ -581,6 +591,7 @@ impl Operations {
             other => format!("{other:?}").to_lowercase(),
         };
         note(&job.key, &job.owner, &job.resource, generation, &ended, End::of(&job));
+        super::notices::job_ended(&job, verb_of(&job.key.0), seconds);
         self.release_temps(&job, &release);
         // A service job (the Compose page's apply or a service button) changed containers: the
         // rows and the agents' reads show it now. Outside the lock; a no-op before the inventory exists.
@@ -692,6 +703,15 @@ fn fingerprint(r: &Request) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// The last `max` bytes of `s`, from a whole character on.
+fn tail(s: &str, max: usize) -> String {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].into()
+}
+
 fn clip(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.into();
@@ -756,6 +776,7 @@ fn decode(line: &str) -> Option<Rec> {
         progress: VecDeque::new(),
         journal_error: None,
         cancel: false,
+        began: None,
     })
 }
 
@@ -819,6 +840,14 @@ mod tests {
     use super::*;
     use crate::sandbox::vm::{Capacity, Commands, EngineState, Health, Installer, Recovery, ResourceRef, Services, Storage};
     use std::time::Duration;
+
+    #[test]
+    fn a_long_output_keeps_its_end() {
+        let long = format!("first line\n{}\nerror: the last line", "é".repeat(MAX_OUTPUT));
+        let kept = Outcome::from(JobResult { exit_code: 1, stdout: long.into_bytes(), stderr: b"short".to_vec() });
+        assert!(kept.stdout.len() <= MAX_OUTPUT && kept.stdout.ends_with("error: the last line") && !kept.stdout.contains("first line"));
+        assert_eq!(kept.stderr, "short");
+    }
 
     // A fixture engine: runs create or bump the resource named by args[0]; `block` holds
     // runs (a slow pull) until unblocked or cancelled by their own key.

@@ -1067,14 +1067,11 @@ def _load_editable(
 
 
 def todo_progress(plan: dict[str, Any] | None) -> dict[str, int]:
-    """Progress over non-cancelled nodes (including parents); report cancellations separately."""
-    flat = _flatten_nodes((plan or {}).get("nodes") if plan else None)
+    """The one count of a plan's steps: a node with children is a title and counts nowhere; a
+    cancelled step is neither done nor in the total. An old plan without a tree counts its todos."""
+    flat = [n for n in _flatten_nodes((plan or {}).get("nodes")) if _is_leaf_node(n)]
     if not flat and plan:
-        flat = [
-            {"status": t.get("status")}
-            for t in (plan.get("todos") or [])
-            if isinstance(t, dict)
-        ]
+        flat = [t for t in (plan.get("todos") or []) if isinstance(t, dict)]
     total = sum(1 for t in flat if str(t.get("status")) != "cancelled")
     completed = sum(1 for t in flat if str(t.get("status")) == "completed")
     cancelled = sum(1 for t in flat if str(t.get("status")) == "cancelled")

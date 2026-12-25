@@ -85,8 +85,7 @@ input, textarea, select, button {
 .drag-region,
 .app-header.drag-region,
 .app-header.app-drag-surface,
-.focus-drag-bar,
-.focus-header-reveal-band {
+.focus-drag-bar {
   cursor: default;
   -webkit-app-region: drag;
 }
@@ -97,8 +96,7 @@ input, textarea, select, button {
 body.dropdown-open .drag-region,
 body.dropdown-open .app-header,
 body.dropdown-open .app-drag-surface,
-body.dropdown-open .focus-drag-bar,
-body.dropdown-open .focus-header-reveal-band {
+body.dropdown-open .focus-drag-bar {
   -webkit-app-region: no-drag;
 }
 /* Route header input through the DOM only after WindowDrag attaches its
@@ -817,16 +815,10 @@ body.native-caption-input-ready .app-header .drag-region {
   min-width: 0;
   z-index: 1;
 }
-.app-header-drag-fill {
-  flex: 1;
-  min-width: 0;
-  align-self: stretch;
-}
 
 /* Match the left/right chrome stacking. The positioned skin slot otherwise
    covers the center caption even though it ignores ordinary pointer events. */
-.app-header-center,
-.app-header-drag-fill {
+.app-header-center {
   position: relative;
   z-index: 1;
 }
@@ -1092,16 +1084,6 @@ body.native-caption-input-ready .app-header .drag-region {
   display: block;
 }
 
-.app-header-project-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--blue);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  max-width: 220px;
-}
 .app-header-trailing {
   display: flex;
   align-items: center;
@@ -5092,242 +5074,6 @@ body.tree-dragging .editor-tab-hover-card { display: none !important; }
   opacity: 0; transition: opacity 0.15s ease;
 }
 .file-editor-pane { background: var(--bg); }
-.focus-shell {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  width: 100%;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--bg);
-  --focus-header-peek: 0;
-  /* Top caption strip for hover-reveal + drag; absolute so it does not reserve empty space. */
-  --focus-header-hover-band: 32px;
-  --focus-header-toolbar: 32px;
-  --focus-header-tab-row: calc(32px * var(--tab-scale, 1));
-  --focus-header-expanded: var(--focus-header-toolbar);
-}
-.focus-shell:has(.focus-header-tabs) {
-  --focus-header-expanded: calc(var(--focus-header-toolbar) + var(--focus-header-tab-row));
-}
-.focus-header-zone {
-  /* Overlay the header on top of the editor rather than reflowing it. As a normal
-     flex child, expanding the header pushed focus-content (and the reveal band) down,
-     dragging the hover trigger out from under the cursor mid-transition and breaking
-     the band→chrome hover handoff — the header flickered/collapsed. Absolute keeps the
-     band fixed so hover coverage stays continuous. */
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 100001;
-  pointer-events: none;
-  max-height: 0;
-  overflow: hidden;
-  transition: max-height 0.18s ease, box-shadow 0.18s ease;
-}
-.focus-shell:has(.focus-header-zone:hover) .focus-header-zone,
-.focus-shell:has(.focus-header-reveal-band:hover) .focus-header-zone,
-.focus-shell:has(.focus-header-chrome:hover) .focus-header-zone,
-body.focus-window:has(.focus-top-edge-grip:hover) .focus-header-zone,
-.focus-header-zone.is-pinned {
-  max-height: var(--focus-header-expanded);
-  pointer-events: auto;
-  box-shadow: 0 4px 12px color-mix(in srgb, var(--bg) 40%, transparent);
-}
-.focus-header-chrome {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  box-sizing: border-box;
-  background: var(--panel-header);
-  border-bottom: 0;
-  max-height: 0;
-  overflow: hidden;
-  pointer-events: none;
-  transition: max-height 0.18s ease;
-}
-.focus-shell:has(.focus-header-zone:hover) .focus-header-chrome,
-.focus-shell:has(.focus-header-reveal-band:hover) .focus-header-chrome,
-.focus-shell:has(.focus-header-chrome:hover) .focus-header-chrome,
-body.focus-window:has(.focus-top-edge-grip:hover) .focus-header-chrome,
-.focus-header-zone.is-pinned .focus-header-chrome {
-  max-height: var(--focus-header-expanded);
-  pointer-events: auto;
-}
-.focus-header-chrome .app-header {
-  border-bottom: none;
-  flex-shrink: 0;
-}
-.focus-header-chrome .app-header--focus {
-  padding: 0 8px;
-  height: calc(var(--focus-header-toolbar) - 1px);
-  min-height: calc(var(--focus-header-toolbar) - 1px);
-}
-/* Gives way in a narrow focus window (the project name shortens): it could not shrink, and
-   at 360-450 px it pushed the window buttons past the right edge (feedback, Oct 30 2026). */
-.focus-header-chrome .app-header--focus .app-header-left {
-  flex: 0 1 auto;
-  min-width: 0;
-}
-.focus-header-chrome .app-header--focus .app-header-trailing {
-  flex: 0 0 auto;
-  gap: 4px;
-}
-.focus-header-chrome .app-header--focus .app-header-status-row {
-  gap: 6px;
-  min-width: 0;
-}
-.focus-header-chrome .app-header--focus .app-header-project-label {
-  font-size: 12px;
-}
-.focus-header-chrome .app-header--focus .connection-status-btn {
-  width: 22px;
-  height: 22px;
-}
-.focus-header-chrome .app-header--focus .connection-status-icon {
-  width: 18px;
-  height: 18px;
-}
-.focus-header-chrome .app-header--focus .app-header-save-btn {
-  padding: 2px 8px;
-  font-size: 10px;
-}
-.focus-header-chrome .app-header--focus .window-control-btn {
-  width: 24px;
-  height: 24px;
-}
-.focus-header-chrome .app-header--focus .app-header-drag-fill {
-  flex: 1;
-  min-width: 24px;
-}
-.focus-header-tabs {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  flex-shrink: 0;
-}
-.focus-header-tabs.editor-tab-bar-row {
-  height: var(--focus-header-tab-row);
-  min-height: var(--focus-header-tab-row);
-  max-height: var(--focus-header-tab-row);
-}
-body.focus-window .focus-header-chrome .focus-header-tabs {
-  flex-shrink: 0;
-}
-.focus-header-tabs .editor-tabs-shell {
-  height: calc(32px * var(--tab-scale, 1));
-  min-height: calc(32px * var(--tab-scale, 1));
-}
-
-.focus-header-tabs .editor-tab-bar-actions {
-  padding: 0;
-}
-
-.focus-header-tabs .editor-tab-bar-menu-btn {
-  width: calc(28px * var(--tab-scale, 1));
-  min-height: calc(24px * var(--tab-scale, 1));
-}
-
-.focus-header-tabs .editor-tabs-bar {
-  align-items: flex-end;
-  padding-top: calc(3px * var(--tab-scale, 1));
-  border-bottom: none;
-  height: calc(32px * var(--tab-scale, 1));
-  max-height: calc(32px * var(--tab-scale, 1));
-}
-
-.focus-header-tabs .editor-tabs-bar--chrome {
-  padding-bottom: 0;
-  margin-bottom: 0;
-}
-.editor-tabs-bar--focus {
-  align-items: flex-end;
-  padding-top: calc(3px * var(--tab-scale, 1));
-  height: calc(32px * var(--tab-scale, 1));
-  min-height: calc(32px * var(--tab-scale, 1));
-  max-height: calc(32px * var(--tab-scale, 1));
-}
-
-.editor-tabs-bar--focus.editor-tabs-bar--chrome {
-  padding-bottom: 0;
-  margin-bottom: 0;
-}
-.editor-tabs-bar--focus .editor-tab {
-  padding: 0 calc(6px * var(--tab-scale, 1)) 0 calc(10px * var(--tab-scale, 1));
-  font-size: calc(13px * var(--tab-scale, 1));
-  height: calc(28px * var(--tab-scale, 1));
-}
-
-.editor-tabs-bar--focus.editor-tabs-bar--chrome .editor-tab {
-  flex: 1 1 0;
-  width: 0;
-  min-width: calc(40px * var(--tab-scale, 1));
-  max-width: calc(200px * var(--tab-scale, 1));
-}
-
-.editor-tabs-bar--focus.editor-tabs-bar--scrollbar .editor-tab {
-  min-width: calc(100px * var(--tab-scale, 1));
-  max-width: calc(180px * var(--tab-scale, 1));
-}
-.editor-tabs-bar--focus .editor-tab.is-active {
-  border-radius: calc(6px * var(--tab-scale, 1)) calc(6px * var(--tab-scale, 1)) 0 0;
-}
-.editor-tabs-bar--focus .editor-tab:not(.is-active):not(.is-drop-before):hover::before {
-  top: calc(3px * var(--tab-scale, 1));
-  bottom: calc(3px * var(--tab-scale, 1));
-  border-radius: calc(6px * var(--tab-scale, 1));
-}
-.editor-tabs-bar--focus .editor-tab.is-active:not(.is-drop-before)::before {
-  left: calc(-6px * var(--tab-scale, 1));
-  width: calc(6px * var(--tab-scale, 1));
-  height: calc(6px * var(--tab-scale, 1));
-  border-bottom-right-radius: calc(6px * var(--tab-scale, 1));
-  box-shadow: calc(2px * var(--tab-scale, 1)) calc(2px * var(--tab-scale, 1)) 0 var(--bg);
-}
-.editor-tabs-bar--focus .editor-tab.is-active:not(.is-drop-after)::after {
-  right: calc(-6px * var(--tab-scale, 1));
-  width: calc(6px * var(--tab-scale, 1));
-  height: calc(6px * var(--tab-scale, 1));
-  border-bottom-left-radius: calc(6px * var(--tab-scale, 1));
-  box-shadow: calc(-2px * var(--tab-scale, 1)) calc(2px * var(--tab-scale, 1)) 0 var(--bg);
-}
-.focus-content {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.focus-editor-area {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-/* Overlay hover/drag strip — must not push content down (was a 32px empty gap). */
-.focus-header-reveal-band {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  width: 100%;
-  height: var(--focus-header-hover-band);
-  min-height: var(--focus-header-hover-band);
-  z-index: 20;
-  pointer-events: auto;
-}
-.focus-editor-area > :not(.focus-header-reveal-band) {
-  flex: 1 1 auto;
-  min-height: 0;
-  min-width: 0;
-}
-body.focus-window .focus-shell,
-body.focus-window .focus-content {
-  cursor: default;
-}
 .context-menu {
   position: fixed;
   z-index: 100002;

@@ -534,7 +534,7 @@ def tick(
                 if team_busy - {cid} and not long_job and now - st["progress_at"] >= _STALL_S and now >= st["next_stall"]:
                     minutes = int((now - st["progress_at"]) // 60)
                     try:
-                        wake(cid, STALL_TEXT.format(minutes=minutes, done=done, total=_total(plan)) + details)
+                        wake(cid, STALL_TEXT.format(minutes=minutes, done=done, total=done + _open_steps(plan)) + details)
                     except Exception:
                         continue
                     _tell_person(cid, minutes)

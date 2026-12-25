@@ -72,6 +72,48 @@ pub trait Resolver {
     fn resolve(&self, owner: &OwnerKey, image: &str) -> Result<Resolved, Unresolved>;
     /// Pull `resolved` for `owner` within `timeout`.
     fn pull(&self, owner: &OwnerKey, image: &str, resolved: &Resolved, timeout: Duration) -> Result<(), Unresolved>;
+    /// Whether the VM's store already has `image`, read without asking its registry
+    /// ([`Self::resolve`] may fetch). Not known is `false`: a closed registry then stays closed.
+    fn in_store(&self, _owner: &OwnerKey, _image: &str) -> bool {
+        false
+    }
+}
+
+/// The person's rules a run asks before it starts anything: the extra flags a project may
+/// have, whether an image may run, and whether its registry may be reached. An error is the
+/// sentence that stops the run.
+#[derive(Clone, Copy)]
+pub struct Rules {
+    pub flags: fn(&str, &str) -> Result<Vec<String>, String>,
+    /// By its name alone, before the image is looked up (that look may download it).
+    pub listed: fn(&str, &str) -> Result<(), String>,
+    pub allowed: fn(&str, &str, &str) -> Result<(), String>,
+    pub may_reach: fn(&str, &str, &str) -> Result<(), String>,
+}
+
+/// The rules the person set.
+pub const RULES: Rules =
+    Rules { flags: crate::sandbox::extras::flags, listed: crate::sandbox::signatures::listed, allowed: crate::sandbox::signatures::allowed, may_reach: crate::sandbox::net_rules::may_reach };
+
+/// `image` resolved, allowed and in the VM's store, ready to run for `owner` in `project` (the
+/// rules are the project's; `owner` is whose registry login counts). The registry rule comes before the resolve, which may fetch; an image
+/// built here or already in the store needs no registry. Refused: nothing is pulled.
+pub fn ready_image(resolver: &dyn Resolver, rules: &Rules, owner: &OwnerKey, project: &str, image: &str, timeout: Duration) -> Result<Resolved, String> {
+    (rules.listed)(&owner.chat, image)?;
+    let r = crate::sandbox::registry::Reference::parse(image);
+    if !r.is_local() {
+        if let Err(why) = (rules.may_reach)(&owner.chat, project, &r.registry) {
+            if !resolver.in_store(owner, image) {
+                return Err(why);
+            }
+        }
+    }
+    let resolved = resolver.resolve(owner, image).map_err(|why| unresolved_message(image, &why))?;
+    (rules.allowed)(&owner.chat, image, &resolved.id)?;
+    if !resolved.cached {
+        resolver.pull(owner, image, &resolved, timeout).map_err(|why| unresolved_message(image, &why))?;
+    }
+    Ok(resolved)
 }
 
 pub fn unresolved_message(image: &str, why: &Unresolved) -> String {
@@ -137,7 +179,15 @@ pub struct Caps {
 
 /// The `podman run` argv: one item per argument. Only `work` is mounted, Podman's default
 /// network, never `--privileged` or `--network host`.
+#[cfg(test)]
 pub fn run_args(name: &str, chat: &str, caps: Caps, work: &Path, image_id: &str, command: &str) -> Vec<String> {
+    run_args_with(name, chat, caps, work, &[], image_id, command)
+}
+
+/// The `podman run` argv: one item per argument. Only `work` is mounted, on Podman's default
+/// network, never `--privileged` or `--network host`. The project's own flags ([`Rules::flags`])
+/// stand right before the image.
+fn run_args_with(name: &str, chat: &str, caps: Caps, work: &Path, extra: &[String], image_id: &str, command: &str) -> Vec<String> {
     // The folder as the machine sees it (on Windows under `/ducky/data`, never `/mnt/c/Users/…`).
     let on_pc = work.to_string_lossy().into_owned();
     let (label, mount) = (format!("ducky.chat={chat}"), format!("{}:/work", super::paths::machine_path(&on_pc).unwrap_or(on_pc)));
@@ -147,7 +197,9 @@ pub fn run_args(name: &str, chat: &str, caps: Caps, work: &Path, image_id: &str,
     let run = format!("{}={}", super::engine::RUN_LABEL, super::engine::run_id());
     let mut args: Vec<String> = ["run", "--name", name, "--label", label.as_str(), "--label", run.as_str(), "--pull=never"].map(String::from).into();
     args.extend(limit_flags(caps.level, caps.memory_mb, caps.cpus, PIDS_LIMIT));
-    args.extend(["--security-opt", "no-new-privileges", "-v", mount.as_str(), "-w", "/work", image_id, "sh", "-c", command].map(String::from));
+    args.extend(["--security-opt", "no-new-privileges", "-v", mount.as_str(), "-w", "/work"].map(String::from));
+    args.extend(extra.iter().cloned());
+    args.extend([image_id, "sh", "-c", command].map(String::from));
     args
 }
 
@@ -195,12 +247,21 @@ pub fn run(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request) 
 
 /// Like [`run`], using a caller-chosen container name (so `sandbox_stop` can stop it by name).
 pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request, name: String) -> Result<Outcome, String> {
+    run_ruled(engine, resolver, &RULES, req, name)
+}
+
+/// [`run_named`] with the rules given.
+fn run_ruled(engine: Option<&dyn Engine>, resolver: &dyn Resolver, rules: &Rules, req: &Request, name: String) -> Result<Outcome, String> {
     image_ok(req.image)?;
     let why = crate::sandbox::policy::refusal(req.command);
     if !why.is_empty() {
         return Err(why.into());
     }
     let engine = ensure_ready(engine)?;
+    let mut extra = (rules.flags)(&req.owner.chat, &req.owner.sandbox)?;
+    // The chat's keys, by name alone: a value never stands in an argument.
+    let keys = crate::sandbox::key_gate::for_run(&req.owner.chat).env;
+    extra.extend(keys.iter().flat_map(|(name, _)| ["-e".to_string(), name.clone()]));
     // Held from before the wake until the run is answered: the image check, the pull and its
     // read-back are no job of the engine, so nothing else kept the machine up for them. On
     // macOS a five-minute pull outlived the idle time, the VM stopped, and the read-back
@@ -211,10 +272,7 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
     // clock starts: the wake is not the run's time.
     engine.wake().map_err(|error| error.to_string())?;
     let started = Instant::now();
-    let resolved = resolver.resolve(req.owner, req.image).map_err(|why| unresolved_message(req.image, &why))?;
-    if !resolved.cached {
-        resolver.pull(req.owner, req.image, &resolved, req.timeout).map_err(|why| unresolved_message(req.image, &why))?;
-    }
+    let resolved = ready_image(resolver, rules, req.owner, &req.owner.sandbox, req.image, req.timeout)?;
     let left = req.timeout.saturating_sub(started.elapsed());
     let timed_out = |output: String| Outcome { container: name.clone(), image_id: resolved.id.clone(), output, exit_code: None, error: Some(TIMED_OUT.into()) };
     if left.is_zero() {
@@ -222,9 +280,9 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
     }
     let job = JobSpec {
         program: "podman".into(),
-        args: run_args(&name, &req.owner.chat, req.caps, req.work, &run_reference(req.image, &resolved.id), req.command),
+        args: run_args_with(&name, &req.owner.chat, req.caps, req.work, &extra, &run_reference(req.image, &resolved.id), req.command),
         cwd: None,
-        env: Vec::new(),
+        env: keys,
         timeout: left,
     };
     let stopped_first = |name: String| Outcome { container: name, image_id: resolved.id.clone(), output: String::new(), exit_code: Some(137), error: Some(STOPPED_BY_YOU.into()) };
@@ -505,7 +563,16 @@ pub(crate) mod tests {
             *self.pulls.lock().unwrap() += 1;
             Ok(())
         }
+        fn in_store(&self, _owner: &OwnerKey, image: &str) -> bool {
+            self.cached.contains(&image)
+        }
     }
+
+    /// Nothing allowed and nothing refused, whatever this PC's own rules say.
+    pub const NO_RULES: Rules = Rules { flags: |_, _| Ok(Vec::new()), listed: |_, _| Ok(()), allowed: |_, _, _| Ok(()), may_reach: |_, _, _| Ok(()) };
+    pub const UNSIGNED: Rules = Rules { allowed: |_, image, _| Err(format!("{image} is not signed by a name you allow; nothing ran.")), ..NO_RULES };
+    pub const CLOSED: Rules = Rules { may_reach: |_, _, host| Err(format!("This project may not reach {host}; nothing was pulled.")), ..NO_RULES };
+    pub const FUSE: Rules = Rules { flags: |_, _| Ok(vec!["--device".into(), "/dev/fuse".into()]), ..NO_RULES };
 
     fn owner() -> OwnerKey {
         OwnerKey::new("Chat-1_x", "box")
@@ -514,6 +581,78 @@ pub(crate) mod tests {
     fn req<'a>(owner: &'a OwnerKey, image: &'a str, command: &'a str) -> Request<'a> {
         let caps = Caps { level: CapsLevel::Total, memory_mb: 1024, cpus: 2.0 };
         Request { owner, image, command, work: Path::new("/sandboxes/chat-1/work"), caps, timeout: Duration::from_secs(60) }
+    }
+
+    #[test]
+    fn no_allowance_changes_no_argument() {
+        let caps = Caps { level: CapsLevel::Total, memory_mb: 512, cpus: 1.0 };
+        let plain = run_args("n", "c", caps, Path::new("/w"), "img", "ls");
+        assert_eq!(plain[plain.len() - 8..], ["-v", "/w:/work", "-w", "/work", "img", "sh", "-c", "ls"], "nothing between the folder and the image");
+        let run = |rules: &Rules| {
+            let engine = Recorder::new(EngineState::Ready);
+            run_ruled(Some(&engine), &Registry::public(), rules, &req(&owner(), "alpine", "ls"), "n".into()).unwrap();
+            engine.argvs()[0].clone()
+        };
+        let (without, with) = (run(&NO_RULES), run(&FUSE));
+        let at = with.iter().position(|a| a == "--device").expect("the allowed device is asked for");
+        assert_eq!(with[at + 1], "/dev/fuse");
+        assert!(with[at + 2].starts_with("docker.io/library/alpine@"), "before the image: {with:?}");
+        assert_eq!([&with[..at], &with[at + 2..]].concat(), without, "the rest is the same");
+    }
+
+    #[test]
+    fn a_refused_signature_starts_nothing() {
+        let (engine, registry) = (Recorder::new(EngineState::Ready), Registry::public());
+        let why = run_ruled(Some(&engine), &registry, &UNSIGNED, &req(&owner(), "alpine", "ls"), "n".into()).unwrap_err();
+        assert_eq!(why, "alpine is not signed by a name you allow; nothing ran.");
+        assert!(engine.jobs().is_empty());
+        assert_eq!(*registry.pulls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_blocked_registry_pulls_nothing() {
+        /// A registry nobody may ask: a resolve may fetch, so it is not reached either.
+        struct Unasked;
+        impl Resolver for Unasked {
+            fn resolve(&self, _: &OwnerKey, _: &str) -> Result<Resolved, Unresolved> {
+                panic!("asked a blocked registry")
+            }
+            fn pull(&self, _: &OwnerKey, _: &str, _: &Resolved, _: Duration) -> Result<(), Unresolved> {
+                panic!("pulled from a blocked registry")
+            }
+        }
+        let engine = Recorder::new(EngineState::Ready);
+        let run = |resolver: &dyn Resolver, image: &str| run_ruled(Some(&engine), resolver, &CLOSED, &req(&owner(), image, "ls"), "n".into());
+        assert_eq!(run(&Unasked, "ghcr.io/a/b:1").unwrap_err(), "This project may not reach ghcr.io; nothing was pulled.");
+        assert!(engine.jobs().is_empty());
+        // What is here already, or was built here, needs no registry.
+        let here = Registry { cached: vec!["alpine", "localhost/ducky-ab/app:1"], ..Registry::public() };
+        assert!(run(&here, "alpine").is_ok());
+        assert!(run(&here, "localhost/ducky-ab/app:1").is_ok());
+        assert_eq!(*here.pulls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn an_image_off_the_list_is_never_looked_up() {
+        struct Unasked;
+        impl Resolver for Unasked {
+            fn resolve(&self, _: &OwnerKey, _: &str) -> Result<Resolved, Unresolved> {
+                panic!("the look may download it")
+            }
+            fn pull(&self, _: &OwnerKey, _: &str, _: &Resolved, _: Duration) -> Result<(), Unresolved> {
+                panic!("nothing is pulled")
+            }
+        }
+        let rules = Rules { listed: |_, image| Err(format!("{image} is not on the list.")), ..NO_RULES };
+        assert_eq!(ready_image(&Unasked, &rules, &owner(), "shop", "alpine", Duration::from_secs(1)).unwrap_err(), "alpine is not on the list.");
+    }
+
+    #[test]
+    fn a_refused_flag_starts_nothing() {
+        let engine = Recorder::new(EngineState::Ready);
+        let rules = Rules { flags: |_, _| Err("The gate is not up.".into()), ..NO_RULES };
+        assert_eq!(run_ruled(Some(&engine), &Registry::public(), &rules, &req(&owner(), "alpine", "ls"), "n".into()).unwrap_err(), "The gate is not up.");
+        assert!(engine.jobs().is_empty());
     }
 
     #[test]

@@ -98,6 +98,15 @@ pub struct Blockers {
     pub no_answer: bool,
 }
 
+impl Blockers {
+    /// After 'Start over' (`sandbox::reset`): the person saw every volume by name and typed
+    /// their yes, so running work and data without a copy no longer stand in the way. An
+    /// identity nobody confirmed and an engine that gave no answer still do.
+    pub fn agreed(self) -> Blockers {
+        Blockers { live: Vec::new(), unrecovered: Vec::new(), ..self }
+    }
+}
+
 /// The start of a read's error when the engine ran past its time limit.
 pub const NO_ANSWER: &str = "Ducky's Linux VM didn't answer: ";
 
@@ -244,7 +253,8 @@ impl Where {
     /// The machines' disks, for `disk_usage`.
     pub fn machine_disk(&self) -> Vec<PathBuf> {
         match (self.os, &self.machine) {
-            (Os::Windows, Some(_)) => vec![windows_data(&self.app_data)],
+            // The disk itself stands in the folder the person chose, once it was moved there.
+            (Os::Windows, Some(_)) => std::iter::once(windows_data(&self.app_data)).chain(crate::sandbox::place::folder().map(|to| to.join("vm"))).collect(),
             (Os::MacOs | Os::Linux, Some(name)) => vec![self.lima_home.join(name)],
             _ => Vec::new(),
         }
@@ -663,6 +673,16 @@ mod tests {
         let out = remove_everything(&w, &blockers, |_, _, _| { *ran.borrow_mut() += 1; Ok(()) }, |_| Ok(()));
         assert!(out.unwrap_err().contains("recovery"));
         assert_eq!(*ran.borrow(), 0);
+    }
+
+    #[test]
+    fn a_yes_covers_data_and_running_work_never_an_unknown_machine() {
+        let work = Blockers { live: vec!["2 running".into()], unrecovered: vec!["db-data".into()], ..Blockers::default() };
+        assert!(refusal(&work).is_some());
+        assert_eq!(refusal(&work.agreed()), None);
+        for unknown in [Blockers { identity_unsure: true, ..Blockers::default() }, Blockers { no_answer: true, ..Blockers::default() }] {
+            assert!(refusal(&unknown.agreed()).is_some());
+        }
     }
 
     #[test]

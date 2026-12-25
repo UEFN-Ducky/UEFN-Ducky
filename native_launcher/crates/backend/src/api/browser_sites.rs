@@ -3,7 +3,8 @@
 //! The list is this backend's own: one document per account, `{all_until, sites: [{host, at,
 //! chat}]}`, in the `secrets` table and sealed with that account's data key. No plugin call
 //! writes there, so neither a plugin setting nor a page script can allow a site: only the
-//! person's answer to the question [`browser_site_ask`] puts up in a chat.
+//! person's answer to the question [`browser_site_ask`] puts up in a chat, or the "Allow
+//! everything" they gave that chat before.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,7 @@ use serde_json::{json, Map, Value};
 use super::{Api, Method, Reach};
 use crate::store::pyjson::pystr;
 use crate::store::{account, seal, secrets, Store};
+use crate::terminals::tools::chat_allows_everything;
 use crate::tools_web::text::unquote;
 
 type Fields = Map<String, Value>;
@@ -167,6 +169,20 @@ fn answered(mut doc: Value, host: &str, chat: &str, picked: &[String], now: f64)
     doc
 }
 
+/// The document when nobody has to be asked: agents may use `host` already, or the chat may do
+/// everything, which allows this one site and never every site. `None`: the person is asked.
+fn settled(doc: &Value, host: &str, chat: &str, everything: bool, now: f64) -> Option<Value> {
+    if allowed(doc, host, now) {
+        return Some(doc.clone());
+    }
+    everything.then(|| answered(doc.clone(), host, chat, &["allow".into()], now))
+}
+
+/// A page on this PC: no site to keep, and what of it a chat may use is checked by its port.
+fn on_this_pc(raw: &str) -> bool {
+    matches!(normal(raw).as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 fn question(host: &str) -> Value {
     json!({
         "id": QUESTION_ID,
@@ -314,24 +330,46 @@ async fn browser_sites_list(api: Arc<Api>, _args: Fields) -> Result<Value, Strin
     }
 }
 
-/// Puts the question up in the chat and answers at once; the answer is kept when it comes.
+/// Puts the question up in the chat and answers at once; the answer is kept when it comes. A chat
+/// the person set to "Allow everything" isn't asked, and the answer says so (`everything`): that
+/// is read from the chat's own record here, never from the call.
 async fn browser_site_ask(api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let host = match bare_host(&text(&args, "host")) {
+    let chat = text(&args, "conv_id");
+    let everything = chat_allows_everything(&chat).await;
+    ask_for(api, &text(&args, "host"), chat, everything).await
+}
+
+async fn ask_for(api: Arc<Api>, raw: &str, chat: String, everything: bool) -> Result<Value, String> {
+    if everything && on_this_pc(raw) {
+        return Ok(json!({"ok": true, "pending": false, "everything": true}));
+    }
+    let host = match bare_host(raw) {
         Ok(host) => host,
         Err(why) => return refused(why),
     };
-    let chat = text(&args, "conv_id");
     if chat.is_empty() {
         return refused("Name the chat to ask in.");
     }
     let Some((store, id, entropy)) = whose(&api).await else { return refused(SIGNED_OUT) };
-    let doc = {
+    let kept = {
         let _one = EDIT.lock().await;
-        load(&api, store, &id, &entropy).await
+        match load(&api, store, &id, &entropy).await {
+            Ok(doc) => match settled(&doc, &host, &chat, everything, crate::store::now()) {
+                Some(after) if after != doc => write(store, &id, &entropy, &after).await.map(|()| Some(true)),
+                Some(_) => Ok(Some(false)),
+                None => Ok(None),
+            },
+            Err(error) => Err(error),
+        }
     };
-    match doc {
-        Ok(doc) if allowed(&doc, &host, crate::store::now()) => return Ok(json!({"ok": true, "pending": false})),
-        Ok(_) => {}
+    match kept {
+        Ok(Some(added)) => {
+            if added {
+                tell_launcher(&api).await; // it checks the page itself, so it hears this first
+            }
+            return Ok(json!({"ok": true, "pending": false, "everything": everything}));
+        }
+        Ok(None) => {}
         Err(error) => return refused(&error),
     }
     if claim(&id, &host) {
@@ -510,6 +548,41 @@ mod tests {
         // Another question's answer is not this one's.
         let other = json!({"answers": {"web_access": {"selected": ["all"]}}});
         assert_eq!(answered(start.clone(), "example.com", "c1", &picked(&other), NOW), start);
+    }
+
+    #[test]
+    fn a_chat_that_may_do_everything_gets_the_one_site_without_a_question() {
+        let doc = settled(&empty_doc(), "example.com", "c1", true, NOW).expect("nobody is asked");
+        assert_eq!(doc["sites"], json!([{"host": "example.com", "at": NOW, "chat": "c1"}]));
+        assert_eq!(doc["all_until"], json!(0.0), "never every site");
+        assert!(!allowed(&doc, "other.com", NOW));
+        // Allowed before: the document stays as it is.
+        assert_eq!(settled(&doc, "docs.example.com", "c2", true, NOW), Some(doc.clone()));
+        // A normal chat is asked, unless agents may use the site already.
+        assert_eq!(settled(&empty_doc(), "example.com", "c1", false, NOW), None);
+        assert_eq!(settled(&doc, "example.com", "c2", false, NOW), Some(doc));
+    }
+
+    #[tokio::test]
+    async fn everything_gives_no_bank_page_and_nothing_signed_out() {
+        let dir = std::env::temp_dir().join(format!("ducky-sites-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let ask = |host: &'static str, everything| ask_for(Arc::clone(&api), host, "c1".into(), everything);
+        let bank = NEVER.iter().find(|entry| !entry.contains('/')).expect("a host-only entry").as_str();
+        for everything in [true, false] {
+            let out = ask(bank, everything).await.unwrap();
+            assert_eq!(out["ok"], false, "{bank}");
+            assert!(out["error"].as_str().unwrap().starts_with("Only you can use this site"), "{out}");
+            assert_eq!(ask("example.com", everything).await.unwrap(), json!({"ok": false, "error": SIGNED_OUT}));
+        }
+        // A page on this PC is never kept as a site: only a chat that may do everything passes.
+        assert_eq!(ask("localhost", true).await.unwrap(), json!({"ok": true, "pending": false, "everything": true}));
+        assert_eq!(ask("localhost", false).await.unwrap()["ok"], false);
+        // The call can't say it for the chat.
+        let args = json!({"host": "localhost", "conv_id": "", "everything": true});
+        assert_eq!(browser_site_ask(Arc::clone(&api), args.as_object().unwrap().clone()).await.unwrap()["ok"], false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

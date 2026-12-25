@@ -40,7 +40,8 @@ with one line: BLOCKED: <what you need>.";
 
 pub const LEAD_USES_PLAN: &str = "Not sent: your members get their work from the plan, not from messages. Add or change their \
 points (ducky_plan_add_node / ducky_plan_update_node); Ducky hands the change to the member \
-when its current turn ends. To stop one, use ducky_agent_stop. Then end your turn and wait.";
+when its current turn ends. If it must change course now, send it with ducky_agent_send(urgent=true): it reads \
+that at its next step. To stop one, use ducky_agent_stop. Then end your turn and wait.";
 
 const MAX_MESSAGE_CHARS: usize = 8000;
 /// How long the person's send waits for the turn it replaces to end (a coding agent gets 15 s).
@@ -268,6 +269,12 @@ async fn agent_send(args: &Value, who: &Value) -> Out {
         reply_to = owed_reply(&api, &me, &target).await;
     }
     let teams = orchestrator::load(&api).await;
+    if arg_bool(args, "urgent") {
+        if truthy(&target_conv["is_group"]) {
+            return Err("urgent goes to one member: pass that member's chat id, not the group's.".into());
+        }
+        return super::urgent::send(&api, &teams, &me, &target, &text, who, &root).await;
+    }
     if reply_to.is_empty() && works_alone(&api, &teams, &me, &target, &root).await {
         return Ok(json!({"status": "not_sent", "sender": me, "reason": WORK_ALONE}));
     }

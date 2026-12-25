@@ -387,16 +387,18 @@ fn last_reply(conv: &Value) -> String {
 /// `{done} of {total} steps done; you are on {n}` of plan nodes, "" without any.
 pub fn plan_line(nodes: Option<&Value>) -> String {
     let Some(nodes) = nodes.and_then(Value::as_array) else { return String::new() };
-    let rows = crate::agent::plans::tree::outline_numbers(nodes);
-    let leaves: Vec<_> = rows.iter().filter(|(_, n)| n["children"].as_array().is_none_or(Vec::is_empty)).collect();
-    if leaves.is_empty() {
+    use crate::agent::plans::tree::{count_steps, is_leaf, outline_numbers};
+    let counts = count_steps(nodes);
+    let (done, total) = (&counts["completed"], &counts["total"]);
+    if *total == 0 {
         return String::new();
     }
-    let done = leaves.iter().filter(|(_, n)| n["status"] == "completed" || n["status"] == "cancelled").count();
+    let rows = outline_numbers(nodes);
+    let leaves: Vec<_> = rows.iter().filter(|(_, n)| is_leaf(n)).collect();
     let on = leaves.iter().find(|(_, n)| n["status"] == "in_progress").or_else(|| leaves.iter().find(|(_, n)| n["status"] != "completed" && n["status"] != "cancelled"));
     match on {
-        Some((label, _)) => format!("{done} of {} steps done; you are on {label}", leaves.len()),
-        None => format!("{done} of {} steps done", leaves.len()),
+        Some((label, _)) => format!("{done} of {total} steps done; you are on {label}"),
+        None => format!("{done} of {total} steps done"),
     }
 }
 
@@ -555,6 +557,12 @@ mod tests {
     fn the_plan_line_counts_leaves() {
         let nodes = json!([{"id": "a", "status": "completed"}, {"id": "b", "children": [{"id": "c", "status": "completed"}, {"id": "d", "status": "in_progress"}]}]);
         assert_eq!(plan_line(Some(&nodes)), "2 of 3 steps done; you are on 2.2");
+        // Neither the titles nor the cancelled step count.
+        let nodes = json!([
+            {"id": "t1", "status": "completed", "children": [{"id": "a", "status": "completed"}, {"id": "b", "status": "cancelled"}]},
+            {"id": "t2", "status": "in_progress", "children": [{"id": "c", "status": "completed"}, {"id": "d", "status": "in_progress"}, {"id": "e", "status": "pending"}]},
+        ]);
+        assert_eq!(plan_line(Some(&nodes)), "2 of 4 steps done; you are on 2.2");
         assert_eq!(plan_line(None), "");
     }
 }

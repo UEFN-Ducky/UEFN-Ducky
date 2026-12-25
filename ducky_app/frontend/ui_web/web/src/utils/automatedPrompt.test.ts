@@ -36,6 +36,15 @@ describe("parseAutomatedPrompt", () => {
       tag: "Assignment", body: "Do b1 then b2 in order." }]);
   });
 
+  it("shows a lead's urgent message and a teammate's words without their protocol lines", () => {
+    const from = `[ducky:agent-message] from Team test r8 - Coordinator (chat ${COORD}) [codex]`;
+    const urgent = `${from}\n[ducky:agent-message] Urgent, from your group leader, who directs this team for the user. It changes your work from here on.\n[ducky:agent-message] No reply is required.\n\nWrong folder: use B.`;
+    expect(parseAutomatedPrompt(urgent)!.parts[0]).toMatchObject({ from: "Team test r8 - Coordinator", tag: "Urgent", body: "Wrong folder: use B." });
+    const told = `${from}\n[ducky:agent-message] No reply is required.\n[ducky:agent-message] From another agent working for the same user. Use what it tells you.\n\n<<<agent-text>>>\nThe port moved.\n<<<end agent-text>>>`;
+    expect(parseAutomatedPrompt(told)!.parts).toEqual([
+      { kind: "message", from: "Team test r8 - Coordinator", fromConvId: COORD, agent: "codex", tag: "Message", body: "The port moved." }]);
+  });
+
   it("unwraps a teammate's fenced message and tags answers", () => {
     expect(parseAutomatedPrompt(peer("No reply is required."))!.parts[0]).toMatchObject({
       from: "Team test r8 - Writer A", fromConvId: WRITER_A, tag: "Message", body: "Writer A's word is maple." });

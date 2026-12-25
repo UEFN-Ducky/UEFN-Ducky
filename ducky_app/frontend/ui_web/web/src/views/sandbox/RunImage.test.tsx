@@ -309,6 +309,16 @@ describe("RunImage", () => {
     expect(JSON.stringify(onJob.mock.calls)).not.toContain("hunter2-pass");
   });
 
+  it("says who a token is kept for, by the project's plain name or not at all", async () => {
+    mount(fakeApi(), { project: "ducky-1a2b3c4d-shop" });
+    await ready();
+    expect(screen.getByText("Kept on this PC for shop only; never shown in chat.")).toBeTruthy();
+    cleanup();
+    mount(fakeApi(), { project: "" });
+    await ready();
+    expect(screen.getByText("Kept on this PC only; never shown in chat.")).toBeTruthy();
+  });
+
   it("shows the project's registry connection and revokes it", async () => {
     const api = fakeApi(preview({ connection: { registry: "ghcr.io", username: "me", project: "Demo", state: "connected" } }));
     mount(api);
@@ -385,6 +395,180 @@ describe("RunImage", () => {
     const what = screen.getByLabelText("What will run");
     expect(what.textContent).toContain("API_KEY");
     expect(what.textContent).not.toContain("s3cretvalue");
+  });
+
+  // ── a pasted line, env files, saved secrets, Docker Hub ──
+
+  const lineAnswer = {
+    ok: true,
+    reading: {
+      image: "postgres:17",
+      name: "db",
+      args: ["-c", "shared_buffers=256MB"],
+      workdir: "/work",
+      ports: [{ host_ip: "127.0.0.1", host_port: 5432, guest_port: 5432 }],
+      publish_all: false,
+      volumes: [{ name: "pg", guest: "/var/lib/postgresql/data" }],
+      env: { POSTGRES_PASSWORD: "hunter2-pass", TZ: "UTC" },
+      secret_names: ["POSTGRES_PASSWORD"],
+      memory_mb: 1024,
+      cpus: null,
+      restart: "always",
+      start_with_ducky: true,
+      options: { user: "999", shm_size: 256, tmpfs: [], labels: {}, health: null },
+      taken: ["--publish"],
+      refused: [],
+      left_out: [],
+      questions: [],
+      open: [],
+      notes: [],
+    },
+  };
+  const more = (api: FakeApi, over: Record<string, unknown>) => Object.assign(api, over) as FakeApi;
+
+  it("a pasted docker run line fills the form and what will run", async () => {
+    const readLine = vi.fn(async (_line: string) => lineAnswer);
+    const api = more(fakeApi(), { sandbox_run_line: readLine });
+    mount(api);
+    await ready();
+    fireEvent.change(field(/^Docker run line/), { target: { value: "docker run -p 5432:5432 postgres:17" } });
+    fireEvent.click(button("Fill the form"));
+    await waitFor(() => expect(api.sandbox_image_preview).toHaveBeenLastCalledWith("postgres:17", "Demo"));
+    await waitFor(() => expect(field(/^Name$/).value).toBe("db"));
+    expect(field(/^Ports/).value).toBe("5432:5432");
+    expect(field(/^Run as user/).value).toBe("999");
+    await waitFor(() => expect(button("Run").disabled).toBe(false));
+    fireEvent.click(button("Run"));
+    await waitFor(() => expect(api.sandbox_container_create).toHaveBeenCalled());
+    expect(api.sandbox_container_create.mock.calls[0][0]).toMatchObject({
+      name: "db",
+      args: ["-c", "shared_buffers=256MB"],
+      volumes: [{ name: "pg", guest: "/var/lib/postgresql/data" }],
+      env: { POSTGRES_PASSWORD: "hunter2-pass", TZ: "UTC" },
+      limits: { memory_mb: 1024, cpus: 2 },
+      workdir: "/work",
+      restart: "always",
+      options: { user: "999", shm_size: 256 },
+    });
+  });
+
+  it("a typed key is offered as a saved secret and leaves the form", async () => {
+    const save = vi.fn(async (_action: string, name: string, _value: string) => ({ ok: true, secrets: [name] }));
+    const api = more(fakeApi(), { sandbox_build_secrets: save });
+    mount(api);
+    await ready();
+    fireEvent.change(field(/^Environment/), { target: { value: "API_KEY=s3cretvalue\nMODE=dev" } });
+    fireEvent.click(button("Save as secret"));
+    await waitFor(() => expect(field(/^Environment/).value).toBe("MODE=dev"));
+    expect(save).toHaveBeenCalledWith("add", "Demo.API_KEY", "s3cretvalue");
+    expect(screen.getByLabelText("What will run").textContent).toContain("MODE, API_KEY (secret)");
+    fireEvent.click(button("Run"));
+    await waitFor(() => expect(api.sandbox_container_create).toHaveBeenCalled());
+    const spec = api.sandbox_container_create.mock.calls[0][0];
+    expect(spec).toMatchObject({ env: { MODE: "dev" }, secrets: { API_KEY: "Demo.API_KEY" } });
+    expect(JSON.stringify(spec)).not.toContain("s3cretvalue");
+  });
+
+  const envFile = {
+    ok: true,
+    variables: [
+      { name: "API_KEY", value: "s3cretvalue", secret: true },
+      { name: "GREETING", value: "hello-there", secret: false },
+    ],
+    problems: ["Line 3: not NAME=value."],
+  };
+
+  it("an env file shows its names, never its values", async () => {
+    const readEnv = vi.fn(async (_path: string) => envFile);
+    const save = vi.fn(async (_action: string, name: string, _value: string) => ({ ok: true, secrets: [name] }));
+    const api = more(fakeApi(), {
+      sandbox_env_file: readEnv,
+      sandbox_build_secrets: save,
+      pick_workflow_files: vi.fn(async () => ({ ok: true, files: [{ path: "C:/a/.env" }, { path: "C:/a/.env.local" }] })),
+    });
+    mount(api);
+    await ready();
+    fireEvent.click(button("Load an env file"));
+    const group = await screen.findByRole("group", { name: "Env files" });
+    await waitFor(() => expect(group.textContent).toContain("Read: API_KEY, GREETING"));
+    expect(readEnv).toHaveBeenCalledWith("C:/a/.env\nC:/a/.env.local");
+    expect(group.textContent).toContain("Line 3: not NAME=value.");
+    fireEvent.click(button("Use them"));
+    expect(await screen.findByText("2 variables read, 1 saved as secret.")).toBeTruthy();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(group.textContent).toContain("GREETING (value hidden)");
+    for (const value of ["s3cretvalue", "hello-there"]) expect(document.body.innerHTML).not.toContain(value);
+    fireEvent.click(button("Run"));
+    await waitFor(() => expect(api.sandbox_container_create).toHaveBeenCalled());
+    expect(api.sandbox_container_create.mock.calls[0][0]).toMatchObject({ env: { GREETING: "hello-there" }, secrets: { API_KEY: "Demo.API_KEY" } });
+  });
+
+  it("keys of a dropped env file stay plain when the person says no", async () => {
+    const readEnv = vi.fn(async (_path: string) => envFile);
+    const save = vi.fn();
+    const api = more(fakeApi(), { sandbox_env_file: readEnv, sandbox_build_secrets: save });
+    mount(api);
+    await ready();
+    const files = [{ size: 9, text: async () => "A=1\nB=ü" }];
+    fireEvent.drop(screen.getByRole("group", { name: "Env files" }), { dataTransfer: { files } });
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Save the 1 that looks like a key/ }));
+    expect(readEnv).toHaveBeenCalledWith("data:,A%3D1%0AB%3D%C3%BC");
+    fireEvent.click(button("Use them"));
+    expect(await screen.findByText("2 variables read, 0 saved as secrets.")).toBeTruthy();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("a typed line wins over an env file and over a saved secret", () => {
+    const form = emptyForm({ env: "A=typed\nK=typed", fileEnv: { A: "file", B: "file" }, secrets: { K: "Demo.K", L: "Demo.L" } });
+    const { spec } = buildRunSpec(form, preview(), "Demo");
+    expect(spec.env).toEqual({ A: "typed", K: "typed", B: "file" });
+    expect(spec.secrets).toEqual({ L: "Demo.L" });
+  });
+
+  it("picking a Docker Hub result fills the image and looks it up", async () => {
+    const rows = [{ name: "postgres", description: "<b>The</b> database", stars: 14000, official: true }, { name: "bitnami/redis", description: "", stars: 9, official: false }];
+    const search = vi.fn(async (_q: string) => ({ ok: true, rows }));
+    const api = more(fakeApi(), { sandbox_image_search: search });
+    mount(api);
+    await ready();
+    fireEvent.change(field(/^Search Docker Hub/), { target: { value: "postgres" } });
+    fireEvent.click(button("Search"));
+    const found = await screen.findByRole("list", { name: "Images on Docker Hub" });
+    expect(found.textContent).toContain("<b>The</b> database");
+    expect(found.querySelector("b")).toBeNull();
+    expect(within(found).getAllByText("Official")).toHaveLength(1);
+    fireEvent.click(within(found).getAllByRole("button")[0]);
+    await waitFor(() => expect(api.sandbox_image_preview).toHaveBeenLastCalledWith("docker.io/library/postgres", "Demo"));
+    expect((screen.getByPlaceholderText(/^nginx:1\.27 or/) as HTMLInputElement).value).toBe("docker.io/library/postgres");
+  });
+
+  it("a stopped VM is said with Start, and the search goes on after it", async () => {
+    const search = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, code: "disconnected", error: "Ducky's Linux VM is asleep.", fix: "Start the VM." })
+      .mockResolvedValue({ ok: true, rows: [] });
+    const start = vi.fn(async () => ({ ok: true }));
+    mount(more(fakeApi(), { sandbox_image_search: search, sandbox_vm_start: start }));
+    await ready();
+    fireEvent.change(field(/^Search Docker Hub/), { target: { value: "redis" } });
+    fireEvent.click(button("Search"));
+    fireEvent.click(await screen.findByRole("button", { name: "Start the VM" }));
+    expect(await screen.findByText("Nothing found on Docker Hub.")).toBeTruthy();
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(search).toHaveBeenCalledTimes(2);
+  });
+
+  it("a VM that is still being set up is a note in the search, not an error", async () => {
+    const said = "Setting up the sandbox VM (first time, a few minutes). Try again shortly.";
+    const search = vi.fn(async () => ({ ok: false, code: "disconnected", error: "Ducky's Linux VM is asleep.", fix: "Start the VM." }));
+    const start = vi.fn(async () => ({ ok: false, code: "setting_up", error: said }));
+    mount(more(fakeApi(), { sandbox_image_search: search, sandbox_vm_start: start }));
+    await ready();
+    fireEvent.change(field(/^Search Docker Hub/), { target: { value: "redis" } });
+    fireEvent.click(button("Search"));
+    fireEvent.click(await screen.findByRole("button", { name: "Start the VM" }));
+    expect((await screen.findByText(said)).getAttribute("role")).toBe("status");
+    expect(screen.queryByText(/is asleep/)).toBeNull();
   });
 
   it("stops following a job when the page closes", async () => {

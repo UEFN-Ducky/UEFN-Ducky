@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { EditorLayoutState, EditorTab } from "../types/panel";
@@ -10,7 +10,34 @@ import {
   parseFocusId,
 } from "./useFocusWindow";
 
-const api = vi.hoisted(() => ({ set_visible_chats: vi.fn(async () => true), get_restore_tabs: vi.fn() }));
+const api = vi.hoisted(() => ({
+  set_visible_chats: vi.fn(async () => true),
+  get_restore_tabs: vi.fn(),
+  open_focus_window_at_point: vi.fn(async () => true),
+  open_focus_window: vi.fn(async () => undefined),
+  adopt_tab_into_this_focus_window: vi.fn(async () => undefined),
+  close_focus_window: vi.fn(async () => undefined),
+  close_this_window: vi.fn(async () => undefined),
+  notify_focus_tab_active: vi.fn(async () => undefined),
+  report_focus_window_layout: vi.fn(async () => undefined),
+  report_open_tabs: vi.fn(async () => undefined),
+  claim_tab: vi.fn(async () => undefined),
+  browser_pane_close: vi.fn(async () => ({ ok: true })),
+}));
+/** This window's end of the tab drag channel: `onmessage` is a word from another window. */
+const channel = vi.hoisted(() => {
+  const end: { onmessage: ((e: { data: unknown }) => void) | null } = { onmessage: null };
+  vi.stubGlobal("BroadcastChannel", class {
+    set onmessage(fn: (e: { data: unknown }) => void) { end.onmessage = fn; }
+    postMessage() {}
+  });
+  return end;
+});
+const contrib = vi.hoisted(() => ({ ready: false, enabled_ids: [] as string[], ui_panels: [] }));
+vi.mock("../contexts/ConfirmModalContext", () => ({ useConfirmModal: () => ({ confirm: async () => true }) }));
+vi.mock("../theme/AppearanceContext", () => ({ useAppearance: () => ({ guardUnsavedChanges: async () => true }) }));
+vi.mock("./usePluginContributions", () => ({ usePluginContributions: () => contrib }));
+vi.mock("../terminal/useTerminalTabs", () => ({ useTerminalTabs: () => ({ parkedTabs: [] }) }));
 vi.mock("./usePanelApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./usePanelApi")>()),
   getApi: () => api,
@@ -20,9 +47,11 @@ const {
   _resetVisibleChatsForTests,
   reportVisibleChats,
   restoreTabsAfterCrash,
+  useFocusWindowTabs,
   useReportVisibleChats,
   visibleChatIds,
 } = await import("./useFocusWindowTabs");
+const { getTabHandOver } = await import("../utils/editorTabDrag");
 
 const chat = (id: string): EditorTab => ({ id: `chat:${id}`, kind: "chat", name: id, chatId: id });
 const file: EditorTab = { id: "file:a.verse", kind: "file", name: "a.verse", path: "a.verse" };
@@ -100,6 +129,83 @@ describe("visible chats", () => {
       hidden.mockRestore();
     }
     expect(api.set_visible_chats).toHaveBeenLastCalledWith(["c3"], "main");
+  });
+});
+
+describe("a tab leaves a focus window", () => {
+  const browser: EditorTab = { id: "plugin:browser:browser", kind: "plugin", name: "Browser", path: "browser/browser" };
+  const at = { screenX: 5, screenY: 6 };
+  /** A window born with chat a, and the Browser beside it. */
+  const openWindow = () => {
+    const view = renderHook(() => useFocusWindowTabs("chat:a", "A"));
+    act(() => view.result.current.openTab(browser));
+    return view;
+  };
+  const ids = (view: ReturnType<typeof openWindow>) => view.result.current.openTabs.map((t) => t.id);
+  const move = async (tab: EditorTab, point?: typeof at) => {
+    await act(async () => {
+      getTabHandOver()!.move(tab, point);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+
+  beforeEach(() => {
+    for (const fn of Object.values(api)) fn.mockClear();
+    api.get_restore_tabs.mockResolvedValue([]);
+  });
+  afterEach(() => api.get_restore_tabs.mockReset());
+
+  it("goes at once when the launcher took it, and its web pages stay open", async () => {
+    const view = openWindow();
+    api.open_focus_window_at_point.mockResolvedValueOnce(true);
+    await move(browser, at);
+    expect(api.open_focus_window_at_point).toHaveBeenCalledWith(browser.id, "Browser", 5, 6, "main");
+    expect(ids(view)).toEqual(["chat:a"]);
+    expect(api.close_focus_window).toHaveBeenCalledWith(browser.id, "tab moved to another window", "main");
+    expect(api.close_this_window).not.toHaveBeenCalled();
+    expect(api.browser_pane_close).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("stays when it was let go over its own window, or nobody answered", async () => {
+    const view = openWindow();
+    api.open_focus_window_at_point.mockResolvedValueOnce(false);
+    await move(browser, at);
+    api.open_focus_window_at_point.mockRejectedValueOnce(new Error("bridge down"));
+    await move(browser, at);
+    expect(ids(view)).toEqual(["chat:a", browser.id]);
+    expect(api.close_focus_window).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("closes the window with the last tab", async () => {
+    const view = renderHook(() => useFocusWindowTabs(browser.id, "Browser"));
+    expect(getTabHandOver()!.alone()).toBe(true);
+    await move(browser, at);
+    expect(ids(view)).toEqual([]);
+    expect(api.close_this_window).toHaveBeenCalledWith("tab moved to another window", "main");
+    expect(api.browser_pane_close).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("gets a window of its own from its menu, after it left this one", async () => {
+    const view = openWindow();
+    await move(browser);
+    expect(ids(view)).toEqual(["chat:a"]);
+    expect(api.open_focus_window).toHaveBeenCalledWith(browser.id, "Browser", true);
+    expect(api.close_focus_window.mock.invocationCallOrder[0])
+      .toBeLessThan(api.open_focus_window.mock.invocationCallOrder[0]);
+    view.unmount();
+  });
+
+  it("is in one window only when it is dragged on right after this window opened", async () => {
+    // A window younger than 2.5 s ignores the registry's claims: a second copy stayed here.
+    const view = openWindow();
+    await act(async () => channel.onmessage?.({ data: { type: "moved", tabId: browser.id, to: "focus-2" } }));
+    expect(ids(view)).toEqual(["chat:a"]);
+    await act(async () => channel.onmessage?.({ data: { type: "moved", tabId: browser.id, to: "focus-2" } }));
+    expect(api.close_focus_window).toHaveBeenCalledTimes(1);
+    view.unmount();
   });
 });
 

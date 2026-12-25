@@ -1,0 +1,154 @@
+/* The launcher's dialog window (ask.html). It takes the size of the card and rounds its
+   corners itself, so nothing here follows the window's size. */
+html:has(> body.ask-page) { background: var(--card); }
+body.ask-page {
+  background: transparent;
+  overflow: hidden;
+}
+/* A window that couldn't grow to the card's size scrolls (useReportSize.ts). */
+body.ask-page.is-cut { overflow: auto; }
+
+.ask-card {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 440px;
+  max-height: none;
+  margin: 0;
+  box-shadow: none;
+}
+.ask-header {
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 12px;
+}
+.ask-title {
+  min-width: 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.ask-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  color: var(--fg-dim);
+}
+.ask-icon :is(svg, img) {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+}
+.ask-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: visible;
+  color: var(--fg-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.ask-body p { margin: 0; overflow-wrap: anywhere; }
+.ask-list {
+  margin: 0;
+  padding: 0 0 0 18px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.ask-list li + li { margin-top: 4px; }
+/* A page's own words: kept as written, in one box that scrolls. */
+.ask-text {
+  max-height: 240px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  user-select: text;
+}
+.ask-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.ask-warning { color: var(--amber); }
+
+.ask-footer { padding-top: 14px; }
+.ask-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--fg-dim);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.ask-switch-track {
+  position: relative;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--border-light);
+  transition: background-color 0.15s ease;
+}
+.ask-switch-track > span {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--fg);
+  transition: transform 0.15s ease;
+}
+.ask-switch.is-on .ask-switch-track { background: var(--accent); }
+.ask-switch.is-on .ask-switch-track > span { transform: translateX(13px); background: var(--fg-inverse); }
+/* The button Enter presses is always to be seen, also after the mouse. */
+.ask-footer button:focus {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* The right-click menu: one card, a submenu beside the list or folded out in it. */
+.context-menu.ask-menu {
+  position: absolute;
+  top: 0;
+  left: 0;
+  flex-direction: row;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  box-shadow: none;
+  background: var(--dropdown-bg);
+  outline: none;
+}
+.ask-menu-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 220px;
+  max-width: 340px;
+  padding: 4px;
+  overflow-y: auto;
+}
+.ask-menu.is-split .ask-menu-col { min-width: 0; width: 239px; }
+.ask-menu-col + .ask-menu-col { border-left: 1px solid var(--border); }
+.ask-menu-fold { display: flex; flex-direction: column; gap: 2px; padding-left: 14px; }
+.ask-menu .context-menu-item:is(:focus, [aria-expanded="true"]) { background: var(--tab-hover); outline: none; }
+.ask-menu-key { flex: none; margin-left: 12px; color: var(--muted); font-size: 11px; }
+.ask-menu-arrow { display: inline-flex; flex: none; color: var(--muted); }
+.ask-menu-arrow.is-down { transform: rotate(90deg); }
+
+@media (prefers-reduced-motion: reduce) {
+  .ask-card, .ask-menu.menu-pop, .ask-card.is-closing, .ask-menu.is-closing { animation: none; }
+  .ask-switch-track, .ask-switch-track > span { transition: none; }
+}

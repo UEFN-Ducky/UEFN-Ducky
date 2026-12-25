@@ -66,9 +66,10 @@ const FREE_UEFN_NOTE: &str = "Moved UEFN's idle memory out of RAM (Windows Empty
 const TOOL_SLOW_S: f64 = 30.0;
 const OUTPUT_FRESH_S: f64 = 60.0;
 const AGENT_ORDER: [&str; 5] = ["needs_answer", "needs_approval", "running_command", "silent", "working"];
-/// `close_idle_terminals` closes every agent terminal that is done: "now" is pushed past
-/// the quiet time.
-const ALL_QUIET_S: f64 = 24.0 * 3600.0;
+/// `close_idle_terminals` closes every agent terminal that is done: "now" is pushed past the
+/// quiet time of an empty one, never past what a running command gets (a day until Dec 25 2026:
+/// it ended every background command whose chat had finished its turn).
+const ALL_QUIET_S: f64 = crate::terminals::manager::AGENT_EMPTY_CLOSE_S;
 /// A perf report longer than this is cut to an excerpt (`_perf`).
 const PERF_MAX: usize = 6000;
 /// % of a core over the sample: a worker this busy is in a call.
@@ -511,7 +512,9 @@ fn small_files(base: &Path) -> (Fields, Value, usize) {
     // A sandbox is a chat's folder with its marker, or its own layout (`is_chat_sandbox`).
     let sandbox = |folder: &Path| folder.join(".last_used").is_file() || ["work", "home", "logs"].iter().all(|sub| folder.join(sub).is_dir());
     let named = |name: &str| (1..=80).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    let sandboxes = std::fs::read_dir(base.join("sandboxes")).into_iter().flatten().flatten();
+    // This Ducky's own sandboxes stand where the person put them.
+    let root = if base == crate::app_data_dir() { crate::sandbox::paths::root() } else { base.join("sandboxes") };
+    let sandboxes = std::fs::read_dir(root).into_iter().flatten().flatten();
     let count = sandboxes.filter(|entry| entry.file_name().to_str().is_some_and(named) && entry.path().is_dir() && sandbox(&entry.path())).count();
     (sizes, tool_fallbacks(&falls, now()), count)
 }
@@ -840,32 +843,13 @@ fn program_rows(progs: &[Arc<crate::sandbox::programs::Program>], procs: &Table,
     progs.iter().zip(&trees).map(row).collect()
 }
 
-/// `service.prune`: sandboxes unused for two weeks or whose chat is gone, none with a
-/// running program and none that launched an app. A chat store that can't be read
-/// names no chat gone. The chats removed.
-async fn prune_sandboxes(api: &Arc<Api>) -> Vec<String> {
-    use crate::sandbox::{paths, programs};
-    let busy: HashSet<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
-    let ids = tokio::task::spawn_blocking(paths::list_sandboxes).await.unwrap_or_default();
-    let mut gone: HashSet<String> = HashSet::new();
-    if let Ok(chats) = api.repos.chats().await {
-        for id in ids.iter().filter_map(|row| row["conv_id"].as_str()) {
-            if matches!(chats.conv_account(id.to_string()).await, Ok(None)) {
-                gone.insert(id.to_string());
-            }
-        }
-    }
-    let launched = |dir: &Path| paths::events(dir).iter().any(|event| event["kind"] == "launch" && truthy(&event["name"]));
-    let stale = tokio::task::spawn_blocking(move || {
-        let exists = |id: &str| !gone.contains(id);
-        let stale = paths::stale(paths::now(), Some(&exists));
-        stale.into_iter().filter(|id| !busy.contains(id) && paths::sandbox_dir(id, false).is_ok_and(|dir| !launched(&dir))).collect::<Vec<_>>()
-    });
-    let stale = stale.await.unwrap_or_default();
+/// `service.prune`: clears what `sandbox::prunable` names. The chats removed, or why none was.
+async fn prune_sandboxes(api: &Arc<Api>) -> Result<Vec<String>, String> {
+    let stale = crate::sandbox::prunable(api).await?;
     for id in &stale {
         crate::sandbox::call(api, "clear", &Fields::from_iter([("conv_id".to_string(), json!(id))])).await;
     }
-    stale
+    Ok(stale)
 }
 
 /// `stop_sandbox` (one chat's programs, or every chat's for `all` or none) and
@@ -875,7 +859,14 @@ async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
     let before = rss().await;
     let mut done = Fields::from_iter([("ok".to_string(), true.into()), ("action".to_string(), action.into())]);
     if action == "prune_sandboxes" {
-        done.insert("removed".into(), prune_sandboxes(api).await.into());
+        let (removed, kept) = match prune_sandboxes(api).await {
+            Ok(removed) => (removed, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        done.insert("removed".into(), removed.into());
+        if let Some(why) = kept {
+            done.insert("note".into(), why.into());
+        }
     } else if !target.is_empty() && target != "all" {
         if let Value::Object(said) = crate::sandbox::programs::stop(target, 0).await {
             done.extend(said);
@@ -1293,6 +1284,16 @@ mod tests {
         let source = include_str!("health.rs");
         let walk = &source[source.find("async fn folders(").expect("the walk")..];
         assert!(walk[..walk.find("\n}\n").expect("its end")].contains("walk_storage(&base, sandbox_vm_row)"));
+    }
+
+    #[test]
+    fn closing_the_idle_terminals_leaves_a_running_command_alone() {
+        // A finished chat's terminal that was quiet for five minutes when the clean-up came.
+        let quiet = 300.0 + ALL_QUIET_S;
+        let closes = |quiet, busy, background, children| crate::terminals::manager::should_close_idle(false, false, true, quiet, busy, Some(background), children);
+        assert!(closes(ALL_QUIET_S, false, false, false), "nothing runs in it");
+        assert!(!closes(quiet, false, true, true), "a background command");
+        assert!(!closes(quiet, true, false, true), "a command it waits for");
     }
 
     fn args(words: &[&str]) -> Vec<String> {

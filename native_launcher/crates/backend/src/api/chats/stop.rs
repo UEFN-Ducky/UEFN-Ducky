@@ -61,6 +61,7 @@ pub(super) async fn stop_before_delete(api: &Api, conv_ids: &[String]) {
 async fn clear_sandbox(conv_id: &str) -> serde_json::Value {
     let id = conv_id.to_string();
     if !tokio::task::spawn_blocking(move || paths::exists(&id)).await.unwrap_or(false) {
+        teardown::forget_choices(conv_id).await;
         return serde_json::Value::Null;
     }
     let ended = teardown::chat(None, conv_id, Why::Clear).await;

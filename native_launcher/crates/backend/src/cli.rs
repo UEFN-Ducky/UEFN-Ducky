@@ -24,6 +24,10 @@
 //!
 //! `mcp`: the MCP server on stdin/stdout, for an IDE's agent.
 //!
+//! `sandbox <command> …`: the person's command line for sandboxes (`sandbox::cli`), and
+//! `sandbox-connect <chat>`: what `ssh` starts to reach a Linux sandbox (`sandbox::ssh_door`).
+//! Both ask the running Ducky and start no server of their own.
+//!
 //! `plain-keys`: switch win32 input mode off in the console this runs in
 //! (`terminals::plain_keys` starts it, on Windows).
 //!
@@ -58,7 +62,10 @@ use crate::terminals::plain_keys::{self, COMMAND as PLAIN_KEYS};
 static HEAP: dhat::Alloc = dhat::Alloc;
 
 /// The first word of each command this answers, `--backend`'s own arguments aside.
-pub const COMMANDS: [&str; 9] = ["mcp", "bridge", "migrate", PLAIN_KEYS, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM];
+pub const COMMANDS: [&str; 10] = ["mcp", "bridge", "migrate", PLAIN_KEYS, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, SANDBOX];
+
+/// The person's command line for sandboxes; its words follow (`sandbox list`).
+pub const SANDBOX: &str = "sandbox";
 
 /// Every `sandbox-*` first word belongs to the backend, unknown ones too (they are refused
 /// there with usage, never taken for a launch).
@@ -868,12 +875,27 @@ pub fn release_freed_memory() -> bool {
     true
 }
 
+/// The commands that talk to the running Ducky, with the words after their own. Their code is
+/// an `i32`: `sandbox run` ends with its program's, and Windows' don't fit an [`ExitCode`].
+fn asks_ducky(args: &[String]) -> Option<i32> {
+    let (first, rest) = args.split_first()?;
+    match first.as_str() {
+        SANDBOX => Some(crate::sandbox::cli::main(rest)),
+        crate::sandbox::ssh_door::WORD => Some(i32::from(crate::sandbox::ssh_door::connect_main(rest))),
+        _ => None,
+    }
+}
+
 /// Run the backend with `args` (argv without the program, and without `--backend`).
 pub fn run(args: Vec<String>) -> ExitCode {
     few_malloc_arenas();
     let first = args.first().map(String::as_str);
     if first == Some(PLAIN_KEYS) {
         return if plain_keys::print() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    // Before the `sandbox-…` roles, whose prefix `sandbox-connect` shares.
+    if let Some(code) = asks_ducky(&args) {
+        std::process::exit(code);
     }
     if first.is_some_and(is_sandbox_word) {
         return ExitCode::from(dispatch_sandbox(&args, sandbox_handler));
@@ -1081,6 +1103,41 @@ mod tests {
         }
         assert!(is_command("sandbox-nope"), "unknown sandbox words still go to the backend, to be refused");
         assert!(is_command("mcp") && !is_command("C:/a.verse") && !is_command(""));
+    }
+
+    #[test]
+    fn sandbox_is_a_command() {
+        assert!(is_command("sandbox"));
+        assert!(!is_command("sandboxes") && !is_command("C:/sandbox"));
+        // Its own words and codes, with no Ducky asked: help, and a word it doesn't know.
+        assert_eq!(asks_ducky(&words(&["sandbox", "--help"])), Some(0));
+        assert_eq!(asks_ducky(&words(&["sandbox", "fly"])), Some(i32::from(EXIT_USAGE)));
+    }
+
+    #[test]
+    fn sandbox_connect_reaches_the_door() {
+        assert!(is_command(crate::sandbox::ssh_door::WORD));
+        // The door's own usage: it wants exactly one sandbox.
+        for call in [&["sandbox-connect"][..], &["sandbox-connect", "a", "b"]] {
+            assert_eq!(asks_ducky(&words(call)), Some(i32::from(EXIT_USAGE)));
+        }
+        // `run` asks the door before the roles, which would refuse the word as unknown.
+        assert_eq!(SandboxRole::from_name(crate::sandbox::ssh_door::WORD), None);
+        let source = include_str!("cli.rs");
+        let run = &source[source.find("pub fn run(args: Vec<String>)").unwrap()..];
+        assert!(run.find("asks_ducky(&args)").unwrap() < run.find("is_sandbox_word").unwrap());
+    }
+
+    #[test]
+    fn the_older_words_still_work() {
+        for word in ["mcp", "bridge", "migrate", "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, "sandbox-exec", "sandbox-check", "sandbox-nope"] {
+            assert!(is_command(word), "{word}");
+            assert_eq!(asks_ducky(&words(&[word])), None, "{word} keeps its own route");
+        }
+        assert_eq!(asks_ducky(&[]), None, "a plain start");
+        assert_eq!(asks_ducky(&words(&["--port", "0"])), None);
+        assert_eq!(parse_sandbox(&words(&["sandbox-check", "--full"])).unwrap().role, SandboxRole::Check);
+        assert_eq!(dispatch_sandbox(&words(&["sandbox-nope"]), sandbox_handler), EXIT_USAGE);
     }
 
     #[test]

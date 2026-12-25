@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use windows::core::{w, HSTRING};
 
+use super::ask::Ask;
 use super::session::ask;
 use super::{guard, normalize_url, not_open, push_state, url_parts, with};
 
@@ -29,6 +30,7 @@ const MAX: usize = 100;
 const STARTING: &str = "The Browser is still starting. Try again in a moment.";
 const HOLD: &str = "Ducky is signing in on this page. Try again in a moment.";
 const HTTPS_ONLY: &str = "Give the address of the site's login page. It has to start with https://.";
+const NOT_THERE: &str = "That login isn't there any more.";
 const UNREADABLE: &str = "The saved logins can't be opened on this PC. Remove them and save them again.";
 
 const TICK: Duration = Duration::from_millis(400);
@@ -119,7 +121,7 @@ fn site_of(address: &str) -> Result<(String, String), String> {
 pub(super) fn call(call_id: &str, action: &str, arg: &str) -> Option<Value> {
     match action {
         "account_add" => add(call_id, arg),
-        "account_remove" => Some(remove(arg)),
+        "account_remove" => remove(call_id, arg),
         _ => Some(list()),
     }
 }
@@ -177,25 +179,48 @@ fn save(path: &Path, host: String, url: String, user: String, password: String) 
     Ok(json!({"ok": true, "account": told}))
 }
 
-/// Ducky's own box asks first: any script in the window can call this. A file that doesn't open
-/// any more goes as a whole.
-fn remove(id: &str) -> Value {
-    let Some(path) = file() else { return no(STARTING) };
-    let mut list = match read(&path) {
-        Ok(list) => list,
-        Err(why) if id != "*" => return no(&why),
-        Err(_) => Vec::new(),
+/// Ducky's own dialog asks first: any script in the window can call this. `*`: every login, also of
+/// a file that doesn't open any more.
+fn remove(call_id: &str, id: &str) -> Option<Value> {
+    let Some(path) = file() else { return Some(no(STARTING)) };
+    let (which, what) = if id == "*" {
+        (None, "Delete every login saved for your duckies?".to_string())
+    } else {
+        match read(&path).map(|list| list.into_iter().find(|a| a.id == id)) {
+            Ok(Some(a)) => {
+                let what = format!("Delete the login {} for {}?", a.user, a.host);
+                (Some(a.told()), what)
+            }
+            Ok(None) => return Some(no(NOT_THERE)),
+            Err(why) => return Some(no(&why)),
+        }
     };
-    let what = match list.iter().find(|a| a.id == id) {
-        Some(a) => format!("Delete the login {} for {}?", a.user, a.host),
-        None if id == "*" => "Delete every login saved for your duckies?".to_string(),
-        None => return no("That login isn't there any more."),
-    };
-    if !guard::confirmed(&what) {
+    let fields = json!({"title": what, "lines": ["Your duckies can't sign in with it any more."], "ok": "Delete", "danger": true});
+    let call_id = call_id.to_string();
+    guard::ask(Ask { kind: "confirm", pane: String::new(), fields, plain: what }, move |yes| {
+        super::super::answer(&call_id, Ok(removed(yes, &path, file().as_deref(), which.as_ref())));
+    });
+    None
+}
+
+/// The person answered about `which` login in `path` as it was shown (None: every one). `now`: the
+/// file of the account signed in by now.
+fn removed(yes: bool, path: &Path, now: Option<&Path>, which: Option<&Value>) -> Value {
+    if !yes || now != Some(path) {
         return no("cancelled");
     }
-    list.retain(|a| id != "*" && a.id != id);
-    match write(&path, &list) {
+    // Read again: one may have been saved meanwhile.
+    let mut list = match read(path) {
+        Ok(list) => list,
+        Err(why) if which.is_some() => return no(&why),
+        Err(_) => Vec::new(),
+    };
+    let before = list.len();
+    list.retain(|a| which.is_some_and(|which| a.told() != *which));
+    if which.is_some() && list.len() == before {
+        return no(NOT_THERE);
+    }
+    match write(path, &list) {
         Ok(()) => json!({"ok": true}),
         Err(why) => no(&why),
     }
@@ -612,6 +637,29 @@ pub(super) mod tests {
         assert_eq!((list.len(), list[0].password.as_str()), (1, "new"));
         std::fs::write(&path, b"broken").unwrap();
         assert!(read(&path).is_err(), "never read as no logins: the next save would delete them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_yes_of_the_same_account_deletes_a_login() {
+        let dir = folder("remove");
+        let (path, other) = (dir.join("a.bin"), dir.join("b.bin"));
+        let mut told = Vec::new();
+        for site in ["x.com", "y.com", "z.com"] {
+            told.push(save(&path, site.into(), format!("https://{site}/"), "ducky".into(), PASSWORD.into()).unwrap()["account"].clone());
+        }
+        let left = || read(&path).unwrap().len();
+        let first = Some(&told[0]);
+        assert_eq!((removed(false, &path, Some(&path), first), left()), (no("cancelled"), 3));
+        assert_eq!((removed(true, &path, Some(&other), first), left()), (no("cancelled"), 3), "someone else signed in");
+        assert_eq!((removed(true, &path, None, None), left()), (no("cancelled"), 3));
+        assert_eq!((removed(true, &path, Some(&path), first), left()), (json!({"ok": true}), 2));
+        assert_eq!((removed(true, &path, Some(&path), first), left()), (no(NOT_THERE), 2), "gone meanwhile");
+        assert_eq!((removed(true, &path, Some(&path), None), left()), (json!({"ok": true}), 0));
+        // One that doesn't open: only all of it can go.
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(removed(true, &path, Some(&path), first), no(UNREADABLE));
+        assert_eq!((removed(true, &path, Some(&path), None), left()), (json!({"ok": true}), 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

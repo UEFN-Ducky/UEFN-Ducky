@@ -284,7 +284,7 @@ def test_reports_carry_progress_computed_from_the_plan(notices):
     # Mid-plan: a cancelled point is news for the lead, with how far the sub plan is.
     (mid,) = events.completion_reports(doc(["completed", "pending", "pending", "pending", "pending"]),
                                        doc(["completed", "cancelled", "pending", "pending", "pending"]))
-    assert "Progress: 2/5 steps (40%) · next: Prompt rules" in mid["body"]
+    assert "Progress: 1/4 steps (25%) · next: Prompt rules" in mid["body"]
     # Final: the last point closes the sub plan; the section report says it is all done.
     last = events.completion_reports(doc(["completed"] * 4 + ["pending"]), doc(["completed"] * 5, "completed"))
     assert [r["body"].split("\n")[1] for r in last if "section Rules" in r["body"]] == ["All 5 steps done"]

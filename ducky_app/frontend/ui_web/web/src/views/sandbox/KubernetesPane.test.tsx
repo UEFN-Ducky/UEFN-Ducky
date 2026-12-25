@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { KubernetesPane, MAX_LOG_LINES, budgetShortfall, fromKubeWire, panelKubeApi, type KubeApi, type KubeOverview, type KubeWire } from "./KubernetesPane";
+import { KubernetesPane, MAX_LOG_LINES, budgetShortfall, fromKubeWire, panelKubeApi, withPodUse, type KubeApi, type KubeOverview, type KubeWire } from "./KubernetesPane";
+import { SETTING_UP_TEXT, STARTING_TEXT, START_POLL_MS } from "./clusterStart";
 
-const panel = vi.hoisted(() => ({ sandbox_kube_overview: vi.fn(), sandbox_kube_action: vi.fn() }));
+const panel = vi.hoisted(() => ({ sandbox_kube_overview: vi.fn(), sandbox_kube_action: vi.fn(), sandbox_job: vi.fn() }));
 vi.mock("../../hooks/usePanelApi", () => ({ getApi: () => panel }));
+// The two parts have their own tests: here only that they are there, with which calls.
+const parts = vi.hoisted(() => ({ helm: vi.fn(), options: vi.fn() }));
+vi.mock("./HelmCard", () => ({ default: ({ api }: { api: object }) => (parts.helm(api), <div data-testid="helm-card" />) }));
+vi.mock("./ClusterOptions", () => ({ default: ({ api }: { api: object }) => (parts.options(api), <div data-testid="cluster-options" />) }));
 
 afterEach(cleanup);
 
@@ -40,6 +45,92 @@ it("a running cluster shows workloads, pods and each pod's containers", async ()
   expect(screen.getByText("Deployment/web")).toBeTruthy();
 });
 
+it("a call that never arrived is told in words, with what to do", async () => {
+  render(<KubernetesPane api={{ overview: () => Promise.reject(new TypeError("Failed to fetch")), action: vi.fn() }} />);
+  expect((await screen.findByRole("alert")).textContent).toBe("Ducky did not answer. — Check the connection to your PC, then try again.");
+});
+
+// ── Five kinds by namespace ──
+
+const SHOP: KubeWire = {
+  ...RUNNING,
+  workloads: [
+    ...RUNNING.workloads!,
+    { name: "job", namespace: "default", kind: "Pod", pods: [{ name: "job", state: "Running", restarts: 0 }] },
+    {
+      name: "api", namespace: "shop", kind: "Deployment", rollout: { desired: 2, ready: 0, updated: 0 }, pods: [],
+      events: [{ type: "Warning", reason: "FailedCreate", message: "exceeded quota", count: 9 }],
+    },
+  ],
+  services: [
+    { namespace: "default", name: "web", type: "NodePort", ports: [{ name: "http", port: 80, target: 8080, protocol: "TCP", node_port: 30080 }] },
+    { namespace: "shop", name: "api", type: "ClusterIP", ports: [{ port: 5000, target: 5000, protocol: "TCP", node_port: null }] },
+  ],
+  nodes: [{ name: "d-control-plane", state: "Ready", role: "control-plane", version: "v1.37.0" }, { name: "d-worker", state: "NotReady", reason: "cni not ready", role: "worker" }],
+  events: [
+    { namespace: "shop", about: "ReplicaSet/api-5f6d", type: "Warning", reason: "FailedCreate", message: "exceeded quota", count: 9 },
+    { namespace: "default", about: "Pod/web-7d9f-abc", type: "Normal", reason: "Pulled", message: "image pulled", count: 1 },
+    { namespace: "", about: "Node/d-worker", type: "Normal", reason: "NodeNotReady", message: "", count: 1 },
+  ],
+};
+
+const tabNames = () => screen.getAllByRole("tab").map((t) => t.textContent);
+
+it("the namespace filters each tab and its count; nodes belong to none", async () => {
+  render(<KubernetesPane api={wireApi(SHOP)} />);
+  const select = (await screen.findByLabelText(/Namespace/, { selector: "select" })) as HTMLSelectElement;
+  expect([...select.options].map((o) => o.textContent)).toEqual(["All namespaces", "default", "shop"]);
+  expect(tabNames()).toEqual(["Workloads 3", "Services 2", "Pods 2", "Events 3", "Nodes 2"]);
+
+  fireEvent.change(select, { target: { value: "shop" } });
+  expect(tabNames()).toEqual(["Workloads 1", "Services 1", "Pods 0", "Events 1", "Nodes 2"]);
+  expect(screen.getByText("Deployment/api")).toBeTruthy(); // no pod, still there
+  expect(screen.getByTestId("rollout-shop/Deployment/api").textContent).toBe("0/2 ready · 0 updated");
+  expect(screen.queryByText("Deployment/web")).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: /Pods/ }));
+  expect(screen.getByText("No pods.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: /Events/ }));
+  expect(screen.getAllByTestId("kube-event").map((e) => e.textContent)).toEqual(["FailedCreateReplicaSet/api-5f6dshopexceeded quota9 times"]);
+
+  fireEvent.change(select, { target: { value: "default" } });
+  fireEvent.click(screen.getByRole("tab", { name: /Services/ }));
+  expect(screen.getByTestId("service-default/web").textContent).toContain("80 → 8080/TCP (node port 30080)");
+  expect(screen.queryByTestId("service-shop/api")).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: /Pods/ }));
+  expect(screen.getByTestId("pod-default/job").textContent).toContain("job: running");
+  // The arrow keys move between the tabs and take the focus along.
+  fireEvent.keyDown(screen.getByRole("tab", { name: /Pods/ }), { key: "End" });
+  expect(document.activeElement).toBe(screen.getByRole("tab", { name: /Nodes/, selected: true }));
+  expect(screen.getByTestId("node-d-control-plane").textContent).toContain("ready");
+  expect(screen.getByTestId("node-d-worker").textContent).toContain("not ready: cni not ready");
+});
+
+it("a warning event shows on its workload's row; one without a warning has no chip", async () => {
+  render(<KubernetesPane api={wireApi(SHOP)} />);
+  expect((await screen.findByTestId("warning-shop/Deployment/api")).textContent).toBe("Warning: FailedCreate");
+  // A pod's warning counts for its deployment.
+  expect(screen.getByTestId("warning-default/Deployment/web").textContent).toBe("Warning: BackOff");
+  expect(screen.queryByTestId("warning-default/Pod/job")).toBeNull();
+});
+
+it("services and nodes that couldn't be read are said, never shown as none", async () => {
+  render(<KubernetesPane api={wireApi({ ...RUNNING, objects_error: "kubectl get took longer than 120 s" })} />);
+  expect((await screen.findByText(/took longer than 120 s/)).closest("[role=status]")).toBeTruthy();
+});
+
+it("the Helm card and the cluster options are mounted with their own calls", async () => {
+  const [helmApi, optionsApi] = [{ part: "helm" } as never, { part: "options" } as never];
+  render(<KubernetesPane api={wireApi(RUNNING)} helmApi={helmApi} optionsApi={optionsApi} />);
+  expect(await screen.findByTestId("helm-card")).toBeTruthy();
+  expect(parts.helm).toHaveBeenLastCalledWith(helmApi);
+  expect(parts.options).toHaveBeenLastCalledWith(optionsApi);
+  cleanup();
+  // No cluster: its options can be chosen before the start, releases can't exist.
+  render(<KubernetesPane api={wireApi({ ok: true, state: "none", cluster: null, workloads: [] })} helmApi={helmApi} optionsApi={optionsApi} />);
+  expect(await screen.findByTestId("cluster-options")).toBeTruthy();
+  expect(screen.queryByTestId("helm-card")).toBeNull();
+});
+
 it("no cluster shows the Start state; a refusal or an unsupported PC says why", async () => {
   render(<KubernetesPane api={wireApi({ ok: true, state: "none", cluster: null, workloads: [] })} />);
   const start = (await screen.findByRole("button", { name: "Start a real cluster…" })) as HTMLButtonElement;
@@ -51,6 +142,30 @@ it("no cluster shows the Start state; a refusal or an unsupported PC says why", 
   cleanup();
   render(<KubernetesPane api={wireApi({ ok: false, state: "unreachable", error: "kubectl failed" })} />);
   expect((await screen.findByRole("alert")).textContent).toContain("kubectl failed");
+});
+
+it("what the pods use comes after the overview, and a cluster without figures says 'not measured yet'", async () => {
+  const pods = vi.fn(async () => [{ name: "web-7d9f-abc", namespace: "default", memory_mb: 48, cpu_percent: 2 }, { name: "coredns", namespace: "kube-system", memory_mb: 20, cpu_percent: 1 }]);
+  const answered = fromKubeWire(RUNNING);
+  const cluster = answered.ok ? answered.overview.cluster! : null;
+  render(<KubernetesPane api={{ ...wireApi(RUNNING), pods }} />);
+  expect(await screen.findByText(/now 68 MB · 3% CPU/)).toBeTruthy();
+  expect(pods).toHaveBeenCalledWith(cluster!.id);
+  expect(screen.getByTestId("pod-default/web-7d9f-abc").textContent).toContain("48 MB · 2% CPU");
+  cleanup();
+  render(<KubernetesPane api={{ ...wireApi(RUNNING), pods: async () => [] }} />);
+  expect(await screen.findByText(/now use not measured yet/)).toBeTruthy();
+  // No figure is made up: an empty answer leaves the overview as it was.
+  if (answered.ok) expect(withPodUse(answered.overview, [])).toBe(answered.overview);
+});
+
+it("a cluster page that can't be read offers Retry", async () => {
+  const overview = vi.fn(async () => fromKubeWire(RUNNING));
+  overview.mockResolvedValueOnce(fromKubeWire({ ok: false, state: "unreachable", error: "kubectl failed" }));
+  render(<KubernetesPane api={{ overview, action: vi.fn() }} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("kubectl failed");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("ducky-c1: running")).toBeTruthy();
 });
 
 it("the panel call names the chat and the project", async () => {
@@ -259,11 +374,15 @@ it("cancelling the claim confirmation sends nothing", async () => {
   expect(api.action).not.toHaveBeenCalled();
 });
 
-it("a stop refused over claims shows the refusal with a way to delete the claim", async () => {
+it("a removal refused over claims shows the refusal with a way to delete the claim", async () => {
   const api = fakeApi(base({ mode: "cluster", cluster: cluster() }), { ok: false, code: "invalid", error: HOLDS });
   render(<KubernetesPane api={api} />);
   expect(screen.queryByLabelText("Kept claims")).toBeNull();
-  fireEvent.click(await screen.findByRole("button", { name: "Stop cluster" }));
+  // Stop keeps the work, so only a removal answers this.
+  fireEvent.click(await screen.findByRole("button", { name: "Remove cluster…" }));
+  const ask = within(screen.getByRole("dialog", { name: "Remove cluster" }));
+  fireEvent.click(ask.getByRole("checkbox"));
+  fireEvent.click(ask.getByRole("button", { name: "Remove" }));
   expect((await screen.findByRole("alert")).textContent).toContain("PersistentVolumeClaim");
   const claims = screen.getByLabelText("Kept claims");
   const del = within(claims).getByRole("button", { name: "Delete claim…" }) as HTMLButtonElement;
@@ -273,7 +392,7 @@ it("a stop refused over claims shows the refusal with a way to delete the claim"
   expect(del.disabled).toBe(true); // not a claim id
   fireEvent.change(input, { target: { value: "default/data-db-0" } });
   fireEvent.click(del);
-  expect(api.action).toHaveBeenCalledTimes(1); // only the stop so far
+  expect(api.action).toHaveBeenCalledTimes(1); // only the removal so far
   fireEvent.click(within(screen.getByRole("dialog", { name: "Delete claim" })).getByRole("button", { name: "Delete data" }));
   await waitFor(() => expect(api.action).toHaveBeenLastCalledWith("claim_delete", { target: "default/data-db-0" }, 1));
 });
@@ -314,12 +433,14 @@ it("a running cluster off the wire shows every action, and each click sends its 
   expect(screen.queryByRole("button", { name: "Start a real cluster…" })).toBeNull();
 });
 
-it("the wire's own supports list wins; a stopped cluster offers only Start", async () => {
+it("the wire's own supports list wins; a stopped cluster offers only Start and Remove", async () => {
   const own = fromKubeWire({ ...RUNNING, supports: ["logs"] });
   expect(own.ok && own.overview.supports).toEqual(["logs"]);
   render(<KubernetesPane api={wireApi({ ok: true, state: "stopped", cluster: "ducky-c1", workloads: [] })} />);
   expect(await screen.findByRole("button", { name: "Start cluster" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /Stop|Remove|Load image|Start workload/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Remove cluster…" })).toBeTruthy();
+  expect(screen.getByTestId("kube-cost").textContent).toMatch(/no cluster memory used/);
+  expect(screen.queryByRole("button", { name: /Stop|Load image|Start workload/ })).toBeNull();
 });
 
 it("a pod's Logs shows the backend's lines as text, never blank lines", async () => {
@@ -356,6 +477,93 @@ it("a two-container pod's Logs offers each container and sends the chosen one; o
   const solo = await screen.findByLabelText("Logs for default/web-7d9f-abc");
   expect(within(solo).queryByLabelText(/Container/)).toBeNull();
   expect(panel.sandbox_kube_action).toHaveBeenLastCalledWith("logs", { target: "default/web-7d9f-abc", chat_id: "c1" }, 2, "c1");
+});
+
+// ── A start that takes longer than the page's call (`tools.rs` cluster_on_its_way) ──
+
+const SETTING_UP = { ok: true, state: "setting_up", note: "Ducky's Linux VM is being set up first. Call sandbox_k8s_start again in a few minutes." };
+const ON_ITS_WAY = {
+  ok: true, state: "starting", fallback: null, note: "The cluster is still starting. sandbox_job_status(id=7) follows it.",
+  job: { id: 7, resource: "ducky-c1", state: "running", detail: "", progress: [], exit_code: null, stdout: null, stderr: null },
+};
+/** `sandbox_job` as `page_job` answers it. */
+const startJob = (state: string, over = {}) => ({
+  ok: true,
+  job: { id: "7", job_id: 7, row_id: null, action: "cluster-start", kind: "service cluster-start", resource: "ducky-c1", chat: "c1", state, started: 0, ended: null, error: null, lines: [], ...over },
+});
+
+async function startSlowly() {
+  panel.sandbox_kube_overview.mockReset().mockResolvedValue({ ok: true, state: "none", cluster: null, workloads: [], generation: 1 });
+  panel.sandbox_kube_action.mockReset();
+  panel.sandbox_job.mockReset();
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const page = render(<KubernetesPane api={panelKubeApi("c1")} />);
+  const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  await wait(0);
+  return { ...page, wait };
+}
+async function clickStart(wait: (ms: number) => Promise<void>) {
+  fireEvent.click(screen.getByRole("button", { name: "Start a real cluster…" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start cluster" }));
+  await wait(0);
+}
+const startingText = () => screen.queryByTestId("kube-starting")?.textContent;
+
+it("a start that goes on by itself is followed through the VM's set-up and its job to the running cluster", async () => {
+  vi.useFakeTimers();
+  try {
+    const { wait } = await startSlowly();
+    panel.sandbox_kube_action.mockResolvedValueOnce(SETTING_UP).mockResolvedValue(ON_ITS_WAY);
+    panel.sandbox_job.mockResolvedValue(startJob("running", { lines: ["Creating cluster", "Ensuring node image "] }));
+    await clickStart(wait);
+    // The page's own words: the note names an agent's tools.
+    expect(startingText()).toBe(SETTING_UP_TEXT);
+    expect(panel.sandbox_job).not.toHaveBeenCalled();
+
+    await wait(START_POLL_MS);
+    expect(startingText()).toBe(STARTING_TEXT);
+    expect((screen.getByRole("button", { name: "Start a real cluster…" }) as HTMLButtonElement).disabled).toBe(true);
+    await wait(START_POLL_MS);
+    expect(panel.sandbox_job).toHaveBeenLastCalledWith("7");
+    expect(startingText()).toBe(`${STARTING_TEXT} Now: Ensuring node image`);
+    // An ask that got no answer ends nothing.
+    panel.sandbox_job.mockRejectedValueOnce(new Error("Failed to fetch"));
+    await wait(START_POLL_MS);
+    expect(startingText()).toContain(STARTING_TEXT);
+
+    panel.sandbox_kube_overview.mockResolvedValue({ ...RUNNING, generation: 2 });
+    panel.sandbox_job.mockResolvedValue(startJob("done"));
+    await wait(START_POLL_MS);
+    await wait(0);
+    expect(screen.getByText("ducky-c1: running")).toBeTruthy();
+    expect(startingText()).toBeUndefined();
+    expect(panel.sandbox_kube_action).toHaveBeenCalledTimes(2); // the job is followed, not started again
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("a start that fails later says why and can be tried again; a closed page asks no more", async () => {
+  vi.useFakeTimers();
+  try {
+    const { wait, unmount } = await startSlowly();
+    panel.sandbox_kube_action.mockResolvedValue(ON_ITS_WAY);
+    panel.sandbox_job.mockResolvedValue(startJob("failed", { error: "kind create cluster: no space left on device" }));
+    await clickStart(wait);
+    await wait(START_POLL_MS);
+    expect(screen.getByRole("alert").textContent).toContain("no space left on device");
+    expect(startingText()).toBeUndefined();
+    expect((screen.getByRole("button", { name: "Start a real cluster…" }) as HTMLButtonElement).disabled).toBe(false);
+
+    panel.sandbox_job.mockClear();
+    await clickStart(wait);
+    expect(screen.queryByRole("alert")).toBeNull();
+    unmount();
+    await wait(START_POLL_MS * 3);
+    expect(panel.sandbox_job).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("claim_delete reaches the backend with the target and the chat last", async () => {

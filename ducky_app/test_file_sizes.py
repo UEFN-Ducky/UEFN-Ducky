@@ -21,7 +21,7 @@ _SKIP_DIRS = {"__pycache__", "node_modules", ".venv", "venv", "build", "dist"}
 SPLITTING: dict[str, int] = {
     'backend/agent/coding_agents/plans.py': 2054,
     'backend/automations/runner.py': 2821,
-    'backend/tools/panel/ducky_panel.py': 2739,
+    'backend/tools/panel/ducky_panel.py': 2730,
     'backend/workspace/journal.py': 1932,
     'frontend/duckyos_account.py': 2732,
     'frontend/ui_web/browser_overlay.py': 1624,

@@ -3,7 +3,7 @@
 //! from Settings with none stops it unless a container is working. Closing the app stops it
 //! too ([`super::at_close`]); a machine an earlier run left up gets the same timer. A
 //! lease is a hold with an end: it runs out by itself, so a holder that went away can't keep
-//! the machine up.
+//! the machine up. The time the PC sleeps is no idle time ([`Idle::slept`]).
 //! The clock is passed in, so tests never sleep minutes.
 
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use super::contracts::{EngineState, Health};
 use super::engine::{self, Driver, PodmanDriver, VmEngine};
+use crate::sandbox::health_watch;
 
 /// The idle time until Settings is read (`sandbox_idle_stop_minutes`' default).
 pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -89,7 +90,18 @@ impl Idle {
 
     pub fn hold(self: &Arc<Self>) -> Hold {
         self.with(|c| c.holds += 1);
-        Hold(Arc::clone(self))
+        Hold { idle: Arc::clone(self), counts: true }
+    }
+
+    /// The PC slept and this clock counted `counted` of it: every time kept here moves on by
+    /// that much, so the idle time and the leases go on where they were.
+    pub fn slept(&self, counted: Duration) {
+        self.with(|c| {
+            c.last_used += counted;
+            for until in c.leases.values_mut() {
+                *until += counted;
+            }
+        });
     }
 
     /// Keep the machine up until `until` or [`Idle::end_lease`], whichever comes first.
@@ -146,24 +158,51 @@ impl Idle {
 
 /// Keeps the machine running while it lives; its drop counts as the last use.
 #[must_use = "the machine may stop as soon as the hold is dropped"]
-pub struct Hold(Arc<Idle>);
+pub struct Hold {
+    idle: Arc<Idle>,
+    /// Its end is a use. False for the watch's own look at the clock.
+    counts: bool,
+}
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.0.with(|c| {
+        self.idle.with(|c| {
             c.holds = c.holds.saturating_sub(1);
-            c.last_used = c.last_used.max(Instant::now());
+            if self.counts {
+                c.last_used = c.last_used.max(Instant::now());
+            }
         });
     }
 }
 
+/// `engine`'s idle clock, looked up without counting as a use.
+fn clock_of(engine: &VmEngine) -> Arc<Idle> {
+    let mut hold = engine.hold();
+    hold.counts = false;
+    Arc::clone(&hold.idle)
+}
+
 /// Look at most every 30 s, and when the idle time runs out, and stop `engine`'s machine once
-/// it has been idle long enough ([`Idle::next_look`]).
+/// it has been idle long enough ([`Idle::next_look`]). A look that comes far too late is a PC
+/// that slept: the sleep is taken out of the idle time before the stop is judged, and
+/// `health_watch` repairs what a sleep or another network broke.
 #[allow(clippy::disallowed_methods)] // the sleep is on its own thread
 pub fn watch(engine: Arc<VmEngine>) {
-    let _ = std::thread::Builder::new().name("sandbox-vm-idle".into()).spawn(move || loop {
-        std::thread::sleep(engine.next_idle_look(Instant::now()));
-        engine.stop_if_idle(Instant::now());
+    let _ = std::thread::Builder::new().name("sandbox-vm-idle".into()).spawn(move || {
+        let clock = clock_of(&engine);
+        let mut way_out = health_watch::WayOut::now();
+        loop {
+            let (wait, before) = (engine.next_idle_look(Instant::now()), health_watch::Mark::now());
+            std::thread::sleep(wait);
+            if let Some(gap) = before.gap(health_watch::Mark::now(), wait) {
+                clock.slept(gap.counted);
+                health_watch::woke(gap);
+            }
+            if way_out.changed(health_watch::way_out()) {
+                health_watch::network_changed();
+            }
+            engine.stop_if_idle(Instant::now());
+        }
     });
 }
 
@@ -345,7 +384,41 @@ mod tests {
         // The watch sleeps for this look, not for a fixed 30 s.
         let source = include_str!("idle.rs");
         let watch = &source[source.find("pub fn watch(").unwrap()..source.find("static SETTING").unwrap()];
-        assert!(watch.contains("std::thread::sleep(engine.next_idle_look(Instant::now()))"), "{watch}");
+        assert!(watch.contains("(engine.next_idle_look(Instant::now()), health_watch::Mark::now())") && watch.contains("std::thread::sleep(wait);"), "{watch}");
+        // A sleep is taken out before the stop is judged.
+        assert!(watch.find("clock.slept(gap.counted)").unwrap() < watch.find("engine.stop_if_idle(").unwrap(), "{watch}");
+    }
+
+    #[test]
+    fn sleep_is_not_idle_time() {
+        let idle = Arc::new(Idle::new(Duration::from_secs(600)));
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        idle.touch(t0);
+        // Two minutes idle, then the lid is closed for seven hours (Windows' clock counts them).
+        let night = 7 * 3600;
+        idle.slept(Duration::from_secs(night));
+        assert!(!idle.due(at(night + 120)), "two idle minutes, not seven hours");
+        assert!(!idle.due(at(night + 599)));
+        assert!(idle.due(at(night + 600)), "the idle time goes on where it was");
+        // Linux's clock stood still: nothing to take out.
+        idle.touch(at(night + 700));
+        idle.slept(Duration::ZERO);
+        assert!(idle.due(at(night + 1300)));
+        // A lease keeps the time it had left.
+        idle.lease(1, at(night + 1400));
+        idle.slept(Duration::from_secs(night));
+        assert_eq!(idle.holds(), 1);
+        assert!(!idle.due(at(2 * night + 1399)));
+    }
+
+    #[test]
+    fn looking_the_clock_up_is_no_use_of_the_machine() {
+        let (e, _fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        let clock = clock_of(&e);
+        let used = clock.with(|c| c.last_used);
+        assert!(Arc::ptr_eq(&clock, &clock_of(&e)));
+        assert_eq!((clock.with(|c| c.last_used), clock.holds()), (used, 0));
     }
 
     #[test]

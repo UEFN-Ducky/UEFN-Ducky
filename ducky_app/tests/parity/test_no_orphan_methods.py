@@ -38,7 +38,8 @@ def _sent_to_the_plugin_host() -> dict[str, str]:
     """Every method name Ducky-Backend sends as the plugin host's `panel_method` op -> the file."""
     patterns = (
         r'forward\([^,()]+,\s*"(\w+)"',  # panel_methods::forward(api, "name", route, args)
-        r'"method":\s*"(\w+)",\s*"args"',  # json!({"method": "name", "args": ..}) to a host
+        # json!({"method": "name", "args": ..}) to a host; a button the page draws has a label first.
+        r'json!\(\{\s*"method":\s*"(\w+)",\s*"args"',
         r'^\s*"(\w+)"\s*=>\s*(?:Plugin|Shared|Every)\b',  # panel_methods.rs TABLE
     )
     sent: dict[str, str] = {}
@@ -63,6 +64,7 @@ def test_every_method_sent_to_the_plugin_host_has_a_handler() -> None:
 
     sent = _sent_to_the_plugin_host()
     assert len(sent) > 50, sorted(sent)  # the scan still finds the forwarders
+    assert {"update_installed_plugins", "tick_plugin_checks", "media_makers"} <= set(sent)  # and the json!({"method" ones
     unknown = sorted(f"{name} ({where})" for name, where in sent.items() if name not in panel_methods.METHODS)
     assert unknown == [], f"the plugin host has no handler for: {unknown}"
 

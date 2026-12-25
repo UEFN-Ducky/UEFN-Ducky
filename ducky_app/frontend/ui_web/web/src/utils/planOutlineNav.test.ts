@@ -45,9 +45,21 @@ describe("planAtFocus", () => {
 });
 
 describe("progressForNodes", () => {
-  it("counts the whole subtree", () => {
+  it("counts the steps of the whole subtree, never the titles", () => {
     const p = progressForNodes(nodes);
-    expect(p.total).toBe(4);
-    expect(p.completed).toBe(1);
+    expect(p.total).toBe(2);
+    expect(p.completed).toBe(0);
+  });
+
+  // The same plan is counted in tree.rs and test_plan_progress.py.
+  it("counts 4 of a plan with 2 titles and 5 steps, 1 of them cancelled", () => {
+    const step = (id: string, status: PlanNode["status"]): PlanNode => ({ id, content: id, status, children: [] });
+    const two: PlanNode[] = [
+      { id: "t1", content: "First", status: "completed", children: [step("a", "completed"), step("b", "cancelled")] },
+      { id: "t2", content: "Second", status: "in_progress",
+        children: [step("c", "completed"), step("d", "in_progress"), step("e", "pending")] },
+    ];
+    expect(progressForNodes(two)).toEqual({ total: 4, completed: 2, cancelled: 1, in_progress: 1, pending: 1 });
+    expect(progressForNodes([step("a", "completed")])).toMatchObject({ total: 1, completed: 1 });
   });
 });

@@ -2,17 +2,21 @@
 // memory) apart from a real isolated cluster that Ducky runs in its own machine.
 // Nothing starts on its own: a cluster starts only after the person reviews its
 // memory, what works and what doesn't. Ducky never uses the host's kube context.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getApi } from "../../hooks/usePanelApi";
 import type {
   SandboxBudget,
   SandboxErrorCode,
-  SandboxJob,
   SandboxMeter,
   SandboxReply,
   SandboxRowState,
 } from "../../types/panel";
+import ClusterOptions, { type ClusterOptionsApi } from "./ClusterOptions";
+import HelmCard, { type HelmCardApi } from "./HelmCard";
+import { followStart } from "./clusterStart";
 import type { SandboxPageProps } from "./pageContract";
+import { plainCluster } from "./plainName";
+import { failedCall } from "./sandboxApi";
 import styles from "./KubernetesPane.module.css";
 
 // ── Reply shapes for sandbox_kube_overview / sandbox_kube_action (served by sandbox/mod.rs). ──
@@ -68,6 +72,37 @@ export interface KubeWorkload {
   /** Real clusters only. */
   rollout?: { desired: number; ready: number; updated: number } | null;
   pods: KubePod[];
+  /** The newest warning of the workload or one of its pods. */
+  warning?: { reason: string; message: string } | null;
+}
+
+export interface KubeService {
+  namespace: string;
+  name: string;
+  /** ClusterIP, NodePort, LoadBalancer, ExternalName */
+  type: string;
+  ports: { name?: string | null; port: number; target?: number | string | null; protocol?: string; node_port?: number | null }[];
+}
+
+export interface KubeNode {
+  name: string;
+  /** Ready | NotReady */
+  state: string;
+  /** Why it isn't ready. */
+  reason?: string | null;
+  role?: string;
+  version?: string | null;
+}
+
+export interface KubeEvent {
+  /** Empty for a node's event. */
+  namespace: string;
+  /** e.g. "Pod/web-1" */
+  about: string;
+  type?: string | null;
+  reason?: string | null;
+  message?: string | null;
+  count?: number | null;
 }
 
 export interface KubeManifest {
@@ -108,6 +143,12 @@ export interface KubeOverview {
   images: string[];
   /** Kept claims, when the backend lists them. */
   claims?: KubeClaim[];
+  services?: KubeService[];
+  nodes?: KubeNode[];
+  /** Newest first. */
+  events?: KubeEvent[];
+  /** Why deployments, services and nodes couldn't be read; the pods still show. */
+  objects_error?: string;
 }
 
 export interface KubeActionArgs {
@@ -118,13 +159,31 @@ export interface KubeActionArgs {
   container?: string;
 }
 
+export interface PodUse {
+  name: string;
+  namespace?: string;
+  memory_mb?: number;
+  cpu_percent?: number;
+}
+
+/** An action's answer. A start that takes longer than the page's call answers early and goes on by
+ *  itself: `starting` names its job, `setting_up` waits for Ducky's Linux VM first. */
+export type KubeAnswer = SandboxReply<{ job?: { id: string | number }; lines?: string[]; state?: string }>;
+
+/** `sandbox_job` for a cluster's start; `lines` is what it said, oldest first. */
+export type KubeJobAnswer = { ok: true; job: { state: string; error?: string | null; lines?: string[] } } | { ok: false; code?: string; error?: string };
+
 export interface KubeApi {
+  /** What each pod of the running cluster uses now; read after the overview, which has no figures. */
+  pods?(clusterId: string): Promise<PodUse[]>;
   overview(project?: string): Promise<SandboxReply<{ overview: KubeOverview }>>;
   action(
     action: KubeAction,
     args: KubeActionArgs,
     generation: number,
-  ): Promise<SandboxReply<{ job?: SandboxJob; lines?: string[] }>>;
+  ): Promise<KubeAnswer>;
+  /** How a start that goes on by itself is getting on. */
+  job?(id: string): Promise<KubeJobAnswer>;
 }
 
 export type KubeNavigate = { kind: "limits"; budget: "clusters" } | { kind: "project"; project: string };
@@ -163,7 +222,7 @@ function mb(n: number): string {
 }
 
 function meterText(m: SandboxMeter | null | undefined): string {
-  return m ? `${mb(m.memory_mb)} · ${Math.round(m.cpu_percent)}% CPU` : "use unavailable";
+  return m ? `${mb(Math.round(m.memory_mb))} · ${Math.round(m.cpu_percent)}% CPU` : "use not measured yet";
 }
 
 const POD_BAD = new Set(["failed", "crashloop"]);
@@ -171,6 +230,8 @@ const POD_BAD = new Set(["failed", "crashloop"]);
 /** Panel methods not yet in PanelApi's type. Arguments bind by position, `chat_id` last
  *  (`project=''`, `chat_id=''` / `action`, `args`, `generation`, `chat_id=''`). */
 interface KubePanelMethods {
+  sandbox_pods?: (rowId: string) => Promise<unknown>;
+  sandbox_job?: (jobId: string) => Promise<unknown>;
   sandbox_kube_overview?: (project: string, chatId: string) => Promise<unknown>;
   sandbox_kube_action?: (action: KubeAction, args: KubeActionArgs & { chat_id: string }, generation: number, chatId: string) => Promise<unknown>;
 }
@@ -179,6 +240,8 @@ interface KubePanelMethods {
 export const NO_KUBE_CHAT = "Pick a row or open the Sandbox tab from a chat: a cluster belongs to one chat.";
 
 const disconnected = { ok: false as const, code: "disconnected" as const, error: "Ducky's backend is not answering" };
+
+type WireEvent = { type?: string | null; reason?: string | null; message?: string | null; count?: number | null };
 
 /** `sandbox_kube_overview` as the backend answers it: the chat's cluster and what runs in it. */
 export interface KubeWire {
@@ -195,23 +258,31 @@ export interface KubeWire {
     name: string;
     namespace: string;
     kind: string;
+    /** Deployments only. */
+    rollout?: KubeWorkload["rollout"];
+    events?: WireEvent[];
     pods: {
       name: string;
       state: string;
       restarts: number;
       containers?: KubeContainer[];
-      events?: { type?: string; reason?: string; message?: string; count?: number }[];
+      events?: WireEvent[];
     }[];
   }[];
   claims?: KubeClaim[];
+  services?: KubeService[];
+  nodes?: KubeNode[];
+  events?: KubeEvent[];
+  objects_error?: string;
   /** The page's actions, when the backend lists them; else `KUBE_RUNS` for the state. */
   supports?: KubeAction[];
 }
 
-/** What `sandbox_kube_action` runs (`tools.rs` tab_kube_action) for a running cluster, and for one that isn't.
+/** What `sandbox_kube_action` runs (`tools.rs` tab_kube_action) for a running cluster, a stopped one, and without one.
  *  `claim_delete` shows with the claims, not through this list. */
-export const KUBE_RUNS: { running: KubeAction[]; idle: KubeAction[] } = {
+export const KUBE_RUNS: { running: KubeAction[]; stopped: KubeAction[]; idle: KubeAction[] } = {
   running: ["cluster_stop", "cluster_remove", "apply", "workload_stop", "image_load", "logs"],
+  stopped: ["cluster_start", "cluster_remove"],
   idle: ["cluster_start"],
 };
 
@@ -220,12 +291,34 @@ const CLUSTER_SIZE = { memory_mb: 4096, cpus: 2 };
 
 const POD_STATE: Record<string, KubePod["state"]> = { Running: "running", Pending: "pending", Failed: "failed", Succeeded: "stopped", CrashLoopBackOff: "crashloop" };
 
+/** The first warning in lists that are newest first; the workload's own come before its pods'. */
+function newestWarning(events: WireEvent[]): KubeWorkload["warning"] {
+  const w = events.find((e) => e.type === "Warning");
+  return w ? { reason: w.reason || "Warning", message: w.message ?? "" } : null;
+}
+
+/** The overview with what each pod uses now (`sandbox_pods`), and the cluster with their sum. */
+export function withPodUse(ov: KubeOverview, pods: readonly PodUse[]): KubeOverview {
+  if (!ov.cluster || !pods.length) return ov;
+  const at = Math.floor(Date.now() / 1000);
+  const useOf = (p: KubePod) => {
+    const hit = pods.find((x) => x.name === p.name && (!x.namespace || x.namespace === p.namespace));
+    return hit?.memory_mb == null ? p.meter : { memory_mb: hit.memory_mb, cpu_percent: hit.cpu_percent ?? 0, at };
+  };
+  const sum = (key: "memory_mb" | "cpu_percent") => pods.reduce((n, p) => n + (p[key] ?? 0), 0);
+  return {
+    ...ov,
+    cluster: { ...ov.cluster, meter: { memory_mb: sum("memory_mb"), cpu_percent: sum("cpu_percent"), at } },
+    workloads: ov.workloads.map((w) => ({ ...w, pods: w.pods.map((p) => ({ ...p, meter: useOf(p) })) })),
+  };
+}
+
 /** The backend's overview as the page's: a cluster it names is Ducky's own (it is found in Ducky's registry). */
 export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview }> {
   if (!w.ok) return { ok: false, code: w.code ?? "unavailable", error: w.error ?? "The cluster didn't answer.", fix: w.fix } as SandboxReply<{ overview: KubeOverview }>;
   const running = w.state === "running";
   const cluster: KubeCluster | null = w.cluster
-    ? { id: w.cluster, name: w.cluster, state: running ? "running" : "stopped", owned: true, ...CLUSTER_SIZE, meter: null, discards: [] }
+    ? { id: w.cluster, name: w.cluster, state: running ? "running" : "stopped", owned: true, ...CLUSTER_SIZE, meter: null, discards: ["Everything in it: workloads, services and loaded images"] }
     : null;
   const overview: KubeOverview = {
     mode: cluster ? "cluster" : "files",
@@ -234,13 +327,15 @@ export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview
     cluster,
     required: CLUSTER_SIZE,
     budget: { kind: "clusters", auto: true, ...CLUSTER_SIZE },
-    supports: w.supports ?? (running ? KUBE_RUNS.running : KUBE_RUNS.idle),
+    supports: w.supports ?? KUBE_RUNS[running ? "running" : cluster ? "stopped" : "idle"],
     unsupported: [],
     workloads: (w.workloads ?? []).map((wl) => ({
       id: `${wl.namespace}/${wl.kind}/${wl.name}`,
       namespace: wl.namespace,
       kind: wl.kind,
       name: wl.name,
+      rollout: wl.rollout ?? null,
+      warning: newestWarning([...(wl.events ?? []), ...wl.pods.flatMap((p) => p.events ?? [])]),
       pods: wl.pods.map((p) => ({
         id: `${wl.namespace}/${p.name}`,
         name: p.name,
@@ -255,6 +350,10 @@ export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview
     manifests: [],
     images: [],
     claims: w.claims ?? [],
+    services: w.services ?? [],
+    nodes: w.nodes ?? [],
+    events: w.events ?? [],
+    objects_error: w.objects_error,
   };
   return { ok: true, generation: w.generation ?? 0, overview } as SandboxReply<{ overview: KubeOverview }>;
 }
@@ -270,11 +369,16 @@ export function panelKubeApi(chatId = ""): KubeApi {
       const w = r as KubeWire & { overview?: KubeOverview };
       return w.overview ? (w as unknown as SandboxReply<{ overview: KubeOverview }>) : fromKubeWire(w);
     },
+    pods: async (clusterId) => {
+      const r = (await api()?.sandbox_pods?.(clusterId)) as { ok?: boolean; pods?: PodUse[] } | undefined;
+      return r?.ok !== false ? r?.pods ?? [] : [];
+    },
     action: async (a, args, g) => {
       if (!chatId) return noChat;
       const r = await api()?.sandbox_kube_action?.(a, { ...args, chat_id: chatId }, g, chatId);
-      return (r ?? disconnected) as SandboxReply<{ job?: SandboxJob; lines?: string[] }>;
+      return (r ?? disconnected) as KubeAnswer;
     },
+    job: async (id) => ((await api()?.sandbox_job?.(id)) ?? disconnected) as KubeJobAnswer,
   };
 }
 
@@ -284,11 +388,14 @@ export interface KubernetesPaneProps {
   narrow?: boolean;
   onNavigate?(to: KubeNavigate): void;
   captureFocus?(): () => void;
+  /** The Helm card's and the cluster options' calls for this cluster's chat; each shows with its own. */
+  helmApi?: HelmCardApi;
+  optionsApi?: ClusterOptionsApi;
 }
 
 type Refusal = { code: SandboxErrorCode; error: string; fix?: string };
 
-export function KubernetesPane({ api, project, narrow = false, onNavigate, captureFocus }: KubernetesPaneProps) {
+export function KubernetesPane({ api, project, narrow = false, onNavigate, captureFocus, helmApi, optionsApi }: KubernetesPaneProps) {
   const [ov, setOv] = useState<KubeOverview | null>(null);
   const [gen, setGen] = useState(0);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
@@ -298,6 +405,9 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   const [reviewed, setReviewed] = useState(false);
   const [logs, setLogs] = useState<{ pod: string; container?: string; lines: string[] } | null>(null);
   const [reload, setReload] = useState(0);
+  /** What a start that goes on by itself is doing; empty = none is followed. */
+  const [starting, setStarting] = useState("");
+  const closed = useRef(new AbortController());
   const restoreFocus = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -309,20 +419,38 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
           setOv(r.overview);
           setGen(r.generation);
           setRefusal(null);
+          const { cluster } = r.overview;
+          if (cluster?.owned && cluster.state === "running") void api.pods?.(cluster.id).then((pods) => live && setOv((now) => now && withPodUse(now, pods)), () => undefined);
         } else setRefusal(r);
       },
-      (e: Error) => live && setRefusal({ code: "disconnected", error: e.message }),
+      (e: unknown) => live && setRefusal(failedCall(e)),
     );
     return () => {
       live = false;
     };
   }, [api, project, reload]);
 
+  // The page closed, or shows another chat's cluster: the start goes on, nobody asks after it here.
+  useEffect(() => {
+    const now = new AbortController();
+    closed.current = now;
+    setBusy(null);
+    setStarting("");
+    return () => now.abort();
+  }, [api]);
+
   const run = useCallback(
     async (action: KubeAction, args: KubeActionArgs = {}) => {
       setBusy(`${action}:${args.target ?? args.image ?? args.manifest ?? ""}`);
+      const { signal } = closed.current;
       try {
-        const r = await api.action(action, args, gen);
+        const ask = () => api.action(action, args, gen);
+        let r = await ask();
+        if (action === "cluster_start" && r.ok) {
+          setRefusal(null);
+          r = await followStart(api, r, ask, (text) => signal.aborted || setStarting(text), signal);
+        }
+        if (signal.aborted) return;
         if (!r.ok) {
           setRefusal(r);
           if (r.code === "stale_generation") setReload((n) => n + 1);
@@ -332,9 +460,12 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
         if (action === "logs") setLogs({ pod: args.target ?? "", container: args.container, lines: (r.lines ?? []).slice(-MAX_LOG_LINES) });
         else setReload((n) => n + 1);
       } catch (e) {
-        setRefusal({ code: "disconnected", error: (e as Error).message });
+        setRefusal(failedCall(e));
       } finally {
-        setBusy(null);
+        if (!signal.aborted) {
+          setBusy(null);
+          setStarting("");
+        }
       }
     },
     [api, gen],
@@ -361,7 +492,12 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   if (!ov) {
     return (
       <section className={styles.pane} aria-label="Kubernetes">
-        {refusal ? <RefusalNote r={refusal} /> : <p className={styles.muted}>Loading Kubernetes…</p>}
+        {refusal ? (
+          <>
+            <RefusalNote r={refusal} />
+            <button type="button" onClick={() => setReload((n) => n + 1)}>Retry</button>
+          </>
+        ) : <p role="status" className={styles.muted}>Loading Kubernetes…</p>}
       </section>
     );
   }
@@ -382,13 +518,15 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
           {real ? "Real cluster (isolated)" : "Kubernetes files (simulated)"}
         </span>
         <span className={styles.muted} data-testid="kube-cost">
-          {real && cluster
+          {real && cluster?.state === "running"
             ? `Cluster holds ${mb(cluster.memory_mb)} · ${cluster.cpus} cores · now ${meterText(cluster.meter)}`
             : "No cluster running: no cluster memory used"}
         </span>
-        <button type="button" className={styles.link} onClick={() => onNavigate?.({ kind: "limits", budget: "clusters" })}>
-          Clusters budget
-        </button>
+        {onNavigate && (
+          <button type="button" className={styles.link} onClick={() => onNavigate({ kind: "limits", budget: "clusters" })}>
+            Clusters budget
+          </button>
+        )}
       </header>
 
       {foreign && (
@@ -399,6 +537,11 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
       )}
 
       {refusal && <RefusalNote r={refusal} />}
+      {starting && (
+        <p role="status" className={styles.muted} data-testid="kube-starting">
+          {starting}
+        </p>
+      )}
 
       {!real && !foreign && (
         <div className={styles.block}>
@@ -414,9 +557,9 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
       )}
 
       {real && cluster && (
-        <div className={styles.block}>
-          <span>
-            {cluster.name}: {cluster.state}
+        <div className={`${styles.block} ${styles.buttons}`}>
+          <span title={cluster.name}>
+            {plainCluster(cluster.name)}: {cluster.state}
           </span>
           {can("cluster_stop") && cluster.state === "running" && (
             <button type="button" disabled={busy !== null} onClick={() => run("cluster_stop", { target: cluster.id })}>
@@ -435,6 +578,8 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
           )}
         </div>
       )}
+
+      {!foreign && optionsApi && <ClusterOptions api={optionsApi} said={refusal?.error} onChanged={() => setReload((n) => n + 1)} />}
 
       {confirm === "start" && (
         <div role="dialog" aria-label="Start a real cluster" className={styles.dialog}>
@@ -469,7 +614,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
 
       {confirm === "remove" && cluster && (
         <div role="dialog" aria-label="Remove cluster" className={styles.dialog}>
-          <p>Removing “{cluster.name}” throws away:</p>
+          <p>Removing “{plainCluster(cluster.name)}” throws away:</p>
           <ul aria-label="Discarded">
             {cluster.discards.map((d) => (
               <li key={d}>{d}</li>
@@ -566,7 +711,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
       )}
 
       {!foreign && (
-        <Workloads
+        <Kinds
           ov={ov}
           real={real}
           canStop={can("workload_stop")}
@@ -576,6 +721,8 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
           onNavigate={onNavigate}
         />
       )}
+
+      {real && helmApi && <HelmCard api={helmApi} said={refusal?.error} />}
 
       {logs && (
         <div className={styles.block} aria-label={`Logs for ${logs.pod}`}>
@@ -603,25 +750,177 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   );
 }
 
-function Workloads({
-  ov,
-  real,
-  canStop,
-  canLogs,
-  busy,
-  run,
-  onNavigate,
-}: {
-  ov: KubeOverview;
+interface KindProps {
   real: boolean;
   canStop: boolean;
   canLogs: boolean;
   busy: string | null;
   run(a: KubeAction, args: KubeActionArgs): Promise<void>;
   onNavigate?(to: KubeNavigate): void;
-}) {
+}
+
+const KINDS = ["Workloads", "Services", "Pods", "Events", "Nodes"] as const;
+type Kind = (typeof KINDS)[number];
+
+/** One namespace (or all) of the cluster, a tab per kind with its count. Nodes and their events
+ *  belong to no namespace: the nodes always show, their events under "All namespaces". */
+function Kinds({ ov, ...rest }: KindProps & { ov: KubeOverview }) {
+  const [picked, setPicked] = useState("");
+  const [kind, setKind] = useState<Kind>("Workloads");
+  const id = useId();
+  const tabs = useRef<Partial<Record<Kind, HTMLButtonElement | null>>>({});
+  const [allServices, allEvents, nodes] = [ov.services ?? [], ov.events ?? [], ov.nodes ?? []];
+  const namespaces = [...new Set([...ov.workloads, ...allServices, ...allEvents].map((r) => r.namespace).filter(Boolean))].sort();
+  // A namespace that is gone after a refresh falls back to all of them.
+  const ns = namespaces.includes(picked) ? picked : "";
+  const here = <T extends { namespace: string }>(rows: T[]) => (ns ? rows.filter((r) => r.namespace === ns) : rows);
+  const [workloads, services, events] = [here(ov.workloads), here(allServices), here(allEvents)];
+  const pods = workloads.flatMap((w) => w.pods);
+  const count: Record<Kind, number> = { Workloads: workloads.length, Services: services.length, Pods: pods.length, Events: events.length, Nodes: nodes.length };
+
+  const onKey = (e: KeyboardEvent) => {
+    const at = KINDS.indexOf(kind);
+    const keys: Partial<Record<string, number>> = { ArrowRight: at + 1, ArrowLeft: at - 1 + KINDS.length, Home: 0, End: KINDS.length - 1 };
+    const to = keys[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    const next = KINDS[to % KINDS.length];
+    setKind(next);
+    tabs.current[next]?.focus();
+  };
+
+  return (
+    <>
+      <div className={styles.row}>
+        <label>
+          Namespace{" "}
+          <select value={ns} onChange={(e) => setPicked(e.target.value)}>
+            <option value="">All namespaces</option>
+            {namespaces.map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div role="tablist" aria-label="Kinds" className={styles.row} onKeyDown={onKey}>
+          {KINDS.map((k) => (
+            <button
+              key={k}
+              ref={(el) => {
+                tabs.current[k] = el;
+              }}
+              type="button"
+              role="tab"
+              id={`${id}-${k}`}
+              aria-selected={k === kind}
+              aria-controls={`${id}-panel`}
+              tabIndex={k === kind ? 0 : -1}
+              className={k === kind ? `${styles.link} ${styles.badgeCluster}` : styles.link}
+              onClick={() => setKind(k)}
+            >
+              {k} {count[k]}
+            </button>
+          ))}
+        </div>
+      </div>
+      {ov.objects_error && (
+        <p role="status" className={styles.muted}>
+          Deployments, services and nodes couldn't be read: {ov.objects_error}
+        </p>
+      )}
+      <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${kind}`}>
+        {kind === "Workloads" && <Workloads workloads={workloads} {...rest} />}
+        {kind === "Services" && <Rows label="Services" none="No services." rows={services.map((s) => <ServiceRow key={`${s.namespace}/${s.name}`} s={s} />)} />}
+        {kind === "Pods" && <Rows label="Pods" none="No pods." rows={pods.map((p) => <PodRow key={p.id} p={p} withNamespace {...rest} />)} />}
+        {kind === "Events" && <Rows label="Events" none="No recent events." rows={events.map((e, i) => <EventRow key={i} e={e} />)} />}
+        {kind === "Nodes" && <Rows label="Nodes" none="No nodes." rows={nodes.map((n) => <NodeRow key={n.name} n={n} />)} />}
+      </div>
+    </>
+  );
+}
+
+function Rows({ label, none, rows }: { label: string; none: string; rows: ReactNode[] }) {
+  if (rows.length === 0) return <p className={styles.muted}>{none}</p>;
+  return (
+    <div className={styles.block} aria-label={label}>
+      {rows}
+    </div>
+  );
+}
+
+function ServiceRow({ s }: { s: KubeService }) {
+  const ports = s.ports.map((p) => {
+    const target = p.target != null && p.target !== p.port ? ` → ${p.target}` : "";
+    return `${p.port}${target}/${p.protocol ?? "TCP"}${p.node_port ? ` (node port ${p.node_port})` : ""}`;
+  });
+  return (
+    <div className={styles.row} data-testid={`service-${s.namespace}/${s.name}`}>
+      <strong>{s.name}</strong>
+      <span className={styles.muted}>{s.namespace}</span>
+      <span>{s.type}</span>
+      <span>{ports.join(", ") || "no ports"}</span>
+    </div>
+  );
+}
+
+function EventRow({ e }: { e: KubeEvent }) {
+  return (
+    <div className={styles.row} data-testid="kube-event">
+      <span className={e.type === "Warning" ? styles.badgeFiles : styles.muted}>{e.reason || e.type || "Event"}</span>
+      <strong>{e.about}</strong>
+      {e.namespace && <span className={styles.muted}>{e.namespace}</span>}
+      <span>{e.message}</span>
+      {(e.count ?? 0) > 1 && <span className={styles.muted}>{e.count} times</span>}
+    </div>
+  );
+}
+
+function NodeRow({ n }: { n: KubeNode }) {
+  return (
+    <div className={styles.row} data-testid={`node-${n.name}`}>
+      <strong>{n.name}</strong>
+      <span className={n.state === "Ready" ? undefined : styles.bad}>{n.state === "Ready" ? "ready" : `not ready${n.reason ? `: ${n.reason}` : ""}`}</span>
+      {n.role && <span>{n.role}</span>}
+      {n.version && <span className={styles.muted}>{n.version}</span>}
+    </div>
+  );
+}
+
+function PodRow({ p, real, canLogs, busy, run, withNamespace = false }: KindProps & { p: KubePod; withNamespace?: boolean }) {
+  return (
+    <div className={`${styles.row} ${styles.pod}`} data-testid={`pod-${p.id}`}>
+      <span className={POD_BAD.has(p.state) ? styles.bad : undefined}>
+        {p.name}: {p.state}
+      </span>
+      {withNamespace && <span className={styles.muted}>{p.namespace}</span>}
+      <span>{p.restarts} restarts</span>
+      <span>{real ? meterText(p.meter) : "simulated"}</span>
+      {p.events.length > 0 && <span className={styles.muted}>{p.events[p.events.length - 1]}</span>}
+      {canLogs && (
+        <button type="button" disabled={busy !== null} onClick={() => run("logs", { target: p.id })}>
+          Logs
+        </button>
+      )}
+      {p.containers && p.containers.length > 0 && (
+        <ul aria-label={`Containers of ${p.name}`}>
+          {p.containers.map((c) => (
+            <li key={c.name} className={c.state === "running" ? undefined : styles.bad}>
+              {c.name}: {c.state}
+              {c.reason ? ` (${c.reason})` : ""}
+              {c.restarts ? ` · ${c.restarts} restarts` : ""}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function Workloads({ workloads, ...rest }: KindProps & { workloads: KubeWorkload[] }) {
+  const { real, canStop, busy, run, onNavigate } = rest;
   const byNs = new Map<string, KubeWorkload[]>();
-  for (const w of ov.workloads) byNs.set(w.namespace, [...(byNs.get(w.namespace) ?? []), w]);
+  for (const w of workloads) byNs.set(w.namespace, [...(byNs.get(w.namespace) ?? []), w]);
   if (byNs.size === 0) return <p className={styles.muted}>No workloads yet.</p>;
   return (
     <div className={styles.block} aria-label="Workloads">
@@ -639,6 +938,11 @@ function Workloads({
                     {w.rollout.ready}/{w.rollout.desired} ready · {w.rollout.updated} updated
                   </span>
                 )}
+                {w.warning && (
+                  <span className={styles.badgeFiles} data-testid={`warning-${w.id}`} title={w.warning.message}>
+                    Warning: {w.warning.reason}
+                  </span>
+                )}
                 {w.project && (
                   <button type="button" className={styles.link} onClick={() => onNavigate?.({ kind: "project", project: w.project! })}>
                     {w.project}
@@ -651,30 +955,7 @@ function Workloads({
                 )}
               </div>
               {w.pods.map((p) => (
-                <div key={p.id} className={`${styles.row} ${styles.pod}`} data-testid={`pod-${p.id}`}>
-                  <span className={POD_BAD.has(p.state) ? styles.bad : undefined}>
-                    {p.name}: {p.state}
-                  </span>
-                  <span>{p.restarts} restarts</span>
-                  <span>{real ? meterText(p.meter) : "simulated"}</span>
-                  {p.events.length > 0 && <span className={styles.muted}>{p.events[p.events.length - 1]}</span>}
-                  {canLogs && (
-                    <button type="button" disabled={busy !== null} onClick={() => run("logs", { target: p.id })}>
-                      Logs
-                    </button>
-                  )}
-                  {p.containers && p.containers.length > 0 && (
-                    <ul aria-label={`Containers of ${p.name}`}>
-                      {p.containers.map((c) => (
-                        <li key={c.name} className={c.state === "running" ? undefined : styles.bad}>
-                          {c.name}: {c.state}
-                          {c.reason ? ` (${c.reason})` : ""}
-                          {c.restarts ? ` · ${c.restarts} restarts` : ""}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+                <PodRow key={p.id} p={p} {...rest} />
               ))}
             </div>
           ))}
@@ -692,7 +973,7 @@ function Claims({ claims, busy, onDelete }: { claims: KubeClaim[]; busy: boolean
   return (
     <div className={styles.block} aria-label="Kept claims">
       <h4>Kept data (PersistentVolumeClaims)</h4>
-      <p className={styles.muted}>Agents can't delete these. Delete a claim's data here before the cluster stops.</p>
+      <p className={styles.muted}>Agents can't delete these. Delete a claim's data here before the cluster is removed.</p>
       {claims.map((c) => (
         <div key={`${c.namespace}/${c.name}`} className={styles.row}>
           <code>
@@ -724,7 +1005,7 @@ function Typed({ label, placeholder, button, busy, onGo }: { label: string; plac
   const [typed, setTyped] = useState("");
   const v = typed.trim();
   return (
-    <div className={`${styles.block} ${styles.row}`}>
+    <div className={`${styles.block} ${styles.row} ${styles.typed}`}>
       <label>
         {label}{" "}
         <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={placeholder} spellCheck={false} />
@@ -745,23 +1026,31 @@ function RefusalNote({ r }: { r: Refusal }) {
   );
 }
 
-function ChatCluster({ chatId, narrow, captureFocus }: { chatId: string; narrow?: boolean; captureFocus?(): () => void }) {
+/** The calls of the two parts for one chat's cluster (`sandboxApi.ts`); without them the parts stay away. */
+export interface ClusterPartApis {
+  helmApi?(chatId: string): HelmCardApi;
+  optionsApi?(chatId: string): ClusterOptionsApi;
+}
+
+function ChatCluster({ chatId, narrow, captureFocus, helmApi, optionsApi }: ClusterPartApis & { chatId: string; narrow?: boolean; captureFocus?(): () => void }) {
   const api = useMemo(() => panelKubeApi(chatId), [chatId]);
-  return <KubernetesPane api={api} narrow={narrow} captureFocus={captureFocus} />;
+  const helm = useMemo(() => helmApi?.(chatId), [helmApi, chatId]);
+  const options = useMemo(() => optionsApi?.(chatId), [optionsApi, chatId]);
+  return <KubernetesPane api={api} narrow={narrow} captureFocus={captureFocus} helmApi={helm} optionsApi={options} />;
 }
 
 /** The "clusters" slot's page: the shell imports this lazily when the tab opens. One pane per chat:
  *  the selected row's or the tab's chat, else each chat that has a cluster or Kubernetes rows. */
-export default function ClustersPage({ narrow, captureFocus, chatId = "", chatIds = [] }: SandboxPageProps & { chatId?: string; chatIds?: readonly string[] }) {
+export default function ClustersPage({ narrow, captureFocus, chatId = "", chatIds = [], helmApi, optionsApi }: SandboxPageProps & ClusterPartApis & { chatId?: string; chatIds?: readonly string[] }) {
   const chats = chatId ? [chatId] : [...new Set(chatIds.filter(Boolean))];
   if (!chats.length) return <section className={styles.pane} aria-label="Kubernetes"><p className={styles.muted} role="status">{NO_KUBE_CHAT}</p></section>;
-  if (chats.length === 1) return <ChatCluster chatId={chats[0]} narrow={narrow} captureFocus={captureFocus} />;
+  if (chats.length === 1) return <ChatCluster chatId={chats[0]} narrow={narrow} captureFocus={captureFocus} helmApi={helmApi} optionsApi={optionsApi} />;
   return (
     <>
       {chats.map((c) => (
         <section key={c} aria-label={`Chat ${c}`}>
           <h4>Chat {c}</h4>
-          <ChatCluster chatId={c} narrow={narrow} captureFocus={captureFocus} />
+          <ChatCluster chatId={c} narrow={narrow} captureFocus={captureFocus} helmApi={helmApi} optionsApi={optionsApi} />
         </section>
       ))}
     </>

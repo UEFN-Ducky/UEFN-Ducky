@@ -55,11 +55,6 @@ INTENTIONAL = {
 # are back, and only the box OS (a choice inside ``sandbox_os``, which stays) is left out.
 LEFT_OUT_TOOLS: frozenset[str] = frozenset()
 
-# Tools whose description this version words itself (Rust ``sandbox::tools::description_now``);
-# the contract keeps the full one for when the feature returns.
-NOW_DESCRIBED = frozenset({"sandbox_os"})
-NOT_IN_THIS_VERSION = "not in this version of Ducky"
-
 assert not (PLATFORM_FIELDS | INTENTIONAL.keys()) & COMPARED_FIELDS
 assert TEXT_FIELDS <= PLATFORM_FIELDS
 
@@ -69,8 +64,12 @@ TOOL_ERRORS = (
     "needs_preview", "wrong_preview", "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout",
     "cancelled", "internal",
 )  # fmt: skip
+# The same names as ``SandboxErrorCode`` in ``types/panel.ts`` (test_the_panel_codes_are_the_pages).
 PANEL_ERRORS = (
     "forbidden", "unsupported", "disconnected", "stale_generation", "not_found", "invalid", "busy", "over_budget", "unknown_version",
+    "stale_preview", "paused", "exists", "disk_full", "no_room", "offline", "too_large", "too_small", "only_grows", "wsl_old",
+    "not_running", "not_listening", "not_allowed", "already_done", "cancelled", "preview_stale", "stale", "confirm", "conflict",
+    "setting_up", "needs_person", "not_open", "no_network", "refused", "unavailable", "failed", "unknown",
 )  # fmt: skip
 PORTABLE_ERRORS = frozenset(TOOL_ERRORS) | frozenset(PANEL_ERRORS)
 
@@ -115,6 +114,19 @@ TOOL_DEFAULTS = {
     "sandbox_k8s_load": (600, 8_000),
     "sandbox_k8s_stop": (300, 8_000),
     "sandbox_os": (60, 4_000),
+    "sandbox_copy_in": (300, 4_000),
+    "sandbox_publish": (60, 4_000),
+    "sandbox_debug": (300, 20_000),
+    "sandbox_image_search": (60, 8_000),
+    "sandbox_image_report": (600, 12_000),
+    "sandbox_stack_watch": (60, 4_000),
+    "sandbox_revisions": (60, 12_000),
+    "sandbox_models": (1800, 8_000),
+    "sandbox_stack_job": (600, 20_000),
+    "sandbox_k8s_port": (300, 4_000),
+    "sandbox_template": (600, 8_000),
+    "sandbox_connections": (60, 12_000),
+    "sandbox_image_save": (600, 4_000),
 }
 
 # Shared examples. ``error``/``fix`` text and ``wall`` may differ; everything else may not.

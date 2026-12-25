@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SandboxMetricPoint, SandboxRow } from "../../types/panel";
 import { fixtureRow } from "../../types/sandboxFixtures";
-import StatsPane, { HISTORY_SECONDS, axis, meterTone, peakOf, type MetricsFetch, type PodsFetch } from "./StatsPane";
+import StatsPane, { HISTORY_SECONDS, axis, formatRate, ioLine, meterTone, peakOf, type MetricsFetch, type PodsFetch, type StatsMark } from "./StatsPane";
 
 afterEach(cleanup);
 
@@ -35,6 +35,11 @@ describe("StatsPane", () => {
     const bar = within(meter).getByRole("meter");
     expect(bar.getAttribute("aria-valuenow")).toBe("212");
     expect(bar.getAttribute("aria-valuemax")).toBe("512");
+  });
+
+  it("says so when there is nothing to measure", () => {
+    render(<StatsPane rows={[]} />);
+    expect(screen.getByRole("status").textContent).toContain("Nothing to measure now.");
   });
 
   it("shows the number alone without a cap", () => {
@@ -108,6 +113,37 @@ describe("StatsPane", () => {
     expect(peakOf([points(3, 400), points(3, 50)], "memory_mb")?.value).toBe(454);
   });
 
+  it("draws network and disk under them, a stack's services together", async () => {
+    const MB = 1024 * 1024;
+    const io = (n: number) => points(3, 100).map((p) => ({ ...p, net_in: n * MB, net_out: null, disk_read: 0, disk_write: 2048 }));
+    const rows = [row("shop", null, 0, { kind: "stack" }), row("api", 5, 1, { parent_id: "shop" }), row("db", 6, 1, { parent_id: "shop" })];
+    render(<StatsPane rows={rows} selectedId="shop" detailPage="stats" metrics={fakeMetrics({ api: io(2), db: io(1) })} now={() => NOW} />);
+    await flush();
+    const page = within(screen.getByTestId("stats-page"));
+    expect(page.getAllByRole("img").map((e) => e.getAttribute("aria-label"))).toEqual(["Memory (MB)", "CPU (%)", "Network (MB/s)", "Disk (KB/s)"]);
+    expect(page.queryByTestId("io-unknown")).toBeNull();
+    expect(ioLine([io(2), io(1)], "net_in").map((p) => p.value / MB)).toEqual([3, 3, 3]);
+    expect(ioLine([io(2)], "net_out")).toEqual([]);
+  });
+
+  it("says network and disk are not known, never 0", async () => {
+    render(<StatsPane rows={[row("api", 100)]} selectedId="api" detailPage="stats" metrics={fakeMetrics({ api: points(2, 100) })} now={() => NOW} />);
+    await flush();
+    expect(screen.getByTestId("io-unknown").textContent).toBe("Network and Disk: not known here.");
+    expect([null, undefined, 0, 512, 20_480, 314_573, 2_202_010].map(formatRate)).toEqual(["—", "—", "0 B/s", "512 B/s", "20 KB/s", "0.3 MB/s", "2.1 MB/s"]);
+  });
+
+  it("marks a memory kill on the line", async () => {
+    const marks: Record<string, StatsMark[]> = { api: [{ at: NOW - 60, name: "ducky-1a2b3c4d-api", what: "killed" }, { at: NOW - 90_000, name: "api", what: "start" }] };
+    const metrics = vi.fn<MetricsFetch>(async () => ({ ok: true as const, generation: 1, series: { api: points(2, 100) }, marks }));
+    const { container } = render(<StatsPane rows={[row("api", 100)]} selectedId="api" detailPage="stats" metrics={metrics} now={() => NOW} />);
+    await flush();
+    expect(screen.getByTestId("marks").textContent).toMatch(/^api killed by its memory cap at \d\d:\d\d$/);
+    // On the memory and the CPU chart; the start is older than the range.
+    expect(container.querySelectorAll("[data-mark=killed]")).toHaveLength(2);
+    expect(container.querySelectorAll("[data-mark=start]")).toHaveLength(0);
+  });
+
   it("rounds an axis a little above what it shows", () => {
     expect(axis(512, 100)).toEqual([0, 200, 400, 600]);
     expect(axis(3, 100)).toEqual([0, 25, 50, 75, 100]);
@@ -149,7 +185,7 @@ describe("StatsPane", () => {
     render(<StatsPane rows={rows} selectedId="api" detailPage="stats" metrics={metrics} now={() => NOW} />);
     await flush();
     const radios = screen.getAllByRole("radio") as HTMLInputElement[];
-    expect(radios.map((r) => r.value)).toEqual(["10m", "1h", "24h"]);
+    expect(radios.map((r) => r.value)).toEqual(["10m", "1h", "24h", "7d"]);
     expect(radios[0].checked).toBe(true);
     fireEvent.click(screen.getByLabelText("24 hours"));
     await flush();
@@ -158,7 +194,10 @@ describe("StatsPane", () => {
     fireEvent.click(screen.getByLabelText("1 hour"));
     await flush();
     expect(metrics).toHaveBeenLastCalledWith(["api"], NOW - 3600, "1h");
-    expect(metrics).toHaveBeenCalledTimes(3);
+    fireEvent.click(screen.getByLabelText("7 days"));
+    await flush();
+    expect(metrics).toHaveBeenLastCalledWith(["api"], NOW - 604800, "7d");
+    expect(metrics).toHaveBeenCalledTimes(4);
   });
 
   it("shows the history note", async () => {

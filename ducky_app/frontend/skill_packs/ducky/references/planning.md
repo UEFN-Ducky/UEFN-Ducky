@@ -297,8 +297,9 @@ many agents you can start.
   plan with `ducky_get_plan(section=...)`, never the whole tree.
 - Results live in `.ducky/plans/<plan id>/notes/<step id>.md`. Read the result there; give
   seats the absolute path to another step's notes.
-- The lead plans and reviews; members build. The lead never messages members: every change
-  goes in the plan. End a waiting turn with one line: `WAITING: <what>`.
+- The lead plans and reviews; members build. Every change goes in the plan. Only a member
+  that must change course now gets a message: `ducky_agent_send(to=…, urgent=true)`
+  (skill `ducky/groups_and_lanes`). End a waiting turn with one line: `WAITING: <what>`.
 - When a member reports BLOCKED: decide once. A point for whoever can give it (with
   `after`), or `ducky_ask_user` when only the person can. Never ask the person the same
   thing twice.

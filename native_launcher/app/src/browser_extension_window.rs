@@ -14,7 +14,8 @@ use webview2_com::{
 };
 use windows::core::HSTRING;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{IsChild, KillTimer, SetTimer};
 
 use super::with;
 
@@ -252,10 +253,20 @@ pub(super) unsafe fn watch(id: &str, gen: u64, ctrl: &ICoreWebView2Controller, w
     }
     let key = id.to_string();
     let left = FocusChangedEventHandler::create(Box::new(move |_, _| {
-        super::popup::close_window(&key, gen);
+        // The engine says it too when the extension's page takes the place of the empty first one.
+        if !has_keyboard(&key, gen) {
+            super::popup::close_window(&key, gen);
+        }
         Ok(())
     }));
     ctrl.add_LostFocus(&left, &mut token)
+}
+
+/// Is the keyboard in this pane? The engine's window in it is another program's, but a window in one
+/// of ours shares its keyboard with us.
+fn has_keyboard(id: &str, gen: u64) -> bool {
+    let host = with(|p| p.live(id, gen).map(|x| x.host));
+    host.is_some_and(|host| unsafe { IsChild(host, GetFocus()) }.as_bool())
 }
 
 #[cfg(test)]

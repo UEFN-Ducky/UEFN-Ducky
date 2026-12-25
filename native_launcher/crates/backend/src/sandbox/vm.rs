@@ -40,7 +40,9 @@ pub mod run_image;
 pub mod said; // a failed tool's error lines first, its Go stack trace left out
 pub mod shell; // sandbox terminals in the chat's box (S6.5)
 pub mod size;
+pub mod snapshot; // the whole VM saved and restored
 pub mod stacks;
+pub mod tool_door; // the checked way out for an agent's helm and kubectl on Windows
 pub mod uninstall;
 pub mod upgrade;
 pub mod windows;
@@ -82,8 +84,8 @@ fn safety_keys(os: Os) -> &'static [&'static str] {
 // closes them, as on the Mac. A PC without KVM or QEMU is `cannot`, with the fix.
 
 /// Features one switch can leave out of a version. Every entry point asks [`refusal_here`]
-/// (or [`not_in_this_version`]) first, before anything of Podman runs. Since Dec 18 2026 only
-/// the box OS is left out; stacks, Kubernetes files and the cluster are in, on every OS.
+/// (or [`not_in_this_version`]) first, before anything of Podman runs. Nothing is left out
+/// since Dec 24 2026, when the box OS came in as the last one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Later {
     /// A sandbox that runs as a Linux box (`sandbox_os`, the tab's OS choice).
@@ -108,12 +110,11 @@ pub const SAVED_BOX_OS: &str = "Choosing a Linux OS for a sandbox is not in this
 
 pub const ALL_LATER: [Later; 4] = [Later::BoxOs, Later::Stacks, Later::KubeFiles, Later::Cluster];
 
-/// The one switch: `Some(sentence)` while this version leaves `what` out (the box OS today),
+/// The one switch: `Some(sentence)` while this version leaves `what` out (nothing today),
 /// `None` for what is in.
 pub fn not_in_this_version(what: Later) -> Option<&'static str> {
     match what {
-        Later::BoxOs => Some(NO_BOX_OS),
-        Later::Stacks | Later::KubeFiles | Later::Cluster => None,
+        Later::BoxOs | Later::Stacks | Later::KubeFiles | Later::Cluster => None,
     }
 }
 
@@ -154,6 +155,9 @@ pub struct Vm {
     /// Asks a machine that has no `host_blocked` answer yet (left running by an earlier run)
     /// to block the PC again: Windows' block or a Lima VM's. None in tests.
     reblock: Option<fn() -> Value>,
+    /// What the last stop inside a check or a start took down, and what runs again
+    /// (`windows::start_again`); the person's start says it once.
+    told: Mutex<Option<Value>>,
     /// Machine starts this run made: the boot key while the engine reports no boot id.
     boots: AtomicU64,
     /// The caps level decided for a boot (`boot_key`).
@@ -184,6 +188,7 @@ impl Vm {
             leases: Mutex::new((0, HashMap::new())),
             safety: Mutex::new(safety),
             reblock: None,
+            told: Mutex::new(None),
             boots: AtomicU64::new(0),
             caps: Mutex::new(None),
             client,
@@ -223,6 +228,12 @@ impl Vm {
         ready(&self.engine)?;
         if !was_ready {
             self.boots.fetch_add(1, Ordering::SeqCst);
+            // Only the real engine: a test's has nobody to ask.
+            if self.reblock.is_some() {
+                for why in on_own_thread(super::proxy::at_vm_start()).unwrap_or_default() {
+                    tracing::warn!(target: "sandbox_vm", %why, "the VM runs without one of its settings");
+                }
+            }
         }
         Ok(!was_ready)
     }
@@ -250,14 +261,58 @@ impl Vm {
         let said = |key: &str| self.safety.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned();
         if said("host_blocked").is_none() {
             if let Some(reblock) = self.reblock {
-                self.record_safety(&reblock());
+                // An unanswered block counts as none: the next job asks again.
+                self.record_safety(&on_plain_thread(reblock).unwrap_or_default());
+                if self.os == Os::Windows && said("host_blocked") == Some(Value::Bool(false)) {
+                    // A machine left running that could not be closed was stopped. A whole start
+                    // sets it up from nothing and answers for the block itself.
+                    self.boots.fetch_add(1, Ordering::SeqCst);
+                    self.engine.ensure_ready()?;
+                }
             }
         }
         if said("host_blocked") != Some(Value::Bool(false)) {
+            self.start_again();
             return Ok(());
         }
         let why = said("host_block").and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "the PC's addresses are not blocked from the VM".into());
         Err(VmError::Refused { reason: format!("The sandbox VM is not ready: {why}"), fix: "Try again; if it keeps failing, restart the PC.".into() })
+    }
+
+    /// The containers a check or a start took down with the machine run again, once the machine
+    /// is closed to the PC. Without a note this is one look for a file. The note goes first: the
+    /// rule's own look runs a job, which comes by here again.
+    fn start_again(&self) {
+        if self.os != Os::Windows || self.reblock.is_none() {
+            return;
+        }
+        let stopped = windows::take_stopped();
+        if stopped.is_empty() {
+            return;
+        }
+        let start = |id: &str| {
+            let ran = on_plain_thread(|| engine::block_limited(Duration::from_secs(120), windows::podman_cmd(&["start", id])));
+            ran.ok_or("the start stopped unexpectedly")?.map_err(|e| e.to_string())?.map(drop)
+        };
+        let out = windows::start_again(&stopped, &super::net_rules::before_start, &start);
+        tracing::warn!(target: "sandbox_vm", said = out["note"].as_str().unwrap_or_default(), "containers stopped with the VM");
+        *self.told.lock().unwrap_or_else(|p| p.into_inner()) = Some(out);
+    }
+
+    /// What [`Vm::start_again`] did, for the answer of the person's start; said once.
+    pub fn take_told(&self) -> Option<Value> {
+        self.told.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// For the answer of the person's start: [`Vm::take_told`], else what ended lately and does
+    /// not run (`windows::down_now`). Blocking; one `podman ps`.
+    pub fn what_is_down(&self) -> Option<Value> {
+        self.take_told().or_else(|| {
+            if self.os != Os::Windows || self.reblock.is_none() {
+                return None;
+            }
+            engine::block_limited(Duration::from_secs(60), windows::down_now()).ok().flatten()
+        })
     }
 
     /// The engine's rule for a command: set up or start it when needed (one start for every
@@ -266,7 +321,7 @@ impl Vm {
     /// is not told to try again: its own timeout starts when its command does, after this.
     /// A cancelled job stops waiting; a wake that fails answers its reason.
     fn wake_for_job(&self, cancel: &Cancel) -> VmResult<()> {
-        let woke = self.ensure_with(|engine| engine.ensure_ready_for_job(JOB_WAKE_WAIT, &|| cancel.reason().is_none()));
+        let woke = self.ensure_with(|engine| engine.ensure_ready_for_job(super::slow_vm::patience(JOB_WAKE_WAIT), &|| cancel.reason().is_none()));
         if let Some(reason) = cancel.reason() {
             return Err(VmError::Cancelled(reason));
         }
@@ -494,6 +549,89 @@ fn answer_job(answer: Result<Value, String>) -> JobResult {
     }
 }
 
+/// How long a build's unfinished line waits for its end before it is shown as it stands.
+const LINE_WAIT: Duration = Duration::from_secs(1);
+
+/// The running build's feed when `args` are that build. A job may run other podman calls on
+/// the same thread (a probe, a check): their output is not the build's.
+fn build_feed(args: &[String], feed: Option<Arc<build::Feed>>) -> Option<Arc<build::Feed>> {
+    let first = |n: usize| args.get(n).map(String::as_str);
+    // `build::start`: as it is, or one quoted command for the machine's shell (Windows).
+    let is_build = first(0) == Some("build") || (first(0) == Some("machine") && first(1) == Some("ssh") && args.last().is_some_and(|command| command.contains("'podman' 'build' ")));
+    feed.filter(|_| is_build)
+}
+
+/// A running podman's output on its way to the build's feed, in the order it is read.
+struct Live(Mutex<LiveState>);
+
+struct LiveState {
+    feed: Option<Arc<build::Feed>>,
+    /// When stdout's and stderr's unfinished line last grew, and its last byte.
+    unfinished: [Option<(Instant, u8)>; 2],
+}
+
+impl Live {
+    fn new(feed: Option<Arc<build::Feed>>) -> Self {
+        Self(Mutex::new(LiveState { feed, unfinished: [None, None] }))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LiveState> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The feed joins pieces into whole lines and masks each one.
+    fn piece(&self, stderr: bool, bytes: &[u8]) {
+        let mut state = self.state();
+        let Some(feed) = state.feed.clone() else { return };
+        feed.push(stderr, bytes);
+        state.unfinished[usize::from(stderr)] = bytes.last().filter(|b| !matches!(b, b'\n' | b'\r')).map(|b| (Instant::now(), *b));
+    }
+
+    /// Shows a line that has waited [`LINE_WAIT`] without its end (`Downloading... `). Only one
+    /// that stops where words do: a line cut inside a word may hold half a secret, which no
+    /// mask recognises, so it waits for its end.
+    fn show_waiting(&self, now: Instant) {
+        let mut state = self.state();
+        let Some(feed) = state.feed.clone() else { return };
+        for stderr in [false, true] {
+            let slot = &mut state.unfinished[usize::from(stderr)];
+            if slot.is_some_and(|(at, last)| now.saturating_duration_since(at) >= LINE_WAIT && b" \t.:%)]>?!".contains(&last)) {
+                *slot = None;
+                feed.push(stderr, b"\n");
+            }
+        }
+    }
+
+    /// Nothing is fed after this returns. A stopped podman's pipe can stay open (Windows' ssh),
+    /// and its reader would outlive the build, whose mask is gone by then.
+    fn stop(&self) {
+        self.state().feed = None;
+    }
+}
+
+/// Reads `pipe` to its end on a thread of its own: each piece goes to `live` at once, all of
+/// it is the answer.
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>, live: &Arc<Live>, stderr: bool) -> std::thread::JoinHandle<Vec<u8>> {
+    let live = Arc::clone(live);
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let Some(mut pipe) = pipe else { return all };
+        let mut piece = [0u8; 8192];
+        loop {
+            match pipe.read(&mut piece) {
+                Ok(0) => break,
+                Ok(n) => {
+                    all.extend_from_slice(&piece[..n]);
+                    live.piece(stderr, &piece[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        all
+    })
+}
+
 /// The engine's own podman client (`engine::podman` for its OS and machine), built per run so
 /// a client that setup or an update moved is the one used. Never a shell.
 pub struct EngineClient {
@@ -501,49 +639,194 @@ pub struct EngineClient {
     pub machine: String,
 }
 
+/// The guest side of a Lima call with variables: `limactl shell` passes none of its own into
+/// the VM, so they come over stdin ([`guest_vars`]), never argv or a log. Podman's path and
+/// arguments are positionals before the first variable is set, so no variable changes what
+/// runs. The `exec` is stdin's last line: input that was cut off ends in the error below, not
+/// in a container that lacks a variable.
+const GUEST_VARS_SCRIPT: &str = r#"set -- "$(command -v podman)" "$@"
+eval "$(cat)"
+echo "Ducky: the variables did not reach the Linux VM whole" >&2
+exit 125"#;
+
+/// Runs `work` to its end on a thread and a small runtime of its own, for callers that block
+/// (and may stand inside a runtime already). None: no runtime could be made.
+pub(crate) fn on_own_thread<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    let ran = std::thread::spawn(move || tokio::runtime::Builder::new_current_thread().enable_all().build().ok().map(|rt| rt.block_on(work)));
+    ran.join().ok().flatten()
+}
+
+/// Runs blocking `work` that makes a runtime of its own ([`engine::block_limited`]) on a plain
+/// thread and waits: a job may come from an async caller, where a second runtime panics. None:
+/// `work` panicked.
+fn on_plain_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
+    std::thread::scope(|scope| scope.spawn(work).join()).ok()
+}
+
+/// `args` of a new container with this PC's own words: the company certificates and whether the
+/// proxy's variables go in. They stand first, so what the caller names wins. Every other command
+/// is as it was, and a container that brings the certificates already gets them once.
+fn with_house_flags(args: &[String], certs: &[String], proxy: &[String]) -> Vec<String> {
+    let at = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["run" | "create", ..] => 1,
+        ["container", "run" | "create", ..] => 2,
+        _ => return args.to_vec(),
+    };
+    let mut out = args.to_vec();
+    let has_certs = certs.first().is_some_and(|volume| args.contains(volume));
+    let own = proxy.iter().chain(certs.iter().filter(|_| !has_certs)).cloned();
+    out.splice(at..at, own.collect::<Vec<_>>());
+    out
+}
+
+/// Variables that change what Podman in the VM reads, runs or talks to. An agent names a
+/// container's variables and its sandbox folder is in the VM: a `CONTAINERS_CONF` there would
+/// be its own Podman settings.
+fn steers_podman(name: &str) -> bool {
+    const NAMES: [&str; 13] = [
+        "PATH", "HOME", "TMPDIR", "BASH_ENV", "REGISTRY_AUTH_FILE", "DOCKER_CONFIG", "DOCKER_HOST", "STORAGE_DRIVER", "STORAGE_OPTS", "GCONV_PATH", "GLIBC_TUNABLES",
+        "NOTIFY_SOCKET", "DBUS_SESSION_BUS_ADDRESS",
+    ];
+    const FAMILIES: [&str; 9] = ["XDG_", "LD_", "CONTAINER_", "CONTAINERS_", "_CONTAINERS_", "PODMAN_", "_PODMAN_", "BUILDAH_", "LISTEN_"];
+    NAMES.contains(&name) || FAMILIES.iter().any(|family| name.starts_with(family))
+}
+
+/// The same for Windows' own client, which runs on the PC: it also finds its settings, its
+/// connection and its own files by the person's folders. Windows reads names without case.
+fn steers_windows_podman(name: &str) -> bool {
+    const FOLDERS: [&str; 9] = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT"];
+    let name = name.to_ascii_uppercase();
+    steers_podman(&name) || FOLDERS.contains(&name.as_str())
+}
+
+/// A variable name no shell can export but a container can have: `discovery.type`.
+fn dotted(name: &str) -> bool {
+    name.contains(['.', '-']) && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// Where the guest's podman reads the [`dotted`] variables from: an open file of its own, never
+/// an argument.
+const DOTTED_FILE: &str = "/dev/fd/9";
+
+/// `args` and the stdin text that hand Podman the variables `vars` ([`dotted`]) as an env file.
+fn dotted_vars(args: &[String], vars: &[(String, String)]) -> VmResult<(Vec<String>, String)> {
+    let mut text = String::from("exec 9<<'DUCKY_VARS'\n");
+    for (name, value) in vars {
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(VmError::BadRequest { reason: format!("the variable {name} can't have a value of several lines: a name with a dot takes one line") });
+        }
+        text.push_str(&format!("{name}={value}\n"));
+    }
+    text.push_str("DUCKY_VARS\n");
+    let (mut out, mut at, mut place) = (Vec::with_capacity(args.len()), 0, None);
+    while at < args.len() {
+        if args[at] == "-e" && args.get(at + 1).is_some_and(|name| vars.iter().any(|(var, _)| var == name)) {
+            place.get_or_insert(out.len());
+            at += 2;
+            continue;
+        }
+        out.push(args[at].clone());
+        at += 1;
+    }
+    if let Some(place) = place {
+        out.splice(place..place, ["--env-file".to_string(), DOTTED_FILE.to_string()]);
+    }
+    Ok((out, text))
+}
+
+/// `env` as the stdin of [`GUEST_VARS_SCRIPT`]. A refusal names the variable, never its value.
+fn guest_vars(env: &[(String, String)]) -> VmResult<Vec<u8>> {
+    let mut out = String::new();
+    for (name, value) in env {
+        // The name is shell text: nothing but a plain name gets there.
+        let plain = !name.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !plain {
+            return Err(VmError::BadRequest { reason: format!("{name:?} can't be the name of a variable here: use letters, digits and _, not starting with a digit") });
+        }
+        if steers_podman(name) {
+            return Err(VmError::BadRequest { reason: format!("the variable {name} can't be set here: Podman in Ducky's Linux VM reads it itself. Set it in the image or in the start command") });
+        }
+        out.push_str(&format!("export {name}={}\n", names::sh_quote(value)));
+    }
+    out.push_str("exec \"$@\" </dev/null\n");
+    Ok(out.into_bytes())
+}
+
+/// The podman client's call with `env`, and its stdin. Windows' client runs on the PC and
+/// reads its own environment; Lima's is in the VM.
+fn client_call(os: Os, paths: &engine::Paths, machine: &str, args: &[String], env: &[(String, String)]) -> VmResult<(std::process::Command, Option<Vec<u8>>)> {
+    let mut podman = engine::podman(os, paths, machine);
+    if !os.lima() || env.is_empty() {
+        if let Some((name, _)) = env.iter().find(|(name, _)| steers_windows_podman(name)) {
+            return Err(VmError::BadRequest { reason: format!("the variable {name} can't be set here: Ducky's Podman on this PC reads it itself. Set it in the image or in the start command") });
+        }
+        let mut cmd = podman.command(args);
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+        return Ok((cmd, None));
+    }
+    let (odd, env): (Vec<_>, Vec<_>) = env.iter().cloned().partition(|(name, _)| dotted(name));
+    let mut vars = guest_vars(&env)?;
+    let mut args = args.to_vec();
+    if !odd.is_empty() {
+        let (given, text) = dotted_vars(&args, &odd)?;
+        args = given;
+        vars = [text.into_bytes(), vars].concat();
+    }
+    podman.first_args.pop(); // "podman": the script finds it
+    let mut all: Vec<String> = ["sh", "-c", GUEST_VARS_SCRIPT, "ducky"].map(String::from).to_vec();
+    all.extend(args.iter().cloned());
+    Ok((podman.command(&all), Some(vars)))
+}
+
+/// Runs `cmd` to its end, its timeout or a cancel; `stdin` goes in whole, `feed` gets its
+/// output while it runs.
+#[allow(clippy::disallowed_methods)] // runs a program on a blocking caller's thread, as engine.rs
+fn run_client(mut cmd: std::process::Command, stdin: Option<Vec<u8>>, timeout: Duration, cancel: &Cancel, feed: Option<Arc<build::Feed>>) -> VmResult<JobResult> {
+    use std::process::Stdio;
+    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| VmError::Refused {
+        reason: format!("Ducky's podman client did not start: {e}"),
+        fix: "Set the Linux VM up again in the Sandbox tab.".into(),
+    })?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // On its own thread: a client that is slow to read holds up no cancel or timeout. One
+        // that ended without reading says why itself.
+        std::thread::spawn(move || std::io::Write::write_all(&mut pipe, &bytes));
+    }
+    let live = Arc::new(Live::new(feed));
+    let (out, err) = (drain(child.stdout.take(), &live, false), drain(child.stderr.take(), &live, true));
+    let deadline = Instant::now() + timeout;
+    // ponytail: kills podman itself; a child it started (Windows' ssh to the machine) ends with its pipe.
+    let stopped = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => break Err(VmError::Refused { reason: format!("podman: {e}"), fix: "Try again.".into() }),
+        }
+        if let Some(reason) = cancel.reason() {
+            break Err(VmError::Cancelled(reason));
+        }
+        if Instant::now() >= deadline {
+            break Err(VmError::TimedOut { after: timeout });
+        }
+        live.show_waiting(Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if stopped.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        live.stop();
+    }
+    let status = stopped?;
+    Ok(JobResult { exit_code: status.code().unwrap_or(-1), stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
 impl Client for EngineClient {
-    #[allow(clippy::disallowed_methods)] // runs a program on a blocking caller's thread, as engine.rs
     fn run(&self, args: &[String], env: &[(String, String)], timeout: Duration, cancel: &Cancel) -> VmResult<JobResult> {
-        use std::io::Read;
-        use std::process::Stdio;
-        let mut cmd = engine::podman(self.os, &engine::Paths::this_ducky(), &self.machine).command(args);
-        cmd.envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| VmError::Refused {
-            reason: format!("Ducky's podman client did not start: {e}"),
-            fix: "Set the Linux VM up again in the Sandbox tab.".into(),
-        })?;
-        fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut buf);
-                }
-                buf
-            })
-        }
-        let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-        let deadline = std::time::Instant::now() + timeout;
-        // ponytail: kills podman itself; a child it started (Windows' ssh to the machine) ends with its pipe.
-        let stopped = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {}
-                Err(e) => break Err(VmError::Refused { reason: format!("podman: {e}"), fix: "Try again.".into() }),
-            }
-            if let Some(reason) = cancel.reason() {
-                break Err(VmError::Cancelled(reason));
-            }
-            if std::time::Instant::now() >= deadline {
-                break Err(VmError::TimedOut { after: timeout });
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        if stopped.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let status = stopped?;
-        Ok(JobResult { exit_code: status.code().unwrap_or(-1), stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+        let args = &with_house_flags(args, &super::certs::run_flags(), &super::proxy::podman_flags());
+        let (cmd, stdin) = client_call(self.os, &engine::Paths::this_ducky(), &self.machine, args, env)?;
+        // Asked here: the feed belongs to the thread the build called on.
+        run_client(cmd, stdin, timeout, cancel, build_feed(args, build::feed()))
     }
 
     /// `podman compose` on the PC only reaches the machine's pipe, which a Windows PC may not
@@ -734,7 +1017,7 @@ impl Vm {
     fn podman_job(&self, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
         job.validate()?;
         fits_command_line(self.os, &job.args)?;
-        let _place = self.room.enter(JOBS_AT_ONCE, JOB_WAKE_WAIT, cancel)?;
+        let _place = self.room.enter(JOBS_AT_ONCE, super::slow_vm::patience(JOB_WAKE_WAIT), cancel)?;
         let out = self.client.run(&job.args, &job.env, job.timeout, cancel)?;
         match no_room(&out) {
             Some(busy) => Err(busy),
@@ -746,7 +1029,7 @@ impl Vm {
     fn compose_job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
         job.validate()?;
         fits_command_line(self.os, &job.args)?;
-        let _place = self.room.enter(JOBS_AT_ONCE, JOB_WAKE_WAIT, cancel)?;
+        let _place = self.room.enter(JOBS_AT_ONCE, super::slow_vm::patience(JOB_WAKE_WAIT), cancel)?;
         self.client.compose(owner, &job.args, &job.env, job.timeout, cancel)
     }
 
@@ -784,6 +1067,10 @@ impl Vm {
     /// verb runs `project_services::service_jobs` in order, stopping at the first failure.
     /// Nothing else runs.
     fn job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
+        // What a service's build steps only name (its checked file, its secrets): gone when this
+        // job is, however it ends.
+        // `then`: making and dropping one for the podman calls inside would take them away early.
+        let _files = (job.program == "service").then(|| super::project_services::StepFiles);
         let verb = if job.program == "service" { job.args.first().map(String::as_str) } else { None };
         let jobs = match (job.program.as_str(), verb) {
             ("podman", _) => {
@@ -852,6 +1139,12 @@ impl Vm {
             }
             last = if step.args.first().is_some_and(|a| a == "compose") { self.compose_job(owner, step, step_cancel) } else { self.podman_job(step, step_cancel) };
             if !matches!(&last, Ok(r) if r.exit_code == 0) {
+                // Only the client on this side is gone: the build itself goes on in the VM.
+                if matches!(last, Err(VmError::Cancelled(_) | VmError::TimedOut { .. })) {
+                    if let Some(stop) = build::stop_job(step) {
+                        let _ = self.podman_job(&stop, &Cancel::default());
+                    }
+                }
                 break;
             }
             // Everything an owner pulled is listed for that owner (`Storage::inventory`).
@@ -1119,7 +1412,13 @@ pub fn caps_for_run() -> CapsLevel {
 pub fn start_box_with(engine: Option<&dyn Commands>, cache: &CapsCache, conv_id: &str, sandbox: &Path, inputs: &BoxInputs) -> Result<BoxReady, String> {
     let engine = engine.ok_or_else(|| NO_ENGINE.to_string())?;
     let level = cache.get_or_decide(&inputs.boot, || probe_caps(engine, inputs.host));
-    guest::ensure_box(engine, &box_spec_for(conv_id, sandbox, inputs, level))
+    let mut spec = box_spec_for(conv_id, sandbox, inputs, level);
+    // What its kit asked for, never above the budget of now.
+    if let Some(wish) = super::kit::limits_for(conv_id) {
+        let held = wish.within(super::kit::Limits { memory_mb: spec.memory_mb, cpus: spec.cpus });
+        (spec.memory_mb, spec.cpus) = (held.memory_mb, held.cpus);
+    }
+    guest::ensure_box(engine, &spec)
 }
 
 /// Ducky's own Podman client for the boxes (its path, machine connection and profile), for a
@@ -1162,19 +1461,43 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
 pub const SETUP_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// [`setup_in_box`] with the engine, the box's package manager and its start passed in.
-fn setup_in_box_with(
+fn setup_in_box_at(
     engine: Option<&dyn Commands>,
     conv_id: &str,
+    sandbox: &Path,
     packages_kind: &str,
     runtime: &str,
     start: impl FnOnce() -> Result<BoxReady, String>,
 ) -> Result<Value, String> {
-    let names = shell::setup_packages(runtime, packages_kind)?;
+    let how = shell::in_box(runtime, packages_kind, sandbox)?;
+    // Not for this box: it is not started for that.
+    if let shell::InBox::Answer(said) = how {
+        return Ok(said);
+    }
     if start()? == BoxReady::SettingUp {
         return Err(shell::SETTING_UP.into());
     }
-    let Some(argv) = shell::setup_argv(conv_id, packages_kind, &names) else {
-        return Ok(serde_json::json!({"ok": true, "runtime": runtime, "in_box": true, "note": "already in the box"}));
+    let mut out = serde_json::json!({"ok": true, "runtime": runtime, "in_box": true});
+    let argv = match how {
+        shell::InBox::Answer(said) => return Ok(said),
+        shell::InBox::Build(spec, note) => {
+            out["version"] = spec.version.into();
+            if let Some(note) = note {
+                out["note"] = note.into();
+            }
+            shell::build_argv(conv_id, packages_kind, spec)
+        }
+        shell::InBox::Packages(names) => {
+            let Some(argv) = shell::setup_argv(conv_id, packages_kind, &names) else {
+                out["note"] = "already in the box".into();
+                return Ok(out);
+            };
+            out["packages"] = serde_json::json!(names);
+            if let Some(note) = shell::setup_note(packages_kind) {
+                out["note"] = note.into();
+            }
+            argv
+        }
     };
     let engine = engine.ok_or_else(|| NO_ENGINE.to_string())?;
     // A fresh key per call: a failed install runs again, never replays its answer.
@@ -1183,19 +1506,20 @@ fn setup_in_box_with(
     let job = JobSpec { program: argv[0].clone(), args: argv[1..].to_vec(), cwd: None, env: Vec::new(), timeout: SETUP_LIMIT };
     let ran = engine.run(&op, &OwnerKey::new(conv_id, conv_id), &job).map_err(|e| e.to_string())?;
     if ran.exit_code == 0 {
-        return Ok(serde_json::json!({"ok": true, "runtime": runtime, "in_box": true, "packages": names}));
+        return Ok(out);
     }
     let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from);
     Err(last(&ran.stderr).or_else(|| last(&ran.stdout)).unwrap_or_else(|| format!("the install exited with {}", ran.exit_code)))
 }
 
 /// `sandbox_setup(runtime)` for a sandbox that runs as a Linux box: install the runtime's
-/// packages inside `ducky-<chat>` with its OS's package manager. Refusals (`USE_PIP`, an
+/// packages inside `ducky-<chat>` with its OS's package manager, or its publisher's pinned build
+/// (`shell::in_box`). Refusals (`USE_PIP`, an
 /// unknown runtime) come back unchanged and nothing runs. Blocks (it may start the machine
 /// and the box, and the install takes minutes): call it off the async thread.
 pub fn setup_in_box(conv_id: &str, sandbox: &Path, runtime: &str) -> Result<Value, String> {
     let engine = connected().map(|vm| vm.as_ref() as &dyn Commands);
-    setup_in_box_with(engine, conv_id, shell::packages_kind(conv_id), runtime, || start_box(conv_id, sandbox))
+    setup_in_box_at(engine, conv_id, sandbox, shell::packages_kind(conv_id), runtime, || start_box(conv_id, sandbox))
 }
 
 /// The caps level for this boot of the machine (what boxes, runs and stacks get). On a machine
@@ -1246,14 +1570,33 @@ fn cgroup_caps_with(engine: Option<&dyn Engine>, container: &str) -> Result<(Str
     if container.is_empty() || container.starts_with('-') {
         return Err(format!("{container:?} is not a container name."));
     }
-    // ponytail: reads the files from inside the container (its own cgroup); an image without `cat` can't answer.
+    // The files from inside the container: its own cgroup, the truth.
     let args = ["exec", container, "cat", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/cpu.max"].map(String::from);
-    let out = String::from_utf8_lossy(&quiet_podman(engine, &args)?).into_owned();
-    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
-    match (lines.next(), lines.next()) {
-        (Some(memory), Some(cpu)) => Ok((memory.to_string(), cpu.to_string())),
-        _ => Err(format!("{container}'s cgroup caps were unreadable.")),
-    }
+    let inside = quiet_podman(engine, &args).and_then(|out| {
+        let out = String::from_utf8_lossy(&out).into_owned();
+        let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+        match (lines.next(), lines.next()) {
+            (Some(memory), Some(cpu)) => Ok((memory.to_string(), cpu.to_string())),
+            _ => Err(format!("{container}'s cgroup caps were unreadable.")),
+        }
+    });
+    // An image without `cat` (a single static program) can't answer: what Podman set for it.
+    inside.or_else(|why| {
+        let args = ["inspect", "--type", "container", "--format", SET_CAPS, container].map(String::from);
+        let out = quiet_podman(engine, &args).map_err(|_| why.clone())?;
+        set_caps(&String::from_utf8_lossy(&out)).ok_or(why)
+    })
+}
+
+/// A container's caps as Podman set them: bytes and billionths of a core; 0 is no cap.
+const SET_CAPS: &str = "{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}";
+
+/// [`SET_CAPS`]' answer in the words of the cgroup's own files.
+fn set_caps(said: &str) -> Option<(String, String)> {
+    let mut numbers = said.split_whitespace().map(|n| n.parse::<u64>().ok());
+    let (memory, nano) = (numbers.next()??, numbers.next()??);
+    let or_max = |n: u64, text: String| if n == 0 { "max".to_string() } else { text };
+    Some((or_max(memory, memory.to_string()), or_max(nano, format!("{} 100000", nano / 10_000))))
 }
 
 /// `resource_control::Sources.cgroup`: `container`'s (`memory.max`, `cpu.max`). Same rule:
@@ -1759,18 +2102,13 @@ mod tests {
     }
 
     #[test]
-    fn every_os_runs_stacks_kube_files_and_the_cluster_in_its_vm() {
-        for what in [Later::Stacks, Later::KubeFiles, Later::Cluster] {
+    fn nothing_is_left_out_of_this_version_on_any_os() {
+        for what in ALL_LATER {
             assert_eq!(not_in_this_version(what), None, "{what:?}");
             // Linux too: its containers run in Ducky's Lima VM, so nothing refuses up front.
             for os in [Os::Linux, Os::Windows, Os::MacOs] {
                 assert_eq!(refusal_on(os, what), None, "{os:?} {what:?}");
             }
-        }
-        assert_eq!(ALL_LATER.into_iter().filter_map(not_in_this_version).collect::<Vec<_>>(), [NO_BOX_OS], "only the box OS is left out");
-        // The OS choice is not a container job: its own sentence everywhere.
-        for os in [Os::Linux, Os::Windows, Os::MacOs] {
-            assert_eq!(refusal_on(os, Later::BoxOs), Some(NO_BOX_OS));
         }
     }
 
@@ -1787,7 +2125,7 @@ mod tests {
         }
         // The tab's start and the set-up check both go through it.
         let product = include_str!("mod.rs");
-        assert!(product.contains("actions::vm_start(&click, || vm::vm().set_up_blocking())"));
+        assert!(product.contains("actions::vm_start(&actions::START, &click, actions::START_ANSWER, || vm::vm().set_up_blocking())"));
     }
 
     fn job() -> JobSpec {
@@ -1997,6 +2335,19 @@ mod tests {
         assert!(matches!(vm.ready_with(no_block).await, Err(VmError::Refused { .. })));
     }
 
+    #[tokio::test]
+    async fn the_first_job_after_a_start_may_come_from_inside_a_runtime() {
+        // The tab's log of one container is read in an async call. As the first job of this run it
+        // asks for the block, which makes a runtime of its own: here that panicked.
+        let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, true);
+        let mut vm = Vm::with_client(engine, Os::Windows, Arc::new(FakeClient::default()));
+        Arc::get_mut(&mut vm).unwrap().reblock = Some(|| engine::block_limited(Duration::from_secs(5), async { json!({"host_blocked": true}) }).unwrap());
+        assert_eq!(vm.host_gate(), Ok(()));
+        assert_eq!(vm.safety.lock().unwrap().get("host_blocked"), Some(&json!(true)));
+        assert_eq!(on_plain_thread(|| panic!("the work panicked")), None::<()>);
+    }
+
     #[test]
     fn linux_runs_its_container_jobs_in_its_vm_once_the_pc_is_blocked() {
         let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
@@ -2069,18 +2420,46 @@ mod tests {
         Ok(BoxReady::Ready("ducky-c1".into()))
     }
 
+    /// In a sandbox whose projects ask for no version.
+    fn setup_in_box_with(engine: Option<&dyn Commands>, conv_id: &str, packages_kind: &str, runtime: &str, start: impl FnOnce() -> Result<BoxReady, String>) -> Result<Value, String> {
+        setup_in_box_at(engine, conv_id, Path::new("no-sandbox-here"), packages_kind, runtime, start)
+    }
+
+    #[test]
+    fn a_language_without_a_build_starts_no_box_and_names_its_image() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "ruby", || panic!("no box for that")).unwrap();
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(client.calls.lock().unwrap().is_empty());
+        if crate::sandbox::platform_notice::later_here("runtimes").is_none() {
+            assert_eq!(answer["image"], "ruby:3");
+            let go = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "go", ready_box).unwrap();
+            assert_eq!((&go["ok"], go["version"].is_string()), (&serde_json::json!(true), true), "{go}");
+            assert_eq!(client.calls.lock().unwrap()[0][..5], ["exec", "-u", "0", "ducky-c1", "sh"]);
+        }
+    }
+
     #[test]
     fn setup_in_a_box_runs_the_package_install() {
         let (vm, _fake, client) = with_fake_client((true, true));
         let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "dnf", "python", ready_box).unwrap();
         assert_eq!(answer["packages"], serde_json::json!(["python3", "python3-pip"]));
         assert_eq!(answer["in_box"], true);
+        assert!(answer.get("note").is_none(), "Fedora runs glibc programs");
         assert_eq!(*client.calls.lock().unwrap(), [["exec", "-u", "0", "ducky-c1", "dnf", "install", "-y", "python3", "python3-pip"]]);
 
         // A box still setting up answers so and installs nothing.
         let starting = setup_in_box_with(Some(vm.as_ref()), "c1", "dnf", "python", || Ok(BoxReady::SettingUp));
         assert_eq!(starting, Err(shell::SETTING_UP.to_string()));
         assert_eq!(client.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn node_on_alpine_installs_with_apk_and_says_glibc_programs_wont_run() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "apk", "node", ready_box).unwrap();
+        assert_eq!(*client.calls.lock().unwrap(), [["exec", "-u", "0", "ducky-c1", "apk", "add", "--no-cache", "nodejs", "npm"]]);
+        assert_eq!(answer["note"], shell::ALPINE_NOTE);
     }
 
     #[test]
@@ -2142,6 +2521,27 @@ mod tests {
 
     const SIX_GB_THREE_CORES: BudgetRow = BudgetRow { memory_gb: 6.0, cores: 3 };
     const AUTOMATIC: BudgetRow = BudgetRow { memory_gb: 0.0, cores: 0 };
+
+    #[test]
+    fn a_new_container_gets_this_pcs_own_words_first_and_once() {
+        let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        let (certs, proxy) = (words("--volume=/c:/c:ro --env=SSL_CERT_FILE=/c"), words("--http-proxy=false"));
+        let with = |text: &str| with_house_flags(&words(text), &certs, &proxy).join(" ");
+        assert_eq!(with("run --name a -e X img"), "run --http-proxy=false --volume=/c:/c:ro --env=SSL_CERT_FILE=/c --name a -e X img");
+        assert_eq!(with("container create img"), "container create --http-proxy=false --volume=/c:/c:ro --env=SSL_CERT_FILE=/c img");
+        // A box names them itself, so that a change makes it again: never the same mount twice.
+        assert_eq!(with("run --volume=/c:/c:ro --env=SSL_CERT_FILE=/c img"), "run --http-proxy=false --volume=/c:/c:ro --env=SSL_CERT_FILE=/c img");
+        for other in ["ps -a", "container inspect a", "rm -f a", "machine ssh m run"] {
+            assert_eq!(with(other), other);
+        }
+        assert_eq!(with_house_flags(&words("run img"), &[], &[]), words("run img"), "nothing is on: as before");
+    }
+
+    #[test]
+    fn work_of_its_own_thread_runs_inside_a_runtime_too() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(rt.block_on(async { on_own_thread(async { tokio::time::sleep(Duration::from_millis(1)).await; 7 }) }), Some(7));
+    }
 
     #[test]
     fn start_box_builds_the_spec_from_the_budget_and_git_mounts() {
@@ -2422,6 +2822,229 @@ mod tests {
         (Vm::with_client(engine, Os::Windows, client.clone()), fake, client)
     }
 
+    // ---- a job's variables on their way into the Lima VM
+
+    fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    const CREATE: [&str; 5] = ["container", "create", "-e", "POSTGRES_PASSWORD", "postgres:17"];
+
+    fn call(os: Os, env: &[(String, String)]) -> (std::process::Command, Option<Vec<u8>>) {
+        client_call(os, &engine::Paths::this_ducky(), "ducky-1", &CREATE.map(String::from), env).unwrap()
+    }
+
+    fn words(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn a_lima_run_gets_its_variables_over_stdin() {
+        let env = vars(&[("POSTGRES_PASSWORD", "hunter2"), ("MODE", "test")]);
+        for os in [Os::Linux, Os::MacOs] {
+            let (cmd, stdin) = call(os, &env);
+            let args = words(&cmd);
+            assert_eq!(args[..6], ["shell", "ducky-1", "sh", "-c", GUEST_VARS_SCRIPT, "ducky"], "{os:?}");
+            assert_eq!(args[6..], CREATE, "{os:?}: Podman's own arguments are unchanged");
+            assert_eq!(String::from_utf8(stdin.unwrap()).unwrap(), "export POSTGRES_PASSWORD='hunter2'\nexport MODE='test'\nexec \"$@\" </dev/null\n", "{os:?}");
+            // Without variables the call is what it always was.
+            let (plain, none) = call(os, &[]);
+            assert_eq!(words(&plain)[..3], ["shell", "ducky-1", "podman"], "{os:?}");
+            assert!(none.is_none());
+        }
+        // Windows' client runs on the PC: its environment, as before.
+        let (cmd, stdin) = call(Os::Windows, &env);
+        assert_eq!((words(&cmd), stdin), (CREATE.map(String::from).to_vec(), None));
+        assert!(cmd.get_envs().any(|(k, v)| k == "POSTGRES_PASSWORD" && v.is_some_and(|v| v == "hunter2")));
+    }
+
+    #[test]
+    fn no_value_stands_in_the_arguments() {
+        let env = vars(&[("POSTGRES_PASSWORD", "canary-7731")]);
+        for os in [Os::Linux, Os::MacOs, Os::Windows] {
+            assert!(!words(&call(os, &env).0).iter().any(|a| a.contains("canary-7731")), "{os:?}");
+        }
+        // Nor in limactl's environment, where it did nothing.
+        assert!(!call(Os::Linux, &env).0.get_envs().any(|(k, _)| k == "POSTGRES_PASSWORD"));
+        for refused in ["PATH", "a b"] {
+            let why = guest_vars(&vars(&[(refused, "canary-7731")])).unwrap_err().to_string();
+            assert!(why.contains(refused) && !why.contains("canary-7731"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_steers_windows_podman_is_refused() {
+        let ask = |name: &str| client_call(Os::Windows, &engine::Paths::this_ducky(), "ducky-1", &CREATE.map(String::from), &vars(&[("MODE", "test"), (name, "canary-7731")]));
+        for name in ["PATH", "Path", "CONTAINER_HOST", "containers_conf", "REGISTRY_AUTH_FILE", "UserProfile", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "TEMP", "TMP"] {
+            let why = ask(name).map(|_| ()).unwrap_err().to_string();
+            assert!(why.contains(name) && !why.contains("canary-7731"), "{why}");
+        }
+        for name in ["POSTGRES_PASSWORD", "PATHS", "TEMPLATE", "discovery.type"] {
+            assert!(ask(name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_dot_reaches_a_lima_container_as_a_file() {
+        let args = ["container", "create", "-e", "MODE", "-e", "discovery.type", "elasticsearch:8"].map(String::from);
+        let env = vars(&[("MODE", "test"), ("discovery.type", "single-node")]);
+        let (cmd, stdin) = client_call(Os::Linux, &engine::Paths::this_ducky(), "ducky-1", &args, &env).unwrap();
+        let given = words(&cmd);
+        assert_eq!(given[6..], ["container", "create", "-e", "MODE", "--env-file", DOTTED_FILE, "elasticsearch:8"]);
+        assert!(!given.iter().any(|a| a.contains("single-node")));
+        assert_eq!(String::from_utf8(stdin.unwrap()).unwrap(), "exec 9<<'DUCKY_VARS'\ndiscovery.type=single-node\nDUCKY_VARS\nexport MODE='test'\nexec \"$@\" </dev/null\n");
+        assert!(dotted_vars(&args, &vars(&[("a.b", "one\ntwo")])).is_err());
+        for bad in ["$(id).x", "a.b;c", ".x", "1.a", "a b.c"] {
+            assert!(!dotted(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_steers_podman_is_refused() {
+        for name in ["PATH", "HOME", "XDG_RUNTIME_DIR", "LD_PRELOAD", "CONTAINER_HOST", "CONTAINERS_CONF", "CONTAINERS_STORAGE_CONF", "REGISTRY_AUTH_FILE", "BASH_ENV"] {
+            assert!(matches!(guest_vars(&vars(&[("MODE", "test"), (name, "x")])), Err(VmError::BadRequest { reason }) if reason.contains(name)), "{name}");
+        }
+        // A name is shell text in the VM.
+        for name in ["A;reboot", "my.var", "$(id)", "1A", "A B", "A\nB", ""] {
+            assert!(guest_vars(&vars(&[(name, "x")])).is_err(), "{name:?}");
+        }
+        for name in ["POSTGRES_PASSWORD", "_x", "PATHS", "HOMEPAGE", "STORAGE_BUCKET", "DOCKER_TAG", "p"] {
+            assert!(guest_vars(&vars(&[(name, "x")])).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_value_with_quotes_and_line_breaks_arrives_whole() {
+        let hard = "it's \"two\"\nlines $HOME `id` \\ end\n";
+        let stdin = guest_vars(&vars(&[("KEY", hard)])).unwrap();
+        assert!(String::from_utf8(stdin).unwrap().starts_with("export KEY='it'\\''s \"two\"\nlines $HOME `id` \\ end\n'\n"));
+    }
+
+    /// The guest's script, run here with a fake `podman` that prints its arguments and `KEY`.
+    #[cfg(unix)]
+    #[test]
+    fn the_guest_script_hands_podman_every_variable_or_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("ducky-guest-vars-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("podman");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '%s|' \"$@\" \"$KEY\"\ncat\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[allow(clippy::disallowed_methods)] // a test's own short program
+        let run = |stdin: Vec<u8>| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", GUEST_VARS_SCRIPT, "ducky", "create", "a b"]).env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default()));
+            run_client(cmd, Some(stdin), Duration::from_secs(20), &Cancel::default(), None).unwrap()
+        };
+        let hard = "it's \"two\"\nlines $HOME `id` \\ end\n";
+        let whole = guest_vars(&vars(&[("KEY", hard), ("p", "/bin/false")])).unwrap();
+        let out = run(whole.clone());
+        assert_eq!((out.exit_code, String::from_utf8(out.stdout).unwrap()), (0, format!("create|a b|{hard}|")));
+        // Bigger than a pipe holds.
+        let big = "x".repeat(100_000);
+        assert_eq!(run(guest_vars(&vars(&[("KEY", &big)])).unwrap()).stdout.len(), "create|a b||".len() + big.len());
+        // Cut off after a whole line, or inside a value: Podman never runs.
+        let text = String::from_utf8(whole).unwrap();
+        for cut in [text.find("exec ").unwrap(), text.find("lines").unwrap(), 0] {
+            let out = run(text.as_bytes()[..cut].to_vec());
+            assert!(out.exit_code != 0 && out.stdout.is_empty(), "cut at {cut}: {out:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- a build's lines while it runs
+
+    type Seen = Arc<Mutex<Vec<(Instant, String)>>>;
+
+    /// A build's feed, and each line it handed on with the time it did.
+    fn watched() -> (Seen, Arc<build::Feed>) {
+        let seen = Seen::default();
+        let kept = Arc::clone(&seen);
+        (seen, build::Feed::new(move |line| kept.lock().unwrap().push((Instant::now(), line.to_string()))))
+    }
+
+    fn texts(seen: &Seen) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|(_, line)| line.clone()).collect()
+    }
+
+    /// A program that says `one`, waits about two seconds and says `two`.
+    #[allow(clippy::disallowed_methods)] // a test's own short program
+    fn one_then_two() -> std::process::Command {
+        let (shell, args) = if cfg!(windows) {
+            ("cmd", vec!["/d", "/c", "echo one& ping -n 3 127.0.0.1 >nul& echo two"])
+        } else {
+            ("sh", vec!["-c", "echo one; sleep 2; echo two"])
+        };
+        let mut cmd = std::process::Command::new(shell);
+        cmd.args(args);
+        cmd
+    }
+
+    #[test]
+    fn a_builds_lines_arrive_before_its_end() {
+        let (seen, feed) = watched();
+        let out = run_client(one_then_two(), None, Duration::from_secs(60), &Cancel::default(), Some(feed)).unwrap();
+        let ended = Instant::now();
+        assert_eq!(texts(&seen), ["one", "two"]);
+        let first = seen.lock().unwrap()[0].0;
+        assert!(ended.duration_since(first) >= Duration::from_millis(500), "the first line came only at the end");
+        // The whole text is still the answer.
+        assert_eq!(String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>(), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_split_line_is_joined() {
+        let (seen, feed) = watched();
+        let live = Live::new(Some(feed));
+        live.piece(false, b"STEP 4/9: RUN np");
+        live.piece(true, b"a warning\n");
+        // Cut inside a word: however long it takes, it waits for the rest.
+        live.show_waiting(Instant::now() + LINE_WAIT * 10);
+        assert_eq!(texts(&seen), ["a warning"]);
+        live.piece(false, b"m ci\r\n");
+        assert_eq!(texts(&seen), ["a warning", "STEP 4/9: RUN npm ci"]);
+        // A line that pauses at a word's end is shown after the wait, once.
+        live.piece(false, b"Downloading... ");
+        live.show_waiting(Instant::now());
+        assert_eq!(seen.lock().unwrap().len(), 2, "not before the wait");
+        live.show_waiting(Instant::now() + LINE_WAIT);
+        live.show_waiting(Instant::now() + LINE_WAIT * 2);
+        live.piece(false, b"done\n");
+        assert_eq!(texts(&seen)[2..], ["Downloading...", "done"]);
+    }
+
+    #[test]
+    fn a_secret_is_scrubbed_in_a_live_line() {
+        let (seen, feed) = watched();
+        let live = Arc::new(Live::new(Some(feed)));
+        // Cut in two by the pipe, with a pause between the halves.
+        live.piece(false, b"ARG TOKEN=hun");
+        live.show_waiting(Instant::now() + LINE_WAIT * 10);
+        let all = drain(Some(std::io::Cursor::new(b"ter2\n".to_vec())), &live, false).join().unwrap();
+        assert_eq!(all, b"ter2\n", "the answer's own text is masked where it is kept");
+        let shown = texts(&seen);
+        assert!(shown.len() == 1 && shown[0].starts_with("ARG TOKEN=") && !shown[0].contains("hun") && !shown[0].contains("ter2"), "{shown:?}");
+        // A cancelled build takes its mask away: a reader that is still going shows nothing more.
+        live.stop();
+        live.piece(false, b"late\n");
+        live.show_waiting(Instant::now() + LINE_WAIT);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn other_calls_feed_nothing() {
+        let fed = |args: &[&str]| build_feed(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), Some(watched().1)).is_some();
+        for other in [&["ps", "-a"][..], &["info"], &["untag", "build", "build"], &["image", "exists", "build"], &["machine", "ssh", "m", "grep 'podman'"], &["machine", "inspect"], &[]] {
+            assert!(!fed(other), "{other:?}");
+        }
+        assert!(fed(&["build", "--isolation=oci", "."]));
+        assert!(fed(&["machine", "ssh", "m", "X=1 'podman' 'build' '--isolation=oci' '.'"]));
+        // As this PC really starts one, and a build nobody watches.
+        let real = build::start(vec!["build".into(), ".".into()]);
+        assert!(build_feed(&real, Some(watched().1)).is_some(), "{real:?}");
+        assert!(build_feed(&real, None).is_none());
+    }
+
     #[test]
     fn one_job_more_than_the_room_waits_and_none_fails() {
         use std::sync::atomic::AtomicUsize;
@@ -2596,16 +3219,20 @@ mod tests {
         let service = JobSpec {
             program: "service".into(),
             args: ["rebuild", "web", "--files"].map(String::from).to_vec(),
-            cwd: Some("/sbx/work".into()),
+            // Under the sandboxes folder: on Windows the VM sees nothing else of the PC.
+            cwd: Some(crate::sandbox::paths::root().join("chat-1").join("work").to_string_lossy().into_owned()),
             env: Vec::new(),
             timeout: Duration::from_secs(5),
         };
         assert_eq!(vm.run(&OperationKey("s1".into()), &owner(), &service).unwrap().exit_code, 0);
-        let firsts: Vec<String> = client.calls.lock().unwrap().iter().map(|a| a[0].clone()).collect();
-        assert_eq!(firsts, ["build", "compose"]);
+        // On Windows a build starts inside the VM: `podman machine ssh <machine> '… podman build …'`.
+        let build = if cfg!(windows) { "machine" } else { "build" };
+        let calls = client.calls.lock().unwrap().clone();
+        assert_eq!(calls.iter().map(|a| a[0].as_str()).collect::<Vec<_>>(), [build, "compose"]);
+        assert!(calls[0].join(" ").contains("--isolation=oci"), "the first job is the build: {:?}", calls[0]);
 
         // The first failure stops the rest.
-        *client.fail.lock().unwrap() = Some("build".into());
+        *client.fail.lock().unwrap() = Some(build.into());
         assert_eq!(vm.run(&OperationKey("s2".into()), &owner(), &service).unwrap().exit_code, 1);
         assert_eq!(client.calls.lock().unwrap().len(), 3, "compose never ran after the failed build");
     }
@@ -2701,7 +3328,8 @@ mod tests {
         *client.fail.lock().unwrap() = Some("image".into()); // `image exists` says no
         assert_eq!(image::ensure_box_image(&*vm), Ok(image::BoxImage::Ready(image::box_image())));
         let firsts: Vec<String> = client.calls.lock().unwrap().iter().map(|a| a[0].clone()).collect();
-        assert_eq!(firsts, ["image", "run", "ps", "wait", "commit", "rm", "images"]);
+        // The old images are looked for twice: by Ducky's label, and by the name from before it.
+        assert_eq!(firsts, ["image", "run", "ps", "wait", "commit", "rm", "images", "images"]);
     }
 
     #[test]
@@ -2813,6 +3441,17 @@ mod tests {
         let calls = client.calls.lock().unwrap();
         assert_eq!(calls[0], ["update", "c1"]);
         assert_eq!(calls[1], ["exec", "c1", "cat", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/cpu.max"]);
+        // An image without `cat`: Podman is asked instead.
+        assert_eq!(calls[2], ["inspect", "--type", "container", "--format", SET_CAPS, "c1"]);
+    }
+
+    #[test]
+    fn a_container_without_cat_shows_the_caps_podman_set() {
+        assert_eq!(set_caps("268435456 1000000000\n"), Some(("268435456".into(), "100000 100000".into())));
+        let (memory, cpu) = set_caps("6442450944 500000000").unwrap();
+        assert_eq!(limits::parse_cgroup(&memory, &cpu), (Some(6144), Some(0.5)));
+        assert_eq!(set_caps("0 0"), Some(("max".into(), "max".into())), "no cap");
+        assert_eq!(set_caps("Error: no such container"), None);
     }
 
     fn service_job(args: &[&str]) -> JobSpec {

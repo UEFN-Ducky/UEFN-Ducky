@@ -4,6 +4,8 @@
 //! included, is refused by name. Host folders in it are written the way the Linux
 //! machine sees them (S7.12); the 'stays inside the sandbox' test runs first, on the
 //! real path with links resolved, never on the translated text.
+//!
+//! Each group of keys has its own file; [`check_with`] runs them in order.
 
 use std::path::Path;
 
@@ -12,29 +14,22 @@ use serde_json::{Map, Value};
 use super::paths::norm;
 use super::vm::paths::machine_path;
 
+pub mod build_keys;
+pub mod deploy;
+pub mod files;
+pub mod jobs;
+pub mod limits;
+pub mod models;
+pub mod scale;
+pub mod service_keys;
+pub mod volumes;
+pub mod walls;
+
 const TOP: &[&str] = &["services", "volumes", "networks", "secrets", "configs", "name"];
-const SERVICE: &[&str] = &[
-    "image", "build", "command", "entrypoint", "environment", "ports", "volumes", "depends_on", "healthcheck",
-    "working_dir", "user", "restart", "networks", "labels", "expose", "tmpfs", "init", "tty", "stdin_open",
-    "stop_signal", "stop_grace_period", "hostname", "mem_limit", "cpus", "platform", "pull_policy", "profiles",
-];
-const BUILD: &[&str] = &["context", "dockerfile", "args", "target"];
-const MOUNT: &[&str] = &["type", "source", "target", "read_only", "bind", "volume", "tmpfs"];
-const MOUNT_BIND: &[&str] = &["create_host_path"];
-const MOUNT_VOLUME: &[&str] = &["nocopy"];
-const MOUNT_TMPFS: &[&str] = &["size"];
-const PORT: &[&str] = &["mode", "target", "published", "protocol", "host_ip", "name", "app_protocol"];
-const HEALTH: &[&str] = &["test", "interval", "timeout", "retries", "start_period", "start_interval", "disable"];
-const DEPENDS: &[&str] = &["condition", "required", "restart"];
-const SERVICE_NETWORK: &[&str] = &["aliases"];
-const VOLUME_DEF: &[&str] = &["name", "labels"];
 /// `ipam` only as the resolver writes it by itself, empty ([`empty_ipam`]).
 const NETWORK_DEF: &[&str] = &["name", "labels", "internal", "external", "ipam"];
-const FILE_DEF: &[&str] = &["name", "file"];
 /// Label prefixes the engines and Ducky own.
 const RESERVED_LABELS: &[&str] = &["com.docker.", "io.podman.", "io.containers.", "io.kubernetes.", "ducky."];
-const MAX_SERVICES: usize = 12;
-const MAX_PORTS: usize = 20;
 /// Shared networks are `ducky-net-<name>` (S7.7).
 const SHARED_NETWORK_PREFIX: &str = "ducky-net-";
 
@@ -120,23 +115,136 @@ fn guest(raw: &str, root: &Path, what: &str) -> Result<String, String> {
     machine_path(&real).ok_or_else(|| format!("{what} has no path in the Linux machine: {raw}"))
 }
 
-/// The checked copy of a resolved compose model. `joined` holds the shared network names
-/// (without `ducky-net-`) whose membership the caller verified for this owner (S7.7).
-pub fn check_compose(model: &Value, root: &Path, joined: &[String]) -> Result<Value, String> {
-    keys(model, TOP, "")?;
-    let mut out = model.clone();
-    let project = out.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+/// What the checks know beside the file itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Ctx<'a> {
+    /// The sandbox folder every path must stay in.
+    pub root: &'a Path,
+    /// The shared network names (without `ducky-net-`) whose membership the caller verified
+    /// for this owner (S7.7).
+    pub joined: &'a [String],
+    /// The chat's own saved volumes, by their engine names.
+    pub volumes: &'a [String],
+}
 
-    for (key, def) in out.get("volumes").and_then(Value::as_object).into_iter().flatten() {
-        let at = format!("volumes.{key}.");
-        if def.get("external").is_some_and(|e| e != false) {
-            return Err(format!("external volume not allowed: {key}"));
-        }
-        object_or_none(Some(def), &at)?;
-        keys(def, VOLUME_DEF, &at)?;
-        labels(def.get("labels"), &at)?;
-        default_name(def, &project, key, &at)?;
+/// One file's check: it reads and may rewrite the model; each thing it changes or drops is one
+/// sentence in the notes.
+type Check = fn(&mut Value, &Ctx, &mut Vec<String>) -> Result<(), String>;
+
+/// First the ones that take their own keys out or rewrite them, so the key lists judge the rest.
+const REWRITES: [Check; 5] = [jobs::check, models::check, scale::check, deploy::check, tidy];
+const CHECKS: [Check; 7] = [volumes::check, networks, files::check, limits::check, service_keys::check, build_keys::check, walls::check];
+
+/// The checked copy of a resolved compose model. `joined`: see [`Ctx`].
+pub fn check_compose(model: &Value, root: &Path, joined: &[String]) -> Result<Value, String> {
+    check_with(model, &Ctx { root, joined, volumes: &[] }).map(|(checked, _)| checked)
+}
+
+/// [`check_compose`] with all the caller knows, and the notes for the preview.
+pub fn check_with(model: &Value, ctx: &Ctx) -> Result<(Value, Vec<String>), String> {
+    let (mut out, mut notes) = (model.clone(), Vec::new());
+    for check in REWRITES {
+        check(&mut out, ctx, &mut notes)?;
     }
+    keys(&out, TOP, "")?;
+    for check in CHECKS {
+        check(&mut out, ctx, &mut notes)?;
+    }
+    Ok((out, notes))
+}
+
+/// Maps whose keys are the person's own words: an `x-` there is data.
+const OWN_WORDS: &[&str] = &["environment", "labels", "annotations", "args", "sysctls", "ulimits", "options", "driver_opts", "extra_hosts", "additional_contexts"];
+/// Maps of definitions under names of the person's choice.
+const NAMED: &[&str] = &["services", "networks", "volumes", "secrets", "configs", "depends_on"];
+
+/// Takes each `x-` key out: Compose itself does nothing with them.
+fn drop_extensions(node: &mut Value, at: &str, dropped: &mut Vec<String>) {
+    match node {
+        Value::Object(map) => {
+            map.retain(|key, _| {
+                let extension = key.starts_with("x-");
+                if extension {
+                    dropped.push(format!("{at}{key}"));
+                }
+                !extension
+            });
+            for (key, child) in map.iter_mut() {
+                if OWN_WORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                match child {
+                    Value::Object(items) if NAMED.contains(&key.as_str()) => {
+                        for (name, item) in items.iter_mut() {
+                            drop_extensions(item, &format!("{at}{key}.{name}."), dropped);
+                        }
+                    }
+                    other => drop_extensions(other, &format!("{at}{key}."), dropped),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| drop_extensions(item, at, dropped)),
+        _ => {}
+    }
+}
+
+/// Whether a network's setting says only what Ducky's networks are anyway.
+fn network_default(key: &str, value: &Value) -> bool {
+    match key {
+        "driver" => value.as_str() == Some("bridge"),
+        "attachable" => value.is_boolean(),
+        "enable_ipv4" => value.as_bool() == Some(true),
+        "enable_ipv6" => value.as_bool() == Some(false),
+        _ => false,
+    }
+}
+
+/// What opens nothing and changes nothing here: `x-` keys, a network's defaults, and names of
+/// the file's own (Ducky names things itself). An `external` one keeps its name for its check.
+fn tidy(out: &mut Value, _ctx: &Ctx, notes: &mut Vec<String>) -> Result<(), String> {
+    let mut dropped = Vec::new();
+    drop_extensions(out, "", &mut dropped);
+    if !dropped.is_empty() {
+        notes.push(format!("{} not used, as in Compose itself", dropped.join(", ")));
+    }
+    let project = project(out);
+    for top in ["networks", "volumes", "secrets", "configs"] {
+        for (key, def) in out.get_mut(top).and_then(Value::as_object_mut).into_iter().flatten() {
+            let Some(def) = def.as_object_mut() else { continue };
+            if def.get("external").is_some_and(|e| e != false) {
+                continue;
+            }
+            if top == "networks" {
+                let mut same = Vec::new();
+                def.retain(|name, value| {
+                    let default = network_default(name, value);
+                    if default {
+                        same.push(name.clone());
+                    }
+                    !default
+                });
+                if !same.is_empty() {
+                    notes.push(format!("{} of network {key} not used: Ducky's own networks are like that", same.join(", ")));
+                }
+            }
+            let ours = format!("{project}_{key}");
+            let Some(name) = def.get("name").and_then(Value::as_str).filter(|name| *name != ours).map(str::to_string) else { continue };
+            notes.push(match top {
+                "volumes" => format!("Name {name} not used: Ducky calls it {ours}. That is a volume of its own, new and empty at first; data under the old name is not in it."),
+                _ => format!("Name {name} not used: Ducky calls it {ours}"),
+            });
+            def.insert("name".into(), ours.into());
+        }
+    }
+    Ok(())
+}
+
+fn project(model: &Value) -> String {
+    model.get("name").and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn networks(out: &mut Value, ctx: &Ctx, _notes: &mut Vec<String>) -> Result<(), String> {
+    let project = project(out);
     for (key, def) in out.get("networks").and_then(Value::as_object).into_iter().flatten() {
         let at = format!("networks.{key}.");
         object_or_none(Some(def), &at)?;
@@ -146,7 +254,7 @@ pub fn check_compose(model: &Value, root: &Path, joined: &[String]) -> Result<Va
         if def.get("external").is_some_and(|e| e != false) {
             // A recorded membership, matched exactly: a prefix is not enough.
             let name = def.get("name").and_then(Value::as_str).unwrap_or(key);
-            let ok = name.strip_prefix(SHARED_NETWORK_PREFIX).is_some_and(|n| joined.iter().any(|j| j == n));
+            let ok = name.strip_prefix(SHARED_NETWORK_PREFIX).is_some_and(|n| ctx.joined.iter().any(|j| j == n));
             if !ok {
                 return Err(format!("network not joined: {name}"));
             }
@@ -154,101 +262,21 @@ pub fn check_compose(model: &Value, root: &Path, joined: &[String]) -> Result<Va
             default_name(def, &project, key, &at)?;
         }
     }
-    for (top, what) in [("secrets", "secret"), ("configs", "config")] {
-        let Some(items) = out.get_mut(top).and_then(Value::as_object_mut) else { continue };
-        for (key, item) in items.iter_mut() {
-            let at = format!("{top}.{key}.");
-            object_or_none(Some(&*item), &at)?;
-            keys(item, FILE_DEF, &at)?;
-            default_name(item, &project, key, &at)?;
-            if let Some(file) = item.get("file").and_then(Value::as_str).map(str::to_string) {
-                item["file"] = Value::String(guest(&file, root, what)?);
-            }
-        }
-    }
-
-    let Some(services) = out.get_mut("services").and_then(Value::as_object_mut) else { return Ok(out) };
-    if services.len() > MAX_SERVICES {
-        return Err(format!("too many services: {} (at most {MAX_SERVICES})", services.len()));
-    }
-    let mut ports = 0;
-    for (name, service) in services.iter_mut() {
-        keys(service, SERVICE, "")?;
-        labels(service.get("labels"), &format!("services.{name}.labels."))?;
-        if let Some(restart) = service.get("restart").and_then(Value::as_str) {
-            if restart != "no" && !restart.starts_with("on-failure") {
-                return Err(format!("restart policy not allowed: {restart} (use no or on-failure)"));
-            }
-        }
-        object_or_none(service.get("build"), "build")?;
-        if let Some(build) = service.get("build").filter(|b| b.is_object()) {
-            keys(build, BUILD, "build.")?;
-            // The compose program reads the build context on the PC: checked, kept a host path.
-            let context = build.get("context").and_then(Value::as_str).unwrap_or(".");
-            let context = inside(context, root, "build context")?;
-            if let Some(file) = build.get("dockerfile").and_then(Value::as_str) {
-                inside(&Path::new(&context).join(file).to_string_lossy(), root, "dockerfile")?;
-            }
-        }
-        object_or_none(service.get("healthcheck"), "healthcheck")?;
-        if let Some(health) = service.get("healthcheck") {
-            keys(health, HEALTH, "healthcheck.")?;
-        }
-        if let Some(Value::Object(deps)) = service.get("depends_on") {
-            for dep in deps.values() {
-                keys(dep, DEPENDS, "depends_on.")?;
-            }
-        }
-        if let Some(Value::Object(nets)) = service.get("networks") {
-            for net in nets.values() {
-                keys(net, SERVICE_NETWORK, "networks.")?;
-            }
-        }
-        if let Some(list) = service.get_mut("ports").and_then(Value::as_array_mut) {
-            for port in list {
-                object_or_none(Some(&*port), "ports")?;
-                keys(port, PORT, "ports.")?;
-                // Every entry publishes (a bare target gets a random port): all on loopback only.
-                port["host_ip"] = Value::String("127.0.0.1".into());
-                ports += 1;
-            }
-        }
-        if ports > MAX_PORTS {
-            return Err(format!("too many published ports: {ports} (at most {MAX_PORTS})"));
-        }
-        let Some(volumes) = service.get_mut("volumes").and_then(Value::as_array_mut) else { continue };
-        for volume in volumes {
-            // `config --format json` writes every volume long-form; a short string skips this check.
-            if !volume.is_object() {
-                return Err(format!("volume of {name} must be long-form: {volume}"));
-            }
-            keys(volume, MOUNT, "volumes.")?;
-            for (sub, allowed) in [("bind", MOUNT_BIND), ("volume", MOUNT_VOLUME), ("tmpfs", MOUNT_TMPFS)] {
-                if let Some(options) = volume.get(sub) {
-                    keys(options, allowed, &format!("volumes.{sub}."))?;
-                }
-            }
-            match volume.get("type").and_then(Value::as_str) {
-                Some("bind") => {
-                    let source = volume.get("source").and_then(Value::as_str).unwrap_or_default().to_string();
-                    volume["source"] = Value::String(guest(&source, root, "volume")?);
-                }
-                Some("volume") | Some("tmpfs") => {}
-                other => return Err(format!("volume type not allowed: {}", other.unwrap_or("none"))),
-            }
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
-/// The real host path of every bind in a resolved (unchecked) compose model, each checked by
-/// [`inside`]: what the confirming call checks again with [`still_inside`].
+/// The real host path of every bind in a resolved (unchecked) compose model, and of every
+/// file a secret or config is mounted from, each checked by [`inside`]: what the confirming
+/// call checks again with [`still_inside`].
 pub fn host_binds(model: &Value, root: &Path) -> Result<Vec<String>, String> {
+    let files = ["secrets", "configs"].into_iter().flat_map(|top| model.get(top).and_then(Value::as_object).into_iter().flatten());
+    let files = files.filter_map(|(_, def)| def.get("file")?.as_str()).map(|file| inside(file, root, "volume"));
     let services = model.get("services").and_then(Value::as_object).into_iter().flatten();
     let volumes = services.flat_map(|(_, service)| service.get("volumes").and_then(Value::as_array).into_iter().flatten());
     volumes
         .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
         .map(|volume| inside(volume.get("source").and_then(Value::as_str).unwrap_or_default(), root, "volume"))
+        .chain(files)
         .collect()
 }
 
@@ -442,7 +470,12 @@ mod tests {
         let root = sandbox("real");
         for text in [RESOLVED_MIN, RESOLVED_NET] {
             let model = resolved(text);
-            assert_eq!(check_compose(&model, &root, &[]), Ok(model.clone()), "nothing in it needs rewriting");
+            let mut checked = check_compose(&model, &root, &[]).unwrap();
+            for service in checked["services"].as_object_mut().unwrap().values_mut() {
+                let added = service.as_object_mut().unwrap().remove("security_opt");
+                assert!(added.is_some_and(|o| o.to_string().contains("no-new-privileges")), "every service is held to it");
+            }
+            assert_eq!(checked, model, "nothing else in it needs rewriting");
         }
         // `null` is how a file's own empty `ipam:` could arrive: the same nothing.
         let mut model = resolved(RESOLVED_MIN);
@@ -465,7 +498,6 @@ mod tests {
                 ("driver", json!("default")),
                 ("driver", json!("host-local")),
                 ("options", json!({"parent": "eth0"})),
-                ("x-own", json!(1)),
             ] {
                 let mut model = resolved(RESOLVED_NET);
                 model["networks"][net]["ipam"] = json!({key: value});
@@ -512,14 +544,11 @@ mod tests {
     #[test]
     fn unknown_and_dangerous_keys_are_refused_by_name() {
         let root = sandbox("keys");
-        for key in ["privileged", "cap_add", "devices", "network_mode", "pid", "env_file", "container_name", "security_opt"] {
+        for key in ["privileged", "devices", "network_mode", "pid", "env_file"] {
             let mut model = shop(&root);
             model["services"]["web"][key] = json!(true);
             assert_eq!(refused(&model, &root), format!("compose key not allowed: {key}"));
         }
-        let mut model = shop(&root);
-        model["x-extra"] = json!({});
-        assert_eq!(refused(&model, &root), "compose key not allowed: x-extra");
         let mut model = shop(&root);
         model["services"]["api"]["build"]["network"] = json!("host");
         assert_eq!(refused(&model, &root), "compose key not allowed: build.network");
@@ -544,9 +573,6 @@ mod tests {
         let mut model = shop(&root);
         model["networks"]["default"]["driver"] = json!("macvlan");
         assert_eq!(refused(&model, &root), "compose key not allowed: networks.default.driver");
-        let mut model = shop(&root);
-        model["volumes"]["orders"]["name"] = json!("someone_elses_data");
-        assert!(refused(&model, &root).starts_with("custom name not allowed"));
         let mut model = shop(&root);
         model["services"]["web"]["labels"] = json!(["ducky.owner=me"]);
         assert!(refused(&model, &root).starts_with("reserved label not allowed"));
@@ -590,9 +616,6 @@ mod tests {
         let mut model = shop(&root);
         model["secrets"] = json!({"key": {"file": drive_root}});
         assert!(refused(&model, &root).starts_with("secret outside the sandbox"));
-        let mut model = shop(&root);
-        model["secrets"] = json!({"key": {"environment": "HOME"}});
-        assert_eq!(refused(&model, &root), "compose key not allowed: secrets.key.environment");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -639,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn ports_go_to_loopback_and_restart_is_no_or_on_failure() {
+    fn ports_go_to_loopback_and_restart_ends_after_some_tries() {
         let root = sandbox("ports");
         let mut model = shop(&root);
         model["services"]["web"]["ports"][0]["host_ip"] = json!("0.0.0.0");
@@ -650,28 +673,423 @@ mod tests {
         let mut model = shop(&root);
         model["services"]["web"]["ports"] = json!(["8080:80"]);
         assert!(refused(&model, &root).starts_with("ports must be long-form"));
-        for restart in ["always", "unless-stopped"] {
+        for (asked, runs) in [("no", "no"), ("on-failure:3", "on-failure:3"), ("on-failure", "on-failure:10"), ("on-failure:0", "on-failure:10"), ("on-failure:99", "on-failure:10")] {
             let mut model = shop(&root);
-            model["services"]["web"]["restart"] = json!(restart);
-            assert!(refused(&model, &root).starts_with("restart policy not allowed"));
+            model["services"]["web"]["restart"] = json!(asked);
+            assert_eq!(check_compose(&model, &root, &[]).unwrap()["services"]["web"]["restart"], runs, "{asked}");
         }
-        let mut model = shop(&root);
-        model["services"]["web"]["restart"] = json!("on-failure:3");
-        assert!(check_compose(&model, &root, &[]).is_ok());
+        for bad in ["sometimes", "on-failure:x", "on-failurexyz"] {
+            let mut model = shop(&root);
+            model["services"]["web"]["restart"] = json!(bad);
+            assert!(refused(&model, &root).starts_with("restart policy not allowed"), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn at_most_12_services_and_20_ports() {
+    fn always_becomes_ten_tries_with_a_note() {
+        let root = sandbox("always");
+        for asked in ["always", "unless-stopped"] {
+            let (web, notes) = with_web(&root, json!({"restart": asked}));
+            assert_eq!(web["restart"], "on-failure:10");
+            assert!(notes.iter().any(|n| n.starts_with(&format!("web: restart {asked} runs as 10 tries on failure")) && n.contains("Start with Ducky")), "{notes:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn with(model: &Value, root: &Path) -> (Value, Vec<String>) {
+        check_with(model, &Ctx { root, joined: &[], volumes: &[] }).unwrap()
+    }
+
+    /// The shop with `extra` keys on `web`: the checked `web` and the notes. Checking the
+    /// checked service again changes nothing.
+    fn with_web(root: &Path, extra: Value) -> (Value, Vec<String>) {
+        let (mut checked, notes) = with(&web_model(root, &extra), root);
+        let web = checked["services"]["web"].take();
+        let again = with(&web_model(root, &web), root).0;
+        assert_eq!(again["services"]["web"], web, "a second check changes nothing");
+        (web, notes)
+    }
+
+    fn web_model(root: &Path, extra: &Value) -> Value {
+        let mut model = shop(root);
+        for (key, value) in extra.as_object().unwrap() {
+            model["services"]["web"][key] = value.clone();
+        }
+        model
+    }
+
+    fn web_refused(root: &Path, extra: Value) -> String {
+        refused(&web_model(root, &extra), root)
+    }
+
+    #[test]
+    fn each_new_key_passes_with_a_good_value() {
+        let root = sandbox("good");
+        // As Compose 2.40.3 writes them.
+        for (key, value) in [
+            ("read_only", json!(true)), ("attach", json!(false)), ("domainname", json!("example.org")),
+            ("cap_drop", json!(["ALL"])), ("cap_add", json!(["CHOWN", "cap_setuid"])),
+            ("security_opt", json!(["no-new-privileges:true"])), ("shm_size", json!("268435456")),
+            ("ulimits", json!({"nofile": {"soft": 1024, "hard": 4096}, "nproc": 512})), ("pids_limit", json!(100)),
+            ("sysctls", json!({"net.core.somaxconn": "1024", "net.ipv4.ip_local_port_range": "1024 65000"})),
+            ("group_add", json!(["1000"])), ("dns", json!(["1.1.1.1"])), ("dns_search", json!(["example.org"])),
+            ("dns_opt", json!(["ndots:2"])), ("annotations", json!({"com.example.a": "b"})),
+            ("logging", json!({"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}})),
+        ] {
+            let (web, _) = with_web(&root, json!({key: value.clone()}));
+            assert_eq!(web[key], value, "{key} is kept as written");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_ducky_decides_itself_is_dropped_or_lowered_with_a_note() {
+        let root = sandbox("lowered");
+        for key in ["container_name", "mem_reservation", "memswap_limit", "mem_swappiness", "cpu_shares", "cpu_quota", "cpu_period", "cpuset", "blkio_config", "oom_score_adj"] {
+            let (web, notes) = with_web(&root, json!({key: "1"}));
+            assert!(web.get(key).is_none(), "{key}");
+            assert!(notes.iter().any(|n| n.starts_with("web: ") && n.contains(key)), "{key}: {notes:?}");
+        }
+        for asked in [json!(-1), json!(0), json!(99_999)] {
+            assert_eq!(with_web(&root, json!({"pids_limit": asked})).0["pids_limit"], crate::sandbox::vm::run_image::PIDS_LIMIT);
+        }
+        let (web, notes) = with_web(&root, json!({"ulimits": {"nofile": -1, "nproc": {"soft": 10, "hard": 1_000_000}}}));
+        assert_eq!(web["ulimits"], json!({"nofile": 262_144, "nproc": {"soft": 10, "hard": 4096}}));
+        assert_eq!(notes.iter().filter(|n| n.contains("ulimit")).count(), 2, "{notes:?}");
+        let (web, _) = with_web(&root, json!({"logging": {"options": {"max-file": "500"}}}));
+        assert_eq!(web["logging"], json!({"driver": "json-file", "options": {"max-size": "10m", "max-file": "10"}}), "never without a size");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn security_opt_unconfined_is_refused() {
+        let root = sandbox("unconfined");
+        for bad in ["seccomp=unconfined", "seccomp:unconfined", "apparmor=unconfined", "label=disable", "no-new-privileges:false", "systempaths=unconfined"] {
+            assert!(web_refused(&root, json!({"security_opt": [bad]})).starts_with("security_opt not allowed"), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drop_all_and_give_back_a_default_one_passes() {
+        let root = sandbox("caps");
+        let (web, _) = with_web(&root, json!({"cap_drop": ["ALL"], "cap_add": ["CHOWN"]}));
+        assert_eq!((&web["cap_drop"], &web["cap_add"]), (&json!(["ALL"]), &json!(["CHOWN"])));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn net_admin_is_refused() {
+        let root = sandbox("netadmin");
+        for bad in ["NET_ADMIN", "cap_net_admin", "SYS_ADMIN", "NET_RAW", "ALL"] {
+            assert!(web_refused(&root, json!({"cap_add": ["CHOWN", bad]})).starts_with(&format!("cap_add not allowed: {bad}")), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_api_socket_is_refused() {
+        let root = sandbox("apisocket");
+        assert_eq!(web_refused(&root, json!({"use_api_socket": true})), "compose key not allowed: use_api_socket");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_dangerous_keys_stay_refused() {
+        let root = sandbox("danger");
+        for key in [
+            "privileged", "devices", "device_cgroup_rules", "pid", "ipc", "uts", "userns_mode", "cgroup", "cgroup_parent",
+            "runtime", "storage_opt", "volume_driver", "oom_kill_disable", "cpu_rt_runtime", "cpu_rt_period", "external_links",
+        ] {
+            assert_eq!(web_refused(&root, json!({key: "host"})), format!("compose key not allowed: {key}"));
+        }
+        for (extra, says) in [
+            (json!({"group_add": ["keep-groups"]}), "group_add not allowed"),
+            (json!({"sysctls": {"kernel.shmmax": "1"}}), "sysctls not allowed: kernel.shmmax"),
+            (json!({"sysctls": {"net.core.somaxconn": "0"}}), "sysctls not allowed: net.core.somaxconn"),
+            (json!({"ulimits": {"memlock": -1}}), "ulimits not allowed: memlock"),
+            (json!({"shm_size": "2g"}), "shm_size not allowed"),
+            (json!({"logging": {"driver": "syslog"}}), "logging not allowed"),
+            (json!({"logging": {"driver": "json-file", "options": {"path": "/x"}}}), "compose key not allowed: logging.options.path"),
+            (json!({"dns": ["192.168.1.1"]}), "dns not allowed"),
+            (json!({"dns": ["169.254.1.1"]}), "dns not allowed"),
+            (json!({"annotations": {"run.oci.keep_original_groups": "1"}}), "annotations not allowed"),
+            (json!({"annotations": {"io.podman.annotations.x": "1"}}), "reserved label not allowed"),
+        ] {
+            let said = web_refused(&root, extra);
+            assert!(said.starts_with(says), "{says}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_with_network_rules_loses_its_dns() {
+        let mut model = json!({"services": {"web": {"dns": ["1.1.1.1"]}, "db": {}}});
+        assert_eq!(service_keys::drop_dns(&mut model).len(), 1);
+        assert_eq!(model, json!({"services": {"web": {}, "db": {}}}));
+    }
+
+    /// What the pinned Compose (2.40.3) printed on Dec 24 2026 for a file with these keys.
+    const RESOLVED_NAMES: &str = r#"{"name":"names","networks":{"back":{"name":"my-app-net","driver":"bridge","ipam":{},"attachable":true,"enable_ipv4":true,"enable_ipv6":false}},"services":{"api":{"command":null,"entrypoint":null,"image":"busybox","network_mode":"bridge"},"db":{"command":null,"entrypoint":null,"image":"busybox","networks":{"back":null}},"alone":{"command":null,"entrypoint":null,"image":"busybox","network_mode":"none"},"side":{"command":null,"depends_on":{"db":{"condition":"service_started","restart":true,"required":true}},"entrypoint":null,"image":"busybox","network_mode":"service:db"},"web":{"command":null,"depends_on":{"db":{"condition":"service_started","restart":true,"required":true}},"entrypoint":null,"image":"busybox","labels":{"a":"b"},"links":["db:database"],"networks":{"back":{"aliases":["w"],"gw_priority":1,"interface_name":"eth7","mac_address":"02:42:ac:11:00:03","priority":100}},"volumes":[{"type":"tmpfs","target":"/c","tmpfs":{"size":"1000","mode":1023}},{"type":"volume","source":"orders","target":"/d","volume":{"nocopy":true,"subpath":"a/b"}}]}},"volumes":{"orders":{"name":"my-orders"}},"x-common":{"labels":{"a":"b"}}}"#;
+
+    #[test]
+    fn a_bridge_driver_passes() {
+        let root = sandbox("bridge");
+        let (checked, notes) = with(&resolved(RESOLVED_NAMES), &root);
+        assert_eq!(checked["networks"]["back"], json!({"name": "names_back", "ipam": {}}));
+        assert!(notes.iter().any(|n| n == "Name my-app-net not used: Ducky calls it names_back"), "{notes:?}");
+        assert_eq!(checked["services"]["web"]["networks"], json!({"back": {"aliases": ["w"]}}));
+        assert_eq!(checked["services"]["web"]["volumes"][1]["volume"]["subpath"], "a/b");
+        assert_eq!(with(&checked, &root).0, checked, "a second check changes nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macvlan_and_host_stay_refused() {
+        let root = sandbox("macvlan");
+        for driver in ["macvlan", "ipvlan", "host", "overlay"] {
+            let mut model = resolved(RESOLVED_NAMES);
+            model["networks"]["back"]["driver"] = json!(driver);
+            assert_eq!(refused(&model, &root), "compose key not allowed: networks.back.driver", "{driver}");
+        }
+        for (key, value) in [("driver_opts", json!({"parent": "eth0"})), ("enable_ipv6", json!(true))] {
+            let mut model = resolved(RESOLVED_NAMES);
+            model["networks"]["back"][key] = value;
+            assert_eq!(refused(&model, &root), format!("compose key not allowed: networks.back.{key}"));
+        }
+        let mut model = resolved(RESOLVED_NAMES);
+        model["services"]["web"]["networks"]["back"]["ipv4_address"] = json!("10.0.0.9");
+        assert_eq!(refused(&model, &root), "compose key not allowed: networks.ipv4_address");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn x_keys_are_dropped() {
+        let root = sandbox("xkeys");
+        let mut model = resolved(RESOLVED_NAMES);
+        model["services"]["web"]["x-note"] = json!("hi");
+        model["services"]["web"]["healthcheck"] = json!({"test": ["CMD", "true"], "x-h": 1});
+        model["services"]["web"]["environment"] = json!({"x-mine": "kept"});
+        model["networks"]["back"]["x-net"] = json!(1);
+        let (checked, notes) = with(&model, &root);
+        assert!(checked.get("x-common").is_none() && checked["networks"]["back"].get("x-net").is_none());
+        assert!(checked["services"]["web"].get("x-note").is_none() && checked["services"]["web"]["healthcheck"].get("x-h").is_none());
+        assert_eq!(checked["services"]["web"]["environment"], json!({"x-mine": "kept"}), "a variable's name is no extension");
+        assert!(notes.iter().any(|n| n.contains("x-common") && n.contains("services.web.x-note")), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_custom_volume_name_is_dropped_with_a_note() {
+        let root = sandbox("volname");
+        let (checked, notes) = with(&resolved(RESOLVED_NAMES), &root);
+        assert_eq!(checked["volumes"]["orders"], json!({"name": "names_orders"}));
+        assert!(notes.iter().any(|n| n.starts_with("Name my-orders not used: Ducky calls it names_orders") && n.contains("new and empty")), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_is_a_second_name_of_its_service() {
+        let root = sandbox("link-alias");
+        let (checked, notes) = with(&resolved(RESOLVED_NAMES), &root);
+        assert!(checked["services"]["web"].get("links").is_none());
+        assert_eq!(checked["services"]["db"]["networks"], json!({"back": {"aliases": ["database"]}}));
+        assert!(checked["services"]["web"]["depends_on"]["db"].is_object());
+        assert!(notes.iter().any(|n| n.contains("db:database")), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_outside_the_stack_is_refused() {
+        let root = sandbox("link-out");
+        let mut model = resolved(RESOLVED_NAMES);
+        model["services"]["web"]["links"] = json!(["other-db:db"]);
+        assert_eq!(refused(&model, &root), "link outside the stack not allowed: other-db");
+        let mut model = resolved(RESOLVED_NAMES);
+        model["services"]["web"]["links"] = json!(["alone:x"]);
+        assert!(refused(&model, &root).starts_with("link without a common network not allowed"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_none_passes_and_host_does_not() {
+        let root = sandbox("netmode");
+        let (checked, _) = with(&resolved(RESOLVED_NAMES), &root);
+        assert_eq!(checked["services"]["alone"]["network_mode"], "none");
+        assert_eq!(checked["services"]["side"]["network_mode"], "service:db");
+        // The engine's bridge is every chat's: the stack's own network instead.
+        assert!(checked["services"]["api"].get("network_mode").is_none());
+        assert_eq!(checked["services"]["api"]["networks"], json!({"default": null}));
+        assert_eq!(checked["networks"]["default"]["name"], "names_default");
+        assert_eq!(refused(&resolved(RESOLVED_HOST_NETWORK), &root), "compose key not allowed: network_mode");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn another_stacks_container_is_no_network_mode() {
+        let root = sandbox("netmode-other");
+        for mode in ["container:shop-db-1", "service:elsewhere", "service:side", "ns:/proc/1/ns/net", "podman"] {
+            let mut model = resolved(RESOLVED_NAMES);
+            model["services"]["side"]["network_mode"] = json!(mode);
+            assert_eq!(refused(&model, &root), "compose key not allowed: network_mode", "{mode}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mount_marks_are_dropped_and_a_subpath_stays_in_its_volume() {
+        let root = sandbox("marks");
+        let mut model = shop(&root);
+        model["services"]["api"]["volumes"][0]["consistency"] = json!("cached");
+        model["services"]["api"]["volumes"][0]["bind"]["selinux"] = json!("z");
+        let (checked, notes) = with(&model, &root);
+        assert_eq!(checked["services"]["api"]["volumes"][0]["bind"], json!({"create_host_path": true}));
+        assert!(notes.iter().any(|n| n.contains("/data")), "{notes:?}");
+        for bad in ["../x", "a/../../x", "/etc", "a\\..\\x"] {
+            let mut model = shop(&root);
+            model["services"]["db"]["volumes"][0]["volume"]["subpath"] = json!(bad);
+            assert!(refused(&model, &root).starts_with("volume subpath not allowed"), "{bad}");
+        }
+        for kind in ["npipe", "cluster"] {
+            let mut model = shop(&root);
+            model["services"]["db"]["volumes"][0]["type"] = json!(kind);
+            assert!(refused(&model, &root).starts_with("volume type not allowed"), "{kind}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Docker's secrets example as the pinned Compose (2.40.3) printed it on Dec 24 2026, with
+    /// one saved secret and two configs added; the files' folder is the sandbox's.
+    fn secrets_example(root: &Path) -> Value {
+        let file = |name: &str| root.join("work").join(name).to_string_lossy().into_owned();
+        json!({
+            "name": "sec",
+            "services": {"db": {
+                "command": null, "entrypoint": null, "image": "mysql:latest", "networks": {"default": null},
+                "environment": {"MYSQL_ROOT_PASSWORD_FILE": "/run/secrets/db_root_password"},
+                "secrets": [
+                    {"source": "db_root_password", "target": "/run/secrets/db_root_password"},
+                    {"source": "db_password", "target": "/run/secrets/pw", "uid": "103", "gid": "103", "mode": "0440"},
+                    {"source": "tok", "target": "/run/secrets/tok"}],
+                "configs": [{"source": "conf"}, {"source": "inline", "target": "/etc/app.conf", "mode": "0444"}]}},
+            "networks": {"default": {"name": "sec_default", "ipam": {}}},
+            "secrets": {
+                "db_password": {"name": "sec_db_password", "file": file("db_password.txt")},
+                "db_root_password": {"name": "sec_db_root_password", "file": file("db_root_password.txt")},
+                "tok": {"name": "sec_tok", "environment": "MY_TOKEN"}},
+            "configs": {
+                "conf": {"name": "sec_conf", "file": file("app.conf")},
+                "inline": {"name": "sec_inline", "content": "debug=true\nname=x\n"}},
+        })
+    }
+
+    #[test]
+    fn dockers_secret_example_passes() {
+        let root = sandbox("secrets");
+        let model = secrets_example(&root);
+        let (checked, notes) = with(&model, &root);
+        assert_eq!(checked["services"]["db"]["secrets"], model["services"]["db"]["secrets"]);
+        assert_eq!(checked["secrets"]["db_password"]["file"], expect(&root.join("work").join("db_password.txt")));
+        assert!(notes.iter().any(|n| n.contains("db_password") && n.contains("uid")), "{notes:?}");
+        let mut model = secrets_example(&root);
+        model["secrets"]["db_password"] = json!({"external": true});
+        assert!(refused(&model, &root).starts_with("external secret not allowed: db_password"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_made_since_is_refused_for_a_secret_too() {
+        let root = sandbox("secret-link");
+        let away = std::env::temp_dir().join(format!("ducky-stack-away-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&away).unwrap();
+        let later = root.join("work").join("later");
+        let mut model = secrets_example(&root);
+        model["secrets"]["db_password"]["file"] = json!(later.join("pw.txt").to_string_lossy());
+        let binds = host_binds(&model, &root).unwrap();
+        assert_eq!(binds.len(), 3, "two secret files and one config file: {binds:?}");
+        assert_eq!(still_inside(&binds, &root), Ok(()));
+        crate::sandbox::paths::tests::link_folder(&away, &later);
+        assert!(still_inside(&binds, &root).unwrap_err().starts_with("volume outside the sandbox"));
+        let _ = std::fs::remove_dir(&later);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
+    fn a_config_text_passes() {
+        let root = sandbox("config-text");
+        assert_eq!(with(&secrets_example(&root), &root).0["configs"]["inline"]["content"], "debug=true\nname=x\n");
+        let mut model = secrets_example(&root);
+        model["configs"]["inline"]["content"] = json!("a".repeat((1 << 20) + 1));
+        assert_eq!(refused(&model, &root), "config text not allowed: inline is over 1 MB");
+        let mut model = secrets_example(&root);
+        model["secrets"]["tok"] = json!({"content": "s3cret"});
+        assert_eq!(refused(&model, &root), "compose key not allowed: secrets.tok.content");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_environment_secret_is_the_saved_one() {
+        let root = sandbox("saved");
+        let (checked, _) = with(&secrets_example(&root), &root);
+        // A variable nobody sets: Compose finds none of the PC's under it.
+        assert_eq!(checked["secrets"]["tok"]["environment"], "DUCKY_SECRET_MY_TOKEN");
+        // Ducky writes it, and a config's text, to a file and mounts that.
+        let mut mounted = checked.clone();
+        mounted["configs"]["inline"]["content"] = json!("price a$$b");
+        let given = files::given(&mounted);
+        let holds: Vec<_> = given.iter().map(|g| (g.top, g.key.as_str(), g.holds.clone())).collect();
+        assert_eq!(holds, [("secrets", "tok", files::Holds::Secret("MY_TOKEN".into())), ("configs", "inline", files::Holds::Text("price a$b".into()))]);
+        given.iter().for_each(|one| files::mount(&mut mounted, one, "/run/ducky/x"));
+        assert_eq!(mounted["secrets"]["tok"], json!({"name": "sec_tok", "file": "/run/ducky/x"}));
+        assert!(files::given(&mounted).is_empty());
+        let mut model = secrets_example(&root);
+        model["secrets"] = checked["secrets"].clone();
+        for (key, def) in secrets_example(&root)["secrets"].as_object().unwrap() {
+            if def.get("file").is_some() {
+                model["secrets"][key] = def.clone();
+            }
+        }
+        assert_eq!(with(&model, &root).0["secrets"]["tok"]["environment"], "DUCKY_SECRET_MY_TOKEN", "checked twice, named once");
+        model["secrets"]["tok"]["environment"] = json!("MY TOKEN");
+        assert!(refused(&model, &root).starts_with("secret name not allowed"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_undefined_source_is_refused() {
+        let root = sandbox("undefined");
+        let mut model = secrets_example(&root);
+        model["services"]["db"]["secrets"][0]["source"] = json!("nobody");
+        assert_eq!(refused(&model, &root), "secret not defined: nobody");
+        let mut model = secrets_example(&root);
+        model["services"]["db"]["configs"] = json!(["conf"]);
+        assert!(refused(&model, &root).starts_with("configs must be long-form"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sctp_is_refused() {
+        let root = sandbox("sctp");
+        // As Compose 2.40.3 writes `5000:5000/sctp`.
+        let port = |protocol: &str| json!({"ports": [{"mode": "ingress", "target": 5000, "published": "5000", "protocol": protocol}]});
+        assert_eq!(web_refused(&root, port("sctp")), "port protocol not allowed: sctp (only tcp and udp)");
+        assert_eq!(with_web(&root, port("udp")).0["ports"][0]["protocol"], "udp");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn at_most_50_services_and_50_ports() {
         let root = sandbox("size");
         let mut model = shop(&root);
-        for n in 0..10 {
+        for n in 0..48 {
             model["services"][format!("extra{n}")] = json!({"image": "alpine"});
         }
-        assert_eq!(refused(&model, &root), "too many services: 13 (at most 12)");
+        assert_eq!(refused(&model, &root), "too many services: 51 (at most 50)");
         let mut model = shop(&root);
-        model["services"]["db"]["ports"] = json!((0..20).map(|p| json!({"target": 1000 + p})).collect::<Vec<_>>());
-        assert_eq!(refused(&model, &root), "too many published ports: 21 (at most 20)");
+        model["services"]["db"]["ports"] = json!((0..50).map(|p| json!({"target": 1000 + p})).collect::<Vec<_>>());
+        assert_eq!(refused(&model, &root), "too many published ports: 51 (at most 50)");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

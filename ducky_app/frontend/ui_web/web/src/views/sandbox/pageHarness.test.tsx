@@ -124,7 +124,8 @@ describe("unmount", () => {
 
 describe("page slots", () => {
   it("every_page_file_has_a_slot", () => {
-    const ids = Object.keys(import.meta.glob("./*Page.tsx")).map((f) => f.slice(2, -"Page.tsx".length).toLowerCase());
+    // AllLogsPage.tsx is the slot "all-logs".
+    const ids = Object.keys(import.meta.glob("./*Page.tsx")).map((f) => f.slice(2, -"Page.tsx".length).replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase());
     expect(ids).toContain("builds");
     for (const id of ids) expect(SANDBOX_PAGE_SLOTS).toContain(id);
   });

@@ -44,9 +44,10 @@ SITE_BATCH_S = 8.0
 SITE_BATCH_MAX = 20
 
 LEVELS = ("ok", "error", "ask", "info")
-# What a clicked notification opens. "settings" (id = the Settings tab) stays on this PC:
-# the account only lists chats and workflows.
-KINDS = ("chat", "workflow", "settings")
+# What a clicked notification opens. "settings" (id = the Settings tab) and "sandbox"
+# (id = "job:<id>" or "row:<chat>/<row>") stay on this PC: the account only lists chats and
+# workflows.
+KINDS = ("chat", "workflow", "settings", "sandbox")
 SITE_KINDS = ("chat", "workflow")
 
 ToastFn = Callable[[str, str, Callable[[], None] | None], bool]

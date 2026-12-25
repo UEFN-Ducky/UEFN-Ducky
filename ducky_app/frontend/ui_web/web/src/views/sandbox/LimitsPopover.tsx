@@ -1,12 +1,15 @@
 // Sandbox budgets and per-row caps (S8.28): the engine bar's use line with its
-// 'Limits…' button, the budgets popover (three groups, idle minutes, the total),
-// and a row's own 'Limits' popover. Native inputs only.
-import { useState } from "react";
+// 'Limits…' button, the budgets popover (three groups, budgets per project, idle
+// minutes, the total), and a row's own 'Limits' popover. Native inputs only.
+import { useEffect, useId, useRef, useState } from "react";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import { requestOpenSandboxTab } from "../../navigation/openSandboxTab";
 import type { SandboxBudget, SandboxBudgetKind, SandboxLimits, SandboxReply, SandboxRow } from "../../types/panel";
+import { captureFocusReturn, modalKeys } from "./pageContract";
+import { plainName } from "./plainName";
 import { formatMb } from "./StatsPane";
 import styles from "./LimitsPopover.module.css";
+import projectStyles from "./ProjectBudgets.module.css";
 
 /** The pane name Settings › App data opens the Sandbox tab with. */
 export const LIMITS_PANE = "limits";
@@ -25,7 +28,16 @@ export const BUDGET_FIELDS: Record<SandboxBudgetKind, { memory: string; cpus: st
   apps: { memory: "sandbox_apps_memory_gb", cpus: "sandbox_apps_cpu_budget" },
 };
 export const IDLE_FIELD = "sandbox_idle_stop_minutes";
-export type BudgetPatch = Record<string, number>;
+export const PROJECTS_FIELD = "sandbox_project_budgets";
+
+/** A project's own budget inside the containers budget; 0 = no limit of its own. */
+export interface ProjectBudget {
+  memory_gb: number;
+  cores: number;
+}
+/** `sandbox_project_budgets`: always saved as the full map. */
+export type ProjectBudgetMap = Record<string, ProjectBudget>;
+export type BudgetPatch = Record<string, number | ProjectBudgetMap>;
 export type SetBudget = (patch: BudgetPatch) => Promise<SandboxReply<object>>;
 
 /** A refusal may carry a question: confirm it and the call is sent again with force. */
@@ -56,6 +68,9 @@ export interface LimitsInfo {
   pc_memory_mb?: number;
   /** Windows: the most memory it lets all Linux distros use together. */
   linux_ceiling_mb?: number | null;
+  /** The saved project budgets and what each running project uses now. Absent = not read:
+   * the part is hidden and saving leaves the saved ones alone. */
+  projects?: { budgets: ProjectBudgetMap; used_mb: Record<string, number> };
 }
 
 const OS_NAME: Record<SandboxOs, string> = { windows: "Windows", linux: "Linux", macos: "macOS" };
@@ -118,9 +133,92 @@ function Figure({ label, name, unit, value, max, step, auto, onValue, onAuto, au
   );
 }
 
-/** The budgets dialog: three groups, idle minutes, their total, Save. */
+/** Budgets per project: a row each with its use now, and one to add. */
+export function ProjectBudgets({ budgets, usedMb, totalGb, onChange }: {
+  budgets: ProjectBudgetMap;
+  /** Memory each running project uses now, in MB. */
+  usedMb: Record<string, number>;
+  /** The containers budget: no project gets more. */
+  totalGb: number;
+  onChange(next: ProjectBudgetMap): void;
+}) {
+  const listId = useId();
+  const [name, setName] = useState("");
+  const [memory, setMemory] = useState(2);
+  const typed = name.trim();
+  // A budget holds under the engine's name (`ducky-1a2b3c4d-shop`): a typed `shop` means the one that runs.
+  const running = Object.keys(usedMb);
+  const named = running.includes(typed) ? [] : running.filter((k) => plainName(k) === typed);
+  const project = named.length === 1 ? named[0] : typed;
+  const taken = Object.keys(budgets).includes(project);
+  const edit = (key: string, d: Partial<ProjectBudget>) => onChange({ ...budgets, [key]: { ...budgets[key], ...d } });
+  const remove = (key: string) => onChange(Object.fromEntries(Object.entries(budgets).filter(([k]) => k !== key)));
+  const add = () => {
+    onChange({ ...budgets, [project]: { memory_gb: memory, cores: 0 } });
+    setName("");
+  };
+
+  return (
+    <>
+      <ul className={projectStyles.list}>
+        {Object.entries(budgets).map(([key, b]) => {
+          const over = b.memory_gb > totalGb;
+          const limit = b.memory_gb > 0 ? Math.min(b.memory_gb, totalGb) : totalGb;
+          const used = usedMb[key];
+          const percent = used != null && limit > 0 ? Math.min(100, Math.round((used / 1024 / limit) * 100)) : 0;
+          return (
+            <li key={key} className={projectStyles.item} data-testid={`project-${key}`}>
+              <div className={projectStyles.line}>
+                <span className={projectStyles.name} title={key}>{plainName(key)}</span>
+                <label>
+                  <input type="number" min={0} max={64} step={0.5} value={b.memory_gb} aria-label={`${key} memory GB`} aria-invalid={over}
+                    onChange={(e) => edit(key, { memory_gb: Number(e.target.value) })} />
+                  GB
+                </label>
+                <label>
+                  <input type="number" min={0} max={64} step={1} value={b.cores} aria-label={`${key} cores`}
+                    onChange={(e) => edit(key, { cores: Number(e.target.value) })} />
+                  cores
+                </label>
+                <button type="button" aria-label={`Remove ${key}'s budget`} onClick={() => remove(key)}>Remove</button>
+              </div>
+              {used != null ? (
+                <div className={projectStyles.use}>
+                  <span>{`${plainName(key)} ${used < 1024 ? formatMb(used) : gb(used)} of ${limit} GB`}</span>
+                  <span className={projectStyles.bar} role="meter" aria-label={`${key} memory use`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+                    <i className={percent >= 90 ? projectStyles.full : undefined} style={{ width: `${percent}%` }} />
+                  </span>
+                </div>
+              ) : null}
+              {over ? <p className={projectStyles.warn}>{`More than the ${totalGb} GB containers budget: ${plainName(key)} gets ${totalGb} GB.`}</p> : null}
+            </li>
+          );
+        })}
+      </ul>
+      <div className={projectStyles.line}>
+        <input type="text" value={name} list={listId} placeholder="Project name" aria-label="Project" onChange={(e) => setName(e.target.value)} />
+        <datalist id={listId}>
+          {Object.keys(usedMb).filter((k) => !Object.keys(budgets).includes(k)).map((k) => <option key={k} value={running.some((o) => o !== k && plainName(o) === plainName(k)) ? k : plainName(k)} />)}
+        </datalist>
+        <label>
+          <input type="number" min={0.5} max={64} step={0.5} value={memory} aria-label="New project memory GB" onChange={(e) => setMemory(Number(e.target.value))} />
+          GB
+        </label>
+        <button type="button" disabled={!project || taken || !(memory > 0)} onClick={add}>Add project</button>
+      </div>
+    </>
+  );
+}
+
+/** The budgets dialog: three groups, budgets per project, idle minutes, their total, Save. */
 export function LimitsPopover({ info, setBudget, resizeVm, openWslSettings, onClose }: LimitsPopoverProps) {
   const { confirm } = useConfirmModal();
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const back = captureFocusReturn();
+    box.current?.focus();
+    return back;
+  }, []);
   const groups = ORDER.map((k) => info.budgets.find((b) => b.kind === k)).filter((b): b is BudgetGroup => !!b);
   const [drafts, setDrafts] = useState<Record<string, Draft>>(() =>
     Object.fromEntries(groups.map((b) => [b.kind, {
@@ -128,6 +226,7 @@ export function LimitsPopover({ info, setBudget, resizeVm, openWslSettings, onCl
     }])),
   );
   const [idle, setIdle] = useState(info.idle_stop_minutes);
+  const [projects, setProjects] = useState<ProjectBudgetMap>(() => info.projects?.budgets ?? {});
   const [resize, setResize] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -155,6 +254,7 @@ export function LimitsPopover({ info, setBudget, resizeVm, openWslSettings, onCl
       patch[BUDGET_FIELDS[b.kind].memory] = d.autoMemory ? 0 : d.gb;
       patch[BUDGET_FIELDS[b.kind].cpus] = d.autoCores ? 0 : d.cores;
     }
+    if (info.projects) patch[PROJECTS_FIELD] = projects;
     setBusy(true);
     setError("");
     try {
@@ -178,8 +278,8 @@ export function LimitsPopover({ info, setBudget, resizeVm, openWslSettings, onCl
 
   return (
     <div className={styles.shade} onMouseDown={(e) => void (e.target === e.currentTarget && onClose())}>
-    <div className={styles.dialog} role="dialog" aria-modal="true" aria-label="Sandbox limits"
-      onKeyDown={(e) => void (e.key === "Escape" && onClose())}>
+    <div ref={box} className={styles.dialog} role="dialog" aria-modal="true" aria-label="Sandbox limits" tabIndex={-1}
+      onKeyDown={(e) => modalKeys(e, onClose)}>
       <h2 className={styles.title}>Limits</h2>
       {groups.map((b) => {
         const d = drafts[b.kind];
@@ -198,6 +298,16 @@ export function LimitsPopover({ info, setBudget, resizeVm, openWslSettings, onCl
           </fieldset>
         );
       })}
+      {info.projects ? (
+        <fieldset className={styles.group} data-testid="group-projects">
+          <legend>
+            Per project
+            <span className={styles.heldByDucky}>held by Ducky, checked every 15 s</span>
+          </legend>
+          <ProjectBudgets budgets={projects} usedMb={info.projects.used_mb} totalGb={containers?.gb ?? maxGb} onChange={setProjects} />
+          <p className={styles.note}>Over its memory, a project loses its newest container. Its cores limit the caps you set; 0 = no limit of its own.</p>
+        </fieldset>
+      ) : null}
       <div className={styles.group}>
       <label className={styles.row}>
         Stop the Linux VM after

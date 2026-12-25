@@ -150,9 +150,16 @@ fn distro_names(said: &str) -> Vec<String> {
 
 /// Refuse before any download or `machine init` unless WSL is ready.
 pub fn gate(state: WslState) -> Result<(), String> {
-    match state.reason() {
-        None => Ok(()),
-        Some(reason) => Err(reason.into()),
+    gate_with(state, super::check::why_no_vm)
+}
+
+/// The BIOS is one of four reasons for no virtualization: Windows' own answer (`why`, asked for
+/// that state only) comes before the general sentence.
+fn gate_with(state: WslState, why: impl FnOnce() -> Option<(String, String)>) -> Result<(), String> {
+    let Some(reason) = state.reason() else { return Ok(()) };
+    match if state == WslState::NoVirtualization { why() } else { None } {
+        Some((why, fix)) => Err(format!("No virtual machine runs on this PC: {why}. {fix}")),
+        None => Err(reason.into()),
     }
 }
 
@@ -547,6 +554,11 @@ mod tests {
         assert!(reason.contains("Turn on WSL"));
         assert_eq!(gate(WslState::Old).unwrap_err(), "Update WSL: run wsl --update.");
         assert!(gate(WslState::Ready).is_ok());
+        // Windows' own reason first, the general sentence only when it has none.
+        let said = gate_with(WslState::NoVirtualization, || Some(("the feature is missing".into(), "Turn it on.".into()))).unwrap_err();
+        assert_eq!(said, "No virtual machine runs on this PC: the feature is missing. Turn it on.");
+        assert!(gate_with(WslState::NoVirtualization, || None).unwrap_err().contains("BIOS"));
+        assert!(gate_with(WslState::Old, || panic!("asked for no virtualization only")).is_err());
     }
 
     #[test]

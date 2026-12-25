@@ -15,7 +15,7 @@ export interface AutomatedPart {
   fromConvId?: string;
   /** Coding agent id (codex, claude_code, cursor) when the sender is one. */
   agent?: string;
-  /** Short kind label: Assignment, Answer, Reply expected, Message, Notice, Team plan… */
+  /** Short kind label: Urgent, Assignment, Answer, Reply expected, Message, Notice, Team plan… */
   tag: string;
   body: string;
 }
@@ -52,7 +52,7 @@ const PREFIXES = [MESSAGE_PREFIX, NOTICE_PREFIX, PLAN_PREFIX, KEEPER_PREFIX, RED
 
 // a2a_format.sender_label: "Title (chat <id>) [agent]" or "chat <id> [agent]".
 const SENDER_RE = /^(?:(.*?) \(chat ([^)\s]+)\)|chat (\S+))(?: \[([\w-]+)\])?/;
-const FENCE_LINE_RE = /^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?untrusted:[\w-]+>>>)$/;
+const FENCE_LINE_RE = /^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?(?:untrusted:[\w-]+|agent-text)>>>)$/;
 
 function parseSender(text: string): { from: string; convId?: string; agent?: string; rest: string } | null {
   const m = SENDER_RE.exec(text);
@@ -67,6 +67,7 @@ function parseSender(text: string): { from: string; convId?: string; agent?: str
 }
 
 function messageTag(protocolLine: string): string | null {
+  if (/Urgent, from your group leader/i.test(protocolLine)) return "Urgent";
   if (/assignment from your group leader/i.test(protocolLine)) return "Assignment";
   if (/This answers your request/i.test(protocolLine)) return "Answer";
   if (/A reply is expected/i.test(protocolLine)) return "Reply expected";

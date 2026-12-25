@@ -310,15 +310,10 @@ export const WorkspaceDockLayout = forwardRef<ChatSidebarHandle, WorkspaceDockLa
 
     const { openFocusAtPoint } = useFocusWindow();
     const tearOffDiscord = useCallback(
-      (at: { screenX: number; screenY: number }) => {
-        // Hide dock immediately; focus window owns Discord while open.
-        setDiscordTabOpen(true);
-        void openFocusAtPoint(
-          pluginUiTabId("discord", "discord-chat"),
-          "Discord Ducky",
-          at.screenX,
-          at.screenY,
-        );
+      async (at: { screenX: number; screenY: number }) => {
+        const id = pluginUiTabId("discord", "discord-chat");
+        // The focus window has Discord while it is open. Let go over this window, it stays docked.
+        if (await openFocusAtPoint(id, "Discord Ducky", at.screenX, at.screenY)) setDiscordTabOpen(true);
       },
       [openFocusAtPoint],
     );

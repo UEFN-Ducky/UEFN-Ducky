@@ -2,23 +2,51 @@
 import type {
   Comparison,
   DiagnosticPreview,
+  NoticesReply,
   RecoveryField,
   RecoveryPreview,
   RecoveryResult,
   TimelineFilter,
   TimelineReply,
 } from "../views/sandbox/ActivityPane";
+import type { AllLogsReply } from "../views/sandbox/AllLogsPage";
+import type { AllowedImagesAnswer } from "../views/sandbox/AllowedImagesCard";
+import type { BuildCacheAnswer } from "../views/sandbox/BuildCacheField";
+import type { InsightReply } from "../views/sandbox/BuildInsight";
 import type { BuildRecord, BuildRequest } from "../views/sandbox/BuildsPage";
 import type { CheckApi } from "../views/sandbox/CheckDialog";
+import type { ClusterAnswer, ClusterChoice, ClusterGiven, ClusterPort, ClusterThing } from "../views/sandbox/ClusterOptions";
 import type { ActionResult, ComposeInputs, ComposePreview, ServiceAction } from "../views/sandbox/ComposeProject";
+import type { ConnectionsAnswer, ExtraFolderAnswer, KeysAnswer, WouldAnswer } from "../views/sandbox/ConnectionsCard";
 import type { SandboxRules } from "../views/sandbox/DetailsPane";
+import type { DevicesAnswer } from "../views/sandbox/DevicesCard";
+import type { EditorDoor } from "../views/sandbox/DevToolsCard";
+import type { OwnDistro } from "../views/sandbox/DistroPicker";
+import type { SavedFile } from "../views/sandbox/FileEditor";
+import type { GpuReply } from "../views/sandbox/GpuCard";
+import type { ImageFacts, ImageTagAnswer } from "../views/sandbox/ImageDetail";
+import type { BaseUpdates, ImageContents } from "../views/sandbox/ImagesPage";
+import type { InitProjectChoices, InitProjectFound, InitProjectPreview } from "../views/sandbox/InitProject";
 import type { CopyResult, InspectDir, InspectFile } from "../views/sandbox/InspectPane";
 import type { KubeApi } from "../views/sandbox/KubernetesPane";
 import type { BudgetPatch, SetLimits } from "../views/sandbox/LimitsPopover";
+import type { MoveAction, MoveReply } from "../views/sandbox/MoveDialog";
+import type { PortAction, PortsReply } from "../views/sandbox/PortsCard";
+import type { CertsState, MirrorsState, MirrorValues, ProxyPlace, ProxyState, ProxyValues } from "../views/sandbox/ProxyCard";
+import type { ResetPreview, ResetRefusal } from "../views/sandbox/ResetDialog";
+import type { Revision } from "../views/sandbox/RevisionsCard";
 import type { RunImageApi } from "../views/sandbox/RunImage";
+import type { RuntimesList } from "../views/sandbox/RuntimesCard";
+import type { ScanReport } from "../views/sandbox/ScanPane";
+import type { CleanupLast, CleanupNow, CleanupRule, StartProject } from "../views/sandbox/ScheduleCard";
+import type { ImageSigner, SignatureAnswer } from "../views/sandbox/SignatureChip";
+import type { SlowVmAnswer } from "../views/sandbox/SlowVmNotice";
+import type { VmSnapshots } from "../views/sandbox/SnapshotsCard";
 import type { MetricsFetch, PodFigure } from "../views/sandbox/StatsPane";
 import type { StorageApi } from "../views/sandbox/StoragePage";
+import type { SyncAnswer, SyncRemoved } from "../views/sandbox/SyncCard";
 import type { OpenSandboxShell } from "../views/sandbox/TerminalTab";
+import type { VolumeAt, VolumeFacts, VolumeToolJob } from "../views/sandbox/VolumeFiles";
 import type { VolumesApi } from "../views/sandbox/VolumesPage";
 
 export type AgentMode = "ask" | "plan" | "agent";
@@ -1326,6 +1354,32 @@ export type SandboxErrorCode =
   | "busy"
   | "over_budget"
   | "stale_preview" // sandbox_change_apply: the preview no longer matches; propose again
+  | "paused" // the container is paused: resume it first
+  | "exists" // something is already there; nothing was written over it
+  | "disk_full" // the PC or the VM has too little room
+  | "no_room"
+  | "offline" // no internet, and what is needed isn't on this PC
+  | "too_large"
+  | "too_small"
+  | "only_grows" // the VM's disk
+  | "wsl_old"
+  | "not_running"
+  | "not_listening" // the port to open: nothing answers there
+  | "not_allowed" // Ducky's own check of a stack or its files refuses it
+  | "already_done"
+  | "cancelled"
+  | "preview_stale" // sandbox_bake: the files changed since they were shown
+  | "stale" // the files changed since they were shown; look again
+  | "confirm" // asks first: the answer says what is lost
+  | "conflict" // it changed meanwhile; nothing was written
+  | "setting_up" // Ducky is making what it needs; ask again
+  | "needs_person" // an agent asked for what only the person may do
+  | "not_open"
+  | "no_network"
+  | "refused"
+  | "unavailable"
+  | "failed"
+  | "unknown"
   | "unknown_version";
 
 export interface SandboxRefusal {
@@ -1337,6 +1391,13 @@ export interface SandboxRefusal {
   generation?: number;
   /** A question to confirm; the call is sent again with force (sandbox_set_limits). */
   ask?: string;
+  /** Refused until the person agrees to a publisher's terms: the sentence up to its link, and the link. */
+  terms?: SandboxTerms;
+}
+
+export interface SandboxTerms {
+  text: string;
+  url: string;
 }
 
 /** Every sandbox dashboard reply: the payload with ok/generation, or a refusal. `version`
@@ -1512,10 +1573,15 @@ export interface SandboxLogLine {
 
 export interface SandboxTerminal {
   session_id: string;
-  row_id: string;
   title: string;
   alive: boolean;
   started: number;
+  ws_url: string;
+  busy: boolean;
+  /** The container user it was opened as; '' = the row's own. */
+  user?: string;
+  /** A debug shell beside the container. */
+  debug?: boolean;
 }
 
 export interface SandboxMetricPoint {
@@ -1550,20 +1616,16 @@ export interface SandboxBackup {
   label?: string;
 }
 
-export interface SandboxRevision {
-  generation: number;
-  at: number;
-  /** What changed, in plain words. */
-  summary: string;
-  row_ids?: string[];
-}
-
-/** Inspection: the row's resolved config with secrets already removed by the backend. */
+/** Inspection: the container's settings with secrets already removed by the backend. Its fields
+ *  are the whole answer (no `ok`); what can't be read answers `unavailable` with the reason. */
 export interface SandboxInspection {
-  row: SandboxRow;
-  config: Record<string, unknown>;
-  mounts?: { host: string; guest: string; read_only: boolean }[];
-  env_keys?: string[];
+  image: string;
+  digest: string;
+  health: "healthy" | "unhealthy" | "starting" | "none";
+  has_shell: boolean;
+  mounts: { host: string; guest: string; read_only: boolean; denied?: boolean }[];
+  state?: string;
+  running?: boolean;
 }
 
 export interface SandboxRecoveryState {
@@ -1571,6 +1633,342 @@ export interface SandboxRecoveryState {
   /** Rows found running with no owner after a crash. */
   orphans: SandboxRow[];
   actions: ("adopt" | "stop_all" | "forget")[];
+}
+
+// ── The tab's newer calls: one feature file each under sandbox/ in Ducky-Backend. ──
+// A card that shows an answer owns its type (imported above); the ones here have no card's type.
+
+/** An `args` / `options` / `values` object as the feature's own file reads it. */
+export type SandboxArgs = Record<string, unknown> | null;
+
+/** A long action the tab follows with sandbox_job. */
+export type SandboxJobAnswer = SandboxAnswer<{ job: Pick<SandboxJob, "id" | "state"> & Partial<SandboxJob>; note?: string }>;
+
+/** A change that is done at once. */
+export type SandboxDone = SandboxAnswer<{ note?: string }>;
+
+/** A way in from outside Ducky (tab/more_b.rs). While its switch is off, a look answers
+ * `on: false` with the switch's place in `note`; opening it is refused as `forbidden`. */
+export interface SandboxSwitch {
+  on: boolean;
+  note?: string;
+}
+
+/** hub_search.rs. `description` is other people's text: shown as text, never as markup. */
+export interface SandboxHubImage {
+  name: string;
+  description: string;
+  stars: number;
+  official: boolean;
+}
+
+/** compose_watch.rs: one stack and its watch. */
+export interface SandboxWatch {
+  project: string;
+  on: boolean;
+  rules: { service: string; action: string; path: string; target: string }[];
+  /** The last five, newest first; `at` in milliseconds. */
+  actions: { at: number; service: string; action: string; files: string[]; count: number; ok: boolean; error: string }[];
+  problem: string;
+}
+
+/** place.rs: a move under way, then how it ended. */
+export interface SandboxPlaceJob {
+  to: string;
+  step: string;
+  done_bytes: number;
+  total_bytes: number;
+  can_cancel: boolean;
+  state: "running" | "done" | "cancelled" | "failed";
+  error?: string | null;
+}
+
+/** place.rs. `check` answers `needed`, `free` and `stops`; the rest are the present folder's. */
+export interface SandboxPlace {
+  folder: string;
+  /** The chosen folder's drive is not connected. */
+  missing?: boolean | string | null;
+  /** Sizes per part. */
+  parts?: unknown;
+  job?: SandboxPlaceJob | null;
+  /** The old copy, still there after a move. */
+  old?: { bytes: number } | null;
+  needed?: number;
+  free?: number | null;
+  stops?: unknown;
+}
+
+/** vm_disk.rs: an unknown figure is null. */
+export interface SandboxVmDisk {
+  disk: { size_mb: number | null; used_mb: number | null; file_mb: number | null; slack_mb: number | null; measured_at: number | null; live: boolean };
+  /** Running now: they stop for a change. */
+  containers: string[];
+  shrink_stops: boolean;
+  setting_gb: number;
+  min_gb: number;
+  max_gb: number;
+  job: { what: string; step: string; running: boolean; error: string | null; note: string | null } | null;
+}
+
+/** net_rules.rs: one project's rule. */
+export interface SandboxNetRule {
+  chat_id: string;
+  mode: "open" | "listed" | "none";
+  allow: string[];
+  block: string[];
+  /** The rule in one sentence. */
+  words: string;
+  /** Its traffic goes through a gate that checks names. */
+  gate: boolean;
+}
+
+/** file_edit.rs: what a container changed since its start, by folder. */
+export interface SandboxFileChanges {
+  groups: { folder: string; text: string; added: number; changed: number; deleted: number; files: { path: string; change: "added" | "changed" | "deleted" }[] }[];
+  total: number;
+  /** Only the first files are named; the counts are of all. */
+  truncated: boolean;
+  /** Volumes and mounts, which are not looked at. */
+  left_out: string[];
+  note: string;
+}
+
+/** file_edit.rs: a delete or a folder copy is counted first and done when `confirm` comes back. */
+export interface SandboxFileCount {
+  preview?: boolean;
+  text?: string;
+  path?: string;
+  files: number;
+  folders: number;
+  bytes: number;
+  confirm?: string;
+}
+
+/** run_line.rs: a `docker run` line as the run form's fields, and what became of each flag. */
+export interface SandboxRunReading {
+  image: string;
+  name: string;
+  /** null keeps the image's own command. */
+  args: string[] | null;
+  workdir: string;
+  /** `host_port` 0 = a free one. */
+  ports: { host_ip: string; host_port: number; guest_port: number }[];
+  publish_all: boolean;
+  volumes: { name: string; guest: string }[];
+  /** The line's own values, for the form it fills on this PC. */
+  env: Record<string, string>;
+  /** Names in `env` that look like keys. */
+  secret_names: string[];
+  memory_mb: number | null;
+  cpus: number | null;
+  restart: string;
+  start_with_ducky: boolean;
+  options: Record<string, unknown>;
+  taken: string[];
+  refused: { flag: string; why: string }[];
+  left_out: { flag: string; why: string }[];
+  /** A folder or file of the PC only the person can answer for. */
+  questions: { flag: string; kind: "folder" | "env_file" | "label_file"; source: string; guest: string; ask: string }[];
+  /** `$TAG` and the like: named, never expanded. */
+  open: { flag: string; name: string; text: string }[];
+  notes: string[];
+}
+
+/** build_checks.rs: a note, never a refusal. */
+export interface SandboxBuildCheck {
+  dockerfile: string;
+  notes: { rule: string; line: number; why: string; fix: string; text: string }[];
+  stops_in_docker: boolean;
+  stops_note: string | null;
+}
+
+/** stack_jobs.rs: a one-off run; how the job itself ended is in `state` and `exit_code`. */
+export interface SandboxStackRun {
+  id: string;
+  service: string;
+  command: string;
+  state: string;
+  exit_code?: number | null;
+  seconds?: number;
+  error?: string;
+  [more: string]: unknown;
+}
+
+/** stack_jobs.rs: a job by a clock. A changed file turns it off and asks again. */
+export interface SandboxClockJob {
+  name: string;
+  /** Its times in words. */
+  when: string;
+  command: string;
+  scheduled: boolean;
+  manual: boolean;
+  /** The person's yes for exactly this content. */
+  on: boolean;
+  changed: boolean;
+  running: boolean;
+  /** Unix seconds. */
+  next: number | null;
+  last: { at: number; state: string; exit_code: number | null; seconds: number; error: string } | null;
+}
+
+/** compose_kube.rs */
+export interface SandboxComposeKube {
+  stack: string;
+  folder: string;
+  files: string[];
+  counts: Record<string, number>;
+  /** Secrets whose value the person puts in. */
+  placeholders?: string[];
+  /** What has no match in Kubernetes. */
+  left_out?: string[];
+  [more: string]: unknown;
+}
+
+/** templates.rs */
+export interface SandboxTemplate {
+  id: string;
+  name: string;
+  note: string;
+  /** Unix seconds. */
+  made: number;
+  arch: string;
+  system: string;
+  os: string;
+  size_bytes: number;
+  runtimes: string[];
+  folders: string[];
+  env_names: string[];
+  left_out: string[];
+  /** Why a part is missing; "" = whole. */
+  problem: string;
+  imported: boolean;
+  used_by: { chat: string; title: string }[];
+  box: boolean;
+  /** Why it can't be used on this PC; "" = it can. */
+  runs_here: string;
+  [more: string]: unknown;
+}
+
+/** env_store.rs: names only, a value never comes back. */
+export interface SandboxVariables {
+  project: string;
+  variables: { name: string; secret: boolean }[];
+  /** The names that were not saved. */
+  refused?: unknown[];
+}
+
+/** run_files.rs: changed files that run by themselves on the PC, per checkout. */
+export interface SandboxRunFiles {
+  worktrees: { path: string; repo?: string; files?: { path: string; when: string; scripts: string[] }[]; text?: string; error?: string }[];
+}
+
+/** devcontainer.rs: what a repo's file asks for; `token` goes back with the yes. */
+export interface SandboxDevcontainer {
+  token: string;
+  title: string;
+  name: string;
+  folder: string;
+  workspace: string;
+  user: string;
+  commands: { name: string; command: string; once: boolean }[];
+  features: { name: string; note: string }[];
+  [more: string]: unknown;
+}
+
+/** Network and disk in bytes a second; null = not known on this system. */
+export interface SandboxIo {
+  net_in: number | null;
+  net_out: number | null;
+  disk_read: number | null;
+  disk_write: number | null;
+}
+
+export interface SandboxUsagePoint extends SandboxIo {
+  /** Unix seconds. */
+  at: number;
+  cpu_percent: number;
+  memory_mb: number;
+}
+
+/** stats_tool.rs: one row with its line and its marks (starts, stops, memory kills). */
+export interface SandboxUsageRow extends SandboxIo {
+  name: string;
+  kind: string;
+  cpu_percent: number;
+  memory_mb: number;
+  pids: number;
+  budget: SandboxBudgetKind;
+  series: SandboxUsagePoint[];
+  marks: { at: number; name: string; what: string }[];
+  [more: string]: unknown;
+}
+
+/** stats_tool.rs: `total` is the sum of `rows`, which are heaviest first. */
+export interface SandboxUsage {
+  range: string;
+  at_ms: number;
+  /** Containers could be measured. */
+  containers: boolean;
+  total: SandboxIo & { cpu_percent: number; memory_mb: number; pids: number };
+  budgets: { kind: SandboxBudgetKind; memory_mb: number; cpus: number; used_mb: number }[];
+  rows: SandboxUsageRow[];
+  series: SandboxUsagePoint[];
+  vm: unknown;
+  pc: unknown;
+  history_note: string;
+}
+
+/** health_watch.rs */
+export interface SandboxHealth {
+  internet: { ok: boolean; text: string; fix?: string };
+  vm: { [more: string]: unknown };
+  disk: { ok: boolean; text: string; free?: number; fix?: string };
+  /** What was noticed lately, oldest first. */
+  found: { at: number; kind: string; text: string; error: boolean }[];
+}
+
+// The shapes below were written before their Rust, from what each feature is to answer.
+
+export interface SandboxHelmRelease {
+  name: string;
+  namespace?: string;
+  chart: string;
+  version: string;
+  state: string;
+  updated: string;
+}
+
+export interface SandboxModel {
+  id: string;
+  name: string;
+  size_bytes: number;
+  license: string;
+  state: "downloading" | "stopped" | "starting" | "running" | "failed";
+  memory_mb?: number;
+}
+
+export interface SandboxModels {
+  models: SandboxModel[];
+  /** The local address and the key Ducky made for it. */
+  address?: string;
+  key?: string;
+  job?: { id: string };
+}
+
+export interface SandboxBakeTarget {
+  name: string;
+  state?: SandboxJob["state"];
+  tags?: string[];
+  error?: string;
+}
+
+export interface SandboxKit {
+  /** What the repo's file asks for; null = there is no file. */
+  asks: Record<string, unknown> | null;
+  hash?: string;
+  allowed: boolean;
+  job?: { id: string };
+  note?: string;
 }
 
 /** Reserved for S8.11: the dashboard's tab and route. */
@@ -2805,8 +3203,10 @@ export interface PanelPushEvent {
     | "browser_pane_new_window"
     /** A page closed its own window (`window.close()` of a popup it opened). */
     | "browser_pane_close_window"
-    /** A page saved a file (`name`; `program`: it runs something when opened). */
+    /** How far a file is that a page saves (`name`; `program`: it runs something when opened). */
     | "browser_pane_download"
+    /** Another Google account may be signed in to the Browser. */
+    | "browser_account"
     /** An agent asks a Browser tab's page to open / switch / close a page tab. */
     | "browser_tab_command"
     | "background_job"
@@ -3819,8 +4219,12 @@ export interface PanelApi {
   begin_native_window_move(): Promise<boolean>;
   begin_native_window_resize(edge: string): Promise<boolean>;
   open_focus_window(focus_id: string, title: string, solo?: boolean): Promise<void>;
-  /** False when the drop landed back in this window — the caller keeps the tab. */
-  open_focus_window_at_point(focus_id: string, title: string, screen_x: number, screen_y: number): Promise<boolean>;
+  /** False when the drop landed back in this window — the caller keeps the tab. `wid`: the window it comes from. */
+  open_focus_window_at_point(focus_id: string, title: string, screen_x: number, screen_y: number, wid?: string): Promise<boolean>;
+  /** A tab was grabbed or its menu opened: a hidden window is loaded for it. */
+  prepare_focus_window?(): Promise<void>;
+  /** This focus window takes tabs now ("hooks"), or its first tab is drawn ("shown"). */
+  focus_window_ready?(wid: string, stage: "hooks" | "shown"): Promise<void>;
   open_focus_window_group?(tabs: { focus_id: string; title: string }[]): Promise<void>;
   list_focus_tab_ids?(): Promise<string[]>;
   adopt_tab_into_this_focus_window(focus_id: string, title: string, wid?: string): Promise<void>;
@@ -5302,20 +5706,20 @@ export interface PanelApi {
   sandbox_settings_get?(): Promise<SandboxReply<{ settings: SandboxSettings }>>;
   sandbox_settings_set?(settings: Partial<SandboxSettings>, generation: number): Promise<SandboxReply<{ settings: SandboxSettings }>>;
   sandbox_checks?(): Promise<SandboxReply<{ checks: SandboxCheck[] }>>;
-  sandbox_logs?(row_id: string, cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxLogLine>>>;
+  sandbox_logs?(row_id: string, cursor?: string, limit?: number, since?: string, until?: string): Promise<SandboxReply<SandboxPage<SandboxLogLine>>>;
   sandbox_terminals?(row_id?: string): Promise<SandboxReply<{ terminals: SandboxTerminal[] }>>;
   /** `range` is 10m, 1h or 24h (StatsPane); the reply's `history_note` says how long history is kept. */
   sandbox_metrics?: MetricsFetch;
   sandbox_pods?(row_id: string): Promise<SandboxReply<{ pods: PodFigure[] }>>;
   sandbox_action?(row_id: string, action: SandboxActionName, generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_preview?(row_id: string): Promise<SandboxReply<{ preview: SandboxPreview }>>;
-  sandbox_transfer?(row_id: string, direction: "in" | "out", host_path: string, guest_path: string): Promise<SandboxReply<{ job: SandboxJob }>>;
+  sandbox_transfer?(row_id: string, direction: "in" | "out", host_path: string, guest_path: string, replace?: boolean, chat_id?: string): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_backup?(row_id: string, label?: string): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_backups?(row_id: string, cursor?: string, chat_id?: string): Promise<SandboxReply<SandboxPage<SandboxBackup>>>;
   sandbox_restore?(backup_id: string, generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
-  sandbox_inspect?(row_id: string): Promise<SandboxReply<{ inspection: SandboxInspection }>>;
+  sandbox_inspect?(row_id: string): Promise<SandboxInspection | { unavailable: string } | SandboxRefusal>;
   sandbox_jobs?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxJob>>>;
-  sandbox_revisions?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxRevision>>>;
+  sandbox_revisions?(cursor?: string, limit?: number, project?: string, compare?: unknown): Promise<SandboxReply<SandboxPage<Revision>>>;
   sandbox_recovery?(): Promise<SandboxReply<{ recovery: SandboxRecoveryState }>>;
   sandbox_recover?(action: "adopt" | "stop_all" | "forget", generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
   // Methods the sandbox pages call, under the pages' own names (SANDBOX_PANEL_METHODS has the params).
@@ -5331,9 +5735,10 @@ export interface PanelApi {
   sandbox_shell?: OpenSandboxShell;
   sandbox_stop_container?(conv_id: string, name: string): Promise<{ ok: boolean; error?: string }>;
   sandbox_build_history?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<BuildRecord>>>;
-  sandbox_build_start?(request: BuildRequest): Promise<SandboxReply<{ build: BuildRecord }>>;
+  sandbox_build_start?(request: BuildRequest, chat_id?: string): Promise<SandboxReply<{ build: BuildRecord }>>;
   sandbox_build_cancel?(job_id: string): Promise<SandboxReply<{ build: BuildRecord }>>;
-  sandbox_build_watch?(job_id: string): Promise<SandboxReply<{ build: BuildRecord }>>;
+  /** `cursor` is the last answer's `next_cursor`: only newer log lines come back. */
+  sandbox_build_watch?(job_id: string, cursor?: string): Promise<SandboxReply<{ build: BuildRecord; next_cursor?: string | null }>>;
   sandbox_check?: CheckApi["start"];
   sandbox_check_result?: CheckApi["result"];
   sandbox_rules?(conv_id: string): Promise<SandboxAnswer<SandboxRules>>;
@@ -5345,6 +5750,7 @@ export interface PanelApi {
   sandbox_compose_preview?(inputs: ComposeInputs, chat_id?: string): Promise<SandboxAnswer<ComposePreview>>;
   sandbox_service_action?(service: string, action: ServiceAction, chat_id?: string, project?: string, request_id?: string, generation?: number): Promise<ActionResult | SandboxRefusal>;
   sandbox_files?(row_id: string, path: string): Promise<SandboxAnswer<InspectDir | InspectFile>>;
+  sandbox_file_open?(row_id: string, path: string): Promise<SandboxAnswer<Record<string, unknown>>>;
   sandbox_copy_out?(row_id: string, path: string, dry_run?: boolean): Promise<SandboxAnswer<CopyResult>>;
   sandbox_storage_preview?: StorageApi["storage_preview"];
   sandbox_storage_apply?: StorageApi["storage_apply"];
@@ -5378,6 +5784,106 @@ export interface PanelApi {
   sandbox_os_set?(os: string, chat_id?: string): Promise<SandboxAnswer<{ os: string }>>;
   /** Per-row caps; a refusal with `ask` is confirmed and sent again with force. */
   sandbox_set_limits?: SetLimits;
+  // One feature file each (sandbox/tab/*.rs hands the call on). An `action` a feature doesn't
+  // know is refused with the ones it does.
+  sandbox_debug_shell?(row_id: string): ReturnType<OpenSandboxShell>;
+  sandbox_gpu?(action: string, chat_id?: string, project?: string): Promise<GpuReply>;
+  sandbox_devices?(action: "list" | "allow" | "take_back", device?: string, chat_id?: string): Promise<DevicesAnswer>;
+  sandbox_image_search?(query: string): Promise<SandboxAnswer<{ rows: SandboxHubImage[] }>>;
+  /** `running` while the scan goes on: ask again. */
+  sandbox_image_scan?(image: string): Promise<SandboxAnswer<ScanReport | { running: true }>>;
+  sandbox_image_sbom?(image: string, save_to?: string): Promise<SandboxAnswer<ImageContents>>;
+  sandbox_image_signature?(image: string): Promise<SignatureAnswer>;
+  /** `check` answers the signature against this project's rule. */
+  sandbox_signature_rules?(action: "list" | "check" | "expect" | "forget", image?: string, identity?: string, chat_id?: string): Promise<SignatureAnswer | SandboxAnswer<{ rules: Record<string, ImageSigner> | unknown[] }>>;
+  sandbox_allowed_images?(action: "list" | "add" | "remove", pattern?: string, chat_id?: string): Promise<AllowedImagesAnswer>;
+  sandbox_base_updates?(refresh?: boolean): Promise<SandboxAnswer<BaseUpdates>>;
+  /** `value` is sent once and never comes back: the answer has names only. */
+  sandbox_build_secrets?(action: string, name?: string, value?: string): Promise<SandboxAnswer<{ secrets: string[] }>>;
+  sandbox_build_ssh?(action: string, path?: string): Promise<SandboxAnswer<{ keys: string[]; name?: string }>>;
+  sandbox_build_cache?(action: string, repo?: string, chat_id?: string): Promise<BuildCacheAnswer>;
+  /** `on` null only reads; no project = every stack of the chat. */
+  sandbox_watch?(project: string, on: boolean | null, chat_id?: string): Promise<SandboxAnswer<{ projects: SandboxWatch[] }>>;
+  sandbox_helm?(action: string, args: SandboxArgs, chat_id?: string): Promise<SandboxAnswer<{ releases?: SandboxHelmRelease[]; job?: { id: string } }>>;
+  sandbox_place?(action: string, folder?: string): Promise<SandboxAnswer<SandboxPlace>>;
+  sandbox_vm_disk?(action: string, gb?: number): Promise<SandboxAnswer<SandboxVmDisk | { started: boolean; note?: string }>>;
+  sandbox_sync?(action: string, folder?: string, chat_id?: string): Promise<SyncAnswer | SyncRemoved>;
+  sandbox_project_move?(action: MoveAction, project: string, target?: string): Promise<MoveReply>;
+  sandbox_schedule?(action: "get" | "set" | "preview", rule?: CleanupRule | null): Promise<SandboxAnswer<{ rule: CleanupRule; start: CleanupRule; last: CleanupLast | null } | CleanupNow>>;
+  /** No project = only the list. */
+  sandbox_autostart?(project: string, on: boolean): Promise<SandboxAnswer<{ projects: StartProject[] }>>;
+  /** `list` answers `projects` and `ready`, `check` whether a name may be reached, a change its project. */
+  sandbox_net_rules?(action: "list" | "set" | "allow" | "block" | "check", rules?: SandboxArgs, chat_id?: string): Promise<SandboxAnswer<{ projects: SandboxNetRule[]; ready: { id: string; label: string; names: string[] }[] } | { project: SandboxNetRule } | { name: string; allowed: boolean; why: string }>>;
+  /** `on` null only looks. */
+  sandbox_slow_vm?(on?: boolean | null): Promise<SlowVmAnswer>;
+  sandbox_own_distro?(action: string, distro?: string): Promise<SandboxAnswer<{ distros: OwnDistro[] } | { linked: boolean; line?: string }>>;
+  sandbox_models?(action: string, args?: SandboxArgs): Promise<SandboxAnswer<SandboxModels>>;
+  sandbox_vm_migrate?(): Promise<SandboxJobAnswer>;
+  sandbox_all_logs?(cursor?: string, limit?: number, filter?: SandboxArgs): Promise<AllLogsReply>;
+  /** Answers its job at once (the Save window may stay open); `options {job}` asks how it goes. */
+  sandbox_log_save?(row_id: string, options?: SandboxArgs): Promise<SandboxAnswer<{ job: { id: string; state: "running" | "done" | "cancelled" | "failed"; path?: string; lines?: number; bytes?: number; error?: string } }>>;
+  /** `seen` comes from the read or the save before: a file that changed since is a `conflict`. */
+  sandbox_file_write?(row_id: string, path: string, text: string, seen?: string): Promise<SavedFile>;
+  sandbox_file_delete?(row_id: string, path: string, confirm?: string): Promise<SandboxAnswer<SandboxFileCount>>;
+  sandbox_file_mkdir?(row_id: string, path: string): Promise<SandboxAnswer<{ path: string }>>;
+  sandbox_folder_copy?(row_id: string, direction: "in" | "out" | "status" | "cancel", host_path: string, guest_path: string, confirm?: string, chat_id?: string): Promise<SandboxAnswer<SandboxFileCount | { job: { id: string; state: string; text: string; bytes: number; done_bytes: number; result: unknown } }>>;
+  sandbox_file_changes?(row_id: string): Promise<SandboxAnswer<SandboxFileChanges>>;
+  sandbox_container_state?(row_id: string, action: "pause" | "resume" | "kill", signal?: string): Promise<SandboxAnswer<{ name: string; row_id: string; state: "running" | "paused" | "stopped"; containers: string[]; text: string; memory_mb?: number | null; signal?: string }>>;
+  sandbox_container_rename?(row_id: string, name: string): Promise<SandboxAnswer<{ name: string; row_id: string; container: string; text: string }>>;
+  sandbox_container_save_image?(row_id: string, tag: string, changes?: SandboxArgs): Promise<SandboxAnswer<{ name: string; row_id: string; not_in_it: string[]; env_left_out: string[]; warning: string; image?: string; check?: boolean }>>;
+  sandbox_container_edit?(row_id: string, spec: Record<string, unknown>, generation: number): Promise<SandboxDone>;
+  sandbox_run_line?(line: string): Promise<SandboxAnswer<{ reading: SandboxRunReading }>>;
+  /** One path per line, a later file wins. The values fill the form, which shows names only. */
+  sandbox_env_file?(path: string, chat_id?: string): Promise<SandboxAnswer<{ variables: { name: string; value: string; secret: boolean }[]; problems: unknown[] }>>;
+  sandbox_volume_create?(name: string, project: string, chat_id?: string, note?: string): Promise<SandboxAnswer<{ volume: string; id: string }>>;
+  sandbox_volume_clone?(volume_id: string, name: string): Promise<SandboxAnswer<{ job: VolumeToolJob }>>;
+  sandbox_volume_empty?(volume_id: string, identity: string, backup?: boolean): Promise<SandboxAnswer<{ job: VolumeToolJob }>>;
+  /** Without a path: who uses it, and nothing starts. */
+  sandbox_volume_files?(volume_id: string, path?: string, action?: string, text?: string, seen?: string): Promise<SandboxAnswer<VolumeFacts & { at?: VolumeAt }>>;
+  sandbox_volume_export?(volume_id: string): Promise<SandboxAnswer<{ job: VolumeToolJob }>>;
+  sandbox_volume_import?(volume_id: string, identity: string): Promise<SandboxAnswer<{ job: VolumeToolJob }>>;
+  sandbox_image_detail?(image: string): Promise<SandboxAnswer<{ image: ImageFacts }>>;
+  sandbox_image_tag?(action: string, image: string, tag?: string): Promise<ImageTagAnswer>;
+  sandbox_build_insight?(job_id: string): Promise<SandboxAnswer<InsightReply>>;
+  sandbox_build_check?(request: Partial<BuildRequest>): Promise<SandboxAnswer<SandboxBuildCheck>>;
+  sandbox_bake?(action: string, request: Record<string, unknown>): Promise<SandboxAnswer<{ targets: SandboxBakeTarget[]; job?: { id: string } }>>;
+  /** `command`: a line, or its words. Follow it with sandbox_stack_jobs `result`. */
+  sandbox_stack_job?(project: string, service: string, command: string | string[], chat_id?: string, start_needed?: boolean): Promise<SandboxAnswer<{ run: SandboxStackRun }>>;
+  /** For `result` and `cancel`, `job` is the run's id. */
+  sandbox_stack_jobs?(action: "list" | "on" | "off" | "run" | "result" | "cancel", project: string, job?: string, chat_id?: string): Promise<SandboxAnswer<{ jobs: SandboxClockJob[] } | { run: SandboxStackRun }>>;
+  sandbox_stack_scale?(project: string, service: string, copies: number, chat_id?: string): Promise<SandboxAnswer<{ stack: string; service: string; copies: number; memory_mb: number | null }>>;
+  sandbox_init_project?(action: string, chat_id?: string, choices?: InitProjectChoices | null): Promise<SandboxAnswer<{ projects: InitProjectFound[]; databases: string[]; truncated: boolean } | InitProjectPreview | { written: string[]; kept: string[] }>>;
+  sandbox_compose_kube?(project: string, chat_id?: string): Promise<SandboxAnswer<SandboxComposeKube>>;
+  sandbox_cluster_options?(action: string, options?: ClusterGiven | null, chat_id?: string): Promise<ClusterAnswer<Partial<ClusterChoice> & { things?: ClusterThing[]; lines?: string[]; yaml?: string; loses?: string[] }>>;
+  sandbox_cluster_forward?(action: "open" | "close" | "list", target?: string, chat_id?: string): Promise<ClusterAnswer<{ ports: ClusterPort[] }>>;
+  /** `copy` and `add` are off until the person turns on `sandbox_own_kubectl`. */
+  sandbox_kubeconfig?(action: "status" | "copy" | "add" | "remove", chat_id?: string): Promise<ClusterAnswer<{ context?: string | null; kubeconfig?: string; file?: string; note?: string }>>;
+  /** A name or range that is taken is a `conflict`; the answer's fields are vm/networks.rs's own. */
+  sandbox_network_edit?(action: string, network: string, options?: SandboxArgs): Promise<SandboxAnswer<Record<string, unknown>>>;
+  sandbox_proxy?(action: "get" | "save" | "test", values?: ProxyValues | { place: ProxyPlace } | null): Promise<SandboxAnswer<ProxyState | { seconds: number; via: string }>>;
+  sandbox_certs?(action: "list" | "add" | "on" | "off" | "remove", id?: string): Promise<SandboxAnswer<CertsState>>;
+  sandbox_mirrors?(action: "list" | "save" | "remove" | "limit", values?: MirrorValues | null): Promise<SandboxAnswer<MirrorsState | { limit: number | null; left: number | null; hours?: number }>>;
+  /** Every action answers the whole list. `lan_open` is off until the person turns on `sandbox_home_ports`. */
+  sandbox_open_port?(action: PortAction, row_id: string, port?: number): Promise<PortsReply>;
+  sandbox_usage?(range?: string): Promise<SandboxAnswer<SandboxUsage>>;
+  sandbox_notices?(action: string, values?: SandboxArgs): Promise<SandboxAnswer<Partial<NoticesReply>>>;
+  sandbox_diagnostics_save?(parts: string[]): Promise<SandboxAnswer<{ path: string; bytes?: number }>>;
+  sandbox_templates?(action: string, args?: SandboxArgs, chat_id?: string): Promise<SandboxAnswer<{ templates: SandboxTemplate[]; default: string; not_in_it: unknown } | { job: Partial<SandboxJob> } | Record<string, unknown>>>;
+  sandbox_kit?(action: string, args?: SandboxArgs, chat_id?: string): Promise<SandboxAnswer<SandboxKit>>;
+  /** The person's alone: no agent tool reaches it. */
+  sandbox_snapshots?(action: string, id?: string, label?: string): Promise<SandboxAnswer<VmSnapshots | { job: Partial<SandboxJob> }>>;
+  sandbox_keys?(action: "list" | "save" | "allow" | "remove", args?: SandboxArgs, chat_id?: string): Promise<KeysAnswer>;
+  sandbox_connections?(chat_id?: string, cursor?: string, check?: string): Promise<ConnectionsAnswer | WouldAnswer>;
+  sandbox_extra_folders?(action: "get" | "allow" | "take_back", folder?: string, chat_id?: string): Promise<ExtraFolderAnswer>;
+  sandbox_env?(action: "list" | "set" | "from_file" | "remove", args?: SandboxArgs, chat_id?: string): Promise<SandboxAnswer<SandboxVariables>>;
+  sandbox_run_files?(chat_id?: string): Promise<SandboxAnswer<SandboxRunFiles>>;
+  sandbox_runtimes?(action: string, language?: string, version?: string): Promise<SandboxAnswer<RuntimesList | { language?: string; version?: string; adding?: boolean }>>;
+  sandbox_devcontainer?(action: string, args?: SandboxArgs, chat_id?: string): Promise<SandboxAnswer<{ items: unknown[] } | SandboxDevcontainer | { job_id: string; name: string }>>;
+  /** Off until the person turns on `sandbox_engine_door`. */
+  sandbox_engine_door?(action: string): Promise<SandboxAnswer<SandboxSwitch & { address?: string }>>;
+  sandbox_ssh_door?(action: string, chat_id?: string): Promise<SandboxAnswer<EditorDoor>>;
+  sandbox_health?(): Promise<SandboxAnswer<SandboxHealth>>;
+  sandbox_reset?(action: string): Promise<ResetPreview | ResetRefusal | SandboxAnswer<{ job: Partial<SandboxJob> }>>;
   // The person's own clicks (S8.5, S5.4, S3.13, S8.35): panel methods, never agent tools.
   walls_enable_wsl?(): Promise<{ ok: boolean; restart_needed?: boolean; error?: string }>;
   walls_allow_apparmor?(): Promise<{ ok: boolean; error?: string }>;

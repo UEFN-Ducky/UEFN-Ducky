@@ -58,6 +58,9 @@ navigator.mediaDevices.getUserMedia({video:true}).then(()=>document.title='DONE 
 const HEAVY: &str = r#"<!doctype html><title>x</title><script>
 window.keep=Array.from({length:200},(_,n)=>new Uint8Array(1048576).fill(n));document.title='DONE'</script>"#;
 
+/// Bytes in each half of `/slow`: the engine says nothing of a file's first few.
+const SLOW_HALF: usize = 300_000;
+
 /// The website: every host name the pages use leads here (`more_args`), never to the internet.
 #[derive(Clone, Default)]
 pub(super) struct Site {
@@ -115,6 +118,15 @@ fn serve(mut conn: TcpStream, site: &Site) {
     };
     let host = header("host").split(':').next().unwrap_or_default().to_string();
     site.hits.lock().unwrap().push(format!("{host} {asked}"));
+    if path == "/slow" {
+        // A file in two halves, seconds apart.
+        let half = vec![b'q'; SLOW_HALF];
+        let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"slow.txt\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", 2 * SLOW_HALF);
+        let _ = conn.write_all(&half);
+        std::thread::sleep(Duration::from_secs(5));
+        let _ = conn.write_all(&half);
+        return;
+    }
     let own = site.pages.lock().unwrap().get(&path).cloned();
     let (extra, body) = own.unwrap_or_else(|| {
         let (extra, body) = match path.as_str() {
@@ -147,7 +159,7 @@ thread_local! {
     static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Stands in for the person at [`guard::confirmed`].
+/// Stands in for the person at [`ask::show`].
 pub(super) fn person_says(question: &str) -> bool {
     ASKED.with(|a| a.borrow_mut().push(question.to_string()));
     PRESSES_YES.get()
@@ -673,10 +685,7 @@ fn live_hidden_page_gets_no_camera() {
 fn live_only_a_page_on_screen_downloads() {
     let pc = Pc::new();
     assert_eq!(pc.page(TAB, "/", "keep"), "DONE");
-    let folder = pc.local.join("Downloads");
-    std::fs::create_dir_all(&folder).unwrap();
-    let page = with(|p| p.get(TAB).and_then(|x| x.webview.clone())).unwrap();
-    unsafe { page.cast::<ICoreWebView2_13>().unwrap().Profile().unwrap().SetDefaultDownloadFolderPath(&HSTRING::from(folder.as_os_str())) }.unwrap();
+    let folder = download_folder(&pc, TAB);
     navigate(TAB, &pc.url("/file"));
     pc.hide(TAB);
     assert!(wait_for(Duration::from_secs(20), || (refused_in(TAB) == "downloading duck.txt").then_some(())).is_some(), "{}", refused_in(TAB));
@@ -687,6 +696,71 @@ fn live_only_a_page_on_screen_downloads() {
     navigate(TAB, &pc.url("/file"));
     let saved = || std::fs::read_to_string(folder.join("duck.txt")).ok().filter(|text| text == "quack");
     assert!(wait_for(Duration::from_secs(20), saved).is_some(), "a page on screen saves its file");
+}
+
+/// Where this test's pages save, never the person's Downloads. `tab`: one of each kind of logins.
+pub(super) fn download_folder(pc: &Pc, tab: &str) -> PathBuf {
+    let folder = pc.local.join("Downloads");
+    std::fs::create_dir_all(&folder).unwrap();
+    let page = with(|p| p.get(tab).and_then(|x| x.webview.clone())).unwrap();
+    unsafe { page.cast::<ICoreWebView2_13>().unwrap().Profile().unwrap().SetDefaultDownloadFolderPath(&HSTRING::from(folder.as_os_str())) }.unwrap();
+    folder
+}
+
+/// The Browser's list of files, as the page of `tab` gets it.
+fn file_rows(tab: &str) -> Vec<Value> {
+    downloads::command("", tab, Some(&json!({"do": "list"}))).unwrap()["downloads"].as_array().cloned().unwrap_or_default()
+}
+
+/// `/slow` is saved whole in `folder` under this name, and the list says so.
+pub(super) fn slow_file_came(folder: &Path, name: &str) {
+    let size = || std::fs::metadata(folder.join(name)).map_or(0, |m| m.len());
+    let came = || file_rows(TAB).iter().any(|x| x["name"] == name && x["state"] == "done") && size() == 2 * SLOW_HALF as u64;
+    let there = || std::fs::read_dir(folder).unwrap().flatten().map(|f| f.file_name()).collect::<Vec<_>>();
+    assert!(wait_for(Duration::from_secs(20), || came().then_some(())).is_some(), "{name}: {:?} with {:?}", file_rows(TAB), there());
+}
+
+/// The launcher holds this many pages, with the ones that have no tab any more.
+pub(super) fn pages_become(count: usize) {
+    let open = || with(|p| p.list.iter().map(|x| x.id.clone()).collect::<Vec<_>>());
+    assert!(wait_for(Duration::from_secs(10), || (open().len() == count).then_some(())).is_some(), "{:?}", open());
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_a_file_goes_on_when_its_tab_closes() {
+    const OTHER: &str = "plugin:browser:browser::t2";
+    let pc = Pc::new();
+    assert_eq!(pc.page(TAB, "/", "keep"), "DONE");
+    let folder = download_folder(&pc, TAB);
+    // Half-way, and at the very start, before the engine knows where the file goes.
+    for (name, begun) in [("slow.txt", true), ("slow (1).txt", false)] {
+        assert_eq!(pc.page(OTHER, "/", "keep"), "DONE");
+        navigate(OTHER, &pc.url("/slow"));
+        let runs = || file_rows(TAB).iter().any(|x| x["name"] == name && x["state"] == "running" && (!begun || x["bytes"] != 0));
+        assert!(wait_for(Duration::from_secs(20), || runs().then_some(())).is_some(), "{:?}", file_rows(TAB));
+        close(OTHER);
+        assert_eq!(ask("browser_pane_list", &[])["pane_count"], json!(1), "nobody sees its page any more");
+        slow_file_came(&folder, name);
+        pages_become(1);
+    }
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_a_private_windows_file_ends_with_it() {
+    const SECRET: &str = "plugin:browser:browser~private1::t1";
+    let pc = Pc::new();
+    assert_eq!(pc.page(TAB, "/", "keep"), "DONE");
+    assert_eq!(pc.page(SECRET, "/", "keep"), "DONE");
+    let folder = download_folder(&pc, SECRET);
+    navigate(SECRET, &pc.url("/slow"));
+    assert!(wait_for(Duration::from_secs(20), || file_rows(SECRET).first().cloned()).is_some());
+    close("plugin:browser:browser~private1");
+    pages_become(1);
+    assert_eq!(file_rows(SECRET), Vec::<Value>::new());
+    wait_for(Duration::from_secs(8), || None::<()>); // longer than the site takes
+    assert!(std::fs::metadata(folder.join("slow.txt")).map_or(0, |m| m.len()) < 2 * SLOW_HALF as u64);
 }
 
 /// What the browser's processes hold in RAM now.

@@ -248,7 +248,7 @@ fn routes(api: Arc<api::Api>) -> Router {
     let own = [
         "duckyos_login", "compile_verse_project", "push_verse_changes", "stage_video_attachment",
         "sandbox_storage_apply", "sandbox_volume_remove", "sandbox_delete_volumes",
-        "sandbox_backup", "sandbox_restore_copy", "sandbox_backups", "sandbox_volume_attach", "sandbox_volume_detach",
+        "sandbox_backup", "sandbox_restore", "sandbox_restore_copy", "sandbox_backups", "sandbox_volume_attach", "sandbox_volume_detach",
     ];
     for method in own {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);

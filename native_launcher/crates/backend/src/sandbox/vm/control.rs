@@ -57,9 +57,11 @@ pub fn rmi_job(id: &str) -> JobSpec {
     job("podman", &["rmi", id])
 }
 
-/// Ducky's own box image needs the caller's `force`.
+/// Ducky's own box image needs the caller's `force`. The exact local repo, any tag or digest:
+/// a person's `ducky-box-tools` or a registry's `shop/ducky-box` is theirs.
 pub fn is_box_image(name: &str) -> bool {
-    name.rsplit('/').next().unwrap_or(name).starts_with("ducky-box")
+    let bare = name.strip_prefix("localhost/").unwrap_or(name);
+    bare.split([':', '@']).next() == Some(super::image::REPO)
 }
 
 /// Whether a container's `image` field names the image `name` (or its `id`).
@@ -120,6 +122,16 @@ mod tests {
         assert!(image_matches("abcdef123456", "x", "abcdef1234567890"));
         assert!(!image_matches("", "x", "i1"));
         assert!(!image_matches("node:2", "docker.io/library/node:22", "sha"));
+    }
+
+    #[test]
+    fn ducky_box_tools_is_not_duckys_image() {
+        for own in ["ducky-box", "ducky-box:3", "localhost/ducky-box:ubuntu-0123456789ab", "localhost/ducky-box@sha256:ab"] {
+            assert!(is_box_image(own), "{own}");
+        }
+        for theirs in ["localhost/ducky-box-tools:latest", "ducky-boxer:1", "docker.io/shop/ducky-box:1", "localhost:5000/ducky-box:1", ""] {
+            assert!(!is_box_image(theirs), "{theirs}");
+        }
     }
 
     #[test]

@@ -104,6 +104,36 @@
   color: var(--fg);
 }
 
+/* A narrow tab: the bar keeps to its words and buttons, close together. */
+:global(.sandbox-tab[data-layout="single"]) .bar {
+  gap: 4px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
+:global(.sandbox-tab[data-layout="single"]) .line {
+  gap: 3px 8px;
+  min-height: 0;
+}
+
+:global(.sandbox-tab[data-layout="single"]) .use {
+  gap: 2px 8px;
+}
+
+:global(.sandbox-tab[data-layout="single"]) .use meter {
+  display: none; /* its two numbers stand beside it */
+}
+
+:global(.sandbox-tab[data-layout="single"]) .line .buttons {
+  gap: 4px;
+  margin-left: 0;
+}
+
+:global(.sandbox-tab[data-layout="single"]) .line .buttons button {
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
 .progress {
   width: 100%;
   height: 4px;

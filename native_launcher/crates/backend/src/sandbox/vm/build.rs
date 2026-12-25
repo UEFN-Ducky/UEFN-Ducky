@@ -15,16 +15,28 @@
 //! rules (a listed limit). The context is read outside the walls, which is why
 //! `sandbox::builds` refuses a context holding a link that leaves the sandbox.
 
-use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::{CancelReason, Engine, EngineState, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
+use crate::sandbox::net_rules::BuildNetwork;
 use crate::sandbox::resources::{self, Kind, Record, Seen, Store};
 use crate::sandbox::storage::TOKEN_LABEL;
+
+// Each group of build options turns itself into arguments: `args(&Options)`.
+pub mod cache;
+pub mod contexts;
+pub mod output;
+pub mod platforms;
+pub mod secrets;
+pub mod ssh;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1800);
 /// The answer keeps the end of the build's output, where the error is.
@@ -41,6 +53,9 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| crate::sandbox::policy::small_reg
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\[(\d+)/\d+\]\s+)?STEP\s+\d+/\d+:\s*(.*)$").expect("step"));
 static CACHED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-->\s+Using cache\b").expect("cached"));
 static LAYER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-->\s+[0-9a-f]{6,}\s*$").expect("layer"));
+static STEP_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\[\d+/\d+\]\s+)?STEP\s+(\d+)/(\d+):").expect("step count"));
+/// Where a heredoc of `RUN`, `COPY` or `ADD` ends: `<<EOF`, `<<-"EOF"`.
+static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<<-?["']?([A-Za-z_][A-Za-z0-9_]*)["']?"#).expect("heredoc"));
 /// Build-argument values: `ARG NAME=value` and `--build-arg NAME=value`.
 static ARG_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\bARG\s+[A-Za-z_][A-Za-z0-9_]*|--build-arg[= ]\s*[A-Za-z_][A-Za-z0-9_]*)=\S*").expect("arg"));
 
@@ -110,28 +125,93 @@ pub fn base_images(dockerfile: &str) -> Vec<String> {
     out
 }
 
-/// Before the build: what Podman won't do as the Dockerfile asks (BuildKit-only features,
-/// another platform than the VM's `platform`, e.g. `linux/amd64`).
-pub fn preflight(dockerfile: &str, platform: &str) -> Vec<String> {
-    let mut notes = Vec::new();
-    let mut note = |text: String| {
-        if !notes.contains(&text) {
-            notes.push(text);
-        }
-    };
-    for line in dockerfile.lines().map(str::trim) {
-        let lower = line.to_lowercase();
-        if lower.starts_with('#') && lower.trim_start_matches('#').trim_start().starts_with("syntax=") {
-            note(format!("BuildKit-only: the '{line}' directive is ignored; Podman uses its own Dockerfile parser."));
-        }
-        if lower.contains("--mount=type=ssh") {
-            note("BuildKit-only: RUN --mount=type=ssh isn't available in Ducky's builds.".into());
-        }
-        if lower.starts_with("from ") {
-            let wanted = line.split_whitespace().find_map(|word| word.strip_prefix("--platform="));
-            if let Some(wanted) = wanted.filter(|w| !w.starts_with('$') && !platform.is_empty() && *w != platform) {
-                note(format!("Needs platform {wanted}; this VM builds {platform}."));
+/// The Dockerfile's instructions, each on one line with the number of its first line: `\`
+/// continuations joined, comments and heredoc bodies left out.
+fn instructions(dockerfile: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = dockerfile.lines().collect();
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < lines.len() {
+        let first = at;
+        let mut whole = String::new();
+        while let Some(line) = lines.get(at).map(|line| line.trim()) {
+            at += 1;
+            if line.starts_with('#') || (line.is_empty() && !whole.is_empty()) {
+                if whole.is_empty() {
+                    break;
+                }
+                continue;
             }
+            whole.push_str(line.strip_suffix('\\').unwrap_or(line));
+            whole.push(' ');
+            if !line.ends_with('\\') {
+                break;
+            }
+        }
+        for found in HEREDOC.captures_iter(&whole) {
+            // `<<<word` is no heredoc: nothing ends it, so nothing is skipped.
+            if let Some(end) = lines[at..].iter().position(|line| line.trim() == &found[1]) {
+                at += end + 1;
+            }
+        }
+        if !whole.trim().is_empty() {
+            out.push((first + 1, whole.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// Docker's own frontend, version 1: what Podman's reader follows. Anything else names a
+/// program that reads the file its own way.
+fn standard_frontend(image: &str) -> bool {
+    let image = image.strip_prefix("docker.io/").unwrap_or(image);
+    let image = image.split('@').next().unwrap_or(image);
+    let Some(version) = image.strip_prefix("docker/dockerfile") else { return false };
+    version.is_empty() || version.strip_prefix(":1").is_some_and(|rest| rest.is_empty() || (rest.starts_with('.') && rest.chars().all(|c| c == '.' || c.is_ascii_digit())))
+}
+
+/// [`preflight_for`] a build without options.
+#[cfg(test)]
+pub fn preflight(dockerfile: &str, platform: &str) -> Vec<String> {
+    preflight_for(dockerfile, platform, &Options::default())
+}
+
+/// Before the build: only what Podman won't do as the Dockerfile asks, each with its line and
+/// what happens instead. `platform` is the VM's own, e.g. `linux/amd64`. Podman's reader takes
+/// `RUN --mount` (bind, cache, tmpfs, secret, ssh) and `RUN --network`; any other RUN flag
+/// ends the build (checked for Podman 6.2.1, imagebuilder's `dispatchers.go`).
+pub fn preflight_for(dockerfile: &str, platform: &str, options: &Options) -> Vec<String> {
+    let mut notes = Vec::new();
+    // A directive counts only above everything else.
+    for (i, line) in dockerfile.lines().map(str::trim).enumerate().take_while(|(_, line)| line.starts_with('#')) {
+        let Some((name, image)) = line.trim_start_matches('#').split_once('=') else { continue };
+        if name.trim().eq_ignore_ascii_case("syntax") && !standard_frontend(image.trim()) {
+            notes.push(format!("Line {}: the custom Dockerfile syntax '{}' is not loaded. Podman reads this file with its own rules, so words only that syntax knows stop the build.", i + 1, image.trim()));
+        }
+    }
+    for (number, line) in instructions(dockerfile) {
+        let mut words = line.split_whitespace();
+        let word = words.next().unwrap_or_default().to_uppercase();
+        let flags: Vec<&str> = words.take_while(|word| word.starts_with("--")).collect();
+        match word.as_str() {
+            "RUN" => {
+                for flag in &flags {
+                    match flag.split('=').next().unwrap_or(flag) {
+                        "--security" => notes.push(format!("The build will stop at line {number}: Podman does not know RUN --security.")),
+                        "--device" => notes.push(format!("The build will stop at line {number}: Podman does not know RUN --device. A container can have the GPU, a build can't.")),
+                        _ => {}
+                    }
+                }
+                if options.ssh.is_none() && flags.iter().any(|flag| flag.starts_with("--mount=") && flag["--mount=".len()..].split(',').any(|part| part == "type=ssh")) {
+                    notes.push(format!("Line {number} asks for an SSH key and this build has none: pick a saved key for it."));
+                }
+            }
+            "FROM" => {
+                let wanted = flags.iter().find_map(|flag| flag.strip_prefix("--platform="));
+                if let Some(wanted) = wanted.filter(|w| !w.starts_with('$') && !platform.is_empty() && *w != platform && !options.platforms.iter().any(|p| p == w)) {
+                    notes.push(format!("Line {number}: Needs platform {wanted}; this VM builds {platform}."));
+                }
+            }
+            _ => {}
         }
     }
     notes
@@ -171,8 +251,8 @@ pub fn marked_args(mut args: Vec<String>, marker: &str) -> Vec<String> {
 /// build or Podman's service. The killed step fails the build, so nothing is committed or
 /// tagged. On macOS `limactl shell … podman build` runs the build client in the VM, and
 /// stopping the job on the Mac left it running: it finished the build later and cached the
-/// step (a 20 s timeout then came back Ok from cache). Over Windows' remote API the client is
-/// on the PC and only the steps are in the VM. The script spells the marker apart
+/// step (a 20 s timeout then came back Ok from cache). On Windows the client is in the VM too
+/// ([`start`]), and killing the ssh on the PC leaves it running the same way. The script spells the marker apart
 /// (`$m`), so its own command line never matches. Windows runs it over `podman machine ssh`;
 /// elsewhere `podman unshare` runs it where the containers are (Linux's host, macOS's Lima VM).
 pub fn stop_args(os: super::engine::Os, machine: &str, marker: &str) -> Vec<String> {
@@ -189,11 +269,76 @@ pub fn stop_args(os: super::engine::Os, machine: &str, marker: &str) -> Vec<Stri
 /// the build anyway (S9.24: the step's layer was later served from cache and the staging
 /// tag set). Kill its steps in the VM, then drop a staging tag that still landed.
 fn stop_in_vm(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, staging: &str) {
-    let os = super::engine::Os::current();
-    let machine = if os == super::engine::Os::Windows { super::engine::machine_for(os, &super::engine::Paths::this_ducky()) } else { String::new() };
+    let (os, machine) = this_machine();
     let job = JobSpec { program: "podman".into(), args: stop_args(os, &machine, &marker(owner, spec.build)), cwd: None, env: Vec::new(), timeout: QUICK };
     let _ = engine.run(&OperationKey(format!("{}-stop", spec.op.0)), owner, &job);
     let _ = quick(engine, owner, &["untag", staging, staging]);
+}
+
+/// The job that ends the marked build `step` runs, inside the VM ([`stop_args`]); None for a step
+/// that is no such build. For a build that is one step of a longer job.
+pub fn stop_job(step: &JobSpec) -> Option<JobSpec> {
+    let marker = step.args.iter().find_map(|arg| {
+        let (_, rest) = arg.split_once("--add-host=ducky-build-")?;
+        rest.split(':').next().map(|end| format!("ducky-build-{end}"))
+    })?;
+    let (os, machine) = this_machine();
+    Some(JobSpec { program: "podman".into(), args: stop_args(os, &machine, &marker), cwd: None, env: Vec::new(), timeout: QUICK })
+}
+
+/// This PC's system, and its machine's name where `podman machine ssh` needs one (Windows).
+fn this_machine() -> (super::engine::Os, String) {
+    let os = super::engine::Os::current();
+    let machine = if os == super::engine::Os::Windows { super::engine::machine_for(os, &super::engine::Paths::this_ducky()) } else { String::new() };
+    (os, machine)
+}
+
+/// Puts a build's `RUN` steps on Podman's bridge, where the VM's rules refuse the home network
+/// and the PC. Without it they get a network of their own that passes none of those rules, and
+/// Windows' remote client drops it without a word (tried live with Podman 6.2.1).
+const ISOLATION: &str = "--isolation=oci";
+
+/// The podman job of every build Ducky starts, `sandbox_image_build`'s and a stack service's:
+/// `args` (`build …`) with its isolation, started inside the VM. A VM that can't run it fails
+/// the build; there is no other way to fall back to.
+pub fn start(args: Vec<String>) -> Vec<String> {
+    let (os, machine) = this_machine();
+    // A test compares the plain command; the words themselves are certs.rs's and proxy.rs's.
+    let house = if cfg!(test) { Vec::new() } else { [crate::sandbox::proxy::podman_flags(), crate::sandbox::certs::build_flags()].concat() };
+    start_on(os, &machine, with_house_words(args, house))
+}
+
+/// This PC's own words (company certificates, the proxy) right after `build`, so that what the
+/// caller names later wins.
+fn with_house_words(mut args: Vec<String>, house: Vec<String>) -> Vec<String> {
+    let at = 1.min(args.len());
+    args.splice(at..at, house);
+    args
+}
+
+/// [`start`] on `os`. Lima's podman is in the VM already. Windows goes through `podman machine
+/// ssh <machine> '<podman build …>'`, one command for the machine's shell with every argument
+/// quoted: paths in it are [`seen_by_build`]'s. The machine is rootless and ssh logs in as the
+/// user the remote connection uses, so the image lands in the same store; its runtime folder is
+/// named in case the ssh session has none. The marker's `--add-host` stays in the command, so
+/// [`stop_args`] finds this client as well.
+fn start_on(os: super::engine::Os, machine: &str, mut args: Vec<String>) -> Vec<String> {
+    args.insert(1.min(args.len()), ISOLATION.into());
+    if os != super::engine::Os::Windows {
+        return args;
+    }
+    let command = std::iter::once("podman").chain(args.iter().map(String::as_str)).map(super::names::sh_quote).collect::<Vec<_>>().join(" ");
+    vec!["machine".into(), "ssh".into(), machine.into(), format!(r#"XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}" {command}"#)]
+}
+
+/// A build's folder or file as its client in the VM sees it; None for one that isn't there.
+/// Only the sandboxes' folder is: on Windows the PC's drives are hidden from the machine.
+pub fn seen_by_build(path: &Path) -> Option<String> {
+    seen_on(super::engine::Os::current(), path)
+}
+
+fn seen_on(os: super::engine::Os, path: &Path) -> Option<String> {
+    super::paths::machine_path(&path.to_string_lossy()).filter(|seen| os != super::engine::Os::Windows || seen.starts_with(super::paths::MACHINE_ROOT))
 }
 
 /// [`build_args`] for a recorded build: the record's token as the image's label and its
@@ -294,7 +439,143 @@ pub fn parse_stages(output: &str) -> Vec<Stage> {
     stages
 }
 
+// ---------------------------------------------------------------- lines as they come
+
+/// One output line as it is kept has at most this many characters.
+const LINE_CHARS: usize = 2000;
+/// A line without an end (a program that never breaks one) is held up to this many bytes.
+const LINE_BYTES: usize = 64 << 10;
+
+/// Takes a running build's output in pieces and hands on whole lines, already [`clean`]: no
+/// build-argument value and no secret is in a line when `on_line` gets it.
+pub struct Feed {
+    on_line: Box<dyn Fn(&str) + Send + Sync>,
+    /// The unfinished line of stdout and of stderr.
+    rest: [Mutex<Vec<u8>>; 2],
+    fed: AtomicBool,
+    mask: Mutex<Option<Mask>>,
+}
+
+/// Takes the values of this build's secrets out of a line.
+type Mask = Box<dyn Fn(&str) -> String + Send + Sync>;
+
+impl Feed {
+    pub fn new(on_line: impl Fn(&str) + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { on_line: Box::new(on_line), rest: Default::default(), fed: AtomicBool::new(false), mask: Mutex::new(None) })
+    }
+
+    fn mask(&self, mask: Option<Mask>) {
+        *self.mask.lock().unwrap_or_else(|p| p.into_inner()) = mask;
+    }
+
+    /// The next bytes of stdout or stderr. Progress bars redraw with `\r`: that ends a line too.
+    pub fn push(&self, stderr: bool, bytes: &[u8]) {
+        self.fed.store(true, Ordering::Relaxed);
+        let mut rest = self.rest[usize::from(stderr)].lock().unwrap_or_else(|p| p.into_inner());
+        for byte in bytes {
+            if matches!(byte, b'\n' | b'\r') {
+                self.hand_on(&std::mem::take(&mut *rest));
+            } else if rest.len() < LINE_BYTES {
+                rest.push(*byte);
+            }
+        }
+    }
+
+    /// The output is over: `out` is all of it, for a runner that had nothing to say before the end.
+    fn close(&self, out: Option<&super::JobResult>) {
+        if let Some(out) = out.filter(|_| !self.fed.load(Ordering::Relaxed)) {
+            self.push(false, &out.stdout);
+            self.push(true, &out.stderr);
+        }
+        for rest in &self.rest {
+            let last = std::mem::take(&mut *rest.lock().unwrap_or_else(|p| p.into_inner()));
+            self.hand_on(&last);
+        }
+        self.fed.store(false, Ordering::Relaxed);
+    }
+
+    fn hand_on(&self, line: &[u8]) {
+        let text = String::from_utf8_lossy(line);
+        if !text.trim().is_empty() {
+            let masked = self.mask.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|mask| mask(&text));
+            // Cleaned whole, then cut: a cut first could leave half a secret nothing recognises.
+            (self.on_line)(&clean(masked.as_deref().unwrap_or(&text).trim_end()).chars().take(LINE_CHARS).collect::<String>());
+        }
+    }
+}
+
+thread_local! {
+    static FEED: RefCell<Option<Arc<Feed>>> = const { RefCell::new(None) };
+}
+
+/// The feed of the build this thread is running. The engine's client asks on the thread its
+/// `run` was called on (a job runs on its caller's) and gives it each piece it reads.
+pub fn feed() -> Option<Arc<Feed>> {
+    FEED.with(|slot| slot.borrow().clone())
+}
+
+/// `work` with `feed` as this thread's; the one before comes back after, a panic included.
+fn feeding<T>(feed: Option<Arc<Feed>>, work: impl FnOnce() -> T) -> T {
+    struct Back(Option<Arc<Feed>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            FEED.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _back = Back(FEED.with(|slot| slot.replace(feed)));
+    work()
+}
+
+/// The step a line starts, as `(4, 9)` for `STEP 4/9: RUN …`.
+// ponytail: Podman counts the label Ducky adds to a recorded build as a step, so its total is one more than the Dockerfile's.
+pub fn step_of(line: &str) -> Option<(u32, u32)> {
+    let found = STEP_COUNT.captures(line)?;
+    Some((found[1].parse().ok()?, found[2].parse().ok()?))
+}
+
 // ---------------------------------------------------------------- the build
+
+/// What a build may ask for beyond its file, folder and tag. Empty: today's arguments.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    /// Saved secrets, by name (`secrets`).
+    pub secrets: Vec<String>,
+    /// The saved SSH key, by name (`ssh`).
+    pub ssh: Option<String>,
+    /// A bare registry repository to read cached layers from (`cache`).
+    pub cache_repo: Option<String>,
+    pub cache_write: bool,
+    /// `linux/amd64`, `linux/arm64`; empty = the VM's own (`platforms`).
+    pub platforms: Vec<String>,
+    // From here on: `contexts`.
+    /// `ARG` values. They stay readable in the image: a key belongs in `secrets`.
+    pub build_args: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    /// A context's name -> a folder inside the sandbox, an image or `service:<name>`.
+    pub contexts: BTreeMap<String, String>,
+    /// Tags beside the build's own.
+    pub tags: Vec<String>,
+    pub annotations: BTreeMap<String, String>,
+    pub pull: bool,
+    pub add_host: Vec<String>,
+    pub shm_size: Option<String>,
+    pub ulimits: Vec<String>,
+    /// Only `none`.
+    pub network: Option<String>,
+    pub source_date_epoch: Option<u64>,
+    /// `image` (the default), or `folder:<path>`, `tar:<path>`, `none` (`output`).
+    pub output: Option<String>,
+}
+
+impl Options {
+    /// The build needs files of its own in the VM's memory (`secrets::stage`). Every build's
+    /// client runs there ([`start`]); these could not run anywhere else: Podman's remote client
+    /// writes a secret into the build folder and drops an SSH key without a word.
+    pub fn client_in_vm(&self) -> bool {
+        !self.secrets.is_empty() || self.ssh.is_some()
+    }
+}
 
 /// One build as the caller asks for it.
 pub struct Spec<'a> {
@@ -308,6 +589,168 @@ pub struct Spec<'a> {
     pub build: u64,
     /// The job id; `cancel` stops it by this.
     pub op: OperationKey,
+    pub options: Options,
+}
+
+/// What only the caller of a build knows.
+pub struct Call<'a> {
+    /// Writing a shared cache is the person's own build only.
+    pub asker: cache::Asker,
+    /// Gets each output line while the build runs.
+    pub feed: Option<Arc<Feed>>,
+    /// The Dockerfile's stage to stop at.
+    pub target: Option<&'a str>,
+    /// The VM's own platform; empty when unknown.
+    pub host: &'a str,
+    /// The Dockerfile's text and the processors the build may use: several stages run side by
+    /// side when both are known.
+    pub dockerfile: &'a str,
+    pub cpus: f64,
+    /// The project's network rule for `RUN` steps, and the name server of its helper.
+    pub network: BuildNetwork,
+    pub dns: Option<String>,
+    /// Puts the files of a build whose output is no image in their place, from its staging name.
+    pub deliver: Option<Deliver<'a>>,
+}
+
+pub type Deliver<'a> = &'a dyn Fn(&str) -> Result<Option<output::Made>, String>;
+
+impl Default for Call<'_> {
+    fn default() -> Self {
+        Self { asker: cache::Asker::Agent, feed: None, target: None, host: "", dockerfile: "", cpus: 0.0, network: BuildNetwork::Open, dns: None, deliver: None }
+    }
+}
+
+/// The project's registry login and its rules for base images, as files of one build
+/// ([`stage_for`]).
+const LOGIN_FILE: &str = "auth.json";
+const POLICY_FILE: &str = "policy.json";
+
+/// The arguments that keep a build's `RUN` steps to the project's network rule. A helper
+/// without its name server is no network: never open instead.
+pub fn network_args(network: &BuildNetwork, dns: Option<&str>) -> Vec<String> {
+    match (network, dns) {
+        (BuildNetwork::Open, _) => Vec::new(),
+        (BuildNetwork::Helper(path), Some(dns)) => vec![format!("--network=ns:{path}"), format!("--dns={dns}")],
+        _ => vec!["--network=none".into()],
+    }
+}
+
+/// The host a source of `ADD` is fetched from; `Ok(None)` for a file of the build folder,
+/// `Err` when it can't be worked out.
+fn source_host(source: &str) -> Result<Option<String>, ()> {
+    // The builder takes quotes and escapes out of a word, inside it too: `h"ttps"://…`.
+    let source = source.replace(['"', '\'', '\\', '`'], "").to_ascii_lowercase();
+    let (known, open) = source.split_once('$').map_or((source.as_str(), false), |(before, _)| (before, true));
+    if let Some((_, rest)) = known.split_once("://") {
+        let end = rest.find(['/', '?', '#']);
+        if end.is_none() && open {
+            return Err(());
+        }
+        let authority = &rest[..end.unwrap_or(rest.len())];
+        return Ok(Some(authority.rsplit('@').next().unwrap_or(authority).to_string()));
+    }
+    // `git@host:path`, and the one host Docker's short form knows.
+    if let Some((user, rest)) = known.split_once('@').filter(|(user, _)| !user.contains('/')) {
+        if let Some((host, _)) = rest.split_once([':', '/']).filter(|_| !user.is_empty()) {
+            return Ok(Some(host.to_string()));
+        }
+    }
+    if known.starts_with("github.com/") {
+        return Ok(Some("github.com".into()));
+    }
+    // `$URL`, `h$X` and `https:/$X/a` may become an address; `src/$X` never does.
+    let folder = known.find('/').is_some_and(|slash| !known[..slash].contains([':', '@']));
+    if open && !folder { Err(()) } else { Ok(None) }
+}
+
+/// The statement that starts at `lines[at]` when `escape` continues a line, joined as the
+/// builder does it: nothing put between the parts, comments and empty lines left out.
+fn statement(lines: &[&str], at: usize, escape: char) -> String {
+    let mut out = String::new();
+    for (index, line) in lines[at..].iter().enumerate() {
+        if index > 0 && (line.trim().is_empty() || line.trim_start().starts_with('#')) {
+            continue;
+        }
+        match line.trim_end().strip_suffix(escape) {
+            Some(part) => out.push_str(part),
+            None => {
+                out.push_str(line);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// The hosts the Dockerfile's `ADD` lines fetch from, with their lines. The builder fetches
+/// them itself, outside the network of the `RUN` steps, so they are checked by name first.
+///
+/// The file's author may want to get around the rule, so this reads more than the builder
+/// does, never less: a statement may start at every line (a heredoc hides none) and go on
+/// with either escape character. A host that hangs on a variable is refused, also one with an
+/// `ARG` default: an `ENV` of the base image wins over that.
+pub fn add_hosts(dockerfile: &str) -> Result<Vec<(usize, String)>, String> {
+    let lines: Vec<&str> = dockerfile.lines().collect();
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for at in 0..lines.len() {
+        for escape in ['\\', '`'] {
+            let text = statement(&lines, at, escape);
+            let mut rest = text.as_str();
+            let mut next = || {
+                let (word, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                rest = after.trim_start();
+                word.to_uppercase()
+            };
+            // `ONBUILD ADD` runs in a later build that doesn't show it.
+            let mut word = next();
+            while word == "ONBUILD" {
+                word = next();
+            }
+            if word != "ADD" {
+                continue;
+            }
+            while let Some((_, after)) = rest.split_once(char::is_whitespace).filter(|_| rest.starts_with("--")) {
+                rest = after.trim_start();
+            }
+            let mut words: Vec<String> = serde_json::from_str(rest).unwrap_or_else(|_| rest.split_whitespace().map(String::from).collect());
+            words.pop();
+            for source in words.iter().filter(|word| !word.starts_with("<<")) {
+                match source_host(source) {
+                    Ok(Some(host)) if !out.contains(&(at + 1, host.clone())) => out.push((at + 1, host)),
+                    Ok(_) => {}
+                    Err(()) => {
+                        return Err(format!("Line {}: the address in ADD {source} can't be worked out before the build, and this project has a network rule. Write its name out.", at + 1));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Everything `options` and `call` add to `podman build`. The secrets' and the key's paths
+/// still hold `secrets::FOLDER`. More tags and an output that is no image are no arguments:
+/// [`build`] does them after the build.
+pub fn option_args(options: &Options, chat: &str, call: &Call) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Some(target) = call.target {
+        out.extend(["--target".to_string(), target.to_string()]);
+    }
+    out.extend(ssh::args(options)?);
+    out.extend(secrets::args(options)?);
+    // The client runs inside the VM, so its login file is put there too ([`stage_for`]).
+    out.extend(cache::for_build(options, chat, call.asker, Path::new(&format!("{}/{LOGIN_FILE}", secrets::FOLDER)))?);
+    out.extend(platforms::args(options)?);
+    // `pull` is no argument: the registry port fetches the newer base first (`builds::fetch_more`).
+    let more = contexts::args(options)?;
+    // `network: none` is closed already, whatever the project's rule.
+    if !more.iter().any(|arg| arg.starts_with("--network")) {
+        out.extend(network_args(&call.network, call.dns.as_deref()));
+    }
+    out.extend(more);
+    out.extend(output::args(options)?);
+    Ok(out)
 }
 
 /// What a build did. `error` is None only when the chat's tag points at the verified new image.
@@ -322,6 +765,10 @@ pub struct Run {
     pub rollback: Option<String>,
     pub error: Option<String>,
     pub cancelled: bool,
+    /// What the options did, for the build's record (the cache's hits, a changed secret).
+    pub notes: Vec<String>,
+    /// The folder or file a build without an image left; `image_id` is None then.
+    pub made: Option<output::Made>,
 }
 
 impl Run {
@@ -353,7 +800,13 @@ fn image_id(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> Option<String>
 pub fn builder(engine: &dyn Engine, owner: &OwnerKey) -> (String, String) {
     let text = quick(engine, owner, &["version", "--format", "{{.Client.Version}} {{.Client.OsArch}}"]).unwrap_or_default();
     let mut words = text.split_whitespace();
-    (words.next().unwrap_or("").to_string(), words.next().unwrap_or("").to_string())
+    (words.next().unwrap_or("").to_string(), words.next().map(vm_platform).unwrap_or_default())
+}
+
+/// The VM's platform from the client's: Windows' client says `windows/amd64`, and the VM it
+/// talks to is Linux on the same processor.
+fn vm_platform(client: &str) -> String {
+    client.split_once('/').map_or_else(String::new, |(_, processor)| format!("linux/{processor}"))
 }
 
 /// Moves the chat's tag to the verified staging image; the image it replaces keeps `-rollback`.
@@ -409,7 +862,7 @@ fn reserve(recording: &Recording, owner: &OwnerKey, tag: &str) -> Result<Record,
 
 /// A build's arguments made a recorded build's: the intent is reserved now, so call this
 /// right before the build runs. `display` is what the UI shows (the tag, the service).
-/// Shared by [`build_with`] and a stack's service builds (`project_services`).
+/// Shared by [`build`] and a stack's service builds (`project_services`).
 pub fn record_build(recording: &Recording, owner: &OwnerKey, display: &str, args: Vec<String>) -> Result<(Vec<String>, Record), String> {
     let record = reserve(recording, owner, display)?;
     Ok((recorded_args(args, &record), record))
@@ -477,18 +930,90 @@ fn confirm(engine: &dyn Engine, owner: &OwnerKey, recording: &Recording, record:
     resources::update(&recording.index, |ix| ix.confirm(&record.name, id, &reported))
 }
 
-/// Runs the build in the VM, then verifies and promotes it. Never panics on engine errors.
-/// Recorded in this Ducky's resources index (`Recording::this_ducky`).
-pub fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec) -> Run {
-    // A unit test's build never writes this install's index; `build_with` takes a test's own.
-    let recording = (!cfg!(test)).then(Recording::this_ducky);
-    build_with(engine, owner, spec, recording.as_ref())
+/// The base images a build of `dockerfile` starts from, the ones its named contexts bring too. A
+/// context takes the place of a `FROM` of its name; one built from an argument is the builder's.
+pub fn bases_of(dockerfile: &str, options: &Options) -> Vec<String> {
+    let mut bases = base_images(dockerfile);
+    bases.retain(|base| !options.contexts.contains_key(base));
+    bases.extend(contexts::images(options));
+    bases
 }
 
-/// [`build`] with the index passed in. `None`, or an index that can't take the record,
-/// builds the image unrecorded: it works as before and cleanup never offers it (the
-/// output's last line says why).
+/// Puts what a build needs into the VM's memory: its secrets and key, the project's login for a
+/// shared cache (an empty one without a login, so Podman never looks for the person's own), and
+/// the project's rules for `bases` (full names) as Podman's source policy. Kept until the build
+/// ended; [`staged_args`] and `Staged::fill` name the files.
+pub fn stage_for(engine: &dyn Engine, owner: &OwnerKey, options: &Options, bases: &[String]) -> Result<Option<secrets::Staged>, String> {
+    let mut own = Vec::new();
+    if let Some(repo) = &options.cache_repo {
+        own.push((LOGIN_FILE.to_string(), crate::sandbox::registry::shared().login_file(owner, repo)));
+    }
+    if let Some(policy) = crate::sandbox::signatures::build_policy(&owner.chat, bases) {
+        own.push((POLICY_FILE.to_string(), crate::sandbox::registry::Secret::new(policy.0.to_string())));
+    }
+    secrets::stage(engine, options, own)
+}
+
+/// The arguments for what [`stage_for`] put there beyond the options' own.
+pub fn staged_args(staged: Option<&secrets::Staged>) -> Vec<String> {
+    if staged.is_some_and(|staged| staged.holds(POLICY_FILE)) {
+        vec!["--source-policy-file".into(), format!("{}/{POLICY_FILE}", secrets::FOLDER)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Runs the build in the VM, then verifies and promotes it. Never panics on engine errors.
+/// Recorded in this Ducky's resources index (`Recording::this_ducky`). What the build needs in
+/// the VM is made first: the emulator, and its files ([`stage_for`]), which go again however the
+/// build ends.
+pub fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, call: &Call) -> Run {
+    // A unit test's build never writes this install's index; `build_with` takes a test's own.
+    let recording = (!cfg!(test)).then(Recording::this_ducky);
+    let refused = |error: String| Run { error: Some(error), ..Run::default() };
+    if !call.host.is_empty() && spec.options.platforms.iter().any(|platform| platform != call.host) {
+        let ready = engine.wake().map_err(|error| error.to_string()).and_then(|()| crate::sandbox::emulation::ensure(&spec.options.platforms, call.host));
+        if let Err(why) = ready {
+            return refused(why);
+        }
+    }
+    let hist = crate::sandbox::builds::history(&owner.chat);
+    let bases = bases_of(call.dockerfile, &spec.options);
+    // As the pull before this named them; a refused one was refused there.
+    let bases: Vec<String> = bases.iter().filter(|base| !base.contains('$')).filter_map(|base| crate::sandbox::containers::run_name(owner, base, &hist).ok()).collect();
+    match stage_for(engine, owner, &spec.options, &bases) {
+        Ok(staged) => run_build(engine, owner, spec, recording.as_ref(), call, staged.map(Arc::new)),
+        Err(why) => refused(why),
+    }
+}
+
+/// [`build`] with the index passed in and nothing staged in the VM. `None`, or an index that
+/// can't take the record, builds the image unrecorded: it works as before and cleanup never
+/// offers it (the output's last line says why).
+#[cfg(test)]
 pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Option<&Recording>) -> Run {
+    run_build(engine, owner, spec, recording, &Call::default(), None)
+}
+
+/// The operation of a build's second run, without the cache it couldn't write.
+fn again(op: &OperationKey) -> OperationKey {
+    OperationKey(format!("{}-again", op.0))
+}
+
+fn run_build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Option<&Recording>, call: &Call, staged: Option<Arc<secrets::Staged>>) -> Run {
+    if let (Some(feed), Some(staged)) = (&call.feed, &staged) {
+        let staged = Arc::clone(staged);
+        feed.mask(Some(Box::new(move |text| staged.scrub(text))));
+    }
+    let run = run_masked(engine, owner, spec, recording, call, staged.as_deref());
+    if let Some(feed) = &call.feed {
+        // It holds the staged files too: they go with the last hand on them.
+        feed.mask(None);
+    }
+    run
+}
+
+fn run_masked(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Option<&Recording>, call: &Call, staged: Option<&secrets::Staged>) -> Run {
     let started = Instant::now();
     let mut run = Run::default();
     if !tag_ok(spec.tag) {
@@ -496,9 +1021,25 @@ pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording:
         return run;
     }
     let (image, staging) = (image_name(owner, spec.tag), staging_name(owner, spec.build));
+    let more = match option_args(&spec.options, &owner.chat, call) {
+        Ok(more) => [more, staged_args(staged)].concat(),
+        Err(why) => {
+            run.error = Some(why);
+            return run;
+        }
+    };
     let mut args = marked_args(build_args(&staging, spec.dockerfile, spec.context, spec.no_cache), &marker(owner, spec.build));
+    let side_by_side = contexts::jobs(call.dockerfile, call.cpus);
+    let context = args.len() - 1;
+    args.splice(context..context, more.into_iter().chain(side_by_side.iter().cloned()));
+    let keeps_image = output::parse(&spec.options).is_ok_and(|output| output == output::Output::Image);
+    if !keeps_image && call.deliver.is_none() {
+        run.error = Some("This build has no place for its files; nothing was built.".into());
+        return run;
+    }
     let (mut record, mut unrecorded) = (None, None);
-    if let Some(recording) = recording {
+    // The record's name is a second tag, and that would keep an image nobody asked for.
+    if let Some(recording) = recording.filter(|_| keeps_image) {
         match record_build(recording, owner, spec.tag, args.clone()) {
             Ok((recorded, reserved)) => {
                 args = recorded;
@@ -507,8 +1048,35 @@ pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording:
             Err(why) => unrecorded = Some(why),
         }
     }
-    let job = JobSpec { program: "podman".into(), args, cwd: None, env: Vec::new(), timeout: spec.timeout };
-    match engine.run(&spec.op, owner, &job) {
+    let listed = platforms::is_list(&spec.options);
+    let (args, names) = platforms::list_args(args, &spec.options);
+    if listed {
+        // Podman adds to a list that is there.
+        platforms::forget(engine, owner, &staging);
+    }
+    let args = staged.map_or_else(|| args.clone(), |staged| staged.fill(args.clone()));
+    let client = |op: &OperationKey, args: Vec<String>, timeout: Duration| {
+        let job = JobSpec { program: "podman".into(), args: start(args), cwd: None, env: Vec::new(), timeout };
+        let done = feeding(call.feed.clone(), || engine.run(op, owner, &job));
+        if let Some(feed) = &call.feed {
+            feed.close(done.as_ref().ok());
+        }
+        done
+    };
+    // Everything the builder said, without a secret's value whatever a step printed.
+    let said = |out: &super::JobResult| {
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        staged.map_or_else(|| text.clone(), |staged| staged.scrub(&text))
+    };
+    let mut done = client(&spec.op, args.clone(), spec.timeout);
+    // A registry that doesn't take the cache fails the whole build in Podman: build on without it.
+    let mut before = String::new();
+    if let Some(text) = done.as_ref().ok().filter(|out| out.exit_code != 0 && spec.options.cache_write).map(said).filter(|text| cache::push_failed(text)) {
+        before = text + "\n";
+        let left = spec.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
+        done = client(&again(&spec.op), cache::without_write(&args), left);
+    }
+    match done {
         Err(VmError::Cancelled(_)) => {
             stop_in_vm(engine, owner, spec, &staging);
             run.cancelled = true;
@@ -521,24 +1089,38 @@ pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording:
             run.error = Some(error.to_string());
         }
         Ok(out) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-            run.stages = parse_stages(&text);
+            let text = said(&out);
+            run.stages = if side_by_side.is_empty() { parse_stages(&text) } else { parse_stages(&contexts::sort_stage_lines(&text)) };
             run.output = tail(&clean_all(&text), OUTPUT_CHARS);
+            run.notes = secrets::notes(&spec.options);
+            run.notes.extend(cache::notes(&spec.options, &format!("{before}{text}")));
             if out.exit_code != 0 {
                 run.error = Some(format!("The image build failed (exit {}).", out.exit_code));
+            } else if let Some(deliver) = call.deliver.filter(|_| !keeps_image) {
+                match deliver(&staging) {
+                    Ok(made) => run.made = made,
+                    Err(why) => run.error = Some(format!("The build ran, but its files could not be put in place: {why}")),
+                }
             } else {
-                match promote(engine, owner, &staging, &image) {
+                let promoted = if listed { platforms::promote(engine, owner, &staging, &image, &names, &spec.options) } else { promote(engine, owner, &staging, &image) };
+                match promoted {
                     Ok((id, rollback)) => {
                         if let Some((recording, reserved)) = &record {
                             unrecorded = confirm(engine, owner, recording, reserved, &id).err();
                         }
                         (run.image_id, run.rollback) = (Some(id), rollback);
+                        // The image is good without them: a tag that failed is a note.
+                        if let Err(why) = contexts::tag_all(engine, owner, &spec.options, spec.tag) {
+                            run.notes.push(why);
+                        }
                     }
                     Err(error) => run.error = Some(error),
                 }
             }
         }
+    }
+    if listed && run.error.is_some() {
+        platforms::forget(engine, owner, &staging);
     }
     if let Some(why) = unrecorded.filter(|_| run.error.is_none()) {
         run.output = tail(&format!("{}\nNot recorded for storage cleanup: {}", run.output, clean(&why)), OUTPUT_CHARS);
@@ -547,9 +1129,11 @@ pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording:
     run
 }
 
-/// Stops a running build by its job id.
+/// Stops a running build by its job id, in its second run too.
 pub fn cancel(engine: &dyn Engine, op: &OperationKey) -> Result<(), String> {
-    engine.cancel(op, CancelReason::ByCaller).map_err(|error| error.to_string())
+    let first = engine.cancel(op, CancelReason::ByCaller);
+    let second = engine.cancel(&again(op), CancelReason::ByCaller);
+    first.or(second).map_err(|error| error.to_string())
 }
 
 /// A scripted Podman for tests: tags map to ids; `build` tags every `-t` with a new id and
@@ -559,7 +1143,6 @@ pub mod fake {
     use super::super::{Capacity, Commands, EngineState, Health, Installer, JobResult, Recovery, Services, Storage, VmResult};
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Mutex;
 
     #[derive(Default)]
     pub struct State {
@@ -573,6 +1156,8 @@ pub mod fake {
         pub calls: Vec<Vec<String>>,
         /// Image id -> its `ducky.token` label.
         pub tokens: HashMap<String, String>,
+        /// The build's output comes in pieces, as from the real client; this runs after each.
+        pub during: Option<Box<dyn Fn() + Send>>,
     }
 
     #[derive(Default)]
@@ -594,15 +1179,29 @@ pub mod fake {
         Ok(JobResult { exit_code, stdout: stdout.as_bytes().to_vec(), stderr: Vec::new() })
     }
 
+    /// The podman arguments inside `machine ssh <machine> '… 'podman' 'build' …'` (Windows).
+    fn inside(args: &[String]) -> Option<Vec<String>> {
+        let [_, _, _, command] = args else { return None };
+        let words = command.split_once("'podman' '").filter(|(_, words)| words.starts_with("build'"))?.1;
+        Some(words.trim_end_matches('\'').split("' '").map(String::from).collect())
+    }
+
     impl Commands for Podman {
-        fn run(&self, _: &OperationKey, _: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            let called = inside(&job.args).unwrap_or_else(|| job.args.clone());
             let mut s = self.0.lock().unwrap();
-            s.calls.push(job.args.clone());
-            let args: Vec<&str> = job.args.iter().map(String::as_str).collect();
+            s.calls.push(called.clone());
+            let args: Vec<&str> = called.iter().map(String::as_str).collect();
             match args.as_slice() {
                 ["build", rest @ ..] => {
                     if s.cancelled {
                         return Err(VmError::Cancelled(CancelReason::ByCaller));
+                    }
+                    if let (Some(during), Some(feed)) = (&s.during, feed()) {
+                        for piece in s.output.as_bytes().chunks(7) {
+                            feed.push(false, piece);
+                            during();
+                        }
                     }
                     if s.exit == 0 {
                         s.builds += 1;
@@ -699,7 +1298,7 @@ mod tests {
 
         let argv = podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
         let label = format!("{TOKEN_LABEL}={}", record.token);
-        assert_eq!(argv, ["build", "--add-host=ducky-build-b2e65e88-1:127.0.0.9", "--pull=never", "-t", "ducky-b2e65e88/staging-1", "--label", label.as_str(), "-t", record.name.as_str(), "/sbx/work/app"]);
+        assert_eq!(argv, ["build", "--isolation=oci", "--add-host=ducky-build-b2e65e88-1:127.0.0.9", "--pull=never", "-t", "ducky-b2e65e88/staging-1", "--label", label.as_str(), "-t", record.name.as_str(), "/sbx/work/app"]);
         // The caller's tag works as before, next to the reserved name.
         assert_eq!(podman.id("ducky-b2e65e88/web"), run.image_id);
         assert_eq!(podman.id(&record.name), run.image_id);
@@ -749,7 +1348,7 @@ mod tests {
         assert_eq!(third.error, None);
         assert!(third.output.contains("Not recorded for storage cleanup"), "{}", third.output);
         let argv = podman.0.lock().unwrap().calls.iter().rev().find(|c| c[0] == "build").cloned().unwrap();
-        assert_eq!(argv, marked_args(build_args("ducky-b2e65e88/staging-3", None, "/sbx/work/app", false), "ducky-build-b2e65e88-3"));
+        assert_eq!(argv, start_on(super::super::engine::Os::Linux, "", marked_args(build_args("ducky-b2e65e88/staging-3", None, "/sbx/work/app", false), "ducky-build-b2e65e88-3")));
     }
 
     #[test]
@@ -783,7 +1382,7 @@ mod tests {
     }
 
     fn spec(tag: &str, build: u64) -> Spec<'_> {
-        Spec { tag, dockerfile: None, context: "/sbx/work/app", timeout: DEFAULT_TIMEOUT, no_cache: false, build, op: OperationKey(format!("b-{build}")) }
+        Spec { tag, dockerfile: None, context: "/sbx/work/app", timeout: DEFAULT_TIMEOUT, no_cache: false, build, op: OperationKey(format!("b-{build}")), options: Options::default() }
     }
 
     const TWO_STAGES: &str = "[1/2] STEP 1/3: FROM rust:1.85 AS build\n--> Using cache 1a2b3c4d\n--> 1a2b3c4d\n[1/2] STEP 2/3: ARG TOKEN=hunter2\n--> Using cache 2b3c4d5e\n[1/2] STEP 3/3: RUN cargo build\nCompiling app\n--> 3c4d5e6f\n[2/2] STEP 1/2: FROM alpine:3.20\n[2/2] STEP 2/2: COPY --from=build /app /app\n--> 4d5e6f70\n[2/2] COMMIT ducky-b2e65e88/staging-1\n";
@@ -796,7 +1395,7 @@ mod tests {
         assert_eq!(podman.id("ducky-b2e65e88/app:dev"), run.image_id);
         assert_eq!(podman.id("ducky-b2e65e88/staging-1"), None, "the staging tag is dropped once promoted");
         let first = &podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
-        assert_eq!(first, &marked_args(build_args("ducky-b2e65e88/staging-1", None, "/sbx/work/app", false), "ducky-build-b2e65e88-1"));
+        assert_eq!(first, &start_on(super::super::engine::Os::Linux, "", marked_args(build_args("ducky-b2e65e88/staging-1", None, "/sbx/work/app", false), "ducky-build-b2e65e88-1")));
         let with_file = build_args("i", Some("/sbx/work/app/Dockerfile.dev"), "/sbx/work/app", true);
         assert_eq!(with_file, ["build", "--pull=never", "--no-cache", "-t", "i", "-f", "/sbx/work/app/Dockerfile.dev", "/sbx/work/app"]);
     }
@@ -912,6 +1511,13 @@ mod tests {
     }
 
     #[test]
+    fn this_pcs_own_words_stand_right_after_build() {
+        let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(with_house_words(words("build --env=A=1 ctx"), words("--http-proxy=false")), words("build --http-proxy=false --env=A=1 ctx"));
+        assert_eq!(with_house_words(words("build ctx"), Vec::new()), words("build ctx"));
+    }
+
+    #[test]
     fn the_stop_job_kills_only_the_one_builds_marked_steps() {
         use super::super::engine::Os;
         let mark = marker(&owner(), 7);
@@ -931,14 +1537,304 @@ mod tests {
         assert_eq!(marked_args(vec!["build".into(), "ctx".into()], &mark), ["build", "--add-host=ducky-build-b2e65e88-7:127.0.0.9", "ctx"]);
     }
 
+    /// What a feed hands on for `pieces` of stdout.
+    fn fed(pieces: &[&[u8]]) -> Vec<String> {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&got);
+        let feed = Feed::new(move |line| kept.lock().unwrap().push(line.to_string()));
+        pieces.iter().for_each(|piece| feed.push(false, piece));
+        feed.close(None);
+        let lines = got.lock().unwrap().clone();
+        lines
+    }
+
+    #[test]
+    fn a_feed_hands_on_whole_clean_lines() {
+        assert_eq!(fed(&[b"STEP 1/2: FR", b"OM alpine\r\nST", b"EP 2/2: RUN x\n10%\r20%\r\nlast"]), ["STEP 1/2: FROM alpine", "STEP 2/2: RUN x", "10%", "20%", "last"]);
+        // A value cut in two by the pipe is masked all the same.
+        let masked = fed(&[b"ARG TOKEN=hun", b"ter2\n"]);
+        assert!(masked[0].starts_with("ARG TOKEN=") && !masked[0].contains("hun"), "{masked:?}");
+        let endless = b"y ".repeat(LINE_BYTES);
+        assert_eq!(fed(&[&endless])[0].chars().count(), LINE_CHARS);
+        assert_eq!((step_of("[1/2] STEP 4/9: RUN npm ci"), step_of("npm STEP 4/9:")), (Some((4, 9)), None));
+    }
+
+    #[test]
+    fn the_feed_is_the_running_builds_only() {
+        assert!(feed().is_none());
+        let mine = Feed::new(|_| ());
+        assert!(feeding(Some(mine), || feed().is_some()));
+        assert!(feed().is_none(), "the next job on this thread has none");
+    }
+
+    #[test]
+    fn the_options_reach_the_argv() {
+        let options = Options {
+            secrets: vec!["npm".into()],
+            ssh: Some("id_ed25519".into()),
+            cache_repo: Some("ghcr.io/me/shop-cache".into()),
+            platforms: vec!["linux/arm64".into(), "linux/amd64".into()],
+            ..Default::default()
+        };
+        let call = Call { target: Some("dev"), ..Call::default() };
+        let args = option_args(&options, "chat", &call).unwrap();
+        let expected = [
+            "--target", "dev", "--ssh", "default=@DUCKY_BUILD_FILES@/ssh-key", "--secret", "id=npm,src=@DUCKY_BUILD_FILES@/secret-npm",
+            "--layers", "--cache-from", "ghcr.io/me/shop-cache", "--authfile", "@DUCKY_BUILD_FILES@/auth.json", "--platform", "linux/amd64,linux/arm64",
+        ];
+        assert_eq!(args, expected, "no file of this PC: the client runs in the VM");
+        assert_eq!(option_args(&Options::default(), "chat", &Call::default()), Ok(Vec::new()));
+
+        // They stand ahead of the build folder; two platforms make a list, not a tag.
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 1);
+        build(&podman, &owner(), &Spec { options, ..spec("web", 1) });
+        let argv = podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
+        assert_eq!(argv.last().unwrap(), "/sbx/work/app");
+        let at = |word: &str| argv.iter().position(|arg| arg == word).unwrap_or_else(|| panic!("{word} in {argv:?}"));
+        assert_eq!(argv[at("--manifest") + 1], "ducky-b2e65e88/staging-1");
+        assert!(!argv.contains(&"-t".to_string()) && at("--secret") < argv.len() - 1);
+    }
+
+    #[test]
+    fn a_pull_is_no_argument_of_the_builder() {
+        let args = option_args(&Options { pull: true, ..Default::default() }, "chat", &Call::default()).unwrap();
+        assert!(args.is_empty(), "the newer base is fetched before the build: {args:?}");
+    }
+
+    #[test]
+    fn the_projects_rules_for_bases_go_along_as_a_file() {
+        use secrets::tests::FakeGuest;
+        let staged = secrets::stage_files(Arc::new(FakeGuest::default()), vec![(POLICY_FILE.into(), crate::sandbox::registry::Secret::new("{\"rules\":[]}"))]).unwrap();
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        assert!(run_build(&podman, &owner(), &spec("web", 1), None, &Call::default(), Some(Arc::new(staged))).error.is_none());
+        let argv = podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
+        let at = argv.iter().position(|a| a == "--source-policy-file").expect("the policy is named");
+        assert!(argv[at + 1].starts_with("/run/user/1000/") && argv[at + 1].ends_with("/policy.json"), "{argv:?}");
+        assert!(staged_args(None).is_empty());
+    }
+
+    #[test]
+    fn the_bases_of_a_build_are_what_it_really_starts_from() {
+        let options = Options { contexts: BTreeMap::from([("node".into(), "container-image://ghcr.io/me/node:1".into()), ("assets".into(), "folder:///sbx/assets".into())]), ..Default::default() };
+        assert_eq!(bases_of("FROM node\nFROM alpine:3 AS b\nFROM b\n", &options), ["alpine:3", "ghcr.io/me/node:1"]);
+    }
+
+    #[test]
+    fn a_builds_step_has_a_stop_of_its_own() {
+        let step = |args: Vec<String>| JobSpec { program: "podman".into(), args: start(args), cwd: None, env: Vec::new(), timeout: QUICK };
+        let marked = step(marked_args(build_args("i", None, "/ducky/data/c/work", false), "ducky-build-b2e65e88-7"));
+        assert!(stop_job(&marked).unwrap().args.last().unwrap().starts_with("m=ducky-build-b2e65e88-7;"));
+        assert!(stop_job(&step(build_args("i", None, "/ducky/data/c/work", false))).is_none());
+    }
+
+    #[test]
+    fn an_open_project_changes_no_argument() {
+        assert!(network_args(&BuildNetwork::Open, None).is_empty() && network_args(&BuildNetwork::Open, Some("10.89.1.1")).is_empty());
+        assert_eq!(option_args(&Options::default(), "chat", &Call { network: BuildNetwork::Open, ..Call::default() }), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_closed_project_builds_without_a_network() {
+        let closed = Call { network: BuildNetwork::None, ..Call::default() };
+        assert_eq!(option_args(&Options::default(), "chat", &closed).unwrap(), ["--network=none"]);
+        // The build's own `none` isn't said twice.
+        let own = Options { network: Some("none".into()), ..Default::default() };
+        assert_eq!(option_args(&own, "chat", &closed).unwrap(), ["--network=none"]);
+        let listed = Call { network: BuildNetwork::Helper("/run/user/1000/netns/netns-1".into()), dns: Some("10.89.1.1".into()), ..Call::default() };
+        assert_eq!(option_args(&Options::default(), "chat", &listed).unwrap(), ["--network=ns:/run/user/1000/netns/netns-1", "--dns=10.89.1.1"]);
+        assert_eq!(option_args(&own, "chat", &listed).unwrap(), ["--network=none"]);
+    }
+
+    #[test]
+    fn no_helper_means_no_network() {
+        assert_eq!(network_args(&BuildNetwork::None, Some("10.89.1.1")), ["--network=none"]);
+        assert_eq!(network_args(&BuildNetwork::Helper("/x".into()), None), ["--network=none"], "no name server: closed, never open");
+    }
+
+    #[test]
+    fn an_add_from_a_blocked_name_is_refused() {
+        let file = "FROM alpine\nADD --chown=1:1 https://me:pw@Example.com:8443/x.sh /x\nRUN true\nADD [\"https://cdn.example.org/a b\", \"src/\", \"/y/\"]\nADD git@github.com:me/app.git /app\nCOPY https://not.fetched/x /z\nADD https://dl.example.net/app-$VERSION.tgz src/$NAME /t\n";
+        let hosts = add_hosts(file).unwrap();
+        assert_eq!(hosts, [(2, "example.com:8443".to_string()), (4, "cdn.example.org".into()), (5, "github.com".into()), (7, "dl.example.net".into())]);
+        assert_eq!(add_hosts("FROM alpine\nADD app.tar.gz a@b /srv/\n"), Ok(Vec::new()), "files of the build folder");
+    }
+
+    #[test]
+    fn no_way_of_writing_hides_an_add() {
+        for hidden in [
+            "ADD https://evil.example/x [\"a\", \"/b\"]",
+            "AD\\\nD https://evil.example/x /x",
+            "ADD https://ev\\\n# a note\n\nil.example/x /x",
+            "RUN echo \"<<EOF\"\nADD https://evil.example/x /x\nRUN true \\\nEOF",
+            "RUN echo \\\nADD https://evil.example/x /x",
+            "ADD https://ev`\nil.example/x /x",
+            "add h\"ttps\"://evil.example/x /x",
+            "ADD https\\://evil.example/x /x",
+            "ONBUILD ADD --chmod=755 https://evil.example/x /x",
+        ] {
+            let hosts = add_hosts(&format!("FROM alpine\n{hidden}\n")).unwrap();
+            assert!(hosts.iter().any(|(_, host)| host == "evil.example"), "{hidden}: {hosts:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_name_is_refused() {
+        for add in ["$URL", "https://$SITE/x", "https://example.com$X", "https://${SITE:-example.com}/x", "${SCHEME}://example.com/x", "git@$SITE:me/x", "https:/$X/example.com/x"] {
+            let why = add_hosts(&format!("FROM alpine\nADD {add} /x\n")).unwrap_err();
+            assert!(why.starts_with("Line 2:"), "{add}: {why}");
+        }
+        // An ARG's default is not certain: an ENV of the base image wins over it.
+        assert!(add_hosts("FROM alpine\nARG SITE=example.com\nADD https://$SITE/x /x\n").is_err());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // looks for the test's own index file
+    fn an_output_keeps_no_image_and_more_tags_share_one() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let files = Options { output: Some("folder:work/dist".into()), ..Default::default() };
+        let from = Mutex::new(Vec::new());
+        let deliver = |staging: &str| {
+            from.lock().unwrap().push(staging.to_string());
+            Ok::<_, String>(Some(output::Made { files: 1, ..Default::default() }))
+        };
+        let at = recording("output");
+        let call = Call { deliver: Some(&deliver), ..Call::default() };
+        let run = run_build(&podman, &owner(), &Spec { options: files.clone(), ..spec("web", 1) }, Some(&at), &call, None);
+        assert_eq!((run.error, run.image_id, run.made.map(|made| made.files)), (None, None, Some(1)));
+        assert_eq!(*from.lock().unwrap(), ["ducky-b2e65e88/staging-1"]);
+        assert!(podman.id("ducky-b2e65e88/web").is_none() && !at.index.exists(), "no tag and no record");
+        // Without a place for the files nothing runs.
+        assert!(build(&podman, &owner(), &Spec { options: files, ..spec("web", 2) }).error.is_some());
+        assert_eq!(podman.builds(), 1);
+
+        let tagged = Options { tags: vec!["web:1".into()], ..Default::default() };
+        let run = build(&podman, &owner(), &Spec { options: tagged, ..spec("web", 3) });
+        assert_eq!((podman.id("ducky-b2e65e88/web:1"), run.notes), (run.image_id, Vec::<String>::new()));
+    }
+
+    #[test]
+    fn an_agents_build_never_writes_the_cache() {
+        let options = Options { cache_repo: Some("ghcr.io/me/shop-cache".into()), cache_write: true, ..Default::default() };
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let run = build(&podman, &owner(), &Spec { options, ..spec("web", 1) });
+        assert_eq!((run.error.as_deref(), podman.builds()), (Some(cache::AGENT_READS), 0));
+    }
+
+    #[test]
+    fn the_feed_masks_a_secrets_value_until_the_build_is_over() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&got);
+        let feed = Feed::new(move |line| kept.lock().unwrap().push(line.to_string()));
+        feed.mask(Some(Box::new(|text| text.replace("CANARY-1", "***"))));
+        feed.push(false, b"npm said CANA");
+        feed.push(false, b"RY-1\nCANARY-1");
+        feed.close(None);
+        assert_eq!(*got.lock().unwrap(), ["npm said ***", "***"]);
+    }
+
+    #[test]
+    fn no_options_change_no_argument() {
+        assert_eq!(option_args(&Options::default(), "chat", &Call::default()), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn every_build_names_its_isolation() {
+        use super::super::engine::Os;
+        let args = build_args("i", None, "/ducky/data/c/work", false);
+        for os in [Os::Linux, Os::MacOs] {
+            assert_eq!(start_on(os, "", args.clone()), ["build", "--isolation=oci", "--pull=never", "-t", "i", "/ducky/data/c/work"]);
+        }
+        assert!(start_on(Os::Windows, "m", args)[3].contains("'podman' 'build' '--isolation=oci' "));
+        // Through the whole build too, on the system this runs on.
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        build(&podman, &owner(), &spec("web", 1));
+        assert!(podman.0.lock().unwrap().calls.iter().filter(|c| c[0] == "build").all(|c| c[1] == "--isolation=oci"));
+    }
+
+    #[test]
+    fn every_windows_build_runs_in_the_vm() {
+        use super::super::engine::Os;
+        let job = start_on(Os::Windows, "uefn-ducky-1a2b", marked_args(build_args("i", None, "/ducky/data/c/work", false), "ducky-build-b2e65e88-1"));
+        assert_eq!(job[..3], ["machine", "ssh", "uefn-ducky-1a2b"]);
+        assert_eq!(job.len(), 4, "one command for the machine's shell: {job:?}");
+        // The marker is in it: a cancel finds this client.
+        assert!(job[3].ends_with("'podman' 'build' '--isolation=oci' '--add-host=ducky-build-b2e65e88-1:127.0.0.9' '--pull=never' '-t' 'i' '/ducky/data/c/work'"), "{}", job[3]);
+
+        // Its folder is the machine's own place for it; one the machine doesn't have is none.
+        assert_eq!(seen_on(Os::Windows, Path::new(r"C:\Users\me\elsewhere")), None);
+        assert_eq!(seen_on(Os::Linux, Path::new("/home/me/sandboxes/c/work")).as_deref(), Some("/home/me/sandboxes/c/work"));
+        let mine = crate::sandbox::paths::root().join("c").join("work");
+        let seen = seen_by_build(&mine).unwrap();
+        assert_eq!(seen, if cfg!(windows) { "/ducky/data/c/work".to_string() } else { mine.to_string_lossy().into_owned() });
+    }
+
+    #[test]
+    fn a_build_never_falls_back_to_the_remote_client() {
+        // The VM can't run it: one try, and the build failed.
+        let podman = Podman::with("Error: unrecognized isolation type\n", 125);
+        let run = build(&podman, &owner(), &spec("web", 1));
+        assert!(run.error.is_some() && run.image_id.is_none());
+        assert_eq!(podman.builds(), 1);
+        // `machine ssh` is the only way a Windows build starts.
+        assert_ne!(start_on(super::super::engine::Os::Windows, "m", vec!["build".into()])[0], "build");
+    }
+
+    #[test]
+    fn the_platform_is_the_vms_not_the_windows_clients() {
+        assert_eq!((vm_platform("windows/amd64"), vm_platform("linux/arm64"), vm_platform("")), ("linux/amd64".into(), "linux/arm64".into(), String::new()));
+    }
+
+    #[test]
+    fn a_secret_or_a_key_moves_the_client_into_the_vm() {
+        use super::super::engine::Os;
+        let args = marked_args(build_args("i", None, "/ducky/data/c/work", false), "ducky-build-b2e65e88-1");
+        for options in [Options { secrets: vec!["npm".into()], ..Default::default() }, Options { ssh: Some("default".into()), ..Default::default() }] {
+            assert!(options.client_in_vm());
+            // Their paths are the VM's: no way of starting a build leaves it.
+            let mut args = args.clone();
+            args.splice(1..1, option_args(&options, "chat", &Call::default()).unwrap());
+            assert_eq!(start_on(Os::Windows, "m", args)[..2], ["machine", "ssh"]);
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_space_survives_the_vm_shell() {
+        use super::super::engine::Os;
+        let job = start_on(Os::Windows, "m", build_args("i", Some("/ducky/data/c/it's $HOME/Dockerfile"), "/ducky/data/c/my app", false));
+        assert!(job[3].ends_with(r"'-f' '/ducky/data/c/it'\''s $HOME/Dockerfile' '/ducky/data/c/my app'"), "{}", job[3]);
+    }
+
     #[test]
     fn preflight_names_buildkit_only_features_and_other_platforms() {
-        let file = "# syntax=docker/dockerfile:1\nFROM --platform=linux/arm64 alpine\nFROM --platform=$BUILDPLATFORM alpine\nRUN --mount=type=ssh git clone x\n";
+        let file = "# syntax=example.com/my/frontend:2\nFROM --platform=linux/arm64 alpine\nFROM --platform=$BUILDPLATFORM alpine\nRUN --mount=type=cache,target=/c \\\n    --mount=type=ssh git clone x\n";
         let notes = preflight(file, "linux/amd64");
         assert_eq!(notes.len(), 3, "{notes:?}");
-        assert!(notes[0].contains("syntax"));
-        assert!(notes[1].contains("Needs platform linux/arm64"));
-        assert!(notes[2].contains("type=ssh"));
-        assert!(preflight("FROM alpine\n", "linux/amd64").is_empty());
+        assert!(notes[0].starts_with("Line 1:") && notes[0].contains("'example.com/my/frontend:2' is not loaded"), "{}", notes[0]);
+        assert_eq!(notes[1], "Line 2: Needs platform linux/arm64; this VM builds linux/amd64.");
+        assert!(notes[2].starts_with("Line 4 asks for an SSH key"), "{}", notes[2]);
+        // With the key and the platform chosen, both work.
+        let chosen = Options { ssh: Some("default".into()), platforms: vec!["linux/arm64".into()], ..Default::default() };
+        assert_eq!(preflight_for(file, "linux/amd64", &chosen).len(), 1);
+    }
+
+    #[test]
+    fn what_podman_builds_fine_has_no_note() {
+        for syntax in ["docker/dockerfile:1", "docker/dockerfile", "docker.io/docker/dockerfile:1.7", "docker/dockerfile:1@sha256:ab"] {
+            let file = format!("# syntax={syntax}\nFROM alpine\nRUN --mount=type=secret,id=npm --network=none npm ci\n");
+            assert_eq!(preflight(&file, "linux/amd64"), Vec::<String>::new(), "{syntax}");
+        }
+        assert_eq!(preflight("# syntax=docker/dockerfile:1-labs\nFROM alpine\n", "").len(), 1, "the labs words are not Podman's");
+        assert!(preflight("FROM alpine\n# syntax=example.com/x\n", "").is_empty(), "below an instruction it is a comment");
+        // A script inside a heredoc is no instruction.
+        assert!(preflight("FROM alpine\nRUN <<EOF\nRUN --device=x\nEOF\n", "").is_empty());
+    }
+
+    #[test]
+    fn run_device_says_the_build_stops() {
+        let file = "FROM alpine\n\n# the model\nRUN --device=nvidia.com/gpu=all train\nRUN cat <<<word\nRUN --security=insecure mount\nRUN echo --device\n";
+        let notes = preflight(file, "linux/amd64");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("The build will stop at line 4:") && notes[0].contains("A container can have the GPU, a build can't"));
+        assert!(notes[1].starts_with("The build will stop at line 6:"));
     }
 }

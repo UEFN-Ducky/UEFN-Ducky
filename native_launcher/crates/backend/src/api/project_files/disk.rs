@@ -214,6 +214,12 @@ pub fn forget_rows() {
     *lock(&ROWS) = None;
 }
 
+/// Where chats' sandboxes are: the folder Ducky keeps them in now (on Windows outside its
+/// data folder), and the one inside its data folder, where older ones may still be.
+pub(crate) fn sandbox_folders(data_dir: &Path) -> [PathBuf; 2] {
+    [crate::sandbox::paths::root(), data_dir.join("sandboxes")]
+}
+
 /// The open project, for one call.
 pub struct Project {
     /// The `uefn_project_root` setting as saved.
@@ -225,6 +231,7 @@ pub struct Project {
     show_hidden: bool,
     known: Known,
     data_dir: PathBuf,
+    sandboxes: OnceCell<[PathBuf; 2]>,
     workspace: OnceCell<Vec<Folder>>,
     others: OnceCell<Vec<Folder>>,
 }
@@ -235,7 +242,7 @@ impl Project {
         let setting = root.trim().to_string();
         let root = if setting.is_empty() { Err("No project selected.".to_string()) } else { project_root_path(root) };
         let folder = root.as_ref().is_ok_and(|root| known.kind(&text(root)) == FOLDER);
-        Project { setting, root, folder, show_hidden, known, data_dir, workspace: OnceCell::new(), others: OnceCell::new() }
+        Project { setting, root, folder, show_hidden, known, data_dir, sandboxes: OnceCell::new(), workspace: OnceCell::new(), others: OnceCell::new() }
     }
 
     /// `lanes.project_roots`: the folders a full-path lane may be in. The open project's
@@ -336,10 +343,15 @@ impl Project {
     }
 
     /// `_is_under_any_workspace_folder`: what an `abs:` path may name: a workspace root,
-    /// another project's content, or a chat's sandbox (its file links open, read-only).
+    /// another project's content, or a chat's sandbox (its file links open, read-only, also
+    /// while no project is selected).
     fn under_any_workspace(&self, target: &Path) -> Result<bool, String> {
+        let sandboxes = self.sandboxes.get_or_init(|| sandbox_folders(&self.data_dir));
+        if sandboxes.iter().any(|folder| under(target, folder)) {
+            return Ok(true);
+        }
         let in_workspace = self.workspace()?.iter().any(|folder| under(target, Path::new(&folder.path)));
-        Ok(in_workspace || self.under_other_project(target) || under(target, &self.data_dir.join("sandboxes")))
+        Ok(in_workspace || self.under_other_project(target))
     }
 
     /// `_abs_to_content_rel`: the project-relative form of a full path (plain or `abs:`)
@@ -754,6 +766,35 @@ mod tests {
         assert_eq!(project.list("ws:0").unwrap(), json!({"path": "ws:0", "entries": [{"name": "src", "path": "src", "is_dir": true}]}));
         assert_eq!(open(&temp.0.join("Nope"), &data).list(""), Err(format!("Folder not found: {}", text(&temp.0.join("Nope")))));
         assert_eq!(Project::open(" ", false, Known::default(), data.clone()).stat("a"), Err("No project selected.".into()));
+    }
+
+    /// On Windows sandboxes lie outside Ducky's data folder: a file link into one said "Path
+    /// escapes workspace folders".
+    #[test]
+    fn a_sandbox_file_opens_from_where_sandboxes_are_now_also_without_a_project() {
+        assert_eq!(sandbox_folders(Path::new("data")), [crate::sandbox::paths::root(), Path::new("data").join("sandboxes")]);
+        let temp = Temp::new("sandboxes");
+        temp.file("Repo/a.txt", "a");
+        temp.file("Base/sandboxes/chat1/work/log/times.txt", "12 s");
+        temp.file("Base/keys.txt", "k");
+        let (data, base) = (temp.0.join("data"), temp.0.join("Base"));
+        let link = |rel: &str| format!("abs:{}", posix(&base.join(rel)));
+        let (log, keys, up) = (link("sandboxes/chat1/work/log/times.txt"), link("keys.txt"), link("sandboxes/../keys.txt"));
+        let with = |project: Project| {
+            project.sandboxes.set([base.join("sandboxes"), data.join("sandboxes")]).unwrap();
+            project
+        };
+        let project = with(open(&temp.0.join("Repo"), &data));
+        assert_eq!(project.read(&log).unwrap(), json!({"path": log, "content": "12 s", "kind": "text", "mime": "text/plain"}));
+        assert!(project.locked(&log), "read-only");
+        assert_eq!(project.stat(&log).unwrap()["size"], 4);
+        // Only the sandboxes: nothing beside them, and no way up out of them.
+        assert_eq!(project.read(&keys), Err(format!("Path escapes workspace folders: {}", quoted(&keys))));
+        assert_eq!(project.read(&up), Err(format!("Path escapes workspace folders: {}", quoted(&up))));
+        // A chat without a project still shows its sandbox's files, and nothing else.
+        let none = with(Project::open(" ", false, Known::default(), data.clone()));
+        assert_eq!(none.read(&log).unwrap()["content"], "12 s");
+        assert_eq!(none.read(&keys), Err("No project selected.".into()));
     }
 
     #[test]

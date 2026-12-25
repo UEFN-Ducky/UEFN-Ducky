@@ -450,7 +450,7 @@ fn backend_exe() -> Option<PathBuf> {
 
 /// The prepared data folder's parent (`WALLS_LIVE_DATA`), when one is given.
 fn shared_data() -> Option<PathBuf> {
-    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+    crate::vm_teardown::live_data()
 }
 
 /// The test backend: killed when this drops (its stdin closes first, its normal stop).
@@ -801,7 +801,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         for chat in &self.chats {
             if self.clusters {
-                let _ = chat.call("sandbox_k8s_stop", json!({"force": true}), CALL);
+                let _ = chat.call("sandbox_k8s_stop", json!({"remove": true}), CALL);
             }
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
@@ -1174,12 +1174,16 @@ fn exec(sb: &Sandbox, pod: &str, script: &str) -> String {
 }
 
 /// Starts this chat's cluster and waits for a Ready node.
-fn start_cluster(sb: &Sandbox) -> Duration {
+pub fn start_cluster(sb: &Sandbox) -> Duration {
     let started = Instant::now();
-    let reply = sb.call("sandbox_k8s_start", json!({}), CLUSTER_UP).ok();
-    if let Some(why) = failed_job(&reply.value) {
-        panic!("walls-live: the cluster's start job failed: {why}");
-    }
+    // A long start answers early and goes on by itself: asked again, it says how far it is.
+    let reply = wait_until("the cluster's start to end", CLUSTER_UP, || {
+        let reply = sb.call("sandbox_k8s_start", json!({}), CALL).ok();
+        if let Some(why) = failed_job(&reply.value) {
+            panic!("walls-live: the cluster's start job failed: {why}");
+        }
+        (!matches!(reply.value["state"].as_str(), Some("starting" | "setting_up"))).then_some(reply)
+    });
     wait_until("a Ready node", READY, || nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()).then_some(()));
     let took = started.elapsed();
     eprintln!("walls-live: cluster up in {:.0} s: {}", took.as_secs_f64(), reply.text);
@@ -1857,9 +1861,10 @@ fn cluster_k8s_stop_and_clear() {
     let rel = sb.write("k8s/user.yaml", &pod("walls-user", BUSYBOX, SLEEP, uses, "    volumeMounts:\n    - {name: data, mountPath: /data}\n"));
     apply_and_wait(&sb, &rel, "walls-user");
 
-    let held = sb.call("sandbox_k8s_stop", json!({}), CALL).refused();
+    // A stop keeps everything; only a delete is refused over a claim.
+    let held = sb.call("sandbox_k8s_stop", json!({"remove": true}), CALL).refused();
     assert!(held.text.to_ascii_lowercase().contains("claim") || held.text.to_ascii_lowercase().contains("volume"), "the refusal does not name the claim: {}", held.text);
-    assert!(nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()), "a refused stop took the cluster down");
+    assert!(nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()), "a refused delete took the cluster down");
 
     // An agent never deletes kept data: not the claim, so not the cluster that holds it.
     let kept = sb.k8s("kubectl delete pvc/walls-claim", CALL).refused();
@@ -1886,12 +1891,12 @@ fn cluster_k8s_second_cluster_survives_a_stop() {
     let rel = b.write("k8s/keep.yaml", &pod("walls-keep", BUSYBOX, SLEEP, "", ""));
     apply_and_wait(&b, &rel, "walls-keep");
 
-    a.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    a.call("sandbox_k8s_stop", json!({"remove": true}), CLUSTER_UP).ok();
     assert_ne!(a.k8s("kubectl get nodes -o json", CALL).answer, Answer::Ok, "A's cluster still answers");
     assert!(nodes_ready(&b.k8s("kubectl get nodes -o json", CALL).out()), "stopping A took B's cluster down");
     assert!(pod_ready(&b.k8s("kubectl get pod walls-keep -o json", CALL).out()), "B's pod did not survive A's stop");
 
-    b.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    b.call("sandbox_k8s_stop", json!({"remove": true}), CLUSTER_UP).ok();
     // ponytail: the idle machine's own stop is timed by the guests set (S9.3's idle limit);
     // here only that no cluster row is left running to hold it up.
     assert!(b.rows("").iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "a cluster row still runs");
@@ -2000,7 +2005,7 @@ fn cluster_k8s_a_close_stops_the_machines_and_opening_again_works() {
     let use_both = |sb: &Sandbox| {
         sb.call("sandbox_run", json!({"command": "true", "image": BUSYBOX, "timeout_s": 600}), UP).ok();
         start_cluster(sb);
-        sb.call("sandbox_k8s_stop", json!({"force": true}), UP).ok();
+        sb.call("sandbox_k8s_stop", json!({"remove": true}), UP).ok();
     };
     fx.restart_backend_as(&mut sb, true);
     use_both(&sb);

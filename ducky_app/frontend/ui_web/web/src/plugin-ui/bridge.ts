@@ -10,7 +10,8 @@ import { pluginLlmCompleteAsync } from "./pluginLlmAsync";
 import { BRIDGE_CHANNEL, PANEL_ACTION_PREFIX } from "./constants";
 import { requestOpenSettings } from "../navigation/openSettingsTab";
 import type { SettingsTab } from "../views/SettingsView";
-import { requestOpenPluginUiTab } from "./openPluginUiTab";
+import { isTextEditingContext } from "../navigation/useUndoShortcuts";
+import { isAgentsTab, requestOpenPluginUiTab } from "./openPluginUiTab";
 import { requestPanelItem } from "./panelOpenItem";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { getDirectTransport } from "../remote/directTransport";
@@ -21,6 +22,7 @@ import { alertRefusedWrite, refusedFromResult } from "./scopeAlerts";
 import { pluginUiTabId, type BridgeRequest, type BridgeResponse } from "./types";
 import { closeDock, dockSnapshot, getDock, offsetOf, openDock, sanitizeChoices, sanitizeTheme, setDock, type DockState } from "./pluginChatDockStore";
 import { enqueueComposerDraft } from "../hooks/chatComposerCache";
+import { getZen, setZen } from "../utils/zen";
 
 export type BridgeContext = {
   pluginId: string;
@@ -143,7 +145,7 @@ export function browserLoginWords(prefs: Record<string, unknown>, windowIds: str
   return prefs.keepSession === false ? `${base} lasting` : base;
 }
 
-const BROWSER_PLUGIN_ID = "browser";
+export const BROWSER_PLUGIN_ID = "browser";
 /** What a Browser page may do to its locked logins; setting the lock up, locking and forgetting
  * them stay in Ducky's own settings. */
 const PAGE_LOGIN_ACTIONS = new Set(["state", "unlock", "fresh"]);
@@ -184,6 +186,34 @@ function hostWindowWid(): string {
   } catch {
     return "";
   }
+}
+
+/** This window as panes name it in their `wid`. */
+function thisWindow(): string {
+  return hostWindowWid() || "main";
+}
+
+/** `panel.window`: whether the panel sits in a focus window, and whether that is in zen. */
+export function panelWindow(): { focus: boolean; zen: boolean } {
+  return { focus: document.body.classList.contains("focus-window"), zen: getZen() };
+}
+
+/** The window that last said it shows a pane (`browser_pane_state`, the answer to an open). */
+const paneWindows = new Map<string, string>();
+
+export function noteBrowserPaneWindow(paneId: string, wid: unknown): void {
+  if (typeof wid === "string" && wid) paneWindows.set(paneId, wid);
+}
+
+/** The tab left this page or came back to it: where its panes were says nothing any more. */
+export function forgetBrowserPaneWindows(tabId: string): void {
+  for (const id of [...paneWindows.keys()]) if (ownsBrowserPane(tabId, id)) paneWindows.delete(id);
+}
+
+/** The pane's tab moved to another window: it is that window's to place and hide. */
+function paneWentElsewhere(paneId: string): boolean {
+  const wid = paneWindows.get(paneId);
+  return !!wid && wid !== thisWindow();
 }
 
 function asFiniteNumber(v: unknown): number {
@@ -253,7 +283,23 @@ const BOUNDS_HEARTBEAT_MS = 60_000;
  */
 let browserUiCoverDepth = 0;
 
-/** Hide/show all browser panes under HTML chrome (settings, address suggestions). */
+/** Hide this window's panes, but for those `keep` names. The list holds the panes of every
+ * window: hiding another one's left its page blank, for it never knew. A launcher that doesn't
+ * say whose a pane is (`wid`): only panes this page placed itself. */
+function hideOwnPanes(why: string, keep: (paneId: string) => boolean): void {
+  const api = getApi();
+  if (!api?.browser_pane_list) return;
+  void api.browser_pane_list().then((res) => {
+    for (const p of (res?.panes ?? []) as { pane_id?: string; wid?: string }[]) {
+      const id = p.pane_id;
+      if (!id || keep(id) || !(p.wid ? p.wid === thisWindow() : paneInsets.has(id))) continue;
+      void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false, why);
+    }
+  }).catch(() => undefined);
+}
+
+/** Hide/show this window's browser panes under HTML chrome (settings, address suggestions, a
+ * tab drag). Each one's picture stands in for it. */
 export function setBrowserUiCover(cover: boolean): void {
   browserUiCoverDepth += cover ? 1 : -1;
   if (browserUiCoverDepth < 0) browserUiCoverDepth = 0;
@@ -263,16 +309,7 @@ export function setBrowserUiCover(cover: boolean): void {
     pushBrowserPaneBounds(tabId);
   }
   // Also hide panes that have no inset yet (boot.js settings over any tab).
-  const api = getApi();
-  if (api?.browser_pane_list && browserUiCoverDepth > 0) {
-    void api.browser_pane_list().then((res) => {
-      for (const p of res?.panes ?? []) {
-        const id = p.pane_id;
-        if (!id || paneInsets.has(id)) continue;
-        void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false, "ui_cover");
-      }
-    });
-  }
+  if (browserUiCoverDepth > 0) hideOwnPanes("ui_cover", (id) => browserUiCoverDepth === 0 || paneInsets.has(id));
 }
 
 /**
@@ -290,20 +327,12 @@ export function scrubPluginShellInterference(): void {
   }
   browserUiCoverDepth = 0;
   if (isRemote()) return;
-  const api = getApi();
-  // First bury every native pane so a mis-sized WebView cannot sit on the dock.
-  if (typeof api?.browser_pane_hide_all === "function") {
-    void api.browser_pane_hide_all().catch(() => undefined);
-  } else if (api?.browser_pane_list) {
-    void api.browser_pane_list().then((res) => {
-      for (const p of res?.panes ?? []) {
-        const id = p.pane_id;
-        if (!id) continue;
-        void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false);
-      }
-    });
-  }
-  // Then restore only panes whose iframe is still mounted AND marked visible.
+  // Bury this window's stray native panes so a mis-sized WebView cannot sit on the dock.
+  hideOwnPanes("", (id) => {
+    const entry = paneInsets.get(id);
+    return !!entry?.iframe?.isConnected && entry.inset.visible;
+  });
+  // Re-pin only panes whose iframe is still mounted AND marked visible.
   for (const [tabId, entry] of paneInsets) {
     if (!entry.iframe?.isConnected || !entry.inset.visible) continue;
     lastSentBounds.delete(tabId);
@@ -314,12 +343,14 @@ export function scrubPluginShellInterference(): void {
 declare global {
   interface Window {
     __duckySetBrowserUiCover?: (cover: boolean) => void;
+    __duckyTakeBrowserPictures?: (on: boolean) => void;
     __duckyScrubPluginShell?: () => void;
   }
 }
 
 if (typeof window !== "undefined") {
   window.__duckySetBrowserUiCover = setBrowserUiCover;
+  window.__duckyTakeBrowserPictures = takeBrowserPictures;
   window.__duckyScrubPluginShell = scrubPluginShellInterference;
 }
 
@@ -336,8 +367,29 @@ const COVER_CHECK_MS = 120;
 /** How long the live page may stay up while its snapshot is on the way. */
 const SNAPSHOT_WAIT_MS = 300;
 
-type CoverState = { covered: boolean; checkedAt: number; since: number; shot: "none" | "pending" | "shown" | "failed"; by: string; holes: Hole[] };
+/** `forced`: a cover over everything (`setBrowserUiCover`), not something found over the pane. */
+type CoverState = { covered: boolean; forced: boolean; checkedAt: number; since: number; shot: "none" | "pending" | "shown" | "failed"; by: string; holes: Hole[] };
 const coverStates = new Map<string, CoverState>();
+
+type PaneShot = Promise<{ ok?: boolean; data?: string }>;
+/** Pictures taken at the press on a tab, so a drag that follows has them at once. */
+const earlyShots = new Map<string, PaneShot>();
+let earlyShotsTimer: ReturnType<typeof setTimeout> | undefined;
+/** An older picture would show a page that has gone on since. */
+const EARLY_SHOT_MS = 3000;
+
+/** Take a picture of each page on screen, or (`on` false) drop what was taken. */
+export function takeBrowserPictures(on: boolean): void {
+  clearTimeout(earlyShotsTimer);
+  earlyShots.clear();
+  if (!on || isRemote()) return;
+  for (const [id, entry] of paneInsets) {
+    if (!entry.inset.visible || !entry.iframe.isConnected || !lastSentBounds.get(id)?.shown) continue;
+    const shot = getApi()?.browser_pane_snapshot?.(id);
+    if (shot) earlyShots.set(id, shot.catch(() => ({ ok: false })));
+  }
+  if (earlyShots.size) earlyShotsTimer = setTimeout(() => earlyShots.clear(), EARLY_SHOT_MS);
+}
 
 export function paneCoveredByHtml(
   iframe: HTMLIFrameElement, x: number, y: number, w: number, h: number,
@@ -440,24 +492,28 @@ function postPaneSnapshot(iframe: HTMLIFrameElement, paneId: string, data: strin
 /** False while HTML covers the pane and its snapshot is up (or took too long). */
 function showPaneUncovered(paneId: string, iframe: HTMLIFrameElement, x: number, y: number, w: number, h: number): boolean {
   const now = Date.now();
+  const forced = browserUiCoverDepth > 0;
   let st = coverStates.get(paneId);
   if (!st) {
-    st = { covered: false, checkedAt: 0, since: 0, shot: "none", by: "", holes: [] };
+    st = { covered: false, forced: false, checkedAt: 0, since: 0, shot: "none", by: "", holes: [] };
     coverStates.set(paneId, st);
   }
-  if (now - st.checkedAt >= COVER_CHECK_MS) {
+  if (now - st.checkedAt >= COVER_CHECK_MS || st.forced !== forced) {
     st.checkedAt = now;
-    st.by = paneCoverer(iframe, x, y, w, h);
+    st.forced = forced;
+    st.by = forced ? "" : paneCoverer(iframe, x, y, w, h);
     // Popups over part of the page are cut out of it (holes); only a cover of it all hides it.
     const holes = st.by ? paneHoles(iframe, x, y, w, h) : [];
     st.holes = holes ?? [];
-    const covered = st.by !== "" && holes === null;
+    const covered = forced || (st.by !== "" && holes === null);
     if (covered && !st.covered) {
       st.since = now;
       st.shot = "pending";
       const state = st;
-      void getApi()?.browser_pane_snapshot?.(paneId)
-        .then((res) => {
+      const shot: PaneShot | undefined = earlyShots.get(paneId) ?? getApi()?.browser_pane_snapshot?.(paneId);
+      earlyShots.delete(paneId);
+      void shot
+        ?.then((res) => {
           if (state.covered && res?.ok && res.data) {
             postPaneSnapshot(iframe, paneId, res.data);
             state.shot = "shown";
@@ -478,8 +534,20 @@ function showPaneUncovered(paneId: string, iframe: HTMLIFrameElement, x: number,
   }
   if (!st.covered) return true;
   // No picture to stand in: the live page stays up (over the HTML) rather than a blank pane.
-  if (st.shot === "failed") return true;
+  // Under a tab drag it hides all the same: the live page would swallow the drag.
+  if (st.shot === "failed") return !forced;
   return st.shot === "pending" && now - st.since < SNAPSHOT_WAIT_MS;
+}
+
+/** Instead of a reason to hide, for a page that is shown (the launcher's word). */
+const KEYBOARD_STAYS = "keyboard_stays";
+
+/** A page that comes on screen takes the keyboard, as in any browser: but not out of a field of
+ * Ducky's the person types in, and not because an agent opened it. */
+function keyboardStays(paneId: string, iframe: HTMLIFrameElement): boolean {
+  const at = document.hasFocus() ? document.activeElement : null;
+  if (at === iframe) return false; // the person is in this very panel
+  return isTextEditingContext(at) || isAgentsTab(paneId.split("::")[0]);
 }
 
 /** Re-pin every pane this editor tab owns (its page tabs, or its one pane), each frame. A page
@@ -503,7 +571,7 @@ export function pushOwnBrowserPanes(tabId: string, iframe?: HTMLIFrameElement | 
 /** Re-pin the native pane from the current iframe rect + last reported inset. `box`: the frame
  * already measured this tick. */
 export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement | null, box?: FrameBox): void {
-  if (isRemote()) return;
+  if (isRemote() || paneWentElsewhere(tabId)) return;
   const el = iframe && iframe.isConnected ? iframe : paneInsets.get(tabId)?.iframe;
   if (!el || !el.isConnected) return;
   // If the plugin's first browser.bounds failed, still pin to the full iframe —
@@ -527,10 +595,11 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
   const y = rect.y + top;
   const w = Math.max(iw - left - right, 0);
   const h = Math.max(ih - top - bottom, 0);
-  const visible = browserUiCoverDepth > 0 ? false : insetVisible && showPaneUncovered(tabId, el, x, y, w, h);
+  const visible = insetVisible && showPaneUncovered(tabId, el, x, y, w, h);
+  const last = lastSentBounds.get(tabId);
   // Why a pane on screen stays hidden, for browser_status (Nov 1 2026: an agent-opened
   // localhost page stayed blank on screen with nothing saying why).
-  const why = visible ? ""
+  const why = visible ? (last?.shown ? last.why : keyboardStays(tabId, el) ? KEYBOARD_STAYS : "")
     : browserUiCoverDepth > 0 ? `ui_cover ${browserUiCoverDepth}`
     : !insetVisible ? "panel_hidden"
     : `covered_by ${coverStates.get(tabId)?.by || "?"}`;
@@ -541,7 +610,6 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const nums = [x, y, w, h, vw, vh, visible ? 1 : 0, ...holes.flat()].map((n) => Math.round(Number(n)));
-  const last = lastSentBounds.get(tabId);
   const now = Date.now();
   if (sameBounds(last, nums, why) && now - last!.at < BOUNDS_HEARTBEAT_MS) return;
   lastSentBounds.set(tabId, { nums, why, at: now, shown: visible });
@@ -569,6 +637,7 @@ const tabsOnScreen = new Set<string>();
 /** Tab became active again: bump gen, force visible, clear dedupe. */
 export function beginBrowserPaneMount(tabId: string): void {
   tabsOnScreen.add(tabId);
+  forgetBrowserPaneWindows(tabId);
   paneMountGen.set(tabId, (paneMountGen.get(tabId) ?? 0) + 1);
   const entry = paneInsets.get(tabId);
   if (entry) entry.inset.visible = true;
@@ -576,8 +645,8 @@ export function beginBrowserPaneMount(tabId: string): void {
   // Stuck cover depth from address-bar autocomplete left every pane black.
   browserUiCoverDepth = 0;
   if (isRemote()) return;
-  // Immediately hide the native panes of tabs that are off screen so a stale YouTube layer
-  // cannot sit on top of this tab's toolbar while we wait for the first bounds tick. A tab
+  // Immediately hide this window's native panes of tabs that are off screen so a stale YouTube
+  // layer cannot sit on top of this tab's toolbar while we wait for the first bounds tick. A tab
   // that is on screen keeps its page: every plugin panel runs this when it shows, and until
   // Dec 10 2026 opening a title-bar plugin menu (or a plugin tab in another group) hid the
   // Browser tab's page beside it, which came back only with the once-a-minute re-pin.
@@ -588,22 +657,14 @@ export function beginBrowserPaneMount(tabId: string): void {
     lastSentBounds.delete(id);
   }
   shownBeforeUnmount.delete(tabId);
-  const api = getApi();
-  if (api?.browser_pane_list) {
-    void api.browser_pane_list().then((res) => {
-      for (const p of res?.panes ?? []) {
-        const id = p.pane_id;
-        if (!id || [...tabsOnScreen].some((shown) => ownsBrowserPane(shown, id))) continue;
-        void api.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false, "tab_off_screen");
-      }
-    });
-  }
+  hideOwnPanes("tab_off_screen", (id) => [...tabsOnScreen].some((shown) => ownsBrowserPane(shown, id)));
 }
 
 /** Page tabs (`<tab>::<page tab>`) that were visible when their editor tab was left. */
 const shownBeforeUnmount = new Map<string, string[]>();
 
-/** Unmount (tab switch): hide native pane, but ignore the hide if we remounted. */
+/** Unmount (tab switch): hide native pane, but ignore the hide if we remounted. A pane whose tab
+ * moved to another window is on screen there: nothing is sent for it. */
 export function hideBrowserPaneOnUnmount(tabId: string): void {
   tabsOnScreen.delete(tabId);
   const hideGen = paneMountGen.get(tabId) ?? 0;
@@ -616,6 +677,7 @@ export function hideBrowserPaneOnUnmount(tabId: string): void {
   }
   if (isRemote()) return;
   for (const id of [tabId, ...subs]) {
+    if (paneWentElsewhere(id)) continue;
     void getApi()
       ?.browser_pane_set_bounds?.(id, 0, 0, 0, 0, 0, 0, false, "tab_off_screen")
       ?.finally(() => {
@@ -800,6 +862,14 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     version: ctx.version ?? null,
     filePath: ctx.filePath ?? null,
   }),
+  /** The window the panel sits in: `{focus, zen}`. Changes come as the event `panel.window`. */
+  "window.get": () => panelWindow(),
+  /** Zen mode of the focus window the panel sits in (`on`); answers as `window.get`. */
+  "window.zen": (_ctx, params) => {
+    if (!panelWindow().focus) throw new Error("window.zen: only in a window of its own");
+    setZen(params.on === true);
+    return panelWindow();
+  },
   /** Appearance CSS custom properties (no leading --). Live updates: appearance_theme push. */
   "theme.get": () => ({ vars: getPluginThemeVars() }),
   /** One of this plugin's own files (or the UI kit's) from the desktop, for a page the
@@ -838,6 +908,8 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     const api = getApi();
     if (!api?.browser_pane_open) throw new Error("browser panes unavailable");
     const paneId = browserPaneId(ctx, params);
+    // The page of a tab that just left for another window must not fetch its pane back.
+    if (paneWentElsewhere(paneId)) return { ok: false, error: "shown in another window" };
     // Read too early, someone's "private" would be missed and their logins kept.
     await pluginPrefsReady();
     // `keepLogins` (until Dec 2026) doesn't count: Save wrote false for everyone, chosen or not.
@@ -849,6 +921,7 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     const opened = await api.browser_pane_open(paneId, url, hostWindowWid(), logins);
     // A frame that pinned while the pane was still opening got "pane not open": pin again now.
     lastSentBounds.delete(paneId);
+    noteBrowserPaneWindow(paneId, (opened as { wid?: unknown } | undefined)?.wid);
     setPaneUsed(paneId, true);
     return opened;
   },

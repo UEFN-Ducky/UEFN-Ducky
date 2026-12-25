@@ -251,9 +251,100 @@ pub fn shell_target(
     }
 }
 
-/// `podman exec -it <container> <shell>` (`podman` = its program and first arguments).
-pub fn container_argv(podman: &[String], container: &str, shell: &str) -> Vec<String> {
-    podman.iter().map(String::as_str).chain(["exec", "-it", container, shell]).map(str::to_string).collect()
+/// `podman exec -it [options] <container> <shell>` (`podman` = its program and first arguments).
+/// The options are checked ones ([`ShellOptions::read`]); none of them adds a right.
+pub fn container_argv(podman: &[String], container: &str, shell: &str, options: &ShellOptions) -> Vec<String> {
+    let mut argv = podman.to_vec();
+    argv.extend(["exec", "-it"].map(str::to_string));
+    // `--name=value` in one word: a value is never read as another option.
+    if !options.user.is_empty() {
+        argv.push(format!("--user={}", options.user));
+    }
+    if !options.workdir.is_empty() {
+        argv.push(format!("--workdir={}", options.workdir));
+    }
+    argv.extend(options.env.iter().map(|(name, value)| format!("--env={name}={value}")));
+    argv.extend([container, shell].map(str::to_string));
+    argv
+}
+
+pub const ONLY_IN_A_CONTAINER: &str = "A user, folder or variables can be chosen only for a shell in a container.";
+
+/// What the person chose for one shell, as `docker exec` takes it. The default is the row's
+/// usual shell. No `Debug`: the variables' values must not reach a log.
+#[derive(Clone, Default)]
+pub struct ShellOptions {
+    /// Open one more shell even when the row has one.
+    pub another: bool,
+    pub user: String,
+    pub workdir: String,
+    pub env: Vec<(String, String)>,
+}
+
+impl ShellOptions {
+    /// The tab's `{another, user, workdir, env: {NAME: value}}`, each optional; `null` = none.
+    /// A refusal never repeats a variable's value.
+    pub fn read(options: &Value) -> Result<ShellOptions, String> {
+        let text = |key: &str| options[key].as_str().unwrap_or_default().trim().to_string();
+        let (user, workdir) = (text("user"), text("workdir"));
+        let word = |part: &str| {
+            !part.starts_with('-') && !part.is_empty() && part.len() <= 64 && part.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        };
+        if !user.is_empty() && (user.matches(':').count() > 1 || !user.split(':').all(word)) {
+            return Err("Not a user: give a name or number, or user:group.".into());
+        }
+        if !workdir.is_empty() && (!workdir.starts_with('/') || workdir.chars().any(char::is_control)) {
+            return Err("Not a folder in the container: it starts with /.".into());
+        }
+        let mut env = Vec::new();
+        for (name, value) in options["env"].as_object().into_iter().flatten() {
+            let named = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && name.chars().next().is_some_and(|c| !c.is_ascii_digit());
+            if !named {
+                return Err("Not a variable name: letters, digits and _, not starting with a digit.".into());
+            }
+            match value.as_str() {
+                Some(value) if !value.contains('\0') => env.push((name.clone(), value.to_string())),
+                _ => return Err(format!("The value of {name} is not text.")),
+            }
+        }
+        Ok(ShellOptions { another: options["another"] == true, user, workdir, env })
+    }
+
+    /// Nothing about the shell itself was chosen: any plain shell of the row is the same one.
+    fn plain(&self) -> bool {
+        self.user.is_empty() && self.workdir.is_empty() && self.env.is_empty()
+    }
+}
+
+/// The row a shell belongs to, kept with its session.
+struct Target {
+    chat: String,
+    name: String,
+    service: String,
+    user: String,
+    /// Opened with no options: a plain ask may answer it again.
+    plain: bool,
+    /// A shell from Ducky's image beside the container (`sandbox::debug_shell`).
+    debug: bool,
+    started: f64,
+}
+
+impl Target {
+    fn is(&self, chat: &str, name: &str, service: &str) -> bool {
+        self.chat == chat && self.name == name && self.service == service
+    }
+}
+
+/// `base`, `base 2`, `base 3 (root)`: the first title none of the row's `taken` ones has. Only
+/// the user is named, never a variable. Cut like a session's title, its end kept.
+fn next_title(base: &str, user: &str, taken: &[String]) -> String {
+    let who = if user.is_empty() { String::new() } else { format!(" ({user})") };
+    let titled = |n: usize| {
+        let end: String = if n == 1 { who.clone() } else { format!(" {n}{who}") }.chars().take(40).collect();
+        let start: String = base.chars().take(80 - end.chars().count()).collect();
+        format!("{start}{end}")
+    };
+    (1..).map(titled).find(|title| !taken.contains(title)).unwrap_or_default()
 }
 
 /// Said once when a walled `bash` on Windows starts as PowerShell.
@@ -313,7 +404,7 @@ const DONE_IDLE_CLOSE_S: f64 = 10.0;
 const AGENT_IDLE_CLOSE_S: f64 = 60.0;
 /// A running chat's terminal with nothing running in it closes after this much quiet (600 s
 /// until Dec 24 2026: a working team left dozens of empty shells open).
-const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
+pub(crate) const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
 /// Quiet this long, even a hung-child terminal closes.
 const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
@@ -376,9 +467,9 @@ const STEER_EVERY: Duration = Duration::from_secs(2);
 const SO_FAR_CHARS: usize = 4096;
 /// Right after: an agent that takes user messages mid-turn gets it as one (`steer::hand_over`).
 const STEER_NOTE: &str =
-    "The person sent a message: it is in this result or comes right after it. Read it, then check the command later with ducky_terminal_read_output.";
+    "A message for you came in, from the person or your lead: it is in this result or comes right after it. Read it, then check the command later with ducky_terminal_read_output.";
 const STEER_NOTE_APPROVAL: &str =
-    "The person sent a message: it is in this result or comes right after it. The command runs once its Allow/Deny card is answered; check it later with ducky_terminal_read_output.";
+    "A message for you came in, from the person or your lead: it is in this result or comes right after it. The command runs once its Allow/Deny card is answered; check it later with ducky_terminal_read_output.";
 
 /// Whether the person wrote, asked first after `first`, then every `every`.
 #[derive(Clone)]
@@ -581,9 +672,35 @@ impl Pending {
 
 /// The caller's PATH, part of what makes an idle terminal reusable: a sandbox terminal opened
 /// before a runtime was set up still has the old PATH, so the next run opens a new one.
-// ponytail: PATH only; another variable the caller changes later starts no new terminal.
+// ponytail: outside a sandbox PATH only; in one [`vars_stamp`] counts the others too.
 fn path_of(env: &[(String, String)]) -> String {
     env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map(|(_, value)| value.clone()).unwrap_or_default()
+}
+
+/// The caller's other variables, part of what makes a sandbox's idle terminal reusable: a key or
+/// variable the person saved or took back since counts from the next run.
+fn vars_stamp(env: &[(String, String)]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hash = std::hash::DefaultHasher::new();
+    env.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("PATH")).for_each(|pair| pair.hash(&mut hash));
+    hash.finish()
+}
+
+/// What the person saved for the sandbox `workdir` is in, for their own terminal there: never
+/// over a variable of the caller. Empty outside every sandbox.
+async fn saved_vars(workdir: &Path, caller: &[(String, String)]) -> Vec<(String, String)> {
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    if owner.is_empty() {
+        return Vec::new();
+    }
+    let git = crate::sandbox::git_vars(&owner).await;
+    let caller = caller.to_vec();
+    let added = tokio::task::spawn_blocking(move || {
+        let mut all: Map<String, Value> = caller.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+        crate::sandbox::add_saved(&owner, &mut all, git);
+        all.into_iter().filter(|(name, _)| !caller.iter().any(|(own, _)| own == name)).filter_map(|(name, value)| Some((name, value.as_str()?.to_string()))).collect()
+    });
+    added.await.unwrap_or_default()
 }
 
 /// A sandbox's grants as its walls have them now, part of what makes an idle terminal reusable:
@@ -627,6 +744,8 @@ struct Entry {
     bridge: Option<Arc<Bridge>>,
     /// Kept for the session's life (a container shell's machine hold, S8.16).
     guard: Option<Box<dyn std::any::Any + Send>>,
+    /// The sandbox or container row it was opened for ([`Manager::for_target`]).
+    target: Option<Target>,
 }
 
 struct BusyPush {
@@ -748,6 +867,36 @@ impl Manager {
         if let Some(entry) = locked(&self.sessions).iter_mut().find(|entry| entry.session.id == session_id && entry.chat.is_empty()) {
             entry.run_chat = chat.to_string();
         }
+    }
+
+    /// Say which row an open shell belongs to. `options` = what was chosen for it.
+    pub fn set_target(&self, session_id: &str, chat: &str, name: &str, service: &str, options: &ShellOptions) {
+        if let Some(entry) = locked(&self.sessions).iter_mut().find(|entry| entry.session.id == session_id) {
+            entry.target = Some(Target { chat: chat.into(), name: name.into(), service: service.into(), user: options.user.clone(), plain: options.plain(), debug: false, started: now() });
+        }
+    }
+
+    /// The same for a debug shell beside the container `name`; the row's plain shell is never it.
+    pub fn set_debug_target(&self, session_id: &str, chat: &str, name: &str) {
+        if let Some(entry) = locked(&self.sessions).iter_mut().find(|entry| entry.session.id == session_id) {
+            entry.target = Some(Target { chat: chat.into(), name: name.into(), service: String::new(), user: String::new(), plain: false, debug: true, started: now() });
+        }
+    }
+
+    /// The open shells of one row, oldest first; ended ones are left out. `id` is also given as
+    /// `session_id`, the name every other terminal answer uses.
+    pub fn for_target(&self, chat: &str, name: &str, service: &str) -> Vec<Value> {
+        locked(&self.sessions)
+            .iter()
+            .filter(|entry| entry.session.is_alive())
+            .filter_map(|entry| entry.target.as_ref().filter(|target| target.is(chat, name, service)).map(|target| (&entry.session, target)))
+            .map(|(session, target)| {
+                json!({
+                    "id": session.id, "session_id": session.id, "title": session.title, "started": target.started,
+                    "busy": session.is_busy(), "alive": true, "user": target.user, "debug": target.debug, "ws_url": session.ws_url(),
+                })
+            })
+            .collect()
     }
 
     /// `(open, agent_owned)` across non-hidden sessions: agent-owned means opened by a chat
@@ -881,6 +1030,13 @@ impl Manager {
         })
         .await;
         let Ok((mut shell_norm, mut fallback, workdir, grants)) = picked else { return json!({"ok": false, "error": "could not pick a shell"}) };
+        // An agent's run brings the sandbox's saved variables itself (`sandbox::run_command`).
+        let mut own = env.to_vec();
+        if !from_agent {
+            own.extend(saved_vars(Path::new(&workdir), env).await);
+        }
+        let env: &[(String, String)] = &own;
+        let grants = if grants.is_empty() { grants } else { format!("{grants}|{}", vars_stamp(env)) };
         let reuse_key = (!conv_id.is_empty()).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env), grants));
         if reuse_idle {
             if let Some(idle) = self.idle(reuse_key.as_ref()).await {
@@ -972,7 +1128,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>) });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
@@ -1000,15 +1156,28 @@ impl Manager {
 
     /// `sandbox_shell(conv_id, name="", service="")` (S8.16): the person's own terminal in the
     /// sandbox's `work` (or an app's folder), or a `podman exec` into one of its containers.
-    /// Answers what `terminal_spawn` answers plus `reused`; the same title is answered again.
+    /// Answers what `terminal_spawn` answers plus `reused`; the row's live shell is answered again.
     pub async fn sandbox_shell(&'static self, api: &Arc<Api>, conv_id: &str, name: &str, service: &str) -> Value {
-        let title = shell_title(conv_id, name, service);
-        let shown: String = title.chars().take(80).collect();
-        let live = locked(&self.sessions).iter().find(|e| e.session.title == shown && e.session.is_alive()).map(|e| Arc::clone(&e.session));
-        if let Some(session) = live {
-            Self::emit_open(api, &session, "", false);
-            return self.opened(&session, false, json!({"reused": true}));
+        self.sandbox_shell_with(api, conv_id, name, service, &ShellOptions::default()).await
+    }
+
+    /// [`Self::sandbox_shell`] with what the person chose for this one shell: one more beside
+    /// the open ones, or another user, folder or variables (always a new shell).
+    pub async fn sandbox_shell_with(&'static self, api: &Arc<Api>, conv_id: &str, name: &str, service: &str, options: &ShellOptions) -> Value {
+        // The row's live shells, and whether each was opened with no options.
+        let live: Vec<(Arc<Session>, bool)> = locked(&self.sessions)
+            .iter()
+            .filter(|e| e.session.is_alive())
+            .filter_map(|e| e.target.as_ref().filter(|t| t.is(conv_id, name, service)).map(|t| (Arc::clone(&e.session), t.plain)))
+            .collect();
+        if !options.another && options.plain() {
+            if let Some((session, _)) = live.iter().find(|(_, plain)| *plain) {
+                Self::emit_open(api, session, "", false);
+                return self.opened(session, false, json!({"reused": true}));
+            }
         }
+        let taken: Vec<String> = live.iter().map(|(session, _)| session.title.clone()).collect();
+        let title = next_title(&shell_title(conv_id, name, service), &options.user, &taken);
         let (cid, wanted, svc) = (conv_id.to_string(), name.to_string(), service.to_string());
         let link = CONTAINERS.get().copied();
         let target = tokio::task::spawn_blocking(move || {
@@ -1021,17 +1190,25 @@ impl Manager {
         .unwrap_or_else(|error| Err(error.to_string()));
         let opened = match target {
             Err(why) => return json!({"ok": false, "error": why}),
+            Ok(ShellTarget::Folder(_)) if !options.plain() => return json!({"ok": false, "error": ONLY_IN_A_CONTAINER}),
             Ok(ShellTarget::Folder(cwd)) => self.spawn(api, "", &cwd, &title, true, "", false, false, false, &[]).await,
             Ok(ShellTarget::Container(container)) => {
                 let Some(link) = link else { return json!({"ok": false, "error": NO_VM}) };
+                // A frozen container starts no shell: the engine's own error says less.
+                if let Some(paused) = crate::sandbox::container_life::refuse_paused_now(&container) {
+                    return paused;
+                }
+                let chosen = options.clone();
                 let probe = tokio::task::spawn_blocking(move || {
                     let (podman, env) = (link.podman)()?;
                     let shell = (link.shell_of)(&container)?.ok_or_else(|| NO_SHELL.to_string())?;
-                    Ok::<_, String>((container_argv(&podman, &container, shell), env))
+                    Ok::<_, String>((container_argv(&podman, &container, shell, &chosen), env))
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
                 match probe {
+                    // `reason`: the tab offers a debug shell for it.
+                    Err(why) if why == NO_SHELL => return json!({"ok": false, "error": why, "reason": "no_shell"}),
                     Err(why) => return json!({"ok": false, "error": why}),
                     // Ducky's tools folder, never a sandbox folder: S3.3 would wall podman off its pipe.
                     Ok((argv, env)) => self.spawn_argv(api, &argv, &crate::sandbox::paths::tools_root().to_string_lossy(), &title, &env, (link.hold)()).await,
@@ -1040,6 +1217,7 @@ impl Manager {
         };
         let mut opened = opened;
         if opened["ok"] == true {
+            self.set_target(opened["session_id"].as_str().unwrap_or_default(), conv_id, name, service, options);
             opened["reused"] = json!(false);
         }
         opened
@@ -1082,7 +1260,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id); // the lock is let go before the await
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge, guard });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge, guard, target: None });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
@@ -1982,14 +2160,15 @@ mod tests {
     #[test]
     fn a_container_shell_is_a_podman_exec_with_a_tty() {
         use super::{container_argv, shell_target, ShellTarget, START_IT_FIRST};
+        let none = super::ShellOptions::default();
         assert_eq!(shell_target("chat-1", "shop", "api", &rows(), None, "/w"), Ok(ShellTarget::Container("shop-api-1".into())));
         assert_eq!(shell_target("chat-1", "cache", "", &rows(), None, "/w"), Ok(ShellTarget::Container("ducky-redis".into())));
         assert_eq!(shell_target("chat-1", "shop", "db", &rows(), None, "/w").unwrap_err(), START_IT_FIRST);
-        assert_eq!(container_argv(&words(&["podman"]), "shop-api-1", "bash"), words(&["podman", "exec", "-it", "shop-api-1", "bash"]));
-        assert_eq!(container_argv(&words(&["/opt/podman"]), "ducky-redis", "sh")[4], "sh");
+        assert_eq!(container_argv(&words(&["podman"]), "shop-api-1", "bash", &none), words(&["podman", "exec", "-it", "shop-api-1", "bash"]));
+        assert_eq!(container_argv(&words(&["/opt/podman"]), "ducky-redis", "sh", &none)[4], "sh");
         // macOS: Podman runs inside the VM, through limactl.
         let mac = words(&["limactl", "shell", "ducky-1", "podman"]);
-        assert_eq!(container_argv(&mac, "web", "sh"), words(&["limactl", "shell", "ducky-1", "podman", "exec", "-it", "web", "sh"]));
+        assert_eq!(container_argv(&mac, "web", "sh", &none), words(&["limactl", "shell", "ducky-1", "podman", "exec", "-it", "web", "sh"]));
     }
 
     #[test]
@@ -1998,6 +2177,117 @@ mod tests {
         assert_eq!(shell_target("chat-1", "theirs", "", &rows(), None, "/w").unwrap_err(), OTHER_CHAT);
         // The caller's text never names a container directly.
         assert!(shell_target("chat-1", "their-box", "", &rows(), None, "/w").is_err());
+    }
+
+    fn options(value: serde_json::Value) -> Result<super::ShellOptions, String> {
+        super::ShellOptions::read(&value)
+    }
+
+    /// A shell that waits for input (`stays`) or ends at once, opened for a row.
+    async fn row_shell(mgr: &'static super::Manager, api: &std::sync::Arc<crate::api::Api>, chat: &str, name: &str, stays: bool) -> String {
+        let argv = match (cfg!(windows), stays) {
+            (true, true) => words(&["cmd"]),
+            (true, false) => words(&["cmd", "/c", "exit"]),
+            (false, true) => words(&["sh"]),
+            (false, false) => words(&["sh", "-c", "exit 0"]),
+        };
+        let opened = mgr.spawn_argv(api, &argv, &std::env::temp_dir().to_string_lossy(), &super::shell_title(chat, name, ""), &[], None).await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let id = opened["session_id"].as_str().unwrap().to_string();
+        mgr.set_target(&id, chat, name, "", &super::ShellOptions::default());
+        id
+    }
+
+    #[tokio::test]
+    async fn a_rows_shells_are_its_own() {
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let web = [row_shell(mgr, &api, "chat-1", "web", true).await, row_shell(mgr, &api, "chat-1", "web", true).await];
+        let db = row_shell(mgr, &api, "chat-1", "db", true).await;
+        row_shell(mgr, &api, "chat-2", "web", true).await;
+        let ids = |name: &str| mgr.for_target("chat-1", name, "").iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids("web"), web);
+        assert_eq!(ids("db"), [db]);
+        assert!(mgr.for_target("chat-1", "web", "api").is_empty(), "another service");
+        let first = &mgr.for_target("chat-1", "web", "")[0];
+        assert_eq!((first["title"].as_str(), first["busy"].as_bool()), (Some("sandbox:chat-1:web"), Some(false)));
+        assert!(first["started"].as_f64().unwrap() > 0.0);
+        assert_eq!(first["debug"], false);
+        mgr.set_debug_target(&web[1], "chat-1", "web");
+        assert_eq!(mgr.for_target("chat-1", "web", "")[1]["debug"], true, "listed with its row, marked");
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_ended_shell_is_not_listed() {
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let ended = row_shell(mgr, &api, "chat-1", "web", false).await;
+        let open = row_shell(mgr, &api, "chat-1", "web", true).await;
+        for _ in 0..100 {
+            if !mgr.get(&ended).unwrap().is_alive() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let listed = mgr.for_target("chat-1", "web", "");
+        assert_eq!(listed.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [open.as_str()]);
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shell_as_another_user_has_no_added_rights() {
+        use serde_json::json;
+        let chosen = options(json!({"user": "root", "workdir": "/srv/my app", "env": {"MODE": "--privileged"}})).unwrap_or_else(|why| panic!("{why}"));
+        let argv = super::container_argv(&words(&["podman"]), "web", "sh", &chosen);
+        assert_eq!(argv, words(&["podman", "exec", "-it", "--user=root", "--workdir=/srv/my app", "--env=MODE=--privileged", "web", "sh"]));
+        // Nothing the person types becomes an option of its own.
+        for bad in [json!({"user": "--privileged"}), json!({"user": "root --privileged"}), json!({"user": "a:b:c"}), json!({"user": "root:"}), json!({"workdir": "--privileged"}), json!({"workdir": "srv"}), json!({"env": {"--privileged": ""}}), json!({"env": {"1A": ""}})] {
+            assert!(options(bad.clone()).is_err(), "{bad}");
+        }
+        // A refusal doesn't repeat the value; the title names the user only.
+        assert!(!options(json!({"env": {"KEY": "s3cret\u{0}"}})).err().unwrap().contains("s3cret"));
+        assert_eq!(super::next_title("sandbox:chat-1:web", "root", &["sandbox:chat-1:web".into()]), "sandbox:chat-1:web (root)");
+    }
+
+    #[test]
+    fn no_options_change_no_argument() {
+        use serde_json::json;
+        for none in [json!(null), json!({}), json!({"another": true}), json!({"user": " ", "workdir": "", "env": {}})] {
+            let none = options(none).unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(super::container_argv(&words(&["podman"]), "web", "bash", &none), words(&["podman", "exec", "-it", "web", "bash"]));
+        }
+        assert_eq!(super::next_title("sandbox:chat-1:web", "", &[]), "sandbox:chat-1:web");
+        // A long name keeps the number, so two shells never share a title.
+        let long = "x".repeat(100);
+        let first = super::next_title(&long, "", &[]);
+        let second = super::next_title(&long, "", std::slice::from_ref(&first));
+        assert!(first.len() == 80 && second.len() == 80 && second.ends_with(" 2"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn one_more_shell_opens_beside_the_first() {
+        use serde_json::json;
+        let sbx = SandboxWork::new();
+        let conv = crate::sandbox::paths::owner_of(&sbx.1);
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        super::connect_walls_off();
+        let first = mgr.sandbox_shell(&api, &conv, "", "").await;
+        assert_eq!(first["ok"], true, "{first}");
+        let another = options(json!({"another": true})).unwrap_or_else(|why| panic!("{why}"));
+        let second = mgr.sandbox_shell_with(&api, &conv, "", "", &another).await;
+        assert_eq!((second["ok"].as_bool(), second["reused"].as_bool()), (Some(true), Some(false)), "{second}");
+        assert_ne!(second["session_id"], first["session_id"]);
+        assert_eq!(second["title"], format!("sandbox:{conv}: 2"));
+        assert_eq!(mgr.for_target(&conv, "", "").len(), 2);
+        // The sandbox's own shell runs behind the walls as the person: no other user there.
+        let root = options(json!({"user": "root"})).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(mgr.sandbox_shell_with(&api, &conv, "", "", &root).await["error"], super::ONLY_IN_A_CONTAINER);
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2206,6 +2496,15 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_opened_before_a_key_was_saved_is_not_reused() {
+        use crate::terminals::manager::vars_stamp;
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect::<Vec<_>>();
+        let before = vars_stamp(&env(&[("HOME", "h"), ("PATH", "a")]));
+        assert_eq!(before, vars_stamp(&env(&[("HOME", "h"), ("PATH", "b")])), "PATH has its own place in the key");
+        assert_ne!(before, vars_stamp(&env(&[("HOME", "h"), ("PATH", "a"), ("API_KEY", "x")])));
+    }
+
+    #[test]
     fn a_terminal_opened_before_a_worktree_is_not_reused() {
         use crate::terminals::manager::{grants_of, grants_stamp};
         let dirs = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -2301,7 +2600,7 @@ mod tests {
         let mgr = super::Manager::default();
         let (argv, label) = if cfg!(windows) { (super::shells::resolve_shell("powershell", true).expect("PowerShell"), "powershell") } else { (words(&["sh"]), "bash") };
         let session = super::Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
-        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-a".into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None });
+        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-a".into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
         assert_eq!(mgr.running_note("chat-a").await, "", "nothing runs");
         let command = if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" };
         assert_eq!(session.run_command(command, true, 60.0).await["ok"], true);
@@ -2339,7 +2638,7 @@ mod tests {
         let mut sessions = Vec::new();
         for chat in ["chat-1", "", ""] {
             let session = super::Session::spawn(&argv, "probe", &cwd, chat, false, false, &[]).unwrap();
-            super::locked(&manager.sessions).push(super::Entry { session: session.clone(), chat: chat.into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None });
+            super::locked(&manager.sessions).push(super::Entry { session: session.clone(), chat: chat.into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
             sessions.push(session);
         }
         manager.set_run_chat(&sessions[2].id, "chat-2");

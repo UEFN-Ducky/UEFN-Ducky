@@ -1,17 +1,23 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfirmModalProvider } from "../../contexts/ConfirmModalContext";
 import type { SandboxRefusal } from "../../types/panel";
+import type { InsightReply } from "./BuildInsight";
 import BuildsPage, {
   BUILDS_PANEL_METHODS,
   MAX_LOG_LINES,
   SELECTED_KEY,
+  advancedSummary,
+  buildRequest,
   formatElapsed,
   lastGoodImage,
   validateBuild,
   type BuildRecord,
   type BuildRequest,
   type BuildsApi,
+  type BuildsPageProps,
+  type SshKeyFieldApi,
 } from "./BuildsPage";
 
 afterEach(cleanup);
@@ -80,8 +86,12 @@ function memStorage(init: Record<string, string> = {}) {
 const settle = () => act(async () => {});
 const now = () => T0 + 1000;
 
-async function mount(api: BuildsApi, storage = memStorage(), extra: { onOpenImage?: (s: string) => void } = {}) {
-  const r = render(<BuildsPage api={api} storage={storage} now={now} {...extra} />);
+async function mount(api: BuildsApi, storage = memStorage(), extra: Partial<BuildsPageProps> = {}) {
+  const r = render(
+    <ConfirmModalProvider>
+      <BuildsPage api={api} storage={storage} now={now} {...extra} />
+    </ConfirmModalProvider>,
+  );
   await settle();
   return r;
 }
@@ -110,6 +120,27 @@ describe("helpers", () => {
 
   it("names its panel methods", () => {
     expect(Object.keys(BUILDS_PANEL_METHODS)).toEqual(["sandbox_build_history", "sandbox_build_start", "sandbox_build_cancel", "sandbox_build_watch"]);
+  });
+});
+
+describe("a build another page asks for again", () => {
+  it("opens its form filled in, once", async () => {
+    const taken = vi.fn();
+    const api = fakeApi([build(), failed]);
+    await mount(api, memStorage(), { retryJob: "job-2", onRetryTaken: taken });
+    const form = screen.getByRole("form", { name: "Retry build" });
+    expect((within(form).getByLabelText("Tag") as HTMLInputElement).value).toBe("app:dev");
+    expect(taken).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(form).getByRole("button", { name: "Rebuild" }));
+    await settle();
+    expect(api.start).toHaveBeenCalledWith(expect.objectContaining({ retry_of: "job-2" }), expect.anything());
+    expect(screen.queryByRole("form")).toBeNull();
+  });
+
+  it("says so when the history no longer has it", async () => {
+    await mount(fakeApi([build()]), memStorage(), { retryJob: "gone" });
+    expect(screen.queryByRole("form")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("no longer in the history");
   });
 });
 
@@ -180,6 +211,139 @@ describe("log", () => {
     expect(screen.getByTestId("log-truncated")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Search log"), { target: { value: "line 519" } });
     expect(pre.children).toHaveLength(1);
+  });
+});
+
+describe("advanced", () => {
+  const sshApi = (over: Partial<SshKeyFieldApi> = {}) => ({
+    list: vi.fn<SshKeyFieldApi["list"]>(async () => ({ ok: true, keys: [] })),
+    pick: vi.fn<SshKeyFieldApi["pick"]>(async () => "C:/keys/id_ed25519"),
+    add: vi.fn<SshKeyFieldApi["add"]>(async () => ({ ok: true, keys: ["id_ed25519"], name: "id_ed25519" })),
+    ...over,
+  });
+  const allFields = () => ({
+    ssh: sshApi(),
+    secrets: { list: vi.fn(async () => ({ ok: true as const, generation: 1, secrets: ["npm"] })), add: vi.fn(), remove: vi.fn() },
+    cache: { list: vi.fn(async () => ({ ok: true as const, write: [] })), allow: vi.fn(), takeBack: vi.fn() },
+    platforms: {},
+  });
+  const open = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await settle();
+  };
+
+  it("is closed at first, and not there without its calls", async () => {
+    await mount(fakeApi([]), memStorage(), { fields: allFields() });
+    fireEvent.click(screen.getByText("New build"));
+    expect(screen.getByRole("button", { name: "Advanced" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("group", { name: "SSH key" })).toBeNull();
+    await open();
+    for (const name of ["SSH key", "Secrets", "Shared build cache", "Platforms"]) expect(screen.getByRole("group", { name }), name).toBeTruthy();
+    cleanup();
+    await mount(fakeApi([]));
+    fireEvent.click(screen.getByText("New build"));
+    expect(screen.queryByRole("button", { name: "Advanced" })).toBeNull();
+  });
+
+  it("saves the picked key's path and sends its name with the build", async () => {
+    const api = fakeApi([]);
+    const ssh = sshApi();
+    await mount(api, memStorage(), { fields: { ssh } });
+    fireEvent.click(screen.getByText("New build"));
+    fireEvent.change(screen.getByLabelText(/^Tag/), { target: { value: "app:dev" } });
+    await open();
+    fireEvent.click(screen.getByText("Pick a key file"));
+    await settle();
+    expect(ssh.add).toHaveBeenCalledWith("C:/keys/id_ed25519");
+    expect(screen.getByTestId("ssh-summary").textContent).toContain("SSH key: id_ed25519 · this build only");
+    fireEvent.click(screen.getByText("Start build"));
+    await settle();
+    const sent = vi.mocked(api.start).mock.calls[0][0];
+    expect(sent.ssh).toBe("id_ed25519");
+    expect(JSON.stringify(sent)).not.toContain("C:/keys");
+  });
+
+  it("says why a key can't be used and keeps none", async () => {
+    const ssh = sshApi({ add: vi.fn<SshKeyFieldApi["add"]>(async () => ({ ok: false, code: "invalid", error: "A key with a passphrase can't be used by the builder." })) });
+    await mount(fakeApi([]), memStorage(), { fields: { ssh } });
+    fireEvent.click(screen.getByText("New build"));
+    await open();
+    fireEvent.click(screen.getByText("Pick a key file"));
+    await settle();
+    expect(screen.getByRole("alert").textContent).toContain("passphrase");
+    expect(screen.queryByTestId("ssh-summary")).toBeNull();
+  });
+
+  it("a retry sends the names again without a value", async () => {
+    const chosen = { ...REQ, secrets: ["npm"], ssh: "id_ed25519", cache_repo: "ghcr.io/me/shop-cache", platforms: ["linux/amd64", "linux/arm64"] };
+    const api = fakeApi([{ ...failed, request: chosen }]);
+    await mount(api, memStorage(), { fields: allFields() });
+    fireEvent.click(screen.getByText("app:dev"));
+    fireEvent.click(screen.getByText("Retry"));
+    expect(screen.getByTestId("advanced-summary").textContent).toContain("secrets: npm");
+    fireEvent.click(screen.getByText("Rebuild"));
+    await settle();
+    expect(vi.mocked(api.start).mock.calls[0][0]).toEqual({ ...chosen, retry_of: "job-2" });
+  });
+
+  it("leaves unset fields out and opens at a wrong cache repository", async () => {
+    expect(buildRequest({ ...REQ, secrets: [], ssh: "", cache_repo: "", cache_write: false, platforms: [] })).toEqual(REQ);
+    expect(advancedSummary(REQ)).toBe("");
+    const api = fakeApi([{ ...failed, request: { ...REQ, cache_repo: "ghcr.io/me/shop:v1" } }]);
+    await mount(api, memStorage(), { fields: allFields() });
+    fireEvent.click(screen.getByText("app:dev"));
+    fireEvent.click(screen.getByText("Retry"));
+    fireEvent.click(screen.getByText("Rebuild"));
+    await settle();
+    expect(api.start).not.toHaveBeenCalled();
+    expect(screen.getByText(/Leave out the tag/)).toBeTruthy();
+  });
+});
+
+describe("check and insight", () => {
+  it("shows the Dockerfile's notes under its field", async () => {
+    const check = vi.fn(async () => ({ ok: true as const, notes: [{ line: 1, text: "line 1: alpine means its newest version." }], stops_note: null }));
+    await mount(fakeApi([]), memStorage(), { check });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByText("New build"));
+      expect(check).not.toHaveBeenCalled();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(500)));
+      expect(check).toHaveBeenCalledWith({ context: ".", dockerfile: "Dockerfile", target: "" });
+      expect(screen.getByLabelText(/^Dockerfile/).closest("label")!.textContent).toContain("alpine means its newest version");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a row opens its insight, and the plain log is one click away", async () => {
+    const reply: InsightReply = {
+      insight: {
+        build: 1, tag: "app:dev", result: "succeeded", seconds: 65, timed: true, parallel: false, steps: [], all_cached: false,
+        miss: { step: 0, files: [], again: 1, seconds: 60, text: "COPY . . missed the cache: README.md changed." },
+        compare: null, bases: [], downloads: [], dockerfile: null, log: [], log_truncated: false,
+      },
+      note_text: null,
+      recent: [],
+    };
+    const insight = { insight: vi.fn(async () => ({ ok: true as const, ...reply })) };
+    await mount(fakeApi([build()]), memStorage(), { insight });
+    fireEvent.click(screen.getByText("app:dev"));
+    await settle();
+    expect(insight.insight).toHaveBeenCalledWith("job-1", expect.anything());
+    expect(screen.getByTestId("why").textContent).toContain("README.md changed");
+    expect(screen.queryByLabelText("Search log")).toBeNull();
+    fireEvent.click(screen.getByText("Stages and log search"));
+    expect(screen.getByLabelText("Search log")).toBeTruthy();
+    expect(screen.queryByTestId("why")).toBeNull();
+  });
+
+  it("an interrupted build is over: it can be retried and is not watched", async () => {
+    const watch = vi.fn(() => new Promise<void>(() => {}));
+    await mount(fakeApi([build({ status: "interrupted", image: null })], { watch }));
+    fireEvent.click(screen.getByText("app:dev"));
+    expect(screen.getByText("Retry")).toBeTruthy();
+    expect(watch).not.toHaveBeenCalled();
   });
 });
 

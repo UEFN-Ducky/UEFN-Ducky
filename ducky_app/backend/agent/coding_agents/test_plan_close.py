@@ -48,4 +48,4 @@ def test_a_subplan_with_one_completed_and_one_xd_step_completes_itself(root) -> 
     plan = plans.update_node("lead", "s2", status="cancelled", body_markdown="Cancelled: not needed", project_root=root)
     assert _find(plan, "s")["status"] == "completed"
     progress = plans.todo_progress(plan)
-    assert (progress["completed"], progress["total"], progress["cancelled"]) == (2, 3, 1)  # s, s1 of s, s1, o
+    assert (progress["completed"], progress["total"], progress["cancelled"]) == (1, 2, 1)  # s1 of s1, o; the title s is no step

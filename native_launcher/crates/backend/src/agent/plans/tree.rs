@@ -410,16 +410,21 @@ pub fn roll_status(plan: &mut Doc) {
     }
 }
 
-/// `todo_progress`: counts over every node, sections too; cancelled ones are not in the total.
+/// The real steps under `nodes`, in tree order: a node with children is a title, not a step.
+pub fn steps(nodes: &[Value]) -> Vec<&Value> {
+    flatten(nodes).into_iter().filter(|n| n.is_object() && is_leaf(n)).collect()
+}
+
+/// `todo_progress`: [`count_steps`] of a plan; an old plan without a tree counts its todos.
 pub fn progress(plan: &Value) -> Value {
-    let flat = flatten(nodes_of(plan));
-    let legacy: Vec<Value>;
-    let statuses: Vec<String> = if flat.is_empty() && truthy(plan) {
-        legacy = plan["todos"].as_array().into_iter().flatten().filter(|t| t.is_object()).cloned().collect();
-        legacy.iter().map(|t| pystr(&t["status"])).collect()
-    } else {
-        flat.iter().map(|n| pystr(&n["status"])).collect()
-    };
+    let nodes = nodes_of(plan);
+    count_steps(if nodes.is_empty() { plan["todos"].as_array().map(Vec::as_slice).unwrap_or_default() } else { nodes })
+}
+
+/// The one count of a plan's steps: titles count nowhere, and a cancelled step is neither
+/// done nor in the total.
+pub fn count_steps(nodes: &[Value]) -> Value {
+    let statuses: Vec<String> = steps(nodes).into_iter().map(|n| pystr(&n["status"])).collect();
     let count = |wanted: &str| statuses.iter().filter(|st| st.as_str() == wanted).count();
     json!({
         "total": statuses.iter().filter(|st| st.as_str() != "cancelled").count(),
@@ -535,7 +540,7 @@ mod tests {
         ]});
         let labels: Vec<String> = outline_numbers(nodes_of(&plan)).into_iter().map(|(n, _)| n).collect();
         assert_eq!(labels, ["1", "1.1", "2", "3", "3.1"]);
-        assert_eq!(progress(&plan), json!({"total": 5, "completed": 2, "cancelled": 0, "in_progress": 1, "pending": 2}));
+        assert_eq!(progress(&plan), json!({"total": 3, "completed": 1, "cancelled": 0, "in_progress": 0, "pending": 2}), "titles count nowhere");
         assert_eq!(next_open_leaf(&plan).map(|(n, node)| (n, id(node))), Some(("2".to_string(), "2".to_string())));
         assert_eq!(waiting_on(&plan, &plan["nodes"][1]), [json!({"id": "3", "content": "c", "status": "in_progress", "assignee": "m"})]);
         let path = index_path(nodes_of(&plan), "3a").unwrap();
@@ -543,5 +548,19 @@ mod tests {
         assert_eq!(path_to(nodes_of(&plan), "3a").iter().map(|n| id(n)).collect::<Vec<_>>(), ["3", "3a"]);
         assert_eq!(owners_of(nodes_of(&plan), "3a"), ["m"]);
         assert_eq!(progress(&json!({"todos": [{"status": "completed"}, {"status": "cancelled"}]}))["total"], 1);
+    }
+
+    #[test]
+    fn only_real_steps_count() {
+        // The same plan is counted in test_plan_progress.py and planOutlineNav.test.ts.
+        let plan = json!({"nodes": [
+            {"id": "t1", "status": "completed", "children": [{"id": "a", "status": "completed", "children": []}, {"id": "b", "status": "cancelled", "children": []}]},
+            {"id": "t2", "status": "in_progress", "children": [{"id": "c", "status": "completed"}, {"id": "d", "status": "in_progress"}, {"id": "e", "status": "pending"}]},
+        ]});
+        assert_eq!(progress(&plan), json!({"total": 4, "completed": 2, "cancelled": 1, "in_progress": 1, "pending": 1}));
+        // One step alone answers 1 of 1.
+        let one = progress(&json!({"nodes": [plan["nodes"][0]["children"][0]]}));
+        assert_eq!((one["completed"].clone(), one["total"].clone()), (json!(1), json!(1)));
+        assert_eq!(progress(&Value::Null), json!({"total": 0, "completed": 0, "cancelled": 0, "in_progress": 0, "pending": 0}));
     }
 }

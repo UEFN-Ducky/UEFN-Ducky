@@ -40,6 +40,7 @@ pub const ASK_READ_TOOLS: &[&str] = &[
     "workspace_find", "workspace_file_outline", "view_image", "workspace_list_verse_errors", "workspace_editor_get_state",
     "web_search", "web_fetch", "web_video", "web_github", "sandbox_open", "sandbox_look", "sandbox_output", "sandbox_stack_logs",
     "sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats",
+    "sandbox_image_search", "sandbox_image_report", "sandbox_revisions", "sandbox_connections",
     "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find", "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template",
     "ducky_list_plan_templates", "code_list_errors", "ducky_get_errors", "ducky_read_tool_spill", "ducky_get_status",
     "ducky_get_local_project", "ducky_list_projects", "ducky_list_chats", "ducky_list_archive", "ducky_read_chat",
@@ -88,6 +89,8 @@ static LAST_FAILED: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock:
 /// the plan's tick line): the steps after a call see its name, the answer's last step only
 /// the chat.
 static NOTES: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Mutex::default);
+/// conv_id -> when its last tool lookup came back empty, until a call started after it works.
+static MISSED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
 
 fn field(identity: &Value, key: &str) -> String {
     identity[key].as_str().unwrap_or_default().trim().to_string()
@@ -460,6 +463,11 @@ async fn finish(api: &Api, name: &str, arguments: &Value, identity: &Value, resu
     if !is_helper(identity) {
         // Both leave words for the chat's agent, which made neither this call nor this mistake.
         note_streak(&scope.0, name, result, props["ok"] == true);
+        let missed = missed_lookup(name, result);
+        // Ask and Plan mode have no work to go on with.
+        if !missed || calling_mode(api, identity).await.is_ok_and(|mode| mode == "agent") {
+            note_missed(&scope.0, missed, props["ok"] == true, seconds);
+        }
         note_tick(api, identity, &scope.0, name, props["ok"] == true).await;
     }
     if let Some(program) = Some(scope.1).filter(|run| !run.is_empty() && !timed_out).and_then(|_| changes_as(name)) {
@@ -497,6 +505,45 @@ fn note_streak(conv_id: &str, name: &str, result: &Value, ok: bool) {
         return;
     }
     leave_note(conv_id, lanes::stop_words(name, times, schema_of(name).as_ref()));
+}
+
+/// A lookup that found no such tool, toolset or skill page. UEFN being closed or silent is
+/// none: only the person can change that.
+fn missed_lookup(name: &str, result: &Value) -> bool {
+    let said = first_text(result);
+    match name {
+        "ducky_get_tools" => {
+            let answer: Value = serde_json::from_str(said.trim()).unwrap_or_default();
+            truthy(&result["isError"]) || answer["found"] == false || answer["total"] == 0
+        }
+        "skill_search" | "skill_read_subskill" => truthy(&result["isError"]) || refused(result),
+        // Epic's own "Toolset 'X' not found" comes as text ([`super::nested`]).
+        _ => (name == "ducky_call_tool" || name.starts_with("unreal__")) && (fail_of(&said) == "not_found" || said.starts_with("Epic MCP: ")),
+    }
+}
+
+/// Keep a chat's miss until a later call works. A call sent beside the lookup says nothing
+/// about it, so one that began before the miss leaves it.
+fn note_missed(conv_id: &str, missed: bool, ok: bool, seconds: f64) {
+    if conv_id.is_empty() {
+        return;
+    }
+    let mut all = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if missed {
+        if all.len() >= NAMED_MAX && !all.contains_key(conv_id) {
+            all.clear();
+        }
+        all.insert(conv_id.to_string(), now);
+    } else if ok && all.get(conv_id).is_some_and(|at| now.duration_since(*at).as_secs_f64() > seconds) {
+        all.remove(conv_id);
+    }
+}
+
+/// Whether the chat's turn ended on a lookup that found nothing, with no call that worked
+/// after it (`teams::deliver` starts such a chat once more). Forgets it.
+pub fn take_missed(conv_id: &str) -> bool {
+    MISSED.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id).is_some()
 }
 
 /// A JSON answer of `"code": "busy"`: the work goes on by itself and the agent is told to call
@@ -844,6 +891,15 @@ mod tests {
         assert_eq!(mode_block_reason("plan", "sandbox_stack_up"), "blocked in Plan mode: tool is not a verified read operation");
         assert_eq!(mode_block_reason("plan", "sandbox_stats"), "");
         assert_eq!(mode_block_reason("ask", "sandbox_inventory"), "");
+        for mode in ["ask", "plan"] {
+            assert_eq!(mode_block_reason(mode, "sandbox_image_search"), "");
+            assert_eq!(mode_block_reason(mode, "sandbox_image_report"), "");
+            assert_eq!(mode_block_reason(mode, "sandbox_revisions"), "");
+            assert_eq!(mode_block_reason(mode, "sandbox_connections"), "");
+            assert!(mode_block_reason(mode, "sandbox_stack_job").starts_with("blocked in"));
+            assert!(mode_block_reason(mode, "sandbox_stack_watch").starts_with("blocked in"));
+            assert!(mode_block_reason(mode, "sandbox_debug").starts_with("blocked in"));
+        }
         // A change that reads like a query stays refused.
         assert_eq!(mode_block_reason("plan", "sandbox_project_preview"), "blocked in Plan mode: tool is not a verified read operation");
         assert_eq!(mode_block_reason("ask", "sandbox_limits"), "blocked in Ask mode: tool is not a verified read operation");
@@ -997,6 +1053,44 @@ mod tests {
         let next = answer_of(&api, &conv, "workspace_list_dir", json!({}), "fine", false).await;
         assert_eq!(next, ["fine"], "the words ride on one answer only");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lookup_that_found_nothing_is_told_from_a_closed_uefn_and_from_an_answer() {
+        let said = |text: &str, failed: bool| json!({"content": [{"type": "text", "text": text}], "isError": failed});
+        for (name, text) in [
+            ("ducky_get_tools", r#"{"found":false,"name":"unreal__x"}"#),
+            ("ducky_get_tools", r#"{"pattern":"inspect","total":0,"matches":[]}"#),
+            ("ducky_call_tool", r#"{"ok":false,"error":"Unknown tool: x","fail":"not_found"}"#),
+            ("unreal__describe_toolsets", "Epic MCP: Toolset 'LevelTools' not found"),
+        ] {
+            assert!(missed_lookup(name, &said(text, false)), "{name}: {text}");
+        }
+        assert!(missed_lookup("skill_read_subskill", &said("Error executing tool skill_read_subskill: no such page", true)));
+        for (name, text) in [
+            ("ducky_get_tools", r#"{"pattern":"actor","total":3,"matches":[]}"#),
+            ("ducky_call_tool", r#"{"ok":false,"error":"UEFN's MCP is not connected.","fail":"offline"}"#),
+            ("unreal__list_toolsets", "[]"),
+            ("workspace_read_file", r#"{"ok":false,"fail":"not_found"}"#),
+        ] {
+            assert!(!missed_lookup(name, &said(text, false)), "{name}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_miss_stays_until_a_call_started_after_it_works() {
+        let conv = format!("missed-{}", crate::api::uuid4());
+        note_missed(&conv, false, true, 0.0);
+        assert!(!take_missed(&conv), "nothing missed");
+        note_missed(&conv, true, true, 0.1);
+        note_missed(&conv, false, true, 5.0);
+        assert!(take_missed(&conv), "a call sent beside the lookup says nothing about it");
+        assert!(!take_missed(&conv), "told once");
+        note_missed(&conv, true, true, 0.1);
+        note_missed(&conv, false, false, 0.0);
+        std::thread::sleep(Duration::from_millis(5));
+        note_missed(&conv, false, true, 0.0);
+        assert!(!take_missed(&conv), "the agent went on by itself");
     }
 
     #[tokio::test]

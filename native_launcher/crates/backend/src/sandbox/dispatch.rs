@@ -144,8 +144,8 @@ fn object(args: &Fields, key: &str) -> Fields {
     args.get(key).and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
-fn open<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
-    Box::pin(super::open_sandbox(conv_id))
+fn open<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move { super::open_for(conv_id, &text(args, "project")).await })
 }
 
 fn status<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {

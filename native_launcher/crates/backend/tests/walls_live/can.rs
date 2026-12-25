@@ -51,7 +51,7 @@ pub fn require_native() -> bool {
 /// The data folder whose VM was set up for this run (`WALLS_LIVE_DATA`): Ducky's data is
 /// `UEFN-Ducky` in it. Never guessed: without it no case touches a VM outside its own root.
 pub fn vm_data() -> Option<PathBuf> {
-    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+    super::vm_teardown::live_data()
 }
 
 /// Where a case whose subject is the VM runs.

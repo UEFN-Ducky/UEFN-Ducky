@@ -1,0 +1,211 @@
+/* The run form's More options, Paste a command, env files and Docker Hub search. */
+.part {
+  min-width: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.part > summary {
+  color: var(--fg-dim);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.part[open] > summary {
+  margin-bottom: 10px;
+}
+
+.more {
+  display: flex;
+  flex-direction: column;
+  grid-column: 1 / -1;
+  gap: 10px;
+  min-width: 0;
+}
+
+.part fieldset {
+  min-width: 0;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.part legend {
+  padding: 0 4px;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr));
+  gap: 12px;
+}
+
+.field,
+.flag {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.part .flag label {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.paste,
+.result,
+.search,
+.env {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.paste label,
+.paste textarea,
+.result,
+.copy textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.result {
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.help,
+.notes {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.result ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.refused,
+.error {
+  color: var(--red);
+  font-size: 12px;
+}
+
+.error {
+  margin: 0;
+}
+
+.open {
+  color: var(--amber);
+}
+
+.chips,
+.question,
+.copy,
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.question {
+  overflow-wrap: anywhere;
+}
+
+.chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tab-active);
+  color: var(--fg-dim);
+  font-size: 11.5px;
+}
+
+.official {
+  composes: chip;
+  background: var(--green-dim);
+  color: var(--green);
+}
+
+.env {
+  grid-column: 1 / -1;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+
+.env[data-over="true"] {
+  border-color: var(--blue);
+}
+
+.env .row label {
+  flex-direction: row;
+  align-items: center;
+}
+
+.search {
+  align-items: stretch;
+}
+
+.search form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.search form label {
+  flex: 1 1 180px;
+}
+
+.found {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 280px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.found button {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.found button:hover,
+.found button:focus-visible {
+  border-color: var(--blue);
+}
+
+.about {
+  flex: 1 1 100%;
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}

@@ -29,6 +29,10 @@
 //! | `services` | `walls_live/services.rs` | stacks, networks, Kubernetes files; a real cluster |
 //! | `caps` | `walls_live/resources.rs` | budgets and watchdog; `caps::net` connection loops |
 //! | `speed` | `walls_live/speed.rs` | launch speed with the walls on |
+//! | `next_containers` | `walls_live/next_containers.rs` | copy in, publish, debug shell, box OS |
+//! | `next_vm` | `walls_live/next_vm.rs` | data location, disk size, migrate: on a throwaway VM, only when asked for by name |
+//! | `next_network` | `walls_live/next_network.rs` | network rules, home network, devices, linked distro |
+//! | `next_use` | `walls_live/next_use.rs` | project budget, file sync, a small model |
 
 // A test crate on plain threads: blocking file and process calls are the point.
 #![allow(clippy::disallowed_methods)]
@@ -49,6 +53,14 @@ mod services;
 mod caps;
 #[path = "walls_live/speed.rs"]
 mod speed;
+#[path = "walls_live/next_containers.rs"]
+mod next_containers;
+#[path = "walls_live/next_vm.rs"]
+mod next_vm;
+#[path = "walls_live/next_network.rs"]
+mod next_network;
+#[path = "walls_live/next_use.rs"]
+mod next_use;
 #[path = "walls_live/vm_teardown.rs"]
 mod vm_teardown;
 #[path = "walls_live/known.rs"]
@@ -139,6 +151,10 @@ pub const MANIFEST: &[Group] = &[
     group("caps::cost_", ANY_HOST, "budgets API (product)", "measuring is almost free; nothing running means no tick", 2, "Session shutdown, then its DataRoot"),
     group("caps::net::sockets_", ANY_HOST, "walls relay + watchdog", "connection loops stopped at their cap (bounded: 4,000 or 20 s)", 7, "programs stopped, then its DataRoot"),
     group("speed::", ANY_HOST, "native walls vs unwalled control", "launch-speed medians of 20 ABBA trials after 2 warmups; leaks back to baseline", 8, "its DataRoot"),
+    group("next_containers::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "copy in, publish, debug shell, the four systems, variables and saved keys", 7, "removes its saved keys, clears its chats' sandboxes, then its DataRoot"),
+    group("next_vm::", next_containers::PCS, "a throwaway VM of the case's own", "a volume survives a move, a resize, a shrink, a kill and an engine update", 3, "the child's DataRoot with its VM"),
+    group("next_network::", next_containers::PCS, "Ducky's Linux VM; a cluster and a distro of the case's own", "network rules, the home network, devices, a linked distro, builds and pods", 8, "opens the rule again, unregisters its distros, clears its chats' sandboxes, then its DataRoot"),
+    group("next_use::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a project's budget, 20,000 synced files, a small model", 3, "takes back the budget, ends the sync, removes the model, clears its chats' sandboxes, then its DataRoot"),
 ];
 
 /// Ignored entries that are not live cases: children and helpers other cases start, and the

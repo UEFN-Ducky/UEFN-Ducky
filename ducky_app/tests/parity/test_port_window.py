@@ -17,12 +17,12 @@ from .parity_harness import PythonBackend
 FOCUS = (
     "dock_focus_window_beside_main list_focus_tab_ids notify_focus_tab_active report_focus_window_layout "
     "return_tab_to_main close_focus_window close_all_focus_windows restore_focus_windows close_this_window "
-    "is_focus_window"
+    "is_focus_window focus_window_ready"
 ).split()
 # Only the launcher's own pages make these (over its pipe, never HTTP).
 FOCUS_WINDOW_ONLY = [
     "open_focus_window", "open_focus_window_at_point", "open_focus_window_group",
-    "adopt_tab_into_this_focus_window", "raise_focus_window",
+    "adopt_tab_into_this_focus_window", "raise_focus_window", "prepare_focus_window",
 ]
 
 
@@ -185,5 +185,6 @@ def test_focus_windows_keep_their_tab_groups(rust_store):
     assert call("close_focus_window", "file:b", "", "") is None
     assert call("list_focus_tab_ids") == ["terminal:t"]
     assert (call("is_focus_window"), call("dock_focus_window_beside_main")) == (False, None)
+    assert call("focus_window_ready", "no-such-window", "hooks") is None
     call("close_all_focus_windows")
     assert call("list_focus_tab_ids") == []

@@ -1632,7 +1632,7 @@ function TemplatesPanel() {
             {filtered.map((item) => {
               const busy =
                 busyId === item.template_id || (busyId || "").startsWith(`${item.template_id}::`);
-              const stepCount = item.node_count ?? flattenOutline(item.nodes).length;
+              const stepCount = progressForNodes(item.nodes).total;
               return (
                 <CatalogListRow
                   key={item.template_id}
@@ -1932,7 +1932,7 @@ function TemplatesPanel() {
                   {!editDraft || editingSubplan ? (
                     <div className="catalog-slide-detail-meta">
                       <span>
-                        {progressForNodes(fullPlan.nodes).total || selected.node_count || 0} steps
+                        {progressForNodes(fullPlan.nodes).total} steps
                       </span>
                       {selected.updated_at ? <span>· {formatUpdated(selected.updated_at)}</span> : null}
                       <CatalogSourceBadge

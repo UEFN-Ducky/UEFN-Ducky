@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::super::gitops;
+use super::super::{file_sync, gitops};
 
 /// Where repo n's `.git` appears in the box.
 pub const GIT_ROOT: &str = "/repo-git";
@@ -129,6 +129,27 @@ pub fn in_machine(mounts: &[Mount]) -> (Vec<String>, Vec<Mount>) {
     (commands, moved)
 }
 
+/// A bind of `path` inside a synced folder: the volume that holds its copy and the path in it.
+/// None: the folder isn't synced, so the bind stays as it is. Waits for the folder's first
+/// copy (`file_sync::copy_of`): call it from `spawn_blocking`.
+pub fn synced(path: &Path) -> Option<(String, String)> {
+    file_sync::copy_of(path)
+}
+
+/// Podman's arguments for a lone container's bind of the PC folder `source` at `target`: the
+/// synced copy when there is one, else the bind as it always was.
+pub fn bind_args(source: &str, target: &str, read_only: bool) -> [String; 2] {
+    // `--mount` separates its fields with commas, so a path with one keeps the plain bind.
+    let plain = |text: &str| !text.contains([',', '"']);
+    match synced(Path::new(source)).filter(|(_, sub)| plain(sub) && plain(target)) {
+        Some((volume, sub)) => {
+            let ro = if read_only { ",ro=true" } else { "" };
+            ["--mount".into(), format!("type=volume,source={volume},destination={target},subpath={sub}{ro}")]
+        }
+        None => ["-v".into(), format!("{source}:{target}{}", if read_only { ":ro" } else { "" })],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +222,97 @@ mod tests {
         assert_eq!(got.iter().filter(|(_, ro)| *ro).count(), 1, "{got:?}");
         assert!(got.iter().all(|(guest, _)| guest.starts_with("/repo-git/0")), "{got:?}");
         assert!(got.contains(&("/repo-git/0/worktrees/wt", false)) && got.contains(&("/repo-git/0/worktrees/wt2", false)), "{got:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A sandbox folder with `web/src` in it, `web` synced.
+    fn synced_web(tag: &str, filled: bool) -> (PathBuf, std::sync::Arc<file_sync::Synced>) {
+        let base = temp_base(tag);
+        std::fs::create_dir_all(base.join("web/src")).unwrap();
+        std::fs::create_dir_all(base.join("website")).unwrap();
+        std::fs::write(base.join("web/one.conf"), "x").unwrap();
+        let sync = file_sync::synced_for_test(&base.join("web"), filled);
+        (base, sync)
+    }
+
+    /// Answers the rounds a mount asks for, until the test is over.
+    fn play(sync: &std::sync::Arc<file_sync::Synced>, error: &'static str) {
+        let sync = std::sync::Arc::clone(sync);
+        std::thread::spawn(move || {
+            for _ in 0..500 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if sync.is_asked() {
+                    sync.finish(error);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_sub_folder_uses_the_same_volume() {
+        let (base, sync) = synced_web("sub", true);
+        play(&sync, "");
+        let volume = sync.volume().to_string();
+        assert_eq!(synced(&base.join("web")), Some((volume.clone(), "files".into())));
+        assert_eq!(synced(&base.join("web/src")), Some((volume.clone(), "files/src".into())));
+        let source = base.join("web/src").to_string_lossy().into_owned();
+        assert_eq!(bind_args(&source, "/app", true), ["--mount".to_string(), format!("type=volume,source={volume},destination=/app,subpath=files/src,ro=true")]);
+        // One file, and a folder left out of the copy, are bound from the PC.
+        assert_eq!(synced(&base.join("web/one.conf")), None);
+        std::fs::write(base.join("web/.syncignore"), "src\n").unwrap();
+        assert_eq!(synced(&base.join("web/src")), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn off_changes_no_mount() {
+        let (base, sync) = synced_web("off", true);
+        play(&sync, "");
+        // The folder around it and one whose name only starts the same are not synced.
+        for folder in [base.clone(), base.join("website")] {
+            assert_eq!(synced(&folder), None);
+            let source = folder.to_string_lossy().into_owned();
+            assert_eq!(bind_args(&source, "/app", false), ["-v".to_string(), format!("{source}:/app")]);
+            assert_eq!(bind_args(&source, "/app", true)[1], format!("{source}:/app:ro"));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_first_fill_is_waited_for() {
+        let (base, sync) = synced_web("fill", false);
+        let (web, done) = (base.join("web"), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let seen = std::sync::Arc::clone(&done);
+        let mount = std::thread::spawn(move || {
+            let out = synced(&web);
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            out
+        });
+        while !sync.is_asked() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "the first copy is not whole yet");
+        sync.finish("");
+        assert_eq!(mount.join().unwrap(), Some((sync.volume().to_string(), "files".into())));
+        let _ = std::fs::remove_dir_all(&base);
+        // A first copy that failed: the folder is bound from the PC, never a half copy.
+        let (base, sync) = synced_web("fail", false);
+        play(&sync, "the disk is full");
+        assert_eq!(synced(&base.join("web")), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_file_arrives_whole() {
+        // Unpacked beside the copy, then renamed into it: no other write names the copy.
+        assert!(file_sync::UNPACK.contains("tar -C /v/stage ") && !file_sync::UNPACK.contains("tar -C /v/files"));
+        assert!(file_sync::PLACE.contains(r#"rename "$s/f/$p", $t"#));
+        assert!(!file_sync::PLACE.contains(">\"") && !file_sync::PLACE.contains("syswrite"));
+        // Containers see `files` only, never what is still arriving.
+        let (base, sync) = synced_web("whole", true);
+        play(&sync, "");
+        assert!(synced(&base.join("web")).unwrap().1.starts_with("files"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

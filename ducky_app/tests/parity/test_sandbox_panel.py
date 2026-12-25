@@ -9,12 +9,13 @@ and Python has no such method. The few that would change this PC whatever the ar
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from .sandbox_compat import PORTABLE_ERRORS
+from .sandbox_compat import PANEL_ERRORS, PORTABLE_ERRORS
 
 _CONTRACT = Path(__file__).resolve().parents[2] / "frontend" / "ui_web" / "api_contract.json"
 _NONE = "parity-none"  # a row, job, backup, volume or preview that does not exist
@@ -90,6 +91,85 @@ CALLS: dict[str, tuple[Any, ...]] = {
     "sandbox_os_get": (),
     "sandbox_os_set": ("nope-os",),
     "sandbox_set_limits": (_NONE, {}),
+    "sandbox_debug_shell": (_NONE,),
+    "sandbox_gpu": ("nope",),
+    "sandbox_devices": ("nope",),
+    "sandbox_image_search": ("",),
+    "sandbox_image_scan": (_NONE,),
+    "sandbox_image_sbom": (_NONE,),
+    "sandbox_image_signature": (_NONE,),
+    "sandbox_signature_rules": ("nope",),
+    "sandbox_allowed_images": ("nope",),
+    "sandbox_base_updates": (),
+    "sandbox_build_secrets": ("nope",),
+    "sandbox_build_ssh": ("nope",),
+    "sandbox_build_cache": ("nope",),
+    "sandbox_watch": (_NONE, False),
+    "sandbox_helm": ("nope", {}),
+    "sandbox_place": ("nope",),
+    "sandbox_vm_disk": ("nope",),
+    "sandbox_sync": ("nope",),
+    "sandbox_project_move": ("nope", _NONE),
+    "sandbox_schedule": ("nope",),
+    "sandbox_autostart": (_NONE, False),
+    "sandbox_net_rules": ("nope",),
+    "sandbox_slow_vm": (False,),
+    "sandbox_own_distro": ("nope",),
+    "sandbox_models": ("nope",),
+    "sandbox_all_logs": (),
+    "sandbox_log_save": (_NONE,),
+    "sandbox_file_write": (_NONE, "/x", ""),
+    "sandbox_file_delete": (_NONE, "/x"),
+    "sandbox_file_mkdir": (_NONE, "/x"),
+    "sandbox_file_open": (_NONE, "/x"),
+    "sandbox_folder_copy": (_NONE, "out", "", ""),
+    "sandbox_file_changes": (_NONE,),
+    "sandbox_container_state": (_NONE, "nope"),
+    "sandbox_container_rename": (_NONE, ""),
+    "sandbox_container_save_image": (_NONE, ""),
+    "sandbox_container_edit": (_NONE, {}, -1),
+    "sandbox_run_line": ("",),
+    "sandbox_env_file": (_NONE,),
+    "sandbox_volume_create": ("", "parity"),
+    "sandbox_volume_clone": (_NONE, ""),
+    "sandbox_volume_empty": (_NONE, ""),
+    "sandbox_volume_files": (_NONE,),
+    "sandbox_volume_export": (_NONE,),
+    "sandbox_volume_import": (_NONE, ""),
+    "sandbox_image_detail": (_NONE,),
+    "sandbox_image_tag": ("nope", _NONE),
+    "sandbox_build_insight": (_NONE,),
+    "sandbox_build_check": ({},),
+    "sandbox_bake": ("nope", {}),
+    "sandbox_stack_job": (_NONE, "web", []),
+    "sandbox_stack_jobs": ("nope", _NONE),
+    "sandbox_stack_scale": (_NONE, "web", 1),
+    "sandbox_init_project": ("nope",),
+    "sandbox_compose_kube": (_NONE,),
+    "sandbox_cluster_options": ("nope",),
+    "sandbox_cluster_forward": ("nope",),
+    "sandbox_kubeconfig": ("nope",),
+    "sandbox_network_edit": ("nope", _NONE),
+    "sandbox_proxy": ("nope",),
+    "sandbox_certs": ("nope",),
+    "sandbox_mirrors": ("nope",),
+    "sandbox_open_port": ("nope", _NONE),
+    "sandbox_usage": (),
+    "sandbox_notices": ("nope",),
+    "sandbox_templates": ("nope",),
+    "sandbox_kit": ("nope",),
+    "sandbox_snapshots": ("nope",),
+    "sandbox_keys": ("nope",),
+    "sandbox_connections": (),
+    "sandbox_extra_folders": ("nope",),
+    "sandbox_env": ("nope",),
+    "sandbox_run_files": (),
+    "sandbox_runtimes": ("nope",),
+    "sandbox_devcontainer": ("nope",),
+    "sandbox_engine_door": ("nope",),
+    "sandbox_ssh_door": ("nope",),
+    "sandbox_health": (),
+    "sandbox_reset": ("nope",),
     "walls_allow_local": ("parity-chat", False),
 }
 
@@ -98,6 +178,8 @@ NOT_CALLED = {
     "sandbox_vm_start": "sets up and starts Ducky's Linux VM (a download)",
     "sandbox_vm_stop": "stops the VM the person may be using",
     "sandbox_vm_remove": "removes the VM and Ducky's engine folders",
+    "sandbox_vm_migrate": "switches the VM's engine",
+    "sandbox_diagnostics_save": "opens a Save window",
     "sandbox_check": "runs the walls check on this PC for a minute",
     "sandbox_shell": "opens a terminal",
     "walls_enable_wsl": "installs WSL (an administrator prompt)",
@@ -119,6 +201,13 @@ def test_every_tab_method_is_called_or_named_with_its_reason() -> None:
     assert not set(CALLS) & set(NOT_CALLED)
     assert set(CALLS) | set(NOT_CALLED) == _tab_methods()
     assert all(NOT_CALLED.values())
+
+
+def test_the_panel_codes_are_the_pages() -> None:
+    source = (_CONTRACT.parent / "web" / "src" / "types" / "panel.ts").read_text(encoding="utf-8")
+    union = re.search(r"export type SandboxErrorCode =\n((?:  \| .*\n)+)", source)
+    assert union, "SandboxErrorCode not found in panel.ts"
+    assert set(re.findall(r'^  \| "([a-z_]+)"', union.group(1), re.M)) == set(PANEL_ERRORS)
 
 
 @pytest.mark.parametrize("method", sorted(CALLS))

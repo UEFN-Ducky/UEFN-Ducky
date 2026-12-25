@@ -571,6 +571,10 @@
   "tab_id",
   "requesting_window=''"
  ],
+ "focus_window_ready": [
+  "wid",
+  "stage"
+ ],
  "gateway_account_status": [
   "provider",
   "account"
@@ -1046,7 +1050,8 @@
   "focus_id",
   "title",
   "screen_x",
-  "screen_y"
+  "screen_y",
+  "wid=''"
  ],
  "open_focus_window_group": [
   "tabs=None"
@@ -1320,6 +1325,7 @@
   "receiver_id",
   "body=''"
  ],
+ "prepare_focus_window": [],
  "project_file_media_url": [
   "relative_path"
  ],
@@ -1538,7 +1544,21 @@
   "action",
   "generation"
  ],
+ "sandbox_all_logs": [
+  "cursor=''",
+  "limit=500",
+  "filter=None"
+ ],
+ "sandbox_allowed_images": [
+  "action",
+  "pattern=''",
+  "chat_id=''"
+ ],
  "sandbox_apps": [],
+ "sandbox_autostart": [
+  "project",
+  "on"
+ ],
  "sandbox_backup": [
   "row_id",
   "label=''"
@@ -1548,22 +1568,55 @@
   "cursor=''",
   "chat_id=''"
  ],
+ "sandbox_bake": [
+  "action",
+  "request"
+ ],
+ "sandbox_base_updates": [
+  "refresh=False"
+ ],
+ "sandbox_build_cache": [
+  "action",
+  "repo=''",
+  "chat_id=''"
+ ],
  "sandbox_build_cancel": [
   "job_id"
+ ],
+ "sandbox_build_check": [
+  "request"
  ],
  "sandbox_build_history": [
   "cursor=''",
   "limit=100"
  ],
+ "sandbox_build_insight": [
+  "job_id"
+ ],
+ "sandbox_build_secrets": [
+  "action",
+  "name=''",
+  "value=''"
+ ],
+ "sandbox_build_ssh": [
+  "action",
+  "path=''"
+ ],
  "sandbox_build_start": [
-  "request"
+  "request",
+  "chat_id=''"
  ],
  "sandbox_build_watch": [
-  "job_id"
+  "job_id",
+  "cursor=''"
  ],
  "sandbox_call": [
   "name",
   "args=None"
+ ],
+ "sandbox_certs": [
+  "action",
+  "id=''"
  ],
  "sandbox_change_apply": [
   "project",
@@ -1594,6 +1647,16 @@
   "row_ids",
   "generation"
  ],
+ "sandbox_cluster_forward": [
+  "action",
+  "target=''",
+  "chat_id=''"
+ ],
+ "sandbox_cluster_options": [
+  "action",
+  "options=None",
+  "chat_id=''"
+ ],
  "sandbox_compose_apply": [
   "token",
   "chat_id=''"
@@ -1601,19 +1664,50 @@
  "sandbox_compose_files": [
   "chat_id=''"
  ],
+ "sandbox_compose_kube": [
+  "project",
+  "chat_id=''"
+ ],
  "sandbox_compose_preview": [
   "inputs",
   "chat_id=''"
  ],
  "sandbox_compose_services": [],
+ "sandbox_connections": [
+  "chat_id=''",
+  "cursor=''",
+  "check=''"
+ ],
  "sandbox_container_create": [
   "spec",
   "generation"
+ ],
+ "sandbox_container_edit": [
+  "row_id",
+  "spec",
+  "generation"
+ ],
+ "sandbox_container_rename": [
+  "row_id",
+  "name"
+ ],
+ "sandbox_container_save_image": [
+  "row_id",
+  "tag",
+  "changes=None"
+ ],
+ "sandbox_container_state": [
+  "row_id",
+  "action",
+  "signal=''"
  ],
  "sandbox_copy_out": [
   "row_id",
   "path",
   "dry_run=False"
+ ],
+ "sandbox_debug_shell": [
+  "row_id"
  ],
  "sandbox_delete": [
   "conv_id"
@@ -1622,10 +1716,84 @@
   "row_ids",
   "generation"
  ],
+ "sandbox_devcontainer": [
+  "action",
+  "args=None",
+  "chat_id=''"
+ ],
+ "sandbox_devices": [
+  "action",
+  "device=''",
+  "chat_id=''"
+ ],
  "sandbox_diagnostic_preview": [],
+ "sandbox_diagnostics_save": [
+  "parts"
+ ],
+ "sandbox_engine_door": [
+  "action"
+ ],
+ "sandbox_env": [
+  "action",
+  "args=None",
+  "chat_id=''"
+ ],
+ "sandbox_env_file": [
+  "path",
+  "chat_id=''"
+ ],
+ "sandbox_extra_folders": [
+  "action",
+  "folder=''",
+  "chat_id=''"
+ ],
+ "sandbox_file_changes": [
+  "row_id"
+ ],
+ "sandbox_file_delete": [
+  "row_id",
+  "path",
+  "confirm=''"
+ ],
+ "sandbox_file_mkdir": [
+  "row_id",
+  "path"
+ ],
+ "sandbox_file_open": [
+  "row_id",
+  "path"
+ ],
+ "sandbox_file_write": [
+  "row_id",
+  "path",
+  "text",
+  "seen=''"
+ ],
  "sandbox_files": [
   "row_id",
   "path"
+ ],
+ "sandbox_folder_copy": [
+  "row_id",
+  "direction",
+  "host_path",
+  "guest_path",
+  "confirm=''",
+  "chat_id=''"
+ ],
+ "sandbox_gpu": [
+  "action",
+  "chat_id=''",
+  "project=''"
+ ],
+ "sandbox_health": [],
+ "sandbox_helm": [
+  "action",
+  "args",
+  "chat_id=''"
+ ],
+ "sandbox_image_detail": [
+  "image"
  ],
  "sandbox_image_preview": [
   "ref",
@@ -1635,8 +1803,31 @@
   "id",
   "force=False"
  ],
+ "sandbox_image_sbom": [
+  "image",
+  "save_to=''"
+ ],
+ "sandbox_image_scan": [
+  "image"
+ ],
+ "sandbox_image_search": [
+  "query"
+ ],
+ "sandbox_image_signature": [
+  "image"
+ ],
+ "sandbox_image_tag": [
+  "action",
+  "image",
+  "tag=''"
+ ],
  "sandbox_image_transfer": [
   "req"
+ ],
+ "sandbox_init_project": [
+  "action",
+  "chat_id=''",
+  "choices=None"
  ],
  "sandbox_inspect": [
   "row_id"
@@ -1651,6 +1842,16 @@
   "cursor=''",
   "limit=100"
  ],
+ "sandbox_keys": [
+  "action",
+  "args=None",
+  "chat_id=''"
+ ],
+ "sandbox_kit": [
+  "action",
+  "args=None",
+  "chat_id=''"
+ ],
  "sandbox_kube_action": [
   "action",
   "args",
@@ -1661,15 +1862,43 @@
   "project=''",
   "chat_id=''"
  ],
+ "sandbox_kubeconfig": [
+  "action",
+  "chat_id=''"
+ ],
+ "sandbox_log_save": [
+  "row_id",
+  "options=None"
+ ],
  "sandbox_logs": [
   "row_id",
   "cursor=''",
-  "limit=500"
+  "limit=500",
+  "since=''",
+  "until=''"
  ],
  "sandbox_metrics": [
   "row_ids",
   "since=0",
   "range=''"
+ ],
+ "sandbox_mirrors": [
+  "action",
+  "values=None"
+ ],
+ "sandbox_models": [
+  "action",
+  "args=None"
+ ],
+ "sandbox_net_rules": [
+  "action",
+  "rules=None",
+  "chat_id=''"
+ ],
+ "sandbox_network_edit": [
+  "action",
+  "network",
+  "options=None"
  ],
  "sandbox_network_join": [
   "row_ids",
@@ -1679,8 +1908,17 @@
   "row_ids",
   "generation"
  ],
+ "sandbox_notices": [
+  "action",
+  "values=None"
+ ],
  "sandbox_open_folder": [
   "conv_id"
+ ],
+ "sandbox_open_port": [
+  "action",
+  "row_id",
+  "port=0"
  ],
  "sandbox_os_get": [
   "chat_id=''"
@@ -1690,6 +1928,14 @@
   "chat_id=''"
  ],
  "sandbox_overview": [],
+ "sandbox_own_distro": [
+  "action",
+  "distro=''"
+ ],
+ "sandbox_place": [
+  "action",
+  "folder=''"
+ ],
  "sandbox_pods": [
   "row_id"
  ],
@@ -1700,6 +1946,15 @@
   "row_id",
   "cursor=''",
   "chat_id=''"
+ ],
+ "sandbox_project_move": [
+  "action",
+  "project",
+  "target=''"
+ ],
+ "sandbox_proxy": [
+  "action",
+  "values=None"
  ],
  "sandbox_recover": [
   "action",
@@ -1717,6 +1972,9 @@
   "conv_id",
   "name"
  ],
+ "sandbox_reset": [
+  "action"
+ ],
  "sandbox_restore": [
   "backup_id",
   "generation"
@@ -1729,7 +1987,9 @@
  ],
  "sandbox_revisions": [
   "cursor=''",
-  "limit=100"
+  "limit=100",
+  "project=''",
+  "compare=None"
  ],
  "sandbox_rows": [
   "cursor=''",
@@ -1738,6 +1998,21 @@
  ],
  "sandbox_rules": [
   "conv_id"
+ ],
+ "sandbox_run_files": [
+  "chat_id=''"
+ ],
+ "sandbox_run_line": [
+  "line"
+ ],
+ "sandbox_runtimes": [
+  "action",
+  "language=''",
+  "version=''"
+ ],
+ "sandbox_schedule": [
+  "action",
+  "rule=None"
  ],
  "sandbox_service_action": [
   "service",
@@ -1765,7 +2040,45 @@
   "generation"
  ],
  "sandbox_shell": [
-  "row_id"
+  "row_id",
+  "options=None"
+ ],
+ "sandbox_signature_rules": [
+  "action",
+  "image=''",
+  "identity=''",
+  "chat_id=''"
+ ],
+ "sandbox_slow_vm": [
+  "on=None"
+ ],
+ "sandbox_snapshots": [
+  "action",
+  "id=''",
+  "label=''"
+ ],
+ "sandbox_ssh_door": [
+  "action",
+  "chat_id=''"
+ ],
+ "sandbox_stack_job": [
+  "project",
+  "service",
+  "command",
+  "chat_id=''",
+  "start_needed=False"
+ ],
+ "sandbox_stack_jobs": [
+  "action",
+  "project",
+  "job=''",
+  "chat_id=''"
+ ],
+ "sandbox_stack_scale": [
+  "project",
+  "service",
+  "copies",
+  "chat_id=''"
  ],
  "sandbox_status": [
   "conv_id"
@@ -1784,6 +2097,16 @@
  ],
  "sandbox_storage_preview": [],
  "sandbox_storage_usage": [],
+ "sandbox_sync": [
+  "action",
+  "folder=''",
+  "chat_id=''"
+ ],
+ "sandbox_templates": [
+  "action",
+  "args=None",
+  "chat_id=''"
+ ],
  "sandbox_terminals": [
   "row_id=''"
  ],
@@ -1795,8 +2118,18 @@
   "row_id",
   "direction",
   "host_path",
-  "guest_path"
+  "guest_path",
+  "replace=False",
+  "chat_id=''"
  ],
+ "sandbox_usage": [
+  "range=''"
+ ],
+ "sandbox_vm_disk": [
+  "action",
+  "gb=0"
+ ],
+ "sandbox_vm_migrate": [],
  "sandbox_vm_remove": [],
  "sandbox_vm_start": [],
  "sandbox_vm_stop": [],
@@ -1806,6 +2139,16 @@
   "mode='ro'",
   "chat_id=''",
   "path=''"
+ ],
+ "sandbox_volume_clone": [
+  "volume_id",
+  "name"
+ ],
+ "sandbox_volume_create": [
+  "name",
+  "project",
+  "chat_id=''",
+  "note=''"
  ],
  "sandbox_volume_cutover": [
   "volume_id",
@@ -1817,12 +2160,36 @@
   "target",
   "chat_id=''"
  ],
+ "sandbox_volume_empty": [
+  "volume_id",
+  "identity",
+  "backup=True"
+ ],
+ "sandbox_volume_export": [
+  "volume_id"
+ ],
+ "sandbox_volume_files": [
+  "volume_id",
+  "path=''",
+  "action=''",
+  "text=''",
+  "seen=''"
+ ],
+ "sandbox_volume_import": [
+  "volume_id",
+  "identity"
+ ],
  "sandbox_volume_remove": [
   "volume_id",
   "identity",
   "generation"
  ],
  "sandbox_volumes": [],
+ "sandbox_watch": [
+  "project",
+  "on",
+  "chat_id=''"
+ ],
  "save_agent_profile": [
   "profile"
  ],

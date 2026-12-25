@@ -127,7 +127,7 @@ const REMOTE_DENY_METHODS: &[&str] = &[
     "hide_window", "import_external_entries", "import_sound_file", "inspect_project_folder", "is_window_maximized",
     "launch_uninstall", "minimize_window", "move_to_linux", "native_capture_start",
     "native_capture_stop", "native_menu_pick", "open_devtools", "open_focus_window", "open_focus_window_at_point",
-    "open_focus_window_group", "pick_project_path", "queue_file_pick", "raise_focus_window", "reload_uefn_plugin",
+    "open_focus_window_group", "pick_project_path", "prepare_focus_window", "queue_file_pick", "raise_focus_window", "reload_uefn_plugin",
     "remote_device_remove", "remote_devices_list", "remote_pair_decide", "report_update_ui", "rtc_event",
     "rtc_reply", "rtc_signal", "sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder",
     "sandbox_relaunch", "sandbox_status", "sandbox_stop_program", "set_agent_allow_everything",

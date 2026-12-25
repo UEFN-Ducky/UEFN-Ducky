@@ -96,6 +96,19 @@ const TOOL_ACTIVITY_LABELS: Record<string, string> = {
   web_video: "Watching a video",
   web_github: "Reading GitHub",
   Agent: "Quick helper",
+  sandbox_copy_in: "Copy into container",
+  sandbox_publish: "Open port",
+  sandbox_debug: "Debug container",
+  sandbox_image_search: "Search Docker Hub",
+  sandbox_image_report: "Image report",
+  sandbox_stack_watch: "Stack watch",
+  sandbox_revisions: "Service revisions",
+  sandbox_models: "Local AI models",
+  sandbox_stack_job: "Stack job",
+  sandbox_k8s_port: "Cluster port",
+  sandbox_template: "Sandbox templates",
+  sandbox_connections: "Sandbox connections",
+  sandbox_image_save: "Save as image",
 };
 
 // While a step runs the status line says what it is doing to what: "Reading ChatPane.tsx".
@@ -119,6 +132,21 @@ const TOOL_RUNNING_VERBS: Record<string, string> = {
   workspace_move_file: "Moving",
   workspace_delete_file: "Deleting",
   workspace_git: "Checking git in",
+  sandbox_copy_in: "Copying",
+};
+
+// Tools whose target is no file: what they do, and the argument that names it ("Watching web").
+const NAMED_TARGET_VERBS: Record<string, [verb: string, arg: string]> = {
+  sandbox_publish: ["Opening a port of", "name"],
+  sandbox_debug: ["Debugging", "name"],
+  sandbox_image_report: ["Checking", "image"],
+  sandbox_stack_watch: ["Watching", "name"],
+  sandbox_revisions: ["Reading revisions of", "service"],
+  sandbox_models: ["Working on model", "model"],
+  sandbox_stack_job: ["Running a job in", "stack"],
+  sandbox_k8s_port: ["Opening a cluster port of", "service"],
+  sandbox_template: ["Starting from template", "name"],
+  sandbox_image_save: ["Saving as an image:", "name"],
 };
 
 const SHORT_NAME_MAX = 36;
@@ -344,6 +372,7 @@ const SHELL_DETAIL_TOOLS = new Set([
   "ducky_terminal_run",
   "sandbox_run",
   "sandbox_launch",
+  "sandbox_debug",
   "sandbox_image_build",
   "sandbox_stack_up",
   "sandbox_container_create",
@@ -554,9 +583,15 @@ function toolLineText(msg: ChatMessage, completed = false): string {
   if (name) {
     const label = isWebLookupTool(name)
       ? webToolLabel(name, args, !completed) : humanToolLabel(name);
+    const bare = name.replace(/^mcp__uefn__/i, "").replace(/^mcp__[^_]+__/i, "");
+    const [namedVerb, namedArg] = NAMED_TARGET_VERBS[bare] ?? [];
+    const named = namedArg ? cleanStr(args[namedArg]) : "";
+    if (named) {
+      const ends = completed || args.on === false;
+      return ends ? `${label} · ${shortText(named)}` : `${namedVerb} ${shortText(named)}`;
+    }
     const path = pickToolPath(args);
     if (path) {
-      const bare = name.replace(/^mcp__uefn__/i, "").replace(/^mcp__[^_]+__/i, "");
       const verb = completed ? "" : TOOL_RUNNING_VERBS[bare];
       const range = formatLineRange(args);
       const target = range ? `${shortPathName(path)} ${range}` : shortPathName(path);

@@ -34,7 +34,6 @@ sandbox/backup.rs::from | old: a `Restored` field nobody reads; panel.rs `restor
 sandbox/backup.rs::needed_bytes | old: a Preflight field only `Preflight::summary` read; panel.rs `backup_answer` answers the blockers' own words
 sandbox/backup.rs::summary | old: `Preflight::summary` (`Backup::summary` is the one in use); panel.rs `backup_answer` answers the blockers' own words
 sandbox/backup.rs::undo | old: switching back is a cutover to the rollback volume (`volumes::Volumes::cut_over`, panel.rs `cutover_answer`); only project_lifecycle.rs, itself unreached, calls it
-sandbox/backup.rs::writers | old: a Preflight field only `Preflight::summary` read; the writers stay in the blocker's words (`preflight`)
 sandbox/builds.rs::TOOL | old: the tool's name lives in mcp/catalog.rs and the `tools.rs` table
 sandbox/builds.rs::referenced_images | old: cleanup.rs was its only user, and engine things are cleared by mod.rs `clear_containers` (stacks and pods only, built images and their rollback tags stay)
 sandbox/check.rs::run | old: the panel's `start_in` and the CLI's `command_in` call `run_in` with the sandboxes folder themselves
@@ -59,11 +58,12 @@ sandbox/compose_preview.rs::hash | test: `ServicePlan::hash` (skipped in the ans
 sandbox/compose_preview.rs::image_id | test: `ServicePlan::image_id` (skipped in the answer) is read only by compose_preview.rs's and panel.rs's tests
 sandbox/compose_preview.rs::result | old: panel.rs `page_preview` builds the tab's preview shape
 sandbox/containers.rs::in_memory | test: `Saved::in_memory`, only containers.rs's tests make one
-sandbox/containers.rs::mounts | later: only `preview` reads it, kept with it for replacing a saved container's definition
 sandbox/containers.rs::preview | later: the before and after to show when a saved container's definition is replaced; the only replace today is a memory cap change (resource_control.rs), where image and mounts stay
 sandbox/containers.rs::run | old: `sandbox_run` with an image calls `run_named` with its own container name, so `sandbox_stop` can stop it
-sandbox/containers.rs::status | old: start, stop, restart and create answer the status themselves (`saved_reply`)
 sandbox/dispatch.rs::family | test: only dispatch.rs's tests ask a route's family
+sandbox/extra_folders.rs::ONLY_YOU | later: belongs to `request`
+sandbox/extra_folders.rs::WHERE | later: belongs to `request`
+sandbox/extra_folders.rs::request | later: the refusal an agent gets when it asks for one more folder; no agent tool for it yet (the lead's decision). The person's own card uses `tab`
 sandbox/fetch.rs::MAX_BYTES | old: mod.rs `fetch_into` clamps `max_mb` to 800 itself
 sandbox/inspect.rs::PROC_PAGE | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
 sandbox/inspect.rs::PROC_SCAN | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
@@ -84,6 +84,30 @@ sandbox/inventory.rs::set_pace | test: only the tests change the loop's pace
 sandbox/inventory.rs::subscribed | old: no engine event stream to subscribe to
 sandbox/inventory.rs::watch | old: the tab's reads `touch` instead (rows.rs, overview.rs); `watch` only in tests
 sandbox/inventory.rs::watched | test: `Inventory::watched`, only inventory.rs's tests ask it (the module's `watched()` is in use)
+sandbox/key_gate.rs::Asked | later: the key gate's door. It needs a certificate per sandbox to open HTTPS (tokio-rustls and rcgen, the lead's decision); until set_gate(true) every start goes without a hidden key and says so (for_run)
+sandbox/key_gate.rs::Conn | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::Door | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::Duplex | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::Io | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::MASK | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::MAX_BODY | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::Masker | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::base | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::client | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::decide | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::finish | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::hand_over | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::hop | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::marks | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::needles | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::new | later: Masker::new, see key_gate.rs::Asked
+sandbox/key_gate.rs::no | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::open_door | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::opens | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::pass | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::push | later: Masker::push, see key_gate.rs::Asked
+sandbox/key_gate.rs::set_gate | later: see key_gate.rs::Asked
+sandbox/key_gate.rs::whole | later: see key_gate.rs::Asked
 sandbox/launchers.rs::ALL | old: each entry point checks the walls through the hook `walls::connect` plugs into it (programs, mcp_session, relay, terminals)
 sandbox/launchers.rs::Launcher | old: each entry point checks the walls through the hook `walls::connect` plugs into it (programs, mcp_session, relay, terminals)
 sandbox/launchers.rs::Route | old: each entry point picks its own route from `walls::level::level_for` (e.g. mcp.rs, programs.rs)
@@ -96,7 +120,7 @@ sandbox/launchers.rs::route_of | old: each entry point picks its own route from 
 sandbox/launchers.rs::this_route | old: each entry point picks its own route from `walls::level::level_for`
 sandbox/local_servers.rs::any_allowed | old: the local-secret guard is on from every start (api/router.rs `secret_if_required`), so nothing asks whether any sandbox allowed local servers
 sandbox/local_servers.rs::set_first_allow_hook | old: the local-secret guard is on from every start (api/router.rs `secret_if_required`), so the first Allow has nothing to switch on
-sandbox/logs.rs::sandbox_logs | old: the Logs pane uses `logs::panel_logs` (`sandbox_logs(row_id, cursor, limit)`); agents read output with `sandbox_output` and `sandbox_events`, and `sandbox_logs_raw` is on the list of names an agent tool never has
+sandbox/logs.rs::sandbox_logs | old: the Logs pane uses `logs::panel_logs_within` (the panel's `sandbox_logs`); agents read output with `sandbox_output` and `sandbox_events`, and `sandbox_logs_raw` is on the list of names an agent tool never has
 sandbox/mod.rs::native_walls | old: walls.rs reads the person's Allow for both the Windows rules and the relay (`allow_rules`, `relay_walls`)
 sandbox/mod.rs::native_walls_for | old: only `native_walls` and its test call it
 sandbox/mod.rs::probe | test: the parity test routes

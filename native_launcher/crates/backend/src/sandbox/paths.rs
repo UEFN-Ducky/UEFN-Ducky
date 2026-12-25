@@ -14,14 +14,18 @@ use serde_json::{json, Map, Value};
 
 static CONV_ID: LazyLock<Regex> = LazyLock::new(|| super::policy::small_regex(r"^[A-Za-z0-9._-]{1,80}$"));
 pub const SUBDIRS: [&str; 7] = ["work", "downloads", "logs", "home", "appdata/Local", "appdata/Roaming", "temp"];
-/// Unused this long (no file touched) and the sandbox is removed by `stale`.
+/// Unused this long (no file touched) and the sandbox is removed by a prune.
 pub const PRUNE_AFTER_S: f64 = 14.0 * 24.0 * 3600.0;
-/// A sandbox whose chat this store has no row for is removed by `stale` only once it is also
+/// A sandbox whose chat this store has no row for is removed by a prune only once it is also
 /// unused this long. Several Ducky processes can share one sandboxes folder with chat stores
 /// of their own (the live tests' backends, one per case): each one's first prune cleared the
 /// others' sandboxes in use, boxes, stacks and folders (`statfs /ducky/data/<sandbox>/…: no
 /// such file`). Deleting a chat removes its sandbox itself; this is only the backstop.
 pub const ORPHAN_AFTER_S: f64 = 3600.0;
+/// A prune that finds more sandboxes than this whose chats this store does not know clears none:
+/// that many at once means the store is not the one those sandboxes belong to (Dec 24 2026: a
+/// live test's empty store cleared the person's own).
+pub const ORPHANS_AT_ONCE: usize = 5;
 pub const SIZE_WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const TOUCH: &str = ".last_used";
 pub const NO_CHAT: &str = "A sandbox belongs to a chat, and no chat is open for this call.";
@@ -30,8 +34,13 @@ pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
 }
 
+/// Every chat's sandbox lies here: in the folder the person chose (`place`), else today's.
 pub fn root() -> PathBuf {
-    base().join("sandboxes")
+    root_in(super::place::folder(), base)
+}
+
+fn root_in(chosen: Option<PathBuf>, base: impl FnOnce() -> PathBuf) -> PathBuf {
+    chosen.unwrap_or_else(base).join("sandboxes")
 }
 
 /// Shared portable runtimes (one copy for every sandbox).
@@ -66,10 +75,23 @@ fn windows_layout() -> bool {
     cfg!(windows) && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none()
 }
 
+fn program_data() -> PathBuf {
+    std::env::var_os("ProgramData").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+/// `base` is an installed Ducky's own base on Windows (`%ProgramData%\UEFN-Ducky-<SID>`), which
+/// no test may clear. A folder inside it (a test run in an agent's sandbox) is not.
+pub fn is_persons_base(base: &Path) -> bool {
+    cfg!(windows) && persons_base_in(base, &program_data())
+}
+
+fn persons_base_in(base: &Path, program_data: &Path) -> bool {
+    base.parent().is_some_and(|parent| fold_case(parent) == fold_case(program_data)) && base.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().starts_with("uefn-ducky-"))
+}
+
 fn base() -> PathBuf {
     if windows_layout() {
-        let program_data = std::env::var_os("ProgramData").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        own_base(&windows_base(&program_data, user_sid().unwrap_or("unknown")), &crate::app_data_dir())
+        own_base(&windows_base(&program_data(), user_sid().unwrap_or("unknown")), &crate::app_data_dir())
     } else {
         tests_base(std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some(), std::env::var_os("DUCKY_TESTS_SANDBOX_BASE")).unwrap_or_else(crate::app_data_dir)
     }
@@ -104,7 +126,7 @@ fn in_a_sandbox(data: &Path) -> bool {
 }
 
 /// Where sandboxes, tools and the build folder lived before S1.18.
-fn legacy_root() -> PathBuf {
+pub(crate) fn legacy_root() -> PathBuf {
     crate::app_data_dir().join("sandboxes")
 }
 
@@ -275,13 +297,33 @@ pub fn ensure_root() -> Result<PathBuf, String> {
                 let sid = user_sid().ok_or("Couldn't read this Windows user's id, so the sandbox folder can't be made private.")?;
                 secure_base(&base(), sid, &sddl_short_name, &read_sddl, &grant_owner_only, BASE_READS)?;
                 move_legacy_shared();
+                if super::place::folder().is_some() && super::place::missing().is_none() {
+                    make_private(&root())?;
+                }
                 Ok(())
             })
             .clone()?;
     }
-    let dir = root();
+    made(root(), super::place::missing())
+}
+
+/// `dir`, created; a chosen folder whose drive is away (`missing`) is named and never made
+/// anew: an empty root would read as every sandbox deleted.
+fn made(dir: PathBuf, missing: Option<String>) -> Result<PathBuf, String> {
+    if let Some(missing) = missing {
+        return Err(missing);
+    }
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     Ok(dir)
+}
+
+/// A folder of the person's chosen place (`place`), made owner-only on Windows as the base is.
+pub(crate) fn make_private(dir: &Path) -> Result<(), String> {
+    if windows_layout() {
+        let sid = user_sid().ok_or("Couldn't read this Windows user's id, so the sandbox folder can't be made private.")?;
+        return secure_base(dir, sid, &sddl_short_name, &read_sddl, &grant_owner_only, BASE_READS);
+    }
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))
 }
 
 /// Before anything is created at `path`: when it lies under the Windows sandbox base, the base
@@ -290,6 +332,7 @@ pub fn ensure_root() -> Result<PathBuf, String> {
 /// [`secure_base`] then refuses it for good. `Err` is `ensure_root`'s refusal. Blocks the first
 /// time (it asks Windows); a path anywhere else, and every path off Windows, costs nothing.
 pub fn private_base_first(path: &Path) -> Result<(), String> {
+    base_first(path, super::place::folder().as_deref(), || ensure_root().map(drop))?;
     base_first(path, windows_layout().then(base).as_deref(), || ensure_root().map(drop))
 }
 
@@ -318,7 +361,7 @@ pub(crate) trait Mover {
     fn repair(&mut self, repo: &Path, tree: &Path) -> Result<(), String>;
 }
 
-struct Real;
+pub(crate) struct Real;
 
 impl Mover for Real {
     fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
@@ -400,6 +443,9 @@ pub fn valid_conv(conv_id: &str) -> Result<String, String> {
 
 pub fn sandbox_dir(conv_id: &str, create: bool) -> Result<PathBuf, String> {
     let id = valid_conv(conv_id)?;
+    if let Some(missing) = super::place::missing() {
+        return Err(missing);
+    }
     let path = root().join(&id);
     if windows_layout() {
         move_legacy(&id, &path)?;
@@ -430,7 +476,7 @@ pub fn last_used(path: &Path) -> f64 {
 }
 
 /// What is left of a sandbox whose delete didn't finish (a program outside Ducky still held a
-/// file): last used at 0, it stays a chat sandbox that `stale` takes on the prune's next
+/// file): last used at 0, it stays a chat sandbox that `stale_in` takes on the prune's next
 /// round, and reads as gone ([`is_gone`]) until then. Using the sandbox again touches it back.
 pub fn mark_gone(path: &Path) {
     let _ = std::fs::write(path.join(TOUCH), "0");
@@ -635,8 +681,31 @@ pub fn remove_tree(path: &Path) -> Vec<String> {
 /// sandbox is unused for [`ORPHAN_AFTER_S`]. Leftover old
 /// folders (Windows, the chat has a new one) are deleted here, in place: clearing them by chat
 /// id would take the chat's live sandbox.
-pub fn stale(now_s: f64, chat_exists: Option<&dyn Fn(&str) -> bool>) -> Vec<String> {
-    stale_in(&roots_for(windows_layout()), now_s, chat_exists)
+///
+/// What a prune may clear now, `spared` ones left out. A store that knows no chat at all
+/// (`stores_chats` false: new, unreadable or a test's) clears nothing. `Err` is why this prune
+/// is refused: a test on an installed Ducky's own base, or more than [`ORPHANS_AT_ONCE`]
+/// sandboxes of chats this store does not know.
+pub fn prunable(now_s: f64, stores_chats: bool, chat_exists: &dyn Fn(&str) -> bool, spared: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    let tested = cfg!(windows) && (cfg!(test) || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some());
+    prunable_in(&roots_for(windows_layout()), tested.then(program_data).as_deref(), now_s, stores_chats, chat_exists, spared)
+}
+
+/// [`prunable`] over `roots`; `tested` is `%ProgramData%` in a process under test.
+fn prunable_in(roots: &[PathBuf], tested: Option<&Path>, now_s: f64, stores_chats: bool, chat_exists: &dyn Fn(&str) -> bool, spared: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    if tested.is_some_and(|data| roots.iter().filter_map(|root| root.parent()).any(|base| persons_base_in(base, data))) {
+        return Err("This is a test run, and these are an installed Ducky's own sandboxes: none was cleared.".into());
+    }
+    // Before `stale_in`, which deletes leftovers itself.
+    if !stores_chats {
+        return Ok(Vec::new());
+    }
+    let found: Vec<String> = stale_in(roots, now_s, Some(chat_exists)).into_iter().filter(|id| !spared(id)).collect();
+    let unknown = found.iter().filter(|id| !chat_exists(id)).count();
+    if unknown > ORPHANS_AT_ONCE {
+        return Err(format!("{unknown} sandboxes belong to chats this Ducky doesn't know. That is too many to clear by itself, so none was cleared."));
+    }
+    Ok(found)
 }
 
 fn stale_in(roots: &[PathBuf], now_s: f64, chat_exists: Option<&dyn Fn(&str) -> bool>) -> Vec<String> {
@@ -863,7 +932,11 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
             env.insert(key.into(), file.into());
         }
     }
-    let bins = tool_bins();
+    // The company certificates the person switched on; none, and nothing is set.
+    env.extend(super::certs::walled_env(sandbox));
+    let langs = super::runtimes::languages::added(sandbox, &tools_root(), sandbox);
+    env.extend(langs.env);
+    let bins = [langs.bins, tool_bins()].concat();
     if !bins.is_empty() {
         let sep = if cfg!(windows) { ";" } else { ":" };
         let path = env.get("PATH").cloned().unwrap_or_default();
@@ -1008,9 +1081,13 @@ fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<
         env.insert(key.into(), value);
     }
     env.extend(GNULLVM_ENV.iter().map(|(key, value)| (key.to_string(), value.to_string())));
-    let path: Vec<String> = tool_bins()
-        .iter()
-        .map(|bin| on(Path::new(bin)).to_string_lossy().into_owned())
+    // Written for the letters: a value that only holds a path (Java's options) isn't spelled above.
+    let langs = super::runtimes::languages::added(sandbox, Path::new(&t("")), Path::new(&s("")));
+    env.extend(langs.env);
+    let path: Vec<String> = langs
+        .bins
+        .into_iter()
+        .chain(tool_bins().iter().map(|bin| on(Path::new(bin)).to_string_lossy().into_owned()))
         .chain(windows_folders().iter().map(|folder| folder.to_string_lossy().into_owned()))
         .collect();
     env.insert("PATH".into(), path.join(";"));
@@ -1055,6 +1132,43 @@ pub(super) mod tests {
             assert_eq!(valid_conv(bad), Err(NO_CHAT.into()), "{bad:?}");
         }
         assert_eq!(valid_conv(" chat-sbx-1 "), Ok("chat-sbx-1".into()));
+    }
+
+    #[test]
+    fn no_choice_is_todays_folder() {
+        let base = || PathBuf::from("/base");
+        assert_eq!(root_in(None, base), base().join("sandboxes"));
+        assert_eq!(root_in(Some(PathBuf::from("/chosen")), base), PathBuf::from("/chosen").join("sandboxes"));
+    }
+
+    #[test]
+    fn a_missing_drive_makes_no_new_root() {
+        use crate::sandbox::place::missing_in;
+        let chosen = temp_base("unplugged");
+        let dir = root_in(Some(chosen.clone()), || unreachable!());
+        let said = made(dir.clone(), missing_in(&chosen)).unwrap_err();
+        assert!(said.contains("is not connected") && said.contains(&*chosen.to_string_lossy()), "{said}");
+        assert!(!chosen.exists(), "no empty root in place of the person's");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(made(dir.clone(), missing_in(&chosen)), Ok(dir));
+        let _ = std::fs::remove_dir_all(&chosen);
+    }
+
+    /// The same grants and denials wherever the root is: only the root's own part differs.
+    #[test]
+    fn the_walls_follow_the_root() {
+        use crate::sandbox::walls::{linux::linux_rules, windows::win_rules_on, Policy};
+        let (home, today, chosen) = (Path::new("/home/person"), temp_base("today"), temp_base("chosen"));
+        let on = |place: &Path| root_in(Some(place.to_path_buf()), || unreachable!()).join("chat-1");
+        let rules: [&dyn Fn(&Path) -> Policy; 2] = [&|sandbox| win_rules_on(sandbox, home, &[], "c", false, None), &|sandbox| linux_rules(sandbox, home, &[], "c")];
+        for rules in rules {
+            let (here, there) = (rules(&on(&today)), rules(&on(&chosen)));
+            let follow = |dirs: &[PathBuf]| dirs.iter().map(|dir| dir.strip_prefix(&today).map_or(dir.clone(), |rel| chosen.join(rel))).collect::<Vec<_>>();
+            assert_eq!((follow(&here.rw), follow(&here.ro), follow(&here.list)), (there.rw.clone(), there.ro.clone(), there.list.clone()));
+            assert_eq!(here.deny, there.deny);
+            assert!(there.rw.contains(&on(&chosen).join("work")));
+            assert!(!there.rw.iter().chain(&there.ro).any(|dir| on(&chosen).starts_with(dir)), "nothing at or above the sandbox is granted");
+        }
     }
 
     #[test]
@@ -1117,7 +1231,12 @@ pub(super) mod tests {
     /// `link` pointing at the folder `target`: a junction on Windows (no admin needed).
     pub(crate) fn link_folder(target: &Path, link: &Path) {
         #[cfg(windows)]
-        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
+        {
+            // mklink takes a `/` in a path for a switch.
+            let plain = |path: &Path| path.to_string_lossy().replace('/', "\\");
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(plain(link)).arg(plain(target)).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
     }
@@ -1235,6 +1354,59 @@ pub(super) mod tests {
         let mut got = stale_in(&roots, now(), Some(&known));
         got.sort();
         assert_eq!(got, ["busy", "quiet"], "a half-deleted one goes on the next round");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Dec 24 2026: a live test's backend, its store empty, cleared the person's own sandboxes.
+    #[test]
+    fn a_store_that_knows_no_chat_clears_nothing() {
+        let base = temp_base("prune-empty");
+        let roots = [base.join("new"), base.join("old")];
+        sandbox_at(&roots[0].join("old-one"), now() - PRUNE_AFTER_S - 60.0);
+        sandbox_at(&roots[0].join("moved"), now());
+        sandbox_at(&roots[1].join("moved"), now() - PRUNE_AFTER_S - 60.0);
+        assert_eq!(prunable_in(&roots, None, now(), false, &|_| false, &|_| false), Ok(Vec::new()));
+        assert!(roots[1].join("moved").is_dir(), "not even a leftover goes");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_test_never_prunes_an_installed_duckys_own_base() {
+        let data = temp_base("prune-real");
+        let own = data.join("UEFN-Ducky-S-1-5-21-1-2-3-1001");
+        let roots = [own.join("sandboxes")];
+        sandbox_at(&roots[0].join("c1"), now() - PRUNE_AFTER_S - 60.0);
+        let prune = |roots: &[PathBuf], tested: Option<&Path>| prunable_in(roots, tested, now(), true, &|_| false, &|_| false);
+        assert!(prune(&roots, Some(&data)).unwrap_err().contains("test run"));
+        assert_eq!(prune(&roots, None).unwrap(), ["c1"], "the installed app itself prunes there");
+        // A test's own base inside it (a run in an agent's sandbox) is the test's to prune.
+        let inside = [roots[0].join("agent").join("work").join("sbx").join("sandboxes")];
+        sandbox_at(&inside[0].join("c2"), now() - PRUNE_AFTER_S - 60.0);
+        assert_eq!(prune(&inside, Some(&data)).unwrap(), ["c2"]);
+        assert!(!persons_base_in(&data.join("ducky-walls-live"), &data) && !persons_base_in(&data, &data));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_prune_takes_a_deleted_chats_sandbox_and_stops_at_too_many() {
+        let base = temp_base("prune-many");
+        let roots = [base.join("new")];
+        let idle = now() - ORPHAN_AFTER_S - 60.0;
+        sandbox_at(&roots[0].join("mine"), idle);
+        sandbox_at(&roots[0].join("app"), idle);
+        sandbox_at(&roots[0].join("gone0"), idle);
+        let known = |id: &str| id.starts_with("mine");
+        let prune = || prunable_in(&roots, None, now(), true, &known, &|id| id == "app");
+        assert_eq!(prune().unwrap(), ["gone0"], "a known chat's and a spared one stay");
+        // Known chats' sandboxes idle for two weeks are this store's own: any number goes.
+        for n in 0..=ORPHANS_AT_ONCE {
+            sandbox_at(&roots[0].join(format!("mine{n}")), now() - PRUNE_AFTER_S - 60.0);
+        }
+        assert_eq!(prune().unwrap().len(), ORPHANS_AT_ONCE + 2);
+        for n in 1..=ORPHANS_AT_ONCE {
+            sandbox_at(&roots[0].join(format!("gone{n}")), idle);
+        }
+        assert!(prune().unwrap_err().starts_with("6 sandboxes"), "one too many: none goes");
         let _ = std::fs::remove_dir_all(&base);
     }
 

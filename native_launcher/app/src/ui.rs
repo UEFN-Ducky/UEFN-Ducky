@@ -24,6 +24,7 @@ use webview2_com::{
 use window::recover::{self, Failed};
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{ExtractIconW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -675,6 +676,7 @@ fn on_step(step: Step) {
                 u.main
             })
             .flatten();
+            wins::settle_unseen();
             note_hidden(main.is_none_or(|h| !unsafe { IsWindowVisible(h) }.as_bool()));
         }
         Step::Exited => {
@@ -801,6 +803,7 @@ fn run_actions(actions: Vec<Action>) {
                     post_page(&shim::result_message(&id, Ok(value)));
                 }
             },
+            Action::Backend { id, name, args } if name == "open_focus_window_at_point" => drop_tab(id, args),
             Action::Backend { id, name, args } => {
                 // The in-app browser's panes live in these windows: answered here.
                 if panes::call(&id, &name, &args) || capture::call(&id, &name, &args) {
@@ -812,6 +815,66 @@ fn run_actions(actions: Vec<Action>) {
                 }
             }
         }
+    }
+}
+
+/// What becomes of a tab, by where it was let go.
+#[derive(Debug, PartialEq, Eq)]
+enum LetGo {
+    /// Over the window it is in.
+    Stays,
+    /// Over another focus window.
+    Joins(String),
+    /// Out of a focus window, over the main one.
+    GoesBack,
+    /// Anywhere else.
+    OwnWindow,
+}
+
+/// `from`: the tab's window; `over`: Ducky's window on top at that point, if any.
+fn let_go(from: &str, over: Option<&str>) -> LetGo {
+    match over {
+        Some(over) if over == from => LetGo::Stays,
+        Some("main") => LetGo::GoesBack,
+        Some(over) if over.starts_with("focus-") => LetGo::Joins(over.to_string()),
+        // Another program, the desktop, or another Ducky's window, which takes no tabs.
+        _ => LetGo::OwnWindow,
+    }
+}
+
+/// Ducky's window on top at `at` ("main", or a pop-out's id); none: another program's is.
+fn window_at(at: POINT) -> Option<String> {
+    let root = unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) };
+    if with(|u| u.main).flatten() == Some(root) {
+        return Some("main".into());
+    }
+    wins::wid_of(root)
+}
+
+/// A torn-off window's corner lies this far left of and above the mouse, which then is on the tab.
+const TAB_UNDER_MOUSE: (i32, i32) = (60, 18);
+
+/// `open_focus_window_at_point`, asked when a drag ends: the page can't know which window is
+/// under the mouse, or that another program's covers it. The backend answers the page.
+fn drop_tab(id: String, args: Vec<Value>) {
+    let from = shim::untag_id(&id).0.unwrap_or("main").to_string();
+    let mut at = POINT::default();
+    let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+    let over = if known { window_at(at) } else { None };
+    let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+    let (name, args) = match let_go(&from, over.as_deref()) {
+        LetGo::Stays => return answer(&id, Ok(json!(false))),
+        LetGo::Joins(wid) => ("adopt_tab_into_this_focus_window", vec![arg(0), arg(1), json!(wid)]),
+        LetGo::GoesBack => ("return_tab_to_main", vec![arg(0), arg(1), json!(from)]),
+        LetGo::OwnWindow => {
+            let dpi = window_of(&from).map_or(96, |(h, _)| unsafe { GetDpiForWindow(h) }.max(96)) as i32;
+            let corner = |at: i32, off: i32| json!(at - off * dpi / 96);
+            let (x, y) = if known { (corner(at.x, TAB_UNDER_MOUSE.0), corner(at.y, TAB_UNDER_MOUSE.1)) } else { (arg(2), arg(3)) };
+            ("open_focus_window_at_point", vec![arg(0), arg(1), x, y, json!(from)])
+        }
+    };
+    if !send_call(id.clone(), name.into(), args) {
+        answer(&id, Err("backend is not running".into()));
     }
 }
 
@@ -1152,8 +1215,23 @@ mod tests {
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
     }
 
-    use super::{crash_steps, rebuild_targets, CrashStep};
+    use super::{crash_steps, let_go, rebuild_targets, CrashStep, LetGo};
     use window::recover::{self, Failed};
+
+    #[test]
+    fn where_a_tab_is_let_go_decides_what_becomes_of_it() {
+        // Out of the main window.
+        assert_eq!(let_go("main", Some("main")), LetGo::Stays);
+        assert_eq!(let_go("main", Some("focus-a")), LetGo::Joins("focus-a".into()));
+        assert_eq!(let_go("main", None), LetGo::OwnWindow);
+        // Out of a focus window.
+        assert_eq!(let_go("focus-a", Some("focus-a")), LetGo::Stays);
+        assert_eq!(let_go("focus-a", Some("focus-b")), LetGo::Joins("focus-b".into()));
+        assert_eq!(let_go("focus-a", Some("main")), LetGo::GoesBack);
+        assert_eq!(let_go("focus-a", None), LetGo::OwnWindow);
+        // The window of another Ducky takes no tabs of this one.
+        assert_eq!(let_go("main", Some("ducky-key-1")), LetGo::OwnWindow);
+    }
 
     #[test]
     fn a_dead_page_reloads_its_window_after_telling_the_backend() {

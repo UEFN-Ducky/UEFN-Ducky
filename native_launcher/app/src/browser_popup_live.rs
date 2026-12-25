@@ -24,7 +24,7 @@ addEventListener('message',e=>{{if(e.data==='ok')document.title={report}}})</scr
 }
 
 /// The person's click in the middle of the tab, as the Browser plugin clicks.
-fn click(tab: &str) {
+pub(super) fn click(tab: &str) {
     assert_eq!(devtools_on(tab, "Emulation.setFocusEmulationEnabled", json!({"enabled": true}))["ok"], json!(true));
     for (kind, button) in [("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")] {
         let mouse = json!({"type": kind, "x": 100, "y": 100, "button": button, "clickCount": 1});
@@ -124,6 +124,26 @@ fn live_popup_that_is_an_ad_never_opens() {
     let closed = || sent().iter().any(|e| e["type"] == "browser_pane_close_window" && e["pane_id"] == popup.as_str());
     assert!(wait_for(Duration::from_secs(10), || closed().then_some(())).is_some(), "{:?}", sent());
     assert!(!pc.site.was_asked("/ad") && !pc.site.was_asked("/later"), "{:?}", pc.site.asked());
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_popup_only_for_a_file_closes_and_the_file_comes() {
+    reset();
+    let pc = Pc::new();
+    let link = r#"<a href="/slow" target="_blank" style="display:block;width:100vw;height:100vh">Get it</a>"#;
+    pc.site.set("/files", "", &format!(r#"<!doctype html><title>DONE ready</title><body style="margin:0">{link}"#));
+    can_adopt(TAB);
+    assert_eq!(pc.page(TAB, "/files", "keep"), "DONE ready");
+    let folder = download_folder(&pc, TAB);
+    click(TAB);
+    // Its tab never got a place on the screen: the file may be faster.
+    let popup = wait_adopted(TAB);
+    let closed = || sent().iter().any(|e| e["type"] == "browser_pane_close_window" && e["pane_id"] == popup.as_str());
+    assert!(wait_for(Duration::from_secs(20), || closed().then_some(())).is_some(), "{:?}", sent());
+    close(&popup); // what the Browser does then
+    slow_file_came(&folder, "slow.txt");
+    pages_become(1);
 }
 
 #[test]

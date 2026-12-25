@@ -138,8 +138,11 @@ jobs:
       # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }
+      # One cache for both Ubuntus, saved by the older one alone: C code built against 24.04's
+      # glibc may not link on 22.04, the other way round it does. Only main saves: all of the
+      # repo's caches share GitHub's 10 GB. Saved after a red run too, so the next build is warm.
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher }
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: linux-tests, save-if: "${{ github.ref == 'refs/heads/main' && matrix.runner == 'ubuntu-22.04' }}" }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
       # The parity tests' stand-ins (examples) too: built inside a test, they took 9 of its 10 minutes.
       - name: Build Ducky-Backend for the Python tests
@@ -300,16 +303,16 @@ jobs:
               # kvm: the six tools::review_* engine cases (ENGINE_REVIEW in walls_live/tools.rs) start
               # a container, which on Linux runs in Ducky's VM: without a usable /dev/kvm the product
               # refuses them ("This account can't use KVM") instead of skipping for want of a set-up VM.
-              {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
+              {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_ native::local_servers:: native::review::",
                "ignored": True, "needs": "cgroup2,kvm", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, unprivileged userns",
                "test_limit": 300},
-              {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
+              {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_ native::local_servers:: native::review::",
                "ignored": True, "needs": "apparmor,cgroup2,kvm", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
               # No tools set here: GitHub's hosted ARM runners have no /dev/kvm (no nested
               # virtualization), so Ducky's VM, where the review engine cases' containers run,
               # can't start. The sets that start no container run as on x64.
-              {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape speed::leak_",
+              {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape speed::leak_ native::local_servers:: native::review::",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 60, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
               # The watchdog cases that start no container, by name: this row has no VM.
@@ -326,23 +329,36 @@ jobs:
           # (name, target, filters, sandbox_check, job minutes, seconds one test may take)
           VM = [
               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-              ("guests", "walls_live", "vm caps::container_ caps::budget_ k8s", True, 180, 1800),
+              ("guests", "walls_live", "vm caps::container_ caps::budget_ k8s --skip next_", True, 180, 1800),
               ("files", "walls_live", "images stacks kube", False, 180, 1800),
-              ("data", "desktop_cases", "data_", False, 180, 1800),
-              ("projects", "desktop_cases", "project_", False, 180, 1800),
-              ("images", "desktop_cases", "images_", False, 180, 1800),
+              ("data", "desktop_cases", "data_ --skip next_ --skip round_two::", False, 180, 1800),
+              ("projects", "desktop_cases", "project_ --skip next_ --skip round_two::", False, 180, 1800),
+              ("images", "desktop_cases", "images_ --skip next_ --skip round_two::", False, 180, 1800),
               ("soak-cycles", "desktop_cases", "soak_live_restart_cycles_leave_no_orphans", False, 180, 9000),
               # Idle for a 30-minute window (DUCKY_SOAK_MINUTES=30, set in Tests; the full 120 is not
               # run each round). Its evidence says partial: true. 90 minutes: build, VM set-up, the
               # window and its warm-up; one test may take 45 minutes.
               ("soak-idle", "desktop_cases", "soak_live_idle_window_stays_flat", False, 90, 2700),
           ]
+          # The newer sets (next_* and round_two), on 24.04 only: the same four rows as Windows' next-*.
+          # A filter picks by part of a name (`vm` is in next_vm::, `project_` in a next_data case), so
+          # the rows above skip them. 45 minutes a case: a first cluster took 22 on a PC. A next_vm
+          # case makes a VM of its own and ends itself after 90 minutes.
+          NEXT = [
+              ("next-vm", "walls_live", "next_vm::", False, 180, 5700),
+              ("next-walls", "walls_live", "next_containers:: next_network:: next_use::", False, 180, 2700),
+              ("next-apps", "desktop_cases", "next_apps:: next_builds:: next_data:: next_supply::", False, 180, 2700),
+              ("next-round", "desktop_cases", "round_two::", False, 180, 2700),
+          ]
           for version in ("22.04", "24.04"):
               CASES += [{"case": f"vm-{name}-{version}", "runner": f"ubuntu-{version}", "target": target, "filters": filters,
                          "ignored": True, "needs": "kvm", "heavy": False, "vm": True, "timeout": minutes,
                          "requires": "/dev/kvm usable by the runner user, QEMU; Ducky downloads its own pinned Lima",
-                         "sandbox_check": check, "test_limit": limit}
-                        for name, target, filters, check, minutes, limit in VM]
+                         "sandbox_check": check, "test_limit": limit,
+                         # A move takes the account's whole Lima home along, so next_vm refuses to run
+                         # beside another VM: this row gets no VM from VM set-up.
+                         "own_vm": name == "next-vm"}
+                        for name, target, filters, check, minutes, limit in VM + (NEXT if version == "24.04" else [])]
           # case -> reason. A disabled case shows in the summary as disabled, never as passed.
           DISABLED = {}
 
@@ -354,6 +370,7 @@ jobs:
           head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           assert head == commit, f"checked out {head}, asked for {commit}"
 
+          KEEPS_KEYS = ("images", "next_containers", "next_builds", "round_two")
           names = [c["case"] for c in CASES]
           assert len(names) == len(set(names)), "case names must be unique"
           for c in CASES:
@@ -367,6 +384,8 @@ jobs:
               assert 5 <= c["timeout"] <= 360, f"{n}: timeout out of range"
               assert c["requires"].strip(), f"{n}: required host versions missing"
               c.setdefault("vm", False)
+              c.setdefault("own_vm", False)
+              assert not c["own_vm"] or c["filters"] == "next_vm::", f"{n}: only the next_vm cases make their own VM"
               # A VM row needs KVM (the probe makes /dev/kvm usable); so does a row whose set starts
               # a container (`tools`: the review engine cases), since Linux containers run in the VM.
               assert not c["vm"] or "kvm" in c["needs"].split(","), f"{n}: a VM row needs kvm"
@@ -383,11 +402,12 @@ jobs:
                   assert "apparmor" in c["needs"] and c["runner"].startswith("ubuntu-24.04"), f"{n}: native_walls is the Ubuntu 24.04 AppArmor setup"
                   assert not c["userns_check"] and not c["vm"], f"{n}: native_walls does not fit this case"
               c.setdefault("sandbox_check", False)
-              # The images sets connect a private registry, whose credential the product keeps in
-              # the Secret Service only (org.freedesktop.secrets); a hosted runner runs none, so
-              # these rows get one (the Secret Service step) and no other row does.
-              c.setdefault("secret_service", any(w.startswith("images") for w in c["filters"].split()))
-              assert c["secret_service"] == any(w.startswith("images") for w in c["filters"].split()), f"{n}: the Secret Service is for the rows that run an images set"
+              # The images sets connect a private registry, and next_containers, next_builds and
+              # round_two save keys: the product keeps both in the Secret Service only
+              # (org.freedesktop.secrets); a hosted runner runs none, so these rows get one (the
+              # Secret Service step) and no other row does.
+              c.setdefault("secret_service", any(w.startswith(KEEPS_KEYS) for w in c["filters"].split()))
+              assert c["secret_service"] == any(w.startswith(KEEPS_KEYS) for w in c["filters"].split()), f"{n}: the Secret Service is for the rows whose sets save a credential"
               # Seconds one test may take before it is killed and reported as timed out. Heavy
               # cases build images, wait out the idle guest (600 s) and start clusters.
               c.setdefault("test_limit", 1500 if c["heavy"] else 900)
@@ -433,7 +453,7 @@ jobs:
               for c in CASES:
                   if c["target"] != "walls_live":
                       continue
-                  for w in c["filters"].split():
+                  for w in re.sub(r"--skip \S+", " ", c["filters"]).split():
                       assert w not in dead, f"{c['case']}: {w!r} selects nothing now, use {dead[w]!r}"
                       assert w.rstrip(":") != "caps", f"{c['case']}: bare caps:: also selects caps::net::sockets_"
                       assert w.rstrip(":") != "speed", f"{c['case']}: bare speed:: runs the speed budgets; use speed::leak_"
@@ -606,7 +626,9 @@ jobs:
         with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }
       - uses: Swatinem/rust-cache@v2
         if: steps.probe.outputs.supported == 'true'
-        with: { workspaces: native_launcher, shared-key: walls }
+        # One cache per chip for every row. ubuntu-24.04 only reads it, as in linux-tests above;
+        # the ARM rows (24.04 alone) save their own.
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: walls, save-if: "${{ github.ref == 'refs/heads/main' && matrix.runner != 'ubuntu-24.04' }}" }
 
       # The selection must list at least one test: zero is a missing case, not a pass. A build
       # that fails here is a failed case with its first compiler error, never a missing one.
@@ -655,10 +677,11 @@ jobs:
       # No case sets Ducky's Linux VM up, so the product does it first, through the live case that
       # calls its own set-up, in the data folder the VM cases then use (the runner's own). Failed:
       # the product's own reason becomes the case's, and the tests are not run (they would all
-      # fail on the same line). The case itself waits at most 25 minutes.
+      # fail on the same line). The case itself waits at most 25 minutes. Not where the cases make
+      # VMs of their own (own_vm).
       - name: VM set-up
         id: vm_setup
-        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm && !matrix.own_vm
         timeout-minutes: 35
         env:
           WALLS_LIVE_SETUP_VM: "1"

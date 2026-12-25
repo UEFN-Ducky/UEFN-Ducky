@@ -30,6 +30,14 @@ def _jobs():
     return yaml.safe_load((ROOT / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8"))["jobs"]
 
 
+def test_the_builds_people_install_take_no_crates_from_a_cache():
+    """A cache other runs write to would put their compiled code into a signed release."""
+    jobs = _jobs()
+    for name in ("linux-build", "macos-build", "windows-build", "windows-arm64"):
+        used = [step.get("uses", "") for step in jobs[name]["steps"]]
+        assert used and not [action for action in used if "rust-cache" in action], (name, used)
+
+
 def test_bumps_skip_with_a_warning_when_their_secret_is_missing():
     steps = {s.get("name"): s for s in _jobs()["linux-bumps"]["steps"]}
     for step, secret in (("AUR (uefn-ducky-bin)", "AUR_SSH_PRIVATE_KEY"), ("Flathub (online.uefnducky.Ducky)", "FLATHUB_TOKEN")):
@@ -364,13 +372,13 @@ def test_the_linux_gate_runs_native_walls_on_both_arches_with_tools():
     rows = {m.group(1): m.group(0) for m in re.finditer(r'\{"case": "([a-z0-9.-]+)".*?\}', plan, re.S)}
     for case, runner in (("native-22.04", "ubuntu-22.04"), ("apparmor-24.04", "ubuntu-24.04")):
         assert f'"runner": "{runner}"' in rows[case], case
-        assert '"filters": "report_level escape tools speed::leak_"' in rows[case], case
+        assert '"filters": "report_level escape tools speed::leak_ native::local_servers:: native::review::"' in rows[case], case
         assert "kvm" in rows[case], case  # the tools set starts containers in Ducky's VM
     # GitHub's hosted ARM runners have no /dev/kvm (no nested virtualization): the arm row runs
     # every set that starts no container, needs no KVM, and still must run (never a skip).
     arm = rows["native-24.04-arm"]
     assert '"runner": "ubuntu-24.04-arm"' in arm
-    assert '"filters": "report_level escape speed::leak_"' in arm and '"needs": "apparmor,cgroup2"' in arm
+    assert '"filters": "report_level escape speed::leak_ native::local_servers:: native::review::"' in arm and '"needs": "apparmor,cgroup2"' in arm
     assert 'no_kvm = c["runner"] == "ubuntu-24.04-arm"' in plan and 'assert no_kvm or "tools" in words' in plan
     for case in ("native-22.04", "apparmor-24.04", "native-24.04-arm"):
         assert '"heavy": False' in rows[case] and "may_be_unsupported" not in rows[case], case  # must run in a release
@@ -514,10 +522,14 @@ def test_the_linux_vm_rows_are_the_macs_vm_jobs_on_both_ubuntus():
         assert sum(case.startswith(p) for p in data_prefixes) == 1, case
     mac_words = sorted([w for w in mac_all if not w.startswith("data::live::")] + ["data_"])
     rows = re.findall(r'\("([a-z-]+)", "(walls_live|desktop_cases)", "([^"]+)", (True|False), (\d+), (\d+)\)', plan)
+    # The newer sets (next_* and round_two) are rows of their own, on 24.04 only; the Mac has none.
+    newer, rows = [r for r in rows if r[0].startswith("next-")], [r for r in rows if not r[0].startswith("next-")]
+    assert [name for name, *_ in newer] == ["next-vm", "next-walls", "next-apps", "next-round"]
+    assert 'in VM + (NEXT if version == "24.04" else [])' in plan
     assert len(rows) == 7 and mac_words
-    assert sorted(w for _, _, filters, *_ in rows for w in filters.split()) == mac_words
+    assert sorted(w for _, _, filters, *_ in rows for w in _words(filters)[0]) == mac_words
     assert [name for name, _, _, check, *_ in rows if check == "True"] == ["guests"]  # the Mac's guests job runs the check too
-    for name, _, _, _, minutes, limit in rows:
+    for name, _, _, _, minutes, limit in rows + newer:
         assert int(limit) < int(minutes) * 60 <= 360 * 60, name
     assert 'for version in ("22.04", "24.04"):' in plan and '"runner": f"ubuntu-{version}"' in plan
     assert '"needs": "kvm", "heavy": False, "vm": True' in plan
@@ -774,7 +786,7 @@ def test_windows_sandbox_check_runs_where_the_vm_cases_ran_and_prints_its_report
     tests, check, cleanup = by["Tests"]["run"], by["Sandbox check"], by["Cleanup"]["run"]
     run = check["run"]
     # One data folder: the stacks and kube cases share the runner's own, the check overrides nothing.
-    assert 'case "$CASE" in cluster-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac' in tests
+    assert 'case "$CASE" in cluster-*|next-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac' in tests
     assert tests.index("WALLS_LIVE_DATA=") < tests.index("cargo test")
     assert "LOCALAPPDATA=" not in run and "LOCALAPPDATA=" not in tests.replace('WALLS_LIVE_DATA="$LOCALAPPDATA"', "")
     assert "LOCALAPPDATA" not in cleanup and "wsl.exe --shutdown" in cleanup  # Cleanup stops the VM, after the check
@@ -854,7 +866,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     for steps, build, first_set, vm_only, exe in (
         (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
         (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/debug/Ducky-Backend"),
-        (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm", "native_launcher/target/debug/Ducky-Backend"),
+        (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm && !matrix.own_vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
         names = [s.get("name") for s in steps]
         by = {s.get("name"): s for s in steps if s.get("name")}
@@ -899,7 +911,8 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert 'why = r.get("limitation") or r.get("reason") or ""' in summary
 
     by = {s.get("name"): s for s in linux if s.get("name")}
-    assert by["VM build"]["if"] == by["VM set-up"]["if"]
+    # The next_vm cases make VMs of their own and refuse to run beside another: built, not set up.
+    assert by["VM build"]["if"] + " && !matrix.own_vm" == by["VM set-up"]["if"]
     result = by["Result"]
     assert result["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"
     assert result["env"]["VM_SETUP_REASON"] == "${{ steps.vm_setup.outputs.reason }}"
@@ -1018,6 +1031,186 @@ def test_the_windows_workflow_accepts_its_own_rows(tmp_path):
     assert done.returncode == 0 and "workflow definitions ok" in done.stdout, done.stdout + done.stderr
 
 
+def test_only_the_mirrored_row_changes_wsls_network_and_only_the_branch_run_leaves_main():
+    """One row writes .wslconfig, before WSL's set-up, and a case that could not run there is no
+    pass. A commit off main is taken only by a run started from sandbox-next."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    steps = doc["jobs"]["walls-windows"]["steps"]
+    names = [s.get("name") for s in steps]
+    writers = [s for s in steps if "networkingMode" in s.get("run", "") or "WALLS_LIVE_TEST_VM" in s.get("run", "")]
+    assert [s["name"] for s in writers] == ["Mirrored networking"]
+    assert writers[0]["if"] == "${{ matrix.case == 'next-mirrored-x64' }}"
+    assert names.index("Mirrored networking") < names.index("WSL 2 setup")
+    by = {s.get("name"): s for s in steps}
+    assert "--show-output" in by["Tests"]["run"] and "unsupported here: " in by["Tests"]["run"]
+    assert by["Result"]["env"]["TESTS_UNSUPPORTED"] == "${{ steps.tests.outputs.unsupported }}"
+    assert "$status -eq 'passed' -and $env:TESTS_UNSUPPORTED) { $status = 'unsupported'" in by["Result"]["run"]
+    pin = next(s for s in doc["jobs"]["walls-preflight"]["steps"] if s.get("id") == "commit")["run"]
+    assert 'on=origin/main\nif [ "$GITHUB_REF" = refs/heads/sandbox-next ]; then on=origin/sandbox-next; fi\n' in pin
+    assert 'git merge-base --is-ancestor "$COMMIT" "$on" ||' in pin
+
+
+def _words(filters: str) -> tuple[list[str], list[str]]:
+    """A row's libtest filter: the words that pick a case by part of its name, and its --skip words."""
+    return re.sub(r"--skip \S+|--\S+", " ", filters).split(), re.findall(r"--skip (\S+)", filters)
+
+
+def _live_cases(target: str) -> list[str]:
+    """Every `#[ignore]` case of a sandbox test program as libtest names it, read from its source:
+    plain functions, and the ones a `name!{ ... }` list makes. An `#[ignore]` this can't read fails."""
+    folder = ROOT / "native_launcher/crates/backend/tests"
+    main = (folder / f"{target}.rs").read_text(encoding="utf-8")
+    cases: list[str] = []
+    for path, top in [(f"{target}.rs", ""), *re.findall(r'#\[path = "([^"]+)"\]\nmod (\w+);', main)]:
+        inside, ends = ([top] if top else []), [""] if top else []
+        lists: dict[str, list[str]] = {}  # a macro that makes live cases -> its modules inside the macro
+        macro = using = None
+        waiting = False
+        for n, line in enumerate((folder / path).read_text(encoding="utf-8").splitlines(), 1):
+            if len(ends) > bool(top) and line == ends[-1]:
+                ends.pop()
+                inside.pop()
+            if using and line == using[1]:
+                using = None
+            elif using and (made := re.match(r"\s+(\w+)(?:: \[| \[| =>)", line)):
+                cases.append("::".join([*inside, *lists[using[0]], made[1]]))
+            if m := re.match(r"(\s*)macro_rules! (\w+) \{", line):
+                macro = (m[2], m[1] + "}", len(inside))
+            if m := re.match(r"(\s*)(?:pub )?mod (\w+) \{$", line):
+                inside.append(m[2])
+                ends.append(m[1] + "}")
+            if m := re.match(r"(\s*)(\w+)! ?\{$", line):
+                using = (m[2], m[1] + "}") if m[2] in lists else None
+            if re.match(r"\s*(?:\$\()?(?:#\[test\] )?#\[ignore\b", line):
+                waiting = True
+            if waiting and re.search(r"\bfn ", line):
+                waiting = False
+                name = re.search(r"\bfn (\$?\w+)\(", line)
+                assert name, f"{path}:{n}: an ignored case this test can't read: {line}"
+                if name[1].startswith("$"):
+                    assert macro, f"{path}:{n}: a case made outside a list"
+                    lists[macro[0]] = inside[macro[2]:]
+                else:
+                    cases.append("::".join([*inside, name[1]]))
+            if macro and line == macro[1]:
+                macro = None
+        assert not waiting, f"{path}: an #[ignore] without a case"
+    return cases
+
+
+def _planned(workflow: str, job: str, step: str, env: dict[str, str], tmp_path: Path) -> dict[str, str]:
+    """The outputs of a workflow's own plan script, run here as GitHub runs it."""
+    import os
+    import subprocess
+    import sys
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8"))
+    script, out = tmp_path / "plan.py", tmp_path / "output"
+    script.write_text(next(s for s in doc["jobs"][job]["steps"] if s.get("id") == step)["run"], encoding="utf-8")
+    out.write_text("", encoding="utf-8")
+    # The Mac's script writes a result file beside itself, so it runs in the temp folder.
+    cwd = tmp_path if workflow.startswith("macos") else ROOT
+    env = {**os.environ, "PYTHONUTF8": "1", "ONLY": "", "ARCH": "", "CASES": "", "CASE_FILTERS": "",
+           "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), **env}
+    done = subprocess.run([sys.executable, str(script)], cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stdout + done.stderr
+    return dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+
+
+# Live cases no release row runs, by the start of their name, with the reason.
+LEFT_OUT = {
+    "speed::speed_": "speed budgets: shared runners are too noisy (S9.11, a PC)",
+    "caps::net::sockets_": "connection loops: run on a PC (S9.29)",
+    "caps::apps_": "the apps budget: run on a PC (S9.20)",
+    "caps::cost_": "the cost of measuring: run on a PC (S9.20)",
+    "fixture_cold_setup_pulls_pinned_images": "by hand, with an engine of one's own (DUCKY_FIXTURE_ENGINE)",
+}
+# Only this system's rows leave these out as well.
+LEFT_OUT_ON = {
+    "windows": {"caps::watchdog_": "the low-memory fallback: run on a PC (S9.20) and in Linux's memcg-fallback row"},
+    "linux": {"caps::watchdog_shutdown_owned_only": "starts a container, and the memcg-fallback row has no VM: run on a PC (S9.20)"},
+    "macos": {
+        "caps::watchdog_": "the low-memory fallback: run on a PC (S9.20) and in Linux's memcg-fallback row",
+        # The newer sets: these features come later on a Mac, and its rows are slow already.
+        **{f"{module}::": "a feature that comes later on a Mac (platform_notice::later_here)" for module in (
+            "next_vm", "next_containers", "next_network", "next_use", "next_apps", "next_builds", "next_data", "next_supply", "round_two")},
+    },
+}
+# Cases two rows of one runner run on purpose: with native walls, and against Ducky's VM.
+TWICE = {
+    "native::refused_or_vm_never_starts_unwalled", "guests::refused_or_vm_never_runs_unwalled", "guests::refused_or_vm_refusal_names_the_fix",
+    "native::escape::e18_kubectl_is_not_reachable", "tools::review_a_stack_keeps_the_vm_up",
+    "tools::review_a_vm_left_running_stops",
+}
+
+
+def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
+    """A new live case that no release row picks would never run again, and one that two rows pick
+    costs an hour for nothing. The cases come from the source, the rows from each workflow's own
+    plan script; what is left out on purpose stands above with its reason."""
+    import json
+    import subprocess
+
+    import yaml
+
+    harness = (ROOT / "native_launcher/crates/backend/tests/walls_live.rs").read_text(encoding="utf-8")
+    helpers = re.findall(r'"([^"]+)"', re.search(r"pub const HELPERS: [^=]+= &\[(.*?)\];", harness, re.S)[1])
+    cases = {target: _live_cases(target) for target in ("walls_live", "desktop_cases")}
+    cases["walls_live"] = [c for c in cases["walls_live"] if not any(c.endswith(h) if h.startswith("::") else c == h for h in helpers)]
+    # The reader above lost nothing: each group of the harness's own list has at least its cases.
+    for prefix, samples in re.findall(r'group\("([^"]+)",.*?, (\d+), "', harness):
+        assert sum(c.startswith(prefix) for c in cases["walls_live"]) >= int(samples), prefix
+    for start, least in (("data::live::", 18), ("image::", 11), ("service::", 6), ("soak::", 2), ("next_", 18), ("round_two::", 25)):
+        assert sum(c.startswith(start) for c in cases["desktop_cases"]) >= least, start
+    for target, names in cases.items():
+        assert len(names) == len(set(names)), target
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    head = git("rev-parse", "HEAD")
+    matrix = yaml.safe_load((ROOT / ".github/workflows/windows-tests.yml").read_text(encoding="utf-8"))["env"]["WALLS_MATRIX"]
+    windows = json.loads(_planned("windows-tests.yml", "walls-preflight", "plan", {"WSL": "true", "SUITE": "walls", "WALLS_MATRIX": matrix}, tmp_path)["cases"])
+    linux = json.loads(_planned("linux-tests.yml", "walls-plan", "plan", {"SELECT": "all", "COMMIT": head}, tmp_path)["matrix"])["include"]
+    mac = json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
+        "WALLS": "all", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git("rev-parse", "--absolute-git-dir")}, tmp_path)["matrix"])["include"]
+    # The runner that has every set of its system; the others repeat a part of them.
+    systems = {
+        "windows": [(c["case"], c["target"], c["filter"], c["timeout"]) for c in windows if c["arch"] == "x64"],
+        "linux": [(c["case"], c["target"], c["filters"], c["timeout"]) for c in linux if c["runner"] == "ubuntu-24.04"],
+        "macos": [(c["id"], target, c[key], c["timeout"]) for c in mac if c["arch"] == "x64"
+                  for target, key in (("walls_live", "sets"), ("desktop_cases", "desktop"))],
+    }
+    wrong, ran = [], {}
+    for system, rows in systems.items():
+        left_out = {**LEFT_OUT, **LEFT_OUT_ON[system]}
+        used, ran[system] = set(), 0
+        for target, name in ((t, c) for t, names in cases.items() for c in names):
+            hits = []
+            for row, row_target, filters, _ in rows:
+                words, skips = _words(filters)
+                if row_target == target and any(w in name for w in words) and not any(w in name for w in skips):
+                    hits.append(row)
+            reasons = [start for start in left_out if name.startswith(start)]
+            used.update(reasons)
+            ran[system] += bool(hits) and not reasons
+            if system == "macos" and reasons:
+                continue  # a word of an older Mac row may still pick a newer case, which ends itself there
+            if len(hits) + len(reasons) != 1 and not (name in TWICE and len(hits) == 2):
+                wrong.append(f"{system}: {name} is in {hits or 'no row'}{', and left out' if reasons else ''}")
+        assert used == set(left_out), f"{system}: left out, but no such case: {set(left_out) - used}"
+        # A release waits for its slowest row: the newer ones have less time than the longest older one.
+        assert all(minutes <= 180 for row, _, _, minutes in rows if "next-" in row), system
+    assert not wrong, "\n".join(wrong)
+    assert ran["windows"] >= 200 and ran["linux"] >= 200 and ran["macos"] >= 100, ran
+    assert not [c["case"] for c in linux if "next-" in c["case"] and c["runner"] != "ubuntu-24.04"]
+    assert [c["case"] for c in linux if c["own_vm"]] == ["vm-next-vm-24.04"]
+
+
 def test_no_busybox_is_built_shipped_or_named():
     # Ducky once built an unsigned busybox-w32 for walled bash on Windows; antivirus
     # machine-learning flagged it as a trojan, so it was dropped. Nothing may bring it back.
@@ -1090,16 +1283,17 @@ def test_linux_repo_writes_only_an_armored_uefn_ducky_gpg_at_the_root():
 
 
 def test_linux_images_rows_get_a_secret_service_proven_before_their_tests():
-    """The images sets connect a private registry, whose credential the product keeps in the
-    Secret Service only. A hosted runner runs none, so those rows (and only those) start a
+    """The images sets connect a private registry and three of the newer sets save keys, which the
+    product keeps in the Secret Service only. A hosted runner runs none, so those rows (and only those) start a
     session bus with an unlocked GNOME Keyring, prove it with a throwaway value before any test,
     report its own reason when it is missing, and stop it in Cleanup."""
     import yaml
 
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
     plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
-    assert 'c.setdefault("secret_service", any(w.startswith("images") for w in c["filters"].split()))' in plan
-    assert '("images", "desktop_cases", "images_",' in plan and '("files", "walls_live", "images stacks kube",' in plan
+    assert 'c.setdefault("secret_service", any(w.startswith(KEEPS_KEYS) for w in c["filters"].split()))' in plan
+    assert 'KEEPS_KEYS = ("images", "next_containers", "next_builds", "round_two")' in plan
+    assert '("images", "desktop_cases", "images_ ' in plan and '("files", "walls_live", "images stacks kube",' in plan
     job = doc["jobs"]["walls"]
     assert job["env"]["SECRET_SERVICE"] == "${{ matrix.secret_service }}"
     names = [s.get("name") for s in job["steps"]]

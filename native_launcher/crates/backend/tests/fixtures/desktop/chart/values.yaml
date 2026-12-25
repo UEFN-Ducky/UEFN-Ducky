@@ -1,0 +1,2 @@
+text: first
+image: ${PYTHON_IMAGE:?}

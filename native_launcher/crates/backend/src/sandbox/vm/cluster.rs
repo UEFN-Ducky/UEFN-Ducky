@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::super::cluster_options::{self, Config};
+use super::super::net_rules::{self, BuildNetwork};
 use super::super::runtimes::{self, Arch, Os, Target};
-use super::super::wsl;
+use super::super::{kube_check, resource_control, signatures, wsl};
 use super::at_close::Answer;
 use super::contracts::{Budget, OwnerKey};
-use super::{kind, rootless};
+use super::{budget, kind, rootless, windows};
 
 /// S1.5: rootless kind on WSL broke (shared cgroup tree, nft-only netavark), so the
 /// Windows cluster machine is rootful, which Podman allows from WSL 2.7.5 on.
@@ -240,6 +242,9 @@ pub struct GuestCall {
     pub outputs: Vec<(String, String, PathBuf)>,
     /// VM files removed after a call that worked.
     pub removes: Vec<String>,
+    /// (new VM folder helm writes into, the sandbox's folder its files come back to, whether a
+    /// folder of the same name there stops them) after a call that worked.
+    pub folders: Vec<(String, PathBuf, bool)>,
     /// This call's staging folder in the VM.
     pub stage: String,
 }
@@ -247,7 +252,7 @@ pub struct GuestCall {
 impl GuestCall {
     /// Inputs or outputs pass through [`Self::stage`], which goes after the call.
     pub fn staged(&self) -> bool {
-        !self.inputs.is_empty() || !self.outputs.is_empty()
+        !self.inputs.is_empty() || !self.outputs.is_empty() || !self.folders.is_empty()
     }
 
     /// Root script: the call, then (only when it worked) its outputs staged for the guest user
@@ -259,9 +264,15 @@ impl GuestCall {
             format!("mkdir -p {} {} {} {}", wsl::quote(&format!("{GUEST_ROOT}/kube")), helm("cache"), helm("config"), helm("data")),
             format!("export KIND_EXPERIMENTAL_PROVIDER=podman HELM_CACHE_HOME={} HELM_CONFIG_HOME={} HELM_DATA_HOME={}", helm("cache"), helm("config"), helm("data")),
             "cd /".to_string(),
-            format!("{}; code=$?", quoted.join(" ")),
         ];
         let mut after: Vec<String> = Vec::new();
+        for (guest, ..) in &self.folders {
+            let guest = wsl::quote(guest);
+            lines.push(format!("mkdir -p {guest}"));
+            // The guest user copies it out, and a link would bring the VM's own files along.
+            after.push(format!("find {guest} -type l -delete; chown -R \"${{SUDO_UID:-0}}:${{SUDO_GID:-0}}\" {guest}; chmod -R u+rwX {guest}"));
+        }
+        lines.push(format!("{}; code=$?", quoted.join(" ")));
         if !self.outputs.is_empty() {
             after.push(format!("mkdir -p {}", wsl::quote(&format!("{}/out", self.stage))));
         }
@@ -283,7 +294,9 @@ impl GuestCall {
 /// `args` for `exe` (a VM path from [`guest_tools`]) as the VM runs them. A kubeconfig in
 /// `kube_dir` lives in the VM ([`GUEST_ROOT`]`/kube`): kind's create and export copy it back to
 /// the Mac, kind's delete removes it. Any other file in `kube_dir` (a kind config, an image
-/// archive) or in `sandboxes` (a checked `-f` file, a chart) is copied in for this call only.
+/// archive) or in `sandboxes` (a checked `-f` file, a chart) is copied in for this call only; a
+/// folder of `sandboxes` that helm writes into is a new one in the VM, whose files come back.
+/// A flag that lists files (`--from-file key=path,path`) has each of them copied in.
 /// Everything else passes as given.
 pub fn guest_call(exe: &Path, args: &[String], kube_dir: &Path, sandboxes: &Path, id: &str) -> GuestCall {
     let is_kind = exe.file_name().is_some_and(|name| name == "kind");
@@ -291,7 +304,8 @@ pub fn guest_call(exe: &Path, args: &[String], kube_dir: &Path, sandboxes: &Path
     let (writes, deletes) = (verb("create", "cluster") || verb("export", "kubeconfig"), verb("delete", "cluster"));
     let mut call = GuestCall { stage: format!("{GUEST_STAGE}/{id}"), ..GuestCall::default() };
     call.argv.push(exe.to_string_lossy().replace('\\', "/"));
-    for arg in args {
+    let helm = exe.file_name().is_some_and(|name| name == "helm").then(|| args.get(if args.first().is_some_and(|word| word == "--kubeconfig") { 2 } else { 0 })).flatten();
+    for (at, arg) in args.iter().enumerate() {
         let (prefix, value) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with('-') => (format!("{flag}="), value),
             _ => (String::new(), arg.as_str()),
@@ -300,7 +314,13 @@ pub fn guest_call(exe: &Path, args: &[String], kube_dir: &Path, sandboxes: &Path
         let in_kube = path.strip_prefix(kube_dir).ok().filter(|rel| !rel.as_os_str().is_empty());
         let in_sandbox = path.strip_prefix(sandboxes).ok().filter(|rel| !rel.as_os_str().is_empty());
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let mapped = if in_kube.is_some() && name.ends_with(".kubeconfig") {
+        let flag = if prefix.is_empty() { at.checked_sub(1).map_or("", |before| args[before].as_str()) } else { prefix.trim_end_matches('=') };
+        let made = in_sandbox.is_some() && helm.is_some_and(|verb| kind::makes_folder(verb, flag));
+        let mapped = if made {
+            let guest = format!("{}/made/{}", call.stage, call.folders.len());
+            call.folders.push((guest.clone(), path.to_path_buf(), helm.is_some_and(|verb| verb == "pull")));
+            guest
+        } else if in_kube.is_some() && name.ends_with(".kubeconfig") {
             let guest = format!("{GUEST_ROOT}/kube/{name}");
             if writes {
                 call.outputs.push((guest.clone(), format!("{}/out/{}", call.stage, call.outputs.len()), path.to_path_buf()));
@@ -309,16 +329,54 @@ pub fn guest_call(exe: &Path, args: &[String], kube_dir: &Path, sandboxes: &Path
                 call.removes.push(guest.clone());
             }
             guest
-        } else if in_kube.is_some() || in_sandbox.is_some() {
-            let folder = format!("{}/in/{}", call.stage, call.inputs.len());
-            call.inputs.push((path.to_path_buf(), folder.clone()));
-            format!("{folder}/{name}")
+        } else if let Some(keyed) = kind::lists_files(flag) {
+            let parts = value.split(',').map(|part| {
+                let (key, file) = part.split_once('=').filter(|_| keyed).map_or((String::new(), part), |(key, file)| (format!("{key}="), file));
+                copied_in(&mut call, Path::new(file), [kube_dir, sandboxes]).map_or_else(|| part.to_string(), |guest| format!("{key}{guest}"))
+            });
+            parts.collect::<Vec<_>>().join(",")
         } else {
-            value.to_string()
+            copied_in(&mut call, path, [kube_dir, sandboxes]).unwrap_or_else(|| value.to_string())
         };
         call.argv.push(format!("{prefix}{mapped}"));
     }
     call
+}
+
+/// `path`'s place in the VM, copied in for this call; None when it lies in none of `roots`.
+fn copied_in(call: &mut GuestCall, path: &Path, roots: [&Path; 2]) -> Option<String> {
+    let inside = roots.iter().any(|root| path.strip_prefix(root).is_ok_and(|rel| !rel.as_os_str().is_empty()));
+    let name = path.file_name().filter(|_| inside)?.to_string_lossy().into_owned();
+    let folder = format!("{}/in/{}", call.stage, call.inputs.len());
+    call.inputs.push((path.to_path_buf(), folder.clone()));
+    Some(format!("{folder}/{name}"))
+}
+
+/// The files helm wrote, from `from` into the sandbox's folder `to`: an old file is replaced, and
+/// no link there is followed. `fresh`: a folder that is there already stops all of it, as helm
+/// itself refuses to unpack a chart over another.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn bring_home(from: &Path, to: &Path, fresh: bool) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("{} could not be written: {error}", to.display());
+    let entries = std::fs::read_dir(from).and_then(|entries| entries.collect::<Result<Vec<_>, _>>()).map_err(failed)?;
+    let there = |entry: &std::fs::DirEntry| std::fs::symlink_metadata(to.join(entry.file_name())).ok();
+    let folder = |entry: &std::fs::DirEntry| entry.file_type().is_ok_and(|kind| kind.is_dir());
+    if let Some(entry) = entries.iter().find(|entry| folder(entry) && there(entry).is_some_and(|meta| fresh || !meta.is_dir())) {
+        return Err(format!("{} is there already; nothing was written", to.join(entry.file_name()).display()));
+    }
+    std::fs::create_dir_all(to).map_err(failed)?;
+    for entry in &entries {
+        let target = to.join(entry.file_name());
+        if folder(entry) {
+            bring_home(&entry.path(), &target, false)?;
+        } else if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            if there(entry).is_some_and(|meta| !meta.is_dir()) {
+                std::fs::remove_file(&target).map_err(failed)?;
+            }
+            std::fs::copy(entry.path(), &target).map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// Prints the machine's mount table, [`LISTED`], then whatever `/mnt/c` and `/Users` hold;
@@ -390,6 +448,33 @@ pub trait Host: Send + Sync {
     /// `podman network rm <network>` in the cluster machine (never forced: a network a
     /// container still uses is refused by Podman itself).
     async fn network_rm(&self, network: &str) -> Result<(), String>;
+    /// What the project's network rule lets its programs reach.
+    fn network(&self, owner: &OwnerKey) -> BuildNetwork {
+        net_rules::for_build(&owner.chat, &owner.sandbox)
+    }
+    /// The project has a list of allowed images; one that can't be read counts as one.
+    async fn has_image_list(&self, owner: &OwnerKey) -> bool {
+        let list = signatures::agent(json!({"action": "list"}), json!({"conv_id": owner.chat})).await;
+        list["code"] != "unsupported" && (list["ok"] != true || list["images"].as_array().is_some_and(|images| !images.is_empty()))
+    }
+    /// An address that kubectl or helm would fetch leads to this PC or the home network: they run
+    /// on the PC, where the VM's own block doesn't reach.
+    async fn leads_home(&self, link: &str) -> bool {
+        crate::sandbox::fetch::leads_home(link).await
+    }
+    /// The list's answer for one image, as every other pull asks it.
+    async fn listed(&self, owner: &OwnerKey, image: &str) -> Result<(), String> {
+        let (chat, image) = (owner.chat.clone(), image.to_string());
+        tokio::task::spawn_blocking(move || signatures::listed(&chat, &image)).await.unwrap_or_else(|error| Err(error.to_string()))
+    }
+    /// The Kubernetes version and the number of nodes chosen for `owner`'s cluster.
+    fn config(&self, owner: &OwnerKey) -> Config {
+        cluster_options::config_for(owner)
+    }
+    /// The memory all clusters may use: the person's Clusters budget, never more than the machine has.
+    fn budget_mb(&self) -> u64 {
+        budget::cluster_budget(resource_control::now().settings.clusters).budget.memory_mb.min(u64::from(MEMORY_MB))
+    }
 }
 
 /// The ssh to a guest was dropped before any command ran (the guest still booting), as
@@ -401,6 +486,30 @@ fn ssh_dropped(reason: &str) -> bool {
 /// The podman network kind puts every cluster's node on: two clusters share it.
 pub const KIND_NETWORK: &str = "kind";
 
+/// Root script in the cluster machine: the subnets of [`KIND_NETWORK`], on one line.
+const KIND_SUBNETS: &str = "podman network inspect kind --format '{{range .Subnets}}{{.Subnet}} {{end}}'";
+
+/// The IPv4 subnet in what [`KIND_SUBNETS`] printed (kind's network has an IPv6 one too).
+fn node_subnet(said: &str) -> Option<&str> {
+    said.split_whitespace().find(|subnet| {
+        subnet.split_once('/').is_some_and(|(ip, bits)| ip.parse::<std::net::Ipv4Addr>().is_ok() && bits.parse::<u8>().is_ok_and(|bits| (1..=32).contains(&bits)))
+    })
+}
+
+/// Root script in the cluster machine: load the home-network block for `subnet` into `node`'s own
+/// namespace, then print what is loaded there ([`windows::node_lan_closed`] reads it). One word
+/// per line: the script crosses ssh as a single line.
+fn node_lan_script(node: &str, subnet: &str) -> String {
+    let rules: Vec<String> = windows::node_lan_rules(subnet).lines().map(wsl::quote).collect();
+    format!("{}; printf '%s\\n' {} | podman exec -i {node} nft -f - && podman exec {node} nft list table inet ducky_lan", windows::LAN_MODULES_SCRIPT, rules.join(" "))
+}
+
+/// Root script in the cluster machine: `node` never starts with the machine, whatever kind made it
+/// with; only Ducky starts it. An older Podman can't change that, which is no reason to stop.
+fn no_restart_script(node: &str) -> String {
+    format!("podman update --restart=no {node} >/dev/null 2>&1 || true")
+}
+
 /// A create that failed because the `kind` network's DNS (aardvark-dns) still held port 53
 /// from a cluster deleted a moment before (`failed to bind udp listener on [...]:53`).
 fn stale_dns(error: &str) -> bool {
@@ -409,13 +518,27 @@ fn stale_dns(error: &str) -> bool {
 
 /// At most this many clusters run at once (the clusters' budget is 4 GB and 2 cores).
 pub const MAX_CLUSTERS: usize = 2;
-/// Each cluster's share of the clusters' budget.
+/// The share of the clusters' budget a cluster of one node gets; [`cluster_share`] has the others.
 pub const CLUSTER_SHARE: Budget = Budget { memory_mb: MEMORY_MB as u64 / MAX_CLUSTERS as u64, cpus: CPUS / MAX_CLUSTERS as u32 };
 const CREATE_SECONDS: u64 = 600;
 const DELETE_SECONDS: u64 = 300;
 const LOAD_SECONDS: u64 = 600;
-/// What a stop does, said in every stop answer.
-pub const STOP_EXPLAINED: &str = "Stopping deletes this sandbox's disposable test cluster and everything in it (pods, services, claims). Built images and named volumes outside it stay.";
+/// How long a cluster that was started again gets until its nodes are Ready (13 s measured), and
+/// how often it is asked: its API refuses every connection for the first seconds.
+const READY_WAIT: Duration = Duration::from_secs(180);
+const READY_LOOK: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 2000 });
+/// How often a node is stopped that Podman killed but didn't see die in time: on a busy PC a whole
+/// node takes longer to end than Podman waits.
+const STOP_TRIES: u32 = 5;
+const STILL_DYING: &str = "did not die within";
+/// What a removal does, said in every answer of one.
+pub const STOP_EXPLAINED: &str = "Removing deletes this sandbox's disposable test cluster and everything in it (pods, services, claims). Built images and named volumes outside it stay.";
+/// What [`ClusterMachine::halt_cluster`] does, said in its answer.
+pub const HALT_EXPLAINED: &str = "The cluster is stopped and uses no memory. Everything in it is kept and comes back with the next start.";
+/// What a delete in a stopped cluster adds to its answer.
+const HALTED_AGAIN: &str = "The cluster was stopped before this, so it is stopped again.";
+/// The answer to a command for a cluster that was stopped on purpose.
+pub const HALTED: &str = "This sandbox's cluster is stopped; its work is kept. Start it with sandbox_k8s_start.";
 pub const NO_CLUSTER: &str = "This sandbox has no cluster. Start one with sandbox_k8s_start.";
 
 /// The kind cluster for one sandbox: `ducky-<chat>-<hash of chat and sandbox>`, short enough
@@ -445,9 +568,98 @@ pub fn cluster_image(image: &str) -> String {
     format!("localhost/{image}")
 }
 
-/// kind's cluster config: the API on 127.0.0.1 only, one node, nothing of the PC mounted.
-pub fn kind_config() -> &'static str {
-    "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnetworking:\n  apiServerAddress: \"127.0.0.1\"\nnodes:\n- role: control-plane\n"
+/// kind's cluster config: the API on 127.0.0.1 only, one control plane and the other nodes as
+/// workers, each on the chosen version's image, nothing of the PC mounted.
+pub fn kind_config(config: &Config) -> String {
+    let mut out = String::from("kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnetworking:\n  apiServerAddress: \"127.0.0.1\"\nnodes:\n");
+    for at in 0..config.nodes.max(1) {
+        out += &format!("{NODE_LINE}{}\n  image: \"{}\"\n", if at == 0 { "control-plane" } else { "worker" }, config.image);
+    }
+    out
+}
+
+/// How each node starts in [`kind_config`].
+const NODE_LINE: &str = "- role: ";
+
+/// The budget of a cluster of `nodes`. Two of them fit beside each other with one node each; a
+/// bigger one has the machine for itself, both cores included.
+pub fn cluster_share(nodes: u32) -> Budget {
+    Budget { memory_mb: cluster_options::need_mb(nodes), cpus: (CLUSTER_SHARE.cpus * nodes).min(CPUS) }
+}
+
+/// `node`'s part of its cluster's budget: the parts add up to [`cluster_share`]'s memory.
+fn node_share(node: &str) -> Budget {
+    let first = cluster_options::need_mb(1);
+    Budget { memory_mb: if node.ends_with(CONTROL) { first } else { cluster_options::need_mb(2) - first }, cpus: CLUSTER_SHARE.cpus }
+}
+
+/// How kind names a cluster's first node, after the cluster's own name.
+const CONTROL: &str = "-control-plane";
+
+/// Root script in the cluster machine: the state and name of every kind node, stopped ones too.
+const KIND_NODES: &str = "podman ps -a --filter label=io.x-k8s.kind.cluster --format '{{.State}} {{.Names}}'";
+
+/// One node container of a kind cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KindNode {
+    cluster: String,
+    name: String,
+    up: bool,
+}
+
+/// The nodes in what [`KIND_NODES`] printed, each cluster's control plane first. kind names them
+/// `<cluster>-control-plane`, `<cluster>-worker`, `<cluster>-worker2`; other names are left out.
+fn kind_nodes(said: &str) -> Vec<KindNode> {
+    let mut out: Vec<KindNode> = said
+        .lines()
+        .filter_map(|line| {
+            let (state, name) = line.trim().split_once(' ')?;
+            let worker = || name.rsplit_once("-worker").filter(|(_, at)| at.bytes().all(|b| b.is_ascii_digit())).map(|(cluster, _)| cluster);
+            let cluster = name.strip_suffix(CONTROL).or_else(worker)?;
+            Some(KindNode { cluster: cluster.into(), name: name.into(), up: state == "running" })
+        })
+        .collect();
+    out.sort_by_key(|node| (node.cluster.clone(), !node.name.ends_with(CONTROL), node.name.clone()));
+    out
+}
+
+/// The names of `cluster`'s nodes in `there`, its control plane first.
+fn nodes_of(there: &[KindNode], cluster: &str) -> Vec<String> {
+    there.iter().filter(|node| node.cluster == cluster).map(|node| node.name.clone()).collect()
+}
+
+/// Why a cluster of `nodes` has no room within `budget` MB, or None. The clusters in `starting`
+/// and those with a running node hold their shares; a stopped one holds no memory.
+fn no_room(cluster: &str, nodes: u32, budget: u64, there: &[KindNode], starting: &BTreeMap<String, OwnerKey>) -> Option<String> {
+    let up = there.iter().filter(|node| node.up && node.cluster.starts_with("ducky-")).map(|node| &node.cluster);
+    let others: std::collections::BTreeSet<&String> = starting.keys().chain(up).filter(|name| *name != cluster).collect();
+    let names = others.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ");
+    if others.len() >= MAX_CLUSTERS {
+        return Some(format!("{MAX_CLUSTERS} clusters are already running ({names}). Stop one with sandbox_k8s_stop first."));
+    }
+    let used: u64 = others.iter().map(|other| cluster_share(nodes_of(there, other).len().max(1) as u32).memory_mb).sum();
+    let (need, free) = (cluster_share(nodes).memory_mb, budget.saturating_sub(used));
+    if need <= free {
+        return None;
+    }
+    let fits = match cluster_options::nodes_that_fit(free) {
+        0 => "Not even one node fits.".to_string(),
+        fits => format!("Up to {fits} node(s) fit."),
+    };
+    let stop = if names.is_empty() { String::new() } else { format!(" {names} runs too: stop it with sandbox_k8s_stop for more room.") };
+    Some(format!("A cluster of {nodes} node(s) needs {need} MB and {free} MB of the clusters' {budget} MB are free. {fits}{stop}"))
+}
+
+/// The cluster machine's own memory, as its kernel says it.
+const VM_MEMORY: &str = "grep MemTotal /proc/meminfo";
+/// What a machine given [`MEMORY_MB`] says at least: its kernel keeps some for itself.
+const FULL_VM_MB: u64 = MEMORY_MB as u64 * 7 / 8;
+
+/// Why a cluster of `nodes` is too much for the machine whose [`VM_MEMORY`] is `said`: more than
+/// one node was only ever measured in a machine with all of [`MEMORY_MB`].
+fn small_vm(nodes: u32, said: &str) -> Option<String> {
+    let mb = said.split_whitespace().nth(1).and_then(|kb| kb.parse::<u64>().ok()).unwrap_or(0) / 1024;
+    (nodes > 1 && mb < FULL_VM_MB).then(|| format!("A cluster of {nodes} nodes needs a cluster machine with {MEMORY_MB} MB; this one has {mb} MB. 1 node fits."))
 }
 
 #[derive(Debug)]
@@ -677,6 +889,9 @@ impl<H: Host> ClusterMachine<H> {
             return json!({"ok": false, "refused": true, "error": unavailable(&reason)});
         }
         self.mark(true);
+        if already {
+            self.keep_halted_down().await;
+        }
         // Every start comes here, on whatever runtime its caller made: the watch has its own.
         // Tests' machines are their own, never the app's, so they start none.
         if !cfg!(test) {
@@ -687,6 +902,29 @@ impl<H: Host> ClusterMachine<H> {
             "ok": true, "machine": name, "drives_hidden": true, "already": already,
             "kind": tools.kind.to_string_lossy(), "kubectl": tools.kubectl.to_string_lossy(), "helm": tools.helm.to_string_lossy(),
         })
+    }
+
+    /// The machine just started: a node of a cluster that was stopped on purpose which came up
+    /// with it is stopped again. Skipped while another backend brings a cluster up.
+    async fn keep_halted_down(&self) {
+        let Some(turn) = open_lock(self.start_lock.clone()).await else { return };
+        if turn.try_lock().is_err() {
+            return;
+        }
+        let mut halted = Vec::new();
+        for (cluster, _) in self.kept_owners() {
+            if self.halted(&cluster).await {
+                halted.push(cluster);
+            }
+        }
+        if halted.is_empty() {
+            return;
+        }
+        let Ok(said) = self.host.shell(true, KIND_NODES).await else { return };
+        let up: Vec<String> = kind_nodes(&said).into_iter().filter(|node| node.up && halted.contains(&node.cluster)).map(|node| node.name).collect();
+        if let Err(why) = self.stop_nodes(&up).await {
+            tracing::warn!("a stopped cluster came up with its machine and could not be stopped again: {why}");
+        }
     }
 
     /// Stop the machine (idle); waits for a setup in progress.
@@ -765,8 +1003,18 @@ impl<H: Host> ClusterMachine<H> {
         self.kube_dir.join(format!("{cluster}.owner.json"))
     }
 
-    async fn keep_owner(&self, cluster: &str, owner: &OwnerKey) {
-        let _ = tokio::fs::write(self.owner_file(cluster), json!({"chat": owner.chat, "sandbox": owner.sandbox}).to_string()).await;
+    /// `halted`: stopped on purpose, so only a start brings it back, never the next command.
+    async fn keep_owner(&self, cluster: &str, owner: &OwnerKey, halted: bool) {
+        let _ = tokio::fs::write(self.owner_file(cluster), json!({"chat": owner.chat, "sandbox": owner.sandbox, "halted": halted}).to_string()).await;
+    }
+
+    /// `cluster` was stopped on purpose and not started since.
+    async fn halted(&self, cluster: &str) -> bool {
+        if self.registry().contains_key(cluster) {
+            return false;
+        }
+        let kept = tokio::fs::read_to_string(self.owner_file(cluster)).await.unwrap_or_default();
+        serde_json::from_str::<Value>(&kept).is_ok_and(|kept| kept["halted"] == true)
     }
 
     /// The owners kept on disk; a record whose name isn't `cluster_name(owner)` is ignored.
@@ -796,6 +1044,17 @@ impl<H: Host> ClusterMachine<H> {
         tokio::fs::metadata(self.kubeconfig(cluster)).await.is_ok_and(|meta| meta.is_file())
     }
 
+    /// Why `owner`'s project may have no cluster now (`kind::network_refusal`), naming the one it
+    /// still has from before the rule.
+    async fn network_refusal(&self, owner: &OwnerKey, cluster: &str) -> Option<Value> {
+        let network = self.host.network(owner);
+        if network == BuildNetwork::Open {
+            return None;
+        }
+        let there = self.owns(owner, cluster).await.then_some(cluster);
+        kind::network_refusal(&network, &owner.sandbox, there).map(|error| json!({"ok": false, "refused": true, "error": error}))
+    }
+
     /// The machine up and the tools ready (starting the machine after an idle stop).
     async fn ready_tools(&self) -> Result<kind::Tools, Value> {
         if let Some(tools) = self.tools.lock().unwrap_or_else(|poison| poison.into_inner()).clone().filter(|_| self.is_up()) {
@@ -820,9 +1079,14 @@ impl<H: Host> ClusterMachine<H> {
     /// from before a restart is adopted (its node started), never made again.
     pub async fn start_cluster(&self, owner: &OwnerKey) -> Value {
         let cluster = cluster_name(owner);
-        let already = || json!({"ok": true, "cluster": cluster, "already": true, "memory_mb": CLUSTER_SHARE.memory_mb, "cpus": CLUSTER_SHARE.cpus});
+        if let Some(refused) = self.network_refusal(owner, &cluster).await {
+            return refused;
+        }
         if self.registry().contains_key(&cluster) {
-            return already();
+            return self.already(&cluster).await;
+        }
+        if let Some((why, fix)) = crate::sandbox::slow_vm::refuses(crate::sandbox::slow_vm::Heavy::Cluster) {
+            return json!({"ok": false, "refused": true, "error": why, "fix": fix});
         }
         if let Err(reason) = self.host.runs_kind() {
             return json!({"ok": false, "refused": true, "error": reason});
@@ -841,27 +1105,27 @@ impl<H: Host> ClusterMachine<H> {
             Ok(turn) => turn,
             Err(why) => return json!({"ok": false, "error": why}),
         };
-        let existing = match self.existing(&tools).await {
-            Ok(existing) => existing,
+        let (existing, there) = match self.listed(&tools).await {
+            Ok(listed) => listed,
             Err(error) => return json!({"ok": false, "error": format!("Ducky couldn't list the machine's clusters ({error}), so it made none.")}),
         };
         // The name is this sandbox's own (`cluster_name`): listed means it is this sandbox's.
         let adopt = existing.contains(&cluster);
-        {
-            let mut running = self.registry();
-            if running.contains_key(&cluster) {
-                return already();
+        let config = self.host.config(owner);
+        if !adopt && config.nodes > 1 {
+            let said = self.host.shell(false, VM_MEMORY).await.unwrap_or_default();
+            if let Some(error) = small_vm(config.nodes, &said) {
+                return json!({"ok": false, "refused": true, "error": error});
             }
-            // Every Ducky cluster in the machine counts, adopted or not yet.
-            let others: std::collections::BTreeSet<&String> = running.keys().chain(existing.iter().filter(|n| n.starts_with("ducky-"))).filter(|n| **n != cluster).collect();
-            if !adopt && others.len() >= MAX_CLUSTERS {
-                let names: Vec<&str> = others.iter().map(|n| n.as_str()).collect();
-                return json!({"ok": false, "refused": true, "error": format!("{MAX_CLUSTERS} clusters are already running ({}). Stop one with sandbox_k8s_stop first.", names.join(", "))});
-            }
-            // Held while it starts, so a third start can't race past the limit.
-            running.insert(cluster.clone(), owner.clone());
         }
-        let answer = if adopt { self.adopt(&cluster, owner, &tools).await } else { self.create_cluster(&cluster, owner, &tools).await };
+        // None: another start of this sandbox's cluster was first.
+        let slot = if adopt { self.take_slot(&cluster, owner, nodes_of(&there, &cluster).len() as u32, u64::from(MEMORY_MB), &there) } else { self.take_slot(&cluster, owner, config.nodes, self.host.budget_mb(), &there) };
+        match slot {
+            Some(Ok(())) => {}
+            Some(Err(error)) => return json!({"ok": false, "refused": true, "error": error}),
+            None => return self.already(&cluster).await,
+        }
+        let answer = if adopt { self.adopt(&cluster, owner, &tools, &nodes_of(&there, &cluster)).await } else { self.create_cluster(&cluster, owner, &tools, &config).await };
         if answer["ok"] == true {
             self.cluster_started();
         } else {
@@ -870,69 +1134,161 @@ impl<H: Host> ClusterMachine<H> {
         answer
     }
 
+    /// The kind clusters in the machine and their node containers.
+    async fn listed(&self, tools: &kind::Tools) -> Result<(Vec<String>, Vec<KindNode>), String> {
+        Ok((self.existing(tools).await?, kind_nodes(&self.host.shell(true, KIND_NODES).await?)))
+    }
+
+    /// `cluster` in the registry when a cluster of `nodes` has room ([`no_room`]), held while it
+    /// starts, so another start can't race past the limits. None: it is in there already.
+    fn take_slot(&self, cluster: &str, owner: &OwnerKey, nodes: u32, budget: u64, there: &[KindNode]) -> Option<Result<(), String>> {
+        let mut running = self.registry();
+        if running.contains_key(cluster) {
+            return None;
+        }
+        if let Some(error) = no_room(cluster, nodes, budget, there, &running) {
+            return Some(Err(error));
+        }
+        running.insert(cluster.to_string(), owner.clone());
+        Some(Ok(()))
+    }
+
+    /// The answer for a cluster that runs, its size read from the config kind made it with.
+    async fn already(&self, cluster: &str) -> Value {
+        let config = tokio::fs::read_to_string(self.kube_dir.join(format!("{cluster}.kind.yaml"))).await.unwrap_or_default();
+        let nodes = config.lines().filter(|line| line.starts_with(NODE_LINE)).count().max(1) as u32;
+        let share = cluster_share(nodes);
+        json!({"ok": true, "cluster": cluster, "already": true, "nodes": nodes, "memory_mb": share.memory_mb, "cpus": share.cpus})
+    }
+
     /// The node held to its share; one retry. Err: it couldn't be, so it must not run.
-    async fn cap(&self, cluster: &str) -> Result<(), String> {
-        let node = format!("{cluster}-control-plane");
-        match self.host.limit_node(&node, CLUSTER_SHARE).await {
+    async fn cap(&self, node: &str) -> Result<(), String> {
+        match self.host.limit_node(node, node_share(node)).await {
             Ok(()) => Ok(()),
-            Err(_) => self.host.limit_node(&node, CLUSTER_SHARE).await,
+            Err(_) => self.host.limit_node(node, node_share(node)).await,
         }
     }
 
-    fn started_answer(cluster: &str) -> Value {
+    /// Every one of `nodes` closed to the home network, then held to its share; `start` starts
+    /// each first. Err ("be closed to …") ends the sentence of who must take the cluster down.
+    async fn hold(&self, nodes: &[String], start: bool) -> Result<(), String> {
+        for node in nodes {
+            if start {
+                self.host.node("start", node).await.map_err(|why| format!("start its node {node} ({why})"))?;
+            }
+            // First of all: its pods come back with it.
+            self.block_lan(node).await.map_err(|why| format!("be closed to your home network ({why})"))?;
+        }
+        for node in nodes {
+            self.cap(node).await.map_err(|why| format!("be held to its memory share ({why})"))?;
+            let _ = self.host.shell(true, &no_restart_script(node)).await;
+        }
+        Ok(())
+    }
+
+    /// The home network closed to the pods on `node`, after EACH start of it: the rules sit in the
+    /// node's own network namespace, which goes with every stop. Err: they are not all in place, so
+    /// the node must not run. The same on every system: the Lima VM's nodes are root's containers
+    /// too, so `lan_script`'s rootless chain never sees them, and that VM's own firewall
+    /// (`macos::host_block_rules_for`) refuses the PC's addresses only.
+    async fn block_lan(&self, node: &str) -> Result<(), String> {
+        let said = self.host.shell(true, KIND_SUBNETS).await?;
+        let subnet = node_subnet(&said).ok_or_else(|| format!("the subnet of the {KIND_NETWORK} network is unknown ({})", said.trim()))?;
+        windows::node_lan_closed(&self.host.shell(true, &node_lan_script(node, subnet)).await?)
+    }
+
+    fn started_answer(cluster: &str, nodes: u32) -> Value {
+        let share = cluster_share(nodes);
         json!({
-            "ok": true, "cluster": cluster, "api": "127.0.0.1",
-            "memory_mb": CLUSTER_SHARE.memory_mb, "cpus": CLUSTER_SHARE.cpus, "memory_capped": true,
-            "memory": format!("uses up to {} MB and {} core of the clusters' {MEMORY_MB} MB and {CPUS} cores", CLUSTER_SHARE.memory_mb, CLUSTER_SHARE.cpus),
+            "ok": true, "cluster": cluster, "api": "127.0.0.1", "nodes": nodes,
+            "memory_mb": share.memory_mb, "cpus": share.cpus, "memory_capped": true,
+            "memory": format!("{nodes} node(s) use up to {} MB and {} core(s) together, of the clusters' {MEMORY_MB} MB and {CPUS} cores", share.memory_mb, share.cpus),
             "note": "Run kubectl and helm with sandbox_k8s; its kubeconfig stays in Ducky's data folder.",
         })
     }
 
     /// A cluster that was in the machine before this call (a Ducky restart, a stopped machine):
-    /// its node started, held to its share and Ready. Nothing of it is ever deleted here; a node
-    /// that can't be capped is stopped again, never left running uncapped.
-    async fn adopt(&self, cluster: &str, owner: &OwnerKey, tools: &kind::Tools) -> Value {
-        let node = format!("{cluster}-control-plane");
-        let kubeconfig = self.kubeconfig(cluster);
-        if !tokio::fs::metadata(&kubeconfig).await.is_ok_and(|meta| meta.is_file()) {
-            let _ = tokio::fs::create_dir_all(&self.kube_dir).await;
-            let args: Vec<String> = vec!["export".into(), "kubeconfig".into(), "--name".into(), cluster.into(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()];
-            if let Err(error) = self.host.tool(&tools.kind, &args, kind::COMMAND_TIMEOUT_SECS).await {
-                return json!({"ok": false, "error": format!("The cluster {cluster} is there but its kubeconfig couldn't be written: {error}")});
-            }
+    /// its nodes started, closed to the home network, held to their shares and Ready. Nothing of it
+    /// is ever deleted here; when one step fails all its nodes are stopped, never left running.
+    async fn adopt(&self, cluster: &str, owner: &OwnerKey, tools: &kind::Tools, nodes: &[String]) -> Value {
+        if let Err(why) = self.bring_back(cluster, tools, nodes).await {
+            self.stop_nodes(nodes).await.ok();
+            return json!({"ok": false, "error": format!("The cluster {cluster} couldn't {why}, so Ducky stopped it. Its data is kept.")});
         }
-        if let Err(error) = self.host.node("start", &node).await {
-            return json!({"ok": false, "error": format!("The cluster {cluster} is there but its node didn't start: {error}")});
-        }
-        if let Err(why) = self.cap(cluster).await {
-            let _ = self.host.node("stop", &node).await;
-            return json!({"ok": false, "error": format!("The cluster {cluster} couldn't be held to its memory share ({why}), so Ducky stopped it rather than run it without a limit. Its data is kept.")});
-        }
-        let wait: Vec<String> = ["wait", "--for=condition=Ready", "node", "--all", "--timeout=120s", "--kubeconfig"].into_iter().map(String::from).chain([kubeconfig.to_string_lossy().into_owned()]).collect();
-        if let Err(error) = self.host.tool(&tools.kubectl, &wait, CREATE_SECONDS).await {
-            return json!({"ok": false, "error": format!("The cluster {cluster} started but its node isn't Ready: {error}")});
-        }
-        self.keep_owner(cluster, owner).await;
-        let mut answer = Self::started_answer(cluster);
+        self.keep_owner(cluster, owner, false).await;
+        let mut answer = Self::started_answer(cluster, nodes.len() as u32);
         answer["adopted"] = json!(true);
         answer
     }
 
-    /// First use after a restart: this sandbox's cluster adopted (node running) before a command.
+    async fn bring_back(&self, cluster: &str, tools: &kind::Tools, nodes: &[String]) -> Result<(), String> {
+        if nodes.is_empty() {
+            return Err("start (none of its nodes is there)".into());
+        }
+        self.hold(nodes, true).await?;
+        // Written again each time: the API's port may have changed, and the file may be gone. After
+        // the start, as kind reads it out of the running control plane.
+        let kubeconfig = self.kubeconfig(cluster);
+        let had = tokio::fs::metadata(&kubeconfig).await.is_ok_and(|meta| meta.is_file());
+        let _ = tokio::fs::create_dir_all(&self.kube_dir).await;
+        let args: Vec<String> = vec!["export".into(), "kubeconfig".into(), "--name".into(), cluster.into(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()];
+        if let (Err(error), false) = (self.host.tool(&tools.kind, &args, kind::COMMAND_TIMEOUT_SECS).await, had) {
+            return Err(format!("get its kubeconfig ({error})"));
+        }
+        let wait: Vec<String> = ["wait", "--for=condition=Ready", "node", "--all", "--timeout=120s", "--kubeconfig"].into_iter().map(String::from).chain([kubeconfig.to_string_lossy().into_owned()]).collect();
+        let started = Instant::now();
+        while let Err(error) = self.host.tool(&tools.kubectl, &wait, CREATE_SECONDS).await {
+            if started.elapsed() >= READY_WAIT {
+                return Err(format!("get its nodes Ready ({error})"));
+            }
+            tokio::time::sleep(READY_LOOK).await;
+        }
+        Ok(())
+    }
+
+    /// `podman stop` on each of `nodes`, the control plane last; Err is the first that failed, the
+    /// others are stopped all the same.
+    async fn stop_nodes(&self, nodes: &[String]) -> Result<(), String> {
+        let mut done = Ok(());
+        for node in nodes.iter().rev() {
+            done = done.and(self.stop_node(node).await.map_err(|why| format!("{node}: {why}")));
+        }
+        done
+    }
+
+    /// `podman stop` on `node`, again while it is still dying ([`STOP_TRIES`]).
+    async fn stop_node(&self, node: &str) -> Result<(), String> {
+        for _ in 1..STOP_TRIES {
+            match self.host.node("stop", node).await {
+                Err(why) if why.contains(STILL_DYING) => tokio::time::sleep(READY_LOOK).await,
+                said => return said,
+            }
+        }
+        self.host.node("stop", node).await
+    }
+
+    /// First use after a restart: this sandbox's cluster adopted (nodes running) before a command.
     /// A kubeconfig whose cluster is gone is Ducky's own leftover: removed, and there is none.
     async fn wake(&self, owner: &OwnerKey, cluster: &str, tools: &kind::Tools) -> Result<(), Value> {
         if self.registry().contains_key(cluster) {
             return Ok(());
         }
-        let existing = self.existing(tools).await.map_err(|error| json!({"ok": false, "error": format!("Ducky couldn't list the machine's clusters ({error}).")}))?;
+        let (existing, there) = self.listed(tools).await.map_err(|error| json!({"ok": false, "error": format!("Ducky couldn't list the machine's clusters ({error}).")}))?;
         if !existing.iter().any(|n| n == cluster) {
             let _ = tokio::fs::remove_file(self.kubeconfig(cluster)).await;
             let _ = tokio::fs::remove_file(self.kube_dir.join(format!("{cluster}.kind.yaml"))).await;
             let _ = tokio::fs::remove_file(self.owner_file(cluster)).await;
             return Err(json!({"ok": false, "error": NO_CLUSTER}));
         }
-        self.registry().insert(cluster.to_string(), owner.clone());
-        let answer = self.adopt(cluster, owner, tools).await;
+        let nodes = nodes_of(&there, cluster);
+        // The machine's memory, not the person's budget: a cluster that is there can always be
+        // brought up to be emptied and removed.
+        match self.take_slot(cluster, owner, nodes.len() as u32, u64::from(MEMORY_MB), &there) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => return Err(json!({"ok": false, "refused": true, "error": error})),
+            None => return Ok(()),
+        }
+        let answer = self.adopt(cluster, owner, tools, &nodes).await;
         if answer["ok"] == true {
             self.cluster_started();
             Ok(())
@@ -956,12 +1312,12 @@ impl<H: Host> ClusterMachine<H> {
 
     /// Makes a cluster that wasn't in the machine before this call; a failure deletes only
     /// what this call made.
-    async fn create_cluster(&self, cluster: &str, owner: &OwnerKey, tools: &kind::Tools) -> Value {
+    async fn create_cluster(&self, cluster: &str, owner: &OwnerKey, tools: &kind::Tools, chosen: &Config) -> Value {
         let (kubeconfig, config) = (self.kubeconfig(cluster), self.kube_dir.join(format!("{cluster}.kind.yaml")));
-        if let Err(error) = tokio::fs::create_dir_all(&self.kube_dir).await.and(tokio::fs::write(&config, kind_config()).await) {
+        if let Err(error) = tokio::fs::create_dir_all(&self.kube_dir).await.and(tokio::fs::write(&config, kind_config(chosen)).await) {
             return json!({"ok": false, "error": format!("could not write the cluster config: {error}")});
         }
-        let args: Vec<String> = ["create", "cluster", "--name", cluster, "--image", kind::NODE_IMAGE, "--wait", "120s"]
+        let args: Vec<String> = ["create", "cluster", "--name", cluster, "--wait", "120s"]
             .into_iter()
             .map(String::from)
             .chain(["--config".into(), config.to_string_lossy().into_owned(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()])
@@ -976,7 +1332,7 @@ impl<H: Host> ClusterMachine<H> {
         }
         let failed = match made {
             Err(error) => Some(format!("Starting the cluster failed: {error}")),
-            Ok(_) => self.cap(cluster).await.err().map(|why| format!("The new cluster couldn't be held to its memory share ({why}), so Ducky removed it rather than run it without a limit.")),
+            Ok(_) => self.hold_new(cluster, chosen.nodes).await.err().map(|why| format!("The new cluster couldn't {why}, so Ducky removed it.")),
         };
         if let Some(error) = failed {
             // The name wasn't in the machine before this call (`start_cluster` adopts it then).
@@ -985,13 +1341,39 @@ impl<H: Host> ClusterMachine<H> {
             let _ = tokio::fs::remove_file(&config).await;
             return json!({"ok": false, "error": error});
         }
-        self.keep_owner(cluster, owner).await;
-        Self::started_answer(cluster)
+        self.keep_owner(cluster, owner, false).await;
+        Self::started_answer(cluster, chosen.nodes)
+    }
+
+    /// [`Self::hold`] for the cluster kind just made. Every node it was asked for has to be found:
+    /// one that isn't would run open and without a limit.
+    async fn hold_new(&self, cluster: &str, nodes: u32) -> Result<(), String> {
+        let there = nodes_of(&kind_nodes(&self.host.shell(true, KIND_NODES).await.map_err(|why| format!("list its nodes ({why})"))?), cluster);
+        if there.len() != nodes as usize {
+            return Err(format!("find all its nodes ({} of {nodes})", there.len()));
+        }
+        self.hold(&there, false).await
     }
 
     /// `sandbox_k8s(command)`: one checked kubectl or helm command against this sandbox's own
     /// cluster, with Ducky's kubeconfig, files only from `sandbox`, 120 s at most.
     pub async fn command(&self, owner: &OwnerKey, line: &str, sandbox: &Path) -> Value {
+        let refuse = |error: String| json!({"ok": false, "refused": true, "error": error});
+        let (argv, links) = match kind::check_command(line, sandbox).and_then(|argv| kind::links_given(&argv, sandbox).map(|links| (argv, links))) {
+            Ok(checked) => checked,
+            Err(error) => return refuse(error),
+        };
+        for link in links {
+            if self.host.leads_home(&link).await {
+                return refuse(format!("{link} leads to this PC or the home network; only public addresses are fetched here"));
+            }
+        }
+        // What a public server then sends them on to is checked on the way out.
+        super::tool_door::for_an_agent(self.run_kept(owner, argv, true)).await
+    }
+
+    /// [`Self::command`] for a person's own click on a release: they may delete the data it keeps.
+    pub async fn clicked(&self, owner: &OwnerKey, line: &str, sandbox: &Path) -> Value {
         match kind::check_command(line, sandbox) {
             Ok(argv) => self.run_argv(owner, argv).await,
             Err(error) => json!({"ok": false, "refused": true, "error": error}),
@@ -1000,10 +1382,29 @@ impl<H: Host> ClusterMachine<H> {
 
     /// One kubectl or helm `argv` already checked (by `kind::check_command`, or built by the
     /// Sandbox tab for a person's click) against `owner`'s own cluster and kubeconfig only.
+    /// Under a network rule a cluster that runs may only be looked at, and one that doesn't is
+    /// not woken for that; deleting stays possible, as claims must go before the cluster can. The
+    /// same goes for a cluster that was stopped: only deleting starts it, and it is stopped again
+    /// afterwards. With a list of allowed images the images a command brings are asked first.
     pub(crate) async fn run_argv(&self, owner: &OwnerKey, argv: Vec<String>) -> Value {
+        self.run_kept(owner, argv, false).await
+    }
+
+    /// [`Self::run_argv`]; with `keep` (an agent's command) nothing runs that would delete kept data.
+    async fn run_kept(&self, owner: &OwnerKey, argv: Vec<String>, keep: bool) -> Value {
         let cluster = cluster_name(owner);
         if !self.owns(owner, &cluster).await {
             return json!({"ok": false, "error": NO_CLUSTER});
+        }
+        let running = self.is_up() && self.registry().contains_key(&cluster);
+        if !kind::only_removes(&argv) && !(running && kind::only_looks(&argv)) {
+            if let Some(refused) = self.network_refusal(owner, &cluster).await {
+                return refused;
+            }
+        }
+        let halted = self.halted(&cluster).await;
+        if halted && !kind::only_removes(&argv) {
+            return json!({"ok": false, "refused": true, "error": HALTED});
         }
         let tools = match self.ready_tools().await {
             Ok(tools) => tools,
@@ -1012,21 +1413,213 @@ impl<H: Host> ClusterMachine<H> {
         if let Err(answer) = self.wake(owner, &cluster, &tools).await {
             return answer;
         }
-        let exe = if argv[0] == "kubectl" { tools.kubectl } else { tools.helm };
-        let args = kind::with_kubeconfig(argv, &self.kubeconfig(&cluster))[1..].to_vec();
-        match self.host.tool(&exe, &args, kind::COMMAND_TIMEOUT_SECS).await {
+        if let Err(error) = self.images_allowed(owner, &cluster, &tools, &argv).await {
+            return json!({"ok": false, "refused": true, "error": error});
+        }
+        if keep {
+            if let Err(error) = self.data_stays(&cluster, &tools, &argv).await {
+                return json!({"ok": false, "refused": true, "error": error});
+            }
+        }
+        let mut answer = match kind::delete_of_files(&argv) {
+            Some((look, rest)) => self.delete_files(&cluster, &tools, look, rest).await,
+            None => self.answer_of(&cluster, &tools, argv).await,
+        };
+        if halted && self.halt_cluster(owner).await["ok"] == true {
+            answer["note"] = json!(answer["note"].as_str().map_or_else(|| HALTED_AGAIN.to_string(), |note| format!("{note} {HALTED_AGAIN}")));
+        }
+        answer
+    }
+
+    /// Err when `argv` would delete a volume claim, a volume or a namespace on its way: a forced
+    /// apply, a release that goes or no longer holds it, a hook that makes it again; or when it
+    /// brings what makes Kubernetes delete one later. What can't be read is refused too.
+    async fn data_stays(&self, cluster: &str, tools: &kind::Tools, argv: &[String]) -> Result<(), String> {
+        let unread = |why: String| format!("Whether this would delete kept data couldn't be read, so nothing ran: {why}");
+        let gone = |kept: Vec<String>| match kept.is_empty() {
+            true => Ok(()),
+            false => Err(format!("Nothing ran: this would delete kept data ({}). A person does that from the Sandbox tab.", kept.join(", "))),
+        };
+        let later = |found: Vec<String>| match found.is_empty() {
+            true => Ok(()),
+            false => Err(format!("Nothing ran: Kubernetes would delete kept data by itself later ({}). Take that out and run it again; a person deletes kept data from the Sandbox tab.", found.join(", "))),
+        };
+        if let Some(look) = kind::files_read(argv) {
+            let held = self.run_tool(cluster, tools, look).await.and_then(|said| kube_check::objects(&said)).map_err(unread)?;
+            later(kube_check::deletes_later(held))?;
+        }
+        if kind::is_forced_apply(argv) {
+            let look = kind::shown_first(argv).ok_or_else(|| unread("the command names no file".into()))?;
+            let (_, kept) = self.run_tool(cluster, tools, look).await.and_then(|said| kube_check::without_kept(&said)).map_err(unread)?;
+            return if kept.is_empty() { Ok(()) } else { Err(format!("Nothing ran: --force may delete and make again what the files hold, and they hold kept data ({}). Apply them without --force.", kept.join(", "))) };
+        }
+        if argv[0] != "helm" {
+            return Ok(());
+        }
+        let forced = kind::is_forced_helm(argv);
+        let ask = |what: &str, name: &str, more: &[String]| ["helm", "get", what, name].map(String::from).into_iter().chain(more.iter().cloned()).collect::<Vec<_>>();
+        match argv[1].as_str() {
+            verb @ ("install" | "upgrade") => {
+                // Helm itself says which release is meant and what it would hold.
+                let look = kind::shown_first(argv).ok_or_else(|| unread("the command names no chart".into()))?;
+                let said = match self.run_tool(cluster, tools, look.clone()).await {
+                    // The cluster can't be asked about a kind that the chart itself brings.
+                    Err(_) if verb == "install" => {
+                        let look = look.into_iter().map(|word| if word == "--dry-run=server" { "--dry-run=client".into() } else { word }).collect();
+                        self.run_tool(cluster, tools, look).await
+                    }
+                    said => said,
+                };
+                let next = said.and_then(|said| kube_check::next_release(&said)).map_err(unread)?;
+                later(next.later)?;
+                let has = if verb == "install" {
+                    None
+                } else {
+                    match self.run_tool(cluster, tools, ask("manifest", &next.name, &["--namespace".into(), next.space.clone()])).await {
+                        Ok(text) => Some(kube_check::kept_in_manifest(&text, &next.space, false).map_err(unread)?),
+                        // `upgrade --install` of a new release.
+                        Err(why) if why.contains("release: not found") => None,
+                        Err(why) => return Err(unread(why)),
+                    }
+                };
+                let new = has.is_none();
+                let has = has.unwrap_or_default();
+                // These go only when they are there from before.
+                let mut older = if new { next.made } else { Default::default() };
+                if kind::may_drop_adopted(argv) {
+                    older.extend(next.kept.iter().filter(|one| !has.contains(*one)).cloned());
+                }
+                let mut goes: Vec<String> = has.into_iter().filter(|one| forced || !next.kept.contains(one)).collect();
+                if !new {
+                    goes.extend(next.remade);
+                }
+                for one in older {
+                    if self.is_there(cluster, tools, &one).await.map_err(unread)? {
+                        goes.push(one);
+                    }
+                }
+                gone(goes)
+            }
+            verb @ ("uninstall" | "rollback") => {
+                let (mut names, space) = kind::helm_releases(argv);
+                let back_to = if verb == "rollback" && names.len() > 1 { names.drain(1..).next() } else { None };
+                if names.is_empty() {
+                    return Err(unread("the command names no release".into()));
+                }
+                let events: &[&str] = if verb == "rollback" { &["pre-rollback", "post-rollback"] } else { &["pre-delete", "post-delete"] };
+                let mut goes = Vec::new();
+                for name in &names {
+                    let text = self.run_tool(cluster, tools, ask("manifest", name, &space)).await.map_err(unread)?;
+                    let mut has = kube_check::kept_in_manifest(&text, "", verb == "uninstall").map_err(unread)?;
+                    let mut then = space.clone();
+                    if verb == "rollback" && !has.is_empty() && !forced {
+                        let revision = back_to.clone().filter(|revision| revision != "0").ok_or("Nothing ran: this release holds kept data, so say which revision to go back to, for example: helm rollback web 2")?;
+                        then.extend(["--revision".into(), revision]);
+                        let old = self.run_tool(cluster, tools, ask("manifest", name, &then)).await.map_err(unread)?;
+                        let stays = kube_check::kept_in_manifest(&old, "", false).map_err(unread)?;
+                        has.retain(|one| !stays.contains(one));
+                    } else if let ("rollback", Some(revision)) = (verb, back_to.clone().filter(|revision| revision != "0")) {
+                        then.extend(["--revision".into(), revision]);
+                    }
+                    let hooks = self.run_tool(cluster, tools, ask("hooks", name, &then)).await.map_err(unread)?;
+                    goes.extend(has);
+                    goes.extend(kube_check::kept_in_hooks(&hooks, "", events).map_err(unread)?);
+                }
+                gone(goes)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the cluster holds `one` (`PersistentVolumeClaim shop/data`, `Namespace shop`).
+    async fn is_there(&self, cluster: &str, tools: &kind::Tools, one: &str) -> Result<bool, String> {
+        let (kind, name) = one.split_once(' ').unwrap_or((one, ""));
+        let (space, name) = name.split_once('/').unwrap_or(("", name));
+        let mut argv = ["kubectl", "get", "-o", "name", "--ignore-not-found"].map(String::from).to_vec();
+        if !space.is_empty() {
+            argv.push(format!("--namespace={space}"));
+        }
+        // The name comes from a chart: after `--` it can't be a flag.
+        argv.extend(["--", kind, name].map(String::from));
+        Ok(!self.run_tool(cluster, tools, argv).await?.trim().is_empty())
+    }
+
+    async fn answer_of(&self, cluster: &str, tools: &kind::Tools, argv: Vec<String>) -> Value {
+        match self.run_tool(cluster, tools, argv).await {
             Ok(out) => json!({"ok": true, "output": out}),
             Err(error) => json!({"ok": false, "error": error}),
         }
     }
 
+    /// A delete by file: `look` shows what the files hold, and `rest` deletes it but for the volume
+    /// claims, volumes and namespaces, which only a person deletes. What was looked at is what is
+    /// deleted, whatever the file says a moment later.
+    async fn delete_files(&self, cluster: &str, tools: &kind::Tools, look: Vec<String>, mut rest: Vec<String>) -> Value {
+        let refuse = |error: String| json!({"ok": false, "refused": true, "error": error});
+        let (goes, kept) = match self.run_tool(cluster, tools, look).await.and_then(|said| kube_check::without_kept(&said)) {
+            Ok(split) => split,
+            Err(why) => return refuse(format!("What these files hold couldn't be read, so nothing was deleted: {why}")),
+        };
+        let note = (!kept.is_empty()).then(|| format!("Kept: {}. Deleting it would delete kept data; a person does that from the Sandbox tab.", kept.join(", ")));
+        if goes.is_empty() {
+            return refuse(format!("Nothing was deleted. {}", note.unwrap_or_else(|| "The files name nothing to delete.".into())));
+        }
+        let folder = self.kube_dir.join("delete");
+        let file = folder.join(format!("{}.json", crate::api::uuid4()));
+        let list = json!({"apiVersion": "v1", "kind": "List", "items": goes}).to_string();
+        if let Err(error) = tokio::fs::create_dir_all(&folder).await.and(tokio::fs::write(&file, list).await) {
+            return refuse(format!("The delete could not be handed to kubectl: {error}"));
+        }
+        rest.splice(2..2, ["-f".to_string(), file.to_string_lossy().into_owned()]);
+        let mut answer = self.answer_of(cluster, tools, rest).await;
+        let _ = tokio::fs::remove_file(&file).await;
+        if let Some(note) = note {
+            answer["kept"] = json!(kept);
+            answer["note"] = json!(note);
+        }
+        answer
+    }
+
+    /// `argv` with `cluster`'s kubeconfig; Ok(stdout).
+    async fn run_tool(&self, cluster: &str, tools: &kind::Tools, argv: Vec<String>) -> Result<String, String> {
+        let exe = if argv[0] == "kubectl" { &tools.kubectl } else { &tools.helm };
+        for folder in kind::made_folders(&argv) {
+            // One that can't be made is told by helm itself.
+            let _ = tokio::fs::create_dir_all(folder).await;
+        }
+        self.host.tool(exe, &kind::with_kubeconfig(argv, &self.kubeconfig(cluster))[1..], kind::COMMAND_TIMEOUT_SECS).await
+    }
+
+    /// The project's list of allowed images for what `argv` brings into the cluster, whose nodes
+    /// fetch images by themselves. Err refuses the whole command: an image that isn't listed, or
+    /// images that can't be read. Without a list nothing is asked.
+    async fn images_allowed(&self, owner: &OwnerKey, cluster: &str, tools: &kind::Tools, argv: &[String]) -> Result<(), String> {
+        let Some(look) = kind::shown_first(argv) else { return Ok(()) };
+        if !self.host.has_image_list(owner).await {
+            return Ok(());
+        }
+        let chart = look[0] == "helm";
+        let shown = self.run_tool(cluster, tools, look).await;
+        let images = shown
+            .and_then(|said| if chart { kube_check::images_of_release(&said) } else { kube_check::images_of_objects(&said) })
+            .map_err(|why| format!("This project runs listed images only, and the images of this command couldn't be read, so nothing ran: {why}"))?;
+        let mut refused = Vec::new();
+        for image in images {
+            refused.extend(self.host.listed(owner, &image).await.err());
+        }
+        if refused.is_empty() { Ok(()) } else { Err(refused.join(" ")) }
+    }
+
     /// `sandbox_kube_overview`: the workloads of `chat`'s cluster, their pods and each pod's
-    /// containers. Reads only: a chat with no cluster answers `state: "none"`, a stopped
-    /// machine `state: "stopped"`, both with no workloads, and nothing is started or woken.
+    /// containers. Reads only: a chat with no cluster answers `state: "none"`, a stopped machine
+    /// or cluster `state: "stopped"` (so does one from before a restart, until it is used), each
+    /// with no workloads, and nothing is started or woken.
     pub async fn overview(&self, chat: &str) -> Value {
         // ponytail: one cluster per sandbox and the tab names no sandbox: the chat's first one.
-        let Some(cluster) = self.registry().iter().find(|(_, owner)| owner.chat == chat).map(|(name, _)| name.clone()) else {
-            return json!({"ok": true, "state": "none", "cluster": null, "workloads": [], "claims": []});
+        let up = self.registry().iter().find(|(_, owner)| owner.chat == chat).map(|(name, _)| name.clone());
+        let Some(cluster) = up else {
+            let kept = self.kept_owners().into_iter().find(|(_, owner)| owner.chat == chat).map(|(name, _)| name);
+            return json!({"ok": true, "state": if kept.is_some() { "stopped" } else { "none" }, "cluster": kept, "workloads": [], "claims": []});
         };
         let tools = self.tools.lock().unwrap_or_else(|poison| poison.into_inner()).clone().filter(|_| self.is_up());
         let Some(tools) = tools else {
@@ -1038,16 +1631,23 @@ impl<H: Host> ClusterMachine<H> {
             Ok(pods) => pods,
             Err(error) => return json!({"ok": false, "state": "unreachable", "cluster": cluster, "workloads": [], "claims": [], "error": error}),
         };
-        // Events and claims only add detail: without them the pods still show.
+        // The rest only adds detail: without it the pods still show. One call for the three kinds:
+        // each kubectl call takes seconds on a slow VM.
+        let objects = self.host.tool(&tools.kubectl, &get("deployments,services,nodes"), kind::COMMAND_TIMEOUT_SECS).await;
         let events = self.host.tool(&tools.kubectl, &get("events"), kind::COMMAND_TIMEOUT_SECS).await.unwrap_or_default();
         let claims = self.host.tool(&tools.kubectl, &get("pvc"), kind::COMMAND_TIMEOUT_SECS).await.unwrap_or_default();
-        let mut out = overview_from(&pods, &events, &claims);
+        let mut out = overview_from(&pods, &events, &claims, objects.as_deref().unwrap_or_default());
         out["cluster"] = json!(cluster);
+        if let Err(error) = objects {
+            // Said, so an empty list is never read as "no services".
+            out["objects_error"] = json!(error);
+        }
         out
     }
 
     /// `sandbox_k8s_load(tag)`: this chat's built image into its cluster, through a temp
-    /// archive outside every sandbox that is deleted afterwards.
+    /// archive outside every sandbox that is deleted afterwards. Without `--nodes` kind loads it
+    /// into every node of the cluster.
     pub async fn load_image(&self, owner: &OwnerKey, tag: &str) -> Value {
         let image = match image_for(owner, tag) {
             Ok(image) => image,
@@ -1056,6 +1656,12 @@ impl<H: Host> ClusterMachine<H> {
         let cluster = cluster_name(owner);
         if !self.owns(owner, &cluster).await {
             return json!({"ok": false, "error": NO_CLUSTER});
+        }
+        if let Some(refused) = self.network_refusal(owner, &cluster).await {
+            return refused;
+        }
+        if self.halted(&cluster).await {
+            return json!({"ok": false, "refused": true, "error": HALTED});
         }
         let tools = match self.ready_tools().await {
             Ok(tools) => tools,
@@ -1081,41 +1687,92 @@ impl<H: Host> ClusterMachine<H> {
         }
     }
 
-    /// `sandbox_k8s_stop`: delete this sandbox's disposable cluster and its kubeconfig, only
-    /// when it is certainly this sandbox's, holds no claims and has no retained volumes.
-    /// `retained` is the owner's kept named volumes (`volumes::Volumes::list`), Err when unknown.
+    /// Stop for later: this sandbox's node containers are stopped, its record and kubeconfig stay,
+    /// and [`Self::start_cluster`] brings the same pods back (measured with two nodes: same pods,
+    /// same port, Ready in 13 s). Deletes nothing, so claims don't matter here; a bare pod with
+    /// `restart: Never` doesn't run again. Allowed under a network rule.
+    pub async fn halt_cluster(&self, owner: &OwnerKey) -> Value {
+        let cluster = cluster_name(owner);
+        let failed = |error: String| json!({"ok": false, "error": error});
+        let done = |already: bool| json!({"ok": true, "stopped": cluster, "already": already, "explain": HALT_EXPLAINED});
+        if !self.owns(owner, &cluster).await {
+            return failed(NO_CLUSTER.into());
+        }
+        if self.halted(&cluster).await {
+            return done(true);
+        }
+        if let Err(answer) = self.ready_tools().await {
+            return answer;
+        }
+        // Not in the middle of a start: that one is up (or gone) first.
+        let _turn = match self.start_turn().await {
+            Ok(turn) => turn,
+            Err(why) => return failed(why),
+        };
+        let nodes = match self.host.shell(true, KIND_NODES).await {
+            Ok(said) => nodes_of(&kind_nodes(&said), &cluster),
+            Err(why) => return failed(format!("Ducky couldn't list the cluster's nodes ({why}), so it stopped none.")),
+        };
+        if nodes.is_empty() {
+            return failed(NO_CLUSTER.into());
+        }
+        if let Err(why) = self.stop_nodes(&nodes).await {
+            return failed(format!("The cluster {cluster} isn't stopped completely ({why}). Its work is kept; stop it again."));
+        }
+        self.keep_owner(&cluster, owner, true).await;
+        if self.registry().remove(&cluster).is_some() {
+            self.cluster_stopped();
+        } else {
+            super::super::inventory::clusters_changed();
+        }
+        cluster_options::cluster_ended(&cluster);
+        done(false)
+    }
+
+    /// `sandbox_k8s_stop` and Remove: delete this sandbox's disposable cluster and its kubeconfig, only
+    /// when it is certainly this sandbox's and holds no claims. `retained` is the owner's kept
+    /// named volumes (`volumes::Volumes::list`), Err when unknown. They don't block the stop:
+    /// they live in Ducky's own engine, not on this machine, and `kind delete` removes only the
+    /// nodes, their anonymous volumes and volumes labelled with a node's name (kind 0.33.0,
+    /// `providers/podman/provider.go` DeleteNodes).
     pub async fn stop_cluster(&self, owner: &OwnerKey, retained: Result<usize, String>) -> Value {
         let cluster = cluster_name(owner);
         let refuse = |why: String| json!({"ok": false, "refused": true, "error": why, "explain": STOP_EXPLAINED});
         if !self.owns(owner, &cluster).await {
             return refuse(format!("{NO_CLUSTER} Nothing was deleted: Ducky only deletes a cluster it knows this sandbox made."));
         }
-        match retained {
+        let kept = match retained {
             Err(why) => return refuse(format!("Ducky can't tell whether this sandbox keeps data ({why}), so the cluster stays.")),
-            Ok(kept) if kept > 0 => return refuse(format!("This sandbox keeps {kept} named volume(s); the cluster stays until a person deals with them in the Sandbox tab.")),
-            Ok(_) => {}
-        }
+            Ok(kept) => kept,
+        };
         let tools = match self.ready_tools().await {
             Ok(tools) => tools,
             Err(answer) => return answer,
         };
-        // After a restart the node is woken first: its claims are read before anything goes.
+        // After a restart or a stop its nodes are started first: its claims are read before
+        // anything goes. One that was stopped is stopped again when it stays.
+        let halted = self.halted(&cluster).await;
         if let Err(answer) = self.wake(owner, &cluster, &tools).await {
             return answer;
         }
         let kubeconfig = self.kubeconfig(&cluster);
         let claims_args: Vec<String> = ["get", "pvc", "--all-namespaces", "-o", "json", "--kubeconfig"].into_iter().map(String::from).chain([kubeconfig.to_string_lossy().into_owned()]).collect();
         // Every namespace counts here (the kept-data rule), the cluster's own too.
-        match self.host.tool(&tools.kubectl, &claims_args, kind::COMMAND_TIMEOUT_SECS).await.and_then(|out| claims_from(&out, true)) {
-            Err(error) => return refuse(format!("Ducky couldn't list the cluster's claims ({error}), so it stays.")),
-            Ok(claims) if !claims.is_empty() => {
-                return refuse(format!(
+        let stays = match self.host.tool(&tools.kubectl, &claims_args, kind::COMMAND_TIMEOUT_SECS).await.and_then(|out| claims_from(&out, true)) {
+            Err(error) => Some(format!("Ducky couldn't list the cluster's claims ({error}), so it stays.")),
+            Ok(claims) => (!claims.is_empty()).then(|| {
+                format!(
                     "The cluster holds {} PersistentVolumeClaim(s) with data ({}); a person deletes those from the Sandbox tab first.",
                     claims.len(),
                     claim_names(&claims)
-                ));
+                )
+            }),
+        };
+        if let Some(why) = stays {
+            if halted {
+                self.halt_cluster(owner).await;
             }
-            Ok(_) => {}
+            return refuse(why);
         }
         if let Err(error) = self.host.tool(&tools.kind, &delete_args(&cluster, &kubeconfig), DELETE_SECONDS).await {
             return json!({"ok": false, "error": format!("Deleting the cluster failed: {error}"), "explain": STOP_EXPLAINED});
@@ -1129,24 +1786,107 @@ impl<H: Host> ClusterMachine<H> {
         if self.registry().remove(&cluster).is_some() {
             self.cluster_stopped();
         }
-        json!({"ok": true, "deleted": cluster, "explain": STOP_EXPLAINED})
+        let mut answer = json!({"ok": true, "deleted": cluster, "explain": STOP_EXPLAINED});
+        // Its open ports close and its entry leaves the person's own kubectl settings.
+        let gone = cluster.clone();
+        if let Ok(Err(why)) = tokio::task::spawn_blocking(move || cluster_options::cluster_removed(&gone)).await {
+            answer["kubectl_error"] = json!(why);
+        }
+        if kept > 0 {
+            answer["kept_volumes"] = json!(kept);
+            answer["note"] = json!(format!("This sandbox's {kept} named volume(s) outside the cluster are untouched."));
+        }
+        answer
     }
 }
 
 /// Namespaces the cluster runs for itself: not the chat's workloads.
 const SYSTEM_NAMESPACES: [&str; 2] = ["kube-system", "local-path-storage"];
-/// Recent events kept per pod, newest first.
+/// Recent events kept per pod and per deployment, newest first.
 const POD_EVENTS: usize = 5;
+/// Recent events kept for the whole cluster, newest first.
+const CLUSTER_EVENTS: usize = 100;
 
-/// The overview from `kubectl get pods -A -o json` and `kubectl get events -A -o json`:
-/// `{ok, state: "running", workloads: [{name, namespace, kind, pods: [{name, state, restarts,
-/// containers: [{name, state, reason, restarts}], events: [{type, reason, message, count}]}]}]}`.
-/// A pod's workload is its owner (a Deployment's ReplicaSet named without its hash), or the
-/// pod itself; its state is a waiting container's reason (`CrashLoopBackOff`) before the phase.
-pub fn overview_from(pods: &str, events: &str, pvcs: &str) -> Value {
-    let mut out = workloads_from(pods, events);
+/// The overview from `kubectl get pods`, `events`, `pvc` and `deployments,services,nodes`, each
+/// `-A -o json`: `{ok, state: "running", workloads: [{name, namespace, kind, pods: [{name, state,
+/// restarts, containers: [{name, state, reason, restarts}], events: [{type, reason, message,
+/// count}]}]}], claims, services, nodes, events}`. A pod's workload is its owner (a Deployment's
+/// ReplicaSet named without its hash), or the pod itself; its state is a waiting container's
+/// reason (`CrashLoopBackOff`) before the phase. A Deployment also has `rollout: {desired, ready,
+/// updated}` and its own `events`, and is listed without any pod too.
+pub fn overview_from(pods: &str, events: &str, pvcs: &str, objects: &str) -> Value {
+    let (events, objects) = (items(events), items(objects));
+    let mut out = workloads_from(pods, &events, &objects);
     out["claims"] = Value::Array(claims_from(pvcs, false).unwrap_or_default());
+    out["services"] = services_from(&objects);
+    out["nodes"] = nodes_from(&objects);
+    out["events"] = events_from(&events);
     out
+}
+
+/// The `items` of a `kubectl get -o json`; unreadable text has none.
+fn items(text: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(text).ok().and_then(|v| v["items"].as_array().cloned()).unwrap_or_default()
+}
+
+/// `{namespace, name, type, ports: [{name, port, target, protocol, node_port}]}` per service. The
+/// API's own `default/kubernetes` is the cluster's, like the system namespaces.
+fn services_from(objects: &[Value]) -> Value {
+    let rows = objects.iter().filter(|o| o["kind"] == "Service").filter_map(|service| {
+        let (name, namespace) = (service["metadata"]["name"].as_str()?, service["metadata"]["namespace"].as_str().unwrap_or("default"));
+        if SYSTEM_NAMESPACES.contains(&namespace) || (namespace, name) == ("default", "kubernetes") {
+            return None;
+        }
+        let ports: Vec<Value> = service["spec"]["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| json!({"name": p["name"], "port": p["port"], "target": p["targetPort"], "protocol": p["protocol"].as_str().unwrap_or("TCP"), "node_port": p["nodePort"]}))
+            .collect();
+        Some(json!({"namespace": namespace, "name": name, "type": service["spec"]["type"].as_str().unwrap_or("ClusterIP"), "ports": ports}))
+    });
+    Value::Array(rows.collect())
+}
+
+/// `{namespace: "", name, state: Ready|NotReady, reason, role, version}` per node: a node belongs
+/// to no namespace. `reason` says why it isn't ready.
+fn nodes_from(objects: &[Value]) -> Value {
+    let rows = objects.iter().filter(|o| o["kind"] == "Node").filter_map(|node| {
+        let name = node["metadata"]["name"].as_str()?;
+        let ready = node["status"]["conditions"].as_array().into_iter().flatten().find(|c| c["type"] == "Ready");
+        let up = ready.is_some_and(|c| c["status"] == "True");
+        let role = if node["metadata"]["labels"].get("node-role.kubernetes.io/control-plane").is_some() { "control-plane" } else { "worker" };
+        let reason = ready.filter(|_| !up).map_or(Value::Null, |c| c["message"].clone());
+        Some(json!({"namespace": "", "name": name, "state": if up { "Ready" } else { "NotReady" }, "reason": reason, "role": role, "version": node["status"]["nodeInfo"]["kubeletVersion"]}))
+    });
+    Value::Array(rows.collect())
+}
+
+/// The newest events of everything but the cluster's own namespaces:
+/// `{namespace, about: "Pod/web-1", type, reason, message, count}`.
+fn events_from(events: &[Value]) -> Value {
+    let rows = events.iter().rev().filter_map(|event| {
+        let object = &event["involvedObject"];
+        let namespace = object["namespace"].as_str().unwrap_or_default();
+        if SYSTEM_NAMESPACES.contains(&namespace) {
+            return None;
+        }
+        let about = format!("{}/{}", object["kind"].as_str().unwrap_or("?"), object["name"].as_str().unwrap_or("?"));
+        let mut row = event_row(event);
+        row["namespace"] = json!(namespace);
+        row["about"] = json!(about);
+        Some(row)
+    });
+    Value::Array(rows.take(CLUSTER_EVENTS).collect())
+}
+
+fn event_row(event: &Value) -> Value {
+    json!({"type": event["type"], "reason": event["reason"], "message": event["message"], "count": event["count"]})
+}
+
+/// A ReplicaSet's Deployment: its name without the hash.
+fn deployment_of(replica_set: &str) -> &str {
+    replica_set.rsplit_once('-').map_or(replica_set, |(deployment, _)| deployment)
 }
 
 /// The claims in `kubectl get pvc -A -o json`: `{namespace, name, size}`, the size being the
@@ -1183,10 +1923,26 @@ fn claim_names(claims: &[Value]) -> String {
     names.join(", ")
 }
 
-fn workloads_from(pods: &str, events: &str) -> Value {
-    let items = |text: &str| serde_json::from_str::<Value>(text).ok().and_then(|v| v["items"].as_array().cloned()).unwrap_or_default();
-    let events = items(events);
+fn workloads_from(pods: &str, events: &[Value], objects: &[Value]) -> Value {
     let mut workloads: BTreeMap<(String, String, String), Vec<Value>> = BTreeMap::new();
+    // By (namespace, name): what only the Deployment itself knows.
+    let mut deployments: BTreeMap<(String, String), (Value, Vec<Value>)> = BTreeMap::new();
+    for deployment in objects.iter().filter(|o| o["kind"] == "Deployment") {
+        let (name, namespace) = (deployment["metadata"]["name"].as_str().unwrap_or_default(), deployment["metadata"]["namespace"].as_str().unwrap_or("default"));
+        if name.is_empty() || SYSTEM_NAMESPACES.contains(&namespace) {
+            continue;
+        }
+        // Kubernetes leaves a zero out of the status, and one replica is its default.
+        let count = |key: &str| deployment["status"][key].as_u64().unwrap_or(0);
+        let rollout = json!({"desired": deployment["spec"]["replicas"].as_u64().unwrap_or(1), "ready": count("readyReplicas"), "updated": count("updatedReplicas")});
+        let about = |e: &&Value| {
+            let (object, named) = (&e["involvedObject"], e["involvedObject"]["name"].as_str().unwrap_or_default());
+            object["namespace"] == namespace && ((object["kind"] == "Deployment" && named == name) || (object["kind"] == "ReplicaSet" && deployment_of(named) == name))
+        };
+        let recent = events.iter().filter(about).rev().take(POD_EVENTS).map(event_row).collect();
+        workloads.entry((namespace.to_string(), name.to_string(), "Deployment".to_string())).or_default();
+        deployments.insert((namespace.to_string(), name.to_string()), (rollout, recent));
+    }
     for pod in items(pods) {
         let (name, namespace) = (pod["metadata"]["name"].as_str().unwrap_or_default(), pod["metadata"]["namespace"].as_str().unwrap_or("default"));
         if name.is_empty() || SYSTEM_NAMESPACES.contains(&namespace) {
@@ -1209,10 +1965,10 @@ fn workloads_from(pods: &str, events: &str) -> Value {
         let waiting = statuses.iter().find_map(|s| s["state"]["waiting"]["reason"].as_str());
         let state = waiting.or_else(|| pod["status"]["phase"].as_str()).unwrap_or("Unknown");
         let about = |e: &&Value| e["involvedObject"]["kind"] == "Pod" && e["involvedObject"]["name"] == name && e["involvedObject"]["namespace"] == namespace;
-        let recent: Vec<Value> = events.iter().filter(about).rev().take(POD_EVENTS).map(|e| json!({"type": e["type"], "reason": e["reason"], "message": e["message"], "count": e["count"]})).collect();
+        let recent: Vec<Value> = events.iter().filter(about).rev().take(POD_EVENTS).map(event_row).collect();
         let owner = &pod["metadata"]["ownerReferences"][0];
         let (kind, workload) = match (owner["kind"].as_str(), owner["name"].as_str()) {
-            (Some("ReplicaSet"), Some(rs)) => ("Deployment", rs.rsplit_once('-').map_or(rs, |(deployment, _)| deployment)),
+            (Some("ReplicaSet"), Some(rs)) => ("Deployment", deployment_of(rs)),
             (Some(kind), Some(owner)) => (kind, owner),
             _ => ("Pod", name),
         };
@@ -1221,7 +1977,17 @@ fn workloads_from(pods: &str, events: &str) -> Value {
             .or_default()
             .push(json!({"name": name, "state": state, "restarts": restarts, "containers": containers, "events": recent}));
     }
-    let workloads: Vec<Value> = workloads.into_iter().map(|((namespace, name, kind), pods)| json!({"name": name, "namespace": namespace, "kind": kind, "pods": pods})).collect();
+    let workloads: Vec<Value> = workloads
+        .into_iter()
+        .map(|((namespace, name, kind), pods)| {
+            let mut row = json!({"name": name, "namespace": namespace, "kind": kind, "pods": pods});
+            if let Some((rollout, recent)) = (kind == "Deployment").then(|| deployments.remove(&(namespace, name))).flatten() {
+                row["rollout"] = rollout;
+                row["events"] = Value::Array(recent);
+            }
+            row
+        })
+        .collect();
     json!({"ok": true, "state": "running", "workloads": workloads})
 }
 
@@ -1248,6 +2014,67 @@ async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64
         }
         Ok(Err(error)) => Err(format!("{shown}: {error}")),
         Err(_) => Err(format!("{shown} took longer than {seconds} s")),
+    }
+}
+
+/// What the cluster VM's starts said, in Lima's home (Lima skips names with a `_` first). Its
+/// first start once took 22 minutes, and no word of it was kept anywhere.
+const VM_LOG: &str = "_ducky-k8s-start.log";
+
+/// The last thing a start of the cluster VM said, for who waits for it; None without a Lima VM.
+pub fn vm_step() -> Option<String> {
+    read_step(&super::macos::lima_home().join(VM_LOG), 0)
+}
+
+#[allow(clippy::disallowed_methods)] // one small file, on a waiting thread
+fn read_step(log: &Path, from: usize) -> Option<String> {
+    last_step(&said_since(log, from))
+}
+
+#[allow(clippy::disallowed_methods)] // one small file, once per start
+fn said_since(log: &Path, from: usize) -> String {
+    let bytes = std::fs::read(log).unwrap_or_default();
+    String::from_utf8_lossy(bytes.get(from..).unwrap_or_default()).into_owned()
+}
+
+/// The last line of limactl's log in plain words: the `msg` of `time="…" level=info msg="…"`.
+fn last_step(log: &str) -> Option<String> {
+    let line = log.split(['\n', '\r']).map(str::trim).rfind(|line| !line.is_empty())?;
+    let words = match line.split_once("msg=") {
+        Some((_, msg)) if msg.starts_with('"') => msg[1..].split("\" ").next().unwrap_or_default().trim_end_matches('"').replace("\\\"", "\""),
+        Some((_, msg)) => msg.to_string(),
+        None => line.to_string(),
+    };
+    Some(words.chars().take(200).collect())
+}
+
+/// [`run`] for a start that takes minutes: every word goes to `log` as it is said, and its
+/// errors are read back from there. A log that can't be opened never stops a start.
+async fn run_logged(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64, log: &Path) -> Result<(), String> {
+    #[allow(clippy::disallowed_methods)] // one small file, once per start
+    let open = || -> std::io::Result<(std::fs::File, std::fs::File, usize)> {
+        if let Some(dir) = log.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+        let from = out.metadata()?.len() as usize;
+        Ok((out.try_clone()?, out, from))
+    };
+    let Ok((out, err, from)) = open() else { return run(exe, args, env, seconds).await.map(drop) };
+    let mut command = tokio::process::Command::new(exe);
+    command.args(args).envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let program = exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let shown = format!("{program} {}", args.iter().take(2).cloned().collect::<Vec<_>>().join(" "));
+    match tokio::time::timeout(Duration::from_secs(seconds), command.status()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(_)) => Err(format!("{shown}: {}", super::said::telling(&said_since(log, from), 600))),
+        Ok(Err(error)) => Err(format!("{shown}: {error}")),
+        Err(_) => {
+            let last = read_step(log, from).map(|step| format!("; its last words: {step}")).unwrap_or_default();
+            Err(format!("{shown} took longer than {seconds} s{last}"))
+        }
     }
 }
 
@@ -1365,6 +2192,14 @@ impl RealHost {
         }
     }
 
+    /// A `limactl start`, its words kept in [`VM_LOG`].
+    async fn lima_start(&self, args: Vec<String>, seconds: u64) -> Result<(), String> {
+        match self.driver()? {
+            Driver::Lima { limactl, home } => run_logged(&limactl, &args, &[("LIMA_HOME".into(), home.to_string_lossy().into_owned())], seconds, &home.join(VM_LOG)).await,
+            _ => Err("not a Lima VM".into()),
+        }
+    }
+
     /// The rootful machine's container connection: Podman names it `<machine>-root`.
     fn connection(&self) -> String {
         format!("{}-root", self.name())
@@ -1400,6 +2235,10 @@ impl RealHost {
     /// half started, the next start took it for a running VM and hung in its shell (walls
     /// vm-guests-22.04: one silent boot failed two clusters).
     async fn lima_up(&self) -> Result<(), String> {
+        if let Driver::Lima { home, .. } = self.driver()? {
+            // The words of this start only.
+            let _ = tokio::fs::remove_file(home.join(VM_LOG)).await;
+        }
         let mut again = false;
         loop {
             let (args, seconds) = if self.exists().await {
@@ -1407,7 +2246,7 @@ impl RealHost {
             } else {
                 (lima_create_args(LIMA_INSTANCE), INIT_SECONDS * 2)
             };
-            let Err(error) = self.limactl(args, seconds).await else { return Ok(()) };
+            let Err(error) = self.lima_start(args, seconds).await else { return Ok(()) };
             let _ = self.lima_stop_force().await;
             if again || !super::macos::transient_start(&error) {
                 return Err(error);
@@ -1464,6 +2303,19 @@ impl RealHost {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
                 self.limactl(vec!["copy".into(), format!("{LIMA_INSTANCE}:{staged}"), to.to_string_lossy().into_owned()], 120).await?;
+            }
+            for (guest, to, fresh) in &call.folders {
+                // Never straight into the sandbox: a link in there would be followed.
+                let here = crate::app_data_dir().join("k8s").join("made").join(crate::api::uuid4());
+                tokio::fs::create_dir_all(&here).await.map_err(|error| error.to_string())?;
+                let copied = self.limactl(vec!["copy".into(), "-r".into(), format!("{LIMA_INSTANCE}:{guest}"), format!("{}/", here.to_string_lossy())], LOAD_SECONDS).await;
+                let (from, to, fresh) = (here.join(guest.rsplit('/').next().unwrap_or_default()), to.clone(), *fresh);
+                let home = match copied {
+                    Ok(_) => tokio::task::spawn_blocking(move || bring_home(&from, &to, fresh)).await.unwrap_or_else(|error| Err(error.to_string())),
+                    Err(error) => Err(error),
+                };
+                let _ = tokio::fs::remove_dir_all(&here).await;
+                home?;
             }
             Ok::<String, String>(out)
         }
@@ -1548,7 +2400,12 @@ impl Host for RealHost {
     async fn create(&self) -> Result<(), String> {
         match self.driver()? {
             Driver::Podman { .. } => {
-                self.podman(windows_init_args(&self.name()), INIT_SECONDS).await?;
+                let init = self.podman(windows_init_args(&self.name()), INIT_SECONDS).await;
+                let again = async {
+                    let _ = self.podman(self.machine("stop"), 180).await;
+                    self.start().await
+                };
+                super::windows::up_after_init(init, self.exists(), again).await?;
                 let said = self.shell(true, &hide_drives_script()).await?;
                 if !said.contains("ducky-k8s-hidden") {
                     return Err("hiding the PC's drives did not finish".into());
@@ -1624,7 +2481,11 @@ impl Host for RealHost {
         if matches!(self.driver()?, Driver::Lima { .. }) {
             return self.guest_tool(exe, args, seconds).await;
         }
-        let env = self.tool_env()?;
+        let mut env = self.tool_env()?;
+        let program = exe.file_stem().unwrap_or_default().to_string_lossy();
+        let set = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone()).or_else(|| std::env::var(key).ok());
+        let door = if super::tool_door::wanted(&program, set) { Some(super::tool_door::Door::open().await?) } else { None };
+        env.extend(door.iter().flat_map(super::tool_door::Door::env));
         run(exe, args, &env, seconds).await
     }
 
@@ -1694,6 +2555,29 @@ pub fn lima_save_args(vm: &str, image: &str, dest: &Path, id: &str) -> (Vec<Stri
         vec!["copy".into(), format!("{vm}:{tmp}"), dest.to_string_lossy().into_owned()],
         lima_shell_args(vm, false, &["rm".into(), "-f".into(), tmp]),
     )
+}
+
+impl ClusterMachine<RealHost> {
+    /// `podman <args>` on the cluster machine, for a caller that runs it on its own thread.
+    /// None while the machine is down: this starts nothing.
+    pub fn podman_command(&self, args: &[&str]) -> Option<std::process::Command> {
+        if !self.is_up() {
+            return None;
+        }
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        let mut command;
+        match self.host.driver().ok()? {
+            Driver::Podman { exe, env } => {
+                command = std::process::Command::new(exe);
+                command.args(args).envs(container_env(&env, &self.host.connection()));
+            }
+            Driver::Lima { limactl, home } => {
+                command = std::process::Command::new(limactl);
+                command.args(lima_shell_args(LIMA_INSTANCE, true, &guest_podman(&args))).env("LIMA_HOME", home);
+            }
+        }
+        Some(command)
+    }
 }
 
 /// Ducky's one cluster machine.
@@ -1766,16 +2650,38 @@ mod tests {
         /// What `kubectl get pods|events -A -o json` answers.
         pods: String,
         events: String,
+        /// What `kubectl get deployments,services,nodes -A -o json` answers.
+        objects: String,
+        /// The project's network rule; None is open.
+        rule: Mutex<Option<BuildNetwork>>,
         calls: Mutex<Vec<Vec<String>>>,
         saved: Mutex<Vec<PathBuf>>,
         /// The clusters kind has in the machine: they outlive a `ClusterMachine` (a restart).
         kind_clusters: Mutex<Vec<String>>,
+        /// How many nodes are chosen (0 is one), and the clusters' budget (0 is the machine's).
+        nodes: AtomicU32,
+        budget: std::sync::atomic::AtomicU64,
+        /// The nodes each `kind create` made (a cluster not in here has its control plane), and
+        /// those that are stopped.
+        node_names: Mutex<BTreeMap<String, Vec<String>>>,
+        down: Mutex<std::collections::BTreeSet<String>>,
+        /// What the machine's /proc/meminfo says; empty is a 4 GB machine.
+        meminfo: Mutex<String>,
+        /// How many `kubectl wait` calls find no API yet.
+        api_down: AtomicU32,
         /// `kind create` fails (after making a half cluster, as kind can).
         create_fails: bool,
         /// How many `limit_node` calls fail before one works.
         cap_fails: AtomicU32,
+        /// How many stops of a node fail before one works, and with what words.
+        stop_fails: AtomicU32,
+        stop_words: Mutex<String>,
         /// How many `kind create` calls fail on the stale aardvark-dns bind before one works.
         dns_fails: AtomicU32,
+        /// The home-network block doesn't load in a node.
+        lan_fails: AtomicBool,
+        /// What the kind network's inspect prints; empty is podman's usual pair.
+        subnets: Mutex<String>,
         /// The containers that run in the machine (`podman ps -q`).
         nodes_up: Mutex<String>,
         /// How long a stop takes (ms), whether one runs, and whether a start came in the middle.
@@ -1786,6 +2692,17 @@ mod tests {
         create_ms: u64,
         creating: AtomicU32,
         most_creating: AtomicU32,
+        /// The project's list of allowed images (empty is none), the images it was asked for, and
+        /// what a dry run prints.
+        images: Vec<&'static str>,
+        asked: Mutex<Vec<String>>,
+        dry_run: String,
+        /// What `helm get manifest` prints, by its revision (0 is the one that runs).
+        manifests: Vec<&'static str>,
+        /// The nodes come up with the machine, as with a restart policy.
+        nodes_come_up: AtomicBool,
+        /// What each file held that `kubectl delete -f` was given.
+        deleted: Mutex<Vec<String>>,
     }
 
     impl Fake {
@@ -1795,6 +2712,26 @@ mod tests {
     }
 
     impl Host for Arc<Fake> {
+        fn network(&self, _owner: &OwnerKey) -> BuildNetwork {
+            self.rule.lock().unwrap().clone().unwrap_or(BuildNetwork::Open)
+        }
+        async fn has_image_list(&self, _owner: &OwnerKey) -> bool {
+            !self.images.is_empty()
+        }
+        /// No test looks a name up.
+        async fn leads_home(&self, link: &str) -> bool {
+            link.contains("://10.")
+        }
+        async fn listed(&self, _owner: &OwnerKey, image: &str) -> Result<(), String> {
+            self.asked.lock().unwrap().push(image.into());
+            if self.images.contains(&image) { Ok(()) } else { Err(format!("{image} is not on the list. See Allowed images.")) }
+        }
+        fn config(&self, _owner: &OwnerKey) -> Config {
+            Config { image: format!("{}@sha256:abc", kind::NODE_IMAGE), nodes: self.nodes.load(Ordering::SeqCst).max(1) }
+        }
+        fn budget_mb(&self) -> u64 {
+            Some(self.budget.load(Ordering::SeqCst)).filter(|mb| *mb > 0).unwrap_or(u64::from(MEMORY_MB))
+        }
         async fn facts(&self) -> Facts {
             let mut facts = facts(Os::Windows, if self.arm { Arch::Arm64 } else { Arch::X64 }, if self.small { 4 } else { 16 });
             if self.old_wsl {
@@ -1822,6 +2759,13 @@ mod tests {
             }
             if args.starts_with(&["create".into(), "cluster".into()]) {
                 self.kind_clusters.lock().unwrap().push(named());
+                let config = std::fs::read_to_string(&args[args.iter().position(|a| a == "--config").unwrap() + 1]).unwrap();
+                let names = (0..config.matches("- role: ").count()).map(|at| match at {
+                    0 => format!("{}-control-plane", named()),
+                    1 => format!("{}-worker", named()),
+                    _ => format!("{}-worker{at}", named()),
+                });
+                self.node_names.lock().unwrap().insert(named(), names.collect());
                 if self.dns_fails.load(Ordering::SeqCst) > 0 {
                     self.dns_fails.fetch_sub(1, Ordering::SeqCst);
                     return Err("ERROR: failed to create cluster: command \"podman run --network kind ...\" failed: netavark: aardvark-dns failed to start: Error from child process\nError starting server failed to bind udp listener on [fc00:f853:ccd:e793::1]:53: IO error: Address already in use (os error 98)".into());
@@ -1834,8 +2778,29 @@ mod tests {
                 let name = named();
                 self.kind_clusters.lock().unwrap().retain(|c| *c != name);
             }
+            if args.first().is_some_and(|a| a == "wait") && self.api_down.load(Ordering::SeqCst) > 0 {
+                self.api_down.fetch_sub(1, Ordering::SeqCst);
+                return Err("The connection to the server 127.0.0.1:59844 was refused".into());
+            }
             if args.starts_with(&["get".into(), "clusters".into()]) {
                 return Ok(self.kind_clusters.lock().unwrap().join("\n"));
+            }
+            if args.iter().any(|a| a.starts_with("--dry-run=")) {
+                return Ok(self.dry_run.clone());
+            }
+            if args.len() > 4 && args[2..4] == ["get", "manifest"] {
+                let revision = args.iter().position(|a| a == "--revision").map_or(0, |at| args[at + 1].parse::<usize>().unwrap());
+                return self.manifests.get(revision).map(|text| text.to_string()).ok_or_else(|| "Error: release: not found".into());
+            }
+            if args.len() > 4 && args[2..4] == ["get", "hooks"] {
+                return Ok(String::new());
+            }
+            if args.len() > 4 && args[2..4] == ["delete", "-f"] {
+                self.deleted.lock().unwrap().push(std::fs::read_to_string(&args[4]).unwrap());
+            }
+            // Asked whether one claim is there.
+            if args.iter().any(|a| a == "--ignore-not-found") {
+                return if self.pvc_fails { Err("connection refused".into()) } else { Ok(self.pvcs.clone()) };
             }
             if args.starts_with(&["get".into(), "pvc".into()]) {
                 return if self.pvc_fails { Err("connection refused".into()) } else { Ok(self.pvcs.clone()) };
@@ -1845,6 +2810,9 @@ mod tests {
             }
             if args.starts_with(&["get".into(), "events".into()]) {
                 return Ok(self.events.clone());
+            }
+            if args.starts_with(&["get".into(), "deployments,services,nodes".into()]) {
+                return Ok(self.objects.clone());
             }
             Ok(String::new())
         }
@@ -1863,6 +2831,15 @@ mod tests {
         }
         async fn node(&self, verb: &str, node: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push(vec!["node".into(), verb.into(), node.into()]);
+            if verb == "stop" {
+                if self.stop_fails.load(Ordering::SeqCst) > 0 {
+                    self.stop_fails.fetch_sub(1, Ordering::SeqCst);
+                    return Err(self.stop_words.lock().unwrap().clone());
+                }
+                self.down.lock().unwrap().insert(node.into());
+            } else {
+                self.down.lock().unwrap().remove(node);
+            }
             Ok(())
         }
         async fn network_rm(&self, network: &str) -> Result<(), String> {
@@ -1888,6 +2865,9 @@ mod tests {
         async fn start(&self) -> Result<(), String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             self.started_mid_stop.fetch_or(self.stopping.load(Ordering::SeqCst), Ordering::SeqCst);
+            if self.nodes_come_up.load(Ordering::SeqCst) {
+                self.down.lock().unwrap().clear();
+            }
             Ok(())
         }
         async fn stop(&self) -> Result<(), String> {
@@ -1913,6 +2893,33 @@ mod tests {
             if script == NODES_UP {
                 assert!(root, "kind's nodes are root's containers");
                 return Ok(self.nodes_up.lock().unwrap().clone());
+            }
+            if script == KIND_NODES {
+                assert!(root, "kind's nodes are root's containers");
+                let (names, down) = (self.node_names.lock().unwrap(), self.down.lock().unwrap());
+                let all = self.kind_clusters.lock().unwrap().iter().flat_map(|c| names.get(c).cloned().unwrap_or_else(|| vec![format!("{c}-control-plane")])).collect::<Vec<_>>();
+                // Newest first, as Podman lists them.
+                return Ok(all.iter().rev().map(|node| format!("{} {node}\n", if down.contains(node) { "exited" } else { "running" })).collect());
+            }
+            if script == VM_MEMORY {
+                let said = self.meminfo.lock().unwrap().clone();
+                return Ok(if said.is_empty() { "MemTotal:        3998740 kB\n".into() } else { said });
+            }
+            if script == KIND_SUBNETS {
+                assert!(root, "kind's network is root's");
+                let subnets = self.subnets.lock().unwrap().clone();
+                return Ok(if subnets.is_empty() { "fc00:f853:ccd:e793::/64 10.89.3.0/24 \n".into() } else { subnets });
+            }
+            if script.contains("ducky_lan") {
+                assert!(root, "kind's nodes are root's containers");
+                self.calls.lock().unwrap().push(vec!["lan".into(), script.into()]);
+                // As nft lists it; a table that didn't load lists nothing.
+                return Ok(if self.lan_fails.load(Ordering::SeqCst) { String::new() } else { windows::node_lan_rules("10.89.3.0/24") });
+            }
+            if script.starts_with("podman update --restart=no ") {
+                assert!(root, "kind's nodes are root's containers");
+                self.calls.lock().unwrap().push(vec!["restart".into(), script.into()]);
+                return Ok(String::new());
             }
             assert_eq!(script, drive_check_script());
             Ok(if self.shows_drives { format!("{WSL_C}\n{LISTED}\n") } else { format!("{WSL_OWN}\n{LISTED}\n") })
@@ -1941,7 +2948,91 @@ mod tests {
         assert!(a.starts_with("ducky-b852d893-a58-") && a.len() + "-control-plane".len() <= 63, "{a}");
         assert!(a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
         assert!(cluster_name(&OwnerKey::new("", "x")).starts_with("ducky-chat-"));
-        assert!(kind_config().contains("apiServerAddress: \"127.0.0.1\"") && !kind_config().contains("extraMounts"));
+        let config = kind_config(&Config { image: "kindest/node:v1.36.4@sha256:abc".into(), nodes: 3 });
+        assert!(config.contains("apiServerAddress: \"127.0.0.1\"") && !config.contains("extraMounts"));
+        assert!(config.ends_with("nodes:\n- role: control-plane\n  image: \"kindest/node:v1.36.4@sha256:abc\"\n- role: worker\n  image: \"kindest/node:v1.36.4@sha256:abc\"\n- role: worker\n  image: \"kindest/node:v1.36.4@sha256:abc\"\n"), "{config}");
+    }
+
+    /// A machine whose next cluster gets `nodes` nodes.
+    fn with_nodes(nodes: u32) -> (Arc<Fake>, ClusterMachine<Arc<Fake>>) {
+        let fake = Arc::new(Fake { nodes: AtomicU32::new(nodes), ..Fake::default() });
+        (fake.clone(), ClusterMachine::with_dir(fake, scratch()))
+    }
+
+    #[test]
+    fn podmans_list_is_read_as_nodes_of_their_clusters() {
+        let there = kind_nodes("running ducky-a-1-worker2\nexited ducky-b-2-control-plane\nrunning ducky-a-1-worker\nrunning ducky-a-1-control-plane\nrunning my-worker-box\n\n");
+        assert_eq!(nodes_of(&there, "ducky-a-1"), ["ducky-a-1-control-plane", "ducky-a-1-worker", "ducky-a-1-worker2"]);
+        assert_eq!((there.len(), there[3].up, there[3].cluster.as_str()), (4, false, "ducky-b-2"));
+    }
+
+    #[tokio::test]
+    async fn the_budget_is_split() {
+        for nodes in 1..=cluster_options::MAX_NODES {
+            let names = (0..nodes).map(|at| if at == 0 { "c-control-plane".to_string() } else { format!("c-worker{at}") });
+            assert_eq!(names.map(|name| node_share(&name).memory_mb).sum::<u64>(), cluster_share(nodes).memory_mb, "{nodes}");
+            assert!(cluster_share(nodes).memory_mb <= u64::from(MEMORY_MB) && cluster_share(nodes).cpus <= CPUS);
+        }
+        assert_eq!(cluster_share(1), CLUSTER_SHARE);
+        let (fake, machine) = with_nodes(3);
+        let answer = machine.start_cluster(&owner("box-1")).await;
+        assert_eq!((&answer["ok"], &answer["nodes"], &answer["memory_mb"], &answer["cpus"]), (&json!(true), &json!(3), &json!(4096), &json!(2)), "{answer}");
+        let cluster = cluster_name(&owner("box-1"));
+        let capped: Vec<(String, String)> = fake.calls.lock().unwrap().iter().filter(|c| c[0] == "update").map(|c| (c[2].clone(), c.last().unwrap().clone())).collect();
+        let part = |mb: &str, node: &str| (mb.to_string(), format!("{cluster}-{node}"));
+        assert_eq!(capped, [part("2048m", "control-plane"), part("1024m", "worker"), part("1024m", "worker2")]);
+        assert_eq!(blocked(&fake).len(), 3, "each node is closed to the home network");
+        // Checked before the start: beside it nothing fits, and it doesn't fit beside another.
+        let second = machine.start_cluster(&owner("box-2")).await;
+        assert!(second["refused"] == true && second["error"].as_str().unwrap().contains("0 MB of the clusters' 4096 MB are free"), "{second}");
+        let (fake, machine) = with_nodes(1);
+        machine.start_cluster(&owner("box-1")).await;
+        fake.nodes.store(2, Ordering::SeqCst);
+        let error = machine.start_cluster(&owner("box-2")).await["error"].as_str().unwrap().to_string();
+        assert!(error.contains("2 node(s) needs 3072 MB") && error.contains("Up to 1 node(s) fit") && error.contains(&cluster), "{error}");
+        assert_eq!(kinds(&fake, "create").len(), 1);
+        // The person's budget and a machine smaller than 4 GB count too.
+        let (fake, machine) = with_nodes(3);
+        fake.budget.store(3072, Ordering::SeqCst);
+        assert!(machine.start_cluster(&owner("box-1")).await["error"].as_str().unwrap().contains("Up to 2 node(s) fit"));
+        fake.budget.store(0, Ordering::SeqCst);
+        for said in ["MemTotal: 2032112 kB", "no such file"] {
+            *fake.meminfo.lock().unwrap() = said.into();
+            assert!(machine.start_cluster(&owner("box-1")).await["error"].as_str().unwrap().contains("1 node fits"), "{said}");
+        }
+        assert!(kinds(&fake, "create").is_empty() && machine.registry().is_empty());
+        fake.nodes.store(1, Ordering::SeqCst);
+        assert_eq!(machine.start_cluster(&owner("box-1")).await["ok"], true, "one node starts there as before");
+    }
+
+    #[tokio::test]
+    async fn three_nodes_are_one_row() {
+        let (fake, machine) = with_nodes(3);
+        machine.start_cluster(&owner("box-1")).await;
+        let cluster = cluster_name(&owner("box-1"));
+        assert_eq!(machine.clusters(), [(cluster.clone(), owner("box-1"), true)]);
+        let again = machine.start_cluster(&owner("box-1")).await;
+        assert_eq!((&again["already"], &again["nodes"], &again["memory_mb"]), (&json!(true), &json!(3), &json!(4096)));
+        // After a restart all three come back, whatever is chosen by then, and it is one row still.
+        fake.nodes.store(1, Ordering::SeqCst);
+        let after = ClusterMachine::with_dir(fake.clone(), machine.kube_dir.clone());
+        let back = after.start_cluster(&owner("box-1")).await;
+        assert_eq!((&back["adopted"], &back["nodes"]), (&json!(true), &json!(3)), "{back}");
+        assert_eq!((nodes(&fake, "start"), blocked(&fake).len(), after.clusters().len()), (3, 6, 1));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_fails_takes_the_whole_cluster_down() {
+        let (fake, machine) = with_nodes(3);
+        machine.start_cluster(&owner("box-1")).await;
+        fake.cap_fails.store(2, Ordering::SeqCst);
+        let after = ClusterMachine::with_dir(fake.clone(), machine.kube_dir.clone());
+        let answer = after.start_cluster(&owner("box-1")).await;
+        assert!(answer["error"].as_str().unwrap().contains("Its data is kept"), "{answer}");
+        assert_eq!((nodes(&fake, "stop"), kinds(&fake, "delete").len()), (3, 0));
+        // A new cluster with a node Ducky can't find would have one that is open and unlimited.
+        let missing = machine.hold_new("ducky-x", 2).await.unwrap_err();
+        assert!(missing.contains("0 of 2"), "{missing}");
     }
 
     #[tokio::test]
@@ -1955,7 +3046,8 @@ mod tests {
         assert!(!answer.to_string().contains(".kubeconfig"), "the answer never hands out the kubeconfig: {answer}");
         assert_eq!((answer["memory_mb"].as_u64(), answer["api"].as_str()), (Some(2048), Some("127.0.0.1")));
         let create = &kinds(&fake, "create")[0];
-        assert!(create.contains(&kind::NODE_IMAGE.to_string()) && create.contains(&kubeconfig.to_string_lossy().into_owned()));
+        let config = std::fs::read_to_string(&create[create.iter().position(|word| word == "--config").unwrap() + 1]).unwrap();
+        assert!(config.contains(kind::NODE_IMAGE) && create.contains(&kubeconfig.to_string_lossy().into_owned()));
         assert!(fake.calls.lock().unwrap().iter().any(|c| c[0] == "update" && c.contains(&"2048m".to_string())), "the node is held to its share");
         let default = ClusterMachine::new(Arc::new(Fake::default())).kubeconfig("ducky-x");
         assert!(default.starts_with(crate::app_data_dir().join("k8s")));
@@ -2020,7 +3112,8 @@ mod tests {
         std::fs::remove_file(after.kubeconfig(&cluster)).unwrap();
         let again = ClusterMachine::with_dir(fake.clone(), dir);
         assert_eq!(again.start_cluster(&owner("box-1")).await["adopted"], true);
-        assert_eq!((kinds(&fake, "create").len(), kinds(&fake, "export").len()), (1, 1));
+        assert!(again.kubeconfig(&cluster).is_file());
+        assert_eq!((kinds(&fake, "create").len(), kinds(&fake, "export").len()), (1, 2), "written at each start");
     }
 
     #[tokio::test]
@@ -2163,6 +3256,73 @@ mod tests {
         assert_eq!((nodes(&fake, "stop"), kinds(&fake, "delete").len()), (1, 0));
     }
 
+    /// The nodes that got the home-network block, in order.
+    fn blocked(fake: &Fake) -> Vec<String> {
+        let calls = fake.calls.lock().unwrap();
+        let node = |script: &str| script.split("podman exec -i ").nth(1).and_then(|rest| rest.split(' ').next()).unwrap_or_default().to_string();
+        calls.iter().filter(|c| c[0] == "lan").map(|c| node(&c[1])).collect()
+    }
+
+    #[tokio::test]
+    async fn each_started_node_gets_the_block() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        for sandbox in ["box-1", "box-2"] {
+            assert_eq!(machine.start_cluster(&owner(sandbox)).await["ok"], true);
+        }
+        let node = |sandbox: &str| format!("{}-control-plane", cluster_name(&owner(sandbox)));
+        assert_eq!(blocked(&fake), [node("box-1"), node("box-2")]);
+        let script = fake.calls.lock().unwrap().iter().find(|c| c[0] == "lan").unwrap()[1].clone();
+        assert!(!script.contains('\n'), "one line, it crosses ssh: {script}");
+        assert!(script.contains("'ip daddr 10.89.3.0/24 accept'") && script.contains("'ip daddr 192.168.0.0/16 reject'"), "the network's own subnet: {script}");
+        assert!(script.ends_with(&format!("| podman exec -i {0} nft -f - && podman exec {0} nft list table inet ducky_lan", node("box-1"))), "{script}");
+        // Only a real IPv4 subnet goes into the rules.
+        assert_eq!(node_subnet("fc00::/64 10.89.7.0/24"), Some("10.89.7.0/24"));
+        for bad in ["", "fc00::/64", "10.89.7.0", "0.0.0.0/0", "10.89.7.0/24;reboot", "<no value>"] {
+            assert_eq!(node_subnet(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_without_the_block_is_not_ready() {
+        // A new cluster: removed, never left running open.
+        let fake = Arc::new(Fake { lan_fails: AtomicBool::new(true), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        let answer = machine.start_cluster(&owner("box-1")).await;
+        assert_eq!(answer["ok"], false);
+        assert!(answer["error"].as_str().unwrap().contains("home network (no rule for 10.0.0.0/8"), "{answer}");
+        assert_eq!(kinds(&fake, "delete").len(), 1);
+        assert!(machine.clusters().is_empty());
+        // An unknown subnet is no block either.
+        let fake = Arc::new(Fake { subnets: Mutex::new("fc00::/64".into()), ..Fake::default() });
+        let answer = ClusterMachine::with_dir(fake.clone(), scratch()).start_cluster(&owner("box-1")).await;
+        assert!(answer["error"].as_str().unwrap().contains("subnet of the kind network is unknown"), "{answer}");
+        assert!(blocked(&fake).is_empty());
+        // One from before a restart: its node is stopped, nothing deleted, and it never got Ready.
+        let (fake, dir) = (Arc::new(Fake::default()), scratch());
+        ClusterMachine::with_dir(fake.clone(), dir.clone()).start_cluster(&owner("box-1")).await;
+        fake.lan_fails.store(true, Ordering::SeqCst);
+        let after = ClusterMachine::with_dir(fake.clone(), dir);
+        let answer = after.start_cluster(&owner("box-1")).await;
+        assert!(answer["ok"] == false && answer["error"].as_str().unwrap().contains("Its data is kept"), "{answer}");
+        assert_eq!((nodes(&fake, "stop"), kinds(&fake, "delete").len()), (1, 0));
+        assert!(!fake.calls.lock().unwrap().iter().any(|c| c[1] == "wait") && after.registry().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_node_gets_it_again() {
+        let (fake, dir, sandbox) = (Arc::new(Fake::default()), scratch(), scratch());
+        ClusterMachine::with_dir(fake.clone(), dir.clone()).start_cluster(&owner("box-1")).await;
+        let before = fake.calls.lock().unwrap().len();
+        // Woken by a command after a restart: the block comes right after the node's start.
+        let after = ClusterMachine::with_dir(fake.clone(), dir);
+        assert_eq!(after.command(&owner("box-1"), "kubectl get pods", &sandbox).await["ok"], true);
+        assert_eq!(blocked(&fake).len(), 2);
+        let calls = fake.calls.lock().unwrap()[before..].to_vec();
+        let started = calls.iter().position(|c| c[..2] == ["node", "start"]).unwrap();
+        assert_eq!(calls[started + 1][0], "lan", "{calls:?}");
+    }
+
     #[tokio::test]
     async fn a_linux_start_asks_the_rootless_check_first() {
         let refusal = "A real cluster needs systemd 252 or newer here, or Ducky's package. Use sandbox_kube_apply.";
@@ -2198,10 +3358,10 @@ mod tests {
 
     #[test]
     fn the_overview_groups_pods_under_their_workload_with_containers_and_events() {
-        let out = overview_from(PODS, EVENTS, PVCS);
+        let out = overview_from(PODS, EVENTS, PVCS, "");
         // Kept claims, the cluster's own left out, the size when the claim asks for one.
         assert_eq!(out["claims"], json!([{"namespace": "default", "name": "walls-data", "size": "1Gi"}, {"namespace": "shop", "name": "orders"}]));
-        assert_eq!(overview_from(PODS, EVENTS, "")["claims"], json!([]));
+        assert_eq!(overview_from(PODS, EVENTS, "", "")["claims"], json!([]));
         assert!(claims_from("persistentvolumeclaim/x", true).is_err(), "unreadable is not none");
         assert_eq!(claims_from(PVCS, true).unwrap().len(), 3, "a stop counts the cluster's own claims too");
         let seven: Vec<Value> = (0..7).map(|i| json!({"namespace": "d", "name": format!("c{i}")})).collect();
@@ -2223,12 +3383,62 @@ mod tests {
         assert_eq!(job["pods"][0]["state"], "Pending");
         assert_eq!(job["pods"][0]["containers"], json!([{"name": "busybox", "state": "waiting", "reason": null, "restarts": 0}]));
         // Unreadable output: an empty running overview, never a panic.
-        assert_eq!(overview_from("not json", "", "not json")["workloads"], json!([]));
+        assert_eq!(overview_from("not json", "", "not json", "not json")["workloads"], json!([]));
+    }
+
+    /// `web` runs one of two pods, `api` has none (its ReplicaSet can't make them), a node port
+    /// service, the API's own service, the system's objects, and two nodes.
+    const OBJECTS: &str = r#"{"items": [
+        {"kind": "Deployment", "metadata": {"name": "web", "namespace": "default"}, "spec": {"replicas": 2}, "status": {"readyReplicas": 1, "updatedReplicas": 2}},
+        {"kind": "Deployment", "metadata": {"name": "api", "namespace": "shop"}, "spec": {"replicas": 2}, "status": {}},
+        {"kind": "Deployment", "metadata": {"name": "coredns", "namespace": "kube-system"}, "spec": {"replicas": 2}, "status": {}},
+        {"kind": "Service", "metadata": {"name": "kubernetes", "namespace": "default"}, "spec": {"type": "ClusterIP", "ports": [{"port": 443}]}},
+        {"kind": "Service", "metadata": {"name": "web", "namespace": "default"}, "spec": {"type": "NodePort", "ports": [
+            {"name": "http", "port": 80, "targetPort": 8080, "protocol": "TCP", "nodePort": 30080}, {"port": 53, "targetPort": "dns", "protocol": "UDP"}]}},
+        {"kind": "Service", "metadata": {"name": "kube-dns", "namespace": "kube-system"}, "spec": {"ports": [{"port": 53}]}},
+        {"kind": "Node", "metadata": {"name": "d-control-plane", "labels": {"node-role.kubernetes.io/control-plane": ""}},
+         "status": {"conditions": [{"type": "MemoryPressure", "status": "False"}, {"type": "Ready", "status": "True", "message": "ok"}], "nodeInfo": {"kubeletVersion": "v1.37.0"}}},
+        {"kind": "Node", "metadata": {"name": "d-worker"}, "status": {"conditions": [{"type": "Ready", "status": "False", "message": "cni not ready"}], "nodeInfo": {"kubeletVersion": "v1.37.0"}}}
+    ]}"#;
+
+    #[test]
+    fn a_deployment_without_pods_is_listed() {
+        let events = r#"{"items": [
+            {"involvedObject": {"kind": "ReplicaSet", "name": "api-5f6d", "namespace": "shop"}, "type": "Warning", "reason": "FailedCreate", "message": "exceeded quota", "count": 9},
+            {"involvedObject": {"kind": "ReplicaSet", "name": "api-5f6d", "namespace": "default"}, "type": "Warning", "reason": "Other", "message": "another namespace", "count": 1},
+            {"involvedObject": {"kind": "Pod", "name": "coredns-1", "namespace": "kube-system"}, "type": "Normal", "reason": "Pulled", "message": "x", "count": 1}
+        ]}"#;
+        let out = overview_from(PODS, events, "", OBJECTS);
+        let workloads = out["workloads"].as_array().unwrap();
+        let names: Vec<_> = workloads.iter().map(|w| w["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["job", "web", "api"], "web once, the system's left out");
+        let (web, api) = (&workloads[1], &workloads[2]);
+        assert_eq!((&web["rollout"], web["pods"].as_array().unwrap().len()), (&json!({"desired": 2, "ready": 1, "updated": 2}), 1));
+        assert_eq!((&api["namespace"], &api["kind"], &api["pods"]), (&json!("shop"), &json!("Deployment"), &json!([])));
+        assert_eq!(api["rollout"], json!({"desired": 2, "ready": 0, "updated": 0}));
+        assert_eq!(api["events"], json!([{"type": "Warning", "reason": "FailedCreate", "message": "exceeded quota", "count": 9}]), "why it has no pod");
+        assert!(workloads[0].get("rollout").is_none(), "a lone pod has no rollout");
+        let all: Vec<_> = out["events"].as_array().unwrap().iter().map(|e| (e["namespace"].as_str().unwrap(), e["about"].as_str().unwrap())).collect();
+        assert_eq!(all, [("default", "ReplicaSet/api-5f6d"), ("shop", "ReplicaSet/api-5f6d")], "newest first, the system's left out");
+    }
+
+    #[test]
+    fn a_service_shows_its_ports() {
+        let out = overview_from(PODS, EVENTS, PVCS, OBJECTS);
+        assert_eq!(out["services"], json!([{"namespace": "default", "name": "web", "type": "NodePort", "ports": [
+            {"name": "http", "port": 80, "target": 8080, "protocol": "TCP", "node_port": 30080},
+            {"name": null, "port": 53, "target": "dns", "protocol": "UDP", "node_port": null}
+        ]}]));
+        assert_eq!(out["nodes"], json!([
+            {"namespace": "", "name": "d-control-plane", "state": "Ready", "reason": null, "role": "control-plane", "version": "v1.37.0"},
+            {"namespace": "", "name": "d-worker", "state": "NotReady", "reason": "cni not ready", "role": "worker", "version": "v1.37.0"}
+        ]));
+        assert_eq!(overview_from(PODS, EVENTS, PVCS, "")["services"], json!([]));
     }
 
     #[tokio::test]
     async fn the_overview_reads_only_and_says_none_or_stopped_without_a_running_cluster() {
-        let fake = Arc::new(Fake { pods: PODS.into(), events: EVENTS.into(), ..Fake::default() });
+        let fake = Arc::new(Fake { pods: PODS.into(), events: EVENTS.into(), objects: OBJECTS.into(), ..Fake::default() });
         let machine = ClusterMachine::with_dir(fake.clone(), scratch());
         let chat = owner("box-1").chat;
         // No cluster: an empty overview, nothing asked of the machine.
@@ -2238,7 +3448,9 @@ mod tests {
         let cluster = cluster_name(&owner("box-1"));
         let up = machine.overview(&chat).await;
         assert_eq!((&up["state"], &up["cluster"]), (&json!("running"), &json!(cluster)));
-        assert_eq!(up["workloads"].as_array().unwrap().len(), 2, "{up}");
+        assert_eq!((up["workloads"].as_array().unwrap().len(), up["services"].as_array().unwrap().len(), up["nodes"].as_array().unwrap().len()), (3, 1, 2), "{up}");
+        assert!(up.get("objects_error").is_none());
+        assert_eq!(fake.calls.lock().unwrap().iter().filter(|c| c[1] == "get" && c[2].contains("services")).count(), 1, "one call for the three kinds");
         let kubeconfig = machine.kubeconfig(&cluster).to_string_lossy().into_owned();
         assert!(fake.calls.lock().unwrap().iter().any(|c| c[1..] == ["get", "pods", "-A", "-o", "json", "--kubeconfig", kubeconfig.as_str()]), "its own cluster's kubeconfig");
         // Another chat sees none of it.
@@ -2271,6 +3483,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_project_starts_no_cluster() {
+        for (rule, said) in [(BuildNetwork::None, "box-1 allows no network. A cluster needs the open rule."), (BuildNetwork::Helper("gate".into()), "box-1 allows only some addresses. A cluster needs the open rule.")] {
+            let fake = Arc::new(Fake { rule: Mutex::new(Some(rule)), ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            assert_eq!(machine.start_cluster(&owner("box-1")).await, json!({"ok": false, "refused": true, "error": said}));
+            assert_eq!(fake.touched(), 0, "nothing downloaded, made or started");
+            assert!(fake.calls.lock().unwrap().is_empty() && machine.registry().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_project_starts_as_today() {
+        let (fake, sandbox) = (Arc::new(Fake { dry_run: EMPTY_RELEASE.into(), ..Fake::default() }), scratch());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        assert_eq!(machine.start_cluster(&owner("box-1")).await["ok"], true);
+        assert_eq!(machine.start_cluster(&owner("box-1")).await["already"], true);
+        assert_eq!(kinds(&fake, "create").len(), 1);
+        assert_eq!(machine.command(&owner("box-1"), "helm install web ./web", &sandbox).await["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_rule_set_later_names_the_running_cluster() {
+        let (fake, sandbox, dir) = (Arc::new(Fake::default()), scratch(), scratch());
+        let machine = ClusterMachine::with_dir(fake.clone(), dir.clone());
+        machine.start_cluster(&owner("box-1")).await;
+        *fake.rule.lock().unwrap() = Some(BuildNetwork::None);
+        let cluster = cluster_name(&owner("box-1"));
+        let before = fake.calls.lock().unwrap().len();
+        let mut answers = vec![machine.start_cluster(&owner("box-1")).await, machine.load_image(&owner("box-1"), "web:1").await];
+        for line in ["helm install web ./web", "kubectl apply -f a.yaml", "kubectl exec web -- wget example.test"] {
+            answers.push(machine.command(&owner("box-1"), line, &sandbox).await);
+        }
+        for answer in answers {
+            let error = answer["error"].as_str().unwrap_or_default();
+            assert!(answer["refused"] == true && error.contains(&cluster) && error.contains("sandbox_k8s_stop"), "{answer}");
+        }
+        assert_eq!(fake.calls.lock().unwrap().len(), before, "nothing ran");
+        // It can still be looked at, emptied and stopped.
+        for line in ["kubectl get pods", "kubectl delete deploy web"] {
+            assert_eq!(machine.command(&owner("box-1"), line, &sandbox).await["ok"], true, "{line}");
+        }
+        // After a restart a look doesn't wake it, a stop still works.
+        let again = ClusterMachine::with_dir(fake.clone(), dir);
+        assert_eq!(again.command(&owner("box-1"), "kubectl get pods", &sandbox).await["refused"], true);
+        assert_eq!(again.stop_cluster(&owner("box-1"), Ok(0)).await["ok"], true);
+    }
+
+    #[tokio::test]
     async fn an_image_loads_through_a_temp_archive_that_is_deleted() {
         let fake = Arc::new(Fake::default());
         let machine = ClusterMachine::with_dir(fake.clone(), scratch());
@@ -2287,9 +3547,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_image_is_on_every_node() {
+        let (fake, machine) = with_nodes(3);
+        machine.start_cluster(&owner("box-1")).await;
+        assert_eq!(machine.load_image(&owner("box-1"), "web:1").await["ok"], true);
+        // kind loads into every node of the cluster it is given, unless `--nodes` picks some.
+        let load = &kinds(&fake, "load")[0];
+        assert_eq!(load[4..], ["--name".to_string(), cluster_name(&owner("box-1"))], "{load:?}");
+    }
+
+    #[tokio::test]
     async fn retained_data_keeps_the_cluster() {
         let cases: [(Result<usize, String>, &str, bool, &str); 5] = [
-            (Ok(1), "", false, "keeps 1 named volume"),
+            (Ok(1), r#"{"items": [{"metadata": {"name": "data-db-0", "namespace": "default"}}]}"#, false, "holds 1 PersistentVolumeClaim(s)"),
             (Err("index unreadable".into()), "", false, "can't tell"),
             (Ok(0), r#"{"items": [{"metadata": {"name": "data-db-0", "namespace": "default"}}]}"#, false, "holds 1 PersistentVolumeClaim(s) with data (default/data-db-0)"),
             (Ok(0), "persistentvolumeclaim/data-db-0", false, "couldn't list"),
@@ -2310,6 +3580,437 @@ mod tests {
         let unknown = machine.stop_cluster(&owner("box-9"), Ok(0)).await;
         assert!(unknown["error"].as_str().unwrap().contains("Nothing was deleted"));
         assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_cluster_keeps_its_work() {
+        let ((fake, machine), sandbox) = (with_nodes(3), scratch());
+        let me = owner("box-1");
+        let cluster = cluster_name(&me);
+        assert_eq!(machine.halt_cluster(&me).await["error"], NO_CLUSTER);
+        machine.start_cluster(&me).await;
+        // A claim doesn't matter: nothing is deleted.
+        let answer = machine.halt_cluster(&me).await;
+        assert_eq!((&answer["ok"], &answer["stopped"], &answer["already"]), (&json!(true), &json!(cluster), &json!(false)), "{answer}");
+        let stopped: Vec<String> = fake.calls.lock().unwrap().iter().filter(|c| c[..2] == ["node", "stop"]).map(|c| c[2].clone()).collect();
+        assert_eq!(stopped, [format!("{cluster}-worker2"), format!("{cluster}-worker"), format!("{cluster}-control-plane")], "every node, the control plane last");
+        assert!(kinds(&fake, "delete").is_empty() && machine.kubeconfig(&cluster).is_file());
+        // Still listed, not running; the machine may stop when idle.
+        assert_eq!(machine.clusters(), [(cluster.clone(), me.clone(), false)]);
+        assert_eq!(machine.overview(&me.chat).await, json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": [], "claims": []}));
+        assert!(machine.idle_expired(Instant::now() + IDLE_STOP));
+        // Neither a command nor a load starts it again, after a restart of Ducky neither.
+        let after = ClusterMachine::with_dir(fake.clone(), machine.kube_dir.clone());
+        let touched = fake.touched();
+        for it in [&machine, &after] {
+            assert_eq!(it.command(&me, "kubectl get pods", &sandbox).await["error"], HALTED);
+            assert_eq!(it.load_image(&me, "web:1").await["error"], HALTED);
+            assert_eq!(it.halt_cluster(&me).await["already"], true);
+        }
+        assert_eq!((nodes(&fake, "start"), fake.touched()), (0, touched), "not even the machine");
+        // It holds no memory: another one has room meanwhile.
+        assert_eq!(machine.start_cluster(&owner("box-2")).await["ok"], true);
+        let full = machine.start_cluster(&me).await;
+        assert!(full["error"].as_str().unwrap().contains(&cluster_name(&owner("box-2"))), "{full}");
+        assert_eq!(machine.halt_cluster(&owner("box-2")).await["ok"], true);
+        // Start: the same nodes, closed and capped again, asked until the API answers, and the
+        // kubeconfig written again for a port that changed.
+        std::fs::write(machine.kubeconfig(&cluster), "server: https://127.0.0.1:1").unwrap();
+        fake.api_down.store(3, Ordering::SeqCst);
+        let before = blocked(&fake).len();
+        let back = after.start_cluster(&me).await;
+        assert_eq!((&back["ok"], &back["adopted"], &back["nodes"]), (&json!(true), &json!(true), &json!(3)), "{back}");
+        assert_eq!((nodes(&fake, "start"), blocked(&fake).len() - before, fake.api_down.load(Ordering::SeqCst)), (3, 3, 0));
+        assert_eq!(std::fs::read_to_string(after.kubeconfig(&cluster)).unwrap(), "apiVersion: v1\n");
+        assert_eq!((kinds(&fake, "create").len(), kinds(&fake, "delete").len()), (2, 0), "one create each, nothing deleted");
+        assert_eq!(after.command(&me, "kubectl get pods", &sandbox).await["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_dies_slowly_is_stopped_again() {
+        let me = owner("box-1");
+        let slow = "podman stop x: Error: given PID did not die within timeout";
+        for (fails, words, ok, stops) in [(2, slow, true, 3), (99, slow, false, STOP_TRIES as usize), (1, "Error: no such container", false, 1)] {
+            let (fake, machine) = with_nodes(1);
+            machine.start_cluster(&me).await;
+            *fake.stop_words.lock().unwrap() = words.into();
+            fake.stop_fails.store(fails, Ordering::SeqCst);
+            let answer = machine.halt_cluster(&me).await;
+            assert_eq!((&answer["ok"], nodes(&fake, "stop")), (&json!(ok), stops), "{words}: {answer}");
+            assert_eq!(machine.halted(&cluster_name(&me)).await, ok, "only a cluster that is down counts as stopped");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_cluster_stays_stopped_after_the_vm_starts() {
+        let (fake, machine) = with_nodes(2);
+        let (me, other) = (owner("box-1"), owner("box-2"));
+        machine.start_cluster(&me).await;
+        let node = |at: &str| format!("{}-{at}", cluster_name(&me));
+        let policies: Vec<String> = fake.calls.lock().unwrap().iter().filter(|c| c[0] == "restart").map(|c| c[1].clone()).collect();
+        assert_eq!(policies, [no_restart_script(&node("control-plane")), no_restart_script(&node("worker"))], "no node starts by itself");
+        assert_eq!(machine.halt_cluster(&me).await["ok"], true);
+        // The machine stops when idle and comes up for another cluster, this one's nodes with it.
+        machine.stop().await.unwrap();
+        fake.nodes_come_up.store(true, Ordering::SeqCst);
+        fake.nodes.store(1, Ordering::SeqCst);
+        assert_eq!(machine.start_cluster(&other).await["ok"], true);
+        assert_eq!(*fake.down.lock().unwrap(), std::collections::BTreeSet::from([node("control-plane"), node("worker")]), "stopped again, the other one runs");
+        assert_eq!(machine.command(&me, "kubectl get pods", &scratch()).await["error"], HALTED);
+        // One nobody stopped is left as it came up.
+        machine.halt_cluster(&other).await;
+        machine.start_cluster(&me).await;
+        machine.stop().await.unwrap();
+        let stops = nodes(&fake, "stop");
+        let after = ClusterMachine::with_dir(fake.clone(), machine.kube_dir.clone());
+        assert_eq!(after.ensure().await["ok"], true);
+        assert_eq!(nodes(&fake, "stop") - stops, 1, "box-2's node only");
+        assert!(fake.down.lock().unwrap().iter().all(|name| name.starts_with(&cluster_name(&other))));
+    }
+
+    /// What a dry run prints for a chart without objects.
+    const EMPTY_RELEASE: &str = r#"{"name": "web", "namespace": "default", "manifest": ""}"#;
+
+    /// The commands that ran against the cluster since `from`, without their kubeconfig.
+    fn ran(fake: &Fake, from: usize) -> Vec<String> {
+        fake.calls.lock().unwrap()[from..].iter().filter(|c| matches!(c[0].as_str(), "kubectl.exe" | "helm.exe")).map(|c| c[3..].join(" ")).collect()
+    }
+
+    #[tokio::test]
+    async fn an_image_off_the_list_is_refused_in_a_kube_file() {
+        let pod = |init: &str| format!(r#"{{"kind": "Pod", "spec": {{"initContainers": [{{"image": "{init}"}}], "containers": [{{"image": "nginx"}}]}}}}"#);
+        let fake = Arc::new(Fake { images: vec!["nginx"], dry_run: pod("busybox"), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let from = fake.calls.lock().unwrap().len();
+        let no = machine.command(&owner("box-1"), "kubectl apply -f https://example.test/a.yaml", &scratch()).await;
+        assert_eq!((&no["refused"], &no["error"]), (&json!(true), &json!("busybox is not on the list. See Allowed images.")), "{no}");
+        assert_eq!(ran(&fake, from), ["create -f https://example.test/a.yaml -o json --dry-run=client"], "looked at, never applied");
+        // Images that can't be read are no reason to go on.
+        let fake = Arc::new(Fake { images: vec!["nginx"], dry_run: "pod/web created".into(), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let no = machine.command(&owner("box-1"), "kubectl create deployment web --image=busybox", &scratch()).await;
+        assert!(no["refused"] == true && no["error"].as_str().unwrap().contains("nothing ran"), "{no}");
+        // All of them listed: it runs as it was written.
+        let fake = Arc::new(Fake { images: vec!["nginx"], dry_run: pod("nginx"), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let from = fake.calls.lock().unwrap().len();
+        assert_eq!(machine.command(&owner("box-1"), "kubectl apply -f https://example.test/a.yaml", &scratch()).await["ok"], true);
+        assert_eq!(ran(&fake, from).last().unwrap(), "apply -f https://example.test/a.yaml");
+    }
+
+    #[tokio::test]
+    async fn a_charts_rendered_images_are_checked() {
+        let release = json!({
+            "name": "web", "namespace": "default",
+            "manifest": "---\n# Source: web/templates/web.yaml\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - image: \"nginx\"\n---\nkind: Service\n",
+            "hooks": [
+                {"events": ["pre-install"], "manifest": "kind: Job\nspec:\n  template:\n    spec:\n      containers:\n      - image: migrate:1\n"},
+                {"events": ["test"], "manifest": "kind: Pod\nspec:\n  containers:\n  - image: busybox\n"},
+            ],
+        });
+        for (images, ok) in [(vec!["nginx"], false), (vec!["nginx", "migrate:1"], true)] {
+            let fake = Arc::new(Fake { images, dry_run: release.to_string(), ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            for line in ["helm install web oci://registry.example/web", "helm upgrade web oci://registry.example/web"] {
+                let from = fake.calls.lock().unwrap().len();
+                let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+                assert_eq!(answer["ok"], ok, "{line}: {answer}");
+                assert!(ok || answer["error"].as_str().unwrap().starts_with("migrate:1 is not on the list"), "{answer}");
+                // Looked at once more for kept data, an upgrade also at what the release holds.
+                let calls = if line.contains("upgrade") { 4 } else { 3 };
+                assert_eq!(ran(&fake, from).len(), if ok { calls } else { 1 }, "{line}");
+                assert!(ran(&fake, from)[0].ends_with("-o json --dry-run=server"));
+            }
+            assert!(!fake.asked.lock().unwrap().contains(&"busybox".to_string()), "a test hook runs only for helm test");
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_by_file_keeps_the_volume_claims() {
+        let claim = r#"{"kind": "PersistentVolumeClaim", "metadata": {"name": "data", "namespace": "shop"}}"#;
+        let line = "kubectl delete -n shop -f https://example.test/a.yaml --wait=false";
+        let fake = Arc::new(Fake { dry_run: format!(r#"{{"kind": "Deployment", "metadata": {{"name": "web"}}}}{claim}"#), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let from = fake.calls.lock().unwrap().len();
+        let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+        assert_eq!((&answer["ok"], &answer["kept"]), (&json!(true), &json!(["PersistentVolumeClaim shop/data"])), "{answer}");
+        assert!(answer["note"].as_str().unwrap().contains("a person does that"), "{answer}");
+        let given = fake.deleted.lock().unwrap().clone();
+        assert!(given.len() == 1 && given[0].contains("Deployment") && !given[0].contains("PersistentVolumeClaim"), "{given:?}");
+        let calls = ran(&fake, from);
+        assert!(calls.len() == 2 && calls[1].ends_with("-n shop --wait=false") && !calls[1].contains("example.test"), "{calls:?}");
+        assert_eq!(std::fs::read_dir(machine.kube_dir.join("delete")).unwrap().count(), 0, "the file goes");
+        // Nothing but kept data, or a file that can't be read: no delete at all.
+        for (held, said) in [(claim, "Kept: PersistentVolumeClaim shop/data"), ("error: no", "couldn't be read")] {
+            let fake = Arc::new(Fake { dry_run: held.into(), ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+            assert!(answer["refused"] == true && answer["error"].as_str().unwrap().contains(said), "{answer}");
+            assert!(fake.deleted.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_agents_command_deletes_the_data_of_a_release() {
+        const PLAIN: &str = "kind: Deployment\nmetadata:\n  name: web\n";
+        const CLAIM: &str = "kind: Deployment\nmetadata:\n  name: web\n---\nkind: PersistentVolumeClaim\nmetadata:\n  name: data\n";
+        let next = |manifest: &str| json!({"name": "web", "namespace": "shop", "manifest": manifest}).to_string();
+        let up = "helm upgrade web oci://registry.example/web -n shop";
+        for (line, manifests, dry_run, said) in [
+            ("helm uninstall web -n shop", vec![CLAIM], String::new(), Some("/data")),
+            ("helm uninstall web -n shop", vec![PLAIN], String::new(), None),
+            ("helm uninstall gone", vec![], String::new(), Some("couldn't be read")),
+            (up, vec![CLAIM], next(PLAIN), Some("PersistentVolumeClaim shop/data")),
+            (up, vec![CLAIM], next(CLAIM), None),
+            (up, vec![], next(CLAIM), None),
+            (up, vec![CLAIM], "NAME: web".into(), Some("couldn't be read")),
+            ("helm upgrade web oci://registry.example/web --force", vec![CLAIM], next(CLAIM), Some("shop/data")),
+            ("helm rollback web 1", vec![CLAIM, PLAIN], String::new(), Some("/data")),
+            ("helm rollback web 1", vec![CLAIM, CLAIM], String::new(), None),
+            ("helm rollback web", vec![CLAIM, CLAIM], String::new(), Some("which revision")),
+            ("helm rollback web", vec![PLAIN], String::new(), None),
+        ] {
+            let fake = Arc::new(Fake { manifests: manifests.clone(), dry_run, ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            let from = fake.calls.lock().unwrap().len();
+            let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+            let written = line.strip_prefix("helm ").unwrap().to_string();
+            assert_eq!(ran(&fake, from).contains(&written), said.is_none(), "{line} {manifests:?}: {answer}");
+            match said {
+                Some(said) => assert!(answer["refused"] == true && answer["error"].as_str().unwrap().contains(said), "{line}: {answer}"),
+                None => assert_eq!(answer["ok"], true, "{line}: {answer}"),
+            }
+            // The person's own click still does it.
+            assert_eq!(machine.clicked(&owner("box-1"), line, &scratch()).await["ok"], true, "{line}");
+            assert!(ran(&fake, from).contains(&written));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_tool_of_the_pc_is_sent_to_the_home_network() {
+        let fake = Arc::new(Fake { dry_run: EMPTY_RELEASE.into(), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let from = fake.calls.lock().unwrap().len();
+        for line in ["helm repo add mine http://10.0.0.1/charts", "helm install web web --repo http://10.0.0.1", "helm pull oci://10.0.0.1/web", "kubectl apply -f https://10.0.0.1/a.yaml", "kubectl delete -f https://10.0.0.1/a.yaml"] {
+            let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+            assert!(answer["refused"] == true && answer["error"].as_str().unwrap().contains("home network"), "{line}: {answer}");
+        }
+        assert!(ran(&fake, from).is_empty(), "not even looked at");
+        assert_eq!(machine.command(&owner("box-1"), "helm repo add shop https://example.test/charts", &scratch()).await["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_chart_never_takes_a_claim_that_is_there_already() {
+        let hook = |event: &str| json!([{"manifest": format!("kind: PersistentVolumeClaim\nmetadata:\n  name: data\n  annotations:\n    helm.sh/hook: {event}\n")}]);
+        let claim = "kind: PersistentVolumeClaim\nmetadata:\n  name: data\n";
+        let there = "persistentvolumeclaim/data";
+        let (install, upgrade) = ("helm install web oci://registry.example/web", "helm upgrade --install web oci://registry.example/web");
+        let adopt = format!("{install} --take-ownership --atomic");
+        for (line, manifest, hooks, pvcs, ok) in [
+            (install, "", hook("pre-install"), there, false),
+            (install, "", hook("post-install"), there, false),
+            (upgrade, "", hook("pre-install"), there, false),
+            (install, "", hook("pre-install"), "", true),
+            (install, "", hook("test"), there, true),
+            (install, claim, json!([]), there, true),
+            (adopt.as_str(), claim, json!([]), there, false),
+            (adopt.as_str(), claim, json!([]), "", true),
+        ] {
+            let release = json!({"name": "web", "namespace": "shop", "manifest": manifest, "hooks": hooks}).to_string();
+            let fake = Arc::new(Fake { dry_run: release, pvcs: pvcs.into(), ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            let from = fake.calls.lock().unwrap().len();
+            let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+            assert_eq!(answer["ok"], ok, "{line} {hooks} {pvcs}: {answer}");
+            assert!(ok || answer["error"].as_str().unwrap().contains("PersistentVolumeClaim shop/data"), "{answer}");
+            assert_eq!(ran(&fake, from).contains(&line.strip_prefix("helm ").unwrap().to_string()), ok, "{line}");
+        }
+        // Whether it is there can't be read: nothing runs.
+        let release = json!({"name": "web", "namespace": "shop", "manifest": "", "hooks": hook("pre-install")}).to_string();
+        let fake = Arc::new(Fake { dry_run: release, pvc_fails: true, ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let from = fake.calls.lock().unwrap().len();
+        assert_eq!(machine.command(&owner("box-1"), install, &scratch()).await["refused"], true);
+        // The name of a chart's object is never read as a flag.
+        assert_eq!(ran(&fake, from).last().unwrap(), "get -o name --ignore-not-found --namespace=shop -- PersistentVolumeClaim data");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_made_that_deletes_kept_data_later() {
+        let set = r#"{"kind": "StatefulSet", "metadata": {"name": "db"}, "spec": {"persistentVolumeClaimRetentionPolicy": {"whenDeleted": "Delete"}}}"#;
+        let owned = r#"{"kind": "PersistentVolumeClaim", "metadata": {"name": "data", "ownerReferences": [{"kind": "ConfigMap", "name": "boss"}]}}"#;
+        let release = |manifest: &str| json!({"name": "web", "namespace": "shop", "manifest": manifest}).to_string();
+        let (apply, create, install) = ("kubectl apply -f https://example.test/a.yaml", "kubectl create -f https://example.test/a.yaml", "helm install web oci://registry.example/web");
+        let line_of_set = "StatefulSet db: persistentVolumeClaimRetentionPolicy.whenDeleted: Delete";
+        for (line, held, said) in [
+            (apply, set.to_string(), Some(line_of_set)),
+            (create, set.to_string(), Some(line_of_set)),
+            (install, release(set), Some(line_of_set)),
+            ("helm upgrade web oci://registry.example/web", release(set), Some(line_of_set)),
+            (apply, owned.to_string(), Some("PersistentVolumeClaim data: metadata.ownerReferences")),
+            (apply, "statefulset.apps/db created".into(), Some("couldn't be read")),
+            (apply, set.replace("Delete\"", "Retain\""), None),
+        ] {
+            let fake = Arc::new(Fake { dry_run: held.clone(), ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            let from = fake.calls.lock().unwrap().len();
+            let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+            assert_eq!(answer["ok"], said.is_none(), "{line} {held}: {answer}");
+            assert!(said.is_none_or(|said| answer["error"].as_str().unwrap().contains(said)), "{answer}");
+            let written = line.split_once(' ').unwrap().1.to_string();
+            assert_eq!(ran(&fake, from).contains(&written), said.is_none(), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_apply_never_takes_kept_data_along() {
+        let claim = r#"{"kind": "PersistentVolumeClaim", "metadata": {"name": "data"}}"#;
+        for (held, line, ok) in [(claim, "--force", false), (claim, "--force=true", false), ("error: no", "--force", false), (claim, "--force=false", true), (r#"{"kind": "Service"}"#, "--force", true)] {
+            let fake = Arc::new(Fake { dry_run: held.into(), ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            let from = fake.calls.lock().unwrap().len();
+            let answer = machine.command(&owner("box-1"), &format!("kubectl apply -f https://example.test/a.yaml {line}"), &scratch()).await;
+            assert_eq!(answer["ok"], ok, "{held} {line}: {answer}");
+            assert_eq!(ran(&fake, from).iter().any(|call| call.starts_with("apply")), ok, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_cluster_machines_own_podman_is_asked_only_while_it_is_up() {
+        let host = RealHost::new();
+        *host.driver.lock().unwrap() = Some(Driver::Podman { exe: "podman".into(), env: vec![(CONNECTION.into(), "other".into())] });
+        *host.name.lock().unwrap() = "uefn-ducky-1-k8s".into();
+        let machine = ClusterMachine::with_dir(host, scratch());
+        assert!(machine.podman_command(&["stats"]).is_none(), "down: nothing is asked");
+        machine.mark(true);
+        let command = machine.podman_command(&["stats", "--no-stream"]).unwrap();
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["stats", "--no-stream"]);
+        let to: Vec<_> = command.get_envs().filter(|(key, _)| *key == CONNECTION).collect();
+        assert_eq!(to, [(std::ffi::OsStr::new(CONNECTION), Some(std::ffi::OsStr::new("uefn-ducky-1-k8s-root")))]);
+    }
+
+    #[test]
+    fn a_pulled_chart_comes_back_from_the_vm() {
+        let (kube, boxes) = (Path::new("/d/data/k8s"), Path::new("/d/sandboxes"));
+        let tools = guest_tools(Arch::X64).unwrap();
+        let charts = boxes.join("box").join("charts");
+        let kubeconfig = kube.join("c1.kubeconfig").to_string_lossy().into_owned();
+        let stage = format!("{GUEST_STAGE}/id1");
+        for flag in [vec!["-d".to_string(), charts.to_string_lossy().into_owned()], vec![format!("--destination={}", charts.to_string_lossy())]] {
+            let args: Vec<String> = ["--kubeconfig", &kubeconfig, "pull", "shop/web"].map(String::from).into_iter().chain(flag).collect();
+            let call = guest_call(&tools.helm, &args, kube, boxes, "id1");
+            assert!(call.argv.last().unwrap().ends_with(&format!("{stage}/made/0")), "{:?}", call.argv);
+            assert_eq!(call.folders, [(format!("{stage}/made/0"), charts.clone(), true)]);
+            assert!(call.inputs.is_empty() && call.staged(), "the sandbox's folder is not copied in");
+            let script = call.script();
+            assert!(script.find(&format!("mkdir -p '{stage}/made/0'")).unwrap() < script.find("'pull'").unwrap(), "{script}");
+            assert!(script.contains(&format!("if [ $code -eq 0 ]; then find '{stage}/made/0' -type l -delete")), "{script}");
+        }
+        // The same letter elsewhere names no folder.
+        let list = guest_call(&tools.helm, &["list", "-d"].map(String::from), kube, boxes, "id1");
+        assert!(list.folders.is_empty());
+    }
+
+    #[test]
+    fn what_helm_wrote_lands_in_the_sandbox_and_follows_no_link() {
+        let dir = scratch();
+        let (from, to, outside) = (dir.join("from"), dir.join("to"), dir.join("outside"));
+        for folder in [from.join("web").join("templates"), outside.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(from.join("web-1.0.0.tgz"), "new").unwrap();
+        std::fs::write(from.join("web").join("templates").join("a.yaml"), "a").unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("web-1.0.0.tgz"), "old").unwrap();
+        bring_home(&from, &to, true).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("web-1.0.0.tgz")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(to.join("web").join("templates").join("a.yaml")).unwrap(), "a");
+        // A chart is never unpacked over another; a template's files are written again.
+        assert!(bring_home(&from, &to, true).unwrap_err().contains("there already"));
+        bring_home(&from, &to, false).unwrap();
+        // A link where a folder should go would lead out of the sandbox.
+        std::fs::remove_dir_all(to.join("web")).unwrap();
+        super::super::super::paths::tests::link_folder(&outside, &to.join("web"));
+        assert!(bring_home(&from, &to, false).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = std::fs::remove_dir(to.join("web"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn without_a_list_nothing_is_asked() {
+        let fake = Arc::new(Fake { dry_run: EMPTY_RELEASE.into(), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let from = fake.calls.lock().unwrap().len();
+        for line in ["kubectl apply -f https://example.test/a.yaml", "helm install web oci://registry.example/web"] {
+            assert_eq!(machine.command(&owner("box-1"), line, &scratch()).await["ok"], true, "{line}");
+        }
+        // Each is looked at for kept data, and runs once, as written.
+        let ran: Vec<String> = ran(&fake, from).into_iter().filter(|call| !call.contains("--dry-run=")).collect();
+        assert_eq!(ran, ["apply -f https://example.test/a.yaml", "install web oci://registry.example/web"]);
+        assert!(fake.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_network_rule_lets_a_cluster_stop_but_not_start_again() {
+        let (fake, machine) = with_nodes(1);
+        machine.start_cluster(&owner("box-1")).await;
+        *fake.rule.lock().unwrap() = Some(BuildNetwork::None);
+        assert_eq!(machine.halt_cluster(&owner("box-1")).await["ok"], true);
+        assert_eq!(machine.start_cluster(&owner("box-1")).await["refused"], true);
+        assert_eq!(nodes(&fake, "start"), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_still_checks_claims() {
+        // A stopped cluster: started to read its claims, and kept while it holds one.
+        let fake = Arc::new(Fake { pvcs: r#"{"items": [{"metadata": {"name": "data-db-0", "namespace": "default"}}]}"#.into(), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        machine.halt_cluster(&owner("box-1")).await;
+        let kept = machine.stop_cluster(&owner("box-1"), Ok(0)).await;
+        assert!(kept["refused"] == true && kept["error"].as_str().unwrap().contains("default/data-db-0"), "{kept}");
+        assert!(kinds(&fake, "delete").is_empty() && nodes(&fake, "start") == 1);
+        assert_eq!((nodes(&fake, "stop"), machine.clusters()[0].2), (2, false), "it was stopped, so it is stopped again");
+        // The same for a delete in it, which has to start it too.
+        let gone = machine.command(&owner("box-1"), "kubectl delete deploy web", &scratch()).await;
+        assert_eq!((&gone["ok"], &gone["note"]), (&json!(true), &json!(HALTED_AGAIN)), "{gone}");
+        assert_eq!((nodes(&fake, "start"), nodes(&fake, "stop")), (2, 3));
+        // Without claims it is deleted with its files, and there is none any more.
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        machine.halt_cluster(&owner("box-1")).await;
+        assert_eq!(machine.stop_cluster(&owner("box-1"), Ok(0)).await["deleted"], cluster_name(&owner("box-1")));
+        assert_eq!(kinds(&fake, "delete").len(), 1);
+        assert!(machine.clusters().is_empty() && machine.idle_expired(Instant::now() + IDLE_STOP));
+    }
+
+    #[tokio::test]
+    async fn a_kept_volume_outside_the_cluster_does_not_block_the_stop() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let answer = machine.stop_cluster(&owner("box-1"), Ok(1)).await;
+        let cluster = cluster_name(&owner("box-1"));
+        assert_eq!((&answer["ok"], &answer["deleted"], &answer["kept_volumes"]), (&json!(true), &json!(cluster), &json!(1)), "{answer}");
+        assert!(answer["note"].as_str().unwrap().contains("1 named volume(s) outside the cluster are untouched"));
+        // Only the cluster is deleted, by its name: no call names a volume.
+        assert_eq!(kinds(&fake, "delete").len(), 1);
+        assert!(!fake.calls.lock().unwrap().iter().flatten().any(|word| word == "volume"));
     }
 
     #[tokio::test]
@@ -2394,12 +4095,14 @@ mod tests {
     fn cluster_podman_calls_never_read_stdin() {
         // S1.13: `machine start` of a non-default machine can wait on a hidden [y/N] prompt.
         let source = code();
-        let run_fn = source.split("async fn run(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
-        assert!(run_fn.contains(".stdin(Stdio::null())"), "{run_fn}");
+        for head in ["async fn run(", "async fn run_logged("] {
+            let run_fn = source.split(head).nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+            assert!(run_fn.contains(".stdin(Stdio::null())"), "{run_fn}");
+        }
         let piped = [".stdin(Stdio::", "piped())"].concat();
         let inherited = [".stdin(Stdio::", "inherit())"].concat();
         assert!(!source.contains(&piped) && !source.contains(&inherited));
-        assert_eq!(source.matches("tokio::process::Command::new(").count(), 2, "run and wsl_version only");
+        assert_eq!(source.matches("tokio::process::Command::new(").count(), 3, "run, run_logged and wsl_version only");
     }
 
     #[test]
@@ -2614,6 +4317,18 @@ mod tests {
         assert_eq!(inline.argv[2], format!("-f={stage}/in/0/a.yaml"));
         assert_eq!(inline.inputs.len(), 1);
 
+        // Each file of a list goes in, with its key; other words that look like one don't.
+        let (one, two) = (at(boxes.join("box").join("a.txt")), at(boxes.join("box").join("b.txt")));
+        for list in [words(&["create", "configmap", "x", "--from-file", &format!("key={one},{two}")]), words(&["create", "configmap", "x", &format!("--from_file=key={one},{two}")])] {
+            let map = guest_call(&tools.kubectl, &list, kube, boxes, "id1");
+            assert!(map.argv.last().unwrap().ends_with(&format!("key={stage}/in/0/a.txt,{stage}/in/1/b.txt")), "{:?}", map.argv);
+            assert_eq!(map.inputs, vec![(PathBuf::from(&one), format!("{stage}/in/0")), (PathBuf::from(&two), format!("{stage}/in/1"))]);
+        }
+        let set = guest_call(&tools.helm, &words(&["install", "web", "shop/web", "--set-file", &format!("script={one}"), "-f", &format!("{two},https://example.test/v.yaml")]), kube, boxes, "id1");
+        assert_eq!(set.argv[5..], [format!("script={stage}/in/0/a.txt"), "-f".into(), format!("{stage}/in/1/b.txt,https://example.test/v.yaml")]);
+        let literal = guest_call(&tools.kubectl, &words(&["create", "configmap", "x", "--from-literal", &format!("key={one}")]), kube, boxes, "id1");
+        assert!(!literal.staged() && literal.argv[5] == format!("key={one}"));
+
         // A plain command crosses nothing; a raw API path is no file.
         let raw = guest_call(&tools.kubectl, &words(&["--kubeconfig", &kubeconfig, "get", "--raw", "/api/v1/namespaces"]), kube, boxes, "id1");
         assert!(!raw.staged() && raw.argv[5] == "/api/v1/namespaces");
@@ -2719,6 +4434,8 @@ mod tests {
         assert_eq!(said.len(), 3, "{said:?}");
         assert!(said[0].starts_with("start --tty=false --name=ducky-k8s"), "{said:?}");
         assert_eq!(said[1..], ["stop --force ducky-k8s", "start --tty=false ducky-k8s"], "stopped first, and never made twice");
+        let kept = std::fs::read_to_string(dir.join("lima").join(VM_LOG)).unwrap();
+        assert!(kept.contains("did not receive an event"), "the first start's words are kept through the second: {kept}");
         let _ = std::fs::remove_dir_all(dir);
 
         // A bad setting is no reason to try again, but its half-started VM is not left either.
@@ -2728,6 +4445,16 @@ mod tests {
         let said = calls(&log);
         assert_eq!((said.len(), said[1].as_str()), (2, "stop --force ducky-k8s"), "{said:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_last_words_of_a_vm_start_are_plain() {
+        // limactl 2.x without a terminal, word for word.
+        let log = "time=\"2026-12-24T16:40:18Z\" level=info msg=\"Terminal is not available, proceeding without opening an editor\"\ntime=\"2026-12-24T16:40:19Z\" level=info msg=\"Attempting to download the image\" arch=x86_64 digest= location=\"https://download.fedoraproject.org/f.qcow2\"\n";
+        assert_eq!(last_step(log).as_deref(), Some("Attempting to download the image"));
+        assert_eq!(last_step("Downloading the image\n12.5 MiB / 500 MiB\r80.0 MiB / 500 MiB\r").as_deref(), Some("80.0 MiB / 500 MiB"));
+        assert_eq!(last_step("\n \n"), None);
+        assert!(VM_LOG.starts_with('_'), "Lima reads every other name in its home as a VM");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { VolumesPage, deleteBlockers, type VolumeInfo, type VolumeJob, type VolumesApi, type VolumesInventory } from "./VolumesPage";
+import { VOLUMES_DRAWN, VolumesPage, deleteBlockers, mountName, sortVolumes, stopsFor, type VolumeInfo, type VolumeJob, type VolumesApi, type VolumesInventory } from "./VolumesPage";
 
 const NOW = 1_797_000_000;
 
@@ -65,6 +65,24 @@ it("lists owner, mounts, size, backup age and verification; bind files apart wit
   expect(binds.getByText("Shop/src")).toBeTruthy();
   expect(binds.getByText(/Ducky never deletes them/)).toBeTruthy();
   expect(within(screen.getByRole("region", { name: "Data volumes" })).queryByText("Shop/src")).toBeNull();
+});
+
+it("draws many volumes in parts, and the rest on a click", async () => {
+  const extra = 7;
+  const volumes = Array.from({ length: VOLUMES_DRAWN + extra }, (_, i) => vol({ id: `v${i}`, name: `data-${String(i).padStart(3, "0")}`, identity: `vol-${i}@1` }));
+  show(fakeApi(inv({ volumes })));
+  await card("data-000");
+  expect(screen.getAllByRole("article")).toHaveLength(VOLUMES_DRAWN);
+  fireEvent.click(screen.getByRole("button", { name: `Show ${extra} more of ${extra}` }));
+  expect(screen.getAllByRole("article")).toHaveLength(VOLUMES_DRAWN + extra);
+  expect(screen.queryByRole("button", { name: /^Show \d+ more/ })).toBeNull();
+});
+
+it("names who mounts a volume plainly", () => {
+  const v = vol({ owner: { project: "ducky-1a2b3c4d-shop", conv_id: "chat-1", chat_exists: true } });
+  expect(mountName(v, "ducky-1a2b3c4d-shop-cache")).toBe("cache");
+  expect(mountName(v, "ducky-1a2b3c4d-other")).toBe("other");
+  expect(mountName(v, "redis-1")).toBe("redis-1");
 });
 
 it("says a volume isn't measured yet instead of 0 MB, and it can still be backed up", async () => {
@@ -237,7 +255,10 @@ it("shows a refusal with its fix instead of an empty list", async () => {
   const api = fakeApi(inv());
   vi.mocked(api.inventory).mockResolvedValueOnce({ ok: false, code: "disconnected", error: "Ducky-Backend is not answering.", fix: "Restart Ducky." });
   show(api);
-  expect((await screen.findByRole("alert")).textContent).toBe("Ducky-Backend is not answering. Restart Ducky.");
+  expect((await screen.findByRole("alert")).textContent).toBe("Ducky-Backend is not answering. Restart Ducky. Retry");
+  // Retry asks again, and the list comes.
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
 });
 
 function attachApi(first: VolumesInventory) {
@@ -287,6 +308,274 @@ it("shows the refusal when a second writer is attached, and offers no Attach on 
   cleanup();
   show(fakeApi(inv()));
   expect(within(await card("shop-db")).queryByRole("button", { name: "Attach" })).toBeNull();
+});
+
+const day = (t: number) => new Date(t * 1000).toLocaleString();
+const names = () => screen.getAllByRole("article").map((x) => x.getAttribute("aria-label")?.replace("Volume ", ""));
+const enabled = (b: HTMLElement) => waitFor(() => expect((b as HTMLButtonElement).disabled).toBe(false));
+
+/** An api whose restore settles in its own call, as the backend's does; each one keeps `b-kept`. */
+function restoreApi(first: VolumesInventory) {
+  return {
+    ...fakeApi(first),
+    restore: vi.fn(async () => ({ ok: true as const, generation: 3, job: job({ state: "done", integrity: "pass", kept_id: "b-kept" }) })),
+  };
+}
+
+it("the restore confirm names the date, what stops and the kept data, and nothing runs before it", async () => {
+  const api = restoreApi(
+    inv({
+      volumes: [
+        vol({
+          owner: { project: "shop", conv_id: "chat-1", chat_exists: true },
+          mounts: [{ row_id: "r1", name: "ducky-1a2b3c4d-shop-db", writing: true }],
+          attached_to: [{ target: "blog/report", mode: "ro", path: "/data" }],
+          latest_backup: { id: "b1", created: NOW - 7200, size_mb: 500, verified: null },
+        }),
+      ],
+    }),
+  );
+  show(api);
+  const c = within(await card("shop-db"));
+  fireEvent.click(c.getByRole("button", { name: "Restore" }));
+  const ask = within(c.getByRole("alertdialog", { name: "Restore shop-db" }));
+  const said = c.getByRole("alertdialog").textContent ?? "";
+  expect(said).toContain(`Restores shop-db to ${day(NOW - 7200)}.`);
+  expect(said).toContain("Stops db, blog/report for a moment.");
+  expect(said).toContain("kept as a backup");
+  expect(api.restore).not.toHaveBeenCalled();
+  fireEvent.click(ask.getByRole("button", { name: "Restore it" }));
+  await waitFor(() => expect(api.restore).toHaveBeenCalledWith("b1", 3));
+  expect(await c.findByText(/Restored to/)).toBeTruthy();
+});
+
+it("Undo restores the kept backup with the generation after the restore", async () => {
+  const api = restoreApi(inv());
+  show(api);
+  const c = within(await card("shop-db"));
+  vi.mocked(api.inventory).mockResolvedValue({ ok: true, generation: 8, ...inv() });
+  fireEvent.click(c.getByRole("button", { name: "Restore" }));
+  expect(c.getByRole("alertdialog").textContent).toContain("Nothing uses it now.");
+  fireEvent.click(c.getByRole("button", { name: "Restore it" }));
+  const undo = await c.findByRole("button", { name: "Undo" });
+  await enabled(undo);
+  fireEvent.click(undo);
+  await waitFor(() => expect(api.restore).toHaveBeenLastCalledWith("b-kept", 8));
+  expect(await c.findByText(/Restored to what it was before/)).toBeTruthy();
+});
+
+it("a stale answer loads the list again and restores nothing; a failed restore says what became of the data", async () => {
+  const api = restoreApi(inv());
+  api.restore.mockResolvedValueOnce({ ok: false, code: "stale_generation", error: "The volumes changed since the page loaded; nothing was restored." } as never);
+  show(api);
+  const c = within(await card("shop-db"));
+  expect(api.inventory).toHaveBeenCalledTimes(1);
+  fireEvent.click(c.getByRole("button", { name: "Restore" }));
+  fireEvent.click(c.getByRole("button", { name: "Restore it" }));
+  expect((await c.findByRole("alert")).textContent).toMatch(/nothing was restored\. The list is up to date now/);
+  expect(api.inventory).toHaveBeenCalledTimes(2);
+  expect(c.queryByRole("button", { name: "Undo" })).toBeNull();
+
+  api.restore.mockResolvedValueOnce({ ok: true, generation: 3, job: job({ state: "failed", error: "disk full; the data from before is back" }) } as never);
+  await enabled(c.getByRole("button", { name: "Restore" }));
+  fireEvent.click(c.getByRole("button", { name: "Restore" }));
+  fireEvent.click(c.getByRole("button", { name: "Restore it" }));
+  expect(await c.findByText(/Restore failed: disk full; the data from before is back/)).toBeTruthy();
+  expect(c.queryByText(/untouched/)).toBeNull();
+});
+
+it("lists every backup with its own Restore, and a check that passed counts for Delete", async () => {
+  const api = {
+    ...restoreApi(inv({ volumes: [vol({ latest_backup: { id: "b2", created: NOW - 60, size_mb: 1, verified: null } })] })),
+    backups: vi.fn(async (_id: string, cursor: string) => ({
+      ok: true as const,
+      generation: 3,
+      items: cursor ? [{ id: "b1", row_id: "v-shop", created: NOW - 9000, size_mb: 2, verified: false }] : [{ id: "b2", row_id: "v-shop", created: NOW - 60, size_mb: 1, verified: true }],
+      next_cursor: cursor ? null : "1",
+    })),
+  };
+  show(api);
+  const c = within(await card("shop-db"));
+  expect(c.getByText(/Can't delete: no verified backup/)).toBeTruthy();
+  fireEvent.click(c.getByRole("button", { name: "All backups" }));
+  const good = await c.findByRole("button", { name: `Restore ${day(NOW - 60)}` });
+  await enabled(good);
+  expect((c.getByRole("button", { name: `Restore ${day(NOW - 9000)}` }) as HTMLButtonElement).disabled).toBe(true);
+  expect(c.queryByText(/Can't delete/)).toBeNull();
+  fireEvent.click(good);
+  fireEvent.click(c.getByRole("button", { name: "Restore it" }));
+  await waitFor(() => expect(api.restore).toHaveBeenCalledWith("b2", 3));
+});
+
+it("offers no Restore, tools or New volume on a Ducky without them", async () => {
+  show(fakeApi(inv()));
+  const c = within(await card("shop-db"));
+  for (const name of ["Restore", "All backups", "More for shop-db"]) expect(c.queryByRole("button", { name })).toBeNull();
+  expect(screen.queryByRole("button", { name: "New volume" })).toBeNull();
+});
+
+it("makes an empty volume from the dialog, and keeps what was typed when it is refused", async () => {
+  const create = vi.fn(async () => ({ ok: true as const, generation: 4 }));
+  const api = { ...fakeApi(inv({ volumes: [vol({ owner: { project: "shop", conv_id: "chat-1", chat_exists: true } })] })), create };
+  create.mockResolvedValueOnce({ ok: false, code: "invalid", error: "shop/uploads is taken; pick another name" } as never);
+  show(api);
+  fireEvent.click(await screen.findByRole("button", { name: "New volume" }));
+  const d = within(screen.getByRole("dialog", { name: "New volume" }));
+  const make = d.getByRole("button", { name: "Create volume" }) as HTMLButtonElement;
+  expect(make.disabled).toBe(true);
+  expect((d.getByLabelText("Volume project") as HTMLInputElement).value).toBe("shop");
+  fireEvent.change(d.getByLabelText("Volume name"), { target: { value: " uploads " } });
+  fireEvent.change(d.getByLabelText("Volume note"), { target: { value: "photos" } });
+  fireEvent.click(make);
+  expect(await screen.findByText(/is taken; pick another name/)).toBeTruthy();
+  expect((d.getByLabelText("Volume name") as HTMLInputElement).value).toBe(" uploads ");
+  await enabled(make);
+  fireEvent.click(make);
+  expect(await screen.findByText(/uploads is ready, empty/)).toBeTruthy();
+  expect(create).toHaveBeenLastCalledWith("uploads", "shop", "photos");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(api.inventory).toHaveBeenCalledTimes(2));
+});
+
+const three = () => [
+  vol({ id: "v-b", name: "b-cache", identity: "b", size_mb: 100, last_used: NOW - 10, latest_backup: null }),
+  vol({ id: "v-c", name: "c-old", identity: "c", size_mb: 2048, last_used: NOW - 9000 }),
+  vol({ id: "v-a", name: "a-live", identity: "a", size_mb: null, mounts: [{ row_id: "r", name: "web", writing: true }] }),
+];
+
+it("sorts by name, size and last use, and filters by use", async () => {
+  show(fakeApi(inv({ volumes: three() })));
+  await card("a-live");
+  expect(names()).toEqual(["a-live", "b-cache", "c-old"]);
+  fireEvent.change(screen.getByLabelText("Sort by"), { target: { value: "size" } });
+  expect(names()).toEqual(["c-old", "b-cache", "a-live"]);
+  fireEvent.change(screen.getByLabelText("Sort by"), { target: { value: "age" } });
+  expect(names()).toEqual(["c-old", "b-cache", "a-live"]);
+  fireEvent.click(screen.getByRole("button", { name: "In use" }));
+  expect(names()).toEqual(["a-live"]);
+  fireEvent.click(screen.getByRole("button", { name: "Unused" }));
+  expect(names()).toEqual(["c-old", "b-cache"]);
+  const list = three();
+  sortVolumes(list, "size");
+  expect(list.map((v) => v.id)).toEqual(["v-b", "v-c", "v-a"]);
+});
+
+it("a used volume can't be ticked; the ticked ones go after one list of names, each with a fresh generation", async () => {
+  const api = fakeApi(inv({ volumes: three() }));
+  let gen = 3;
+  api.inventory.mockImplementation(async () => ({ ok: true, generation: gen, ...inv({ volumes: three() }) }));
+  api.remove.mockImplementation(async () => ({ ok: true, generation: ++gen }));
+  show(api);
+  await card("a-live");
+  expect((screen.getByLabelText("Tick a-live") as HTMLInputElement).disabled).toBe(true);
+  fireEvent.click(screen.getByLabelText("Tick b-cache"));
+  fireEvent.click(screen.getByLabelText("Tick c-old"));
+  const bar = within(screen.getByRole("group", { name: "Ticked volumes" }));
+  fireEvent.click(bar.getByRole("button", { name: "Delete ticked" }));
+  expect(bar.getByText(/2 volumes, frees 2\.1 GB: b-cache, c-old/)).toBeTruthy();
+  expect(bar.getByText("No checked backup: b-cache.")).toBeTruthy();
+  expect(api.remove).not.toHaveBeenCalled();
+  fireEvent.click(bar.getByRole("button", { name: "Delete 2 volumes" }));
+  expect(await screen.findByText("Deleted: b-cache, c-old.")).toBeTruthy();
+  expect(api.remove.mock.calls).toEqual([["v-b", "b", 3], ["v-c", "c", 4]]);
+});
+
+it("a volume that came into use while others were deleted is kept, and the answer says so", async () => {
+  const api = fakeApi(inv({ volumes: three() }));
+  show(api);
+  await card("a-live");
+  fireEvent.click(screen.getByLabelText("Tick b-cache"));
+  fireEvent.click(screen.getByLabelText("Tick c-old"));
+  fireEvent.click(screen.getByRole("button", { name: "Delete ticked" }));
+  const [b, c, a] = three();
+  api.inventory.mockResolvedValue({ ok: true, generation: 4, ...inv({ volumes: [b, { ...c, references: ["shop"] }, a] }) });
+  fireEvent.click(screen.getByRole("button", { name: "Delete 2 volumes" }));
+  expect(await screen.findByText("Deleted: b-cache. c-old changed meanwhile. The rest were kept.")).toBeTruthy();
+  expect(api.remove).toHaveBeenCalledTimes(1);
+});
+
+/** VolumeFiles' calls: every tool starts a job, and the first look at it finds it done. */
+function toolsApi() {
+  const start = (id: string) => vi.fn(async () => ({ ok: true as const, job: { id, state: "running" as const } }));
+  return {
+    facts: vi.fn(async () => ({ ok: true as const, volume_id: "v-shop", name: "shop-db", project: "shop", bytes: 1, busy: false, stops: [], users: [] })),
+    look: vi.fn(),
+    save: vi.fn(),
+    remove: vi.fn(),
+    download: vi.fn(),
+    clone: start("t-clone"),
+    empty: start("t-empty"),
+    exportFile: start("t-export"),
+    importFile: start("t-import"),
+    backups: vi.fn(),
+    job: vi.fn(async (id: string) => ({ ok: true as const, job: { id, state: "done" as const, result: { ok: true, name: "shop-test", path: "Downloads/shop-db.tar" } } })),
+    cancel: vi.fn(),
+  };
+}
+
+it("the menu calls the right method, each after saying what it stops", async () => {
+  const files = toolsApi();
+  show({ ...fakeApi(inv({ volumes: [vol({ mounts: [{ row_id: "r1", name: "web", writing: false }] })] })), files: files as never });
+  const c = within(await card("shop-db"));
+  const pick = async (name: string) => {
+    const more = c.getByRole("button", { name: "More for shop-db" });
+    if (more.getAttribute("aria-expanded") !== "true") fireEvent.click(more);
+    await enabled(c.getByRole("menuitem", { name }));
+    fireEvent.click(c.getByRole("menuitem", { name }));
+    expect(c.getByRole("alertdialog").textContent).toContain("Stops web for that time.");
+  };
+  await pick("Export");
+  expect(files.exportFile).not.toHaveBeenCalled();
+  fireEvent.click(c.getByRole("button", { name: "Export it" }));
+  expect(await c.findByText(/Saved to Downloads\/shop-db\.tar/)).toBeTruthy();
+  expect(files.exportFile).toHaveBeenCalledWith("v-shop");
+  expect(files.job).toHaveBeenCalledWith("t-export");
+  await pick("Clone");
+  fireEvent.change(c.getByLabelText("Name of the clone"), { target: { value: " shop-test " } });
+  fireEvent.click(c.getByRole("button", { name: "Make the clone" }));
+  expect(await c.findByText(/Cloned to shop-test/)).toBeTruthy();
+  expect(files.clone).toHaveBeenCalledWith("v-shop", "shop-test");
+  await pick("Empty");
+  fireEvent.click(c.getByRole("button", { name: "Empty it" }));
+  expect(await c.findByText(/Emptied\./)).toBeTruthy();
+  expect(files.empty).toHaveBeenCalledWith("v-shop", "vol-1@1796990000", true);
+  await pick("Import");
+  fireEvent.click(c.getByRole("button", { name: "Pick a file" }));
+  expect(await c.findByText(/Imported into/)).toBeTruthy();
+  expect(files.importFile).toHaveBeenCalledWith("v-shop", "shop-db");
+});
+
+it("a tool that fails says why and lets the menu work again", async () => {
+  const files = toolsApi();
+  files.job.mockResolvedValueOnce({ ok: true, job: { id: "t-export", state: "failed", error: "the disk is full" } } as never);
+  show({ ...fakeApi(inv()), files: files as never });
+  const c = within(await card("shop-db"));
+  fireEvent.click(c.getByRole("button", { name: "More for shop-db" }));
+  fireEvent.click(c.getByRole("menuitem", { name: "Export" }));
+  fireEvent.click(c.getByRole("button", { name: "Export it" }));
+  expect((await c.findByRole("alert")).textContent).toBe("the disk is full");
+  fireEvent.click(c.getByRole("button", { name: "More for shop-db" }));
+  await enabled(c.getByRole("menuitem", { name: "Export" }));
+});
+
+it("a click on the name opens the volume's own page", async () => {
+  const files = toolsApi();
+  show({ ...fakeApi(inv()), files: files as never });
+  const c = within(await card("shop-db"));
+  const name = c.getByRole("button", { name: "shop-db" });
+  expect(files.facts).not.toHaveBeenCalled();
+  fireEvent.click(name);
+  expect(name.getAttribute("aria-expanded")).toBe("true");
+  expect(await c.findByRole("tab", { name: "Files" })).toBeTruthy();
+  expect(files.facts).toHaveBeenCalledWith("v-shop");
+  fireEvent.click(c.getByRole("button", { name: "All volumes" }));
+  expect(c.queryByRole("tab", { name: "Files" })).toBeNull();
+});
+
+it("stopsFor gives plain names, once each", () => {
+  const mount = (name: string) => ({ row_id: name, name, writing: true });
+  expect(stopsFor(vol({ owner: { project: "shop", chat_exists: true }, mounts: [mount("ducky-1a2b3c4d-shop-db"), mount("web")], attached_to: [{ target: "web", mode: "ro", path: "/x" }] }))).toEqual(["db", "web"]);
+  expect(stopsFor(vol())).toEqual([]);
 });
 
 it("deleteBlockers names an attach", () => {

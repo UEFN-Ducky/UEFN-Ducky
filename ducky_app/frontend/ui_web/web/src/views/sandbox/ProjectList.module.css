@@ -97,6 +97,57 @@
   color: var(--fg);
 }
 
+.filters select {
+  padding: 4px 8px;
+  border: 1px solid var(--border-light);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+}
+
+.pick,
+.facts summary {
+  color: var(--fg-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.facts {
+  position: relative;
+}
+
+.facts fieldset {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  background: var(--dropdown-bg);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pin {
+  margin-left: auto;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.pinned {
+  color: var(--accent);
+}
+
 .bulk,
 .failed {
   padding: 8px 12px;

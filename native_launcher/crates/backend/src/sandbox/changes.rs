@@ -130,6 +130,23 @@ impl Recovery {
         inner.baselines.insert(k, (clean(snapshot), tick));
     }
 
+    /// `owner`'s container `from` is called `to` now: its last healthy run, a preview and an undo
+    /// go by the new name.
+    pub fn renamed(&self, owner: &str, from: &str, to: &str) {
+        fn moved<T>(all: &mut HashMap<Key, T>, owner: &str, from: &str, to: &str) {
+            let old: Vec<Key> = all.keys().filter(|(o, _, service)| o == owner && service == from).cloned().collect();
+            for k in old {
+                if let Some(kept) = all.remove(&k) {
+                    all.insert(key(owner, &k.1, to), kept);
+                }
+            }
+        }
+        let mut inner = self.lock();
+        moved(&mut inner.baselines, owner, from, to);
+        moved(&mut inner.previews, owner, from, to);
+        moved(&mut inner.undo, owner, from, to);
+    }
+
     fn baseline(&self, owner: &str, project: &str, service: &str) -> Option<Snapshot> {
         self.lock().baselines.get(&key(owner, project, service)).map(|(s, _)| s.clone())
     }
@@ -316,6 +333,17 @@ mod tests {
         let mut draft = Draft { service: "api".into(), kind, generation: seq, ..Draft::default() };
         f(&mut draft);
         Event { seq, draft, ..Event::default() }
+    }
+
+    #[test]
+    fn a_renamed_container_keeps_its_last_healthy_run() {
+        let r = Recovery::default();
+        r.save_healthy("chat-1", "", "ducky-chat-1-mail", snap("mail:1", 256, 1.0));
+        r.save_healthy("chat-2", "", "ducky-chat-1-mail", snap("other:1", 64, 1.0));
+        r.renamed("chat-1", "ducky-chat-1-mail", "ducky-chat-1-post");
+        assert!(r.baseline("chat-1", "", "ducky-chat-1-mail").is_none());
+        assert_eq!(r.baseline("chat-1", "", "ducky-chat-1-post").unwrap().spec.image, "mail:1");
+        assert_eq!(r.baseline("chat-2", "", "ducky-chat-1-mail").unwrap().spec.image, "other:1", "another chat's stays");
     }
 
     fn snap(image: &str, memory_mb: u64, cpu_pct: f64) -> Snapshot {

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import NetworksPage, {
   NETWORK_COMMANDS,
   aliasCollisions,
@@ -9,7 +9,11 @@ import NetworksPage, {
   statusLabel,
   type NetService,
   type NetworkRow,
+  type NetworksApi,
+  type ProjectRule,
+  type SharedNetwork,
 } from "./NetworksPage";
+import type { SandboxPageProps } from "./pageContract";
 import { PageHarness, createFakeTransport, type FakeRow } from "./pageHarness";
 
 afterEach(cleanup);
@@ -63,6 +67,152 @@ const pick = (name: RegExp | string) =>
   within(screen.getByRole("region", { name: "Services by project" })).getByRole("button", { name });
 
 const runs = (t: ReturnType<typeof createFakeTransport>) => t.calls.filter((c) => c.kind === "run");
+
+// ── the rules, networks made by hand and the address range ──
+
+const rule = (o: Partial<ProjectRule> & Pick<ProjectRule, "chat_id">): ProjectRule => ({ mode: "open", allow: [], block: [], words: "open", gate: false, running: 0, again: [], blocked: [], ...o });
+
+const READY = [
+  { id: "npm", label: "npm", names: ["registry.npmjs.org", "nodejs.org"] },
+  { id: "pypi", label: "PyPI", names: ["pypi.org", "files.pythonhosted.org"] },
+];
+
+async function withApi(projects: ProjectRule[], more: { networks?: SharedNetwork[]; range?: string; clashes?: unknown[]; refuse?: string } = {}, rows = fixture()) {
+  const answer = (list: object) => (action: string) =>
+    Promise.resolve(action === "list" ? { ok: true, ...list } : more.refuse ? { ok: false, code: "invalid", error: more.refuse } : { ok: true });
+  const rules = vi.fn(answer({ projects, ready: READY, limits: "Only web traffic passes a gate.", native: "Programs on this PC know on and off." }));
+  const edit = vi.fn(answer({ networks: more.networks ?? [], range: more.range ?? "", offer: "10.213.0.0/16", clashes: more.clashes ?? [] }));
+  const api = { rules, edit } as unknown as NetworksApi;
+  const Page = (p: SandboxPageProps) => <NetworksPage {...p} api={api} />;
+  render(<PageHarness page={Page} transport={createFakeTransport({ rows: rows as unknown as FakeRow[] })} id="networks" commands={ALL_COMMANDS} />);
+  await flush();
+  await flush();
+  const calls = (fn: typeof rules) => (fn.mock.calls as unknown[][]).filter((c) => c[0] !== "list");
+  return { ruleCalls: () => calls(rules), editCalls: () => calls(edit) };
+}
+
+const card = (name: string) => within(screen.getByRole("article", { name }));
+
+describe("NetworksPage rules", () => {
+  it("shows each project's rule, with a chip only where it is not open", async () => {
+    await withApi([
+      rule({ chat_id: "c1", title: "Shop", mode: "listed", allow: ["github.com"], words: "only 1 name", gate: true, again: ["shop-web-1"] }),
+      rule({ chat_id: "c2", title: "Blog" }),
+    ]);
+    const shop = card("Network rule of Shop");
+    expect(shop.getByText("only 1 name")).toBeTruthy();
+    expect((shop.getByRole("radio", { name: "Only these" }) as HTMLInputElement).checked).toBe(true);
+    expect(shop.getByText(/Make again to use this rule: shop-web-1/)).toBeTruthy();
+    expect(shop.getByText("Only web traffic passes a gate.")).toBeTruthy();
+    const blog = card("Network rule of Blog");
+    expect(blog.queryByText("open")).toBeNull();
+    expect(blog.queryByRole("form", { name: "Allowed names" })).toBeNull();
+  });
+
+  it("allows a name that was blocked lately", async () => {
+    const { ruleCalls } = await withApi([rule({ chat_id: "c1", title: "Shop", mode: "listed", words: "only 0 names", gate: true, blocked: [{ name: "telemetry.example", count: 14, last: "" }] })]);
+    expect(screen.getByRole("list", { name: "Blocked lately in Shop" }).textContent).toContain("telemetry.example 14 times");
+    fireEvent.click(screen.getByRole("button", { name: "Allow telemetry.example" }));
+    await flush();
+    expect(ruleCalls()).toEqual([["allow", { name: "telemetry.example" }, "c1"]]);
+  });
+
+  it("adds and removes names and whole ready lists", async () => {
+    const { ruleCalls } = await withApi([rule({ chat_id: "c1", title: "Shop", mode: "listed", allow: ["nodejs.org"], block: ["ads.example.com"], words: "only 1 name", gate: true })]);
+    const shop = card("Network rule of Shop");
+    fireEvent.change(shop.getByRole("textbox", { name: "Add to allowed" }), { target: { value: " github.com " } });
+    fireEvent.submit(shop.getByRole("form", { name: "Allowed names" }));
+    await flush();
+    fireEvent.click(shop.getByRole("button", { name: "+ npm" }));
+    await flush();
+    fireEvent.click(shop.getByRole("button", { name: "Remove ads.example.com" }));
+    await flush();
+    expect(ruleCalls().map((c) => c[1])).toEqual([
+      { mode: "listed", allow: ["nodejs.org", "github.com"], block: ["ads.example.com"] },
+      { mode: "listed", allow: ["nodejs.org", "registry.npmjs.org"], block: ["ads.example.com"] },
+      { mode: "listed", allow: ["nodejs.org"], block: [] },
+    ]);
+  });
+
+  it("keeps what was typed when it is refused, beside the reason", async () => {
+    await withApi([rule({ chat_id: "c1", title: "Shop" })], { refuse: "'1.1.1.1' can't be used: a rule is for a name, never for an address." });
+    const box = screen.getByRole("textbox", { name: "Add to blocked" }) as HTMLInputElement;
+    fireEvent.change(box, { target: { value: "1.1.1.1" } });
+    fireEvent.submit(screen.getByRole("form", { name: "Blocked names" }));
+    await flush();
+    await flush();
+    expect(screen.getByRole("alert").textContent).toContain("never for an address");
+    expect(box.value).toBe("1.1.1.1");
+  });
+
+  it("asks before None only when something runs", async () => {
+    const { ruleCalls } = await withApi([rule({ chat_id: "c1", title: "Shop", running: 2 }), rule({ chat_id: "c2", title: "Blog" })]);
+    fireEvent.click(card("Network rule of Shop").getByRole("radio", { name: "None" }));
+    const dialog = within(screen.getByRole("dialog", { name: "No internet for Shop?" }));
+    expect(ruleCalls()).toEqual([]);
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(ruleCalls()).toEqual([]);
+    fireEvent.click(card("Network rule of Blog").getByRole("radio", { name: "None" }));
+    await flush();
+    fireEvent.click(card("Network rule of Shop").getByRole("radio", { name: "None" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cut it off" }));
+    await flush();
+    const none = { mode: "none", allow: [], block: [] };
+    expect(ruleCalls()).toEqual([["set", none, "c2"], ["set", none, "c1"]]);
+  });
+});
+
+describe("NetworksPage networks made by hand", () => {
+  const backstage: SharedNetwork = { name: "backstage", by_hand: true, note: "shop and blog", internal: true, ipv6: false, projects: ["c1"], subnet: "10.213.0.0/24", on: [] };
+
+  it("makes one from the dialog, also before any network exists", async () => {
+    const { editCalls } = await withApi([rule({ chat_id: "c1", title: "Shop" }), rule({ chat_id: "c2", title: "Blog" })], {}, []);
+    expect(screen.getByText("No networks yet.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "New shared network…" }));
+    const dialog = within(screen.getByRole("dialog", { name: "New shared network" }));
+    const make = dialog.getByRole("button", { name: "Make it" }) as HTMLButtonElement;
+    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Back Stage" } });
+    expect(make.disabled).toBe(true);
+    expect(dialog.getByRole("alert").textContent).toContain("lowercase");
+    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "backstage" } });
+    fireEvent.click(dialog.getByRole("checkbox", { name: "No internet on this network" }));
+    fireEvent.click(dialog.getByRole("checkbox", { name: "Shop" }));
+    fireEvent.click(dialog.getByRole("checkbox", { name: "Blog" }));
+    fireEvent.click(make);
+    await flush();
+    await flush();
+    expect(editCalls()).toEqual([["create", "backstage", { projects: ["c1", "c2"], note: "", internal: true, ipv6: false }]]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("deletes only an empty one and connects one container", async () => {
+    const used: SharedNetwork = { ...backstage, name: "used", on: [{ chat_id: "c1", title: "shop", containers: [{ container: "shop-api-1", service: "api" }] }] };
+    const { editCalls } = await withApi([rule({ chat_id: "c1", title: "Shop" })], { networks: [backstage, used, { ...backstage, name: "team-dev", by_hand: false, projects: null }] });
+    expect((screen.getByRole("button", { name: "Delete used" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Delete team-dev" })).toBeNull();
+    const connect = screen.getByRole("combobox", { name: "Connect a container to used" });
+    expect([...connect.querySelectorAll("option")].map((o) => o.value)).not.toContain("shop-api-1");
+    fireEvent.change(connect, { target: { value: "blog-web-1" } });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect shop-api-1 from used" }));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Delete backstage" }));
+    await flush();
+    expect(editCalls().map((c) => c.slice(0, 3))).toEqual([
+      ["connect", "used", { container: "blog-web-1" }],
+      ["disconnect", "used", { container: "shop-api-1" }],
+      ["delete", "backstage", undefined],
+    ]);
+  });
+
+  it("names a clash with the VPN and offers a free range", async () => {
+    const { editCalls } = await withApi([], { clashes: [{ network: "shop_default", subnet: "10.89.0.0/24", with: "10.89.0.0/16", when: "Made again on the next start, when nothing is on it." }] });
+    expect(screen.getByRole("list", { name: "Networks to make again" }).textContent).toContain("shop_default (10.89.0.0/24) clashes with 10.89.0.0/16");
+    fireEvent.click(screen.getByRole("button", { name: "Use 10.213.0.0/16" }));
+    await flush();
+    expect(editCalls()).toEqual([["range", "", { subnet: "10.213.0.0/16" }]]);
+  });
+});
 
 describe("NetworksPage members", () => {
   it("lists the sandboxes and containers on each network", async () => {

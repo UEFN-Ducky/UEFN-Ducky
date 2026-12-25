@@ -27,7 +27,7 @@
   align-items: center;
   gap: 6px;
   padding: 5px 12px;
-  border: 1px solid transparent;
+  border: 1px solid var(--border-light); /* a button also where its fill is the page's own color */
   border-radius: 999px;
   background: var(--btn-bg);
   color: var(--fg);
@@ -526,7 +526,7 @@
 .sandbox-tab__row-main {
   display: grid;
   flex: 1;
-  grid-template-columns: 28px minmax(0, 1fr) 146px;
+  grid-template-columns: 28px minmax(0, 1fr) 160px;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -603,10 +603,9 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-  overflow: hidden;
   color: var(--fg-dim);
   font-size: 11.5px;
-  white-space: nowrap;
+  white-space: normal; /* a number that is cut reads as another number */
 }
 .sandbox-tab__meter {
   display: block;
@@ -883,6 +882,26 @@
 /* Narrow: names wrap instead of pushing the primary actions off screen. */
 .sandbox-tab[data-layout="single"] .sandbox-tab__top {
   padding: 8px 10px;
+}
+/* The page switch keeps inside the tab: a long page name takes a second line. */
+.sandbox-tab[data-layout="single"] .sandbox-tab__pages {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__more-pages {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__more-pages > .sandbox-tab__page-tab {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__more-list {
+  right: 0;
+  left: auto;
 }
 .sandbox-tab[data-layout="single"] .sandbox-tab__group-head {
   flex-wrap: wrap;

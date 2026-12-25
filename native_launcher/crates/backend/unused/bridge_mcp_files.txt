@@ -72,22 +72,17 @@ files/writer.rs::name | old: a Python-style name kept from the port; nothing in 
 files/writer.rs::op | later: Request's, for a write policy that judges by the kind of change; the one policy there is (LanePolicy) reads only the paths and the caller
 files/writer.rs::tool | later: Request's, for a write policy that judges by the tool; LanePolicy reads only the paths and the caller
 mcp/bridge_proxy.rs::set_server_on_demand | test: only the parity test route (mcp/mod.rs::routes); Python's set_server_on_demand had only its own test as a caller
-mcp/catalog.rs::Access | test: the sandbox tools' contract, held to tool_contract.json and tools::table() by catalog's sandbox_contract_tests; the tools enforce it themselves (sandbox/agent_reads.rs caller and owner, sandbox/agent_actions.rs previews, toolsets' Ask and Plan blocks)
 mcp/catalog.rs::Caller | test: the sandbox tool contract (see Access); the caller comes from the run in sandbox/agent_reads.rs::caller
 mcp/catalog.rs::ENGINE_TOOLS | test: the sandbox tool contract (see Access)
 mcp/catalog.rs::FAILURE_CODES | test: the sandbox tool contract, also read by tests/parity/sandbox_compat.py
 mcp/catalog.rs::Job | test: the sandbox tool contract; a repeated call finds its job in sandbox/agent_actions.rs
-mcp/catalog.rs::NeedsPreview | test: the sandbox tool contract; previews are checked in sandbox/agent_actions.rs (preview_expired, preview_stale, needs_preview)
 mcp/catalog.rs::PENDING_ARGS | test: the sandbox tool contract (see Access)
 mcp/catalog.rs::Preview | test: the sandbox tool contract; sandbox/agent_actions.rs checks the real previews
 mcp/catalog.rs::REFUSES | test: the sandbox tool contract; each live tool's description carries its line
-mcp/catalog.rs::RUN_ARGS | test: the sandbox tool contract (see Access)
 mcp/catalog.rs::SANDBOX_OS_CHOICES | test: the sandbox tool contract (sandbox_os_takes_one_optional_string)
 mcp/catalog.rs::SANDBOX_OS_DESCRIPTION | test: the sandbox tool contract (sandbox_os_takes_one_optional_string)
 mcp/catalog.rs::SANDBOX_REQUESTS | test: the sandbox tool contract (every_tool_has_a_valid_example_request)
-mcp/catalog.rs::SANDBOX_TOOLS | test: the sandbox tool contract, also read by tests/parity/test_sandbox.py
 mcp/catalog.rs::SERVICE_ACTIONS | test: the sandbox tool contract; sandbox/agent_actions.rs has its own SERVICE_ACTIONS
-mcp/catalog.rs::SandboxTool | test: the sandbox tool contract (see Access)
 mcp/catalog.rs::Target | test: the sandbox tool contract; ownership is checked in sandbox/agent_reads.rs
 mcp/catalog.rs::UNSCOPED_ARGS | test: the sandbox tool contract (no_unscoped_tool_or_argument_is_listed)
 mcp/catalog.rs::UNSCOPED_NAMES | test: the sandbox tool contract (no_unscoped_tool_or_argument_is_listed)
@@ -98,7 +93,6 @@ mcp/catalog.rs::is_read_call | test: the sandbox tool contract; Ask and Plan are
 mcp/catalog.rs::needs_preview | test: the sandbox tool contract (see NeedsPreview)
 mcp/catalog.rs::redact | test: the sandbox tool contract (answers_are_redacted_and_bounded)
 mcp/catalog.rs::resume | test: the sandbox tool contract (timeout_then_resume_finds_the_same_job_once)
-mcp/catalog.rs::sandbox_tool | test: the sandbox tool contract (see Access)
 mcp/dispatch.rs::probe | test: only the parity test route (mcp/mod.rs::routes)
 mcp/epic.rs::EPIC_PRUNED_DUCKY_TOOLS | old: only a Python test read it; those tools are Store plugin tools now, kept out of the list by bridge/dynamic_tools.rs::NEVER_EXPOSE and mcp/plugin_gate.rs::lean_tool_list
 mcp/epic.rs::EPIC_READ_PREFIXES | old | an Epic call never waits for another chat's

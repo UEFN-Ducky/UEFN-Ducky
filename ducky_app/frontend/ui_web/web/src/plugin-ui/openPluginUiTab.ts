@@ -55,11 +55,24 @@ export function requestOpenPluginUiTab(
   opener?.(pid, panel, title, options);
 }
 
+/** Tabs an agent opened, or turned to another page, since the person last pressed anything in this
+ * window: what shows in them doesn't take the keyboard. */
+const agentsTabs = new Set<string>();
+
+export function noteAgentsTab(tabId: string): void {
+  agentsTabs.add(tabId);
+}
+
+export function isAgentsTab(tabId: string): boolean {
+  return agentsTabs.has(tabId);
+}
+
 const mountListeners = new Set<() => void>();
 let mountVersion = 0;
 
 /** Load this tab hidden (also one restored at startup and never shown yet). */
 export function markBackgroundMount(tabId: string): void {
+  noteAgentsTab(tabId);
   if (backgroundMounts.has(tabId)) return;
   backgroundMounts.add(tabId);
   mountVersion += 1;
@@ -91,4 +104,5 @@ declare global {
 
 if (typeof window !== "undefined") {
   window.__duckyOpenPluginUiTab = requestOpenPluginUiTab;
+  window.addEventListener("pointerdown", () => agentsTabs.clear(), true);
 }

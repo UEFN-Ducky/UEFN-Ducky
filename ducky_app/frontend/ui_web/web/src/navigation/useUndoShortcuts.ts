@@ -3,7 +3,7 @@ import { primaryMod } from "../hooks/composerHistory";
 
 /** Focus contexts that own their own undo (text editing) — VS Code lets those handle
  * Ctrl+Z themselves, so tree undo must stay out of the way. */
-function isTextEditingContext(el: Element | null): boolean {
+export function isTextEditingContext(el: Element | null): boolean {
   if (!el) return false;
   const tag = el.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;

@@ -1,16 +1,21 @@
 /** @vitest-environment jsdom */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useEffect, useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fixtureRow } from "../../types/sandboxFixtures";
-import DetailsPane, {
+import Pane, {
   folderLabel,
   networkLine,
   portsLine,
   type SandboxRowDetails,
   type SandboxRules,
 } from "./DetailsPane";
+import { defineCard, hideWhenUnsupported, type DetailCard } from "./detailCards";
 
 afterEach(cleanup);
+
+/** The pane with only the cards a test names: the real ones call a panel, and none stands here. */
+const DetailsPane = (p: ComponentProps<typeof Pane>) => <Pane cards={[]} {...p} />;
 
 const rules = (over: Partial<SandboxRules> = {}): SandboxRules => ({
   walls: "native",
@@ -186,6 +191,73 @@ describe("DetailsPane", () => {
   it("asks for a selection when no row is picked", () => {
     render(<DetailsPane row={null} />);
     expect(screen.getByText(/Select a row/)).toBeTruthy();
+  });
+});
+
+describe("detail cards", () => {
+  type Ask = { ask(): Promise<unknown> };
+  const card = (id: string, kinds: DetailCard["kinds"], ask: () => Promise<unknown> = async () => ({ ok: true })) =>
+    defineCard<Ask>({
+      id, title: id, kinds, api: () => ({ ask }),
+      load: async () => ({
+        default: function TestCard({ api }: { api: Ask }) {
+          const [text, setText] = useState("");
+          useEffect(() => void api.ask().then(() => setText(`${id} is here`)), [api]);
+          return <p>{text}</p>;
+        },
+      }),
+    });
+
+  it("a_card_shows_only_for_its_row_kinds", async () => {
+    const load = vi.fn();
+    const cards = [card("Ports", ["container"]), card("Revisions", ["container", "stack"]), { ...card("Apps", ["app"]), load }];
+    const { rerender } = render(<DetailsPane row={fixtureRow({ id: "c", kind: "container" })} rules={null} cards={cards} />);
+    expect(await screen.findByText("Ports is here")).toBeTruthy();
+    expect(await screen.findByText("Revisions is here")).toBeTruthy();
+    // A card for another kind isn't even loaded.
+    expect(load).not.toHaveBeenCalled();
+    rerender(<DetailsPane row={fixtureRow({ id: "s", kind: "stack" })} rules={null} cards={cards} />);
+    expect(await screen.findByText("Revisions is here")).toBeTruthy();
+    expect(screen.queryByText("Ports is here")).toBeNull();
+  });
+
+  it("a_broken_card_leaves_the_others", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const broken: DetailCard = {
+      id: "Broken", title: "Broken", kinds: ["container"],
+      load: async () => ({ default: () => { throw new Error("no such field"); } }),
+    };
+    const unread: DetailCard = { id: "Unread", title: "Unread", kinds: ["container"], load: () => Promise.reject(new Error("no such file")) };
+    render(<DetailsPane row={fixtureRow({ kind: "container" })} rules={null} cards={[broken, unread, card("Ports", ["container"])]} />);
+    expect(await screen.findByText("Ports is here")).toBeTruthy();
+    await waitFor(() => expect(screen.getAllByRole("alert").map((a) => a.querySelector("span")?.textContent)).toEqual([
+      "Broken stopped: no such field", "Unread stopped: no such file",
+    ]));
+    quiet.mockRestore();
+  });
+
+  it("a card whose first answer is unsupported is not shown; a later one doesn't hide it", async () => {
+    const later = vi.fn<() => Promise<unknown>>().mockResolvedValueOnce({ ok: true }).mockResolvedValue({ ok: false, code: "unsupported" });
+    render(<DetailsPane row={fixtureRow({ kind: "container" })} rules={null}
+      cards={[card("Gone", ["container"], async () => ({ ok: false, code: "unsupported", error: "not yet" })), card("Ports", ["container"])]} />);
+    expect(await screen.findByText("Ports is here")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("Gone is here")).toBeNull());
+    const hide = vi.fn();
+    const api = hideWhenUnsupported({ ask: later }, hide);
+    await api.ask();
+    await api.ask();
+    expect(hide).not.toHaveBeenCalled();
+  });
+
+  it("a poll's new row object keeps the card's calls; another row makes new ones", async () => {
+    const ask = vi.fn(async () => ({ ok: true }));
+    const cards = [card("Ports", ["container"], ask)];
+    const { rerender } = render(<DetailsPane row={fixtureRow({ id: "a", kind: "container" })} rules={null} cards={cards} />);
+    await screen.findByText("Ports is here");
+    rerender(<DetailsPane row={fixtureRow({ id: "a", kind: "container", updated: 99 })} rules={null} cards={cards} />);
+    expect(ask).toHaveBeenCalledTimes(1);
+    rerender(<DetailsPane row={fixtureRow({ id: "b", kind: "container" })} rules={null} cards={cards} />);
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(2));
   });
 });
 

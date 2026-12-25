@@ -25,6 +25,8 @@ fn actions(snap: &Snapshot, state: &str) -> Vec<&'static str> {
     }
     match state {
         "running" => vec!["stop", "restart", "logs"],
+        // Frozen, its memory still held: not a stopped one.
+        "paused" => vec!["resume", "stop", "logs"],
         _ => vec!["start", "delete", "logs"],
     }
 }
@@ -168,8 +170,8 @@ pub fn rows_with(inv: Option<&Inventory>, native: Vec<Snapshot>, cursor: &str, l
 
 // ── S8.7: containers, stacks, pods and clusters next to the apps ─────────────────────────
 
-/// The only way a cluster stops.
-pub const CLUSTER_STOP: &str = "Removing is the only way to stop a cluster.";
+/// Where a cluster's row stops: Stop there keeps its work, Remove deletes it.
+pub const CLUSTER_STOP: &str = "Stop or remove a cluster on its Kubernetes page.";
 pub const VM_STOPPED: &str = "The sandbox VM is stopped.";
 
 fn label<'a>(labels: &'a Value, key: &str) -> &'a str {
@@ -221,7 +223,8 @@ fn depends_on(labels: &Value) -> Vec<String> {
 pub const PS_ALL: [&str; 5] = ["ps", "-a", "--pod", "--format", "json"];
 
 /// `podman ps -a --pod --format json` as inventory rows (kind `service`). Only vetted fields
-/// go into `detail`: never environment, mounts or the full label set.
+/// go into `detail`: never environment, mounts or the full label set. `exit_code` is there only
+/// for one that ended.
 pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
     let list: Vec<Value> = serde_json::from_str(text).map_err(|e| format!("podman ps answered something unreadable: {e}"))?;
     Ok(list
@@ -241,7 +244,11 @@ pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
                 .collect();
             let cluster = [label(labels, "ducky.cluster"), label(labels, "io.x-k8s.kind.cluster")].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
             let service = label(labels, "com.docker.compose.service");
+            let ended = matches!(c["State"].as_str().unwrap_or_default().to_lowercase().as_str(), "exited" | "stopped" | "dead");
             let detail = json!({
+                "exit_code": c["ExitCode"].as_i64().filter(|_| ended),
+                // How often a crash may be tried again (`containers::TRIES_LABEL`); 0 = not at all.
+                "tries": label(labels, super::containers::TRIES_LABEL).parse::<u32>().unwrap_or(0),
                 "network_details": network_details(c, &name, service), "container_ports": container_ports(c), "depends_on": depends_on(labels),
                 "image": c["Image"], "pod": c["PodName"].as_str().unwrap_or_default(), "infra": c["IsInfra"].as_bool().unwrap_or(false),
                 "ports": ports, "networks": c["Networks"].as_array().cloned().unwrap_or_default(), "created": c["Created"].as_f64().unwrap_or(0.0),
@@ -305,6 +312,30 @@ pub fn with_pod_owners(rows: Vec<Row>, owners: &[(String, String)]) -> Vec<Row> 
         .collect()
 }
 
+/// What Ducky's own records know and the listing doesn't: the name a rename gave a container
+/// (`name_of(chat, container)`; its label keeps the first one), the names of its data volumes
+/// (`volumes_of(chat, container)`; the listing has their places inside only) and why Ducky
+/// stopped it (`why_of(container, started)`).
+pub fn with_records(rows: Vec<Row>, name_of: &dyn Fn(&str, &str) -> Option<String>, volumes_of: &dyn Fn(&str, &str) -> Vec<String>, why_of: &dyn Fn(&str, u64) -> Option<String>) -> Vec<Row> {
+    rows.into_iter()
+        .map(|mut row| {
+            if !row.owner_chat.is_empty() {
+                let mut detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+                if let Some(name) = name_of(&row.owner_chat, &row.name) {
+                    detail["given"] = json!(name);
+                }
+                detail["volumes"] = json!(volumes_of(&row.owner_chat, &row.name));
+                // Still running: the stop is on its way, or it was started again.
+                if row.state != "running" {
+                    detail["stopped_why"] = json!(why_of(&row.name, detail["started"].as_u64().unwrap_or(0)));
+                }
+                row.detail = detail.to_string();
+            }
+            row
+        })
+        .collect()
+}
+
 /// Ducky's or Podman's own container, never a row of the tab nor a service an agent sees: a
 /// pod's infra placeholder, or a sandbox's walls box (`ducky-<chat>`, the `sandbox` row
 /// stands for it). Counted as a service, the box that comes up with a chat's first command
@@ -322,6 +353,13 @@ struct Part {
     container: String,
     image: String,
     running: bool,
+    paused: bool,
+    exit_code: Option<i64>,
+    /// `worker: restarted 2 of 5 times`, once a crash was tried again.
+    tries: Option<String>,
+    /// Why Ducky stopped it (`watchdog::container_reason`).
+    stopped_why: Option<String>,
+    volumes: Vec<String>,
     ports: Vec<u16>,
     networks: Vec<String>,
     created: f64,
@@ -348,6 +386,8 @@ fn parts(rows: &[Row]) -> Vec<Part> {
             } else {
                 ("container", r.name.clone(), String::new())
             };
+            let (used, of) = (d["restarts"].as_u64().unwrap_or(0), d["tries"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0));
+            let plain = [s("given"), service.clone(), r.name.clone()].into_iter().find(|name| !name.is_empty()).unwrap_or_default();
             Some(Part {
                 id: r.id.clone(),
                 conv_id: r.owner_chat.clone(),
@@ -357,6 +397,11 @@ fn parts(rows: &[Row]) -> Vec<Part> {
                 container: r.name.clone(),
                 image: s("image"),
                 running: r.state == "running",
+                paused: r.state == "paused",
+                exit_code: d["exit_code"].as_i64(),
+                tries: (used > 0 && of > 0).then(|| super::containers::tries_text(&plain, used, of)),
+                stopped_why: d["stopped_why"].as_str().map(String::from),
+                volumes: d["volumes"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
                 ports: d["ports"].as_array().into_iter().flatten().filter_map(|p| p.as_u64().map(|n| n as u16)).collect(),
                 networks: d["networks"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect(),
                 created: d["created"].as_f64().unwrap_or(0.0),
@@ -387,13 +432,17 @@ pub fn chat_rows(inv: &Inventory) -> Vec<Value> {
             networks.sort();
             networks.dedup();
             let up = parts.iter().any(|p| p.running);
+            let paused = !up && parts.iter().any(|p| p.paused);
+            let mut volumes: Vec<String> = parts.iter().flat_map(|p| p.volumes.clone()).collect();
+            volumes.sort();
+            volumes.dedup();
             let lone = kind == "container";
             let services: Vec<Value> = if lone {
                 Vec::new()
             } else {
                 parts
                     .iter()
-                    .map(|p| json!({"name": p.service, "container": p.container, "image": p.image, "running": if snap.live { json!(p.running) } else { Value::Null }, "ports": p.ports}))
+                    .map(|p| json!({"name": p.service, "container": p.container, "image": p.image, "running": if snap.live { json!(p.running) } else { Value::Null }, "paused": snap.live && p.paused, "exit_code": p.exit_code, "tries": p.tries, "volumes": p.volumes, "ports": p.ports}))
                     .collect()
             };
             // The id the tab's buttons act on (`sandbox_action`): a stack's and a pod's own ids,
@@ -408,7 +457,10 @@ pub fn chat_rows(inv: &Inventory) -> Vec<Value> {
                 // `owner_chat` as the Sandbox tab's rows name it: the same project, the same field.
                 "id": id, "conv_id": conv_id, "owner_chat": conv_id, "name": name, "kind": kind,
                 "running": if snap.live { json!(up) } else { Value::Null },
-                "state": if !snap.live { "saved" } else if up { "running" } else { "stopped" },
+                "state": if !snap.live { "saved" } else if up { "running" } else if paused { "paused" } else { "stopped" },
+                "exit_code": if lone { parts[0].exit_code } else { None }, "tries": if lone { parts[0].tries.clone() } else { None }, "volumes": volumes,
+                // The sentence names the container it is about.
+                "stopped_why": parts.iter().find_map(|p| p.stopped_why.clone()),
                 // Published ports are bound to 127.0.0.1 in the VM and forwarded: all open.
                 "ports": ports, "open_ports": ports, "services": services, "networks": networks,
                 "launched": parts.iter().map(|p| p.created).fold(f64::MAX, f64::min),
@@ -541,6 +593,33 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_an_ended_and_a_retried_container_say_so() {
+        let ps = r#"[
+          {"Id":"p","Names":["ducky-chat-a-mail"],"Image":"m","State":"paused","ExitCode":0,"Labels":{"ducky.chat":"chat-a","ducky.container":"mail"}},
+          {"Id":"e","Names":["ducky-chat-a-job"],"Image":"j","State":"exited","ExitCode":137,"Labels":{"ducky.chat":"chat-a","ducky.container":"job"}},
+          {"Id":"w","Names":["ducky-chat-a-worker"],"Image":"w","State":"running","ExitCode":0,"Restarts":2,"Labels":{"ducky.chat":"chat-a","ducky.container":"worker","ducky.restart":"5"}}
+        ]"#;
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        let named = |_: &str, container: &str| (container == "ducky-chat-a-mail").then(|| "post".to_string());
+        let volumes = |_: &str, container: &str| if container == "ducky-chat-a-job" { vec!["pgdata".to_string()] } else { Vec::new() };
+        let why = |container: &str, started: u64| (container != "ducky-chat-a-mail" && started == 0).then(|| format!("{container} was over its memory budget."));
+        *probe.rows.lock().unwrap() = with_records(parse_ps(ps).unwrap(), &named, &volumes, &why);
+        inv.refresh("service");
+        let page = rows(&inv, "", 0, "service");
+        let item = |id: &str| page["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap().clone();
+        assert_eq!(item("p")["actions"], json!(["resume", "stop", "logs"]));
+        assert!(item("p")["detail"].as_str().unwrap().contains(r#""given":"post""#), "the name a rename gave it");
+        let all = chat_rows(&inv);
+        assert_eq!((&find(&all, "ducky-chat-a-mail")["state"], &find(&all, "ducky-chat-a-mail")["exit_code"]), (&json!("paused"), &Value::Null));
+        let job = find(&all, "ducky-chat-a-job");
+        assert_eq!((&job["state"], &job["exit_code"], &job["volumes"]), (&json!("stopped"), &json!(137), &json!(["pgdata"])));
+        assert_eq!(find(&all, "ducky-chat-a-worker")["tries"], "worker: restarted 2 of 5 times");
+        assert_eq!(job["stopped_why"], "ducky-chat-a-job was over its memory budget.");
+        assert!(item("e")["detail"].as_str().unwrap().contains("over its memory budget"), "the tab's row too");
+        assert!(find(&all, "ducky-chat-a-worker")["stopped_why"].is_null(), "it runs");
+    }
+
+    #[test]
     fn a_service_row_carries_health_networks_with_aliases_container_ports_and_depends_on() {
         let ps = r#"[
           {"Id":"w","Names":["shop-web-1"],"Image":"nginx","State":"running","Status":"Up 2 minutes (healthy)",
@@ -655,7 +734,7 @@ mod tests {
         let shop = chat_rows(&inv).into_iter().find(|r| r["name"] == "shop").unwrap();
         assert_eq!(shop["running"], true);
         assert_eq!(shop["services"].as_array().unwrap().len(), 3);
-        assert_eq!(shop["services"][0], json!({"name": "web", "container": "shop-web-1", "image": "node:22", "running": true, "ports": [8080]}));
+        assert_eq!(shop["services"][0], json!({"name": "web", "container": "shop-web-1", "image": "node:22", "running": true, "paused": false, "exit_code": null, "tries": null, "volumes": [], "ports": [8080]}));
         assert_eq!(shop["services"][2]["running"], false);
         assert_eq!(shop["ports"], json!([8080]));
         assert_eq!(shop["open_ports"], shop["ports"]);

@@ -85,6 +85,17 @@ pub(super) async fn open_project_path_in_explorer(api: Arc<Api>, args: Fields) -
     blocking(move || reveal(&path.to_string_lossy())).await
 }
 
+/// What opens `target` with its default program. A file in a chat's sandbox is only shown in
+/// its folder: an agent may have written it, and here it would run outside the sandbox's walls.
+fn open_file_argv(target: &Path, data_dir: &Path) -> Option<Vec<String>> {
+    let shown = target.to_string_lossy();
+    if crate::api::project_files::sandbox_folders(data_dir).iter().any(|folder| under(target, folder)) {
+        return explorer_argv(&shown);
+    }
+    let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    Some(vec![opener.into(), shown.into_owned()])
+}
+
 /// `open_project_file`: a file in the open project (or an `abs:` workspace file) with its
 /// default program.
 pub(super) async fn open_project_file(api: Arc<Api>, args: Fields) -> Out {
@@ -92,6 +103,7 @@ pub(super) async fn open_project_file(api: Arc<Api>, args: Fields) -> Out {
     let target = crate::api::project_files::resolve_file_path(&api, rel.clone()).await?;
     let root = project_root(&api).await;
     let abs = rel.trim().replace('\\', "/").to_lowercase().starts_with("abs:");
+    let data = api.repos.data_dir().to_path_buf();
     tokio::task::spawn_blocking(move || {
         if !abs && (root.trim().is_empty() || !under(&target, Path::new(&root))) {
             return Err(format!("Path is outside the project: {}", pyrepr(&rel)));
@@ -99,8 +111,9 @@ pub(super) async fn open_project_file(api: Arc<Api>, args: Fields) -> Out {
         if !target.is_file() {
             return Err(format!("Not a file: {rel}"));
         }
-        let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        launch(vec![opener.into(), target.to_string_lossy().into_owned()], None);
+        if let Some(argv) = open_file_argv(&target, &data) {
+            launch(argv, None);
+        }
         Ok(Value::Null)
     })
     .await
@@ -186,4 +199,23 @@ pub(super) async fn starter_llm_onboard_pending(api: Arc<Api>, _args: Fields) ->
         return Ok(json!({"ok": true, "pending": false, "grandfathered": true}));
     }
     Ok(json!({"ok": true, "pending": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::project_paths::tests::Temp;
+
+    #[test]
+    fn a_sandbox_file_is_only_shown_in_its_folder_and_any_other_file_opens() {
+        let temp = Temp::new("open-file");
+        temp.file("data/sandboxes/chat1/work/run.bat", "echo hi");
+        temp.file("Repo/run.bat", "echo hi");
+        let data = temp.0.join("data");
+        let (boxed, own) = (data.join("sandboxes/chat1/work/run.bat"), temp.0.join("Repo/run.bat"));
+        let shown = open_file_argv(&boxed, &data).unwrap();
+        assert_eq!(Some(&shown), explorer_argv(&boxed.to_string_lossy()).as_ref());
+        assert!(shown[1..] != [boxed.to_string_lossy().into_owned()], "it would run: {shown:?}");
+        assert_eq!(open_file_argv(&own, &data).unwrap()[1..], [own.to_string_lossy().into_owned()]);
+    }
 }

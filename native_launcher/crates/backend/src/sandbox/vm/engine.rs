@@ -22,6 +22,8 @@ use serde_json::Value;
 use super::contracts::{Capacity, Commands, EngineState, Health, Installer, Recovery, Services, Storage, VmError, VmResult};
 use super::idle::Idle;
 use super::upgrade;
+use crate::sandbox::slow_vm::{self, patience};
+use crate::sandbox::{place, vm_disk};
 
 /// Time limit of one engine command.
 pub const CALL_LIMIT: Duration = Duration::from_secs(60);
@@ -83,6 +85,55 @@ impl Os {
     }
 }
 
+/// How Ducky's machine is made and where it lives. The default is every PC's until the person
+/// chooses otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineOptions {
+    /// The data root whose `vm` folder holds the machine ([`windows_data`]).
+    pub data_dir: PathBuf,
+    /// The new machine's disk. A machine that exists keeps its own.
+    pub disk_gb: u32,
+    /// False: no hardware virtualization, the VM runs in software (Linux without KVM).
+    pub accelerated: bool,
+}
+
+impl Default for MachineOptions {
+    fn default() -> MachineOptions {
+        MachineOptions { data_dir: crate::app_data_dir(), disk_gb: super::windows::DISK_GB, accelerated: true }
+    }
+}
+
+impl MachineOptions {
+    /// This Ducky's options: the one place every start path reads them from.
+    ///
+    /// `data_dir` is never the folder the person chose (`place::folder`): a move puts the disk
+    /// there under the old paths (Windows: the distro of the same name, Linux: a link at
+    /// `LIMA_HOME`), so the machine's name, records and locks stay where they are. Asking for
+    /// it here would also wait for itself: `place` asks for [`Paths::this_ducky`].
+    pub fn this_ducky() -> MachineOptions {
+        MachineOptions { disk_gb: vm_disk::size_gb(), accelerated: slow_vm::accelerated(), ..MachineOptions::default() }
+    }
+}
+
+/// Asked before every start of the machine, on every path: its disk is there, whole, and
+/// nobody is changing or moving it. Puts right what a change left that Ducky's end cut off.
+/// Blocks (it may run WSL commands).
+pub fn may_start() -> VmResult<()> {
+    // Never asked again when an earlier answer already refuses: nothing touches a disk that is away.
+    start_gate(place::missing(), place::moving(), vm_disk::before_start)
+}
+
+fn start_gate(missing: Option<String>, moving: bool, disk: impl FnOnce() -> Result<(), String>) -> VmResult<()> {
+    let refused = |reason: String, fix: &str| Err(VmError::Refused { reason, fix: fix.into() });
+    if let Some(why) = missing {
+        return refused(why, "Connect the drive, then try again.");
+    }
+    if moving {
+        return refused("Ducky's sandbox data is being moved to another folder; the VM stays off until that is done".into(), "Wait until the move is done.");
+    }
+    disk().or_else(|why| refused(why, "Wait until the change is done."))
+}
+
 /// Ducky's folders the engine lives in. Never a sandbox's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -97,7 +148,7 @@ pub struct Paths {
 
 impl Paths {
     pub fn this_ducky() -> Paths {
-        Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: crate::app_data_dir(), lima_home: super::macos::lima_home() }
+        Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: MachineOptions::this_ducky().data_dir, lima_home: super::macos::lima_home() }
     }
 
     /// Ducky's own pinned `limactl`, where `macos::setup_lima` downloads it. Never PATH's.
@@ -405,6 +456,8 @@ pub struct Probes {
     pub info_ok: bool,
     /// `wsl --status` (Windows).
     pub wsl: Option<Wsl>,
+    /// Why Windows runs no VM and its fix, when it says (`check::why_no_vm`).
+    pub no_vm: Option<(String, String)>,
     /// `sw_vers -productVersion`'s major (macOS).
     pub macos_major: Option<u32>,
     /// `/etc/os-release`'s `ID` and `ID_LIKE` (Linux).
@@ -500,10 +553,13 @@ pub fn state_from(os: Os, name: &str, probes: &Probes) -> MachineState {
                 "WSL 2 is not installed on this PC",
                 "Open PowerShell as administrator, run `wsl --install --no-distribution`, then restart the PC.",
             ),
-            Some(Wsl::VirtualizationOff) => cannot(
-                "virtualization is turned off on this PC",
-                "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS/UEFI settings, then restart the PC.",
-            ),
+            Some(Wsl::VirtualizationOff) => match &probes.no_vm {
+                Some((reason, fix)) => cannot(reason.clone(), fix.clone()),
+                None => cannot(
+                    "virtualization is turned off on this PC",
+                    "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS/UEFI settings, then restart the PC.",
+                ),
+            },
             Some(Wsl::Ready) => machine_state(os, name, probes),
         },
         // Lima with QEMU needs KVM and the PC's QEMU; without them nothing offers a set-up and
@@ -698,19 +754,21 @@ pub struct Upgrade<'a> {
     pub machine: Box<dyn upgrade::Machine + 'a>,
 }
 
-static RECOVERY_CHECK: OnceLock<fn() -> bool> = OnceLock::new();
+/// Whether each of these `ducky-vol-*` volumes has a verified recovery copy.
+pub type RecoveryCheck = fn(&[String]) -> bool;
+static RECOVERY_CHECK: OnceLock<RecoveryCheck> = OnceLock::new();
 
-/// S7.16 connects its check that saved sandbox data has a verified recovery copy.
-pub fn connect_recovery_check(check: fn() -> bool) -> bool {
+/// Connects the check that saved sandbox data has a verified recovery copy (`backup::recovery_copies`).
+pub fn connect_recovery_check(check: RecoveryCheck) -> bool {
     RECOVERY_CHECK.set(check).is_ok()
 }
 
-/// Recovery is verified when the connected check says so; unconnected, only when no
-/// `ducky-vol-*` volume exists (otherwise the update waits: data is never risked).
-pub fn recovery_ok(check: Option<fn() -> bool>, ducky_volumes: impl FnOnce() -> bool) -> bool {
-    match check {
-        Some(check) => check(),
-        None => !ducky_volumes(),
+/// May an engine update go? With no `ducky-vol-*` volume there is nothing to risk; else the
+/// connected check decides. Volumes nobody could list, or no check, make the update wait.
+pub fn recovery_ok(check: Option<RecoveryCheck>, ducky_volumes: impl FnOnce() -> Option<Vec<String>>) -> bool {
+    match ducky_volumes() {
+        None => false,
+        Some(names) => names.is_empty() || check.is_some_and(|check| check(&names)),
     }
 }
 
@@ -722,12 +780,13 @@ pub fn running_containers(ps_json: &str) -> usize {
     list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).count()
 }
 
-/// A `ducky-vol-*` volume in a `podman volume ls --format json` answer.
-pub fn has_ducky_volume(ls_json: &str) -> bool {
-    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(ls_json.trim()) else {
-        return false;
+/// The `ducky-vol-*` volumes of a `podman volume ls --format json` answer; None when it can't be read.
+pub fn ducky_volumes(ls_json: &str) -> Option<Vec<String>> {
+    let list: Vec<Value> = match ls_json.trim() {
+        "" => Vec::new(),
+        text => serde_json::from_str(text).ok()?,
     };
-    list.iter().any(|v| v["Name"].as_str().is_some_and(|n| n.starts_with("ducky-vol-")))
+    Some(list.iter().filter_map(|v| v["Name"].as_str()).filter(|n| n.starts_with("ducky-vol-")).map(String::from).collect())
 }
 
 /// Running containers in a `podman ps --format json` answer that are not idle boxes. A box
@@ -751,11 +810,23 @@ fn working(ps_json: &str) -> Vec<Value> {
 /// image (its `ducky.image` label), newer ones labelled `ducky.box`. Only the first and last
 /// were checked, so a real box counted as work and the VM never went idle (S9
 /// `review_a_vm_left_running_stops`: the held row was `ducky-<chat>`, image `ducky-box:d664…`).
+/// The box image carries `ducky.box` too, and every container made from it (or from an image
+/// built on it) inherits the label: one started as a run, a stack or a saved container is work.
 fn is_box(c: &Value) -> bool {
     let label = |key: &str| c["Labels"][key].as_str().unwrap_or_default();
+    if [RUN_LABEL, "com.docker.compose.project", "ducky.container"].iter().any(|key| !label(key).is_empty()) {
+        return false;
+    }
     !label("ducky.box").is_empty()
-        || label(super::guest::IMAGE_LABEL).starts_with("ducky-box")
-        || c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n.starts_with("ducky-box")))
+        || is_box_repo(label(super::guest::IMAGE_LABEL))
+        || c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n == super::image::REPO || n.starts_with("ducky-box-")))
+}
+
+/// `name` is an image of Ducky's own box repo, exactly: `ducky-box:<tag>`, as Podman lists it
+/// too (`localhost/ducky-box:<tag>`). `me/my-ducky-box` and `ducky-boxer` are a person's.
+pub fn is_box_repo(name: &str) -> bool {
+    let bare = name.strip_prefix("localhost/").unwrap_or(name);
+    bare.split([':', '@']).next() == Some(super::image::REPO)
 }
 
 /// When this run of Ducky first reached for the VM (unix seconds). A container started
@@ -960,7 +1031,7 @@ impl PodmanDriver {
             }
         }
         let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the computer.".into() };
-        let answer = block_limited(LIMA_SETUP_LIMIT, super::macos::setup_lima(&self.machine))?;
+        let answer = block_limited(patience(LIMA_SETUP_LIMIT), super::macos::setup_lima(&self.machine))?;
         super::record_safety(&answer);
         save_bring_up(&self.bring_up_dir(), &answer);
         match answer["ok"] == true {
@@ -1058,6 +1129,10 @@ impl Driver for PodmanDriver {
         match self.os {
             Os::Windows => {
                 p.wsl = Some(self.wsl());
+                if p.wsl == Some(Wsl::VirtualizationOff) {
+                    // The BIOS is only one of four reasons, each with its own fix.
+                    p.no_vm = crate::sandbox::check::why_no_vm();
+                }
                 if p.wsl != Some(Wsl::Ready) {
                     return p;
                 }
@@ -1071,7 +1146,7 @@ impl Driver for PodmanDriver {
             // KVM and QEMU first (files only): without them no Lima call runs.
             Os::Linux => {
                 p.arm = super::kvm::arm();
-                p.kvm = Some(super::kvm::kvm());
+                p.kvm = Some(super::kvm::allowed(super::kvm::kvm(), slow_vm::on()));
                 p.qemu_missing = super::kvm::qemu_missing(p.arm, std::env::var_os("PATH").as_deref());
                 p.distro = super::kvm::distro();
                 if p.kvm != Some(super::kvm::Kvm::Ready) || !p.qemu_missing.is_empty() {
@@ -1106,6 +1181,7 @@ impl Driver for PodmanDriver {
     }
 
     fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()> {
+        may_start()?;
         self.forget_volumes();
         if let Some(hook) = SET_UP_HOOK.get() {
             return hook(self.os, &self.paths, &self.machine, progress);
@@ -1115,26 +1191,29 @@ impl Driver for PodmanDriver {
             Os::Windows => self.windows_ready(),
             Os::MacOs | Os::Linux => self.lima_ready(),
         };
-        one_bring_up(&self.bring_up_dir(), BRING_UP_WAIT, &|| self.up_here(), &bring_up).map(drop)
+        one_bring_up(&self.bring_up_dir(), patience(BRING_UP_WAIT), &|| self.up_here(), &bring_up).map(drop)
     }
 
     fn start(&self) -> VmResult<()> {
+        may_start()?;
         self.forget_volumes();
         let bring_up = || match self.os {
             // Its start also repairs the mount, host block, bridges and engine.
             Os::Windows => self.windows_ready(),
             Os::MacOs | Os::Linux => {
-                let ran = self.run_tool(&["start", "--tty=false", &self.machine], LIMA_START_LIMIT);
+                let ran = self.run_tool(&super::macos::start_args(&self.machine, None), patience(LIMA_START_LIMIT));
                 self.must("limactl start", ran)
             }
         };
-        one_bring_up(&self.bring_up_dir(), BRING_UP_WAIT, &|| self.up_here(), &bring_up).map(drop)
+        one_bring_up(&self.bring_up_dir(), patience(BRING_UP_WAIT), &|| self.up_here(), &bring_up).map(drop)
     }
 
     fn stop(&self) -> VmResult<()> {
         match self.os {
             Os::Windows => {
                 let _alone = LOOKING.write().unwrap_or_else(|p| p.into_inner());
+                // Meant to stop: nothing noted before it comes back by itself.
+                super::windows::forget_stopped();
                 let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
                 self.must("podman machine stop", ran).or_else(|error| {
                     // A stop that hung or failed leaves WSL holding the machine's disk: end
@@ -1266,12 +1345,14 @@ impl upgrade::Machine for WinMachine<'_> {
     fn recovery_verified(&self) -> bool {
         recovery_ok(RECOVERY_CHECK.get().copied(), || {
             let cmd = podman(self.driver.os, &self.driver.paths, &self.driver.machine).command(&["volume", "ls", "--format", "json"]);
-            // Can't ask (machine stopped): assume data exists, so the update waits.
-            run_limited(cmd, CALL_LIMIT).ok().filter(|r| r.ok).is_none_or(|r| has_ducky_volume(&r.stdout))
+            // Can't ask (machine stopped): not known, so the update waits.
+            run_limited(cmd, CALL_LIMIT).ok().filter(|r| r.ok).and_then(|r| ducky_volumes(&r.stdout))
         })
     }
 
     fn stop(&mut self) -> Result<(), String> {
+        // A machine that could not be started again is not stopped for an update.
+        may_start().map_err(|e| e.to_string())?;
         match self.driver.stop() {
             Ok(()) => Ok(()),
             // Already stopped counts as stopped.
@@ -1281,6 +1362,7 @@ impl upgrade::Machine for WinMachine<'_> {
     }
 
     fn start_with(&mut self, client: &upgrade::Client) -> Result<(), String> {
+        may_start().map_err(|e| e.to_string())?;
         self.driver.forget_volumes();
         let args = super::windows::start_args(&self.driver.machine);
         let _held = super::docker_name::held_for(&args);
@@ -1357,6 +1439,11 @@ pub struct VmEngine {
     step: Mutex<String>,
     /// Why the engine client update waits or was rolled back; empty when none.
     update: Mutex<String>,
+    /// The same for the tab ([`upgrade::shown`]); None when the pinned client is in use.
+    upgrade: Mutex<Option<Value>>,
+    /// The pinned version that could not start the machine in this run: only the person's
+    /// Migrate tries it again. Each check did, and stopped the machine every time.
+    failed_pin: Mutex<Option<String>>,
     /// Where the shared inventory comes from; unset = `inventory::shared()`. Tests set it.
     inventory_source: OnceLock<InventorySource>,
 }
@@ -1375,6 +1462,8 @@ impl VmEngine {
             idle: Arc::new(Idle::new(idle_after)),
             step: Mutex::new(String::new()),
             update: Mutex::new(String::new()),
+            upgrade: Mutex::new(None),
+            failed_pin: Mutex::new(None),
             inventory_source: OnceLock::new(),
         })
     }
@@ -1416,35 +1505,58 @@ impl VmEngine {
         self.update.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    /// The overview's `vm.upgrade`: `{state, from_version, to_version, detail}` of an update
+    /// that waits or failed, else None. A lock only; never probes.
+    pub fn upgrade(&self) -> Option<Value> {
+        self.upgrade.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn show_upgrade(&self, shown: Option<Value>) {
+        *self.upgrade.lock().unwrap_or_else(|p| p.into_inner()) = shown;
+    }
+
     /// Move the machine to the pinned engine client when it may (`upgrade::switch`). Called
-    /// with the one-caller lock held (job Checking). True when the machine was stopped or
-    /// started, so its state must be read again.
-    fn move_to_pin(&self) -> bool {
-        let Some(Upgrade { pinned, record, mut machine }) = self.driver.upgrade_target() else {
-            return false;
-        };
+    /// with the one-caller lock held (job Checking). When the outcome says
+    /// [`upgrade::Outcome::touched`], the machine's state must be read again. `asked`: the
+    /// person's word, which also tries a pin that failed before. None: nothing was tried.
+    fn move_to_pin(&self, asked: bool) -> Option<upgrade::Outcome> {
+        let Upgrade { pinned, record, mut machine } = self.driver.upgrade_target()?;
+        let failed = || self.failed_pin.lock().unwrap_or_else(|p| p.into_inner());
+        if !asked && failed().as_deref() == Some(pinned.version.as_str()) {
+            return None;
+        }
         let before = upgrade::read_record(&record);
         let out = upgrade::switch(before.as_ref(), &pinned, &mut *machine, |r| upgrade::write_record(&record, r).map_err(|e| e.to_string()));
         drop(machine);
-        let (note, touched) = match out {
-            upgrade::Outcome::Current | upgrade::Outcome::Adopted => (String::new(), false),
+        let mut shown = before.and_then(|before| upgrade::shown(&out, &before.current.version, &pinned.version));
+        if let (Some(shown), upgrade::Outcome::Waiting(_)) = (shown.as_mut(), &out) {
+            // How many it waits for says more than that it waits.
+            let count = self.driver.containers().map_or(0, |ps| running_containers(&ps));
+            if count > 0 {
+                shown["detail"] = format!("{count} container{} run{}", if count == 1 { "" } else { "s" }, if count == 1 { "s" } else { "" }).into();
+            }
+        }
+        self.show_upgrade(shown);
+        *failed() = matches!(out, upgrade::Outcome::KeptOld { .. }).then(|| pinned.version.clone());
+        let note = match &out {
+            upgrade::Outcome::Current | upgrade::Outcome::Adopted => String::new(),
             upgrade::Outcome::Switched { .. } => {
                 if let Some(now) = upgrade::read_record(&record) {
                     self.driver.switched(&now);
                 }
-                (String::new(), true)
+                String::new()
             }
-            upgrade::Outcome::Waiting(why) => (why, false),
-            upgrade::Outcome::KeptOld { reason, recovery } => (format!("{reason}. {recovery}"), true),
+            upgrade::Outcome::Waiting(why) => why.clone(),
+            upgrade::Outcome::KeptOld { reason, recovery } => format!("{reason}. {recovery}"),
         };
         if let Ok(mut u) = self.update.lock() {
             *u = note;
         }
-        if touched {
+        if out.touched() {
             // Stopped and started with another client: a new VM run.
             self.inventory_restarted();
         }
-        touched
+        Some(out)
     }
 
     /// What setup is doing now ('downloading Podman', 'making the machine', 'building the
@@ -1504,7 +1616,7 @@ impl VmEngine {
     /// again. The stuck start's own end, if it ever comes, is ignored.
     fn start_overdue(self: &Arc<Self>, w: &mut Work) -> VmError {
         let err = VmError::Refused {
-            reason: format!("the sandbox VM did not start within {} s (its start never returned); it was stopped so the next try starts it fresh", w.start_limit.as_secs()),
+            reason: format!("the sandbox VM did not start within {} s (its start never returned); it was stopped so the next try starts it fresh", patience(w.start_limit).as_secs()),
             fix: "Try again; if it keeps failing, restart the PC.".into(),
         };
         self.set_progress("");
@@ -1582,7 +1694,7 @@ impl VmEngine {
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(job) = w.job {
-                if job == Job::Starting && w.since.is_some_and(|at| at.elapsed() >= w.start_limit) {
+                if job == Job::Starting && w.since.is_some_and(|at| at.elapsed() >= patience(w.start_limit)) {
                     return Err(self.start_overdue(&mut w));
                 }
                 let round = w.round;
@@ -1611,12 +1723,16 @@ impl VmEngine {
             drop(w);
             let mut state = self.machine_state();
             // A newly pinned client takes over before the machine starts (S6.15).
-            if matches!(state, MachineState::Ready | MachineState::Stopped) && self.move_to_pin() {
+            let moved = matches!(state, MachineState::Ready | MachineState::Stopped) && self.move_to_pin(false).is_some_and(|out| out.touched());
+            if moved {
                 state = self.machine_state();
             }
             w = self.work.lock().unwrap_or_else(|p| p.into_inner());
             let after_set_up = std::mem::take(&mut w.set_up_unseen);
             let job = match state {
+                // Started by the other client only: the folder, the firewall and the engine's
+                // repairs come with a start.
+                MachineState::Ready if !ran_one && moved => Job::Starting,
                 // Running, but `/ducky/data` is another data root's: one start mounts this one.
                 MachineState::Ready if !ran_one && !self.driver.mounted_here() => Job::Starting,
                 // Another process's bring-up is in flight: this start waits at its lock and then
@@ -1851,6 +1967,67 @@ impl VmEngine {
 }
 
 impl VmEngine {
+    /// The waiting engine update, now, on the person's word. Refused while containers run,
+    /// naming them. The old client and the data stay until the new one answered; a failure
+    /// answers the kept version. Blocks for the stop, the start and the checks.
+    pub fn migrate(&self) -> Result<Value, String> {
+        let versions = self.driver.upgrade_target().and_then(|to| Some((upgrade::read_record(&to.record)?.current.version, to.pinned.version)));
+        let Some((from, to)) = versions.filter(|(from, to)| from != to) else {
+            return Err(NO_UPDATE.into());
+        };
+        let until = Instant::now() + self.patience;
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(job) = w.job {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(self.busy(job).to_string());
+            }
+            let round = w.round;
+            w = self.done.wait_timeout_while(w, left.min(WAIT_SLICE), |w| w.round == round).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        w.job = Some(Job::Checking);
+        drop(w);
+        let out = self.migrate_held(&from, &to);
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        self.finish(&mut w, Ok(()));
+        out
+    }
+
+    /// [`VmEngine::migrate`] with the one-caller slot held.
+    fn migrate_held(&self, from: &str, to: &str) -> Result<Value, String> {
+        self.note_use();
+        // A stopped machine can't say whether its data is safe: up first, with the old client.
+        if self.machine_state() == MachineState::Stopped {
+            self.set_progress("starting the sandbox VM");
+            self.driver.start().map_err(|e| e.to_string())?;
+        }
+        if let Some(refusal) = self.driver.containers().ok().and_then(|ps| stop_first(&ps)) {
+            return Err(refusal);
+        }
+        self.set_progress("updating the engine");
+        self.show_upgrade(Some(serde_json::json!({"state": "upgrading", "from_version": from, "to_version": to})));
+        // Its end replaces what is shown.
+        let out = self.move_to_pin(true);
+        let up = match &out {
+            Some(out) if out.touched() => {
+                self.set_progress("checking the sandbox VM");
+                self.driver.start().map_err(|e| e.to_string())
+            }
+            _ => Ok(()),
+        };
+        self.idle.touch(Instant::now());
+        match out {
+            Some(upgrade::Outcome::Switched { from, to }) => {
+                up.map_err(|e| format!("The sandbox VM now has engine {to}, but it did not come up: {e}"))?;
+                self.inventory_awake();
+                Ok(serde_json::json!({"ok": true, "from_version": from, "to_version": to}))
+            }
+            Some(upgrade::Outcome::KeptOld { reason, recovery }) => Err(format!("{reason}. {recovery}")),
+            Some(upgrade::Outcome::Waiting(why)) => Err(why),
+            Some(upgrade::Outcome::Current | upgrade::Outcome::Adopted) | None => Err(NO_UPDATE.into()),
+        }
+    }
+
     /// This engine is stopping its machine right now.
     pub fn stopping(&self) -> bool {
         self.work.lock().is_ok_and(|w| w.job == Some(Job::Stopping))
@@ -1945,6 +2122,26 @@ pub fn global() -> &'static Arc<VmEngine> {
 /// The engine when this run made one (never makes it).
 pub fn started() -> Option<&'static Arc<VmEngine>> {
     GLOBAL.get()
+}
+
+pub const NO_UPDATE: &str = "The sandbox VM already runs on the newest engine this Ducky has.";
+
+/// What must stop before the engine can be changed (a `podman ps --format json` answer), by
+/// name; None when nothing runs.
+fn stop_first(ps_json: &str) -> Option<String> {
+    let names: Vec<String> = working(ps_json).iter().map(|c| c["Names"][0].as_str().unwrap_or("a container").to_string()).collect();
+    match names.as_slice() {
+        [] if running_containers(ps_json) == 0 => None,
+        // Only boxes: no row of the tab stops one, the VM's own Stop does.
+        [] => Some("A sandbox's Linux box still runs. Stop the VM, then migrate.".into()),
+        [one] => Some(format!("Stop {one} first.")),
+        [first @ .., last] => Some(format!("Stop {} and {last} first.", first.join(", "))),
+    }
+}
+
+/// [`VmEngine::migrate`] on this Ducky's engine. Blocks: call from `spawn_blocking`.
+pub fn migrate_now() -> Result<Value, String> {
+    global().migrate()
 }
 
 #[cfg(test)]
@@ -2245,6 +2442,10 @@ pub(crate) mod tests {
         let hyperv = r#"[{"Name":"ducky-1","Running":true,"VMType":"hyperv"}]"#;
         assert!(matches!(state_from(Os::Windows, "ducky-1", &win(hyperv, true)), MachineState::Cannot { .. }));
 
+        // Not the BIOS each time: what Windows says comes first.
+        let feature = Probes { wsl: Some(Wsl::VirtualizationOff), no_vm: Some(("the feature is missing".into(), "Turn it on".into())), ..Probes::default() };
+        assert_eq!(state_from(Os::Windows, "ducky-1", &feature), cannot("the feature is missing", "Turn it on"));
+
         let no_wsl = Probes { wsl: Some(Wsl::Missing), ..Probes::default() };
         match state_from(Os::Windows, "ducky-1", &no_wsl) {
             MachineState::Cannot { reason, fix } => {
@@ -2372,7 +2573,7 @@ pub(crate) mod tests {
             self.0.up_busy.load(Ordering::SeqCst)
         }
         fn recovery_verified(&self) -> bool {
-            recovery_ok(None, || self.0.up_volumes.load(Ordering::SeqCst))
+            recovery_ok(None, || Some(if self.0.up_volumes.load(Ordering::SeqCst) { vec!["ducky-vol-a".into()] } else { Vec::new() }))
         }
         fn stop(&mut self) -> Result<(), String> {
             self.0.up_log.lock().unwrap().push("stop".into());
@@ -2523,7 +2724,7 @@ pub(crate) mod tests {
     }
 
     /// A running machine started by client 5.4.0, with 5.5.1 newly pinned.
-    fn pinned_engine(tag: &str) -> (Arc<VmEngine>, Arc<FakeDriver>, PathBuf) {
+    pub(crate) fn pinned_engine(tag: &str) -> (Arc<VmEngine>, Arc<FakeDriver>, PathBuf) {
         let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
         let dir = std::env::temp_dir().join(format!("ducky-engine-pin-{tag}-{}", crate::api::uuid4()));
         let old = upgrade::Client { version: "5.4.0".into(), dir: dir.join("podman-5.4.0") };
@@ -2820,8 +3021,100 @@ pub(crate) mod tests {
         for name in ["fn set_up(&self", "fn start(&self"] {
             let body = &driver[driver.find(name).unwrap()..];
             let body = &body[..body.find("\n    }\n").unwrap()];
-            assert!(body.contains("one_bring_up(&self.bring_up_dir(), BRING_UP_WAIT, &|| self.up_here(), &bring_up)"), "{name}: {body}");
+            assert!(body.contains("one_bring_up(&self.bring_up_dir(), patience(BRING_UP_WAIT), &|| self.up_here(), &bring_up)"), "{name}: {body}");
             assert!(body.contains("self.windows_ready()") && (body.contains("self.lima_ready()") || body.contains("limactl start")), "{name} covers Windows and Lima");
+        }
+    }
+
+    #[test]
+    fn every_start_path_asks_the_disk_first() {
+        let source = include_str!("engine.rs");
+        let code = &source[..source.find("\npub(crate) mod tests {").unwrap()];
+        let body = |from: &str, name: &str| {
+            let at = &code[code.find(from).unwrap()..];
+            let at = &at[at.find(name).unwrap_or_else(|| panic!("{name}"))..];
+            &at[..at.find("\n    }\n").unwrap()]
+        };
+        // Set-up and start (the engine's worker and Migrate), and the update's own two calls.
+        for (from, name, does) in [
+            ("impl Driver for PodmanDriver", "fn set_up(&self", "SET_UP_HOOK"),
+            ("impl Driver for PodmanDriver", "fn start(&self", "one_bring_up("),
+            ("impl upgrade::Machine for WinMachine", "fn stop(&mut self", "self.driver.stop()"),
+            ("impl upgrade::Machine for WinMachine", "fn start_with(&mut self", "run_limited("),
+        ] {
+            let body = body(from, name);
+            assert!(body.find("may_start()").unwrap_or_else(|| panic!("{name} never asks")) < body.find(does).unwrap(), "{name}");
+        }
+        // Nothing else in here starts the machine.
+        assert_eq!(code.matches("windows::start_args(").count(), 1);
+        assert_eq!(code.matches("macos::start_args(").count(), 1);
+        assert_eq!((code.matches("windows::ensure_ready()").count(), code.matches("macos::setup_lima(&").count()), (1, 1), "windows_ready and lima_ready");
+        // The start after a WSL update is windows.rs' own.
+        let windows = include_str!("windows.rs");
+        let update = &windows[windows.find("pub async fn update_wsl").unwrap()..];
+        assert!(update.find("engine::may_start").unwrap() < update.find("podman.start_again()").unwrap());
+    }
+
+    #[test]
+    fn no_start_while_the_disk_is_being_changed() {
+        let changing = "The Linux VM's disk is being changed; it starts again by itself in a few minutes.";
+        let said = |out: VmResult<()>| match out {
+            Err(VmError::Refused { reason, fix }) => {
+                assert_ne!(fix, TRY_AGAIN, "nobody polls for hours");
+                reason
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said(start_gate(None, false, || Err(changing.into()))), changing, "its own words");
+        assert!(said(start_gate(None, true, || Ok(()))).contains("being moved"));
+        // The drive is away: no repair is tried on a disk that is not there.
+        assert_eq!(said(start_gate(Some("D: is not connected.".into()), false, || panic!("asked"))), "D: is not connected.");
+        assert_eq!(start_gate(None, false, || Ok(())), Ok(()));
+        // The person sees that text, and the machine is not started.
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, false);
+        *fake.start_fails.lock().unwrap() = Some(changing.into());
+        assert_eq!(said(e.ensure_ready()), changing);
+        assert!(!fake.state.lock().unwrap().1);
+    }
+
+    #[test]
+    fn a_changed_option_never_recreates_a_machine() {
+        // Lima: a machine that exists is started by its name; the new template is not named.
+        let (name, yaml) = ("ducky-1", Path::new("/home/a/.ducky-lima/ducky-1.yaml"));
+        let again = super::super::macos::start_args(name, None);
+        assert_eq!(again.last().map(String::as_str), Some(name));
+        assert!(!again.iter().any(|arg| arg.contains("yaml") || arg.starts_with("--disk") || arg.starts_with("--name")), "{again:?}");
+        assert!(super::super::macos::start_args(name, Some(yaml)).contains(&"--name=ducky-1".to_string()));
+        // Windows: `machine init`, the one call that takes the options, only without a machine.
+        let windows = include_str!("windows.rs");
+        let code = &windows[..windows.find("\nmod tests {").unwrap()];
+        let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("let up = if made { podman.start().await } else { let init = podman.run(&init_args("));
+        assert_eq!(code.matches("&init_args(").count(), 1);
+        // Its name comes from the data root, which no option moves.
+        assert_eq!(MachineOptions::this_ducky().data_dir, MachineOptions::default().data_dir);
+        // The engine: a stopped machine is started, never set up.
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, false);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!((fake.set_up.load(Ordering::SeqCst), fake.starts.load(Ordering::SeqCst)), (0, 1));
+    }
+
+    #[test]
+    fn no_kvm_with_the_slow_vm_on_is_startable() {
+        use super::super::kvm::{allowed, Kvm};
+        let machines = Some(r#"{"name":"ducky-1","status":"Stopped"}"#.to_string());
+        let state = |kvm: Kvm, on: bool| state_from(Os::Linux, "ducky-1", &Probes { tool: true, machines: machines.clone(), kvm: Some(allowed(kvm, on)), ..Default::default() });
+        assert_eq!(state(Kvm::Missing, true), MachineState::Stopped, "the slow VM starts");
+        assert!(matches!(state(Kvm::Missing, false), MachineState::Cannot { .. }), "never without the person's word");
+        assert!(matches!(state(Kvm::NoAccess, true), MachineState::Cannot { .. }), "a closed /dev/kvm has its own fix");
+        let source = include_str!("engine.rs");
+        let probe = &source[source.find("impl Driver for PodmanDriver").unwrap()..];
+        assert!(probe[..probe.find("\n    }\n").unwrap()].contains("kvm::allowed(super::kvm::kvm(), slow_vm::on())"));
+        // Its limits are longer; with KVM they are what they were.
+        if slow_vm::accelerated() {
+            assert_eq!(patience(LIMA_START_LIMIT), LIMA_START_LIMIT);
         }
     }
 
@@ -3063,7 +3356,9 @@ pub(crate) mod tests {
         let driver = &source[source.find("impl Driver for PodmanDriver {").unwrap()..];
         for (lock, call) in [("LOOKING.read()", r#"&["machine", "list""#), ("LOOKING.write()", r#"&["machine", "stop""#)] {
             let at = driver.find(lock).unwrap_or_else(|| panic!("{lock}"));
-            assert!(driver[at..].lines().nth(1).unwrap().contains(call), "{lock} is held for {call}");
+            let held = &driver[at..];
+            // No block ends between the two, so the lock is still held at the call.
+            assert!(held.find(call).is_some_and(|called| !held[..called].contains('}')), "{lock} is held for {call}");
         }
         // The lock itself: a stop waits for the look in flight, the next look for the stop.
         let look = LOOKING.read().unwrap_or_else(|p| p.into_inner());
@@ -3088,6 +3383,7 @@ pub(crate) mod tests {
         assert_eq!(*fake.up_log.lock().unwrap(), ["stop", "start 5.5.1", "info 5.5.1"]);
         assert_eq!(recorded(&dir), "5.5.1");
         assert_eq!(fake.switches.load(Ordering::SeqCst), 1, "the new client is used from now on");
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "one full start: the folder and the firewall are back");
         assert_eq!(e.engine_update(), "");
         // Already on the pin: the next call moves nothing.
         assert_eq!(e.ensure_ready(), Ok(()));
@@ -3104,11 +3400,17 @@ pub(crate) mod tests {
         assert!(fake.up_log.lock().unwrap().is_empty(), "the machine is not touched");
         assert_eq!(recorded(&dir), "5.4.0");
         assert!(e.engine_update().contains("Sandbox work is running"), "{}", e.engine_update());
+        let shown = e.upgrade().expect("the tab hears of it");
+        assert_eq!((shown["state"].as_str(), shown["from_version"].as_str(), shown["to_version"].as_str()), (Some("waiting"), Some("5.4.0"), Some("5.5.1")));
+        *fake.ps.lock().unwrap() = r#"[{"Id":"a","Names":["web"],"State":"running"},{"Id":"b","Names":["db"],"State":"running"}]"#.into();
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(e.upgrade().unwrap()["detail"], "2 containers run");
         // Once idle, the next call moves it and the note clears.
         fake.up_busy.store(false, Ordering::SeqCst);
         assert_eq!(e.ensure_ready(), Ok(()));
         assert_eq!(recorded(&dir), "5.5.1");
         assert_eq!(e.engine_update(), "");
+        assert_eq!(e.upgrade(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3122,17 +3424,25 @@ pub(crate) mod tests {
         assert_eq!(fake.switches.load(Ordering::SeqCst), 0);
         let note = e.engine_update();
         assert!(note.contains("5.5.1") && note.contains("kept engine 5.4.0"), "{note}");
+        // The next checks leave the machine alone: a client that failed is not tried again.
+        let tried = fake.up_log.lock().unwrap().len();
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.up_log.lock().unwrap().len(), tried);
+        assert_eq!(e.engine_update(), note, "and still say why");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unconnected_recovery_waits_when_volumes_exist() {
-        assert!(!recovery_ok(None, || true));
-        assert!(recovery_ok(None, || false));
-        assert!(recovery_ok(Some(|| true), || true), "a connected check decides");
-        assert!(!recovery_ok(Some(|| false), || false));
-        assert!(has_ducky_volume(r#"[{"Name":"ducky-vol-chat-a-db"},{"Name":"other"}]"#));
-        assert!(!has_ducky_volume(r#"[{"Name":"other"}]"#));
+        let one = || Some(vec!["ducky-vol-a".to_string()]);
+        assert!(!recovery_ok(None, one));
+        assert!(recovery_ok(None, || Some(Vec::new())));
+        assert!(recovery_ok(Some(|names| names == ["ducky-vol-a"]), one), "a connected check decides, for these very volumes");
+        assert!(!recovery_ok(Some(|_| false), one));
+        assert!(recovery_ok(Some(|_| false), || Some(Vec::new())), "no data, nothing to risk");
+        assert!(!recovery_ok(Some(|_| true), || None), "nobody could list them: the update waits");
+        assert_eq!(ducky_volumes(r#"[{"Name":"ducky-vol-chat-a-db"},{"Name":"other"}]"#), Some(vec!["ducky-vol-chat-a-db".to_string()]));
+        assert_eq!((ducky_volumes(r#"[{"Name":"other"}]"#), ducky_volumes(""), ducky_volumes("oops")), (Some(Vec::new()), Some(Vec::new()), None));
 
         let (e, fake, dir) = pinned_engine("volumes");
         fake.up_volumes.store(true, Ordering::SeqCst);
@@ -3427,6 +3737,13 @@ pub(crate) mod tests {
         assert!(held(real_box).is_empty(), "an idle box never holds the VM");
         let labelled_box = r#"[{"Id":"b2","Names":["ducky-chat"],"State":"running","StartedAt":2000,"Labels":{"ducky.box":"1"}}]"#;
         assert!(held(labelled_box).is_empty());
+        // Work in an image built on the box has its label too, and still holds.
+        for work in [r#""ducky.run":"77-live""#, r#""com.docker.compose.project":"shop""#, r#""ducky.container":"web""#] {
+            let row = format!(r#"[{{"Id":"w","Names":["web-1"],"State":"running","StartedAt":2000,"Labels":{{"ducky.box":"1",{work}}}}}]"#);
+            assert_eq!(held(&row).len(), 1, "{work}");
+        }
+        // A person's container whose name only starts like Ducky's is no box.
+        assert_eq!(held(r#"[{"Id":"p","Names":["ducky-boxer"],"State":"running","StartedAt":2000}]"#).len(), 1);
         // This run's image run holds; a gone backend's does not.
         let run_row = |owner: &str| format!(r#"[{{"Id":"r1","Names":["ducky-chat-run-1"],"State":"running","StartedAt":2000,"Labels":{{"ducky.chat":"chat","ducky.run":"{owner}"}}}}]"#);
         assert_eq!(held(&run_row(run)).len(), 1);

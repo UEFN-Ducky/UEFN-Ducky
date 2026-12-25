@@ -166,8 +166,15 @@ mod look_tests {
 /// memory now and then ([`look_at_memory`]), so the budgets are held under what it has.
 pub fn read() -> Option<String> {
     let e = engine::started()?;
+    let asked = |cmd| engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout);
     let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&ARGS);
-    let out = engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout)?;
+    // A cluster's nodes run in a machine of their own, which only its own Podman can count.
+    let nodes = super::cluster::MACHINE.podman_command(&ARGS);
+    let (out, nodes) = std::thread::scope(|both| {
+        let nodes = nodes.map(|cmd| both.spawn(move || asked(cmd)));
+        (asked(cmd), nodes.and_then(|look| look.join().ok().flatten()))
+    });
+    let out = with_nodes(out?, nodes.as_deref());
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let info = || {
         let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&MEM_TOTAL_ARGS);
@@ -175,6 +182,17 @@ pub fn read() -> Option<String> {
     };
     look_at_memory(&LAST, std::time::Instant::now(), info, crate::sandbox::resource_control::set_vm_memory);
     Some(out)
+}
+
+/// Both machines' samples as one text, a sample a line. An answer that is one array (Podman
+/// versions differ) can't take a line more.
+fn with_nodes(mut out: String, nodes: Option<&str>) -> String {
+    if let Some(nodes) = nodes.filter(|_| !out.trim_start().starts_with('[')) {
+        out.truncate(out.trim_end().len());
+        out.push('\n');
+        out.push_str(nodes);
+    }
+    out
 }
 
 /// The Linux machine's total memory in bytes, as its own Podman reports it.
@@ -258,7 +276,7 @@ pub struct Pod {
 
 const POD_LIMIT: Duration = Duration::from_secs(10);
 
-/// A kind cluster's only node.
+/// A kind cluster's first node.
 pub fn node_of(cluster: &str) -> String {
     format!("{cluster}-control-plane")
 }
@@ -294,10 +312,51 @@ pub fn parse_summary(text: &str) -> Vec<Pod> {
 
 /// Asked only while a cluster's Stats page is open, or by `sandbox_stats(pods=true)`; 10 s limit.
 pub fn pods(kubectl: &std::path::Path, kubeconfig: &std::path::Path, cluster: &str) -> super::VmResult<Vec<Pod>> {
-    let mut cmd = std::process::Command::new(kubectl);
-    cmd.args(summary_args(&node_of(cluster), kubeconfig));
-    let ran = engine::run_limited(cmd, POD_LIMIT)?;
-    Ok(if ran.ok { parse_summary(&ran.stdout) } else { Vec::new() })
+    let ask = |args: Vec<String>| {
+        let mut cmd = std::process::Command::new(kubectl);
+        cmd.args(args);
+        engine::run_limited(cmd, POD_LIMIT)
+    };
+    let listed = ask(nodes_args(kubeconfig))?;
+    let mut all = Vec::new();
+    for node in nodes_in(if listed.ok { &listed.stdout } else { "" }, cluster) {
+        let ran = ask(summary_args(&node, kubeconfig))?;
+        if ran.ok {
+            all.extend(parse_summary(&ran.stdout));
+        }
+    }
+    Ok(all)
+}
+
+/// `kubectl` arguments that list a cluster's nodes: it may have up to three.
+fn nodes_args(kubeconfig: &std::path::Path) -> Vec<String> {
+    vec!["get".into(), "nodes".into(), "--output".into(), "name".into(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()]
+}
+
+/// The nodes in [`nodes_args`]' answer (`node/<name>`); the control plane when it named none.
+fn nodes_in(said: &str, cluster: &str) -> Vec<String> {
+    let names: Vec<String> = said.lines().filter_map(|line| line.trim().strip_prefix("node/")).map(String::from).collect();
+    if names.is_empty() { vec![node_of(cluster)] } else { names }
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+
+    #[test]
+    fn a_clusters_node_is_counted_beside_the_containers() {
+        let line = |name: &str, mem: u64| format!("{{\"Name\":\"{name}\",\"MemUsage\":{mem}}}\n");
+        let both = parse(&with_nodes(line("shop-web", 5), Some(&line("ducky-x-control-plane", 7))));
+        assert_eq!(both.iter().map(|s| (s.name.as_str(), s.mem)).collect::<Vec<_>>(), [("shop-web", 5), ("ducky-x-control-plane", 7)]);
+        assert_eq!(parse(&with_nodes(String::new(), Some(&line("n", 1)))).len(), 1, "a cluster and no container");
+        assert_eq!(parse(&with_nodes(line("shop-web", 5), None)).len(), 1);
+    }
+
+    #[test]
+    fn every_node_of_a_cluster_is_asked() {
+        assert_eq!(nodes_in("node/ducky-x-control-plane\nnode/ducky-x-worker\n", "ducky-x"), ["ducky-x-control-plane", "ducky-x-worker"]);
+        assert_eq!(nodes_in("", "ducky-x"), ["ducky-x-control-plane"]);
+    }
 }
 
 /// The host processes that are Ducky's VM on `os`, and what the label must say about them.

@@ -20,9 +20,9 @@
 
 sandbox/vm.rs::FakeEngine | test: the in-memory engine for consumers' tests (inventory.rs, mod.rs, panel.rs, storage.rs, logs.rs)
 sandbox/vm.rs::FakeInner | test: FakeEngine's state
+sandbox/vm.rs::NO_BOX_OS | test: the refusal the box OS answered until Dec 24 2026; nothing names it now, the constant can go
 sandbox/vm.rs::NO_STACKS | test: the refusal stacks answered Dec 14-18 2026; only the live harness's refusal cases still name it
 sandbox/vm.rs::NO_KUBE_FILES | test: the refusal Kubernetes files answered Dec 14-18 2026; only the live harness's refusal cases still name it
-sandbox/vm.rs::engine | test: Vm::engine, only vm.rs's tests reach the engine through it
 sandbox/vm.rs::executions | test: FakeEngine's counter
 sandbox/vm.rs::leases | old: read only by the Services lease methods nobody calls; idle holds keep the machine up (VmEngine::hold, Commands::hold)
 sandbox/vm.rs::level_check | old: sandbox/mod.rs::vm_req is the walls level's VM check (connect_hooks connects it)
@@ -34,11 +34,9 @@ sandbox/vm.rs::req_from | old: sandbox/mod.rs::vm_req (it reads any Refused engi
 sandbox/vm.rs::sleeping | test: FakeEngine::sleeping
 sandbox/vm.rs::stale | test: FakeEngine::stale
 sandbox/vm.rs::starts | test: FakeEngine's counter
-sandbox/vm.rs::status | old: api/health.rs reads vm::idle::health_snapshot itself; the safety flags it added still gate every job (Vm::host_gate)
-sandbox/vm.rs::status_from | old: only vm::status() and tests use it
 sandbox/vm.rs::wake | test: FakeEngine's wake helper; Vm::wake is old too: jobs wake through Commands::wake and Vm::wake_for_job
-sandbox/vm/apps.rs::which | later: a VM sandbox's box finds an app's program on its own PATH (programs::look_up_in_box); the box OS is left out of this version (vm::not_in_this_version(Later::BoxOs))
-sandbox/vm/apps.rs::which_args | later: only apps::which uses it (the box OS, left out of this version)
+sandbox/vm/apps.rs::which | later: a VM sandbox's box finds an app's program on its own PATH (programs::look_up_in_box, which no launch asks yet)
+sandbox/vm/apps.rs::which_args | later: only apps::which uses it
 sandbox/vm/budget.rs::Applier | old: no ducky.slice cap is set on the machine; each container gets its own --memory/--cpus (caps::limit_flags from resource_control::budgets, kept inside the VM by resource_control::within_vm), the watchdog holds the total, and the machine's fixed size bounds it (windows::init_args, cluster::MEMORY_MB)
 sandbox/vm/budget.rs::GUEST_RESERVE_MB | old: resource_control.rs keeps its own GUEST_RESERVE_MB for within_vm
 sandbox/vm/budget.rs::Held | old: see budget.rs::Applier; caps::CapsLevel says who holds the caps
@@ -61,12 +59,10 @@ sandbox/vm/contracts.rs::LeaseLost | old: a CancelReason only a lease could give
 sandbox/vm/contracts.rs::Shutdown | old: a CancelReason nothing gives; Ducky's close stops programs through teardown::shutdown
 sandbox/vm/contracts.rs::Stale | old: the engine never reports Stale; an out-of-date client waits in engine_update (idle::health_snapshot)
 sandbox/vm/contracts.rs::acquire_lease | old: see contracts.rs::Lease
-sandbox/vm/contracts.rs::budget | old: the Capacity port; resource_control::budgets gives the budgets
 sandbox/vm/contracts.rs::install | old: see contracts.rs::InstallStatus
 sandbox/vm/contracts.rs::install_status | old: see contracts.rs::InstallStatus; EngineState::Absent says the VM is not set up
 sandbox/vm/contracts.rs::recover | old: the Recovery port; vm::orphans and vm::recover handle an earlier run's containers
 sandbox/vm/contracts.rs::release_lease | old: see contracts.rs::Lease
-sandbox/vm/engine.rs::connect_recovery_check | later: for the check that saved sandbox data has a verified recovery copy; unconnected, recovery_ok lets an engine update go only when no ducky-vol-* volume exists, so data is never risked
 sandbox/vm/engine.rs::end_lease | old: see contracts.rs::Lease
 sandbox/vm/engine.rs::has_machine | old: VmEngine::has_machine; stop_if reads Driver::has_machine itself
 sandbox/vm/engine.rs::holding_containers | old: VmEngine::holding_now calls held_by itself, for the idle stop
@@ -83,17 +79,16 @@ sandbox/vm/idle.rs::end_lease | old: see contracts.rs::Lease
 sandbox/vm/idle.rs::holds | old: nothing reads the count; Idle::due and Idle::next_look read the holds themselves
 sandbox/vm/idle.rs::lease | old: see contracts.rs::Lease
 sandbox/vm/image.rs::RECIPE | test: only image.rs's tests read box.Containerfile; recipe_for writes each OS's recipe
-sandbox/vm/image.rs::box_image | test: only tests ask for Debian's tag; box_image_for does the job
 sandbox/vm/kube_play.rs::TOOLS | old: mcp/catalog.rs's SandboxTool entries carry the names and descriptions
 sandbox/vm/limits.rs::Terminal | later: a sandbox terminal's row kind; no terminal rows are listed yet (resource_control::ChatLimits lists apps and the engine's rows)
 sandbox/vm/limits.rs::sandbox_set_limits | later: the tab's per-row caps (panel.rs UNSERVED: "no live per-row limits writer"); no tab control calls it yet, and the agent's sandbox_limits changes caps now
 sandbox/vm/linux_slice.rs | old: Linux runs Ducky's containers in its Lima VM (vm.rs's note), never on the person's own Podman under a user slice
 sandbox/vm/macos.rs::host_block_rules | old: block_host writes host_block_rules_for with the guest's own type
-sandbox/vm/mcp_session.rs::NO_WINDOWS | later: a VM sandbox's look and capture answer; the box OS is left out of this version (only mcp.rs's test names it)
+sandbox/vm/mcp_session.rs::NO_WINDOWS | later: a VM sandbox's look and capture answer; only mcp.rs's test names it, the live calls don't say it yet
 sandbox/vm/mcp_session.rs::as_launch | test: only mcp.rs's tests
 sandbox/vm/mcp_session.rs::walls_off | test: only mcp.rs's tests swap it in
 sandbox/vm/mounts.rs::LABEL_KEY | old: guest.rs's MOUNTS_LABEL labels the box
-sandbox/vm/mounts.rs::MACHINE_GIT_ROOT | later: with WSL automount off a box's git mounts go through the machine first; boxes are left out of this version (Later::BoxOs)
+sandbox/vm/mounts.rs::MACHINE_GIT_ROOT | later: with WSL automount off a box's git mounts go through the machine first; the box's start (guest.rs) doesn't do that yet
 sandbox/vm/mounts.rs::in_machine | later: see mounts.rs::MACHINE_GIT_ROOT
 sandbox/vm/mounts.rs::label | old: guest.rs computes the same fingerprint for MOUNTS_LABEL
 sandbox/vm/mounts.rs::needs_new_box | old: guest.rs compares the box's MOUNTS_LABEL
@@ -128,10 +123,7 @@ sandbox/vm/stacks.rs::TOOLS | old: mcp/catalog.rs carries the stack tools' names
 sandbox/vm/stacks.rs::schemas | old: mcp/catalog.rs carries the stack tools' schemas
 sandbox/vm/uninstall.rs::Container | old: Owned's leftovers of earlier builds on Linux's own Podman; cli.rs's Linux facts list none since Linux moved to the Lima VM
 sandbox/vm/uninstall.rs::Image | old: see uninstall.rs::Container
-sandbox/vm/windows.rs::engine_unreachable | old: container commands go through vm.rs's EngineClient, never windows::podman_cmd
-sandbox/vm/windows.rs::podman_cmd | old: see windows.rs::engine_unreachable
 sandbox/vm/windows.rs::setup_windows | old: windows::ensure_ready under its own name
-sandbox/vm/windows.rs::with_live_engine | old: see windows.rs::engine_unreachable
 sandbox/walls.rs::GitGrant | old: the git rule (the worktree read-write, the shared .git read-only but for what a commit needs) is walls/git.rs::git_paths, which gitops.rs adds to every OS's Policy
 sandbox/walls.rs::NO_VM_BOX | old: launchers::route is its only reader and has no caller; a VM level with no box is refused on each path itself (walls/git_command.rs's own NO_VM_BOX for git, wrapper::choose's IN_THE_VM for apps and MCP servers, vm::NO_ENGINE from vm::start_box)
 sandbox/walls.rs::Probe | old: walls/level.rs::level_in picks the level from the native self-test and the VM's requirements

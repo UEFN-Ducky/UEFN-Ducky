@@ -405,7 +405,16 @@ fn rules_at(os: Os, owner: &str, sandbox: &Path, letters: Option<windows::Letter
     };
     // The person's Allow is the only switch (the same read as the badge, `sandbox::native_walls`).
     let local_servers = super::local_servers::allowed(owner);
-    let rules = rules_in(os, sandbox, &profile.home, &tools, owner, local_servers, git::git_paths(sandbox), letters)?;
+    let mut more = git::git_paths(sandbox);
+    // The one more folder the person let this project read, checked again now. One that fails the
+    // check stays closed; the Extra folder card says why.
+    match super::extra_folders::for_start(owner) {
+        Ok(folder) => more.ro.extend(folder.map(|folder| PathBuf::from(folder.source))),
+        Err(why) => tracing::warn!("{why}"),
+    }
+    let mut rules = rules_in(os, sandbox, &profile.home, &tools, owner, local_servers, more, letters)?;
+    // The project's network rule 'None' closes programs outside a container too.
+    rules.egress &= super::net_rules::native_internet(owner);
     Ok(match os {
         // On its letters Windows makes its own folders (`drives`).
         Os::Windows => rules,
@@ -1006,6 +1015,13 @@ mod tests {
         let terminals = body.split("vm_box: ").nth(1).and_then(|s| s.split(',').next()).expect("terminals' vm_box");
         let git = body.split("git_command::connect_vm_box(").nth(1).and_then(|s| s.split(')').next()).expect("git's box starter");
         assert_eq!(terminals.trim(), git.trim(), "terminals and git must get one box starter");
+    }
+
+    #[test]
+    fn the_extra_folder_is_read_only_and_asked_for_at_each_start() {
+        let source = include_str!("walls.rs");
+        let body = &source[source.find("fn rules_at(").unwrap()..source.find("pub fn rules_in(").unwrap()];
+        assert!(body.contains("extra_folders::for_start(owner)") && body.contains("more.ro.extend(") && !body.contains("more.rw"));
     }
 
     #[test]

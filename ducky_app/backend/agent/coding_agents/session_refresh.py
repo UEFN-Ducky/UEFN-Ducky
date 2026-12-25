@@ -146,7 +146,7 @@ def _recent_work(conv: Any) -> tuple[list[str], list[str]]:
 
 def _plan_outline(conv_id: str) -> list[str]:
     try:
-        from backend.agent.coding_agents.plans import load_plan, outline_numbers
+        from backend.agent.coding_agents.plans import load_plan, outline_numbers, todo_progress
 
         plan = load_plan(conv_id)
     except Exception:
@@ -156,10 +156,11 @@ def _plan_outline(conv_id: str) -> list[str]:
     rows = outline_numbers(plan.get("nodes"))
     if not rows:
         return []
-    done = sum(1 for _label, node in rows if node.get("status") == "completed")
+    counts = todo_progress(plan)
     open_rows = [f"- {label} {node.get('status', '')}: {str(node.get('content', ''))[:140]}"
-                 for label, node in rows if node.get("status") not in ("completed", "cancelled")]
-    return [f"{done} of {len(rows)} steps done. Open steps:", *open_rows]
+                 for label, node in rows
+                 if not node.get("children") and node.get("status") not in ("completed", "cancelled")]
+    return [f"{counts['completed']} of {counts['total']} steps done. Open steps:", *open_rows]
 
 
 def fresh_session_handoff(conv: Any) -> str:

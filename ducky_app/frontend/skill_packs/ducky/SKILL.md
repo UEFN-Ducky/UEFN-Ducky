@@ -148,7 +148,9 @@ a profile) and writes ONE main plan with one sub plan per member: a section
 assigned to that member's chat (or group) id, its points inside. Assigning a sub plan starts its member: Ducky sends it the
 whole sub plan as one task, and starts it again when its turn ends with points
 left (twice, then it waits for the plan to move). Members work alone, on the
-code, and send no messages (Ducky refuses them). Never wait on another agent:
+code, and send no messages (Ducky refuses them). A member that must change course
+now hears it from its lead: `ducky_agent_send(to=…, urgent=true)`; every other
+change goes in the plan. Never wait on another agent:
 each member works in its own `sandbox_worktree` of `main`. No branches: push to
 main (commit in your worktree, `git pull --rebase origin main`, then from a
 terminal in the project folder `git push origin <commit>:main`). Build

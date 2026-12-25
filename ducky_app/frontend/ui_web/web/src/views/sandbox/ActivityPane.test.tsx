@@ -7,10 +7,13 @@ import ActivityPane, {
   progressPercent,
   redact,
   suggestRecovery,
+  useNoticesFront,
   type ActivityApi,
   type ActivityJob,
   type Comparison,
   type JobsReply,
+  type NoticesApi,
+  type NoticesReply,
   type RecoveryApi,
   type RecoveryField,
   type TimelineReply,
@@ -450,7 +453,104 @@ describe("last healthy comparison", () => {
   });
 });
 
+describe("notices", () => {
+  const reply = (over: Partial<NoticesReply> = {}): NoticesReply => ({
+    notices: [
+      { id: 2, row: "worker", kind: "crash", text: "worker keeps crashing: 6 times in 10 minutes, exit 1", error: true, count: 6, at_ms: NOW - 60_000, job: "" },
+      { id: 1, row: "api", kind: "build", text: "Build api failed at line 12", error: true, count: 1, at_ms: NOW - 120_000, job: "b7" },
+    ],
+    switches: [
+      { id: "build", label: "Builds", on: true },
+      { id: "pull", label: "Image downloads", on: false },
+    ],
+    ...over,
+  });
+  function noticesApi(over: Partial<NoticesApi> = {}): NoticesApi {
+    return {
+      list: vi.fn(async () => reply()),
+      set: vi.fn(async (id: string, on: boolean) => reply({ switches: reply().switches.map((s) => (s.id === id ? { ...s, on } : s)) })),
+      clear: vi.fn(async () => reply({ notices: [] })),
+      front: vi.fn(async () => ({ ok: true })),
+      ...over,
+    };
+  }
+  async function open(notices: NoticesApi) {
+    render(<ActivityPane api={fakeApi([{ jobs: [job("b7", { phase: "finished", outcome: "failed" })] }], { notices })} pollMs={0} now={now} />);
+    await flush();
+  }
+
+  it("lists them with their count, and a click opens the job", async () => {
+    await open(noticesApi());
+    const list = screen.getByRole("list", { name: "Notices" });
+    expect(within(list).getAllByRole("listitem")[0].textContent).toContain("6 times · 1m 0s ago");
+    fireEvent.click(within(list).getByRole("button", { name: "Build api failed at line 12" }));
+    await flush();
+    expect(screen.getByTestId("job-detail").dataset.jobId).toBe("b7");
+  });
+
+  it("each kind has its switch; a save that fails keeps the old state and says so", async () => {
+    const api = noticesApi();
+    await open(api);
+    const builds = () => screen.getByLabelText("Builds") as HTMLInputElement;
+    expect([builds().checked, (screen.getByLabelText("Image downloads") as HTMLInputElement).checked]).toEqual([true, false]);
+    fireEvent.click(builds());
+    await flush();
+    expect(api.set).toHaveBeenCalledWith("build", false);
+    expect(builds().checked).toBe(false);
+    cleanup();
+    await open(noticesApi({ set: vi.fn(async () => Promise.reject(new Error("The switch could not be saved"))) }));
+    fireEvent.click(builds());
+    await flush();
+    expect(builds().checked).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("could not be saved");
+  });
+
+  it("the tab says it is in front while it is shown, and that it left", async () => {
+    const api = noticesApi();
+    function Tab() {
+      useNoticesFront(api);
+      return null;
+    }
+    const view = render(<Tab />);
+    await flush();
+    expect(api.front).toHaveBeenLastCalledWith(true);
+    view.unmount();
+    expect(api.front).toHaveBeenLastCalledWith(false);
+  });
+});
+
 describe("diagnostics", () => {
+  it("saves only the ticked parts, and a closed dialog keeps the choice", async () => {
+    const save = vi.fn<NonNullable<ActivityApi["saveDiagnostics"]>>(async () => ({ saved: false }));
+    const api = fakeApi([{ jobs: [] }], {
+      diagnosticParts: vi.fn(async () => [
+        { id: "versions", label: "Versions", file: "versions.json", bytes: 90 },
+        { id: "events", label: "The last events", file: "events.json", bytes: 20_480 },
+      ]),
+      saveDiagnostics: save,
+    });
+    render(<ActivityPane api={api} pollMs={0} now={now} />);
+    await flush();
+    fireEvent.click(screen.getByText("Save diagnostics…"));
+    await flush();
+    const dialog = screen.getByRole("dialog", { name: "Save diagnostics" });
+    expect(dialog.textContent).toContain("20 KB");
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByLabelText("The last events"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save…" }));
+    await flush();
+    expect(save).toHaveBeenLastCalledWith(["versions"], expect.anything());
+    expect((screen.getByLabelText("The last events") as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByLabelText("Versions"));
+    expect((screen.getByRole("button", { name: "Save…" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText("Versions"));
+    save.mockResolvedValue({ saved: true, path: "D:/x.zip", bytes: 300 });
+    fireEvent.click(screen.getByRole("button", { name: "Save…" }));
+    await flush();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("Saved to D:/x.zip.")).toBeTruthy();
+  });
+
   it("redacts secrets, user folders and emails", () => {
     const r = redact("C:\\Users\\alice\\x token=s3cret me@example.com Bearer abc.def ghp_ABCDEFGH1234");
     expect(r.text).not.toMatch(/alice|s3cret|example\.com|abc\.def|ghp_/);

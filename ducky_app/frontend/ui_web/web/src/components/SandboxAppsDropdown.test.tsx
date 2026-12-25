@@ -413,7 +413,7 @@ it("bulk stop uses each row's own method", async () => {
   expect(api.sandbox_stop_container).toHaveBeenCalledTimes(1);
   const clusterStop = screen.getByRole("button", { name: "Stop kind-ducky" });
   expect(clusterStop).toHaveProperty("disabled", true);
-  expect(clusterStop.getAttribute("title")).toBe("Removing is the only way to stop a cluster.");
+  expect(clusterStop.getAttribute("title")).toBe("Stop or remove a cluster on its Kubernetes page.");
 });
 
 it("Run shows only for apps", async () => {

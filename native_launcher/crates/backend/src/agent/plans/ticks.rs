@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn the_prompt_block_numbers_every_step() {
         let block = prompt_block(&plan(), 40);
-        assert!(block.starts_with("## Active chat plan (follow this — never invent a parallel prose Fix plan)\n**T** — 1/4 done, 1 in progress\n[PLAN TICK]"), "{block}");
+        assert!(block.starts_with("## Active chat plan (follow this — never invent a parallel prose Fix plan)\n**T** — 1/3 done, 1 in progress\n[PLAN TICK]"), "{block}");
         assert!(block.contains("\n- 2.1 [pending] `s1` — Line break\n"), "{block}");
         assert_eq!(prompt_block(&json!({"nodes": []}), 40), "");
         let mut view = plan();

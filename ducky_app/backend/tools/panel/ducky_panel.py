@@ -35,6 +35,7 @@ _SUBAGENT_HANDOFF_PROMPT = (
 from backend.util.json_util import tool_json
 from backend.tools.panel import team_waits
 from backend.tools.panel.archive_tree import archive_tree
+from backend.tools.panel.ducky_panel_refusals import LEAD_NEEDS_PLAN, LEAD_USES_PLAN, WORK_ALONE
 from backend.bridge.status import ListenerStatusState, fetch_listener_status
 from backend.server import mcp
 from backend.tools.panel.spawn_nesting import (  # noqa: F401  (test_groups reads _resolve_group_hub_id here)
@@ -159,15 +160,13 @@ def _discovery_miss_context() -> dict[str, Any]:
     """Report existing connection evidence without inferring tool availability."""
     context: dict[str, Any] = {
         "hint": (
-            "No match in the current catalog is not proof that a tool does not exist. "
-            "Check the provider's catalog/connection state, "
-            "including registration and policy filtering. Report the observed "
-            "missing/offline capability and any unknown cause accurately. "
-            "Connection evidence below is cached, is not a complete provider "
-            "inventory, and does not establish which provider owns this query. "
-            "Epic online is a TCP probe, not MCP session or tool readiness."
-            " Plugin rows are anonymous cached observations; provider names and "
-            "details are omitted. No status probes or project maintenance run here."
+            "No match in the current catalog is not proof that a tool does not exist, and no "
+            "reason to stop: search again with pattern= in other plain words, or ask "
+            "skill_search for the recipe that names the tool. UEFN editor work needs no "
+            "search: unreal__list_toolsets, then unreal__describe_toolsets, then "
+            "unreal__call_tool, each through ducky_call_tool(name, arguments). While UEFN is "
+            "not connected, ducky_get_status's next_step says what to do. connection_status "
+            "is cached and may be out of date."
         ),
     }
     try:
@@ -1456,21 +1455,6 @@ def _acknowledge_chat_message(receiver: str) -> None:
             pass  # The message was accepted; a lost acknowledgement leaves its report pending.
 
 
-WORK_ALONE = (
-    "Not sent: on a team plan you work your sub plan alone, like a sub-agent, and send no "
-    "messages. Tick your points with ducky_plan_update_node; ticking the last one tells your "
-    "lead. If you need something only another agent or the person can give, end your turn "
-    "with one line: BLOCKED: <what you need>."
-)
-
-
-LEAD_USES_PLAN = (
-    "Not sent: your members get their work from the plan, not from messages. Add or change their "
-    "points (ducky_plan_add_node / ducky_plan_update_node); Ducky hands the change to the member "
-    "when its current turn ends. To stop one, use ducky_agent_stop. Then end your turn and wait."
-)
-
-
 def _works_alone(me: str, target: str, root: str | None) -> bool:
     """A team member on its lead's plan sends nothing new: no reports, receipts, status rounds or
     peer chat (one team sent 501 messages and wrote 126 files). Anyone may answer a question
@@ -1497,13 +1481,6 @@ def _lead_uses_plan(me: str, target: str, root: str | None) -> bool:
         return team is not None and str(team.get("chat_id") or "") == me and load_plan(me, root) is not None
     except Exception:
         return False
-
-
-LEAD_NEEDS_PLAN = (
-    "Not sent: your team works from your plan and you have none yet. Write it first with "
-    "ducky_create_plan, one sub plan per member assigned to its chat id (seat members with "
-    "ducky_group_invite): assigning a sub plan starts its member."
-)
 
 
 def _lead_without_plan(me: str, target: str, root: str | None) -> bool:
@@ -1688,9 +1665,18 @@ def ducky_agent_send(
     sender: str = "",
     expect_reply: bool | None = None,
     response_id: str = "",
+    urgent: bool = False,
     pretty: bool = False,
 ) -> str:
     """Send a message to another agent (chat) and return IMMEDIATELY — fire-and-forget.
+
+    ``urgent=true`` (a group leader to a member of its team): the member must change course
+    NOW — a wrong direction, something about to break, a fact that changes its work. It reads
+    the message at its next step, as its lead's, and Ducky puts it on top of its sub plan. An
+    agent that can't take one while it works, or has not read it after 3 minutes, is stopped and
+    starts again with it. The answer says ``read``; when that takes longer you are told once.
+    Say what is wrong, what to do instead and what stays. Everything that can wait for the end
+    of its turn goes in the plan, not here.
 
     With `expect_reply=true` you get a `response_id`; finish your turn after sending —
     the reply (or an inactivity notice) arrives later as a `[ducky:agent-message]` turn
@@ -1731,7 +1717,8 @@ def ducky_agent_send(
         reply_to = _owed_reply(me, target)
     if not reply_to and _works_alone(me, target, root):
         return tool_json({"status": "not_sent", "sender": me, "reason": WORK_ALONE}, pretty=pretty)
-    if not reply_to and _lead_uses_plan(me, target, root):
+    # The app runs this tool in Rust (teams/urgent.rs): only there does urgent reach a running turn.
+    if not reply_to and not urgent and _lead_uses_plan(me, target, root):
         return tool_json({"status": "not_sent", "sender": me, "reason": LEAD_USES_PLAN}, pretty=pretty)
     # Every agent answered with response_id alone, hit "not both" and had to retry.
     expects = (not reply_to) if expect_reply is None else bool(expect_reply)
@@ -2499,7 +2486,7 @@ def ducky_create_plan(
             for lab, n in outline_numbers(plan.get("nodes"))
         ],
     }
-    if prog.get("total", 0) == 0:
+    if not prog.get("total") and not prog.get("cancelled"):
         out["warning"] = (
             "plan has 0 steps, so nothing keeps this job going when your turn ends. "
             "Add them now: ducky_update_plan(nodes=[{id, content, children}]), a JSON "
@@ -2586,7 +2573,7 @@ def ducky_update_plan(
             for lab, n in outline_numbers(plan.get("nodes"))
         ],
     }
-    if prog.get("total", 0) == 0 and (nodes is not None or overview):
+    if not prog.get("total") and not prog.get("cancelled") and (nodes is not None or overview):
         out["warning"] = (
             "plan still has 0 steps — pass nodes as a JSON array argument, "
             "not pasted into overview text."

@@ -1,0 +1,17 @@
+# Watch mode's test stack: a saved page is copied into web, a changed package.json rebuilds web.
+services:
+  web:
+    build: ./web
+    init: true
+    ports: ["127.0.0.1:${DUCKY_FIXTURE_PORT:?}:8080"]
+    develop:
+      watch:
+        - action: sync
+          path: ./web/src
+          target: /app/src
+        - action: rebuild
+          path: ./web/package.json
+  db:
+    image: ${PYTHON_IMAGE:?}
+    init: true
+    command: ["python3", "-m", "http.server", "7000"]

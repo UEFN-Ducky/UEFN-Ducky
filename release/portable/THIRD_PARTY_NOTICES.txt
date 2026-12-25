@@ -69,29 +69,128 @@ Downloaded on first use (sandbox tools)
 ---------------------------------------
 
 A sandbox gets these pinned tools when it first asks for them, each checked by SHA-256
-before it is unpacked or run, under %LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\.
+before it is unpacked or run, under %LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\. The container
+images at the end are pinned by digest and land in Ducky's Linux VM instead. Everything here
+comes straight from its publisher to the user's PC; Ducky passes none of it on.
 
-- Node.js 24.21.0 (Windows x64). License: MIT; the LICENSE file in the download lists the
-  licences of the parts Node bundles.
-  Source: https://nodejs.org and https://github.com/nodejs/node/tree/v24.21.0
+- Node.js 24.21.0, 22.24.0 and 26.15.1 (Windows and Linux, x64 and arm64). License: MIT; the
+  LICENSE file in the download lists the licences of the parts Node bundles.
+  Source: https://nodejs.org and https://github.com/nodejs/node (tags v24.21.0, v22.24.0,
+  v26.15.1)
   Downloaded on first use; not part of the installer.
-- uv 0.12.23 (Windows x64). License: MIT OR Apache-2.0.
+- uv 0.12.23 (Windows x64 and arm64). License: MIT OR Apache-2.0.
   Source: https://github.com/astral-sh/uv/tree/0.12.23
   Downloaded on first use; not part of the installer.
-- Python (CPython 3.12, installed by the uv above with "uv python install 3.12"; Windows x64).
-  License: PSF-2.0; the install carries the licence files of the libraries it bundles. Not
+- Python (CPython 3.12, and CPython 3.13 or 3.14 when a project asks for one, installed by the
+  uv above with "uv python install <version>"; Windows).
+  License: PSF-2.0 (with the older BeOpen, CNRI and CWI licences); the install carries the licence files of the libraries it bundles. Not
   the application's own Python runtime listed above.
   Source: https://www.python.org and https://github.com/astral-sh/python-build-standalone
   Downloaded on first use; not part of the installer.
-- MinGit (Git for Windows) 2.56.0.2. License: GPL-2.0-only; the archive carries the licences
+- MinGit (Git for Windows) 2.56.0.2 (Windows x64 and arm64). License: GPL-2.0-only; the archive carries the licences
   of the components it bundles.
   Source: https://github.com/git-for-windows/git/releases/tag/v2.56.0.windows.2
   Downloaded on first use; not part of the installer.
-- rustup-init 1.29.3 (x86_64-pc-windows-gnu) and the stable-x86_64-pc-windows-gnu Rust
-  toolchain. License: MIT OR Apache-2.0; the toolchain's third-party parts are listed in the
+- rustup-init 1.29.3 (Windows x64: x86_64-pc-windows-gnu; arm64: aarch64-pc-windows-gnullvm) and
+  the stable Rust toolchain of the same host. License: MIT OR Apache-2.0; the toolchain's third-party parts are listed in the
   COPYRIGHT.html shipped with it.
   Source: https://github.com/rust-lang/rustup and https://github.com/rust-lang/rust
   Downloaded on first use; not part of the installer.
+- llvm-mingw 20261215 (the Rust toolchain's linker on Windows arm64). License: ISC for its own
+  scripts and wrappers; the toolchain in it is under the licences of its projects, above all
+  LLVM's Apache-2.0 with the LLVM exceptions.
+  Source: https://github.com/mstorsjo/llvm-mingw/tree/20261215
+  Downloaded on first use; not part of the installer.
+- Go 1.27.5 and 1.26.12 (Windows and Linux, x64 and arm64). License: BSD-3-Clause,
+  (c) The Go Authors.
+  Source: https://go.dev/dl/ and https://github.com/golang/go (tags go1.27.5, go1.26.12)
+  Downloaded on first use; not part of the installer.
+- Java: Eclipse Temurin JDK 25.0.5.1+2, 21.0.13.1+2 and 17.0.21.1+2 (Windows x64; Linux x64
+  and arm64). License: GPL-2.0 with the Classpath Exception.
+  Source: https://adoptium.net; source code at https://github.com/adoptium/jdk25u,
+  https://github.com/adoptium/jdk21u and https://github.com/adoptium/jdk17u
+  Downloaded on first use; not part of the installer.
+- .NET SDK 10.0.405 and 11.0.101 (Windows and Linux, x64 and arm64). License: on Linux MIT. On
+  Windows Microsoft distributes it under the .NET Library License
+  (https://dotnet.microsoft.com/dotnet_library_license.htm): it covers coreclr.dll,
+  Microsoft.DiaSymReader.Native.*.dll and some WPF files; D3DCompiler_47_cor3.dll is under the
+  Windows SDK License (https://learn.microsoft.com/legal/windows-sdk/license) and the other
+  files are MIT. The .NET Library License lets you install and use any number of copies to
+  design, develop and test your programs; using it means accepting it. It also says that the
+  software may collect usage data: Ducky switches the .NET command line's telemetry off in its
+  sandboxes. Before the first download on Windows Ducky shows the link and asks for a yes. The
+  text comes with the download (LICENSE.txt).
+  Source: https://dotnet.microsoft.com and
+  https://github.com/dotnet/core/blob/main/license-information-windows.md
+  Downloaded on first use; not part of the installer.
+- Bun 1.5.0 and 1.4.5 (Windows and Linux, x64 and arm64). License: MIT for Bun itself; it
+  statically links JavaScriptCore and WebKit (LGPL-2) and TinyCC (LGPL-2.1). Bun's LICENSE.md
+  lists every linked part and says how to relink Bun with a changed WebKit
+  (https://github.com/oven-sh/webkit).
+  Source: https://github.com/oven-sh/bun (tags bun-v1.5.0, bun-v1.4.5)
+  Downloaded on first use; not part of the installer.
+- Deno 2.9.10 and 2.8.3 (Windows and Linux, x64 and arm64). License: MIT, (c) the Deno authors.
+  Source: https://github.com/denoland/deno (tags v2.9.10, v2.8.3)
+  Downloaded on first use; not part of the installer.
+- PHP 8.5.14 and 8.4.29 (Windows x64). License: PHP License 3.01; the Zend Engine in it is
+  under the Zend Engine License 2.00. This product includes PHP software, freely available from
+  <http://www.php.net/software/>. This product includes the Zend Engine, freely available at
+  http://www.zend.com
+  Source: https://www.php.net and https://github.com/php/php-src (tags php-8.5.14, php-8.4.29)
+  Downloaded on first use; not part of the installer.
+- Podman 6.2.1 (the client for Windows x64 and arm64). License: Apache-2.0.
+  Source: https://github.com/containers/podman/tree/v6.2.1
+  Downloaded on first use; not part of the installer.
+- Docker Compose 2.40.3 (Windows and Linux, x64 and arm64). License: Apache-2.0.
+  Source: https://github.com/docker/compose/tree/v2.40.3
+  Downloaded on first use; not part of the installer.
+- kind 0.33.0 (Windows x64; macOS and Linux, x64 and arm64), with its node images kindest/node for
+  Kubernetes 1.37.0, 1.36.4, 1.35.8 and 1.34.11. License: Apache-2.0. A node image is Debian with
+  Kubernetes, containerd, runc and other programs in it, each under its own licence; the image
+  holds their texts in /LICENSES.
+  Source: https://github.com/kubernetes-sigs/kind/tree/v0.33.0
+  Downloaded on first use, the images into Ducky's Linux VM; not part of the installer.
+- kubectl 1.37.4 (Windows, macOS and Linux, x64 and arm64). License: Apache-2.0.
+  Source: https://github.com/kubernetes/kubernetes/tree/v1.37.4
+  Downloaded on first use; not part of the installer.
+- Helm 4.3.3 (Windows, macOS and Linux, x64 and arm64). License: Apache-2.0.
+  Source: https://github.com/helm/helm/tree/v4.3.3
+  Downloaded on first use; not part of the installer.
+- Lima 2.3.1 (macOS and Linux, x64 and arm64). License: Apache-2.0.
+  Source: https://github.com/lima-vm/lima/tree/v2.3.1
+  Downloaded on first use; not part of the installer.
+- Fedora Linux, the system of Ducky's Linux VM: on Windows the Fedora image that Podman 6.2.1
+  fetches for its machine (quay.io/podman/machine-os), on macOS and Linux the Fedora 45 cloud
+  image of Lima 2.3.1. License: MIT for Fedora as a compilation, (c) Fedora Project Authors; each
+  package in it, the GPL-2.0 Linux kernel among them, has its own licence, kept in the VM under
+  /usr/share/licenses. Podman's build files for its image are Apache-2.0.
+  Source: https://fedoraproject.org, https://dl.fedoraproject.org/pub/fedora/linux/releases/ and
+  https://github.com/containers/podman-machine-os
+  Downloaded when the VM is set up; not part of the installer.
+- Debian stable (slim), Ubuntu 24.04, Fedora 45 and Alpine 3.25 (official Docker Hub images; the
+  system of a sandbox in the VM, with packages of the same system added on the user's PC).
+  License: each package has its own licence; the images keep Debian's and Ubuntu's texts in
+  /usr/share/doc and Fedora's in /usr/share/licenses.
+  Source: https://www.debian.org, https://ubuntu.com, https://fedoraproject.org and
+  https://alpinelinux.org
+  Downloaded on first use into Ducky's Linux VM; not part of the installer.
+- Grype 0.124.0 (container image ghcr.io/anchore/grype). License: Apache-2.0.
+  Source: https://github.com/anchore/grype/tree/v0.124.0
+  Downloaded on first use into Ducky's Linux VM; not part of the installer.
+- cosign 3.1.7 (container image ghcr.io/sigstore/cosign/cosign; x64). License: Apache-2.0.
+  Source: https://github.com/sigstore/cosign/tree/v3.1.7
+  Downloaded on first use into Ducky's Linux VM; not part of the installer.
+- llama.cpp build b13681 (container image ghcr.io/ggml-org/llama.cpp; x64 and arm64, each with a
+  build for NVIDIA GPUs). License: MIT, (c) The ggml authors. The image also holds Ubuntu
+  packages, FFmpeg among them, under their own licences. The build for NVIDIA GPUs stands on
+  NVIDIA's CUDA runtime image (nvidia/cuda 12.8.1), whose CUDA libraries are NVIDIA's proprietary
+  software under its End User License Agreement (https://docs.nvidia.com/cuda/eula/): it lets you
+  install and use them on systems with NVIDIA GPUs, and they may not be passed on by themselves.
+  That build is fetched only when a model is to run on the GPU, and only after an adult said yes
+  to those terms, which Ducky shows first.
+  Source: https://github.com/ggml-org/llama.cpp/tree/b13681
+  Downloaded on first use into Ducky's Linux VM; not part of the installer. Each model
+  has its own licence, named on its Hugging Face page.
 
 Epic / UEFN
 -----------

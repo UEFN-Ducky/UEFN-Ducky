@@ -5,6 +5,7 @@ import { ThemeProvider } from "../theme/ThemeProvider";
 import { FocusShell } from "../components/FocusShell";
 import { FocusHeaderBar, useFocusCloseWindow } from "../components/FocusHeaderBar";
 import { ChatHeaderBridge } from "../components/ChatHeaderBridge";
+import { NativeTextMenu } from "../components/NativeTextMenu";
 import { VerseWorkflowBridge } from "../components/VerseWorkflowBridge";
 import { useListenerStatus } from "../hooks/useListenerStatus";
 import { useConnectionIcon } from "../hooks/useConnectionIcon";
@@ -17,6 +18,9 @@ import { useFocusWindowTabs } from "../hooks/useFocusWindowTabs";
 import { dismissCompletionAlert, useCompletionAlertChatIds } from "../hooks/useChatCompletionAlerts";
 import { onApiReady } from "../hooks/onApiReady";
 import { registerOpenChatReference } from "../navigation/openChatReference";
+import { registerOpenSettingsEditorTab } from "../navigation/openSettingsTab";
+import { useOpenPluginTabsHere } from "../plugin-ui/openPluginTabsHere";
+import { openPluginIds, PluginShellBootBridge } from "../plugin-ui/shellBoot";
 import { VerseEditorProvider, useVerseEditorOptional } from "../verse-editor";
 import { AppHeaderActionsProvider } from "../contexts/AppHeaderActionsContext";
 import { QuickOpenBridgeProvider, useRegisterQuickOpenHandlers, type QuickOpenHandlers } from "../contexts/QuickOpenBridge";
@@ -27,10 +31,10 @@ import { ConfirmModalProvider } from "../contexts/ConfirmModalContext";
 import { TerminalsSettingsProvider } from "../contexts/TerminalsSettingsContext";
 import { useChatFolders } from "../hooks/useChatFolders";
 import type { ChatTab, EditorDropZone, EditorTab } from "../types/panel";
-import { fileTabId } from "../types/panel";
+import { fileTabId, settingsTabId } from "../types/panel";
 import { focusIdToEditorTab } from "../hooks/useFocusWindow";
 import { getApi } from "../hooks/usePanelApi";
-import { WINDOW_ID } from "../tabs/tabRegistryClient";
+import { openOrFocusTab, WINDOW_ID } from "../tabs/tabRegistryClient";
 import { openSidebarProjectFile } from "../utils/openSidebarProjectFile";
 import { focusActivatedEditorTab, openProjectFileAt } from "../utils/openProjectFileAt";
 import { collectActiveTabIds, collectTabIds, findGroupForTab } from "../utils/editorLayoutOps";
@@ -91,7 +95,6 @@ function FocusViewContent({ focusId }: FocusViewProps) {
   const [defaultTerminalShell, setDefaultTerminalShell] = useState<TerminalShell>(DEFAULT_TERMINAL_SHELL);
 
   const [projectPath, setProjectPath] = useState("");
-  const [project, setProject] = useState({ name: "", path: "", slug: "" });
   const listener = useListenerStatus(8000);
   useConnectionIcon(listener);
   const hasProject = !!projectPath.trim();
@@ -99,16 +102,26 @@ function FocusViewContent({ focusId }: FocusViewProps) {
   const { folders, rootChats, load } = useChatFolders(0);
   const handleCloseWindow = useFocusCloseWindow();
 
-  // The header's background tray and chat links open chats here too; without an opener
+  // Chat links open chats here too; without an opener
   // a pop-out window ignored every click on them.
   useEffect(() => registerOpenChatReference((chat) => openChatTab(chat)), [openChatTab]);
+
+  // Settings and plugin tabs asked for in this window open in it (the Browser's private window).
+  useEffect(
+    () =>
+      registerOpenSettingsEditorTab(() => {
+        const id = settingsTabId();
+        void openOrFocusTab(id, () => openTab({ id, kind: "settings", name: "Settings" }, { activate: true }));
+      }),
+    [openTab],
+  );
+  useOpenPluginTabsHere(openTab);
 
   useEffect(() => {
     return onApiReady((api) => {
       void api.get_project_info().then((info) => {
         setProjectContentRoot(info.content_root);
         setProjectPath(info.path || "");
-        setProject({ name: info.name || "", path: info.path || "", slug: info.slug || "" });
       });
     });
   }, []);
@@ -346,8 +359,6 @@ function FocusViewContent({ focusId }: FocusViewProps) {
         activeFilePath={activeFilePath}
         projectPath={projectPath}
         hasProject={hasProject}
-        listener={listener}
-        project={project}
         handleCloseWindow={handleCloseWindow}
         hasVisibleTabs={hasVisibleTabs}
         hiddenChatTabs={hiddenChatTabs}
@@ -392,8 +403,6 @@ function FocusViewMain({
   activeFilePath,
   projectPath,
   hasProject,
-  listener,
-  project,
   handleCloseWindow,
   hasVisibleTabs,
   hiddenChatTabs,
@@ -427,8 +436,6 @@ function FocusViewMain({
   projectPath: string;
   folders: import("../types/panel").FolderItem[];
   hasProject: boolean;
-  listener: ReturnType<typeof useListenerStatus>;
-  project: { name: string; path: string; slug: string };
   handleCloseWindow: () => void;
   hasVisibleTabs: boolean;
   hiddenChatTabs: ChatTab[];
@@ -449,6 +456,7 @@ function FocusViewMain({
   const completionAlertChatIds = useCompletionAlertChatIds();
   const openTabsRef = useRef(openTabs);
   openTabsRef.current = openTabs;
+  const pluginIds = useMemo(() => openPluginIds(openTabs), [openTabs]);
 
   const notifyTabActive = useCallback(
     (tabId: string) => {
@@ -568,20 +576,17 @@ function FocusViewMain({
         setFocusedGroup={setFocusedGroup}
       />
       <VerseWorkflowBridge enabled={hasProject} />
+      <PluginShellBootBridge only={pluginIds} />
+      <NativeTextMenu />
       <FocusShell
         header={
           <FocusHeaderBar
             onCloseWindow={handleCloseWindow}
-            isOnline={listener.online}
-            isWedged={listener.wedged}
-            statusText={listener.status_text}
-            listenerStatus={listener}
-            projectMatch={listener.project_match}
-            project={project}
             hasProject={hasProject}
             layout={layout}
             openTabs={openTabs}
             onCloseTab={requestCloseTab}
+            onFocusGroup={handleFocusGroup}
             onActivateTab={handleActivateTab}
             onReorderTabs={reorderTabsInGroup}
             onSaveTab={handleSaveTab}
@@ -596,7 +601,6 @@ function FocusViewMain({
         }
       >
         <div className="focus-editor-area">
-          <div className="focus-header-reveal-band drag-region app-drag-surface" aria-hidden="true" />
           {!hasVisibleTabs ? (
             // Still a drop target: an empty focus window is exactly when you want to
             // drag a tab into it, and there is no group pane mounted to catch the drop.
