@@ -521,7 +521,8 @@ def test_github_release_runs_the_same_publish_app_steps_as_a_local_release():
     # The windows-arm64 job only fetches the Store's signing key before its freeze, and an arm64
     # release signs and packs that build in place of the build step.
     assert calls.count("--fetch-signing-key") == calls.count("--arm64-setup") == 1
-    assert [c for c in calls if c.startswith("--phase")] == list(pub.RELEASE_STEPS)
+    # GitHub runs the test step in parts side by side (publish_app.TEST_PARTS), a PC in one go.
+    assert [c.replace(" --part ${{ matrix.part }}", "") for c in calls if c.startswith("--phase")] == list(pub.RELEASE_STEPS)
     # Optional inputs only ride on the step that owns them.
     assert re.search(r'publish_app\.py --phase build "\$\{extra\[@\]\}"', yml)
     assert 'extra+=(--set-version "${SET_VERSION}")' in yml and 'extra+=(--notes "${NOTES}")' in yml

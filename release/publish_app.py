@@ -1532,9 +1532,33 @@ def _tested_sha() -> str:
         return ""
 
 
-def _record_tested() -> None:
-    _TESTED.parent.mkdir(parents=True, exist_ok=True)
-    _TESTED.write_text(json.dumps({"sha": _head()}) + "\n", encoding="utf-8")
+# GitHub runs --phase test as these parts side by side, one runner each (--part); a PC runs it
+# whole. Each part leaves a record of its own, and the upload needs every one of them.
+TEST_PARTS = ("checks", "pytest-1", "pytest-2")
+
+
+def _tested_part(folder: Path, part: str) -> Path:
+    return folder / f"release-tested-{part}.json"
+
+
+def _record_tested(part: str = "") -> None:
+    record = _tested_part(_TESTED.parent, part) if part else _TESTED
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({"sha": _head()}) + "\n", encoding="utf-8")
+
+
+def join_test_parts(folder: Path) -> None:
+    """The parts' records in ``folder`` become this commit's test record, or nothing is published:
+    a part that is missing, or passed on another commit, is a part that did not pass."""
+    head = _head()
+    for part in TEST_PARTS:
+        try:
+            sha = json.loads(_tested_part(folder, part).read_text(encoding="utf-8")).get("sha")
+        except (OSError, ValueError, AttributeError):
+            sha = None
+        if sha != head:
+            raise SystemExit(f"Refusing: --phase test --part {part} has not passed on this commit ({head[:9]}).")
+    _record_tested()
 
 
 def _require_tested() -> None:
@@ -1825,8 +1849,9 @@ def run_vitest(npm: str, web: Path, workers: str) -> None:
     print("The failed vitest files passed on their own: they only fail inside the full suite (see above).")
 
 
-def run_regression_tests() -> None:
-    """Refuse to bump/upload unless pytest + panel vitest are green.
+def run_regression_tests(part: str = "") -> None:
+    """Refuse to bump/upload unless pytest + panel vitest are green. ``part``: only that one of
+    TEST_PARTS (``checks``: ruff, vitest and Rust; ``pytest-N``: that share of the Python tests).
 
     1.2.133 shipped a SyntaxError in ``backend.agent.prompt`` because publish
     froze without running the suite. That module dropped out of the PYZ and
@@ -1841,10 +1866,13 @@ def run_regression_tests() -> None:
             check=True,
             cwd=str(ROOT),
         )
-    with timed("ruff"):
-        run_ruff()
-    with timed("Ducky-Backend"):
-        build_test_backend()
+    checks, python_tests = part in ("", "checks"), part != "checks"
+    if checks:
+        with timed("ruff"):
+            run_ruff()
+    if python_tests:
+        with timed("Ducky-Backend"):
+            build_test_backend()
     web = ROOT / "ducky_app" / "frontend" / "ui_web" / "web"
     npm = shutil.which("npm")
     if not npm:
@@ -1861,7 +1889,7 @@ def run_regression_tests() -> None:
     print(f"tests use {workers} workers ({os.cpu_count()} cores{', UEFN is open' if uefn else ''})")
     import retry_scope
 
-    retry = retry_scope.retry_targets(ROOT)
+    retry = None if part else retry_scope.retry_targets(ROOT)
     vitest_workers = workers
     env = pytest_env()
     if retry is not None:
@@ -1885,9 +1913,19 @@ def run_regression_tests() -> None:
         retry_scope.clear(ROOT)
         print("regression tests ok (retry)")
         return
-    print("=== vitest (panel) ===")
-    with timed("vitest"):
-        run_vitest(npm, web, vitest_workers)
+    if checks:
+        print("=== vitest (panel) ===")
+        with timed("vitest"):
+            run_vitest(npm, web, vitest_workers)
+    if not python_tests:
+        with timed("cargo test"):
+            run_cargo_tests()
+        print(f"regression tests ok ({part})")
+        return
+    share: list[str] = []
+    if part:
+        share = ["-p", "release.pytest_shard"]
+        env["DUCKY_TEST_SHARD"] = f"{part.removeprefix('pytest-')}/{sum(p.startswith('pytest-') for p in TEST_PARTS)}"
     # Half the cores, each test file on one worker (module state stays together): about 3
     # minutes instead of 11 to 19 on one core. A test stuck for 5 minutes fails with its
     # stack instead of holding the release forever (a lock deadlock once hung it 45 minutes).
@@ -1900,7 +1938,7 @@ def run_regression_tests() -> None:
         full = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--tb=short", "-n", workers, "--dist", "loadfile",
              "--max-worker-restart", "0", "--timeout", "300", "--timeout-method", "thread",
-             "--durations=25", *PYTEST_PATHS],
+             "--durations=25", *share, *PYTEST_PATHS],
             cwd=str(ROOT),
             env=env,
         )
@@ -1920,10 +1958,11 @@ def run_regression_tests() -> None:
             retry_scope.record_failure(ROOT, retry_scope.last_failed(ROOT) or failed)
             raise SystemExit(f"{len(failed)} failed tests failed again on their own (exit {alone.returncode})")
         print("The failed tests passed on their own: they only fail inside the full suite (see above).")
-    with timed("cargo test"):
-        run_cargo_tests()
+    if checks:
+        with timed("cargo test"):
+            run_cargo_tests()
     retry_scope.clear(ROOT)
-    print("regression tests ok")
+    print(f"regression tests ok{f' ({part})' if part else ''}")
 
 
 def commit_release_version(version: str, platform: str = "all") -> bool:
@@ -2006,6 +2045,8 @@ def main() -> None:
         help="The default release in steps: test, then build (bump + Setup), then upload. "
         "Each refuses unless the step before passed on the same commit.",
     )
+    parser.add_argument("--part", choices=TEST_PARTS, default="",
+                        help="With --phase test: only this part (store-publish.yml runs them side by side)")
     parser.add_argument(
         "--no-commit",
         action="store_true",
@@ -2103,18 +2144,21 @@ def main() -> None:
         raise SystemExit("--set-version goes with --phase build (the step that writes the version).")
     if args.no_commit and phase != "upload":
         raise SystemExit("--no-commit goes with --phase upload (the step that commits the version).")
+    if args.part and phase != "test":
+        raise SystemExit("--part goes with --phase test.")
     built: dict = {}
     if phase == "test" and _tested_sha() == _head():
         # A release run again after a later step failed: its tests already passed on this commit.
         print(f"TESTED={_head()} (already passed on this commit)")
         return
     if phase == "test":
-        with timed("security gate"):
-            run_security_gate()
-        with timed("tests (all)"):
-            run_regression_tests()
-        _record_tested()
-        print(f"TESTED={_head()}")
+        if args.part in ("", "checks"):
+            with timed("security gate"):
+                run_security_gate()
+        with timed(f"tests ({args.part or 'all'})"):
+            run_regression_tests(args.part)
+        _record_tested(args.part)
+        print(f"TESTED={_head()} {args.part}".rstrip())
         return
     if phase == "build":
         # No test guard here: the build runs beside the tests, and the upload checks both.

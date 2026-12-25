@@ -478,12 +478,17 @@ jobs:
           retention-days: 14
 
   # The Windows suite (publish_app --phase test: security gate, ruff, vitest, pytest, clippy,
-  # cargo test) on its own runner beside the builds. It holds no signing or Store secret.
-  # publish needs its record for this commit (release-tested.json).
+  # cargo test) beside the builds, in parts on a runner each (publish_app.TEST_PARTS): in one
+  # job they took over an hour. It holds no signing or Store secret. publish needs every
+  # part's record for this commit (release-tested-<part>.json).
   windows-tests:
-    name: windows tests
+    name: windows tests (${{ matrix.part }})
     needs: linux-version
     if: inputs.mode == 'release' && contains(inputs.platforms, 'windows') && inputs.tests_run == ''
+    strategy:
+      fail-fast: false  # a fix wants every failure of the run, not the first part's
+      matrix:
+        part: [checks, pytest-1, pytest-2]
     runs-on: windows-latest
     # A cold Rust build is ~25 min before the first test; rust-cache keeps later runs warm.
     timeout-minutes: 150
@@ -505,9 +510,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      # Saved even when the tests fail: a red run still leaves the next build warm.
+      # Saved even when the tests fail: a red run still leaves the next build warm. The pytest
+      # parts build the same thing (Ducky-Backend); checks builds the Rust tests.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { workspaces: native_launcher, cache-on-failure: true }
+        with: { workspaces: native_launcher, cache-on-failure: true, key: "${{ matrix.part == 'checks' && 'checks' || 'pytest' }}" }
 
       - name: Python venv and panel packages
         shell: bash
@@ -524,15 +530,15 @@ jobs:
       # The same three steps a local release runs (publish_app.RELEASE_STEPS), one per job.
       - name: Test
         shell: bash
-        run: .venv/Scripts/python -u release/publish_app.py --phase test
+        run: .venv/Scripts/python -u release/publish_app.py --phase test --part ${{ matrix.part }}
 
       - name: Keep the test record
         shell: bash
-        run: mkdir -p dist && cp "$LOCALAPPDATA/UEFN-Ducky/release-tested.json" dist/release-tested.json
+        run: mkdir -p dist && cp "$LOCALAPPDATA/UEFN-Ducky/release-tested-${{ matrix.part }}.json" dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-tested
-          path: dist/release-tested.json
+          name: windows-tested-${{ matrix.part }}
+          path: dist/release-tested-${{ matrix.part }}.json
           if-no-files-found: error
           retention-days: 7
 
@@ -956,8 +962,9 @@ jobs:
         if: inputs.platforms == 'windows-x64'
         timeout-minutes: 15
         with:
-          name: windows-tested
+          pattern: windows-tested-*
           path: dist
+          merge-multiple: true
       - uses: actions/download-artifact@v4
         if: contains(inputs.platforms, 'macos')
         timeout-minutes: 15
@@ -983,12 +990,11 @@ jobs:
         if: inputs.platforms == 'windows-x64'
         shell: bash
         run: |
-          mkdir -p "$LOCALAPPDATA/UEFN-Ducky"
-          cp dist/release-tested.json "$LOCALAPPDATA/UEFN-Ducky/release-tested.json"
           python - <<'EOF'
-          import os, sys
+          import os, pathlib, sys
           sys.path.insert(0, "release")
           import publish_app as p
+          p.join_test_parts(pathlib.Path("dist"))
           p._require_tested()
           built = p._require_phase("built", "build")
           if built.get("version") != os.environ["VERSION"]:

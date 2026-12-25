@@ -185,6 +185,59 @@ def test_the_full_pytest_run_collects_every_test_folder(pa, tmp_path, monkeypatc
     assert full[full.index("-n") + 1] == "8"  # every core of the test's 8
 
 
+def test_the_parts_together_run_what_the_whole_phase_runs(pa, tmp_path, monkeypatch) -> None:
+    """GitHub runs --phase test in parts side by side: nothing of the whole phase is left out,
+    and only the set-up steps and pytest (each its own share) run in more than one."""
+    _manifest(pa, tmp_path, monkeypatch)
+    calls = _record_runs(pa, monkeypatch)
+    built: list[str] = []
+    monkeypatch.setattr(pa, "build_test_backend", lambda: built.append("backend"))
+    envs: list[str | None] = []
+    record = pa.subprocess.run
+
+    def run(cmd, **kw):
+        if "release.pytest_shard" in cmd:
+            envs.append(kw["env"]["DUCKY_TEST_SHARD"])
+        return record(cmd, **kw)
+
+    monkeypatch.setattr(pa.subprocess, "run", run)
+
+    def plain(cmd: list[str]) -> tuple[str, ...]:
+        cmd = [c for c in cmd if c not in ("-p", "release.pytest_shard") and not c.startswith("--outputFile=")]
+        return tuple(cmd)
+
+    pa.run_regression_tests()
+    whole = [plain(c) for c in calls]
+    assert built == ["backend"] and not envs  # a PC's run is never split
+    per_part = {}
+    for part in pa.TEST_PARTS:
+        calls.clear()
+        built.clear()
+        pa.run_regression_tests(part)
+        per_part[part] = [plain(c) for c in calls]
+        assert built == ([] if part == "checks" else ["backend"]), part
+    assert set(whole) == {c for part in per_part.values() for c in part}
+    assert envs == ["1/2", "2/2"]
+    twice = {c for c in whole if sum(c in part for part in per_part.values()) > 1}
+    assert all("pip" in c or "predev" in c or "pytest" in c for c in twice), twice
+
+
+def test_the_upload_needs_every_part_on_this_commit(pa, phases, tmp_path) -> None:
+    got = tmp_path / "dist"
+    got.mkdir()
+    for part in pa.TEST_PARTS:
+        with pytest.raises(SystemExit, match=f"--part {part} has not passed"):
+            pa.join_test_parts(got)
+        assert pa._tested_sha() == ""  # a missing part leaves no record behind
+        pa._record_tested(part)  # on that part's runner
+        pa._tested_part(pa._TESTED.parent, part).replace(pa._tested_part(got, part))
+    pa.join_test_parts(got)
+    pa._require_tested()
+    phases["sha"] = "b" * 40  # the same files, another commit
+    with pytest.raises(SystemExit, match="--part checks has not passed"):
+        pa.join_test_parts(got)
+
+
 # --- the pinned commands -------------------------------------------------------------
 
 
@@ -214,7 +267,11 @@ def test_ci_runs_the_same_pinned_steps(pa) -> None:
     yml = (ROOT / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8")
     runs = [m.group(1).replace('"${extra[@]}"', "").strip()
             for m in re.finditer(r"release/publish_app\.py (--phase [^\n]*)", yml)]
-    assert runs == list(pa.RELEASE_STEPS)
+    # The test phase in parts side by side: all of them, each on its own runner.
+    assert runs[0] == "--phase test --part ${{ matrix.part }}"
+    assert f"        part: [{', '.join(pa.TEST_PARTS)}]\n" in yml.split("\n  windows-tests:", 1)[1]
+    assert "p.join_test_parts(" in yml.split("\n  publish:", 1)[1]
+    assert ["--phase test", *runs[1:]] == list(pa.RELEASE_STEPS)
 
 
 def test_verify_installer_panel_needs_extractor(monkeypatch, tmp_path) -> None:
