@@ -45,7 +45,7 @@ const SPLIT_FACTOR: usize = 2;
 
 const PERMISSIONS: &[&str] = &["may_commit", "may_release", "allow_terminal", "trust_drafts"];
 const EDIT_KEYS: &[&str] = &[
-    "drop", "rename", "to", "seat", "model", "add_step", "drop_step", "rename_step", "mute", "unmute", "group", "muted", "interfaces",
+    "drop", "rename", "to", "seat", "model", "thinking", "add_step", "drop_step", "rename_step", "mute", "unmute", "group", "muted", "interfaces",
     "paths", "profile", "may_commit", "may_release", "allow_terminal", "trust_drafts", "run_at_once", "move_step", "to_seat", "start_after",
 ];
 
@@ -353,6 +353,9 @@ fn seat(job: &Value, taken: &mut HashSet<String>) -> Value {
     });
     if truthy(&job["account"]) {
         out["account"] = job["account"].clone();
+    }
+    if truthy(&job["thinking"]) {
+        out["thinking"] = json!(s(&job["thinking"]).trim());
     }
     out
 }
@@ -821,8 +824,13 @@ fn tree_edits(tree: &mut Value, edits: &[Map<String, Value>]) -> Result<(), Stri
                 }
             }
             (node["sub_plan"]["total"], node["sub_plan"]["steps"]) = (json!(steps.len()), json!(steps));
-        } else if let Some(ptr) = seat.filter(|_| truthy(&get("model"))) {
-            at(tree, ptr)["model"] = json!(s(&get("model")).trim());
+        } else if let Some(ptr) = seat.filter(|_| truthy(&get("model")) || truthy(&get("thinking"))) {
+            if truthy(&get("model")) {
+                at(tree, ptr)["model"] = json!(s(&get("model")).trim());
+            }
+            if truthy(&get("thinking")) {
+                at(tree, ptr)["thinking"] = json!(s(&get("thinking")).trim());
+            }
         } else if e.contains_key("mute") || e.contains_key("unmute") || (e.contains_key("group") && e.contains_key("muted")) {
             let key = [get("mute"), get("unmute"), get("group")].into_iter().find(truthy).unwrap_or(Value::Null);
             let ptr = nodes.group_or_err(&key)?;
@@ -902,6 +910,9 @@ fn apply_card_edits(preview: &mut Value, edits: &[Map<String, Value>]) -> Result
         }
         if e.contains_key("seat") && truthy(&e.get("profile").cloned().unwrap_or_default()) {
             at(preview, seat()?)["profile"] = json!(s(&e["profile"]).trim());
+        }
+        if e.contains_key("seat") && truthy(&e.get("thinking").cloned().unwrap_or_default()) {
+            at(preview, seat()?)["thinking"] = json!(s(&e["thinking"]).trim());
         }
         let perms: Map<String, Value> = PERMISSIONS.iter().filter_map(|k| e.get(*k).map(|v| (k.to_string(), json!(truthy(v))))).collect();
         if !perms.is_empty() {
@@ -1040,10 +1051,11 @@ mod tests {
     fn the_preview_adds_an_integrator_first_and_applies_edits() {
         let jobs: Vec<Value> = ["A", "B", "C"].iter().map(|n| job(n, "app", &[format!("{n}: x, y, z and w").as_str()])).collect();
         let ask = Answers { agents: &json!("auto"), max_agents: 8, per_group: 5, detail: 2 };
-        let edits = [json!({"seat": "A lead", "model": "codex:gpt-5"}), json!({"run_at_once": "2"}), json!({"bogus": 1})];
+        let edits = [json!({"seat": "A lead", "model": "codex:gpt-5", "thinking": "high"}), json!({"run_at_once": "2"}), json!({"bogus": 1})];
         let preview = build_preview("Goal", &jobs, &ask, &edits, "").expect("preview");
         assert_eq!(preview["agents"], 4);
         assert_eq!(preview["tree"][0]["model"], "codex:gpt-5");
+        assert_eq!(preview["tree"][0]["thinking"], "high");
         assert_eq!(preview["tree"][0]["sub_plan"]["after"], json!(["Integrator#1"]));
         assert_eq!(preview["balance"]["waves"], json!([1, 3, 1]));
         assert_eq!(preview["oversized"].as_array().map(Vec::len), Some(3));

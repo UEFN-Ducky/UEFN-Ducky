@@ -24,7 +24,7 @@ _EPIC_GALLERY = frozenset({
     "props",
 })
 
-_MESH_EXT = frozenset({".fbx", ".obj", ".gltf", ".glb", ".usd"})
+_MESH_EXT = frozenset({".fbx", ".obj", ".gltf", ".glb", ".usd", ".usdz", ".usda", ".usdc"})
 _TEXTURE_EXT = frozenset({".png", ".jpg", ".jpeg", ".tga", ".exr"})
 _AUDIO_EXT = frozenset({".wav", ".ogg", ".mp3"})
 

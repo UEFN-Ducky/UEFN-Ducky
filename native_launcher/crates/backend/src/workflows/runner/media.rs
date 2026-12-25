@@ -1030,6 +1030,11 @@ fn run_media(run: &Runner, ntype: &str, cfg: &Fields, inputs: &Fields, folder: &
 
 // --------------------------------------------------------------------------- send on
 
+const UNSUPPORTED_UEFN_EXTS: &[&str] = &[
+    "blend", "stl", "ply", "dae", "3ds", "max", "c4d", "lwo", "ma", "mb",
+    "zip", "rar", "7z", "tar", "gz", "exe", "dll", "html", "htm",
+];
+
 /// `send_to_uefn`: import files into the open UEFN project's Content Browser.
 fn send_to_uefn(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
     let raw = inputs.get("file").cloned().unwrap_or(Value::Null);
@@ -1044,8 +1049,21 @@ fn send_to_uefn(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
         if is_remote(&path) {
             return failed("Send to UEFN takes files on this PC; wire a generator's file or pick one.", false);
         }
-        if !Path::new(&path).is_file() {
+        let src = Path::new(&path);
+        if !src.is_file() {
             return failed(format!("{} isn't on this PC any more.", file_name(&path)), false);
+        }
+        let size = match std::fs::metadata(src) {
+            Ok(meta) => meta.len(),
+            Err(e) => return failed(format!("Cannot read {}: {e}", file_name(&path)), false),
+        };
+        if size == 0 {
+            return failed(format!("{} is empty (0 bytes) and cannot be imported into UEFN.", file_name(&path)), false);
+        }
+        if let Some(ext) = src.extension().map(|e| e.to_string_lossy().to_lowercase()) {
+            if UNSUPPORTED_UEFN_EXTS.contains(&ext.as_str()) {
+                return failed(format!("UEFN cannot import .{ext} files ({}). Convert 3D models to .glb/.fbx or extract archives first.", file_name(&path)), false);
+            }
         }
         let args = json!({"source_file": path, "destination_path": folder, "replace_existing": cfg.get("replace") != Some(&Value::Bool(false))});
         let data = match call(run, "import_asset", args.as_object().cloned().unwrap_or_default()) {

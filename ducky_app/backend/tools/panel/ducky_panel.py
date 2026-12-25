@@ -950,11 +950,12 @@ def ducky_read_chat(conv_id: str, project: str = "", query: str = "", before: in
 
 @mcp.tool()
 def ducky_create_chat(folder_id: str = "", title: str = "", ducky: str = "", model: str = "",
-                      account: str = "", pretty: bool = False) -> str:
+                      account: str = "", thinking: str = "", pretty: bool = False) -> str:
     """Create a new panel chat in the given folder (empty folder_id = sidebar root).
 
-    ``ducky`` (profile name or id) and ``model`` (e.g. ``claude_code:claude-opus-5-5``) seat it:
-    the model wins over the ducky's own. An unknown ducky or model is refused, no chat made."""
+    ``ducky`` (profile name or id), ``model`` (e.g. ``claude_code:claude-opus-5-5``), and
+    ``thinking`` (reasoning effort mode, e.g. 'off', 'low', 'medium', 'high', 'max', 'xhigh') seat it:
+    the model wins over the ducky's own. An unknown ducky, model, or thinking level is refused, no chat made."""
     _account_needs_backend(account)
     root = _project_root()
     seat: dict[str, Any] = {}
@@ -969,13 +970,21 @@ def ducky_create_chat(folder_id: str = "", title: str = "", ducky: str = "", mod
         seat = _profile_spawn_kwargs(profile)
         if not profile.get("id"):
             seat = {k: seat[k] for k in ("model", "provider", "coding_agent")}
+    thinking_val = ""
+    if thinking.strip():
+        from backend.agent.thinking_effort import normalize_thinking_effort
+
+        thinking_val = normalize_thinking_effort(thinking)
+        seat["thinking_effort"] = thinking_val
     conv = create_conversation(folder_id=folder_id or "", project_root=root, **seat)
     if title.strip():
         conv.title = title.strip()[:120]
         save_conversation(conv, root)
-    out = {"id": conv.id, "title": conv.title, "folder_id": conv.folder_id}
-    if seat:
+    out: dict[str, Any] = {"id": conv.id, "title": conv.title, "folder_id": conv.folder_id}
+    if ducky.strip() or model.strip():
         out.update(ducky_name=conv.ducky_name or "", coding_agent=conv.coding_agent or "", model=conv.model or "")
+    if thinking_val:
+        out["thinking"] = thinking_val
     return tool_json(out, pretty=pretty)
 
 
@@ -1028,7 +1037,8 @@ def _require_lane_authority(group_id: str) -> str:
 @mcp.tool()
 def ducky_group_invite(
     group_id: str, ducky: str, write_allowed: Optional[list[str]] = None, name: str = "",
-    model: str = "", context_limit: str = "", as_leader: bool = False, account: str = "", pretty: bool = False,
+    model: str = "", context_limit: str = "", as_leader: bool = False, account: str = "",
+    thinking: str = "", pretty: bool = False,
 ) -> str:
     """Invite a ducky profile into a group as a lasting swarm member (not a parent-linked subagent).
 
@@ -1044,6 +1054,8 @@ def ducky_group_invite(
 
     ``model`` seats it on that model (e.g. "codex:gpt-5-mini") instead of the profile's own;
     a pay-per-token API key the person has not opened to agents is still refused.
+
+    ``thinking`` sets its reasoning effort level (e.g. "off", "low", "medium", "high", "max", "xhigh").
 
     ``context_limit`` ("200k") is the member's context limit: past it, it starts a fresh
     session between turns (a handoff, same chat). Omit for 60% of its model's window.
@@ -1070,7 +1082,8 @@ def ducky_group_invite(
         _require_lane_authority(group_id)
     api = _panel_api()
     res = api.group_invite(
-        group_id.strip(), pid, model=model.strip(), write_allowed=write_allowed, name=name.strip(), for_agent=True
+        group_id.strip(), pid, model=model.strip(), write_allowed=write_allowed, name=name.strip(), for_agent=True,
+        **({"thinking": thinking.strip()} if thinking.strip() else {}),
     )
     if not res.get("ok"):
         raise ValueError(str(res.get("error") or "group_invite failed"))
@@ -1937,18 +1950,20 @@ def ducky_spawn_chat(
     sender: str = "",
     write_allowed: Optional[list[str]] = None,
     name: str = "", model: str = "", context_limit: str = "",
-    as_leader: bool = False, account: str = "", pretty: bool = False,
+    as_leader: bool = False, account: str = "", thinking: str = "", pretty: bool = False,
 ) -> str:
     """Invite a specialist into a Group swarm and send the first message.
 
     The target group must be your own group or one nested in it: spawns never land outside
     it. ``as_leader=true`` (or ``name`` "Lead: …") makes the new member that group's leader.
 
-    ``model`` seats a new member on that model instead of the profile's own (an idle seat
-    that is reused keeps its model). A bare model name runs on a coding agent that offers it;
-    ``coding_agent`` with ``model`` picks where: "ducky" is the model's own API, any other
-    id ("codex", "gemini_cli") is that agent. ``context_limit`` ("200k") is its context limit: past
-    it, it starts a fresh session between turns (omit for 60% of its model's window).
+    ``model`` seats the member on that model instead of the profile's own (and updates an idle
+    seat that is reused). ``thinking`` sets its reasoning effort level (e.g. "off", "low",
+    "medium", "high", "max", "xhigh") on both new and reused seats. A bare model name runs on a
+    coding agent that offers it; ``coding_agent`` with ``model`` picks where: "ducky" is the
+    model's own API, any other id ("codex", "gemini_cli") is that agent. ``context_limit``
+    ("200k") is its context limit: past it, it starts a fresh session between turns (omit for 60%
+    of its model's window).
 
     ``name`` names the seat by its role ("Search lead"): an idle seat of that name gets the
     message, otherwise a new seat is made with that name.
@@ -2034,7 +2049,9 @@ def ducky_spawn_chat(
         _require_lane_authority(hub_id)
     seated = _panel_api().group_seat_profile(
         hub_id, str(profile.get("id") or "").strip(), write_allowed=write_allowed, for_agent=True,
-        exclude_conv_id=caller, model=model.strip(), **({"name": name.strip()} if name.strip() else {}),
+        exclude_conv_id=caller, model=model.strip(),
+        **({"name": name.strip()} if name.strip() else {}),
+        **({"thinking": thinking.strip()} if thinking.strip() else {}),
     )
     if not seated.get("ok"):
         raise ValueError(str(seated.get("error") or "group_invite failed"))
@@ -2067,6 +2084,11 @@ def ducky_spawn_chat(
         base["model"] = fresh.model or base["model"]
         base["provider"] = fresh.provider or ""
         base["coding_agent"] = getattr(fresh, "coding_agent", None) or base["coding_agent"]
+        from backend.agent.thinking_effort import normalize_thinking_effort
+
+        thinking_now = normalize_thinking_effort(getattr(fresh, "thinking_effort", "") or "")
+        if thinking_now != "off" or thinking.strip():
+            base["thinking"] = thinking_now
 
     if wait_for_reply:
         # External coding agents (Claude Code / Codex / Cursor) run until they

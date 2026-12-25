@@ -48,12 +48,17 @@ def _loads(text: str) -> dict[str, Any]:
 class PanelSwarmApi:
     """The live calls a build makes, over the existing group and plan tools."""
 
+    def __init__(self, project_root: str | None = None) -> None:
+        self._project_root = project_root
+
     def caller(self) -> str:
         from backend.tools.panel.ducky_panel import _resolve_plan_chat_id
 
         return _resolve_plan_chat_id("")
 
     def project_root(self) -> str:
+        if self._project_root is not None:
+            return str(self._project_root or "")
         from backend.tools.panel.ducky_panel import _project_root
 
         return str(_project_root() or "")
@@ -132,12 +137,17 @@ class PanelSwarmApi:
 
         _loads(ducky_plan_delete_node(node_id=node_id, chat_id=chat_id))
 
+    def plan_set_after(self, chat_id: str, node_id: str, after: list[str]) -> None:
+        from backend.tools.panel.ducky_panel import ducky_plan_update_node
+
+        _loads(ducky_plan_update_node(node_id=node_id, chat_id=chat_id, after=after))
+
     def invite(self, group_id: str, profile: str, name: str, model: str,
-               write_allowed: Optional[list[str]]) -> str:
+               write_allowed: Optional[list[str]], thinking: str = "") -> str:
         from backend.tools.panel.ducky_panel import ducky_group_invite
 
         res = _loads(ducky_group_invite(group_id=group_id, ducky=profile, write_allowed=write_allowed,
-                                        name=name, model=model))
+                                        name=name, model=model, thinking=thinking))
         return str((res.get("member") or {}).get("member_conv_id") or "")
 
     def seat_model(self, lead: str, profile: str) -> str:
@@ -231,6 +241,12 @@ class _Defaults:
     def plan_delete_node(self, chat_id: str, node_id: str) -> None:
         pass
 
+    def plan_set_after(self, chat_id: str, node_id: str, after: list[str]) -> None:
+        pass
+
+    def load_plan(self, chat_id: str) -> dict[str, Any] | None:
+        return None
+
     def save_file(self, rel: str, text: str) -> None:
         pass
 
@@ -255,6 +271,214 @@ def read_records(project_root: str) -> list[dict[str, Any]]:
                 out.append(json.load(fh))
         except (OSError, ValueError):
             continue
+    return out
+
+
+# ---- plan readiness -----------------------------------------------------------------------
+
+_DONE_STATUSES = frozenset({"completed", "cancelled"})
+
+
+def _is_open_status(node: dict[str, Any]) -> bool:
+    return str(node.get("status") or "pending").strip().lower() in ("pending", "in_progress")
+
+
+def _flatten_plan(nodes: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for n in nodes or []:
+        if isinstance(n, dict):
+            out.append(n)
+            out.extend(_flatten_plan(n.get("children")))
+    return out
+
+
+def _has_node(plan: dict[str, Any] | None, node_id: str) -> bool:
+    target = str(node_id or "").strip()
+    return bool(target) and any(str(n.get("id") or "") == target for n in _flatten_plan((plan or {}).get("nodes")))
+
+
+def is_node_done(plan: dict[str, Any] | None, node_id: str) -> bool:
+    """Whether *node_id* exists in *plan* and is completed or cancelled (False if absent/open)."""
+    target = str(node_id or "").strip()
+    if not target or not isinstance(plan, dict):
+        return False
+    hit = None
+    for n in _flatten_plan(plan.get("nodes")):
+        if str(n.get("id") or "") == target:
+            hit = n
+    return hit is not None and str(hit.get("status") or "").strip().lower() in _DONE_STATUSES
+
+
+def _waiting_ids(plan: dict[str, Any], node: dict[str, Any]) -> list[str]:
+    from backend.agent.coding_agents.plans import waiting_on
+
+    return [str(w["id"]) for w in waiting_on(plan, node) if w.get("id")]
+
+
+def _extend_unique(out: list[str], items: list[str]) -> None:
+    for item in items:
+        if item and item not in out:
+            out.append(item)
+
+
+def _inspect_section(plan: dict[str, Any] | None, section_id: str) -> tuple[bool, list[str]]:
+    """Walk *plan* top-down propagating ``held = held or bool(waiting_on(plan, node))`` from
+    ancestors down to every open leaf under *section_id*. Returns ``(has_startable, blockers)``."""
+    target = str(section_id or "").strip()
+    if not target or not isinstance(plan, dict):
+        return True, []
+
+    def find(nodes: Any, anc_held: bool, anc_blockers: list[str]):
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            if str(node.get("id") or "") == target:
+                return node, anc_held, anc_blockers
+            own = _waiting_ids(plan, node)
+            held = anc_held or bool(own)
+            next_blockers = list(anc_blockers)
+            _extend_unique(next_blockers, own)
+            hit = find(node.get("children"), held, next_blockers)
+            if hit is not None:
+                return hit
+        return None
+
+    found = find(plan.get("nodes"), False, [])
+    if found is None:
+        return True, []
+    section, anc_held, anc_blockers = found
+    open_count = 0
+    any_startable = False
+    blockers: list[str] = []
+
+    def walk_open(node: dict[str, Any], parent_held: bool, path_blockers: list[str]) -> None:
+        nonlocal open_count, any_startable
+        own = _waiting_ids(plan, node)
+        held = parent_held or bool(own)
+        next_blockers = list(path_blockers)
+        _extend_unique(next_blockers, own)
+        kids = _kids(node)
+        if not kids:
+            if _is_open_status(node):
+                open_count += 1
+                if not held:
+                    any_startable = True
+                _extend_unique(blockers, next_blockers)
+            return
+        for kid in kids:
+            walk_open(kid, held, next_blockers)
+
+    walk_open(section, anc_held, anc_blockers)
+    if open_count == 0:
+        return True, []
+    return any_startable, blockers
+
+
+def has_startable_step(plan: dict[str, Any] | None, section_id: str) -> bool:
+    """True iff *section_id* has at least one open (pending/in_progress) leaf step not held by
+    any unfinished ``after`` on itself, its section, or its ancestors. Returns True when
+    *section_id* is missing or has no open leaf steps."""
+    return _inspect_section(plan, section_id)[0]
+
+
+def section_blockers(plan: dict[str, Any] | None, section_id: str) -> list[str]:
+    """Unique unfinished ``waiting_on`` node IDs blocking *section_id* (from ancestors, the
+    section itself, or its open leaf steps)."""
+    return _inspect_section(plan, section_id)[1]
+
+
+def _descendant_ids(plan: dict[str, Any] | None, section_id: str) -> set[str]:
+    target = str(section_id or "").strip()
+    if not target or not isinstance(plan, dict):
+        return set()
+    for n in _flatten_plan(plan.get("nodes")):
+        if str(n.get("id") or "") == target:
+            return {str(x.get("id") or "") for x in _flatten_plan([n]) if x.get("id")}
+    return set()
+
+
+def _primary_blocker(plan: dict[str, Any] | None, section_id: str, explicit: str, blockers: list[str]) -> str:
+    explicit = str(explicit or "").strip()
+    if explicit:
+        return explicit
+    if isinstance(plan, dict):
+        own = _descendant_ids(plan, section_id)
+        for b in blockers:
+            if b not in own:
+                return b
+    return blockers[0] if blockers else str(section_id or "").strip()
+
+
+def _waiting_section_ids(records: list[dict[str, Any]], plan_keys: list[str]) -> set[str]:
+    keys = {k for k in plan_keys if k}
+    out: set[str] = set()
+    for rec in records:
+        if str(rec.get("plan_id") or "") not in keys:
+            continue
+        for w in rec.get("waiting") or []:
+            if not isinstance(w, dict):
+                continue
+            sid = str(w.get("section_id") or "").strip()
+            if sid:
+                out.add(sid)
+            seat = w.get("seat")
+            if isinstance(seat, dict):
+                ssid = str((seat.get("sub_plan") or {}).get("id") or "").strip()
+                if ssid:
+                    out.add(ssid)
+            group = w.get("group")
+            if isinstance(group, dict):
+                gid = str(group.get("id") or "").strip()
+                if gid:
+                    out.add(gid)
+                for gs in walk_seats([group]):
+                    gsid = str((gs.get("sub_plan") or {}).get("id") or "").strip()
+                    if gsid:
+                        out.add(gsid)
+    return out
+
+
+def is_waiting_entry_due(entry: dict[str, Any], plan: dict[str, Any] | None, done_ids: set[str]) -> bool:
+    """Whether a ``record['waiting']`` entry is ready to wake given *plan* and *done_ids*."""
+    def satisfied(dep: str) -> bool:
+        d = str(dep or "").strip()
+        return bool(d) and (d in done_ids or is_node_done(plan, d))
+
+    if isinstance(entry.get("group"), dict):
+        group = entry["group"]
+        dep = str(group.get("start_after") or "").strip() or str(entry.get("after") or "").strip()
+        return not dep or satisfied(dep)
+    seat = entry.get("seat") if isinstance(entry.get("seat"), dict) else {}
+    explicit = str(seat.get("start_after") or "").strip()
+    if explicit and not satisfied(explicit):
+        return False
+    section_id = str(entry.get("section_id") or "").strip()
+    if section_id and isinstance(plan, dict) and _has_node(plan, section_id):
+        return has_startable_step(plan, section_id)
+    if explicit:
+        return True
+    return satisfied(str(entry.get("after") or ""))
+
+
+def _resolve_preview_after(raw: list[Any], own_id: str, sections: dict[str, str],
+                           step_ids: dict[tuple[str, int], str]) -> list[str]:
+    out: list[str] = []
+    for item in raw or []:
+        ref = str(item or "").strip()
+        if not ref:
+            continue
+        if "#" in ref:
+            seat_part, idx_part = ref.rsplit("#", 1)
+            try:
+                idx = int(idx_part.strip())
+            except ValueError:
+                mapped = ref
+            else:
+                mapped = step_ids.get((seat_part.strip(), idx), ref)
+        else:
+            mapped = sections.get(ref, ref)
+        if mapped and mapped != own_id and mapped not in out:
+            out.append(mapped)
     return out
 
 
@@ -326,12 +550,16 @@ def seats_from_plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
             parts = re.split(r"\s*(?:→|->)\s*|\s+to\s+(?=[^`]*$)", hands, maxsplit=1)
             if len(parts) == 2:
                 handover = {"paths": _paths(parts[0]), "to": _plain(parts[1]).strip(" .")}
-        return {"name": name, "job": name, "kind": kind, "profile": profile, "model": model,
-                "planned_assignee": planned, "assignee": str(sec.get("assignee") or "").strip(),
-                "paths": paths, "handover": handover,
-                "start_after": _plain(_line(body, "Start after")),
-                "sub_plan": {"id": str(sec.get("id") or ""), "title": name, "done": 0,
-                             "total": len(steps), "steps": steps}}
+        thinking = _plain(_line(body, "Thinking")) or _plain(_line(body, "Effort"))
+        out = {"name": name, "job": name, "kind": kind, "profile": profile, "model": model,
+               "planned_assignee": planned, "assignee": str(sec.get("assignee") or "").strip(),
+               "paths": paths, "handover": handover,
+               "start_after": _plain(_line(body, "Start after")),
+               "sub_plan": {"id": str(sec.get("id") or ""), "title": name, "done": 0,
+                            "total": len(steps), "steps": steps}}
+        if thinking:
+            out["thinking"] = thinking
+        return out
 
     def node(sec: dict[str, Any]) -> dict[str, Any]:
         kids = _kids(sec)
@@ -606,7 +834,7 @@ def build_swarm(preview: dict[str, Any] | None = None, api: Any = None,
             files = repo_files if repo_files is not None else repo_file_list(repo or api.project_root())
             worktree_lanes(tree, from_plan, files)
         return _build(str(from_plan.get("title") or "").strip() or "Swarm", tree, str(from_plan.get("id") or ""),
-                      lead, api, repo=repo)
+                      lead, api, plan=from_plan, repo=repo)
     return _build(preview["goal"], preview["tree"], "", lead, api, preview=preview)
 
 
@@ -619,6 +847,7 @@ def launch_plan(chat_id: str, api: Any = None) -> dict[str, Any]:
     plan = api.load_plan(chat_id) or {}
     tree = seats_from_plan(plan)
     known = list(walk_seats(tree))
+    already_waiting = _waiting_section_ids(api.read_records(), [str(plan.get("id") or ""), chat_id])
 
     def keep(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out = []
@@ -627,7 +856,8 @@ def launch_plan(chat_id: str, api: Any = None) -> dict[str, Any]:
                 n["seats"], n["groups"] = keep(n["seats"]), keep(n["groups"])
                 if n["seats"] or n["groups"]:
                     out.append(n)
-            elif n.get("planned_assignee") and not n.get("assignee"):
+            elif (n.get("planned_assignee") and not n.get("assignee")
+                  and str((n.get("sub_plan") or {}).get("id") or "") not in already_waiting):
                 if api.is_chat(n["planned_assignee"]):
                     n["existing"] = n["planned_assignee"]
                 else:
@@ -641,15 +871,15 @@ def launch_plan(chat_id: str, api: Any = None) -> dict[str, Any]:
     from backend.tools.panel.swarm_preview import plan_repo
 
     built = _build(str(plan.get("title") or "").strip() or "Swarm", tree, str(plan.get("id") or ""),
-                   chat_id, api, known=known, repo=plan_repo(plan))
+                   chat_id, api, plan=plan, known=known, repo=plan_repo(plan))
     # The Build card's 'Trust AI plugin drafts' grant: members' ducky_plugin_test never stops on needs_trust.
     api.trust_drafts([built["root_group_id"], *(g["group_id"] for g in walk_groups(tree) if g.get("group_id"))])
     return {"ok": True, "seated": [s["name"] for s in walk_seats(tree) if s.get("status") == "assigned"], **built}
 
 
 def _build(goal: str, tree: list[dict[str, Any]], plan_id: str, lead: str, api: Any,
-           preview: dict[str, Any] | None = None, known: list[dict[str, Any]] | None = None,
-           repo: str = "") -> dict[str, Any]:
+           preview: dict[str, Any] | None = None, plan: dict[str, Any] | None = None,
+           known: list[dict[str, Any]] | None = None, repo: str = "") -> dict[str, Any]:
     if not list(walk_seats(tree)):
         raise SwarmBuildError("Nothing to seat: no section has steps.")
     anchor_in_repo(tree, repo, api.project_root())
@@ -692,6 +922,9 @@ def _build(goal: str, tree: list[dict[str, Any]], plan_id: str, lead: str, api: 
                 s["paths"] = [*s["paths"], f"{s['outputs']}/**"]
         if preview is not None:
             api.ensure_plan(lead, goal)
+            created_sections: dict[str, str] = {}
+            step_ids: dict[tuple[str, int], str] = {}
+            pending_afters: list[tuple[str, list[Any]]] = []
             for seat in walk_seats(tree):
                 job = preview["jobs"][seat["name"]]
                 body = "\n".join(x for x in (job["purpose"], job["task"],
@@ -699,17 +932,47 @@ def _build(goal: str, tree: list[dict[str, Any]], plan_id: str, lead: str, api: 
                                              f"Outputs: {seat['outputs']}/", DONE_LINE) if x)
                 sid = api.plan_add_node(lead, seat["sub_plan"]["title"], kind="subplan", body_markdown=body)
                 nodes.append(sid)
-                for step in seat["sub_plan"]["steps"]:  # exactly the previewed steps, edits included
-                    nodes.append(api.plan_add_node(lead, step["content"], parent_id=sid,
-                                                   body_markdown=step["body_markdown"]))
+                created_sections[seat["name"]] = sid
+                sec_after = list(seat["sub_plan"].get("after") or [])
+                if sec_after:
+                    pending_afters.append((sid, sec_after))
+                for idx, step in enumerate(seat["sub_plan"]["steps"], 1):  # exactly the previewed steps, edits included
+                    stid = api.plan_add_node(lead, step["content"], parent_id=sid,
+                                             body_markdown=step["body_markdown"])
+                    nodes.append(stid)
+                    step_ids[(seat["name"], idx)] = stid
+                    st_after = list(step.get("after") or [])
+                    if st_after:
+                        pending_afters.append((stid, st_after))
                 seat["sub_plan"]["id"] = sid
+            for nid, raw_after in pending_afters:
+                resolved = _resolve_preview_after(raw_after, nid, created_sections, step_ids)
+                if resolved:
+                    api.plan_set_after(lead, nid, resolved)
+            live_plan = api.load_plan(lead)
+        else:
+            live_plan = plan if plan is not None else api.load_plan(lead)
+        has_root = bool(api.project_root())
         waiting: list[dict[str, Any]] = []
         ready: list[dict[str, Any]] = []
+        deferred_assign: list[dict[str, Any]] = []
 
         def seat_in(group_id: str, seat: dict[str, Any]) -> None:
-            if seat.get("start_after"):
+            explicit = str(seat.get("start_after") or "").strip()
+            explicit_blocked = bool(explicit) and not (live_plan is not None and is_node_done(live_plan, explicit))
+            sub_plan_id = str((seat.get("sub_plan") or {}).get("id") or "")
+            plan_blocked = live_plan is not None and not has_startable_step(live_plan, sub_plan_id)
+            blocked = explicit_blocked or plan_blocked
+            if blocked and has_root:
+                blockers: list[str] = []
+                if explicit_blocked:
+                    blockers.append(explicit)
+                if live_plan is not None:
+                    _extend_unique(blockers, section_blockers(live_plan, sub_plan_id))
+                primary = _primary_blocker(live_plan, sub_plan_id, explicit if explicit_blocked else "", blockers)
                 seat["status"] = "waiting"
-                waiting.append({"after": seat["start_after"], "group_id": group_id, "seat": seat})
+                waiting.append({"after": primary, "after_all": blockers, "section_id": sub_plan_id,
+                                "group_id": group_id, "seat": seat})
                 return
             if seat.get("existing"):
                 seat["conv_id"] = seat["existing"]
@@ -717,17 +980,31 @@ def _build(goal: str, tree: list[dict[str, Any]], plan_id: str, lead: str, api: 
                 if seat["paths"]:
                     api.set_lane(group_id, seat["conv_id"], seat["paths"])
             else:
-                seat["conv_id"] = api.invite(group_id, seat["profile"], chat_title(seat), seat["model"],
-                                             seat["paths"] or None)
+                thinking = str(seat.get("thinking") or "").strip()
+                seat["conv_id"] = (
+                    api.invite(group_id, seat["profile"], chat_title(seat), seat["model"],
+                               seat["paths"] or None, thinking=thinking)
+                    if thinking
+                    else api.invite(group_id, seat["profile"], chat_title(seat), seat["model"],
+                                    seat["paths"] or None)
+                )
                 made.append(seat["conv_id"])
             seat["created"] = True
-            ready.append(seat)
+            if blocked:
+                # No project root (no swarm.json): seat & assign without pinging;
+                # the keeper wakes it automatically once its `after` dependencies finish.
+                seat["status"] = "waiting"
+                deferred_assign.append(seat)
+            else:
+                ready.append(seat)
 
         def make(node: dict[str, Any], parent_folder: str) -> None:
-            if node.get("start_after"):
+            after = str(node.get("start_after") or "").strip()
+            explicit_blocked = bool(after) and not (live_plan is not None and is_node_done(live_plan, after))
+            if explicit_blocked and has_root:
                 for s in walk_seats([node]):
                     s["status"] = "waiting"
-                waiting.append({"after": node["start_after"], "parent_folder": parent_folder, "group": node})
+                waiting.append({"after": after, "parent_folder": parent_folder, "group": node})
                 return
             group = api.group_create(node["group"], parent_folder)
             if not group.get("reused"):
@@ -758,7 +1035,12 @@ def _build(goal: str, tree: list[dict[str, Any]], plan_id: str, lead: str, api: 
         left = _roll_back(api, lead, home if led else None, made, nodes)
         raise SwarmBuildError(f"{exc}" + (f" (could not archive: {', '.join(left)})" if left else ""),
                               created=len(left)) from exc
-    _start_seats(ready, api, record)
+    if ready:
+        _start_seats(ready, api, record)
+    for seat in deferred_assign:
+        sid = str((seat.get("sub_plan") or {}).get("id") or "")
+        if sid and seat.get("conv_id"):
+            api.assign(lead, sid, seat["conv_id"])
     return {"root_group_id": root["id"], "lead": lead, "tree": tree, "swarm_id": record["id"],
             "outputs": record["outputs"], "handovers": handovers,
             "failed": [s["error"] for s in ready if s.get("status") == "seat_failed"],
@@ -787,32 +1069,65 @@ def _roll_back(api: Any, lead: str, home: dict[str, str] | None, made: list[str]
 
 # ---- after the build ----------------------------------------------------------------------
 
-def on_step_completed(plan_id: str, step_id: str, api: Any = None) -> list[str]:
-    """Seat the groups and seats waiting on *step_id* in *plan_id*'s swarms: invite, ping,
-    assign. Returns the names of the seats started."""
-    api = _Api(api or PanelSwarmApi())
+def _wake_records(plan_keys: set[str], plan: dict[str, Any] | None, done_ids: set[str],
+                  api: Any, assigned_out: dict[str, str] | None = None) -> list[str]:
     started: list[str] = []
     for record in api.read_records():
-        if record.get("plan_id") != plan_id:
+        if str(record.get("plan_id") or "") not in plan_keys:
             continue
-        due = [w for w in record.get("waiting") or [] if w.get("after") == step_id]
+        waiting = list(record.get("waiting") or [])
+        due = [w for w in waiting if is_waiting_entry_due(w, plan, done_ids)]
         if not due:
             continue
-        record["waiting"] = [w for w in record["waiting"] if w.get("after") != step_id]
+        left = [w for w in waiting if not is_waiting_entry_due(w, plan, done_ids)]
         ready: list[dict[str, Any]] = []
+        redeferred: list[dict[str, Any]] = []
 
-        def invite(group_id: str, seat: dict[str, Any]) -> None:
-            seat["conv_id"] = api.invite(group_id, seat["profile"], chat_title(seat), seat["model"], seat["paths"] or None)
+        def seat_member(group_id: str, seat: dict[str, Any]) -> None:
+            if seat.get("existing"):
+                seat["conv_id"] = seat["existing"]
+                api.add_member(group_id, seat["conv_id"])
+                if seat.get("paths"):
+                    api.set_lane(group_id, seat["conv_id"], seat["paths"])
+            else:
+                thinking = str(seat.get("thinking") or "").strip()
+                seat["conv_id"] = (
+                    api.invite(group_id, seat["profile"], chat_title(seat), seat["model"],
+                               seat.get("paths") or None, thinking=thinking)
+                    if thinking
+                    else api.invite(group_id, seat["profile"], chat_title(seat), seat["model"],
+                                    seat.get("paths") or None)
+                )
             seat["created"], seat["start_after"] = True, ""
             ready.append(seat)
 
         def make(node: dict[str, Any], parent_folder: str) -> None:
             group = api.group_create(node["group"], parent_folder)
             node["group_id"], node["start_after"] = group["id"], ""
-            for seat in node["seats"]:
-                invite(group["id"], seat)
-            for sub in node["groups"]:
-                make(sub, group["folder_id"])
+            for seat in node.get("seats") or []:
+                explicit = str(seat.get("start_after") or "").strip()
+                explicit_blocked = bool(explicit) and explicit not in done_ids and not is_node_done(plan, explicit)
+                sec_id = str((seat.get("sub_plan") or {}).get("id") or "")
+                plan_blocked = plan is not None and not has_startable_step(plan, sec_id)
+                if explicit_blocked or plan_blocked:
+                    blockers: list[str] = []
+                    if explicit_blocked:
+                        blockers.append(explicit)
+                    if plan is not None:
+                        _extend_unique(blockers, section_blockers(plan, sec_id))
+                    primary = _primary_blocker(plan, sec_id, explicit if explicit_blocked else "", blockers)
+                    seat["status"] = "waiting"
+                    redeferred.append({"after": primary, "after_all": blockers, "section_id": sec_id,
+                                       "group_id": group["id"], "seat": seat})
+                    continue
+                seat_member(group["id"], seat)
+            for sub in node.get("groups") or []:
+                sub_after = str(sub.get("start_after") or "").strip()
+                sub_blocked = bool(sub_after) and sub_after not in done_ids and not is_node_done(plan, sub_after)
+                if sub_blocked:
+                    redeferred.append({"after": sub_after, "parent_folder": group["folder_id"], "group": sub})
+                else:
+                    make(sub, group["folder_id"])
             if node.get("muted"):
                 api.set_muted(group["id"], True)
 
@@ -820,11 +1135,43 @@ def on_step_completed(plan_id: str, step_id: str, api: Any = None) -> list[str]:
             if "group" in w:
                 make(w["group"], w["parent_folder"])
             else:
-                invite(w["group_id"], w["seat"])
-        _start_seats(ready, api, record)
+                seat_member(w["group_id"], w["seat"])
+        record["waiting"] = left + redeferred
+        # Save the updated waiting list BEFORE _start_seats calls api.assign so a nested
+        # plan save cannot re-invite the same seats.
         _save(record, api)
-        started += [s["name"] for s in ready if s.get("status") == "assigned"]
+        if ready:
+            _start_seats(ready, api, record)
+        for s in ready:
+            if s.get("status") == "assigned":
+                started.append(s["name"])
+                if assigned_out is not None:
+                    sid = str((s.get("sub_plan") or {}).get("id") or "")
+                    if sid and s.get("conv_id"):
+                        assigned_out[sid] = str(s["conv_id"])
     return started
+
+
+def on_plan_saved(plan: dict[str, Any], done_ids: set[str] | list[str] | None = None,
+                  api: Any = None, *, assigned_out: dict[str, str] | None = None) -> list[str]:
+    """Wake every waiting seat or group of *plan*'s swarms that is now ready (explicit
+    ``start_after`` satisfied and ``has_startable_step`` True). Returns the names of the
+    seats started."""
+    api = _Api(api or PanelSwarmApi())
+    keys = {k for k in (str(plan.get("id") or ""), str(plan.get("chat_id") or "")) if k}
+    if not keys:
+        return []
+    return _wake_records(keys, plan, {str(x) for x in (done_ids or ()) if x}, api, assigned_out=assigned_out)
+
+
+def on_step_completed(plan_id: str, step_id: str, api: Any = None) -> list[str]:
+    """Seat the groups and seats waiting on *step_id* in *plan_id*'s swarms: invite, ping,
+    assign. Returns the names of the seats started."""
+    api = _Api(api or PanelSwarmApi())
+    return _wake_records({str(plan_id or "")}, None, {str(step_id or "")}, api)
+
+
+_default_on_step_completed = on_step_completed
 
 
 def handovers_for(section_id: str, api: Any = None) -> list[dict[str, Any]]:

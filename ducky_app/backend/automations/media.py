@@ -907,6 +907,12 @@ def _run_once(ntype: str, backend: dict[str, Any], cfg: dict[str, Any], inputs: 
 # --------------------------------------------------------------------------- send on
 
 
+_UNSUPPORTED_UEFN_EXTS = frozenset({
+    ".blend", ".stl", ".ply", ".dae", ".3ds", ".max", ".c4d", ".lwo", ".ma", ".mb",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".dll", ".html", ".htm",
+})
+
+
 def send_to_uefn(cfg: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
     """Import files into the open UEFN project's Content Browser (needs UEFN running).
     A list (every animation, every picture) imports each one."""
@@ -923,8 +929,20 @@ def send_to_uefn(cfg: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
         path = path_of(item)
         if path.lower().startswith(("http://", "https://", "data:")):
             return {"ok": False, "error": "Send to UEFN takes files on this PC; wire a generator's file or pick one."}
-        if not Path(path).is_file():
-            return {"ok": False, "error": f"{Path(path).name} isn't on this PC any more."}
+        src = Path(path)
+        if not src.is_file():
+            return {"ok": False, "error": f"{src.name} isn't on this PC any more."}
+        try:
+            if src.stat().st_size <= 0:
+                return {"ok": False, "error": f"{src.name} is empty (0 bytes) and cannot be imported into UEFN."}
+        except OSError as exc:
+            return {"ok": False, "error": f"Cannot read {src.name}: {exc}"}
+        ext = src.suffix.lower()
+        if ext in _UNSUPPORTED_UEFN_EXTS:
+            return {
+                "ok": False,
+                "error": f"UEFN cannot import {ext} files ({src.name}). Convert 3D models to .glb/.fbx or extract archives first.",
+            }
         try:
             data = _parse(fn(source_file=path, destination_path=folder, replace_existing=cfg.get("replace") is not False))
         except RuntimeError as exc:

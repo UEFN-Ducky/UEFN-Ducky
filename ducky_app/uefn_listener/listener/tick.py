@@ -268,7 +268,11 @@ def _tick(delta_time: float) -> None:
     # Heartbeat for zero-cost GET health (status polls must never POST ping).
     unreal._mcp_last_tick_at = time.time()
     if getattr(unreal, "_mcp_dispatching", False):
+        # Slate ticks re-entrantly while a command (e.g. import_asset_tasks slow task
+        # progress bar or modal dialog) is still on the C++ call stack. Never invalidate
+        # caches, drain queues, flush saves, or trim render targets re-entrantly.
         _note_nested_tick(unreal._mcp_last_tick_at)
+        return
     lookup.invalidate()
     scene_graph.invalidate()
     _self_heal_stuck_inflight()

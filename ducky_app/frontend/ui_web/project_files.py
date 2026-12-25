@@ -1272,6 +1272,24 @@ def copy_project_entry(source_relative: str, dest_parent_relative: str) -> dict[
     return {"path": dest_rel}
 
 
+def _atomic_copy_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> str:
+    """Copy via a hidden temp file in the destination dir + os.replace so UEFN's
+    DirectoryWatcher never observes a half-written .fbx/.glb asset."""
+    src_p, dst_p = Path(src), Path(dst)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst_p.parent), prefix=f".{dst_p.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copy2(src_p, tmp_name)
+        os.replace(tmp_name, dst_p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return str(dst_p)
+
+
 def import_external_entries(
     dest_parent_relative: str, source_paths: list[str]
 ) -> dict[str, object]:
@@ -1279,9 +1297,9 @@ def import_external_entries(
 
     Drives the "drag a file from Explorer into the Content tree" feature: the real
     source paths come from pywebview's OS-drop handler (page JS can't see them).
-    Files use copy2, folders copy recursively; collisions get a VS Code-style
-    "name copy" rename. Bad sources are skipped and reported in "errors" rather than
-    failing the whole drop.
+    Files use atomic temp-file + os.replace copies, folders copy recursively;
+    collisions get a VS Code-style "name copy" rename. Bad sources are skipped
+    and reported in "errors" rather than failing the whole drop.
     """
     _require_writable_content_path(dest_parent_relative)
     parent_rel = (dest_parent_relative or content_root_rel()).strip().replace("\\", "/").strip("/") or content_root_rel()
@@ -1318,9 +1336,9 @@ def import_external_entries(
 
         def _do_import(src: Path = source, dst: Path = dest, as_dir: bool = is_dir) -> None:
             if as_dir:
-                shutil.copytree(src, dst)
+                shutil.copytree(src, dst, copy_function=_atomic_copy_file)
             else:
-                shutil.copy2(src, dst)
+                _atomic_copy_file(src, dst)
 
         try:
             _pipeline_path_op("import", dest_rel, tool="import_external_entries", perform=_do_import)

@@ -1073,7 +1073,7 @@
   }
  },
  "ducky_create_chat": {
-  "description": "Create a new panel chat in the given folder (empty folder_id = sidebar root).\n\n``ducky`` (profile name or id) and ``model`` (e.g. ``claude_code:claude-opus-5-5``) seat it:\nthe model wins over the ducky's own. An unknown ducky or model is refused, no chat made.\n``account`` (ducky_accounts; \"auto\" = most room left) is the AI account it runs as.",
+  "description": "Create a new panel chat in the given folder (empty folder_id = sidebar root).\n\n``ducky`` (profile name or id), ``model`` (e.g. ``claude_code:claude-opus-5-5``), and ``thinking`` (reasoning effort mode, e.g. 'off', 'low', 'medium', 'high', 'max', 'xhigh') seat it:\nthe model wins over the ducky's own. An unknown ducky, model, or thinking level is refused, no chat made.\n``account`` (ducky_accounts; \"auto\" = most room left) is the AI account it runs as.",
   "input": {
    "properties": {
     "account": {
@@ -1100,6 +1100,12 @@
      "default": false,
      "title": "Pretty",
      "type": "boolean"
+    },
+    "thinking": {
+     "default": "",
+     "description": "Thinking / reasoning effort level (e.g. 'off', 'low', 'medium', 'high', 'max', 'xhigh').",
+     "title": "Thinking",
+     "type": "string"
     },
     "title": {
      "default": "",
@@ -1322,7 +1328,7 @@
   }
  },
  "ducky_edit_agent": {
-  "description": "Change what an agent that already exists runs on: one chat, or everyone in a group.\n\n``conv_id`` = one chat, ``group_id`` = every chat in that group and the groups inside it;\nwith neither, your own chat. Pass only what should change:\n``model``: \"claude_code:claude-opus-5-6\", a bare name (runs where you run, if that has it)\nor \"default\" = the person's Default Model. ``thinking``: a level that model has, or \"off\".\n``context_limit``: \"200k\", or \"default\". ``account``: as in ducky_set_account.\n``ducky``: another profile (persona, look, skill packs), one chat at a time; its model stays,\nand a team seat keeps its name.\n\nEverything is checked first: a refused field changes nothing. Used from the next message; a\nrunning turn is not stopped. A key billed per use that the person has not opened to agents is\nrefused. ducky_agent_list shows each agent's model, thinking and account. Rename with\nducky_rename_chat, move with ducky_move_chat, or ducky_group_add_member into another group.\n",
+  "description": "Change an existing subagent's, chat's, or group's AI model, thinking / reasoning effort mode, context limit, profile, or account.\n\n``conv_id`` = one subagent/chat, ``group_id`` = every chat in that group and the groups inside it;\nwith neither, your own chat. Pass only what should change:\n``model``: \"claude_code:claude-opus-5-6\", a bare name (runs where you run, if that has it)\nor \"default\" = the person's Default Model. ``thinking``: reasoning effort level that model has (e.g. \"low\", \"medium\", \"high\", \"max\", \"xhigh\"), or \"off\".\n``context_limit``: \"200k\", or \"default\". ``account``: as in ducky_set_account.\n``ducky``: another profile (persona, look, skill packs), one chat at a time; its model stays,\nand a team seat keeps its name.\n\nEverything is checked first: a refused field changes nothing. Used from the next message; a\nrunning turn is not stopped. A key billed per use that the person has not opened to agents is\nrefused. ducky_agent_list shows each agent's model, thinking effort and account. Rename with\nducky_rename_chat, move with ducky_move_chat, or ducky_group_add_member into another group.\n",
   "input": {
    "properties": {
     "account": {
@@ -1362,6 +1368,7 @@
     },
     "thinking": {
      "default": "",
+     "description": "Thinking / reasoning effort level (e.g. 'off', 'low', 'medium', 'high', 'max', 'xhigh').",
      "title": "Thinking",
      "type": "string"
     }
@@ -1743,7 +1750,7 @@
   }
  },
  "ducky_group_invite": {
-  "description": "Invite a ducky profile into a group as a lasting swarm member (not a parent-linked subagent).\n\n``as_leader=true`` (or a seat named \"Lead: …\") makes the new member that group's leader;\notherwise the chat seating it leads a group that has no leader yet.\n\n``name`` names the seat by its role (\"Search lead\", \"Bench lead\"); without it a second\nseat of the same profile is called \"Verse Coder 2\". Name every team seat by its role.\n\n``write_allowed`` (leader/user only) seats the member with a write lane: gitignore-style\nglobs such as [\"Content/Verse/Shop/**\"]; [] = read-only. Overlapping another member's\nlane is refused. Omit for an unrestricted member.\n\n``model`` seats it on that model (e.g. \"codex:gpt-5-mini\") instead of the profile's own;\na pay-per-token API key the person has not opened to agents is still refused.\n\n``account`` is the AI account it runs as (ducky_accounts; \"auto\" = most room left).\n\n``context_limit`` (\"200k\") is the member's context limit: past it, it starts a fresh\nsession between turns (a handoff, same chat). Omit for 60% of its model's window.\n",
+  "description": "Invite a ducky profile into a group as a lasting swarm member (not a parent-linked subagent).\n\n``as_leader=true`` (or a seat named \"Lead: …\") makes the new member that group's leader;\notherwise the chat seating it leads a group that has no leader yet.\n\n``name`` names the seat by its role (\"Search lead\", \"Bench lead\"); without it a second\nseat of the same profile is called \"Verse Coder 2\". Name every team seat by its role.\n\n``write_allowed`` (leader/user only) seats the member with a write lane: gitignore-style\nglobs such as [\"Content/Verse/Shop/**\"]; [] = read-only. Overlapping another member's\nlane is refused. Omit for an unrestricted member.\n\n``model`` seats it on that model (e.g. \"codex:gpt-5-mini\") instead of the profile's own;\na pay-per-token API key the person has not opened to agents is still refused.\n\n``thinking`` sets its reasoning effort level (e.g. \"off\", \"low\", \"medium\", \"high\", \"max\", \"xhigh\").\n\n``account`` is the AI account it runs as (ducky_accounts; \"auto\" = most room left).\n\n``context_limit`` (\"200k\") is the member's context limit: past it, it starts a fresh\nsession between turns (a handoff, same chat). Omit for 60% of its model's window.\n",
   "input": {
    "properties": {
     "account": {
@@ -1783,6 +1790,12 @@
      "default": false,
      "title": "Pretty",
      "type": "boolean"
+    },
+    "thinking": {
+     "default": "",
+     "description": "Thinking / reasoning effort level (e.g. 'off', 'low', 'medium', 'high', 'max', 'xhigh').",
+     "title": "Thinking",
+     "type": "string"
     },
     "write_allowed": {
      "anyOf": [
@@ -4192,7 +4205,7 @@
   }
  },
  "ducky_spawn_chat": {
-  "description": "Invite a specialist into a Group swarm and send the first message.\n\nThe target group must be your own group or one nested in it: spawns never land outside\nit. ``as_leader=true`` (or ``name`` \"Lead: …\") makes the new member that group's leader.\n\n``model`` seats a new member on that model instead of the profile's own (an idle seat\nthat is reused keeps its model). A bare model name runs on a coding agent that offers it;\n``coding_agent`` with ``model`` picks where: \"ducky\" is the model's own API, any other\nid (\"codex\", \"gemini_cli\") is that agent. ``context_limit`` (\"200k\") is its context limit: past\nit, it starts a fresh session between turns (omit for 60% of its model's window).\n``account`` is the AI account it runs as (ducky_accounts; \"auto\" = most room left).\n\n``name`` names the seat by its role (\"Search lead\"): an idle seat of that name gets the\nmessage, otherwise a new seat is made with that name.\n\n``write_allowed`` (leader/user only) gives the member a write lane — gitignore-style\nglobs like [\"Content/Verse/Shop/**\"] — so parallel members never edit the same files.\nPartition lanes before spawning parallel work; overlaps are refused.\n\nPass ``group_id`` (or a group ``folder_id``) only to target a specific group.\nWith neither, the caller joins its own group: the group it belongs to, else a\ngroup named after this chat. ``folder_name`` finds or creates that named group\ninside the caller's folder. A ducky already seated and idle gets the message in\nits existing chat; a busy one gets a numbered copy (\"Verse Coder 2\") in the\nsame group. Prefer ``ducky_send_chat_message`` when you already have the chat id.\nA lead whose team has members writes its plan first: work spawned into its team before\nthat is refused (seat members with ``ducky_group_invite``, then assign sub plans).\n",
+  "description": "Invite a specialist into a Group swarm and send the first message.\n\nThe target group must be your own group or one nested in it: spawns never land outside\nit. ``as_leader=true`` (or ``name`` \"Lead: …\") makes the new member that group's leader.\n\n``model`` seats the member on that model instead of the profile's own (and updates an idle\nseat that is reused). ``thinking`` sets its reasoning effort level (e.g. \"off\", \"low\",\n\"medium\", \"high\", \"max\", \"xhigh\") on both new and reused seats. A bare model name runs on a\ncoding agent that offers it; ``coding_agent`` with ``model`` picks where: \"ducky\" is the\nmodel's own API, any other id (\"codex\", \"gemini_cli\") is that agent. ``context_limit``\n(\"200k\") is its context limit: past it, it starts a fresh session between turns (omit for 60%\nof its model's window). ``account`` is the AI account it runs as (ducky_accounts; \"auto\" =\nmost room left).\n\n``name`` names the seat by its role (\"Search lead\"): an idle seat of that name gets the\nmessage, otherwise a new seat is made with that name.\n\n``write_allowed`` (leader/user only) gives the member a write lane — gitignore-style\nglobs like [\"Content/Verse/Shop/**\"] — so parallel members never edit the same files.\nPartition lanes before spawning parallel work; overlaps are refused.\n\nPass ``group_id`` (or a group ``folder_id``) only to target a specific group.\nWith neither, the caller joins its own group: the group it belongs to, else a\ngroup named after this chat. ``folder_name`` finds or creates that named group\ninside the caller's folder. A ducky already seated and idle gets the message in\nits existing chat; a busy one gets a numbered copy (\"Verse Coder 2\") in the\nsame group. Prefer ``ducky_send_chat_message`` when you already have the chat id.\nA lead whose team has members writes its plan first: work spawned into its team before\nthat is refused (seat members with ``ducky_group_invite``, then assign sub plans).\n",
   "input": {
    "properties": {
     "account": {
@@ -4267,6 +4280,12 @@
     "sender": {
      "default": "",
      "title": "Sender",
+     "type": "string"
+    },
+    "thinking": {
+     "default": "",
+     "description": "Thinking / reasoning effort level (e.g. 'off', 'low', 'medium', 'high', 'max', 'xhigh').",
+     "title": "Thinking",
      "type": "string"
     },
     "timeout_sec": {
@@ -4616,7 +4635,7 @@
   }
  },
  "ducky_swarm_create": {
-  "description": "Make a swarm: write every job from the request ({name, purpose, task, steps[], paths[]}), call\nWITHOUT detail; needs_answers: ask its questions (detail too) in ONE ducky_ask_user, call again;\nneeds_confirm: show the preview (tree, steps, detail slider), confirm=true builds exactly it.\nfrom_plan=true (no goal/jobs): seat your own plan as it is, one seat per sub plan; each seat's\nprofile is its section's Ducky: line, else its planned_assignee, else Developer for code Files,\nits model the section's Model: line, else yours, and its AI account the Account: line (a name\nor auto, ducky_accounts), else the default. from_plan edits change the plan itself:\n{seat, profile?, paths?, model?, account?} (seat = section title or id; paths = its Files/lane),\n{seat, rename_step|drop_step, to?}, {seat, to_group}, {rename, to}, {mute|unmute: group}.\nAny other edit is refused with that list. A from_plan preview lists Files overlaps between\nsections ({a, b, path}); confirm refuses them. A reply over 8k chars is the seat list only\n({status, goal, agents, root_group_id, seats, overlaps?, questions?}); full_reply=true (or\ndetail=true with from_plan) returns the whole tree with every step body.\n",
+  "description": "Make a swarm: write every job from the request ({name, purpose, task, steps[], paths[], model?, thinking?}), call\nWITHOUT detail; needs_answers: ask its questions (detail too) in ONE ducky_ask_user, call again;\nneeds_confirm: show the preview (tree, steps, detail slider), confirm=true builds exactly it.\nfrom_plan=true (no goal/jobs): seat your own plan as it is, one seat per sub plan; each seat's\nprofile is its section's Ducky: line, else its planned_assignee, else Developer for code Files,\nits model the section's Model: line, else yours, its reasoning effort the Thinking: line, and its\nAI account the Account: line (a name or auto, ducky_accounts), else the default. Edits:\n{seat, profile?, paths?, model?, thinking?, account?} (seat = section title or id; paths = its Files/lane),\n{seat, rename_step|drop_step, to?}, {seat, to_group}, {rename, to}, {mute|unmute: group}.\nAny other edit is refused with that list. A from_plan preview lists Files overlaps between\nsections ({a, b, path}); confirm refuses them. A reply over 8k chars is the seat list only\n({status, goal, agents, root_group_id, seats, overlaps?, questions?}); full_reply=true (or\ndetail=true with from_plan) returns the whole tree with every step body.\n",
   "input": {
    "properties": {
     "agents": {

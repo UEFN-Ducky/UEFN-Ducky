@@ -101,7 +101,8 @@ def normalize_jobs(jobs: list[dict[str, Any]] | None, lead: Any = None) -> list[
         task = str(raw.get("task") or "").strip()
         routed = route(f"{name}: {purpose} {task}", str(raw.get("kind") or ""), settings=settings, profiles=profiles,
                        lead_model=mine, lead_provider=provider)
-        out.append({
+        thinking = str(raw.get("thinking") or raw.get("effort") or "").strip()
+        row_job = {
             "name": name,
             "purpose": purpose,
             "task": task,
@@ -112,7 +113,10 @@ def normalize_jobs(jobs: list[dict[str, Any]] | None, lead: Any = None) -> list[
             "profile": routed["profile_id"],
             "suggested_model": routed["model"],
             "model": str(raw.get("model") or "").strip(),
-        })
+        }
+        if thinking:
+            row_job["thinking"] = thinking
+        out.append(row_job)
     return out
 
 
@@ -121,7 +125,7 @@ def normalize_jobs(jobs: list[dict[str, Any]] | None, lead: Any = None) -> list[
 _PERMISSIONS = ("may_commit", "may_release", "allow_terminal", "trust_drafts")
 # Every key a card or agent edit may carry: swarm_preview's own, then the ones applied here.
 _EDIT_KEYS = frozenset({
-    "drop", "rename", "to", "seat", "model", "add_step", "drop_step", "rename_step", "mute", "unmute",
+    "drop", "rename", "to", "seat", "model", "thinking", "add_step", "drop_step", "rename_step", "mute", "unmute",
     "group", "muted", "interfaces",
     "paths", "profile", *_PERMISSIONS, "run_at_once", "move_step", "to_seat", "start_after",
 })
@@ -171,6 +175,8 @@ def apply_card_edits(preview: dict[str, Any], edits: list[dict[str, Any]] | None
             seat["paths"] = [str(p).strip() for p in e["paths"] or [] if str(p).strip()]
         if "seat" in e and str(e.get("profile") or "").strip():
             seat_of(e["seat"])["profile"] = str(e["profile"]).strip()
+        if "seat" in e and str(e.get("thinking") or "").strip():
+            seat_of(e["seat"])["thinking"] = str(e["thinking"]).strip()
         perms = {k: bool(e[k]) for k in _PERMISSIONS if k in e}
         if perms:
             target = seat_of(e["seat"]) if "seat" in e else groups.get(str(e.get("group") or "").strip())
@@ -317,14 +323,14 @@ def _set_line(body: str, label: str, value: str) -> str:
 
 
 PLAN_EDIT_SHAPES = (
-    "{seat, profile?, paths?, model?} (seat = section title or id), {seat, rename_step|drop_step, to?}, "
+    "{seat, profile?, paths?, model?, thinking?} (seat = section title or id), {seat, rename_step|drop_step, to?}, "
     "{seat, to_group}, {rename, to}, {mute|unmute: group}"
 )
 
 
 def _is_plan_edit(e: dict[str, Any]) -> bool:
     if "seat" in e:
-        return any(k in e for k in ("rename_step", "drop_step", "model", "profile", "paths", "to_group"))
+        return any(k in e for k in ("rename_step", "drop_step", "model", "thinking", "profile", "paths", "to_group"))
     return "rename" in e or "mute" in e or "unmute" in e
 
 
@@ -361,10 +367,12 @@ def apply_plan_edits(chat_id: str, plan: dict[str, Any], edits: list[dict[str, A
     for e in edits:
         if not isinstance(e, dict):
             continue
-        if "seat" in e and ("profile" in e or "paths" in e):
+        if "seat" in e and ("profile" in e or "paths" in e or "thinking" in e):
             sid = seat_of(e["seat"])["sub_plan"]["id"]
             if str(e.get("profile") or "").strip():
                 bodies[sid] = _set_line(bodies.get(sid, ""), "Ducky", str(e["profile"]).strip())
+            if str(e.get("thinking") or "").strip():
+                bodies[sid] = _set_line(bodies.get(sid, ""), "Thinking", str(e["thinking"]).strip())
             if "paths" in e:
                 paths = [str(p).strip().replace("\\", "/") for p in e["paths"] or [] if str(p).strip()]
                 bodies[sid] = _set_line(bodies.get(sid, ""), "Files", ", ".join(f"`{p}`" for p in paths))
@@ -624,13 +632,14 @@ def ducky_swarm_create(
     full_reply: bool = False,
     pretty: bool = False,
 ) -> str:
-    """Make a swarm: write every job from the request ({name, purpose, task, steps[], paths[]}), call
+    """Make a swarm: write every job from the request ({name, purpose, task, steps[], paths[], model?, thinking?}), call
     WITHOUT detail; needs_answers: ask its questions (detail too) in ONE ducky_ask_user, call again;
     needs_confirm: show the preview (tree, steps, detail slider), confirm=true builds exactly it.
     from_plan=true (no goal/jobs): seat your own plan as it is, one seat per sub plan; each seat's
     profile is its section's Ducky: line, else its planned_assignee, else Developer for code Files,
-    and its model the section's Model: line, else yours. from_plan edits change the plan itself:
-    {seat, profile?, paths?, model?} (seat = section title or id; paths = its Files/lane),
+    its model the section's Model: line, else yours, and its reasoning effort the Thinking: line.
+    from_plan edits change the plan itself:
+    {seat, profile?, paths?, model?, thinking?} (seat = section title or id; paths = its Files/lane),
     {seat, rename_step|drop_step, to?}, {seat, to_group}, {rename, to}, {mute|unmute: group}.
     Any other edit is refused with that list. A from_plan preview lists Files overlaps between
     sections ({a, b, path}); confirm refuses them. A reply over 8k chars is the seat list only

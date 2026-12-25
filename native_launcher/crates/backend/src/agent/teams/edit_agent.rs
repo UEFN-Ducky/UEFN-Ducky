@@ -19,7 +19,6 @@ use crate::agent::providers::models::Choice;
 use crate::agent::turn::extras::{ensure_thinking_menu, normalize_thinking_effort};
 use crate::agent::turn::state::RUNS;
 use crate::api::Api;
-use crate::plugins::panel_methods::{forward, Route};
 use crate::store::pyjson::{float, pystr, repr};
 
 /// Below this a chat would start a fresh session on every turn: "200" was meant as "200k".
@@ -37,54 +36,102 @@ fn key(value: &Value) -> String {
 
 /// What a chat runs on: its coding agent ("ducky" = a gateway's own API), gateway and model.
 #[derive(Clone, Debug, PartialEq)]
-struct RunsOn {
-    agent: String,
-    gateway: String,
-    model: String,
+pub(crate) struct RunsOn {
+    pub(crate) agent: String,
+    pub(crate) gateway: String,
+    pub(crate) model: String,
 }
 
 impl RunsOn {
-    fn chat(conv: &Value) -> Self {
+    pub(crate) fn chat(conv: &Value) -> Self {
         let agent = Some(field(conv, "coding_agent")).filter(|a| !a.is_empty()).unwrap_or_else(|| "ducky".into());
         Self { agent, gateway: field(conv, "provider"), model: field(conv, "model") }
     }
 
-    fn picked(choice: &Choice) -> Self {
+    pub(crate) fn picked(choice: &Choice) -> Self {
         Self { agent: choice.coding_agent.clone(), gateway: choice.provider.clone(), model: choice.model.clone() }
     }
 
     /// The name that picks it again: "claude_code:claude-opus-5-5", "openai:gpt-6-mini".
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         let on = if self.agent == "ducky" { &self.gateway } else { &self.agent };
         if on.is_empty() || self.model.is_empty() { self.model.clone() } else { format!("{on}:{}", self.model) }
     }
 }
 
+fn model_matches(row: &Value, wanted: &str) -> bool {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return false;
+    }
+    if pystr(&row["id"]).trim().eq_ignore_ascii_case(wanted) {
+        return true;
+    }
+    rows(&row["aliases"]).any(|alias| pystr(alias).trim().eq_ignore_ascii_case(wanted))
+}
+
 /// The model picker's own lists: the coding agents with their models, and the gateways' models.
 #[derive(Default)]
-struct Menus {
+pub(crate) struct Menus {
     agents: Value,
     models: Value,
 }
 
 impl Menus {
-    async fn read(api: &Arc<Api>) -> Self {
-        let ask = |method: &'static str| forward(Arc::clone(api), method, Route::Shared, Fields::new());
+    /// Merge `list_coding_agents` and `get_models_catalog` answers from every plugin host
+    /// (shared + isolated coding-agent/gateway hosts).
+    fn from_answers(agent_answers: Vec<Result<Value, String>>, model_answers: Vec<Result<Value, String>>) -> Self {
+        let mut agents: Vec<Value> = Vec::new();
+        for answer in agent_answers.into_iter().flatten() {
+            for row in rows(&answer["agents"]) {
+                let id = key(&row["id"]);
+                if !id.is_empty() {
+                    if let Some(existing) = agents.iter_mut().find(|a| key(&a["id"]) == id) {
+                        if let Some(more) = row["models"].as_array().filter(|m| !m.is_empty()) {
+                            let mut combined = existing["models"].as_array().cloned().unwrap_or_default();
+                            combined.extend(more.iter().cloned());
+                            existing["models"] = Value::Array(combined);
+                        }
+                        continue;
+                    }
+                }
+                agents.push(row.clone());
+            }
+        }
+        let mut models: Vec<Value> = Vec::new();
+        for answer in model_answers.into_iter().flatten() {
+            models.extend(rows(&answer["models"]).cloned());
+        }
+        Self { agents: Value::Array(agents), models: Value::Array(models) }
+    }
+
+    pub(crate) async fn read(_api: &Api) -> Self {
+        let Some(pool) = crate::plugins::pool() else { return Self::default() };
+        let limit = std::time::Duration::from_secs(10);
+        let ask = |method: &'static str| pool.broadcast("panel_method", json!({"method": method, "args": {}}), limit);
         let (agents, models) = tokio::join!(ask("list_coding_agents"), ask("get_models_catalog"));
-        let part = |answer: Result<Value, String>, name: &str| answer.ok().and_then(|a| a.get(name).cloned()).unwrap_or_default();
-        Self { agents: part(agents, "agents"), models: part(models, "models") }
+        Self::from_answers(agents, models)
     }
 
     /// The thinking levels the picker offers for a model, "off" first; None while neither list
     /// names it (still loading, or no plugin host), so nothing can be said against a level.
-    fn levels(&self, on: &RunsOn) -> Option<Vec<String>> {
-        let listed = |models: &Value, gateway: &str| {
-            let mine = rows(models).find(|m| m["id"] == on.model.as_str() && (gateway.is_empty() || key(&m["provider_key"]) == key(&json!(gateway))));
-            mine.cloned()
+    pub(crate) fn levels(&self, on: &RunsOn) -> Option<Vec<String>> {
+        let matching = |models: &Value, gateway: &str| -> Vec<Value> {
+            rows(models)
+                .filter(|m| model_matches(m, &on.model) && (gateway.is_empty() || key(&m["provider_key"]) == key(&json!(gateway))))
+                .cloned()
+                .collect()
         };
-        let own = rows(&self.agents).find(|a| on.agent != "ducky" && key(&a["id"]) == key(&json!(on.agent))).and_then(|a| listed(&a["models"], ""));
+        let mut found: Vec<Value> = if on.agent != "ducky" {
+            rows(&self.agents)
+                .filter(|a| key(&a["id"]) == key(&json!(on.agent)))
+                .flat_map(|a| matching(&a["models"], ""))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // An agent's model with no menu of its own shows the same model's gateway row.
-        let found: Vec<Value> = own.into_iter().chain(listed(&self.models, if on.agent == "ducky" { &on.gateway } else { "" })).collect();
+        found.extend(matching(&self.models, if on.agent == "ducky" { &on.gateway } else { "" }));
         if found.is_empty() {
             return None;
         }
@@ -95,7 +142,7 @@ impl Menus {
 
 /// The thinking level a chat gets: the one asked for, if its model has it; with a new model
 /// alone, "off" when that one hasn't the chat's level (as the picker does). None = unchanged.
-fn level(known: Option<&[String]>, asked: &str, now: &str, new_model: bool) -> Result<Option<String>, String> {
+pub(crate) fn level(known: Option<&[String]>, asked: &str, now: &str, new_model: bool) -> Result<Option<String>, String> {
     let has = |level: &str| known.is_none_or(|known| known.iter().any(|k| k == level));
     if asked.is_empty() {
         return Ok((new_model && !has(&normalize_thinking_effort(now))).then(|| "off".to_string()));
@@ -105,6 +152,22 @@ fn level(known: Option<&[String]>, asked: &str, now: &str, new_model: bool) -> R
         return Ok(Some(wanted));
     }
     Err(format!("has no thinking level {}. It has: {}.", repr(&json!(asked)), known.unwrap_or_default().join(", ")))
+}
+
+/// Validate a requested thinking / effort level for a newly picked model.
+/// Returns `Ok(None)` when `asked` is blank, `Ok(Some(normalized))` when valid, or an error
+/// naming the model and its supported levels when invalid.
+pub(crate) async fn resolve_thinking(api: &Api, choice: &Choice, asked: &str) -> Result<Option<String>, String> {
+    let asked = asked.trim();
+    if asked.is_empty() {
+        return Ok(None);
+    }
+    let on = RunsOn::picked(choice);
+    if on.model.is_empty() {
+        return Err("Cannot set thinking without a model: pass model too.".into());
+    }
+    let menus = Menus::read(api).await;
+    level(menus.levels(&on).as_deref(), asked, "", false).map_err(|why| format!("{} {why}", on.name()))
 }
 
 /// "200k" as tokens; "default" (or "0") = 0, the usual limit again; None = not asked.
@@ -139,7 +202,11 @@ pub(super) async fn edit_agent(args: &Value, who: &Value) -> Out {
 }
 
 async fn edit(api: &Arc<Api>, args: &Value, who: &Value) -> Out {
-    let [model, thinking, ducky, account] = ["model", "thinking", "ducky", "account"].map(|name| trimmed(args, name));
+    let [model, ducky, account] = ["model", "ducky", "account"].map(|name| trimmed(args, name));
+    let thinking = {
+        let t = trimmed(args, "thinking");
+        if t.is_empty() { trimmed(args, "effort") } else { t }
+    };
     let limit = limit(&trimmed(args, "context_limit"))?;
     if [&model, &thinking, &ducky, &account].iter().all(|asked| asked.is_empty()) && limit.is_none() {
         return Err("Nothing to change: pass model, thinking, context_limit, ducky or account.".into());
@@ -377,5 +444,39 @@ mod tests {
         assert_eq!(row(json!({"coding_agent": "claude_code", "model": "opus", "thinking_effort": "high"})), json!({"model": "claude_code:opus", "thinking": "high"}));
         assert_eq!(row(json!({"coding_agent": "ducky", "provider": "openai", "model": "gpt", "thinking_effort": "off"})), json!({"model": "openai:gpt"}));
         assert_eq!(row(json!({"id": "bare"})), json!({}));
+    }
+
+    #[test]
+    fn menus_merge_isolated_hosts_and_match_case_insensitively_and_by_alias() {
+        let shared_agents = json!({"agents": [
+            {"id": "claude-code", "models": [{"id": "claude-opus-4-6", "thinking_menu": null}]},
+            {"id": "codex", "models": []},
+        ]});
+        let isolated_agents = json!({"agents": [
+            {"id": "claude_code", "models": [{"id": "claude-opus-4-6", "aliases": ["opus", "claude-opus"], "thinking_menu": {"levels": [{"id": "low"}, {"id": "high"}, {"id": "max"}]}}]},
+            {"id": "codex", "models": [{"id": "gpt-5.4", "aliases": ["gpt-5"], "thinking_menu": {"levels": [{"id": "medium"}, {"id": "xhigh"}]}}]},
+        ]});
+        let shared_models = json!({"models": [{"id": "gpt-5.4", "provider_key": "openai", "aliases": ["gpt5"], "thinking_menu": null}]});
+        let isolated_models = json!({"models": [{"id": "gpt-5.4", "provider_key": "openai", "aliases": ["gpt5"], "thinking_menu": {"levels": [{"id": "high"}]}}]});
+        let merged = Menus::from_answers(vec![Ok(shared_agents), Err("down".into()), Ok(isolated_agents)], vec![Ok(shared_models), Ok(isolated_models)]);
+        assert_eq!(merged.levels(&on("claude_code", "", "CLAUDE-OPUS-4-6")).unwrap(), ["off", "low", "high", "max"]);
+        assert_eq!(merged.levels(&on("claude_code", "", "OPUS")).unwrap(), ["off", "low", "high", "max"]);
+        assert_eq!(merged.levels(&on("codex", "", "gpt-5")).unwrap(), ["off", "medium", "xhigh"]);
+        assert_eq!(merged.levels(&on("ducky", "openai", "GPT5")).unwrap(), ["off", "high"]);
+    }
+
+    #[tokio::test]
+    async fn edit_accepts_effort_alias_and_resolve_thinking_validates_empty_model() {
+        let (api, dir) = team("effort").await;
+        let lead = json!({"conv_id": "lead"});
+        let out = edit(&api, &json!({"conv_id": "m1", "effort": "max"}), &lead).await.unwrap();
+        assert_eq!(out["changed"][0]["thinking"], "max");
+        assert_eq!(saved(&api, "m1").await["thinking_effort"], "max");
+        let empty_choice = Choice { coding_agent: "ducky".into(), model: String::new(), provider: String::new(), selection: ":".into() };
+        assert_eq!(resolve_thinking(&api, &empty_choice, "").await, Ok(None));
+        assert!(resolve_thinking(&api, &empty_choice, "high").await.unwrap_err().contains("without a model"));
+        let picked = Choice { coding_agent: "codex".into(), model: "gpt".into(), provider: String::new(), selection: "codex:gpt".into() };
+        assert_eq!(resolve_thinking(&api, &picked, "HIGH").await, Ok(Some("high".into())));
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 }

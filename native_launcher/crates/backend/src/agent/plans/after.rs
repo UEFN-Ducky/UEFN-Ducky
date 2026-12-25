@@ -12,18 +12,43 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 
 use super::hooks::{self, Caller};
-use super::tree::{children, cut, flatten, id, new_id, nodes_of, normalize_node, owners_of, s, status};
+use super::tree::{children, cut, flatten, id, is_done, new_id, nodes_of, normalize_node, owners_of, s, status};
 use crate::agent::teams::{broker, seats, swarm};
 use crate::api::Api;
 use crate::store::pyjson::pystr;
 
-/// `_after_save`'s order: the steps this save completed, then the sections, innermost first.
+/// `_after_save`'s order: the steps this save finished (`completed` or `cancelled`), then the
+/// sections, innermost first.
 pub fn done_order(before: &Value, after: &Value) -> Vec<Value> {
     let was: HashMap<String, String> = flatten(nodes_of(before)).into_iter().map(|n| (id(n), status(n))).collect();
-    let done: Vec<&Value> = flatten(nodes_of(after)).into_iter().filter(|n| status(n) == "completed" && was.get(&id(n)).map(String::as_str) != Some("completed")).collect();
+    let done: Vec<&Value> = flatten(nodes_of(after))
+        .into_iter()
+        .filter(|n| is_done(&status(n)) && !was.get(&id(n)).is_some_and(|st| is_done(st)))
+        .collect();
     let steps = done.iter().filter(|n| children(n).is_empty());
     let sections = done.iter().rev().filter(|n| !children(n).is_empty());
     steps.chain(sections).map(|n| (*n).clone()).collect()
+}
+
+/// Overlay newly woken `(section_id, conv_id)` assignments onto a copy of `plan` so
+/// `hand_over` sees deferred receivers immediately on the same save.
+fn apply_assignments(plan: &Value, assigns: &[(String, String)]) -> Value {
+    fn patch(nodes: &mut [Value], by_id: &HashMap<&str, &str>) {
+        for node in nodes.iter_mut() {
+            if let Some(cid) = by_id.get(id(node).as_str()) {
+                node["assignee"] = json!(cid);
+            }
+            if let Some(kids) = node.get_mut("children").and_then(Value::as_array_mut) {
+                patch(kids, by_id);
+            }
+        }
+    }
+    let mut copy = plan.clone();
+    let by_id: HashMap<&str, &str> = assigns.iter().map(|(nid, cid)| (nid.as_str(), cid.as_str())).collect();
+    if let Some(nodes) = copy.get_mut("nodes").and_then(Value::as_array_mut) {
+        patch(nodes, &by_id);
+    }
+    copy
 }
 
 /// `_owner`: the node's assignee, else the nearest assigned section above it.
@@ -106,40 +131,42 @@ pub async fn after_save(api: &Api, previous: &Value, plan: &Value, reports: &[Va
     }
     let mut next = Next::default();
     let done = done_order(previous, plan);
-    if done.is_empty() {
-        return next;
-    }
     // The swarms of the open island (`PanelSwarmApi.project_root`), whatever the plan's root.
     let root = crate::api::settings::load(api).await.map(|s| pystr(s.get("uefn_project_root")).trim().to_string()).unwrap_or_default();
     let owned = root.clone();
     let records = tokio::task::spawn_blocking(move || swarm::read_records(&owned)).await.unwrap_or_default();
+    let plan_keys: Vec<String> = [s(&plan["id"]), s(&plan["chat_id"])].into_iter().filter(|k| !k.is_empty()).collect();
+    let has_waiting = records.iter().any(|r| plan_keys.contains(&s(&r["plan_id"])) && r["waiting"].as_array().is_some_and(|w| !w.is_empty()));
+    if done.is_empty() && !has_waiting {
+        return next;
+    }
+    // Wake newly-ready waiting seats BEFORE hand_over so Hands over: into a deferred receiver
+    // sees the newly assigned chat id on this same save.
+    if has_waiting {
+        let done_ids: HashSet<String> = done.iter().map(id).collect();
+        start_waiting_seats(api, plan, &done_ids, &root, &mut next).await;
+    }
+    let effective = (!next.assign.is_empty()).then(|| apply_assignments(plan, &next.assign));
+    let handover_plan = effective.as_ref().unwrap_or(plan);
     for node in &done {
         let nid = id(node);
-        hand_over(api, plan, &nid, &records, &mut next.points).await;
-        if children(node).is_empty() {
-            start_waiting_seats(api, plan, &nid, &root, &mut next).await;
-        }
+        hand_over(api, handover_plan, &nid, &records, &mut next.points).await;
     }
     next
 }
 
-/// `start_waiting_seats`: a swarm built from the plan records the plan's id; one built
-/// from a preview, the lead's chat.
-async fn start_waiting_seats(api: &Api, plan: &Value, step_id: &str, root: &str, next: &mut Next) {
-    let mut keys = vec![s(&plan["id"])];
-    if !keys.contains(&s(&plan["chat_id"])) {
-        keys.push(s(&plan["chat_id"]));
-    }
-    for key in keys.iter().filter(|k| !k.is_empty()) {
-        match swarm::on_step_completed(api, root, key, step_id).await {
-            Ok(seated) => next.assign.extend(seated.assign),
-            Err(err) => {
-                next.points.push((
-                    format!("Start the seats waiting on {step_id} by hand"),
-                    format!("Seating the swarm groups that wait for `{step_id}` failed: {err}. Invite and assign them with ducky_group_invite and ducky_plan_update_node(assignee=...)."),
-                ));
-                return;
-            }
+/// `start_waiting_seats`: wake any waiting seats/groups in this plan's swarms that are now ready.
+async fn start_waiting_seats(api: &Api, plan: &Value, done_ids: &HashSet<String>, root: &str, next: &mut Next) {
+    match swarm::on_plan_saved(api, root, plan, done_ids).await {
+        Ok(seated) => next.assign.extend(seated.assign),
+        Err(err) => {
+            let mut ids: Vec<String> = done_ids.iter().cloned().collect();
+            ids.sort();
+            let what = if ids.is_empty() { s(&plan["id"]) } else { ids.join(", ") };
+            next.points.push((
+                format!("Start the seats waiting on {what} by hand"),
+                format!("Seating the swarm groups that wait for `{what}` failed: {err}. Invite and assign them with ducky_group_invite and ducky_plan_update_node(assignee=...)."),
+            ));
         }
     }
 }
@@ -190,9 +217,14 @@ mod tests {
     fn steps_first_then_the_sections_innermost_first() {
         let before = json!({"nodes": [{"id": "a", "status": "completed"}]});
         let order: Vec<String> = done_order(&before, &plan()).iter().map(id).collect();
-        assert_eq!(order, ["b", "in", "s"]);
+        assert_eq!(order, ["b", "c", "in", "s"]);
+        let already_cancelled = json!({"nodes": [{"id": "a", "status": "completed"}, {"id": "c", "status": "cancelled"}]});
+        let order2: Vec<String> = done_order(&already_cancelled, &plan()).iter().map(id).collect();
+        assert_eq!(order2, ["b", "in", "s"]);
         assert_eq!(owner(&plan(), "b"), "m1");
         assert_eq!(owner(&plan(), "c"), "");
+        let assigned = apply_assignments(&plan(), &[("c".into(), "m2".into())]);
+        assert_eq!(owner(&assigned, "c"), "m2", "newly woken receiver is visible to hand_over");
         let point = lead_point(&"x".repeat(300), "why").unwrap_or_default();
         assert_eq!((s(&point["content"]).chars().count(), s(&point["assignee"]), s(&point["status"])), (200, String::new(), "pending".to_string()));
     }

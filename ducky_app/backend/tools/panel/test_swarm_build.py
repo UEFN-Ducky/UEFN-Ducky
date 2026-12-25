@@ -415,3 +415,236 @@ def test_a_hand_over_to_no_seat_fails_before_anything_is_made(tmp_path):
     with pytest.raises(sb.SwarmBuildError, match="Nobody"):
         sb.build_swarm(api=api, from_plan=plan)
     assert api.calls == []
+
+
+# ---- Issue 1: plan-aware readiness, preview after persistence, deferred seating, wake-up --
+
+def test_has_startable_step_and_section_blockers_cover_all_edge_cases():
+    plan = _plan(
+        {"id": "done0", "content": "Done", "status": "completed", "children": []},
+        {"id": "canc0", "content": "Cancelled", "status": "cancelled", "children": []},
+        _section("sec_a", "A", "", [{"id": "a1", "content": "A1", "status": "pending", "children": []}]),
+        # Intra-section chain: b1 waits on a1, b2 waits on b1 -> NOT startable
+        _section("sec_chain", "Chain", "", [
+            {"id": "b1", "content": "B1", "status": "pending", "after": ["a1"], "children": []},
+            {"id": "b2", "content": "B2", "status": "pending", "after": ["b1"], "children": []},
+        ]),
+        # Partial blocking: c1 waits on a1, c2 is unblocked -> startable!
+        _section("sec_partial", "Partial", "", [
+            {"id": "c1", "content": "C1", "status": "pending", "after": ["a1"], "children": []},
+            {"id": "c2", "content": "C2", "status": "pending", "children": []},
+        ]),
+        # Already-done prerequisites (completed and cancelled) -> startable!
+        _section("sec_done_dep", "DoneDep", "", [
+            {"id": "d1", "content": "D1", "status": "pending", "after": ["done0", "canc0"], "children": []},
+        ]),
+        # Ancestor group with `after` -> child section NOT startable!
+        {"id": "grp_held", "content": "Held Group", "after": ["a1"], "children": [
+            _section("sec_in_grp", "InGrp", "", [{"id": "g1", "content": "G1", "status": "pending", "children": []}]),
+        ]},
+        # Section itself has `after` -> NOT startable!
+        {"id": "sec_held", "content": "Held Sec", "after": ["sec_a"], "children": [
+            {"id": "h1", "content": "H1", "status": "pending", "children": []},
+        ]},
+        # All steps completed -> no open leaves -> startable (don't falsely defer)
+        _section("sec_finished", "Finished", "", [
+            {"id": "f1", "content": "F1", "status": "completed", "children": []},
+        ]),
+    )
+    assert sb.has_startable_step(plan, "missing") is True and sb.section_blockers(plan, "missing") == []
+    assert sb.has_startable_step(plan, "sec_finished") is True and sb.section_blockers(plan, "sec_finished") == []
+    assert sb.has_startable_step(plan, "sec_a") is True and sb.section_blockers(plan, "sec_a") == []
+    assert sb.has_startable_step(plan, "sec_chain") is False and sb.section_blockers(plan, "sec_chain") == ["a1", "b1"]
+    assert sb.has_startable_step(plan, "sec_partial") is True and sb.section_blockers(plan, "sec_partial") == ["a1"]
+    assert sb.has_startable_step(plan, "sec_done_dep") is True and sb.section_blockers(plan, "sec_done_dep") == []
+    assert sb.has_startable_step(plan, "sec_in_grp") is False and sb.section_blockers(plan, "sec_in_grp") == ["a1"]
+    assert sb.has_startable_step(plan, "sec_held") is False and sb.section_blockers(plan, "sec_held") == ["sec_a"]
+
+
+def test_from_plan_defers_after_blocked_seats_and_wakes_on_completion_cancel_edit_or_new_step(tmp_path):
+    plan = _plan(
+        _section("sec_a", "Seat A", "**Files:** `src/a/**`\nDucky: developer\nModel: m1", [
+            {"id": "a1", "content": "A1", "status": "pending", "children": []},
+            {"id": "a2", "content": "A2", "status": "pending", "children": []},
+        ]),
+        # Blocked by chain (b1 -> a1, b2 -> b1)
+        _section("sec_b", "Seat B", "**Files:** `src/b/**`\nDucky: developer\nModel: m1", [
+            {"id": "b1", "content": "B1", "status": "pending", "after": ["a1"], "children": []},
+            {"id": "b2", "content": "B2", "status": "pending", "after": ["b1"], "children": []},
+        ]),
+        # Blocked by two steps (a1, a2)
+        _section("sec_c", "Seat C", "**Files:** `src/c/**`\nDucky: developer\nModel: m1", [
+            {"id": "c1", "content": "C1", "status": "pending", "after": ["a1", "a2"], "children": []},
+        ]),
+        # Partially blocked -> starts immediately!
+        _section("sec_d", "Seat D", "**Files:** `src/d/**`\nDucky: developer\nModel: m1", [
+            {"id": "d1", "content": "D1", "status": "pending", "after": ["a1"], "children": []},
+            {"id": "d2", "content": "D2", "status": "pending", "children": []},
+        ]),
+        # Blocked by ancestor group's `after`
+        {"id": "grp_e", "content": "Group E", "after": ["a2"], "children": [
+            _section("sec_e", "Seat E", "**Files:** `src/e/**`\nDucky: developer\nModel: m1", [
+                {"id": "e1", "content": "E1", "status": "pending", "children": []},
+            ]),
+        ]},
+    )
+    api = Api(tmp_path, plan=plan)
+    out = sb.build_swarm(api=api, from_plan=plan)
+    assert [c[2] for c in api.names("invite")] == ["Seat A", "Seat D"]
+    assert {c[1] for c in api.names("assign")} == {"sec_a", "sec_d"}
+    seats = {s["name"]: s for s in sb.walk_seats(out["tree"])}
+    assert seats["Seat B"]["status"] == "waiting" and seats["Seat C"]["status"] == "waiting" and seats["Seat E"]["status"] == "waiting"
+
+    # Completing a1 wakes ONLY Seat B (Seat C still waits on a2, Seat E still waits on a2).
+    plan["nodes"][0]["children"][0]["status"] = "completed"
+    assert sb.on_plan_saved(plan, {"a1"}, api) == ["Seat B"]
+    assert [c[2] for c in api.names("invite")] == ["Seat A", "Seat D", "Seat B"]
+
+    # Removing a2 from Seat C's after wakes Seat C even with no completed node!
+    plan["nodes"][2]["children"][0]["after"] = []
+    assert sb.on_plan_saved(plan, set(), api) == ["Seat C"]
+
+    # Cancelling a2 wakes Seat E (group ancestor after cleared by cancellation)!
+    plan["nodes"][0]["children"][1]["status"] = "cancelled"
+    assert sb.on_plan_saved(plan, {"a2"}, api) == ["Seat E"]
+    assert sb.on_plan_saved(plan, set(), api) == []  # nothing left waiting
+
+
+def test_adding_unblocked_step_wakes_deferred_seat(tmp_path):
+    plan = _plan(
+        _section("sec_a", "Seat A", "**Files:** `src/a/**`\nDucky: developer\nModel: m1", [
+            {"id": "a1", "content": "A1", "status": "pending", "children": []},
+        ]),
+        _section("sec_b", "Seat B", "**Files:** `src/b/**`\nDucky: developer\nModel: m1", [
+            {"id": "b1", "content": "B1", "status": "pending", "after": ["a1"], "children": []},
+        ]),
+    )
+    api = Api(tmp_path, plan=plan)
+    sb.build_swarm(api=api, from_plan=plan)
+    assert [c[2] for c in api.names("invite")] == ["Seat A"]
+    # Add an unblocked step to sec_b while a1 is still pending -> sec_b becomes startable!
+    plan["nodes"][1]["children"].append({"id": "b2", "content": "B2", "status": "pending", "children": []})
+    assert sb.on_plan_saved(plan, set(), api) == ["Seat B"]
+
+
+def test_blocked_seat_without_project_root_is_assigned_without_pinging():
+    plan = _plan(
+        _section("sec_a", "Seat A", "**Files:** `src/a/**`\nDucky: developer\nModel: m1", [
+            {"id": "a1", "content": "A1", "status": "pending", "children": []},
+        ]),
+        _section("sec_b", "Seat B", "**Files:** `src/b/**`\nDucky: developer\nModel: m1", [
+            {"id": "b1", "content": "B1", "status": "pending", "after": ["a1"], "children": []},
+        ]),
+    )
+    api = Api("", plan=plan)
+    out = sb.build_swarm(api=api, from_plan=plan)
+    seats = {s["name"]: s for s in sb.walk_seats(out["tree"])}
+    assert seats["Seat A"]["status"] == "assigned" and seats["Seat B"]["status"] == "waiting"
+    # Seat B is invited and assigned so the keeper can wake it later, but NOT pinged!
+    assert {c[1] for c in api.names("assign")} == {"sec_a", "sec_b"}
+    assert [c[1] for c in api.names("ping")] == [seats["Seat A"]["conv_id"]]
+
+
+def test_preview_build_persists_resolved_after_and_defers_blocked_seats(tmp_path):
+    class PlanApi(Api):
+        def __init__(self, root):
+            super().__init__(root, plan={"id": "lead", "chat_id": "lead", "nodes": []})
+
+        def plan_add_node(self, chat_id, content, parent_id="", kind="step", body_markdown=""):
+            nid = super().plan_add_node(chat_id, content, parent_id, kind, body_markdown)
+            node = {"id": nid, "content": content, "kind": kind, "status": "pending",
+                    "body_markdown": body_markdown, "children": []}
+            if not parent_id:
+                self.plan["nodes"].append(node)
+            else:
+                for sec in self.plan["nodes"]:
+                    if sec["id"] == parent_id:
+                        sec["children"].append(node)
+            return nid
+
+        def plan_set_after(self, chat_id, node_id, after):
+            self.calls.append(("plan_set_after", node_id, list(after)))
+            for n in sb._flatten_plan(self.plan["nodes"]):
+                if n["id"] == node_id:
+                    n["after"] = list(after)
+
+    preview = {
+        "goal": "Plugin",
+        "tree": [
+            {"name": "Setup lead", "job": "Setup", "kind": "developer", "profile": "developer", "model": "m1",
+             "paths": ["src/setup/**"],
+             "sub_plan": {"title": "Setup", "done": 0, "total": 1, "after": ["Integrator#1"],
+                          "steps": [{"content": "Build setup", "body_markdown": ""}]}},
+            {"name": "Integrator", "job": "Integrator", "kind": "developer", "profile": "developer", "model": "m1",
+             "paths": ["plugin.json"],
+             "sub_plan": {"title": "Interfaces", "done": 0, "total": 2,
+                          "steps": [
+                              {"content": "Interfaces: pin shared names", "body_markdown": ""},
+                              {"content": "Wire seats", "body_markdown": "", "after": ["Setup lead#1"]},
+                          ]}},
+        ],
+        "jobs": {
+            "Setup lead": {"purpose": "p", "task": "t", "paths": ["src/setup/**"]},
+            "Integrator": {"purpose": "p", "task": "t", "paths": ["plugin.json"]},
+        },
+    }
+    api = PlanApi(tmp_path)
+    out = sb.build_swarm(preview=preview, api=api)
+    setup_sec = api.plan["nodes"][0]
+    integ_sec = api.plan["nodes"][1]
+    setup_s1 = setup_sec["children"][0]
+    integ_s1, integ_s2 = integ_sec["children"]
+    # Preview refs resolved to real created node IDs!
+    assert setup_sec.get("after") == [integ_s1["id"]]
+    assert integ_s2.get("after") == [setup_s1["id"]]
+    # Only Integrator starts now (step 1 is unblocked); Setup lead waits on Integrator#1!
+    assert [c[2] for c in api.names("invite")] == ["Interfaces"]
+    seats = {s["name"]: s for s in sb.walk_seats(out["tree"])}
+    assert seats["Integrator"]["status"] == "assigned" and seats["Setup lead"]["status"] == "waiting"
+    # Completing Integrator#1 wakes Setup lead!
+    integ_s1["status"] = "completed"
+    assert sb.on_plan_saved(api.plan, {integ_s1["id"]}, api) == ["Setup lead"]
+
+
+def test_launch_plan_excludes_already_waiting_sections_and_supports_existing_chat_wakeup(tmp_path):
+    plan = _plan(
+        _planned("a", "A", "a/**", planned="developer"),
+        {"id": "b", "content": "B", "kind": "subplan", "planned_assignee": "chat-x",
+         "body_markdown": "**Files:** `b/**`",
+         "children": [{"id": "b1", "content": "step b", "status": "pending", "after": ["sta"], "children": []}]},
+    )
+    api = Api(tmp_path, plan=plan)
+    first = sb.launch_plan("lead", api)
+    assert first["seated"] == ["A"] and first["waiting"] == ["sta"]
+    recs = api.read_records()
+    assert len(recs) == 1 and len(recs[0]["waiting"]) == 1
+    # A second launch must NOT duplicate the waiting entry or re-seat anything!
+    before_calls = list(api.calls)
+    second = sb.launch_plan("lead", api)
+    assert second["seated"] == [] and api.calls == before_calls
+    assert len(api.read_records()[0]["waiting"]) == 1
+    # Completing sta wakes B using add_member (existing chat-x), not invite!
+    plan["nodes"][0]["children"][0]["status"] = "completed"
+    assert sb.on_plan_saved(plan, {"sta"}, api) == ["B"]
+    assert ("add_member", first["root_group_id"], "chat-x") in api.calls
+
+
+def test_waiting_group_redefers_still_blocked_child_seats(tmp_path):
+    e1 = _seat_sec("e1", "Engine 1", "eng/a/**")
+    e2 = _section("e2", "Engine 2", "**Files:** `eng/b/**`\nDucky: developer\nModel: m1", [
+        {"id": "e2s1", "content": "Use engine 1", "status": "pending", "after": ["ste1"], "children": []},
+    ])
+    eng = _section("eng", "Engine", "Start after: P0", [e1, e2])
+    plan = _plan(_seat_sec("p", "P0 seat", "p/**"), eng)
+    api = Api(tmp_path, plan=plan)
+    sb.build_swarm(api=api, from_plan=plan)
+    assert [c[2] for c in api.names("invite")] == ["P0 seat"]
+    # When P0 completes, Engine group is created and Engine 1 starts, while Engine 2 is re-deferred!
+    assert sb.on_plan_saved(plan, {"P0"}, api) == ["Engine 1"]
+    assert [c[2] for c in api.names("invite")] == ["P0 seat", "Engine 1"]
+    assert len(api.read_records()[0]["waiting"]) == 1
+    # When ste1 completes, Engine 2 wakes inside Engine group!
+    e1["children"][0]["status"] = "completed"
+    assert sb.on_plan_saved(plan, {"ste1"}, api) == ["Engine 2"]
+    assert [c[2] for c in api.names("invite")] == ["P0 seat", "Engine 1", "Engine 2"]
+    assert api.read_records()[0]["waiting"] == []

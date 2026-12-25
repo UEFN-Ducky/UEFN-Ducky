@@ -176,6 +176,7 @@ def group_seat_profile(
     for_agent: bool = False,
     exclude_conv_id: str = "",
     name: str = "",
+    thinking: str = "",
 ) -> dict[str, Any]:
     """Seat a ducky in a group, reusing its idle chat instead of a new group.
 
@@ -184,6 +185,8 @@ def group_seat_profile(
     running) gets the next name, "Verse Coder 2", in the same group. ``for_agent``: an agent is seating it, so it never lands on a
     pay-per-token API key the person has not opened to agents.
     """
+    import time
+
     from frontend.agent_profiles import get_agent_profile
     from frontend.ui_web.agent_turns.state import is_agent_running, wait_for_idle
     from frontend.ui_web.group_orchestrator import group_members
@@ -200,31 +203,86 @@ def group_seat_profile(
     wanted = (name or "").strip()
     if wanted:
         same = [m for m in same if str(m.get("name") or m.get("ducky_name") or "").strip() == wanted]
+    model_arg = (model or "").strip()
+    thinking_arg = (thinking or "").strip()
     for member in same:
         cid = str(member.get("member_conv_id") or "").strip()
         # The MCP bridge cannot see the caller's panel-process session.
         # Never reuse the requesting chat as its own worker.
-        if not cid or cid == exclude_conv_id or _pa.load_conversation(cid) is None:
+        if not cid or cid == exclude_conv_id:
+            continue
+        conv = _pa.load_conversation(cid)
+        if conv is None:
             continue
         # A finished turn's thread stays alive for a moment after the reply.
         # That is not a parallel branch; wait it out before making a copy.
         if is_agent_running(cid):
             wait_for_idle(cid, 3.0)
         if not is_agent_running(cid):
-            if for_agent:
+            if for_agent and not model_arg:
                 blocked = self._agent_api_key_refusal(cid, _lead_api_provider(group))
                 if blocked:
                     return {"ok": False, "error": blocked}
-            return {
+            updated_member = dict(member)
+            thinking_val = ""
+            if model_arg or thinking_arg:
+                settings = _pa.PanelSettings.load()
+                leader_id = (getattr(group, "leader_conv_id", None) or "").strip()
+                leader = _pa.load_conversation(leader_id) if leader_id else None
+                if model_arg:
+                    from frontend.favorite_models import (
+                        ResolveErr,
+                        chat_api_provider,
+                        like_lead,
+                        refuse_paid_api_for_agent,
+                    )
+
+                    override = "" if model_arg.lower() == "default" else (
+                        like_lead(model_arg, leader, settings) if for_agent else model_arg
+                    )
+                    favorites = None if model_arg.lower() == "default" else [override]
+                    result = _pa.resolve_model_selection(favorites, settings)
+                    if isinstance(result, ResolveErr) and leader is not None:
+                        result = _leader_agent_ok(result, leader) or result
+                    if for_agent:
+                        result = refuse_paid_api_for_agent(result, settings, chat_api_provider(leader))
+                    if isinstance(result, ResolveErr):
+                        return {"ok": False, "error": result.message}
+                    conv.coding_agent = result.coding_agent
+                    conv.model = result.model
+                    if result.provider or result.coding_agent != "ducky":
+                        conv.provider = result.provider or ""
+                    updated_member["model"] = result.selection.qualified if result.model else ""
+                    updated_member["coding_agent"] = result.coding_agent
+                    members = [
+                        {**row, "model": updated_member["model"], "coding_agent": result.coding_agent}
+                        if row.get("member_conv_id") == cid else row
+                        for row in members
+                    ]
+                    self._save_roster(group, members)
+                if thinking_arg:
+                    from backend.agent.thinking_effort import normalize_thinking_effort
+
+                    thinking_val = normalize_thinking_effort(thinking_arg)
+                    conv.thinking_effort = thinking_val
+                    updated_member["thinking"] = thinking_val
+                conv.settings_edited = time.time()
+                _pa.save_conversation(conv)
+                _pa.notify_chats_changed(group.id, group.title, group.folder_id, open_tab=False)
+            out: dict[str, Any] = {
                 "ok": True,
-                "member": member,
+                "member": updated_member,
                 "reused": True,
                 "group_members": members,
                 "leader_conv_id": (getattr(group, "leader_conv_id", None) or "").strip(),
             }
+            if thinking_val:
+                out["thinking"] = thinking_val
+            return out
     copy = wanted or (_copy_name(profile, members) if same else "")
     seated = self.group_invite(
-        group_id, pid, model=model, write_allowed=write_allowed, name=copy, for_agent=for_agent
+        group_id, pid, model=model, write_allowed=write_allowed, name=copy, for_agent=for_agent,
+        **({"thinking": thinking_arg} if thinking_arg else {}),
     )
     if seated.get("ok"):
         seated["reused"] = False
@@ -269,6 +327,7 @@ def group_invite(
     write_allowed: list[str] | None = None,
     name: str = "",
     for_agent: bool = False,
+    thinking: str = "",
 ) -> dict[str, Any]:
     """Spawn an independent member chat from a ducky profile and add it to the group.
 
@@ -311,12 +370,14 @@ def group_invite(
     settings = _pa.PanelSettings.load()
     leader_id = (getattr(group, "leader_conv_id", None) or "").strip()
     leader = _pa.load_conversation(leader_id) if leader_id else None
-    override = (model or "").strip()
-    if for_agent:
+    raw_override = (model or "").strip()
+    is_default = raw_override.lower() == "default"
+    override = "" if is_default else raw_override
+    if for_agent and override:
         from frontend.favorite_models import like_lead
 
         override = like_lead(override, leader, settings)  # a bare name stays with the lead's own agent or key
-    favorites = [override] if override else profile.get("favorite_models")
+    favorites = None if is_default else ([override] if override else profile.get("favorite_models"))
     result = allow_create_without_model(
         _pa.resolve_model_selection(favorites, settings)
     )
@@ -337,6 +398,11 @@ def group_invite(
     folder_id = _group_folder_id(group_id) or (group.folder_id or "").strip()
     if not folder_id:
         return {"ok": False, "error": "Group has no folder"}
+    thinking_val = ""
+    if (thinking or "").strip():
+        from backend.agent.thinking_effort import normalize_thinking_effort
+
+        thinking_val = normalize_thinking_effort(thinking)
     member = _pa.create_conversation(
         settings,
         folder_id,
@@ -354,6 +420,7 @@ def group_invite(
         model=result.model,
         provider=result.provider or None,
         coding_agent=result.coding_agent,
+        **({"thinking_effort": thinking_val} if thinking_val else {}),
     )
     _pa.adopt_group_project(member, group_id)
     row = normalize_member(
@@ -381,15 +448,20 @@ def group_invite(
             return {"ok": False, "error": laned.get("error"), "member": row}
         group = _pa.load_conversation(group_id) or group
         row = next((m for m in group_members(group) if m.get("member_conv_id") == member.id), row)
+    if thinking_val:
+        row["thinking"] = thinking_val
     # Reload sidebar only — do not notify the member id (that auto-opens a tab)
     # and do not re-select the group (that remounts the pane on a stale roster).
     _pa.notify_chats_changed(group.id, group.title, group.folder_id, open_tab=False)
-    return {
+    out = {
         "ok": True,
         "member": row,
         "group_members": group.group_members,
         "leader_conv_id": (getattr(group, "leader_conv_id", None) or "").strip(),
     }
+    if thinking_val:
+        out["thinking"] = thinking_val
+    return out
 
 
 def group_set_leader(self, group_id: str, member_conv_id: str) -> dict[str, Any]:
