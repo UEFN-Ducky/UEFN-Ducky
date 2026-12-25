@@ -47,6 +47,10 @@ ARTIFACTS = {
 }
 
 
+# The jobs of a run that every build's release needs, by the names they show.
+EVERY_BUILD = ("release version", "security gate")
+
+
 def platform_of(job_name: str) -> str | None:
     """The platform a store-publish job builds (None: the version job and later steps)."""
     if job_name.startswith(("linux build", "linux flatpak", "apt + dnf")):
@@ -59,10 +63,10 @@ def platform_of(job_name: str) -> str | None:
 
 
 def platform_results(jobs: list[dict]) -> dict[str, str]:
-    """ok / failed / running for each platform these jobs build. The version job failing
-    fails them all; a skipped job is one this run was not asked to build."""
+    """ok / failed / running for each platform these jobs build. The version job or the security
+    gate failing fails them all; a skipped job is one this run was not asked to build."""
     out: dict[str, str] = {}
-    version_failed = any(j["name"] == "release version" and j.get("conclusion") not in (None, "", "success") for j in jobs)
+    version_failed = any(j["name"] in EVERY_BUILD and j.get("conclusion") not in (None, "", "success") for j in jobs)
     for job in jobs:
         platform = platform_of(job["name"])
         if not platform or job.get("conclusion") == "skipped":
@@ -318,7 +322,9 @@ def one_build(platform: str, tests_run: str = "") -> None:
 def needed_jobs(platform: str, tests_run: str = "") -> tuple[str, ...]:
     """The jobs `platform`'s release waits for, with another run's Intel tests when it takes them."""
     own = RELEASE_JOBS[platform]
-    return ("linux-version", "intel-tests", *(job for job in own if job != "windows-tests")) if tests_run else ("linux-version", *own)
+    if tests_run:
+        own = ("intel-tests", *(job for job in own if job != "windows-tests"))
+    return ("linux-version", "security-gate", *own)
 
 
 def gate(platform: str, needs: dict, tests_run: str = "") -> None:

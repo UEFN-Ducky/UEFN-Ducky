@@ -39,7 +39,7 @@ def test_bumps_skip_with_a_warning_when_their_secret_is_missing():
 
 
 def test_no_other_linux_job_is_skipped_or_soft_failed():
-    for name in ("linux-version", "linux-build", "linux-repo"):
+    for name in ("linux-version", "security-gate", "linux-build", "linux-repo"):
         job = _jobs()[name]
         assert not job.get("continue-on-error"), name
         for step in job["steps"]:
@@ -220,7 +220,7 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
 
     jobs, gb = _jobs(), _builds()
     needs = jobs["publish"]["needs"]
-    assert set(needs) == {"linux-version", "intel-tests"} | {job for own in gb.RELEASE_JOBS.values() for job in own}
+    assert set(needs) == {"linux-version", "security-gate", "intel-tests"} | {job for own in gb.RELEASE_JOBS.values() for job in own}
     after = {"tests-passed", "publish"}
     for build in gb.RELEASE_JOBS:
         for tests_run in (["", "5"] if build.endswith("-arm64") else [""]):
@@ -240,8 +240,23 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
     with pytest.raises(SystemExit, match="tests_run is for an ARM release"):
         gb.one_build("linux-x64", "5")
     # The other modes still build every system and chip.
-    assert _runs(gb.ALL_PLATFORMS, mode="linux-packages") == {"linux-version", "linux-build", "linux-flatpak", "linux-repo", "windows-arm64", "macos-build"}
-    assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "macos-build"}
+    assert _runs(gb.ALL_PLATFORMS, mode="linux-packages") == {"linux-version", "security-gate", "linux-build", "linux-flatpak", "linux-repo", "windows-arm64", "macos-build"}
+    assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "security-gate", "macos-build"}
+    assert _runs(gb.ALL_PLATFORMS, mode="linux-bumps") == set()
+
+
+def test_the_security_gate_runs_beside_the_builds_and_nothing_ships_without_it():
+    jobs, gb = _jobs(), _builds()
+    gate = jobs["security-gate"]
+    assert "needs" not in gate and "python scripts/check_security.py --app-only" in gate["steps"][-1]["run"]
+    assert not gate.get("continue-on-error") and not any(s.get("continue-on-error") for s in gate["steps"])
+    assert {name for name, job in jobs.items() if "security-gate" in job.get("needs", [])} == {"publish", "tests-passed"}
+    for build in gb.RELEASE_JOBS:
+        assert "security-gate" in gb.needed_jobs(build)
+    # The PC's older path (`wait`) reads platforms: a failed gate fails each of them, as it did as a step.
+    shown = [{"name": gate["name"], "status": "completed", "conclusion": "failure"},
+             {"name": "linux build (x86_64)", "status": "completed", "conclusion": "success"}]
+    assert gb.platform_results(shown) == {"linux": "failed"}
 
 
 def test_a_dropped_test_never_says_all_tests_passed():
