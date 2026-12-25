@@ -35,6 +35,7 @@ _SUBAGENT_HANDOFF_PROMPT = (
 from backend.util.json_util import tool_json
 from backend.tools.panel import team_waits
 from backend.tools.panel.archive_tree import archive_tree
+from backend.tools.panel.ducky_panel_refusals import LEAD_NEEDS_PLAN, LEAD_USES_PLAN, WORK_ALONE
 from backend.bridge.status import ListenerStatusState, fetch_listener_status
 from backend.server import mcp
 from backend.tools.panel.spawn_nesting import (  # noqa: F401  (test_groups reads _resolve_group_hub_id here)
@@ -1456,22 +1457,6 @@ def _acknowledge_chat_message(receiver: str) -> None:
             pass  # The message was accepted; a lost acknowledgement leaves its report pending.
 
 
-WORK_ALONE = (
-    "Not sent: on a team plan you work your sub plan alone, like a sub-agent, and send no "
-    "messages. Tick your points with ducky_plan_update_node; ticking the last one tells your "
-    "lead. If you need something only another agent or the person can give, end your turn "
-    "with one line: BLOCKED: <what you need>."
-)
-
-
-LEAD_USES_PLAN = (
-    "Not sent: your members get their work from the plan, not from messages. Add or change their "
-    "points (ducky_plan_add_node / ducky_plan_update_node); Ducky hands the change to the member "
-    "when its current turn ends. If it must change course now, send it with ducky_agent_send(urgent=true): it reads "
-    "that at its next step. To stop one, use ducky_agent_stop. Then end your turn and wait."
-)
-
-
 def _works_alone(me: str, target: str, root: str | None) -> bool:
     """A team member on its lead's plan sends nothing new: no reports, receipts, status rounds or
     peer chat (one team sent 501 messages and wrote 126 files). Anyone may answer a question
@@ -1498,13 +1483,6 @@ def _lead_uses_plan(me: str, target: str, root: str | None) -> bool:
         return team is not None and str(team.get("chat_id") or "") == me and load_plan(me, root) is not None
     except Exception:
         return False
-
-
-LEAD_NEEDS_PLAN = (
-    "Not sent: your team works from your plan and you have none yet. Write it first with "
-    "ducky_create_plan, one sub plan per member assigned to its chat id (seat members with "
-    "ducky_group_invite): assigning a sub plan starts its member."
-)
 
 
 def _lead_without_plan(me: str, target: str, root: str | None) -> bool:

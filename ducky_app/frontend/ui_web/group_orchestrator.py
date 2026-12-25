@@ -695,8 +695,7 @@ def _turn_origin(plain: str) -> tuple[str, str]:
                  if ln.startswith("[ducky:agent-notice]")]
         return "Team notice", " ".join(lines[:1])
     if plain.startswith("[ducky:agent-message]"):
-        sender = "Another ducky"
-        kind = "Message from"
+        sender, kind = "Another ducky", "Message from"
         body: list[str] = []
         for line in plain.splitlines():
             match = _SENDER_LINE.match(line.strip())
@@ -711,9 +710,8 @@ def _turn_origin(plain: str) -> tuple[str, str]:
                 elif "This answers your request" in line and kind != "Assignment from":
                     kind = "Answer from"
                 continue
-            if _FENCE_LINE.match(line.strip()):
-                continue
-            body.append(line)
+            if not _FENCE_LINE.match(line.strip()):
+                body.append(line)
         return f"{kind} {sender}", "\n".join(body).strip()
     return "The user asked me privately", plain
 
