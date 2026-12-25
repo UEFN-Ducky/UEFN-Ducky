@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useEffect, useState } from "react";
 import type { ChatTab, EditorGroup, EditorTab, FolderItem, SandboxReply, SandboxRoute, SandboxRow } from "../types/panel";
 import { duckyProfileIdFromTab } from "../types/panel";
 import { FileEditorPane } from "./FileEditorPane";
 import { ChatPane } from "./ChatPane";
+import { EditorTabHosts, EditorTabSlot, useEditorTabHosts } from "./EditorTabHosts";
 import { ProviderUsageReport } from "./usage/ProviderUsageReport";
 import { PluginWebviewPane } from "../plugin-ui";
-import { backgroundMountVersion, subscribeBackgroundMounts, wantsBackgroundMount } from "../plugin-ui/openPluginUiTab";
 import { DucktactoeChatShell } from "../plugin-ui/DucktactoeChatShell";
 import { isDucktactoeChat } from "../plugin-ui/ducktactoeBoardChat";
 import { VerseTranslatedPane } from "./VerseTranslatedPane";
@@ -93,15 +93,8 @@ function SandboxTabPane() {
   );
 }
 
-/** Tabs kept mounted (hidden) once visited: a chat keeps its history and scroll, a
- * plugin panel keeps running instead of restarting on every tab switch. */
-const keepsAlive = (tab: EditorTab) => tab.kind === "chat" || tab.kind === "plugin";
-
-export interface EditorTabAreaProps {
-  group: EditorGroup;
-  /** The group's open tabs, in order. */
-  tabs: EditorTab[];
-  activeTab: EditorTab | undefined;
+/** What every tab gets from the window, whichever group it is in. */
+export interface EditorTabContentProps {
   variant: "default" | "focus";
   allChats: ChatTab[];
   folders: FolderItem[];
@@ -114,11 +107,11 @@ export interface EditorTabAreaProps {
   onCloseTab: (tabId: string) => void;
 }
 
-/** What a group's tabs show, below its row of tabs. */
-export function EditorTabArea({
-  group,
-  tabs,
-  activeTab: groupActiveTab,
+/** What one tab shows. `visible`: it is the active tab of its group. A move to another group
+ * changes none of this, so a tab that only moves isn't drawn again. */
+export const EditorTabContent = memo(function EditorTabContent({
+  tab: activeTab,
+  visible,
   variant,
   allChats,
   folders,
@@ -129,182 +122,190 @@ export function EditorTabArea({
   onOpenPlan,
   onDismissChatAlert,
   onCloseTab,
-}: EditorTabAreaProps) {
+}: EditorTabContentProps & { tab: EditorTab; visible: boolean }) {
   const { enabled: terminalsEnabled } = useTerminalsSettings();
-
-  // Keep only visited, still-open chats and plugin panels alive. Restored tabs load
-  // on first use, and closing a tab (or moving it to another window) releases its
-  // pane, observers, rendered history, or plugin iframe.
-  // A plugin tab an agent opened in the background is loaded hidden too, so its panel runs.
-  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<string>>(() => new Set());
-  const mountVersion = useSyncExternalStore(subscribeBackgroundMounts, backgroundMountVersion);
-  useEffect(() => {
-    setVisitedTabs((previous) => {
-      const next = new Set(tabs
-        .filter((tab) => keepsAlive(tab) && (tab.id === group.activeTabId || previous.has(tab.id) || wantsBackgroundMount(tab.id)))
-        .map((tab) => tab.id));
-      return next.size === previous.size && [...next].every((id) => previous.has(id)) ? previous : next;
-    });
-  }, [tabs, group.activeTabId, mountVersion]);
-
-  const renderContent = (activeTab: EditorTab | undefined, visible = true) => {
-    if (!activeTab) {
-      return <div className="editor-group-empty">Drop a tab here</div>;
-    }
-    if (activeTab.kind === "file" && activeTab.path) {
-      return <FileEditorPane relativePath={activeTab.path} variant={variant} />;
-    }
-    if (activeTab.kind === "chat" && activeTab.chatId) {
-      const found = allChats.find((c) => c.id === activeTab.chatId);
-      // The row itself when nothing is added, so the memoized pane sees the same chat.
-      const chat: ChatTab = found
-        ? (found.isGroup || !activeTab.isGroup ? found : { ...found, isGroup: true })
-        : {
-            id: activeTab.chatId,
-            name: activeTab.name,
-            duckyStyle: activeTab.duckyStyle,
-            isGroup: Boolean(activeTab.isGroup),
-          };
-      if (isDucktactoeChat(chat)) {
-        return (
-          <DucktactoeChatShell
-            key={chat.id}
-            chat={chat}
-            visible={visible}
-            allChats={allChats}
-            folders={folders}
-            contextFilePath={contextFilePath}
-            runningChatIds={runningChatIds}
-            variant={variant}
-            onOpenChat={onOpenChat}
-            onOpenFile={onOpenFile}
-            onOpenPlan={onOpenPlan}
-            onDismissChatAlert={onDismissChatAlert}
-          />
-        );
-      }
+  if (activeTab.kind === "file" && activeTab.path) {
+    return <FileEditorPane relativePath={activeTab.path} variant={variant} />;
+  }
+  if (activeTab.kind === "chat" && activeTab.chatId) {
+    const found = allChats.find((c) => c.id === activeTab.chatId);
+    // The row itself when nothing is added, so the memoized pane sees the same chat.
+    const chat: ChatTab = found
+      ? (found.isGroup || !activeTab.isGroup ? found : { ...found, isGroup: true })
+      : {
+          id: activeTab.chatId,
+          name: activeTab.name,
+          duckyStyle: activeTab.duckyStyle,
+          isGroup: Boolean(activeTab.isGroup),
+        };
+    if (isDucktactoeChat(chat)) {
       return (
-        <ChatPane
+        <DucktactoeChatShell
           key={chat.id}
           chat={chat}
           visible={visible}
-          variant={variant}
           allChats={allChats}
           folders={folders}
           contextFilePath={contextFilePath}
+          runningChatIds={runningChatIds}
+          variant={variant}
           onOpenChat={onOpenChat}
           onOpenFile={onOpenFile}
           onOpenPlan={onOpenPlan}
-          isAgentRunning={runningChatIds.has(chat.id)}
-          onEngage={onDismissChatAlert ? () => onDismissChatAlert(chat.id) : undefined}
+          onDismissChatAlert={onDismissChatAlert}
         />
       );
     }
-    if (activeTab.kind === "plan" && activeTab.chatId) {
-      const chat =
-        allChats.find((c) => c.id === activeTab.chatId) ??
-        ({ id: activeTab.chatId, name: activeTab.name } as ChatTab);
-      return (
-        <Suspense fallback={<div className="plan-pane" />}>
-          <PlanPane
-            chatId={chat.id}
-            chatName={activeTab.name || chat.name}
-            projectRoot={activeTab.projectRoot}
-            onOpenChat={onOpenChat}
-          />
-        </Suspense>
-      );
-    }
-    if (activeTab.kind === "usage" && activeTab.path) {
-      const label = activeTab.name.replace(/\s+usage$/i, "") || activeTab.path;
-      return (
-        <div className="provider-usage-tab-pane">
-          <ProviderUsageReport providerId={activeTab.path} label={label} days={7} />
-        </div>
-      );
-    }
-    if (activeTab.kind === "terminal" && activeTab.terminalSessionId && activeTab.terminalWsUrl) {
-      if (!terminalsEnabled) return null;
-      return (
-        <Suspense fallback={null}>
-          <TerminalPane
-            sessionId={activeTab.terminalSessionId}
-            wsUrl={activeTab.terminalWsUrl}
-            visible
-            variant={variant}
-          />
-        </Suspense>
-      );
-    }
-    if (activeTab.kind === "settings") {
-      return (
-        <Suspense fallback={null}>
-          <SettingsView />
-        </Suspense>
-      );
-    }
-    if (activeTab.kind === "changes") {
-      return (
-        <Suspense fallback={<p className="changes-empty">Loading ledger…</p>}>
-          <ChangesView allChats={allChats} onOpenFile={onOpenFile} onOpenChat={onOpenChat} />
-        </Suspense>
-      );
-    }
-    if (activeTab.kind === "workflows") {
-      return (
-        <Suspense fallback={<p className="aw-empty-hint">Loading workflows…</p>}>
-          <AutomationsView />
-        </Suspense>
-      );
-    }
-    if (activeTab.kind === SANDBOX_TAB_KIND) {
-      return <SandboxTabPane />;
-    }
-    if (activeTab.kind === "plugin") {
-      return (
-        <PluginWebviewPane
-          key={activeTab.id}
-          tabId={activeTab.id}
-          visible={visible}
-          chatOverlay={{
-            allChats,
-            runningChatIds,
-            onOpenChat,
-            onOpenFile,
-            onOpenPlan,
-            onDismissChatAlert,
-          }}
+    return (
+      <ChatPane
+        key={chat.id}
+        chat={chat}
+        visible={visible}
+        variant={variant}
+        allChats={allChats}
+        folders={folders}
+        contextFilePath={contextFilePath}
+        onOpenChat={onOpenChat}
+        onOpenFile={onOpenFile}
+        onOpenPlan={onOpenPlan}
+        isAgentRunning={runningChatIds.has(chat.id)}
+        onEngage={onDismissChatAlert ? () => onDismissChatAlert(chat.id) : undefined}
+      />
+    );
+  }
+  if (activeTab.kind === "plan" && activeTab.chatId) {
+    const chat =
+      allChats.find((c) => c.id === activeTab.chatId) ??
+      ({ id: activeTab.chatId, name: activeTab.name } as ChatTab);
+    return (
+      <Suspense fallback={<div className="plan-pane" />}>
+        <PlanPane
+          chatId={chat.id}
+          chatName={activeTab.name || chat.name}
+          projectRoot={activeTab.projectRoot}
+          onOpenChat={onOpenChat}
         />
-      );
-    }
-    if (activeTab.kind === "verse-translated" && activeTab.path) {
-      return <VerseTranslatedPane relativePath={activeTab.path} />;
-    }
-    if (activeTab.kind === "ducky-profile") {
-      const profileId = activeTab.path || duckyProfileIdFromTab(activeTab.id);
-      if (!profileId) return null;
-      return (
-        <DuckyProfileTabPane
-          profileId={profileId}
-          onCloseTab={() => onCloseTab(activeTab.id)}
+      </Suspense>
+    );
+  }
+  if (activeTab.kind === "usage" && activeTab.path) {
+    const label = activeTab.name.replace(/\s+usage$/i, "") || activeTab.path;
+    return (
+      <div className="provider-usage-tab-pane">
+        <ProviderUsageReport providerId={activeTab.path} label={label} days={7} />
+      </div>
+    );
+  }
+  if (activeTab.kind === "terminal" && activeTab.terminalSessionId && activeTab.terminalWsUrl) {
+    if (!terminalsEnabled) return null;
+    return (
+      <Suspense fallback={null}>
+        <TerminalPane
+          sessionId={activeTab.terminalSessionId}
+          wsUrl={activeTab.terminalWsUrl}
+          visible
+          variant={variant}
         />
-      );
-    }
-    return null;
-  };
+      </Suspense>
+    );
+  }
+  if (activeTab.kind === "settings") {
+    return (
+      <Suspense fallback={null}>
+        <SettingsView />
+      </Suspense>
+    );
+  }
+  if (activeTab.kind === "changes") {
+    return (
+      <Suspense fallback={<p className="changes-empty">Loading ledger…</p>}>
+        <ChangesView allChats={allChats} onOpenFile={onOpenFile} onOpenChat={onOpenChat} />
+      </Suspense>
+    );
+  }
+  if (activeTab.kind === "workflows") {
+    return (
+      <Suspense fallback={<p className="aw-empty-hint">Loading workflows…</p>}>
+        <AutomationsView />
+      </Suspense>
+    );
+  }
+  if (activeTab.kind === SANDBOX_TAB_KIND) {
+    return <SandboxTabPane />;
+  }
+  if (activeTab.kind === "plugin") {
+    return (
+      <PluginWebviewPane
+        key={activeTab.id}
+        tabId={activeTab.id}
+        visible={visible}
+        chatOverlay={{
+          allChats,
+          runningChatIds,
+          onOpenChat,
+          onOpenFile,
+          onOpenPlan,
+          onDismissChatAlert,
+        }}
+      />
+    );
+  }
+  if (activeTab.kind === "verse-translated" && activeTab.path) {
+    return <VerseTranslatedPane relativePath={activeTab.path} />;
+  }
+  if (activeTab.kind === "ducky-profile") {
+    const profileId = activeTab.path || duckyProfileIdFromTab(activeTab.id);
+    if (!profileId) return null;
+    return (
+      <DuckyProfileTabPane
+        profileId={profileId}
+        onCloseTab={() => onCloseTab(activeTab.id)}
+      />
+    );
+  }
+  return null;
+});
 
+export interface EditorTabAreaProps extends EditorTabContentProps {
+  group: EditorGroup;
+  /** The group's open tabs, in order. */
+  tabs: EditorTab[];
+  activeTab: EditorTab | undefined;
+}
+
+function EditorTabSlots({ group, tabs, activeTab }: Pick<EditorTabAreaProps, "group" | "tabs" | "activeTab">) {
+  const keys = useEditorTabHosts()!.keys;
+  // By key, not in the tabs' order: only one is seen at a time, and a slot that React moves on
+  // a reorder would load the page in it again.
+  const slots = (activeTab && !tabs.includes(activeTab) ? [...tabs, activeTab] : tabs)
+    .flatMap((tab) => {
+      const hostKey = keys.get(tab.id);
+      return hostKey ? [{ tab, hostKey }] : [];
+    })
+    .sort((a, b) => (a.hostKey < b.hostKey ? -1 : 1));
   return (
     <>
-      {tabs.filter((tab) => keepsAlive(tab) && (tab.id === group.activeTabId || visitedTabs.has(tab.id))).map((tab) => (
-        <div
-          className={tab.kind === "chat" ? "editor-chat-tab" : "editor-plugin-tab"}
-          key={tab.id}
-          hidden={tab.id !== group.activeTabId}
-        >
-          {renderContent(tab, tab.id === group.activeTabId)}
-        </div>
+      {slots.map(({ tab, hostKey }) => (
+        <EditorTabSlot key={hostKey} hostKey={hostKey} tab={tab} groupId={group.id} active={tab.id === group.activeTabId} />
       ))}
-      {!groupActiveTab || !keepsAlive(groupActiveTab) ? renderContent(groupActiveTab) : null}
+      {activeTab ? null : <div className="editor-group-empty">Drop a tab here</div>}
     </>
+  );
+}
+
+/** What a group's tabs show, below its row of tabs: a slot for each tab that is drawn. The
+ * tabs themselves are drawn by the `EditorTabHosts` around all groups, or by one of its own
+ * when the group stands alone. */
+export function EditorTabArea({ group, tabs, activeTab, ...content }: EditorTabAreaProps) {
+  const slots = <EditorTabSlots group={group} tabs={tabs} activeTab={activeTab} />;
+  if (useEditorTabHosts()) return slots;
+  return (
+    <EditorTabHosts
+      groups={[group]}
+      tabs={tabs}
+      renderTab={(tab, visible) => <EditorTabContent {...content} tab={tab} visible={visible} />}
+    >
+      {slots}
+    </EditorTabHosts>
   );
 }
