@@ -66,9 +66,10 @@ const FREE_UEFN_NOTE: &str = "Moved UEFN's idle memory out of RAM (Windows Empty
 const TOOL_SLOW_S: f64 = 30.0;
 const OUTPUT_FRESH_S: f64 = 60.0;
 const AGENT_ORDER: [&str; 5] = ["needs_answer", "needs_approval", "running_command", "silent", "working"];
-/// `close_idle_terminals` closes every agent terminal that is done: "now" is pushed past
-/// the quiet time.
-const ALL_QUIET_S: f64 = 24.0 * 3600.0;
+/// `close_idle_terminals` closes every agent terminal that is done: "now" is pushed past the
+/// quiet time of an empty one, never past what a running command gets (a day until Dec 25 2026:
+/// it ended every background command whose chat had finished its turn).
+const ALL_QUIET_S: f64 = crate::terminals::manager::AGENT_EMPTY_CLOSE_S;
 /// A perf report longer than this is cut to an excerpt (`_perf`).
 const PERF_MAX: usize = 6000;
 /// % of a core over the sample: a worker this busy is in a call.
@@ -1293,6 +1294,16 @@ mod tests {
         let source = include_str!("health.rs");
         let walk = &source[source.find("async fn folders(").expect("the walk")..];
         assert!(walk[..walk.find("\n}\n").expect("its end")].contains("walk_storage(&base, sandbox_vm_row)"));
+    }
+
+    #[test]
+    fn closing_the_idle_terminals_leaves_a_running_command_alone() {
+        // A finished chat's terminal that was quiet for five minutes when the clean-up came.
+        let quiet = 300.0 + ALL_QUIET_S;
+        let closes = |quiet, busy, background, children| crate::terminals::manager::should_close_idle(false, false, true, quiet, busy, Some(background), children);
+        assert!(closes(ALL_QUIET_S, false, false, false), "nothing runs in it");
+        assert!(!closes(quiet, false, true, true), "a background command");
+        assert!(!closes(quiet, true, false, true), "a command it waits for");
     }
 
     fn args(words: &[&str]) -> Vec<String> {

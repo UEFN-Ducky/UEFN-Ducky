@@ -313,7 +313,7 @@ const DONE_IDLE_CLOSE_S: f64 = 10.0;
 const AGENT_IDLE_CLOSE_S: f64 = 60.0;
 /// A running chat's terminal with nothing running in it closes after this much quiet (600 s
 /// until Dec 24 2026: a working team left dozens of empty shells open).
-const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
+pub(crate) const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
 /// Quiet this long, even a hung-child terminal closes.
 const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
