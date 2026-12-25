@@ -319,7 +319,23 @@ jobs:
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      # cryptography's wheel, kept from the last green build: vcpkg's OpenSSL and the wheel took 7
+      # of this job's 35 minutes. A new pin or runner image (its vcpkg brings OpenSSL's fixes,
+      # about weekly) builds it again.
+      - name: Which cryptography wheel
+        id: wheel
+        shell: bash
+        run: |
+          pin="$(grep -E '^cryptography==' requirements.txt | tr -d '\r')"
+          [ -n "$pin" ] && [ -n "$ImageVersion" ] || { echo "no cryptography pin or runner image version"; exit 1; }
+          echo "key=win-arm64-py3.13.17-${pin/==/-}-image-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: kept_wheel
+        with:
+          path: wheels
+          key: ${{ steps.wheel.outputs.key }}
       - name: OpenSSL for cryptography (vcpkg, static)
+        if: steps.kept_wheel.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:arm64-windows-static-md
@@ -331,7 +347,7 @@ jobs:
           python -m venv .venv
           .venv/Scripts/python -m pip install --upgrade pip
           crypto="$(grep -E '^cryptography==' requirements.txt)"
-          .venv/Scripts/python -m pip wheel --no-binary cryptography --no-deps -w wheels "$crypto"
+          ls wheels/cryptography-*.whl 2>/dev/null || .venv/Scripts/python -m pip wheel --no-binary cryptography --no-deps -w wheels "$crypto"
           .venv/Scripts/python -m pip install --find-links wheels -r requirements.txt pyinstaller
           (cd ducky_app/frontend/ui_web/web && npm ci --no-audit --no-fund)
       # Same as linux-build: build_exes.py bumps patch, so it starts one below the release.
