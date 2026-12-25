@@ -123,14 +123,6 @@ jobs:
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $v"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "Release version: $v"
-      # The publish step's security gate, run first: a new advisory or flagged string fails in a
-      # minute here, not after two hours of builds. publish_app still runs it again before upload.
-      - name: security gate (gitleaks, pip-audit, npm audit)
-        run: |
-          set -euo pipefail
-          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin gitleaks
-          python scripts/check_security.py --app-only
 
   linux-build:
     name: linux build (${{ matrix.arch }})
@@ -601,7 +593,7 @@ jobs:
   # GitHub found no machine for makes its workflow "cancelled", which failure() doesn't count.
   tests-passed:
     name: all tests passed
-    needs: [linux-version, windows-tests, linux-tests, walls-macos, walls-windows]
+    needs: [linux-version, security-gate, windows-tests, linux-tests, walls-macos, walls-windows]
     if: ${{ inputs.mode == 'release' && !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -887,12 +879,32 @@ jobs:
           innoextract-bin/innoextract.exe --version
           .venv/Scripts/python -u release/verify_installer_panel.py --extractor innoextract-bin/innoextract.exe --version "$VERSION"
 
+  # The publish step's security gate, from the run's first minute: a new advisory or flagged
+  # string fails the release in minutes, not after two hours of builds. Beside the builds, so
+  # none of them waits for it; publish does.
+  security-gate:
+    name: security gate
+    if: inputs.mode != 'linux-bumps'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.17"
+      - name: security gate (gitleaks, pip-audit, npm audit)
+        run: |
+          set -euo pipefail
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+          python scripts/check_security.py --app-only
+
   # Uploads what the other jobs built: nothing is tested, built or signed here, and no other
   # job holds the Store API key. It does not commit: main takes pushes only from an admin, so
   # the app's release workflow commits the version on the PC after this.
   publish:
     name: publish to the Store
-    needs: [linux-version, linux-build, linux-flatpak, windows-arm64, macos-build, windows-tests, linux-tests, walls-macos, walls-windows, intel-tests, windows-build, windows-installer-check]
+    needs: [linux-version, security-gate, linux-build, linux-flatpak, windows-arm64, macos-build, windows-tests, linux-tests, walls-macos, walls-windows, intel-tests, windows-build, windows-installer-check]
     # The other releases' jobs are skipped, which alone would skip this one too; the first step
     # then checks that every job of this release ran and passed.
     if: ${{ inputs.mode == 'release' && !failure() && !cancelled() }}
