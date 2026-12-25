@@ -263,31 +263,33 @@ jobs:
           # (warm from the shared cache, about 50 min cold) and sets its own VM up (15 to 18 min)
           # before its cases. Each filter is in exactly one job, as it was in the single vm-x64 row.
           # Order matters: the account runs 5 Mac jobs at once and the matrix starts in this order,
-          # so the longest rows take the first slots (the idle soak must never queue).
+          # so it is longest first by the green medians of December 2026 (projects and data-b 160
+          # minutes, data-c 117, data-a 109, files 98, guests 90, soak-cycles 88, soak-idle 70,
+          # images 62). With a long row started last, the other slots stood empty while it ran.
           VM = [
-              # Idle for a 30-minute window (DUCKY_SOAK_MINUTES=30, set in Test sets; the full 120 is
-              # not run each round). Its evidence says partial: true. 180 minutes: a cold build (50 on
-              # a quick runner, 90 on a slow one), VM set-up (15 to 18), the window and its warm-up.
-              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 180),
-              # k8s: the real cluster in the Mac's cluster VM (ducky-k8s, 4 GB and 2 cores), the same
-              # cases as Windows' cluster-x64, in a row of its own: inside vm-x64-guests it ran after
-              # the guest sets with the sandbox VM still up, and the runner stopped answering.
-              ("vm-x64-cluster", "k8s", "", False, 180),
-              # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-              ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 300),
-              ("vm-x64-files", "images stacks kube", "", False, 300),
+              ("vm-x64-projects", "", "project_", False, 300),
               # The 18 live data cases, one at a time (see Test sets), over three rows: in one row
               # they ran past 300 minutes (run 50707081723). Each filter is a name prefix, and the
               # workflow's test checks that every live data case starts with exactly one of them.
               # 350 minutes: on a slow runner the build alone took 90 and two rows ended at 180
               # with every case so far passing (run 51093156316); another took 233 with its cases cut
               # short by their own limits (run 51404556368), which are longer on a Mac since.
-              ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 350),
               ("vm-x64-data-b", "", "data::live::data_co data::live::data_e data::live::data_f data::live::data_i data::live::data_o", False, 350),
               ("vm-x64-data-c", "", "data::live::data_p data::live::data_s data::live::data_u", False, 350),
-              ("vm-x64-images", "", "images_", False, 300),
-              ("vm-x64-projects", "", "project_", False, 300),
+              ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 350),
+              ("vm-x64-files", "images stacks kube", "", False, 300),
+              # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
+              ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 300),
               ("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 300),
+              # Idle for a 30-minute window (DUCKY_SOAK_MINUTES=30, set in Test sets; the full 120 is
+              # not run each round). Its evidence says partial: true. 180 minutes: a cold build (50 on
+              # a quick runner, 90 on a slow one), VM set-up (15 to 18), the window and its warm-up.
+              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 180),
+              ("vm-x64-images", "", "images_", False, 300),
+              # k8s: the real cluster in the Mac's cluster VM (ducky-k8s, 4 GB and 2 cores), the same
+              # cases as Windows' cluster-x64, in a row of its own: inside vm-x64-guests it ran after
+              # the guest sets with the sandbox VM still up, and the runner stopped answering.
+              ("vm-x64-cluster", "k8s", "", False, 180),
           ]
           ALL = [{"id": i, "group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm",
                   "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,

@@ -82,15 +82,26 @@ env:
   RUST_TOOLCHAIN: stable
 
 jobs:
+  # The two Python suites, each on its own runner. The panel's vitest runs once (linux-web): it is
+  # Node and jsdom only, the same on every Ubuntu.
   linux-tests:
-    name: linux-tests (${{ matrix.runner }})
+    name: linux-tests (${{ matrix.part }}, ${{ matrix.runner }})
     if: ${{ inputs.arch != 'arm64' }}
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-22.04, ubuntu-24.04]
+        part: [app, parity]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      # The backend the tests start is a quick build: no link-time optimization (as in the Windows
+      # release tests, publish_app.backend_test_env) and opt-level 1. Built as shipped it took 20
+      # minutes, more than either suite; linux-build builds and starts the shipped one.
+      # For the whole job, so rust-cache keys on it.
+      CARGO_PROFILE_BACKEND_LTO: "off"
+      CARGO_PROFILE_BACKEND_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_BACKEND_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -142,6 +153,7 @@ jobs:
           echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
 
       - name: pytest
+        if: matrix.part == 'app'
         run: xvfb-run -a python -m pytest ducky_app -q -rfEs -n auto -p no:cacheprovider --ignore=ducky_app/tests/parity
 
       # The parity suite compares a sandbox on native walls. Ubuntu 24.04 refuses user namespaces
@@ -149,7 +161,7 @@ jobs:
       # walls (a VM sandbox: other answers, a box to start), which Python has no counterpart for.
       # So the product's own rules and starter go in, as in the walls jobs. Nothing runs unwalled.
       - name: Native walls for the parity suite
-        if: ${{ !cancelled() }}
+        if: matrix.part == 'parity'
         env:
           RULES: build/linux/apparmor
         run: |
@@ -172,7 +184,7 @@ jobs:
       # test_routes.py talks to the Rust UI port through this example; pinned so a stale build
       # is never picked, and a failed build stops here instead of turning into 20 skips.
       - name: Build ui_port for the parity suite
-        if: ${{ !cancelled() }}
+        if: matrix.part == 'parity'
         env:
           EXE: ${{ github.workspace }}/native_launcher/target/debug/examples/ui_port
         run: |
@@ -183,14 +195,32 @@ jobs:
       # The parity suite runs Python and Rust side by side in one process: on its own, so no
       # cache another test left in that process (prompts, lanes, link keys) changes Python's side.
       - name: pytest parity
-        if: ${{ !cancelled() }}
+        if: matrix.part == 'parity'
         env:
           DUCKY_PARITY_REQUIRED: "1" # a "backend not built" skip fails here
         run: xvfb-run -a python -m pytest ducky_app/tests/parity -q -rfEs -n auto -p no:cacheprovider
 
+  # The panel's own tests: Node and jsdom only, the same on every Ubuntu.
+  linux-web:
+    name: linux-web (vitest)
+    if: ${{ inputs.arch != 'arm64' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.17"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ducky_app/frontend/ui_web/web/package-lock.json
+      - name: Install
+        run: npm ci --prefix ducky_app/frontend/ui_web/web
+
       # CI has no UEFN: the Verse editor's grammar imports get empty stand-ins (as in windows-tests).
       - name: Verse language stand-ins
-        if: ${{ !cancelled() }}
         shell: python
         run: |
           import json
@@ -209,7 +239,6 @@ jobs:
                   (lang / name).write_text(json.dumps(doc), encoding="utf-8")
 
       - name: vitest
-        if: ${{ !cancelled() }}
         working-directory: ducky_app/frontend/ui_web/web
         run: npm test
 

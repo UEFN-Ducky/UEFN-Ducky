@@ -120,16 +120,22 @@ env:
   # level missing, "Windows ProcessContainer is unavailable: PSEC is not enabled", so it can only
   # refuse there (refusal-x64, required, proves that). x64 native walls are proven on a Windows
   # 11 PC outside CI. native-arm64 becomes required once it passes on windows-11-arm.
+  # The x64 VM sets are in two rows each (guests and stacks, data and the other fixtures, the idle
+  # soak and the rest): in one row each they took about an hour, longer than any build. The
+  # preflight checks that no set is lost between them.
   WALLS_MATRIX: >-
     [
     {"case": "native-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
     {"case": "refusal-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": true, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
     {"case": "native-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
     {"case": "refusal-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
-    {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
+    {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm caps::container_ caps::budget_"},
+    {"case": "vm-fallback-stacks-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "images stacks kube"},
     {"case": "vm-fallback-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
-    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ data_ images_"},
-    {"case": "soak-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "soak_"},
+    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ images_"},
+    {"case": "fixtures-data-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "data_"},
+    {"case": "soak-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "soak_ --skip soak_live_idle_window_stays_flat"},
+    {"case": "soak-idle-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "soak_live_idle_window_stays_flat"},
     {"case": "cluster-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "walls_live", "filter": "k8s"}
     ]
 
@@ -543,7 +549,7 @@ jobs:
           need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster", "rust"], "windows-tests: suite is app, walls, cluster or rust")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
-              need(len(planned) == (9 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+              need(len(planned) == (12 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
           # suite=cluster: the cluster cases alone, each a WSL case (WSL 2 setup runs wsl --update first).
           clusters = [c for c in cases if c["case"].startswith("cluster-")]
           need([c["case"] for c in clusters] == ["cluster-x64"], f"suite=cluster plans cluster-x64 alone (has {[c['case'] for c in clusters]})")
@@ -569,12 +575,17 @@ jobs:
                   need(ok, f"{case.get('case')}: the harness does not accept the word {w!r}")
           VM_WORDS = {"vm", "refused_or_vm", "images", "stacks", "kube", "caps::container_", "caps::budget_"}
           vm_rows = {c["case"]: c for c in cases if c["case"].startswith("vm-fallback-")}
-          need(set(vm_rows) == {"vm-fallback-x64", "vm-fallback-arm64"}, f"VM fallback on x64 and arm64 (has {sorted(vm_rows)})")
+          need(set(vm_rows) == {"vm-fallback-x64", "vm-fallback-stacks-x64", "vm-fallback-arm64"}, f"VM fallback on x64 (two rows) and arm64 (has {sorted(vm_rows)})")
+          # The rows of one chip run every set between them, each in exactly one row.
+          for arch in ("x64", "arm64"):
+              ran = sorted(w for c in vm_rows.values() if c["arch"] == arch for w in str(c.get("filter")).split())
+              need(ran == sorted(VM_WORDS), f"VM fallback on {arch}: runs {sorted(VM_WORDS)}, each once (has {ran})")
+          fixtures = sorted(w for c in cases if c["case"].startswith("fixtures-") for w in str(c.get("filter")).split())
+          need(fixtures == ["data_", "images_", "project_"], f"fixtures: data_, images_ and project_, each in one row (has {fixtures})")
           for c in cases:
               is_vm = c["case"].startswith("vm-fallback-")
               need(bool(c.get("sandbox_check")) == is_vm, f"{c['case']}: sandbox-check --full runs in the VM fallback cases only")
               if is_vm:
-                  need(VM_WORDS <= set(str(c.get("filter")).split()), f"{c['case']}: runs {sorted(VM_WORDS)}")
                   need(c["cap"] == "wsl" and c["required"] is False, f"{c['case']}: a WSL case, never required")
 
           seen = set()
@@ -601,9 +612,11 @@ jobs:
           # there; x64 native walls are proven on a Windows 11 PC outside CI. The refusal is required.
           need(by_case.get("native-x64", {}).get("required") is False, "native-x64: not required (windows-2025 has no native walls)")
           need(by_case.get("refusal-x64", {}).get("required") is True, "refusal-x64: stays required")
-          # The 120-minute soak has its own row, so the fixture cases report without waiting for it.
-          need("soak_" in str(by_case.get("soak-x64", {}).get("filter")).split(), "soak-x64: keeps soak_")
-          need(not [c["case"] for c in cases if c["case"] != "soak-x64" and "soak_" in str(c.get("filter")).split()], "soak_ runs in soak-x64 only")
+          # The soaks have rows of their own, so the fixture cases report without waiting for them:
+          # the idle window alone, and every other soak_ case (all but that one, so none is lost).
+          IDLE = "soak_live_idle_window_stays_flat"
+          soaks = {c["case"]: c.get("filter") for c in cases if "soak_" in str(c.get("filter"))}
+          need(soaks == {"soak-x64": f"soak_ --skip {IDLE}", "soak-idle-x64": IDLE}, f"soak_ runs in soak-x64, its idle window in soak-idle-x64 (has {soaks})")
 
           for name, job in jobs.items():
               cond = str(job.get("if", ""))
@@ -750,10 +763,10 @@ jobs:
           exit 0
       # GitHub's own runner agent (provjobd) runs `wsl -u root -e ls` in the default distro every
       # half minute. With Ducky's VM the only distro, that started the VM again after its idle stop
-      # (soak-x64: `idle restart at 902.6280595s`). The soak row gets a small distro first, which
+      # (soak-x64: `idle restart at 902.6280595s`). The soak rows get a small distro first, which
       # stays the default: the agent's calls go there. Without it the row fails, never "unsupported".
       - name: Default distro
-        if: ${{ matrix.case == 'soak-x64' && steps.wsl_setup.outputs.limitation == '' }}
+        if: ${{ startsWith(matrix.case, 'soak-') && steps.wsl_setup.outputs.limitation == '' }}
         shell: pwsh
         env:
           ROOTFS: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
@@ -917,9 +930,9 @@ jobs:
           # The fixture cases' backends read the same folder from WALLS_LIVE_DATA (data_, images_)
           # and DUCKY_FIXTURE_DATA (project_), or they would look for a VM in a folder per case.
           case "$CASE" in cluster-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
-          # The soak row's backends (soak_) use the same folder as the fixture cases. Its idle soak
-          # watches a 30-minute window, not its 120-minute default; the restart soak beside it reads
-          # no minutes and keeps its cycles, so the row keeps the 180 minutes that soak needs.
+          # The soak rows' backends (soak_) use the same folder as the fixture cases. The idle soak
+          # watches a 30-minute window, not its 120-minute default; the restart soak reads no minutes
+          # and keeps its cycles, so its row keeps the 180 minutes that soak needs.
           case "$CASE" in soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words

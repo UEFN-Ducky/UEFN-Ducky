@@ -39,7 +39,7 @@ def test_bumps_skip_with_a_warning_when_their_secret_is_missing():
 
 
 def test_no_other_linux_job_is_skipped_or_soft_failed():
-    for name in ("linux-version", "linux-build", "linux-repo"):
+    for name in ("linux-version", "security-gate", "linux-build", "linux-repo"):
         job = _jobs()[name]
         assert not job.get("continue-on-error"), name
         for step in job["steps"]:
@@ -220,7 +220,7 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
 
     jobs, gb = _jobs(), _builds()
     needs = jobs["publish"]["needs"]
-    assert set(needs) == {"linux-version", "intel-tests"} | {job for own in gb.RELEASE_JOBS.values() for job in own}
+    assert set(needs) == {"linux-version", "security-gate", "intel-tests"} | {job for own in gb.RELEASE_JOBS.values() for job in own}
     after = {"tests-passed", "publish"}
     for build in gb.RELEASE_JOBS:
         for tests_run in (["", "5"] if build.endswith("-arm64") else [""]):
@@ -240,8 +240,36 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
     with pytest.raises(SystemExit, match="tests_run is for an ARM release"):
         gb.one_build("linux-x64", "5")
     # The other modes still build every system and chip.
-    assert _runs(gb.ALL_PLATFORMS, mode="linux-packages") == {"linux-version", "linux-build", "linux-flatpak", "linux-repo", "windows-arm64", "macos-build"}
-    assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "macos-build"}
+    assert _runs(gb.ALL_PLATFORMS, mode="linux-packages") == {"linux-version", "security-gate", "linux-build", "linux-flatpak", "linux-repo", "windows-arm64", "macos-build"}
+    assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "security-gate", "macos-build"}
+    assert _runs(gb.ALL_PLATFORMS, mode="linux-bumps") == set()
+
+
+def test_the_security_gate_runs_beside_the_builds_and_nothing_ships_without_it():
+    jobs, gb = _jobs(), _builds()
+    gate = jobs["security-gate"]
+    assert "needs" not in gate and "python scripts/check_security.py --app-only" in gate["steps"][-1]["run"]
+    assert not gate.get("continue-on-error") and not any(s.get("continue-on-error") for s in gate["steps"])
+    assert {name for name, job in jobs.items() if "security-gate" in job.get("needs", [])} == {"publish", "tests-passed"}
+    for build in gb.RELEASE_JOBS:
+        assert "security-gate" in gb.needed_jobs(build)
+    # The PC's older path (`wait`) reads platforms: a failed gate fails each of them, as it did as a step.
+    shown = [{"name": gate["name"], "status": "completed", "conclusion": "failure"},
+             {"name": "linux build (x86_64)", "status": "completed", "conclusion": "success"}]
+    assert gb.platform_results(shown) == {"linux": "failed"}
+
+
+def test_an_arm_release_waits_for_intels_tests_only_after_its_own_build():
+    """The wait holds one of the account's 20 runners: it starts after the build, which publish
+    needs too, and a failed build ends the release without it."""
+    job, gb = _jobs()["intel-tests"], _builds()
+    builds = {"linux-build", "windows-arm64", "macos-build"}
+    assert set(job["needs"]) == builds and "!failure()" in job["if"] and "!cancelled()" in job["if"]
+    for build in gb.RELEASE_JOBS:
+        if build.endswith("-arm64"):
+            assert len(builds & set(gb.needed_jobs(build, "5"))) == 1, build  # its own build, and only that one
+            assert "intel-tests" in _runs(build, "5") and "intel-tests" not in _runs(build)
+            assert "intel-tests" in gb.needed_jobs(build, "5")  # skipped after a failed build: the gate still stops
 
 
 def test_a_dropped_test_never_says_all_tests_passed():
@@ -919,6 +947,9 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "SKIP_CASE" not in select and "SKIP_CASE" not in by["Test sets"]["run"]  # no single case is left out
     for job in ("guests", "cluster", "files", "data-a", "data-b", "data-c", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
+    # Five Macs at once for ten rows: the two longest (160 minutes) take the first slots.
+    started = re.findall(r'^    \("vm-x64-([a-z-]+)", ', select, re.M)
+    assert len(started) == 10 and set(started[:2]) == {"projects", "data-b"}
     assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.timeout }}"
     # The CPU override under the name the product's set-up reads.
     product = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/macos.rs").read_text(encoding="utf-8")
@@ -959,10 +990,32 @@ def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchan
     assert '[ "$JOB_ID" != vm-x64-soak-idle ] || export DUCKY_SOAK_MINUTES=30' in sets
 
     win = yaml.safe_load((wf / "windows-tests.yml").read_text(encoding="utf-8"))
-    soak = next(c for c in json.loads(win["env"]["WALLS_MATRIX"]) if c["case"] == "soak-x64")
-    assert soak["filter"] == "soak_" and soak["timeout"] == 180  # both soaks in one row: the restart soak's time
+    rows = {c["case"]: c for c in json.loads(win["env"]["WALLS_MATRIX"])}
+    # A row each: the idle window alone, and every other soak case (skipping only that one).
+    assert rows["soak-idle-x64"]["filter"] == "soak_live_idle_window_stays_flat"
+    assert rows["soak-x64"]["filter"] == "soak_ --skip soak_live_idle_window_stays_flat"
+    assert rows["soak-x64"]["timeout"] == rows["soak-idle-x64"]["timeout"] == 180  # the restart soak's time
+    assert product.count("fn soak_live_idle_window_stays_flat() {\n") == 1  # the one case --skip names
     tests = next(s for s in win["jobs"]["walls-windows"]["steps"] if s.get("name") == "Tests")["run"]
     assert 'soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;;' in tests
+
+
+def test_the_windows_workflow_accepts_its_own_rows(tmp_path):
+    """The preflight's own check, run here on the workflow as it is: a set lost between two rows, a
+    row it doesn't know or a changed plan fails here, not after a release has started."""
+    import os
+    import subprocess
+    import sys
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    step = next(s for s in doc["jobs"]["walls-preflight"]["steps"] if s.get("name") == "Validate the Windows workflow definitions")
+    script = tmp_path / "validate.py"
+    script.write_text(step["run"].replace("${{ '${{' }}", "${{"), encoding="utf-8")  # as GitHub hands it to Python
+    env = {**os.environ, "PYTHONUTF8": "1", "WALLS_LIVE_RS": str(ROOT / "native_launcher/crates/backend/tests/walls_live.rs")}
+    done = subprocess.run([sys.executable, str(script)], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0 and "workflow definitions ok" in done.stdout, done.stdout + done.stderr
 
 
 def test_no_busybox_is_built_shipped_or_named():
