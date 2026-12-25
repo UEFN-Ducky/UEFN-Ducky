@@ -1,8 +1,9 @@
 /**
  * Settings → LLMs → Default models: every default in one card. The model for each job (chats
  * and duckies, live voice, spoken summaries, memory summaries; the same list as the welcome
- * setup's "Your defaults") and who makes pictures, 3D models, videos and music when nothing
- * else is picked. A maker row shows only for what a plugin installed here can make.
+ * setup's "Your defaults"), the model of the sub-agents a chat sends, and who makes pictures,
+ * 3D models, videos and music when nothing else is picked. A maker row shows only for what a
+ * plugin installed here can make.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { runBridgeJob } from "../../hooks/bridgeJobAsync";
@@ -12,6 +13,7 @@ import { onApiReady } from "../../hooks/onApiReady";
 import { subscribePanelPush } from "../../hooks/usePanelPushBus";
 import { Icons } from "../../icons/Icons";
 import { DuckyModelPicker } from "../../components/ducky/DuckyModelPicker";
+import { HelperModelRow } from "./HelperModelRow";
 import { loadHostMakers, MediaMakerPicker, type HostMediaKind, type Maker } from "../../components/MediaMakerPicker";
 import { loadJobModels, MODEL_JOBS, NO_JOB_MODELS, saveJobModel, type JobModels, type ModelJob } from "../../components/modelJobs";
 import { consumeDefaultModelHighlight, HIGHLIGHT_DEFAULT_MODEL_EVENT } from "../../navigation/openSettingsTab";
@@ -143,6 +145,7 @@ export function DefaultModelsCard() {
             </div>
           </li>
         ))}
+        <HelperModelRow />
         {(
           [
             ["image", "Pictures"],
