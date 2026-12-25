@@ -127,6 +127,7 @@ pub(super) fn on_window_event(name: &str, data: &Value) {
     match name {
         "window_open" => open_extra(wid, data),
         "window_close" => {
+            super::panes::window_closing(wid);
             if let Some(e) = with(|u| u.extras.remove(wid)).flatten() {
                 unsafe {
                     let _ = DestroyWindow(e.hwnd);

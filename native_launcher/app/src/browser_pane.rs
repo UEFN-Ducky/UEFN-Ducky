@@ -36,8 +36,10 @@
 //! reach, [`shield`] ads and trackers, [`popup`] windows a page opens, [`logins`] what sites
 //! leave on this PC, [`session`] cookies without an end date, [`lock`] the Windows Hello lock,
 //! [`profiles`] the person's profiles, [`extensions`] what they added from the store, [`crx`] its
-//! proof and [`extension_window`] its own pages, [`warm`] the start before the click, [`sleep`] and
-//! [`disk`] what may go, [`info`] the padlock and the trust panel.
+//! proof and [`extension_window`] its own pages, [`store_page`] the store's own button, [`warm`] the
+//! start before the click, [`sleep`] and [`disk`] what may go, [`info`] the padlock and the trust
+//! panel, [`ask`] Ducky's dialogs and [`dialogs`] what a page asks in them, [`downloads`] the files
+//! it saves, [`fullscreen`] and [`moving`] where it is shown, [`google`] whose account it is.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -67,13 +69,25 @@ mod accounts;
 #[cfg(test)]
 #[path = "browser_accounts_live.rs"]
 mod accounts_live;
+#[path = "browser_ask.rs"]
+mod ask;
+#[cfg(test)]
+#[path = "browser_ask_live.rs"]
+mod ask_live;
 #[path = "browser_crx.rs"]
 mod crx;
+#[path = "browser_dialogs.rs"]
+mod dialogs;
+#[cfg(test)]
+#[path = "browser_dialogs_live.rs"]
+mod dialogs_live;
 #[path = "browser_disk.rs"]
 mod disk;
 #[cfg(test)]
 #[path = "browser_disk_live.rs"]
 mod disk_live;
+#[path = "browser_downloads.rs"]
+mod downloads;
 #[path = "browser_env.rs"]
 mod environment;
 #[path = "browser_extension_window.rs"]
@@ -86,6 +100,13 @@ mod extensions;
 #[cfg(test)]
 #[path = "browser_extensions_live.rs"]
 mod extensions_live;
+#[path = "browser_fullscreen.rs"]
+mod fullscreen;
+#[cfg(test)]
+#[path = "browser_fullscreen_live.rs"]
+mod fullscreen_live;
+#[path = "browser_google.rs"]
+mod google;
 #[path = "browser_guard.rs"]
 mod guard;
 #[path = "browser_info.rs"]
@@ -100,6 +121,11 @@ mod lock;
 mod lock_live;
 #[path = "browser_logins.rs"]
 mod logins;
+#[path = "browser_moving.rs"]
+mod moving;
+#[cfg(test)]
+#[path = "browser_moving_live.rs"]
+mod moving_live;
 #[path = "browser_popup.rs"]
 mod popup;
 #[cfg(test)]
@@ -122,6 +148,11 @@ mod shield;
 mod shield_live;
 #[path = "browser_sleep.rs"]
 mod sleep;
+#[path = "browser_store_page.rs"]
+mod store_page;
+#[cfg(test)]
+#[path = "browser_store_page_live.rs"]
+mod store_page_live;
 #[path = "browser_warm.rs"]
 mod warm;
 #[cfg(test)]
@@ -521,6 +552,7 @@ impl Pane {
         json!({
             "type": "browser_pane_state",
             "pane_id": self.id,
+            "wid": self.wid,
             "url": self.url,
             "title": self.title,
             "can_back": self.can_back,
@@ -667,6 +699,8 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
                 Some(profiles::call(&action, &arg))
             } else if action.starts_with("extension") {
                 extensions::call(id, &action, &arg)
+            } else if action == "google" {
+                google::call(id, &action, &arg)
             } else {
                 lock::logins(id, &action)
             };
@@ -728,6 +762,11 @@ fn norm_wid(wid: &str) -> &str {
     } else {
         wid
     }
+}
+
+/// The window `wid` is about to be destroyed (`windows.rs`), and with it every child window it has.
+pub(super) fn window_closing(wid: &str) {
+    moving::window_closing(norm_wid(wid));
 }
 
 /// Send the pane's state to the page of the window it is in.
@@ -989,7 +1028,7 @@ fn navigate(pid: &str, url: &str) -> Value {
 }
 
 /// `back` / `forward` / `reload` / `stop`, what the Browser's own page asks (`can_adopt`,
-/// `can_sleep`, `shield`, `warm`), and for Ducky's own backend, through the page, `accounts`,
+/// `can_sleep`, `download`, `shield`, `warm`), and for Ducky's own backend, through the page, `accounts`,
 /// `sign_in` (with a login the person saved, by its id), `devtools` and `behind` (a plugin panel's `browser.command` carries no third argument, so it reaches neither
 /// a DevTools method nor a time). None: answered later.
 fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<Value> {
@@ -1000,6 +1039,7 @@ fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<V
     match action.as_str() {
         "can_adopt" => return Some(popup::can_adopt(pid)),
         "can_sleep" => return sleep::can_sleep(call_id, pid),
+        "download" => return downloads::command(call_id, pid, arg),
         "shield" => return shield::set_off(call_id, shield_hosts(arg)),
         "warm" => return Some(warm::warm()),
         "accounts" => return Some(accounts::list()),
@@ -1588,6 +1628,7 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     } else {
         extension_window::watch(id, gen, ctrl, &webview)?;
     }
+    let web = own.is_empty();
     let mut token = Default::default();
     let key = id.to_string();
     let source = SourceChangedEventHandler::create(Box::new(move |sender: Option<ICoreWebView2>, _| {
@@ -1635,7 +1676,9 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
                 push_state(&key);
                 return Ok(());
             }
-            let web = own.is_empty();
+            if web && store_page::asked(&key, gen, &uri, read_bool(|b| a.IsUserInitiated(b))) {
+                return a.SetCancel(true);
+            }
             if !web && !extension_window::may_go(&own, &uri) {
                 // An extension's pane stays its own: where it goes opens as a page tab.
                 a.SetCancel(true)?;
@@ -1684,6 +1727,13 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     }));
     webview.add_NavigationCompleted(&completed, &mut token)?;
     popup::watch(id, gen, &webview)?;
+    dialogs::watch(id, gen, &webview)?;
+    downloads::watch(id, gen, &webview)?;
+    fullscreen::watch(id, gen, &webview)?;
+    if web {
+        store_page::watch(id, gen, &webview)?;
+        google::watch(id, gen, &webview)?;
+    }
     if let Ok(w14) = webview.cast::<ICoreWebView2_14>() {
         let key = id.to_string();
         let cert = ServerCertificateErrorDetectedEventHandler::create(Box::new(

@@ -27,6 +27,7 @@ import { useTerminalTabs } from "../terminal/useTerminalTabs";
 
 import { useConfirmModal } from "../contexts/ConfirmModalContext";
 import { useAppearance } from "../theme/AppearanceContext";
+import { useSpareWindow } from "../utils/spareWindow";
 
 
 
@@ -403,6 +404,9 @@ export function useFocusWindowTabs(initialFocusId: string, initialTitle: string)
     };
 
   }, [activateTab, addTab, removeTab]);
+
+  // After the hooks above: from here on this window takes tabs.
+  useSpareWindow(editor.openTabs);
 
 
 

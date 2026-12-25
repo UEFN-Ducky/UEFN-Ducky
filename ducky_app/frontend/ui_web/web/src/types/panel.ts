@@ -3819,8 +3819,12 @@ export interface PanelApi {
   begin_native_window_move(): Promise<boolean>;
   begin_native_window_resize(edge: string): Promise<boolean>;
   open_focus_window(focus_id: string, title: string, solo?: boolean): Promise<void>;
-  /** False when the drop landed back in this window — the caller keeps the tab. */
-  open_focus_window_at_point(focus_id: string, title: string, screen_x: number, screen_y: number): Promise<boolean>;
+  /** False when the drop landed back in this window — the caller keeps the tab. `wid`: the window it comes from. */
+  open_focus_window_at_point(focus_id: string, title: string, screen_x: number, screen_y: number, wid?: string): Promise<boolean>;
+  /** A tab was grabbed or its menu opened: a hidden window is loaded for it. */
+  prepare_focus_window?(): Promise<void>;
+  /** This focus window takes tabs now ("hooks"), or its first tab is drawn ("shown"). */
+  focus_window_ready?(wid: string, stage: "hooks" | "shown"): Promise<void>;
   open_focus_window_group?(tabs: { focus_id: string; title: string }[]): Promise<void>;
   list_focus_tab_ids?(): Promise<string[]>;
   adopt_tab_into_this_focus_window(focus_id: string, title: string, wid?: string): Promise<void>;

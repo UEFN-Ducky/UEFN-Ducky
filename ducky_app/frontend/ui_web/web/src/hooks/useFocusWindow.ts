@@ -18,6 +18,7 @@ import { parsePluginUiTabId, pluginUiTabId } from "../plugin-ui/types";
 import { SANDBOX_TAB_KIND, sandboxTabId } from "../navigation/openSandboxTab";
 import { verseTranslatedTabId } from "../navigation/openVerseTranslatedTab";
 import { basename, isVerseFile } from "../verse-editor/utils/isVerseFile";
+import { WINDOW_ID } from "../tabs/tabRegistryClient";
 
 export function useFocusWindow() {
   const openFocus = useCallback(async (focusId: string, title: string, options?: { solo?: boolean }) => {
@@ -47,7 +48,7 @@ export function useFocusWindow() {
     async (focusId: string, title: string, screenX: number, screenY: number) => {
       const api = getApi();
       if (!api) return false;
-      return (await api.open_focus_window_at_point(focusId, title, screenX, screenY)) !== false;
+      return (await api.open_focus_window_at_point(focusId, title, screenX, screenY, WINDOW_ID)) !== false;
     },
     [],
   );

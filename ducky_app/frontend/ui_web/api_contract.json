@@ -571,6 +571,10 @@
   "tab_id",
   "requesting_window=''"
  ],
+ "focus_window_ready": [
+  "wid",
+  "stage"
+ ],
  "gateway_account_status": [
   "provider",
   "account"
@@ -1046,7 +1050,8 @@
   "focus_id",
   "title",
   "screen_x",
-  "screen_y"
+  "screen_y",
+  "wid=''"
  ],
  "open_focus_window_group": [
   "tabs=None"
@@ -1320,6 +1325,7 @@
   "receiver_id",
   "body=''"
  ],
+ "prepare_focus_window": [],
  "project_file_media_url": [
   "relative_path"
  ],

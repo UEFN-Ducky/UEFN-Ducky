@@ -134,6 +134,7 @@ export_workflow_folder
 fingerprint_project_dirs
 finish_first_run_setup
 focus_tab
+focus_window_ready
 gateway_account_status
 gateway_account_usage
 get_agent_permissions

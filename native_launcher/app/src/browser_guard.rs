@@ -3,7 +3,7 @@
 //! camera, screen, downloads and other programs only while the person sees the page
 //! ([`watch`]); the one DevTools channel Ducky's own backend has to a page ([`devtools`]), on
 //! pages agents may use ([`agents_may`]); and the question before something is deleted
-//! ([`confirmed`]).
+//! ([`ask`]).
 //!
 //! A child of `browser_pane.rs`, which holds the panes.
 
@@ -206,18 +206,16 @@ pub(super) fn agents_may(url: &str) -> bool {
     with(|p| p.sites.all_until > now || p.sites.hosts.iter().any(|site| within(&host, site)))
 }
 
-/// Ducky asks the person itself, in a box of its own: No unless they press Yes. Every caller
+/// Ducky asks the person itself, in a dialog of its own: no unless they press yes. Every caller
 /// passes here (the settings, an agent, any plugin's script in the window), and no script can
-/// press a button in it.
+/// press a button in it. The answer comes later: check again then what it was about.
+pub(super) fn ask(question: super::ask::Ask, then: impl FnOnce(bool) + 'static) {
+    super::ask::show(question, move |reply| then(reply.yes));
+}
+
+/// The same in a Windows box that waits, for the callers that don't use [`ask`] yet.
 pub(super) fn confirmed(question: &str) -> bool {
-    #[cfg(test)]
-    return super::live::person_says(question);
-    #[cfg(not(test))]
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
-        let owner = super::super::window_of("main").map(|(hwnd, _)| hwnd);
-        unsafe { MessageBoxW(owner, &HSTRING::from(question), w!("UEFN Ducky"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES }
-    }
+    super::ask::in_a_box(question)
 }
 
 /// The DevTools methods the Browser and Playtester plugins use, and no other: DevTools hands

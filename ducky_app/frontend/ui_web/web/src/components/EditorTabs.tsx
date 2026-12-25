@@ -65,6 +65,7 @@ import {
   trackEditorTabDragPointer,
   wasEditorTabDropped,
 } from "../utils/editorTabDrag";
+import { prepareFocusWindow } from "../utils/spareWindow";
 
 function onDocumentTabDragOver(e: DragEvent) {
   if (!isEditorTabDrag()) return;
@@ -214,6 +215,7 @@ export function EditorTabs({
     draggingTabRef.current = tab;
     setDraggingTabId(tab.id);
     setEditorTabDragData(e.dataTransfer, tab, groupId);
+    prepareFocusWindow();
     document.addEventListener("dragover", onDocumentTabDragOver);
     const el = e.currentTarget as HTMLElement;
     e.dataTransfer.setDragImage(el, Math.min(el.offsetWidth / 2, 80), el.offsetHeight / 2);
@@ -533,7 +535,10 @@ export function EditorTabs({
                 onDrop={(e) => handleTabDrop(e, tab)}
                 onClick={() => handleTabClick(tab)}
                 onDoubleClick={() => onPromoteTab?.(tab.id)}
-                onContextMenu={(e) => open(e, tab)}
+                onContextMenu={(e) => {
+                  prepareFocusWindow();
+                  open(e, tab);
+                }}
               >
                 {tabHoverBody}
 
@@ -571,16 +576,19 @@ export function EditorTabs({
             </div>
           ) : null}
         </div>
-        <div className="editor-tab-bar-actions">
-          <EditorTabBarMenu
-            hasDirtyTabs={hasDirtyTabs}
-            groupLocked={groupLocked}
-            onSaveAll={onSaveTab ? handleSaveAll : undefined}
-            onCloseAll={handleCloseAll}
-            onCloseSaved={handleCloseSaved}
-            onToggleGroupLock={onToggleGroupLock}
-          />
-        </div>
+        {/* A focus window has these on a right-click beside its tabs (FocusHeaderBar). */}
+        {isFocus ? null : (
+          <div className="editor-tab-bar-actions">
+            <EditorTabBarMenu
+              hasDirtyTabs={hasDirtyTabs}
+              groupLocked={groupLocked}
+              onSaveAll={onSaveTab ? handleSaveAll : undefined}
+              onCloseAll={handleCloseAll}
+              onCloseSaved={handleCloseSaved}
+              onToggleGroupLock={onToggleGroupLock}
+            />
+          </div>
+        )}
       </div>
 
       {menu ? (

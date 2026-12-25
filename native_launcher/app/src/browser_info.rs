@@ -149,7 +149,7 @@ pub(super) fn runtime_info() -> Value {
         "protections": protections,
         "newer_engine": newer_engine(),
         // What the Browser plugin may offer: it also runs on a Ducky without these.
-        "features": ["profiles", "extensions"],
+        "features": ["profiles", "extensions", "store_page", "google", "downloads", "moves"],
         "disk_mb": disk::size_mb(),
     });
     if let (Some(o), Value::Object(e)) = (out.as_object_mut(), extra) {

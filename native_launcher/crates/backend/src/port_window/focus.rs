@@ -177,6 +177,16 @@ pub async fn open_focus_window_at_point(api: Arc<Api>, args: Fields) -> Result<V
     Ok(true.into())
 }
 
+/// A tab was grabbed, or its menu opened: have a hidden window loaded for it.
+pub async fn prepare_focus_window(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(Value::Null)
+}
+
+/// A focus window's page: `stage` "hooks" (it takes tabs now) or "shown" (its first tab is drawn).
+pub async fn focus_window_ready(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(Value::Null)
+}
+
 /// Move a batch of tabs into ONE window (sidebar-only hand-off); tabs already in a window stay.
 pub async fn open_focus_window_group(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let wanted: Vec<(String, String)> = args
