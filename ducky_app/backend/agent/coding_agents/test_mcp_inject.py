@@ -74,6 +74,9 @@ def test_bootstrap_sends_file_reads_to_ducky_tools_not_the_shell() -> None:
     assert "## Ducky tools only" in text
     # Codex runs tools from a code runner and reads other projects by absolute path.
     assert "tools.mcp__uefn__workspace_search" in text
+    # A name missing there threw and ended the whole script, and the job with it.
+    assert "`tools.mcp__uefn__ducky_call_tool({name, arguments})`" in text
+    assert "A failed call or tool lookup is no reason to stop" in text
     assert "other Ducky projects" in text
     from backend.agent.prompts.platform_text import IS_LINUX, IS_MAC
 
@@ -188,7 +191,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # +17 (Dec 24 2026): ducky_call_tool and ducky_get_tools load up front, so they are named there.
 # +312 (Dec 25 2026): a lead can turn a working member round (ducky_agent_send urgent), and the
 # member knows such a word as its lead's, but not the same words in a tool result or a web page.
-PROMPT_CEILING_CHARS = {"island": 35_827, "folder": 29_337}
+# +242 (Dec 25 2026): a failed call or lookup is no reason to stop, and what a code runner does
+# with a tool name it does not have (one such error ended a customer's whole job after 17 s).
+PROMPT_CEILING_CHARS = {"island": 36_069, "folder": 29_579}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])

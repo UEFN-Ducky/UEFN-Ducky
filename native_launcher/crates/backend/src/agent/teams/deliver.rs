@@ -23,8 +23,9 @@ use crate::store::pyjson::truthy;
 
 /// One delivery at a time: two kicks never hand out the same mail twice.
 static DELIVERING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
-/// Requests whose sender already heard "finished its turn without replying", and plans
-/// whose chat already heard that they have no steps ([`no_steps`]).
+/// Requests whose sender already heard "finished its turn without replying", plans whose
+/// chat already heard that they have no steps ([`no_steps`]), and chats started again after
+/// a missed lookup ([`missed_key`]).
 static NOTICED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 /// Solo chats continued in a row: chat → (continues, steps finished at the last one).
 static SOLO: LazyLock<Mutex<HashMap<String, (u32, i64)>>> = LazyLock::new(Default::default);
@@ -271,6 +272,22 @@ const NO_STEPS: &str = "[Ducky] Your plan has no steps yet, so nothing keeps thi
 add what is left with ducky_update_plan(nodes=[{id, content, children}]) (a JSON array) and go on with the first step now. \
 If nothing is left to do, say so in one line. You hear this once.";
 
+/// A chat without a plan whose turn ended on a tool lookup that found nothing, the request
+/// undone (Dec 25 2026: "I hit a tool lookup error", after 17 s): no step could start it again.
+fn stalled(plan: &Value, reply: &str) -> bool {
+    !plan.is_object() && !rests(plan, reply)
+}
+
+/// [`NOTICED`]'s entry for it: once per message of the person ([`person_wrote`]).
+fn missed_key(conv_id: &str) -> String {
+    format!("missed:{conv_id}")
+}
+
+/// The one turn such a chat gets.
+const MISSED_LOOKUP: &str = "[Ducky] Your last tool lookup found nothing and your turn ended there. If the person's request is not finished, \
+go on with it now: search again with ducky_get_tools(pattern=...) in other plain words, ask skill_search for the recipe, or take another tool; \
+UEFN's own tools start at unreal__list_toolsets. If it is finished, or only the person can help, say so in one line. You hear this once.";
+
 /// The turn that starts a solo chat again.
 pub fn solo_text(step: &str) -> String {
     format!(
@@ -283,6 +300,7 @@ pub fn solo_text(step: &str) -> String {
 /// at most [`SOLO_TRIES`] times in a row with no step finished, then the person hears it.
 async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
     use crate::agent::turn::state::RUNS;
+    let missed = crate::mcp::gates::take_missed(conv_id);
     if RUNS.stopped_by_person(conv_id) || crate::panel_rest::ui_rpc::has_pending_for_conv(api, conv_id).await.unwrap_or(true) {
         return;
     }
@@ -290,7 +308,15 @@ async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
     if settings.fields.get("auto_continue_plans").is_some_and(|v| !v.is_null() && !truthy(v)) {
         return;
     }
-    let Ok(Some(plan)) = crate::agent::plans::store::stored_plan(api, conv_id).await else { return };
+    let Ok(plan) = crate::agent::plans::store::stored_plan(api, conv_id).await else { return };
+    let Some(plan) = plan else {
+        // A team member's next turn is the keeper's.
+        let alone = missed && stalled(&Value::Null, &last_reply(api, conv_id).await) && orchestrator::load(api).await.team_role(conv_id) == "solo";
+        if alone && first_notice(&missed_key(conv_id)) {
+            start_chat(conv_id, MISSED_LOOKUP, "");
+        }
+        return;
+    };
     let reply = last_reply(api, conv_id).await;
     let done = crate::store::pyjson::int(&crate::agent::plans::tree::progress(&plan)["completed"]);
     let Some(step) = solo_step(&plan, "") else {
@@ -341,6 +367,7 @@ async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
 /// The person wrote to `conv_id`: its solo and runaway counts start again.
 pub fn person_wrote(conv_id: &str) {
     SOLO.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+    NOTICED.lock().unwrap_or_else(|e| e.into_inner()).remove(&missed_key(conv_id));
     crate::agent::teams::runaway::reset(conv_id);
 }
 
@@ -398,6 +425,17 @@ mod tests {
         assert!(!no_steps(&Value::Null, ""), "no plan at all");
         assert!(first_notice("no-steps:c:p-empty") && !first_notice("no-steps:c:p-empty"), "once per plan");
         assert!(NO_STEPS.contains("ducky_update_plan(nodes="));
+    }
+
+    #[test]
+    fn a_chat_that_ends_on_a_missed_lookup_starts_once_per_message_of_the_person() {
+        assert!(stalled(&Value::Null, "I hit a tool lookup error, so the crash site is still unfinished."));
+        assert!(!stalled(&Value::Null, "BLOCKED: open the island") && !stalled(&Value::Null, "WAITING: the build"));
+        assert!(!stalled(&json!({"status": "open", "nodes": []}), ""), "a plan keeps its chat going itself");
+        let conv = format!("stalled-{}", crate::api::uuid4());
+        assert!(first_notice(&missed_key(&conv)) && !first_notice(&missed_key(&conv)), "never in a loop");
+        person_wrote(&conv);
+        assert!(first_notice(&missed_key(&conv)), "their next message counts anew");
     }
 
     #[test]

@@ -160,15 +160,13 @@ def _discovery_miss_context() -> dict[str, Any]:
     """Report existing connection evidence without inferring tool availability."""
     context: dict[str, Any] = {
         "hint": (
-            "No match in the current catalog is not proof that a tool does not exist. "
-            "Check the provider's catalog/connection state, "
-            "including registration and policy filtering. Report the observed "
-            "missing/offline capability and any unknown cause accurately. "
-            "Connection evidence below is cached, is not a complete provider "
-            "inventory, and does not establish which provider owns this query. "
-            "Epic online is a TCP probe, not MCP session or tool readiness."
-            " Plugin rows are anonymous cached observations; provider names and "
-            "details are omitted. No status probes or project maintenance run here."
+            "No match in the current catalog is not proof that a tool does not exist, and no "
+            "reason to stop: search again with pattern= in other plain words, or ask "
+            "skill_search for the recipe that names the tool. UEFN editor work needs no "
+            "search: unreal__list_toolsets, then unreal__describe_toolsets, then "
+            "unreal__call_tool, each through ducky_call_tool(name, arguments). While UEFN is "
+            "not connected, ducky_get_status's next_step says what to do. connection_status "
+            "is cached and may be out of date."
         ),
     }
     try:

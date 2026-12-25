@@ -274,7 +274,9 @@ FILE_TOOLS_RULE = (
     "`ducky_sync_project_to_uefn` unless the person asked to switch their selected project: it "
     "changes what they are looking at. Live UEFN tools act on the island UEFN has open; for live "
     "work on another island open it with `ducky_restart_uefn(project=...)`. In a code runner call "
-    "them as `tools.mcp__uefn__workspace_search({...})`.\n"
+    "them as `tools.mcp__uefn__workspace_search({...})`; a name `tools` does not have runs as "
+    "`tools.mcp__uefn__ducky_call_tool({name, arguments})`. One error ends the whole script: "
+    "run the rest again without it.\n"
     '- find files: `workspace_find` ("*.py", "src/**/mcp*"); a folder tree: `workspace_tree`\n'
     '- search text: `workspace_search` (output_mode="files" first on a broad search, then "content" with context)\n'
     "- read: `workspace_file_outline` for a big file, then `workspace_read_file` with start_line/end_line; "

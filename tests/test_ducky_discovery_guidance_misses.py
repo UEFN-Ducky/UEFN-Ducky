@@ -46,13 +46,13 @@ def test_ducky_discovery_guidance_offline_provider(discovery, monkeypatch, query
         result = json.loads(asyncio.run(panel.ducky_get_tools(**query)))
         assert "two misses" not in result["hint"]
         assert "not proof" in result["hint"]
-        assert "No status probes or project maintenance" in result["hint"]
-        assert "catalog/connection state" in result["hint"]
-        assert "policy filtering" in result["hint"]
+        # It told agents to report the miss, and they ended the job there.
+        assert "no reason to stop" in result["hint"] and "report" not in result["hint"].lower()
+        assert "unreal__list_toolsets" in result["hint"] and "next_step" in result["hint"]
         assert result["connection_status"]["epic_mcp_online"] is False
         assert result["connection_status"]["epic_mcp_reason"] == "unreachable"
         assert result["connection_status"]["plugin_connections"][0]["online"] is False
-        assert "does not establish which provider owns this query" in result["hint"]
+        assert "cached and may be out of date" in result["hint"]
 
 
 @pytest.mark.parametrize("status", [
@@ -68,7 +68,7 @@ def test_ducky_discovery_guidance_no_invented_absence_or_readiness(discovery, mo
     assert result["found"] is False
     assert result["note"] == "tool not found in current catalog: unknown__missing"
     assert result["connection_status"] == (status or None)
-    assert "not MCP session or tool readiness" in result["hint"]
+    assert "may be out of date" in result["hint"]
     assert "not proof" in result["hint"]
 
 
