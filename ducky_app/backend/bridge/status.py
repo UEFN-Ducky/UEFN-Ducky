@@ -376,6 +376,8 @@ def fetch_listener_status(
     # Race is only "active" when Toolsets+Python are on AND the listener failed to start.
     coexistence = bool(beta.get("python_and_toolsets"))
     init_race_active = bool(coexistence and not online)
+    # UEFN's MCP also starts without the project's switch: online means its toolsets are on.
+    toolsets_on = bool(beta.get("uefn_mcp_toolsets")) or (epic_online and epic_editor != EDITOR_UNREAL)
 
     if selected_project_root and _claim_python_sweep(selected_project_root, time.time()):
         try:
@@ -412,8 +414,8 @@ def fetch_listener_status(
         "epic_mcp_setup_steps": list(epic.get("epic_mcp_setup_steps") or []),
         "epic_mcp_note": str(epic.get("epic_mcp_note") or ""),
         "uefn_python_editor_scripting": bool(beta.get("python_editor_scripting")),
-        "uefn_mcp_toolsets": bool(beta.get("uefn_mcp_toolsets")),
-        "python_and_toolsets": coexistence,
+        "uefn_mcp_toolsets": toolsets_on,
+        "python_and_toolsets": bool(beta.get("python_editor_scripting")) and toolsets_on,
         "listener_init_race": init_race_active,
         "beta_access_note": str(beta.get("agent_note") or "") if init_race_active else "",
     }

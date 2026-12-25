@@ -287,6 +287,12 @@ impl Selected {
     fn note_beside(&self, epic_online: bool) -> &str {
         if epic_online && !self.toolsets { "" } else { &self.note }
     }
+
+    /// Whether Epic's toolsets are on: the project's switch, or UEFN's MCP answering without it
+    /// (an agent that reads "off" beside a working MCP tells the person it can't place anything).
+    fn toolsets_on(&self, epic_online: bool, editor: &str) -> bool {
+        self.toolsets || (epic_online && editor != epic::EDITOR_UNREAL)
+    }
 }
 
 /// The status text's Epic part: which editor's MCP it is, and why it is off.
@@ -365,6 +371,7 @@ pub async fn fetch_with(selected_root: &str, found: Value) -> Value {
     };
     text.push_str(&epic_words(epic_online, &reason, &editor, project.unreal));
 
+    let toolsets = project.toolsets_on(epic_online, &editor);
     let selected = norm(selected_root);
     let (mut dir, mut name, mut matched) = (String::new(), String::new(), true);
     if online {
@@ -382,8 +389,8 @@ pub async fn fetch_with(selected_root: &str, found: Value) -> Value {
         "port": client.port(), "tick_age_sec": tick_age, "current_command": current, "in_window_sec": in_window,
         "uefn_running": uefn_open, "epic_mcp_online": epic_online, "epic_mcp_reason": reason, "epic_mcp_url": said("epic_mcp_url"),
         "epic_mcp_editor": editor, "epic_mcp_setup_steps": found["epic_mcp_setup_steps"].as_array().cloned().unwrap_or_default(),
-        "epic_mcp_note": said("epic_mcp_note"), "uefn_python_editor_scripting": project.python, "uefn_mcp_toolsets": project.toolsets,
-        "python_and_toolsets": project.python && project.toolsets, "listener_init_race": false, "beta_access_note": project.note_beside(epic_online),
+        "epic_mcp_note": said("epic_mcp_note"), "uefn_python_editor_scripting": project.python, "uefn_mcp_toolsets": toolsets,
+        "python_and_toolsets": project.python && toolsets, "listener_init_race": false, "beta_access_note": project.note_beside(epic_online),
     })
 }
 
@@ -535,6 +542,8 @@ mod tests {
         assert!(python_only.python && !python_only.toolsets && !python_only.unreal);
         assert_eq!((python_only.mount.as_str(), python_only.note.as_str()), ("mount-guid", "Python on without UEFN MCP Toolsets — enable Toolsets for nested unreal__* tools."));
         assert_eq!((python_only.note_beside(false), python_only.note_beside(true)), (python_only.note.as_str(), ""));
+        let on = [(true, "uefn"), (true, ""), (true, "unreal"), (false, "")].map(|(online, editor)| python_only.toolsets_on(online, editor));
+        assert_eq!(on, [true, true, false, false], "UEFN's MCP online means its toolsets are on");
         let toolsets_only = write(json!({"toolsets": {"bEnableToolsetsForProject": true}}));
         assert!(toolsets_only.note_beside(true).contains("enable Python Editor Scripting"), "the listener still needs Python");
         let both = write(json!({"pythonExperimental": {"bEnablePythonForProject": true}, "toolsets": {"bEnableToolsetsForProject": true}}));
