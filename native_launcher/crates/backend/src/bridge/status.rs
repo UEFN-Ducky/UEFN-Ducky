@@ -281,6 +281,14 @@ fn selected_project(selected_root: &str) -> Selected {
     }
 }
 
+impl Selected {
+    /// The note to show. Epic's MCP also starts without the project's Toolsets switch, so once
+    /// it is online the missing switch is no news; a missing Python switch still is.
+    fn note_beside(&self, epic_online: bool) -> &str {
+        if epic_online && !self.toolsets { "" } else { &self.note }
+    }
+}
+
 /// The status text's Epic part: which editor's MCP it is, and why it is off.
 fn epic_words(online: bool, reason: &str, editor: &str, unreal_project: bool) -> String {
     let held = epic::editor_label(editor);
@@ -375,7 +383,7 @@ pub async fn fetch_with(selected_root: &str, found: Value) -> Value {
         "uefn_running": uefn_open, "epic_mcp_online": epic_online, "epic_mcp_reason": reason, "epic_mcp_url": said("epic_mcp_url"),
         "epic_mcp_editor": editor, "epic_mcp_setup_steps": found["epic_mcp_setup_steps"].as_array().cloned().unwrap_or_default(),
         "epic_mcp_note": said("epic_mcp_note"), "uefn_python_editor_scripting": project.python, "uefn_mcp_toolsets": project.toolsets,
-        "python_and_toolsets": project.python && project.toolsets, "listener_init_race": false, "beta_access_note": project.note,
+        "python_and_toolsets": project.python && project.toolsets, "listener_init_race": false, "beta_access_note": project.note_beside(epic_online),
     })
 }
 
@@ -522,10 +530,13 @@ mod tests {
             std::fs::write(island.join("Isle.uefnproject"), project.to_string()).unwrap();
             selected_project(&island.to_string_lossy())
         };
-        // Python alone: Epic's tools can't start, and the note names the missing switch.
+        // Python alone: the note names the missing switch, until Epic's MCP is online without it.
         let python_only = write(json!({"pythonExperimental": {"bEnablePythonForProject": true}}));
         assert!(python_only.python && !python_only.toolsets && !python_only.unreal);
         assert_eq!((python_only.mount.as_str(), python_only.note.as_str()), ("mount-guid", "Python on without UEFN MCP Toolsets — enable Toolsets for nested unreal__* tools."));
+        assert_eq!((python_only.note_beside(false), python_only.note_beside(true)), (python_only.note.as_str(), ""));
+        let toolsets_only = write(json!({"toolsets": {"bEnableToolsetsForProject": true}}));
+        assert!(toolsets_only.note_beside(true).contains("enable Python Editor Scripting"), "the listener still needs Python");
         let both = write(json!({"pythonExperimental": {"bEnablePythonForProject": true}, "toolsets": {"bEnableToolsetsForProject": true}}));
         assert!(both.python && both.toolsets && both.note.is_empty());
         let neither = write(json!({}));
