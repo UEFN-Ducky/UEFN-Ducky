@@ -264,6 +264,12 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Use current __version__ without incrementing (pair with release+dev in one build_all run)",
     )
+    p.add_argument(
+        "--rust-only",
+        choices=("launcher", "backend"),
+        help="Linux: build this one program at the current __version__ into the build cache and stop "
+        "(store-publish.yml's linux-rust jobs)",
+    )
     return p.parse_args()
 
 
@@ -443,6 +449,13 @@ def launcher_missing(reason: str) -> SystemExit:
     return SystemExit(f"ERROR: {reason}; no build without {LAUNCHER_EXE}.\n{RUST_REQUIRED}")
 
 
+def refuse_rebuild(name: str, digest: str) -> None:
+    """``DUCKY_RUST_PREBUILT=1``: another job built the Rust programs for this very source and
+    version. A miss means they are for something else, so the build stops, never builds its own."""
+    if os.environ.get("DUCKY_RUST_PREBUILT") == "1":
+        raise SystemExit(f"ERROR: no prebuilt {name} for source {digest} in the build cache")
+
+
 def build_launcher(
     src: Path,
     *,
@@ -573,6 +586,7 @@ def build_backend(
     if cached.is_file():
         print(f"{BACKEND_EXE}: cache hit {digest} ({cached})")
         return cached
+    refuse_rebuild(BACKEND_EXE, digest)
     cargo = cargo or shutil.which("cargo")
     if not cargo:
         raise launcher_missing("cargo not found on PATH")
@@ -706,6 +720,7 @@ def build_linux_launcher(
     if cached.is_file():
         print(f"{LINUX_LAUNCHER}: cache hit {digest} ({cached})")
         return cached
+    refuse_rebuild(LINUX_LAUNCHER, digest)
     target_dir = cache_root / "target-linux"
     env = {**os.environ, "DUCKY_APP_VERSION": app_version, "CARGO_TARGET_DIR": str(target_dir)}
     cmd = ["bash", str(script), target]
@@ -747,8 +762,21 @@ def missing_linux_build_deps(run=subprocess.run, which=shutil.which) -> list[str
     return [m for m in LINUX_BUILD_PKGCONFIG if run(["pkg-config", "--exists", m]).returncode != 0]
 
 
+def linux_rust_only(part: str) -> int:
+    """One of the two Rust programs, at the version the checkout says, into the build cache:
+    ``main_linux`` on another machine finds it there by the same source hash."""
+    root = Path(__file__).resolve().parent.parent
+    app_version = _read_package_version(root / "ducky_app" / "frontend" / "__init__.py")
+    build = build_linux_launcher if part == "launcher" else build_backend
+    with timed(f"cargo ({part})"):
+        build(root / "native_launcher", app_version=app_version, target=linux_launcher_target())
+    return 0
+
+
 def main_linux(args: argparse.Namespace) -> int:
     """Linux freeze into ``dist/uefn-ducky/``. Same version bump, panel and spec as Windows."""
+    if args.rust_only:
+        return linux_rust_only(args.rust_only)
     dev_build = bool(args.dev)
     app_name, bridge_name = linux_names(dev_build=dev_build)
     here = Path(__file__).resolve().parent
