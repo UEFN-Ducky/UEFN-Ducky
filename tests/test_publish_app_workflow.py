@@ -959,10 +959,32 @@ def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchan
     assert '[ "$JOB_ID" != vm-x64-soak-idle ] || export DUCKY_SOAK_MINUTES=30' in sets
 
     win = yaml.safe_load((wf / "windows-tests.yml").read_text(encoding="utf-8"))
-    soak = next(c for c in json.loads(win["env"]["WALLS_MATRIX"]) if c["case"] == "soak-x64")
-    assert soak["filter"] == "soak_" and soak["timeout"] == 180  # both soaks in one row: the restart soak's time
+    rows = {c["case"]: c for c in json.loads(win["env"]["WALLS_MATRIX"])}
+    # A row each: the idle window alone, and every other soak case (skipping only that one).
+    assert rows["soak-idle-x64"]["filter"] == "soak_live_idle_window_stays_flat"
+    assert rows["soak-x64"]["filter"] == "soak_ --skip soak_live_idle_window_stays_flat"
+    assert rows["soak-x64"]["timeout"] == rows["soak-idle-x64"]["timeout"] == 180  # the restart soak's time
+    assert product.count("fn soak_live_idle_window_stays_flat() {\n") == 1  # the one case --skip names
     tests = next(s for s in win["jobs"]["walls-windows"]["steps"] if s.get("name") == "Tests")["run"]
     assert 'soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;;' in tests
+
+
+def test_the_windows_workflow_accepts_its_own_rows(tmp_path):
+    """The preflight's own check, run here on the workflow as it is: a set lost between two rows, a
+    row it doesn't know or a changed plan fails here, not after a release has started."""
+    import os
+    import subprocess
+    import sys
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    step = next(s for s in doc["jobs"]["walls-preflight"]["steps"] if s.get("name") == "Validate the Windows workflow definitions")
+    script = tmp_path / "validate.py"
+    script.write_text(step["run"].replace("${{ '${{' }}", "${{"), encoding="utf-8")  # as GitHub hands it to Python
+    env = {**os.environ, "PYTHONUTF8": "1", "WALLS_LIVE_RS": str(ROOT / "native_launcher/crates/backend/tests/walls_live.rs")}
+    done = subprocess.run([sys.executable, str(script)], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0 and "workflow definitions ok" in done.stdout, done.stdout + done.stderr
 
 
 def test_no_busybox_is_built_shipped_or_named():
