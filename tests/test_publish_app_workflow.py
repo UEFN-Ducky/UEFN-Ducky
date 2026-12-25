@@ -285,7 +285,7 @@ def test_a_run_for_one_build_downloads_and_uploads_only_that_one():
     for step in steps:
         if step.get("uses", "").startswith("actions/download-artifact"):
             files = step["with"].get("name") or step["with"]["pattern"]
-            want = "inputs.platforms == 'windows-x64'" if files == "windows-tested" else f"contains(inputs.platforms, '{files.split('-')[0]}')"
+            want = "inputs.platforms == 'windows-x64'" if files == "windows-tested-*" else f"contains(inputs.platforms, '{files.split('-')[0]}')"
             assert step["if"] == want, files
     upload = next(s for s in steps if s.get("name") == "Upload to the Store")
     assert '--platform "$PLATFORMS"' in upload["run"]
