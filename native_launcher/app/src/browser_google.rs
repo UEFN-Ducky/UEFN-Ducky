@@ -21,7 +21,7 @@ use webview2_com::NavigationCompletedEventHandler;
 
 use super::environment::profile_dir;
 use super::extensions::clean;
-use super::{lock, profiles, push, read_pwstr, session, url_parts, with};
+use super::{lock, profiles, read_pwstr, session, url_parts, with};
 
 /// In the account's folder, beside the session cookies.
 const FILE: &str = "google.bin";
@@ -264,16 +264,9 @@ pub(super) fn forget_in(dir: &Path, profile: &str) {
     }
 }
 
-/// Every window of Ducky's hears that it may be another account now, and not which: any plugin's
-/// script in the window hears this.
+/// It may be another account now.
 pub(super) fn tell_all() {
-    let event = json!({"type": "browser_account"});
-    push("main", &event);
-    for (wid, open) in super::super::wins::popouts() {
-        if open {
-            push(&wid, &event);
-        }
-    }
+    super::tell_windows("browser_account");
 }
 
 /// `browser_pane_logins("google")`: `{ok, signed_in, name, email, picture}`. None: answered later,

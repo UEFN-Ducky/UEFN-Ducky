@@ -21,7 +21,7 @@ import { alertRefusedWrite, refusedFromResult } from "./scopeAlerts";
 import { pluginUiTabId, type BridgeRequest, type BridgeResponse } from "./types";
 import { closeDock, dockSnapshot, getDock, offsetOf, openDock, sanitizeChoices, sanitizeTheme, setDock, type DockState } from "./pluginChatDockStore";
 import { enqueueComposerDraft } from "../hooks/chatComposerCache";
-import { getZen } from "../utils/zen";
+import { getZen, setZen } from "../utils/zen";
 
 export type BridgeContext = {
   pluginId: string;
@@ -144,7 +144,7 @@ export function browserLoginWords(prefs: Record<string, unknown>, windowIds: str
   return prefs.keepSession === false ? `${base} lasting` : base;
 }
 
-const BROWSER_PLUGIN_ID = "browser";
+export const BROWSER_PLUGIN_ID = "browser";
 /** What a Browser page may do to its locked logins; setting the lock up, locking and forgetting
  * them stay in Ducky's own settings. */
 const PAGE_LOGIN_ACTIONS = new Set(["state", "unlock", "fresh"]);
@@ -852,6 +852,12 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
   }),
   /** The window the panel sits in: `{focus, zen}`. Changes come as the event `panel.window`. */
   "window.get": () => panelWindow(),
+  /** Zen mode of the focus window the panel sits in (`on`); answers as `window.get`. */
+  "window.zen": (_ctx, params) => {
+    if (!panelWindow().focus) throw new Error("window.zen: only in a window of its own");
+    setZen(params.on === true);
+    return panelWindow();
+  },
   /** Appearance CSS custom properties (no leading --). Live updates: appearance_theme push. */
   "theme.get": () => ({ vars: getPluginThemeVars() }),
   /** One of this plugin's own files (or the UI kit's) from the desktop, for a page the

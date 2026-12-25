@@ -836,6 +836,18 @@ fn push(wid: &str, event: &Value) {
     }
 }
 
+/// Every window of Ducky's hears that something changed, and never what: any plugin's script in a
+/// window hears this.
+fn tell_windows(event: &str) {
+    let event = json!({"type": event});
+    push("main", &event);
+    for (wid, open) in super::wins::popouts() {
+        if open {
+            push(&wid, &event);
+        }
+    }
+}
+
 /// `logins`: how the person keeps them ([`kept`]). An open page stays the kind it started as.
 fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
     if pid.is_empty() {
@@ -1809,6 +1821,9 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
         Ok(())
     }));
     webview.add_NavigationCompleted(&completed, &mut token)?;
+    let key = id.to_string();
+    // A page that has the whole monitor keeps F11: it leaves its own full screen first.
+    super::wins::hook_f11(ctrl, move || with(|p| p.live(&key, gen).filter(|x| x.full.is_none()).map(|x| x.wid.clone())))?;
     popup::watch(id, gen, &webview)?;
     dialogs::watch(id, gen, &webview)?;
     fullscreen::watch(id, gen, &webview)?;

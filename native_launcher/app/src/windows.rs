@@ -9,13 +9,16 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 use shim::{Chrome, NativeOp};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{take_pwstr, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler,
+};
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetLastInputInfo, LASTINPUTINFO, VK_CONTROL, VK_F11, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::start::shows_other_ducky;
@@ -165,12 +168,16 @@ pub(super) fn rebuild_extra(wid: &str) -> bool {
 const LINK_CALL: &str = "/__panel_api/ducky_link_rtc_connect";
 
 /// A pop-out's control finished about:blank: the secret, the shim and page calls (with the
-/// crash handler), file drops, then its page.
+/// crash handler), file drops, F11, then its page.
 fn hook_extra(wid: &str, url: String, hwnd: HWND) {
     if let Some(wv) = window::win::webview(hwnd) {
         let _ = send_local_secret(&wv, shows_other_ducky(wid).then_some(LINK_CALL));
         let _ = hook_page(&wv, Some(wid.to_string()));
         let _ = hook_drops(&wv, Some(wid.to_string()));
+        if let Some(control) = window::win::control(hwnd) {
+            let own = wid.to_string();
+            let _ = hook_f11(&control, move || Some(own.clone()));
+        }
         with(|u| u.extras.by_wid.get_mut(wid).map(|e| e.webview = Some(wv.clone())));
         unsafe {
             let _ = wv.Navigate(&HSTRING::from(url));
@@ -178,8 +185,46 @@ fn hook_extra(wid: &str, url: String, hwnd: HWND) {
     }
 }
 
-/// `window_open` / `window_close` / `window_raise` / `window_js` (a script for that page,
-/// "main": the main one) from the backend.
+/// F11 as if it was pressed in the window's own page (`utils/zen.ts`).
+const PRESS_F11: &str = "window.dispatchEvent(new KeyboardEvent('keydown', {key: 'F11', bubbles: true, cancelable: true}))";
+
+/// F11 switches a focus window's zen mode wherever the keyboard is in it: a website and a plugin's
+/// panel keep their keys to themselves, so its page would not hear of this one. `whose`: the window
+/// `control` is in now, None while its page needs the key itself.
+pub(super) fn hook_f11(control: &ICoreWebView2Controller, whose: impl Fn() -> Option<String> + 'static) -> windows::core::Result<()> {
+    let pressed = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| unsafe {
+        let Some(a) = args else { return Ok(()) };
+        let mut key = 0;
+        a.VirtualKey(&mut key)?;
+        if key != u32::from(VK_F11.0) || [VK_CONTROL, VK_SHIFT, VK_MENU].iter().any(|held| GetKeyState(i32::from(held.0)) < 0) {
+            return Ok(());
+        }
+        let Some(wid) = whose().filter(|wid| wid.starts_with("focus-")) else { return Ok(()) };
+        a.SetHandled(true)?;
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        a.KeyEventKind(&mut kind)?;
+        let mut keys = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        a.PhysicalKeyStatus(&mut keys)?;
+        if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && !keys.WasKeyDown.as_bool() {
+            // WebView2 waits for this event to end and takes no call meanwhile.
+            super::capture::on_ui_from(super::wake_hwnd(), move || run_js(&wid, PRESS_F11));
+        }
+        Ok(())
+    }));
+    unsafe { control.add_AcceleratorKeyPressed(&pressed, &mut Default::default()) }
+}
+
+/// A script for the page of window `wid` ("main": the main one).
+fn run_js(wid: &str, js: &str) {
+    if let Some((_, Some(page))) = super::window_of(wid).filter(|_| !js.is_empty()) {
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            let _ = page.ExecuteScript(&HSTRING::from(js), &done);
+        }
+    }
+}
+
+/// `window_open` / `window_close` / `window_raise` / `window_js` from the backend.
 pub(super) fn on_window_event(name: &str, data: &Value) {
     let Some(wid) = data.get("wid").and_then(Value::as_str).filter(|w| !w.is_empty()) else {
         return;
@@ -194,15 +239,7 @@ pub(super) fn on_window_event(name: &str, data: &Value) {
                 }
             }
         }
-        "window_js" => {
-            let js = data.get("js").and_then(Value::as_str).unwrap_or_default();
-            if let Some((_, Some(page))) = super::window_of(wid).filter(|_| !js.is_empty()) {
-                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-                unsafe {
-                    let _ = page.ExecuteScript(&HSTRING::from(js), &done);
-                }
-            }
-        }
+        "window_js" => run_js(wid, data.get("js").and_then(Value::as_str).unwrap_or_default()),
         _ => raise_extra(wid),
     }
 }

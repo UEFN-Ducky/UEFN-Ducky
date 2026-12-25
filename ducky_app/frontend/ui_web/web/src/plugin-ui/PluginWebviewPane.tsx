@@ -5,6 +5,7 @@ import {
   BRIDGE_CHANNEL,
 } from "./constants";
 import {
+  BROWSER_PLUGIN_ID,
   beginBrowserPaneMount,
   forgetBrowserPaneWindows,
   handleBridgeRequest,
@@ -250,6 +251,12 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
           noteBrowserPaneWindow(event.pane_id, (event as { wid?: unknown }).wid);
         }
         win.postMessage({ channel: BRIDGE_CHANNEL, event }, "*");
+        return;
+      }
+      // The Browser asks again who is signed in to Google. (`browser_extensions`, which comes the
+      // same way, its helper script in this window hears by itself.)
+      if (event.type === "browser_account" && parsed?.pluginId === BROWSER_PLUGIN_ID) {
+        win.postMessage({ channel: BRIDGE_CHANNEL, event: { type: event.type } }, "*");
         return;
       }
       // Live editing: a teammate's message, who is live, what teammates hold, a groupmate's

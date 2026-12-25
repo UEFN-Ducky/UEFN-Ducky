@@ -2805,8 +2805,10 @@ export interface PanelPushEvent {
     | "browser_pane_new_window"
     /** A page closed its own window (`window.close()` of a popup it opened). */
     | "browser_pane_close_window"
-    /** A page saved a file (`name`; `program`: it runs something when opened). */
+    /** How far a file is that a page saves (`name`; `program`: it runs something when opened). */
     | "browser_pane_download"
+    /** Another Google account may be signed in to the Browser. */
+    | "browser_account"
     /** An agent asks a Browser tab's page to open / switch / close a page tab. */
     | "browser_tab_command"
     | "background_job"

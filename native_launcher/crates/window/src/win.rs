@@ -331,11 +331,15 @@ pub fn webview(hwnd: HWND) -> Option<ICoreWebView2> {
     with_state(hwnd, |s| s.webview.clone()).flatten()
 }
 
+/// The control of that WebView2 (its keys and its focus are there, not on the page).
+pub fn control(hwnd: HWND) -> Option<ICoreWebView2Controller> {
+    with_state(hwnd, |s| s.controller.get().cloned()).flatten()
+}
+
 /// The keyboard to the window's own page. A window the launcher brings to the front has it on its
 /// frame. Not on every WM_SETFOCUS: a click into a website of the window would lose it again.
 pub fn focus_page(hwnd: HWND) {
-    let control = with_state(hwnd, |s| s.controller.get().cloned()).flatten();
-    if let Some(c) = control {
+    if let Some(c) = control(hwnd) {
         let _ = unsafe { c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
     }
 }

@@ -860,9 +860,15 @@ fn added(yes: bool, account: &str, profile: &str, got: Got, then: Then) {
                 l.keep();
             });
         }
-        store_page::changed(&profile);
+        changed(&profile);
         then(outcome);
     });
+}
+
+/// The list of `profile` is another one now: the store's open pages and Ducky's own show it.
+fn changed(profile: &str) {
+    store_page::changed(profile);
+    super::tell_windows("browser_extensions");
 }
 
 pub(super) fn set(profile: &str, id: &str, on: bool, then: Then) {
@@ -882,7 +888,7 @@ pub(super) fn set(profile: &str, id: &str, on: bool, then: Then) {
 fn settle_and_tell(all: Vec<String>, profile: &str, id: &str, then: Then) {
     let (profile, id) = (profile.to_string(), id.to_string());
     settle_all(all, move || {
-        store_page::changed(&profile);
+        changed(&profile);
         then(outcome(&profile, &id));
     });
 }
