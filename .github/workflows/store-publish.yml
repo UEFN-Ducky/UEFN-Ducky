@@ -577,9 +577,13 @@ jobs:
 
   # The ARM release's half of the bargain above: the tests only Intel machines can run passed on
   # this very commit, in the Intel release's run. It fails when that run ends without them.
+  # It only waits, on a runner of the 20 the account has at once, so it starts once this run's own
+  # build is done: until then the publish job could not start anyway.
   intel-tests:
     name: Intel test results
-    if: inputs.mode == 'release' && inputs.tests_run != ''
+    needs: [linux-build, windows-arm64, macos-build]
+    # The other systems' builds are skipped, which alone would skip this one too.
+    if: ${{ inputs.mode == 'release' && inputs.tests_run != '' && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 355  # GitHub ends a hosted job at 360
     steps:

@@ -244,6 +244,19 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
     assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "macos-build"}
 
 
+def test_an_arm_release_waits_for_intels_tests_only_after_its_own_build():
+    """The wait holds one of the account's 20 runners: it starts after the build, which publish
+    needs too, and a failed build ends the release without it."""
+    job, gb = _jobs()["intel-tests"], _builds()
+    builds = {"linux-build", "windows-arm64", "macos-build"}
+    assert set(job["needs"]) == builds and "!failure()" in job["if"] and "!cancelled()" in job["if"]
+    for build in gb.RELEASE_JOBS:
+        if build.endswith("-arm64"):
+            assert len(builds & set(gb.needed_jobs(build, "5"))) == 1, build  # its own build, and only that one
+            assert "intel-tests" in _runs(build, "5") and "intel-tests" not in _runs(build)
+            assert "intel-tests" in gb.needed_jobs(build, "5")  # skipped after a failed build: the gate still stops
+
+
 def test_a_dropped_test_never_says_all_tests_passed():
     """GitHub cancels a job it finds no machine for, and neither failure() nor cancelled() sees it:
     1.2.553's Mac ARM run said "all tests passed" with two tests that never ran."""
