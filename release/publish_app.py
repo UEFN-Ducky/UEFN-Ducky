@@ -1731,7 +1731,7 @@ def run_unused_rust(run=None) -> None:
 def backend_test_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """The backend profile without fat LTO, for the tests only: the same optimized, GUI-subsystem
     build in target/backend, but incremental (15+ minutes of LTO per release down to a few).
-    Linux CI and the installer build keep the shipped LTO settings."""
+    linux-tests.yml builds its test backend without LTO too; the installer build keeps it."""
     env = dict(os.environ if base is None else base)
     env.update(CARGO_PROFILE_BACKEND_LTO="off", CARGO_PROFILE_BACKEND_CODEGEN_UNITS="256",
                CARGO_PROFILE_BACKEND_INCREMENTAL="true")
