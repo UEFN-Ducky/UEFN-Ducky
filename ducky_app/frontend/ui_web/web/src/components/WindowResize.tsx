@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getApi, isRemote } from "../hooks/usePanelApi";
+import { useZen } from "../utils/zen";
 import {
   beginNativeWindowResize,
   isNativeWindowChrome,
@@ -51,6 +52,7 @@ interface WindowResizeProps {
  */
 export function WindowResize({ focusMode = false, compactMode = false }: WindowResizeProps) {
   const [useNative, setUseNative] = useState(() => isNativeWindowChrome());
+  const zen = useZen();
   const minW = focusMode || compactMode ? SIDEBAR_ONLY_MIN_WIDTH : MAIN_MIN_WIDTH;
   const minH = focusMode || compactMode ? SIDEBAR_ONLY_MIN_WIDTH : MAIN_MIN_HEIGHT;
   const pending = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
@@ -153,18 +155,15 @@ export function WindowResize({ focusMode = false, compactMode = false }: WindowR
   };
 
   const edges = useNative ? NATIVE_GRIPS : GRIPS;
-  if (isRemote()) return null;
+  // In zen the window is the monitor: nothing to resize, and the top edge calls the tabs.
+  if (isRemote() || zen) return null;
 
   return createPortal(
     <>
       {edges.map((edge) => (
         <div
           key={edge}
-          // Top-edge grips sit above the focus window's hover band, so they double as
-          // the peek-header trigger (see .focus-top-edge-grip in global.css).
-          className={`no-drag window-resize-grip window-resize-grip--${edge}${
-            edge.startsWith("n") ? " focus-top-edge-grip" : ""
-          }`}
+          className={`no-drag window-resize-grip window-resize-grip--${edge}`}
           onPointerDown={onPointerDown(edge)}
           onMouseDown={(e) => {
             if (e.button !== 0 || !isNativeWindowChrome()) return;

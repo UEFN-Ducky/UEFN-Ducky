@@ -1,12 +1,14 @@
-/** Load enabled plugins' contributes.shell.boot scripts into the main window. */
+/** Load enabled plugins' contributes.shell.boot scripts: all in the main window, in a focus
+ *  window those of the plugins whose tabs it shows. */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { assetUrl } from "../remote/assetBase";
 import { getApi } from "../hooks/usePanelApi";
 import { patchPluginUiPrefs } from "../hooks/usePluginUiPrefs";
 import { pluginPrefsKey } from "../hooks/pluginPrefsStorage";
 import { usePluginContributions, type PluginShellBoot } from "../hooks/usePluginContributions";
 import { PLUGIN_UI_ROUTE_PREFIX } from "../plugin-ui/constants";
+import { parsePluginUiTabId } from "./types";
 import { scrubPluginShellInterference, setBrowserUiCover } from "./bridge";
 import {
   mountChoiceDropdown as mountHostChoiceDropdown,
@@ -184,11 +186,12 @@ declare global {
   }
 }
 
-function runBootCleanup(pluginId: string): void {
+/** `tabClosed`: the plugin stays on, only its last tab left this window. */
+function runBootCleanup(pluginId: string, tabClosed = false): void {
   const pid = (pluginId || "").trim().toLowerCase();
   // Translation disable/uninstall: force default language even if boot cleanup throws
   // or the script never registered (keep-data must not leave UI stuck translated).
-  if (pid === "translation") {
+  if (pid === "translation" && !tabClosed) {
     try {
       patchPluginUiPrefs("translation", { language: "en" });
     } catch (err) {
@@ -216,9 +219,23 @@ function bootUrl(boot: PluginShellBoot): string {
   return assetUrl(`${PLUGIN_UI_ROUTE_PREFIX}/${boot.plugin_id}/${entry}?t=${Date.now()}`);
 }
 
-/** Mount shell.boot scripts for enabled plugins; unload when disabled. */
-export function usePluginShellBoots(): void {
+/** The plugins whose panels are open in these tabs, each once. */
+export function openPluginIds(tabs: readonly { id: string }[]): string[] {
+  const ids = tabs.map((tab) => parsePluginUiTabId(tab.id)?.pluginId).filter((id): id is string => !!id);
+  return [...new Set(ids)].sort();
+}
+
+/** Mount shell.boot scripts for enabled plugins (`only` these ids, when given); unload when
+ *  disabled or no longer in `only`. */
+export function usePluginShellBoots(only?: readonly string[]): void {
   const contrib = usePluginContributions();
+  // By content: a caller's new array with the same ids changes nothing.
+  const onlyKey = only?.map((id) => id.trim().toLowerCase()).join("\0");
+  const boots = useMemo(() => {
+    if (onlyKey === undefined) return contrib.shell_boots;
+    const ids = new Set(onlyKey.split("\0"));
+    return contrib.shell_boots.filter((b) => ids.has(b.plugin_id.trim().toLowerCase()));
+  }, [contrib.shell_boots, onlyKey]);
   const loaded = useRef(new Map<string, HTMLScriptElement>());
 
   // Escape hatch: stuck browser/settings overlays + native panes must not brick tabs.
@@ -236,7 +253,7 @@ export function usePluginShellBoots(): void {
   }, []);
 
   useEffect(() => {
-    const first = contrib.shell_boots[0];
+    const first = boots[0];
     const defaultApi = first ? makeHostApi(first.plugin_id) : null;
     // One frozen root — never Object.assign onto a frozen makeHostApi() result.
     window[HOST_KEY] = Object.freeze({
@@ -266,18 +283,19 @@ export function usePluginShellBoots(): void {
       forPlugin: (pluginId: string) => makeHostApi(pluginId),
     }) as Window[typeof HOST_KEY];
 
-    const wanted = new Set(contrib.shell_boots.map(bootKey));
+    const wanted = new Set(boots.map(bootKey));
+    const stillOn = new Set(contrib.shell_boots.map(bootKey));
 
     for (const [key, el] of [...loaded.current.entries()]) {
       if (!wanted.has(key)) {
         const pluginId = key.split("::")[0] || "";
-        runBootCleanup(pluginId);
+        runBootCleanup(pluginId, stillOn.has(key));
         el.remove();
         loaded.current.delete(key);
       }
     }
 
-    for (const boot of contrib.shell_boots) {
+    for (const boot of boots) {
       const key = bootKey(boot);
       if (loaded.current.has(key)) continue;
       const script = document.createElement("script");
@@ -304,10 +322,10 @@ export function usePluginShellBoots(): void {
       document.head.appendChild(script);
       loaded.current.set(key, script);
     }
-  }, [contrib.shell_boots, contrib.enabled_ids]);
+  }, [boots, contrib.shell_boots, contrib.enabled_ids]);
 }
 
-export function PluginShellBootBridge() {
-  usePluginShellBoots();
+export function PluginShellBootBridge({ only }: { only?: readonly string[] }) {
+  usePluginShellBoots(only);
   return null;
 }
