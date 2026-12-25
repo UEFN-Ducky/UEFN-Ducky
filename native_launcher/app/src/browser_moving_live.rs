@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow};
+
+use super::fullscreen_live::shown;
 use super::live::{click_and_type, devtools_on, Pc, TAB};
 use super::*;
 
@@ -84,6 +87,32 @@ fn live_a_page_moves_as_it_is() {
     assert_eq!(typed(TAB), json!("duckling"));
     assert_eq!(loads(&pc), before, "nothing was loaded again");
     assert!(!pc.site.was_asked("/old"));
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_a_page_takes_the_keyboard_only_in_the_window_the_person_is_in() {
+    let pc = Pc::new();
+    let (main, _) = window_of("main").unwrap();
+    let focus = Window::new(FOCUS);
+    let place = |show| set_bounds(TAB, [0.0, 0.0, 900.0, 600.0], [900.0, 600.0], show, "", Vec::new());
+    let has_it = || with(|p| p.get(TAB).map(|x| x.host)).is_some_and(|host| unsafe { IsChild(host, GetFocus()) }.as_bool());
+    shown(main);
+    shown(focus.0);
+    let _ = unsafe { SetActiveWindow(focus.0) }; // answers the one before it, here none
+    // The person is in the focus window while an agent opens this one in the main window.
+    assert_eq!(open(TAB, &pc.url("/"), "main", "keep")["ok"], json!(true));
+    place(true);
+    assert_eq!(pc.answer(TAB), "DONE");
+    assert!(wait_for(Duration::from_secs(1), || has_it().then_some(())).is_none());
+    assert_eq!(unsafe { GetActiveWindow() }, focus.0);
+    // They go to the main window: it doesn't take the keyboard late, but does when they come back to its tab.
+    let _ = unsafe { SetActiveWindow(main) };
+    place(true);
+    assert!(wait_for(Duration::from_secs(1), || has_it().then_some(())).is_none());
+    place(false);
+    place(true);
+    assert!(wait_for(Duration::from_secs(5), || has_it().then_some(())).is_some());
 }
 
 #[test]

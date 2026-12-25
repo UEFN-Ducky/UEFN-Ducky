@@ -4,6 +4,7 @@
 //! `cargo test -p ducky-launcher --lib live_extension_window -- --ignored --test-threads=1`.
 
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 
 use super::live::*;
 use super::popup::{reset, sent};
@@ -107,6 +108,24 @@ fn live_extension_window_knows_the_page_and_has_its_size() {
     let state = state_of(POPUP);
     assert_eq!((&state["extension"], &state["size"]), (&json!(id), &json!([320.0, 240.0])));
     assert!(with(|p| p.get(TAB).is_some_and(|x| x.shown())), "the page stays under it");
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_extension_window_closes_when_the_keyboard_leaves_it_and_not_before() {
+    let pc = Pc::new();
+    let id = with_extension(&pc);
+    let (main, _) = window_of("main").unwrap();
+    fullscreen_live::shown(main);
+    let _ = unsafe { SetActiveWindow(main) }; // answers the one before it, here none
+    let closed = || sent().iter().any(|e| e["type"] == "browser_pane_close_window" && e["pane_id"] == POPUP).then_some(());
+    assert_eq!(open(POPUP, &format!("ducky-extension:{id}/popup"), "main", "keep")["ok"], json!(true));
+    set_bounds(POPUP, [700.0, 0.0, 320.0, 240.0], [1200.0, 800.0], true, "", Vec::new());
+    pc.answer(POPUP);
+    // It has the keyboard since before its page was there, and that one loads twice.
+    assert_eq!(wait_for(Duration::from_secs(2), closed), None);
+    let _ = unsafe { SetFocus(Some(main)) };
+    assert_eq!(wait_for(Duration::from_secs(5), closed), Some(()));
 }
 
 #[test]

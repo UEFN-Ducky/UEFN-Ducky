@@ -36,6 +36,7 @@ import { WINDOW_ID } from "../tabs/tabRegistryClient";
 import { PluginChatDock, useDock } from "./PluginChatDock";
 import { dockSnapshot, dropDock, registerChatLookup } from "./pluginChatDockStore";
 import { panelItemKey, subscribePanelItems, takePanelItem } from "./panelOpenItem";
+import { noteAgentsTab } from "./openPluginUiTab";
 import { subscribeZen } from "../utils/zen";
 
 export type PluginChatOverlayProps = {
@@ -249,6 +250,8 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
       ) {
         if (event.type === "browser_pane_state") {
           noteBrowserPaneWindow(event.pane_id, (event as { wid?: unknown }).wid);
+        } else if (event.type === "browser_tab_command") {
+          noteAgentsTab(tabId);
         }
         win.postMessage({ channel: BRIDGE_CHANNEL, event }, "*");
         return;

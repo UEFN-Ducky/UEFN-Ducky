@@ -25,7 +25,7 @@ window.__seen={first:document.scripts.length===0,state:document.readyState,chrom
 })()"#;
 
 fn page() -> ICoreWebView2 {
-    with(|p| p.get(TAB).and_then(|x| x.webview.clone())).expect("the page")
+    wait_for(Duration::from_secs(60), || with(|p| p.get(TAB).and_then(|x| x.webview.clone()))).expect("the page")
 }
 
 /// What `js` gives on the page; Null when it says nothing.
@@ -52,6 +52,7 @@ fn link() -> String {
 const BUTTON: &str = "[...document.querySelectorAll('button')].find(b=>!b.closest('header,[role=banner],a')&&b.getClientRects().length&&/chrome|edge/i.test(b.innerText))";
 
 fn press() {
+    session::ask(&page(), "Emulation.setFocusEmulationEnabled", json!({"enabled": true}), |_| ());
     let at = eval(&format!("(()=>{{const r={BUTTON}.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]}})()"));
     for (kind, button) in [("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")] {
         let mouse = json!({"type": kind, "x": at[0], "y": at[1], "button": button, "clickCount": 1});
@@ -81,18 +82,20 @@ fn live_store_page_button_adds_and_removes() {
     let pc = Pc::with_args(|_| INTERNET.into());
     pc.open(TAB, &link(), "keep");
     until(&format!("document.readyState==='complete'&&!!{BUTTON}"));
+    wait_for(Duration::from_secs(5), || None::<()>); // the store's button works a moment after it shows
 
     person_presses(false);
     press();
     let asked = wait_for(Duration::from_secs(90), || Some(questions()).filter(|q| !q.is_empty())).expect("a question");
     assert!(asked[0].contains("uBlock Origin Lite"), "{asked:?}");
     assert_eq!(extensions::is_on("", ID), None, "the person said no");
+    wait_for(Duration::from_secs(3), || None::<()>); // the store takes the no first
 
     person_presses(true);
     press();
     assert!(wait_for(Duration::from_secs(90), || extensions::is_on("", ID)).is_some_and(|on| on), "never added");
     until(&format!("chrome.webstorePrivate.getExtensionStatus('{ID}').then(s=>s==='enabled')"));
-    assert_eq!(eval(&format!("chrome.management.getAll().then(l=>l.map(e=>e.id).join())")), json!(ID));
+    assert_eq!(eval("chrome.management.getAll().then(l=>l.map(e=>e.id).join())"), json!(ID));
 
     // From the page itself, once the press is long over: nobody asked for it.
     wait_for(Duration::from_secs(6), || None::<()>);

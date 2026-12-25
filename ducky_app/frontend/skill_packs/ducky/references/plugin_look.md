@@ -248,9 +248,13 @@ The kit already does this; prefer the kit.
   pushes `{ event: { type: "panel.visibility", visible } }` on every show and hide
   and on load. Pause timers, polling, animation loops, audio and video while
   `visible` is false; `document.visibilityState` does **not** change.
-- Moving a tab to a floating window (or back) **reloads the page** there. Keep
-  anything that must survive in `prefs.set` (small UI choices) or `data.put`
-  (records), never only in page memory, and restore it on load.
+- Moving a tab to a window of its own (or back) **reloads the page** there; a split or
+  another group of the same window keeps it. Keep anything that must survive in
+  `prefs.set` (small UI choices) or `data.put` (records), never only in page memory,
+  and restore it on load.
+- `{ event: { type: "panel.window", focus, zen } }` comes on load and when it changes:
+  `focus` is a window of its own (drop your outer margin there), `zen` that window over
+  the whole monitor. Read it with `window.get`, switch it with `window.zen {on}`.
 
 ```js
 window.addEventListener("message", (ev) => {

@@ -140,6 +140,21 @@ it("a tab dragged over another tab shows the group's squares, and its drop arriv
   expect(calls.onDropTab.mock.calls[0].slice(0, 3)).toEqual(["g1", "chat-a", "g1"]);
 });
 
+it("a file's editor never hears of a dragged tab, and still gets other text", () => {
+  const view = render(<SplitEditorLayout {...props(one("file"))} />);
+  const editor = view.getByTestId("file");
+  const heard: string[] = [];
+  for (const type of ["dragover", "drop"]) editor.addEventListener(type, () => heard.push(type));
+  beginEditorTabDrag("chat-a", "g1");
+  drag("dragOver", editor, ["text/plain"]);
+  drag("drop", editor, ["text/plain"]);
+  expect(heard).toEqual([]);
+  expect(calls.onDropTab).toHaveBeenCalledTimes(1);
+  endEditorTabDrag();
+  drag("drop", editor, ["text/html"]);
+  expect(heard).toEqual(["drop"]);
+});
+
 it("a file from Windows opens over a panel, and a chat keeps it for itself", () => {
   const onDocument = vi.fn();
   document.addEventListener("drop", onDocument);

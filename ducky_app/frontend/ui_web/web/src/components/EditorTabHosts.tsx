@@ -285,7 +285,8 @@ export function EditorTabHosts({
 
 /** A drag over a tab, sent once more from the slot, where the group hears it: its squares and
  * its drop work as if the tab were drawn inside it. The first event ends here, so the page's
- * own listeners get one, too. A chat takes a file for itself. */
+ * own listeners get one, too, and a file's editor none: it wrote the dragged tab's text into
+ * the file. A chat takes a file for itself. */
 function handDragToGroup(slot: HTMLElement, e: DragEvent): void {
   if (e.target === slot || !e.dataTransfer) return;
   if (dragHasOsFiles(e.dataTransfer) ? isChatAttachDropTarget(e.target) : !isEditorTabDrag({ dataTransfer: e.dataTransfer })) return;
@@ -339,16 +340,17 @@ export function EditorTabSlot({ hostKey, tab, groupId, active }: {
     slot.addEventListener("mousedown", focus);
     slot.addEventListener("mousedown", pin, true);
     slot.addEventListener("keydown", pin, true);
-    slot.addEventListener("dragover", drag);
+    // On the way down, before what is in the tab.
+    slot.addEventListener("dragover", drag, true);
     slot.addEventListener("dragleave", drag);
-    slot.addEventListener("drop", drag);
+    slot.addEventListener("drop", drag, true);
     return () => {
       slot.removeEventListener("mousedown", focus);
       slot.removeEventListener("mousedown", pin, true);
       slot.removeEventListener("keydown", pin, true);
-      slot.removeEventListener("dragover", drag);
+      slot.removeEventListener("dragover", drag, true);
       slot.removeEventListener("dragleave", drag);
-      slot.removeEventListener("drop", drag);
+      slot.removeEventListener("drop", drag, true);
     };
   }, [apart]);
 

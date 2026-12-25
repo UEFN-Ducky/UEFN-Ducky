@@ -1,5 +1,9 @@
 //! Files a page saves: how far each one is, for the Browser's own list, and what the person does
-//! with it there. Edge's list never opens. A page nobody sees saves nothing.
+//! with it there. Edge's list never opens. A page nobody sees starts none.
+//!
+//! WebView2 finishes no file without its page, so a file that is still coming when its tab closes
+//! keeps the page, hidden and empty ([`keep`]). Until Dec 25 2026 it stayed at its last percent for
+//! ever, under a name of the engine's.
 //!
 //! To the page, at most four times a second for each file: `browser_pane_download {pane_id, id,
 //! name, bytes, total, state, why, resume, program}`; `total` 0: the site didn't say. The list
@@ -14,12 +18,14 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{BytesReceivedChangedEventHandler, DownloadStartingEventHandler, StateChangedEventHandler};
-use windows::core::{Interface, HSTRING};
+use windows::core::{w, Interface, HSTRING};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::SetParent;
 
 use super::ask::Ask;
 use super::guard::{self, hand_over, is_program, refused, seen};
-use super::popup::window_part;
-use super::{kept, later, push, read_bool, read_pwstr, with};
+use super::popup::{self, window_part};
+use super::{apply, close, kept, later, push, read_bool, read_pwstr, window_of, with, Pane};
 
 /// Between two events about one file.
 const PACE: Duration = Duration::from_millis(250);
@@ -27,10 +33,15 @@ const PACE: Duration = Duration::from_millis(250);
 const MOST: usize = 100;
 const GONE: &str = "The file isn't there any more.";
 const UNKNOWN: &str = "no such download";
+const UNFINISHED: &str = "It couldn't be finished";
+/// Before the number of a page that lost its tab, instead of its id ([`keep`]).
+const UNSEEN: &str = "~files:";
 
 struct File {
     id: String,
     pane: String,
+    /// The number of its page's control: the id may name another page by now.
+    gen: u64,
     wid: String,
     private: bool,
     path: PathBuf,
@@ -49,6 +60,11 @@ struct File {
 impl File {
     fn name(&self) -> String {
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// It is still coming, or can go on.
+    fn is_open(&self) -> bool {
+        self.state == "running" || self.resume
     }
 
     fn row(&self) -> Value {
@@ -121,7 +137,7 @@ fn why(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> &'static str {
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED => {
             "The site doesn't allow it"
         }
-        _ => "It couldn't be finished",
+        _ => UNFINISHED,
     }
 }
 
@@ -135,7 +151,7 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windo
             return Ok(()); // an extension's file on the store's page (`browser_store_page.rs`)
         }
         let path = PathBuf::from(read_pwstr(|p| a.ResultFilePath(p)));
-        if !seen(&key, gen) {
+        if !seen(&key, gen) && !popup::is_coming(&key, gen) {
             a.SetCancel(true)?;
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             refused(&key, gen, format!("downloading {name}"));
@@ -154,12 +170,12 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windo
 
 unsafe fn start(pane: &str, gen: u64, path: PathBuf, op: ICoreWebView2DownloadOperation) -> windows::core::Result<()> {
     let Some((wid, private)) = with(|p| p.live(pane, gen).map(|x| (x.wid.clone(), x.private))) else { return Ok(()) };
-    forget_old();
+    settle();
     let id = files(|f| {
         f.last += 1;
         let id = format!("d{}", f.last);
         let (pane, op) = (pane.to_string(), Some(op.clone()));
-        f.list.push(File { id: id.clone(), pane, wid, private, path, bytes: 0, total: 0, state: "running", why: "", resume: false, op, told: None });
+        f.list.push(File { id: id.clone(), pane, gen, wid, private, path, bytes: 0, total: 0, state: "running", why: "", resume: false, op, told: None });
         id
     });
     let mut token = Default::default();
@@ -176,6 +192,7 @@ unsafe fn start(pane: &str, gen: u64, path: PathBuf, op: ICoreWebView2DownloadOp
     }));
     op.add_StateChanged(&changed, &mut token)?;
     look(&id, &op);
+    popup::has_a_file(pane, gen);
     Ok(())
 }
 
@@ -196,12 +213,11 @@ fn look(id: &str, op: &ICoreWebView2DownloadOperation) {
         COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => ("stopped", why(reason)),
         _ => ("running", ""),
     };
-    let over = state == "done" || (state == "stopped" && !resume);
     let told = files(|f| {
         let file = f.list.iter_mut().find(|x| x.id == id)?;
         let changed = (file.state, file.why) != (state, why);
         (file.bytes, file.total, file.state, file.why, file.resume) = (bytes, total, state, why, resume);
-        let ended = if over { file.op.take() } else { None };
+        let ended = if file.is_open() { None } else { file.op.take() };
         let now = Instant::now();
         let due = is_due(file.told, now, changed);
         if due {
@@ -210,25 +226,112 @@ fn look(id: &str, op: &ICoreWebView2DownloadOperation) {
         Some((ended, due.then(|| (file.pane.clone(), file.wid.clone(), file.row()))))
     });
     let Some((ended, event)) = told else { return };
+    if let Some((pane, wid, row)) = event {
+        tell(&pane, &wid, &row);
+    }
     if ended.is_some() {
         later(move || drop(ended)); // this is an event of its own
-    }
-    if let Some((pane, wid, row)) = event {
-        // The window the page is in now.
-        push(&with(|p| p.get(&pane).map(|x| x.wid.clone())).unwrap_or(wid), &row);
+        settle();
     }
 }
 
-/// A private window's files leave the list with it, and the oldest go when it is long.
-fn forget_old() {
-    let open: Vec<String> = with(|p| p.list.iter().filter(|x| x.private).map(|x| window_part(&x.id).to_string()).collect());
-    let gone = files(|f| f.forget(|window| open.iter().any(|w| w == window)));
-    if !gone.is_empty() {
-        later(move || drop(gone));
+/// To the window its Browser is in now, or was in last.
+fn tell(pane: &str, was: &str, row: &Value) {
+    let wid = with(|p| p.list.iter().find(|x| window_part(&x.id) == window_part(pane)).map(|x| x.wid.clone()));
+    push(wid.as_deref().unwrap_or(was), row);
+}
+
+pub(super) fn is_unseen(id: &str) -> bool {
+    id.starts_with(UNSEEN)
+}
+
+/// The tabs of these pages closed. One with a file that is still coming goes on without its tab, until
+/// [`settle`] closes it after the last one. The others are given back. A private window keeps none
+/// longer than its own pages.
+pub(super) fn keep(closing: Vec<Pane>) -> Vec<Pane> {
+    let Some((main, _)) = window_of("main") else { return closing };
+    let stays = |x: &Pane| {
+        let beside = |o: &Pane| o.private && !is_unseen(&o.id) && window_part(&o.id) == window_part(&x.id);
+        files(|f| f.has_open(x.gen)) && (!x.private || with(|p| p.list.iter().any(beside)))
+    };
+    let (coming, gone): (Vec<Pane>, Vec<Pane>) = closing.into_iter().partition(stays);
+    coming.into_iter().for_each(|x| go_on(x, main));
+    gone
+}
+
+/// Hidden, silent and empty: what the page itself did, a call or a song, ends as with its tab. It
+/// stays on the list of pages, so its logins are noted and Ducky's end closes it like any other.
+fn go_on(mut x: Pane, main: HWND) {
+    let (gen, host, page) = (x.gen, x.host, x.webview.clone());
+    let wid = std::mem::replace(&mut x.wid, "main".into());
+    files(|f| f.list.iter_mut().filter(|f| f.gen == gen).for_each(|f| f.wid.clone_from(&wid)));
+    let id = format!("{UNSEEN}{gen}");
+    x.id.clone_from(&id);
+    (x.css, x.visible, x.waits, x.behind_until) = ([0.0; 4], false, false, None);
+    with(|p| p.list.push(x));
+    apply(&id);
+    unsafe {
+        let _ = SetParent(host, Some(main)); // the window it was in may close
+        let Some(page) = page else { return };
+        if let Ok(w8) = page.cast::<ICoreWebView2_8>() {
+            let _ = w8.SetIsMuted(true);
+        }
+        let _ = page.Navigate(w!("about:blank"));
     }
 }
+
+/// The browser of the page with this number died, and its files with it.
+pub(super) fn died(gen: u64) {
+    let unseen = with(|p| p.list.iter().find(|x| x.gen == gen && is_unseen(&x.id)).map(|x| x.id.clone()));
+    if let Some(id) = unseen {
+        later(move || drop(close(&id))); // this is an event of its own
+    }
+    settle();
+}
+
+/// A page closed or a file is over: a private window's files leave the list with it, the oldest go
+/// when it is long, a file whose page is gone has stopped, and a page that stayed for its files only
+/// closes.
+pub(super) fn settle() {
+    let pages: Vec<(String, u64, bool)> = with(|p| p.list.iter().map(|x| (x.id.clone(), x.gen, x.private)).collect());
+    let private: Vec<&str> = pages.iter().filter(|(id, _, private)| *private && !is_unseen(id)).map(|(id, ..)| window_part(id)).collect();
+    let (gone, stopped, over) = files(|f| {
+        let gone = f.forget(|window| private.contains(&window));
+        let stopped = f.stop(|gen| pages.iter().all(|(_, page, _)| *page != gen));
+        let over: Vec<String> = pages.iter().filter(|(id, gen, _)| is_unseen(id) && !f.has_open(*gen)).map(|(id, ..)| id.clone()).collect();
+        (gone, stopped, over)
+    });
+    let (ops, rows): (Vec<_>, Vec<_>) = stopped.into_iter().unzip();
+    for (pane, wid, row) in rows {
+        tell(&pane, &wid, &row);
+    }
+    if !gone.is_empty() || !ops.is_empty() || !over.is_empty() {
+        // This may be an event of theirs.
+        later(move || {
+            drop((gone, ops));
+            over.iter().for_each(|id| drop(close(id)));
+        });
+    }
+}
+
+/// A file that stopped with its page: what to let go of, and whom to tell what.
+type Stopped = (Option<ICoreWebView2DownloadOperation>, (String, String, Value));
 
 impl Files {
+    /// Is a file of the page with this number still coming?
+    fn has_open(&self, gen: u64) -> bool {
+        self.list.iter().any(|x| x.gen == gen && x.is_open())
+    }
+
+    fn stop(&mut self, is_gone: impl Fn(u64) -> bool) -> Vec<Stopped> {
+        let lost = self.list.iter_mut().filter(|x| x.is_open() && is_gone(x.gen));
+        lost.map(|x| {
+            (x.state, x.why, x.resume) = ("stopped", UNFINISHED, false);
+            (x.op.take(), (x.pane.clone(), x.wid.clone(), x.row()))
+        })
+        .collect()
+    }
+
     fn forget(&mut self, is_open: impl Fn(&str) -> bool) -> Vec<File> {
         let (mut gone, mut stay): (Vec<File>, Vec<File>) =
             std::mem::take(&mut self.list).into_iter().partition(|x| x.private && !is_open(window_part(&x.pane)));
@@ -250,7 +353,7 @@ fn failed(why: &str) -> Value {
 pub(super) fn command(call_id: &str, pid: &str, arg: Option<&Value>) -> Option<Value> {
     let word = |name: &str| arg.and_then(|a| a.get(name)).and_then(Value::as_str).unwrap_or_default().to_string();
     let (id, action) = (word("id"), word("do"));
-    forget_old();
+    settle();
     if action == "list" {
         let rows: Vec<Value> = files(|f| f.list.iter().filter(|x| x.is_for(pid)).map(File::row).collect());
         return Some(json!({"ok": true, "downloads": rows}));
@@ -323,6 +426,7 @@ mod tests {
         File {
             id: id.into(),
             pane: pane.into(),
+            gen: 7,
             wid: "main".into(),
             private: pane == PRIVATE,
             path: path.into(),
@@ -425,6 +529,56 @@ mod tests {
         assert_eq!(f.forget(|_| false).len(), 1);
         assert_eq!(sees(&f, TAB), ["d1"]);
         assert_eq!(sees(&f, PRIVATE), Vec::<String>::new());
+    }
+
+    /// The pages on the launcher's list, after what waits for the message loop.
+    fn pages() -> Vec<String> {
+        super::super::LATER.take().into_iter().for_each(|job| job());
+        with(|p| p.list.iter().map(|x| x.id.clone()).collect())
+    }
+
+    #[test]
+    fn a_page_outlives_its_tab_while_a_file_is_still_coming() {
+        let _main = super::super::moving_live::Window::new("main");
+        let other = "plugin:browser:browser::t2";
+        let open = |id: &str| super::super::new_pane(id, "focus-1", id.contains("~private"), HWND::default());
+        let from = |id: &str, page: &str, gen: u64, state| File { gen, ..file(id, page, Path::new("a.zip"), state) };
+        let said = |n: usize| files(|f| f.list.get(n).map(|x| (x.state, x.why, x.wid.clone())));
+        let (one, two) = (open(TAB), open(other));
+        files(|f| f.list = vec![from("d1", TAB, one, "running"), from("d2", other, two, "done")]);
+        close(other);
+        assert_eq!(pages(), [TAB], "its file is there already");
+        close(TAB);
+        let unseen = format!("{UNSEEN}{one}");
+        assert_eq!(pages(), [unseen.as_str()]);
+        assert_eq!(with(|p| p.get(&unseen).map(|x| (x.wid.clone(), x.visible))), Some(("main".into(), false)), "its window may close");
+        assert_eq!(said(0), Some(("running", "", "focus-1".into())));
+        files(|f| f.list[0].state = "done");
+        settle();
+        assert_eq!(pages(), Vec::<String>::new());
+
+        // Its browser died: no word of the file ever comes again.
+        let (three, four) = (open(TAB), open(other));
+        files(|f| f.list = vec![from("d3", TAB, three, "running"), from("d4", other, four, "running")]);
+        close(TAB);
+        died(three);
+        assert_eq!(pages(), [other]);
+        assert_eq!((said(0), said(1)), (Some(("stopped", UNFINISHED, "focus-1".into())), Some(("running", "", "main".into()))));
+        with(|p| p.get(other).map(|x| x.gen += 1));
+        settle();
+        assert_eq!(said(1), Some(("stopped", UNFINISHED, "main".into())));
+        with(|p| p.list.clear());
+
+        // A private window takes its files along, and a tab of it doesn't.
+        let beside = PRIVATE.replace("::t1", "::t2");
+        let five = open(PRIVATE);
+        open(&beside);
+        files(|f| f.list = vec![from("d5", PRIVATE, five, "running")]);
+        close(PRIVATE);
+        assert_eq!(pages(), [beside.clone(), format!("{UNSEEN}{five}")]);
+        close(&beside);
+        assert_eq!(pages(), Vec::<String>::new());
+        assert_eq!(said(0), None);
     }
 
     #[test]

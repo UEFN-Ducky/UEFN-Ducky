@@ -185,5 +185,6 @@ def test_focus_windows_keep_their_tab_groups(rust_store):
     assert call("close_focus_window", "file:b", "", "") is None
     assert call("list_focus_tab_ids") == ["terminal:t"]
     assert (call("is_focus_window"), call("dock_focus_window_beside_main")) == (False, None)
+    assert call("focus_window_ready", "no-such-window", "hooks") is None
     call("close_all_focus_windows")
     assert call("list_focus_tab_ids") == []

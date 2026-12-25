@@ -103,3 +103,25 @@ it("reports the card's size once per question, 480 px wide at most", () => {
     height.mockRestore();
   }
 });
+
+it("scrolls only while its window is smaller than the card", () => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(210);
+  const cut = () => document.body.classList.contains("is-cut");
+  const grow = (to: number) => {
+    window.innerHeight = to;
+    fireEvent(window, new Event("resize"));
+  };
+  try {
+    window.innerHeight = 100;
+    render(<AskPage />);
+    host.ask({ id: 11, kind: "leave" });
+    expect(cut()).toBe(true);
+    grow(210);
+    expect(cut()).toBe(false);
+    grow(209);
+    expect(cut()).toBe(true);
+  } finally {
+    height.mockRestore();
+    grow(768);
+  }
+});

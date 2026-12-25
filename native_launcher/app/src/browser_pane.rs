@@ -61,6 +61,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, SetWindowRgn, HBRUSH, RGN_DIFF};
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -166,6 +167,9 @@ use logins::clear_browsing_data;
 use shield::{clean_tracking, shield_hosts};
 
 const HOST_CLASS: PCWSTR = w!("DuckyBrowserPane");
+/// What Ducky's page says of a page that comes on screen but is not to take the keyboard: the person
+/// types in Ducky, or an agent opened it (`bridge.ts`).
+const KEYBOARD_STAYS: &str = "keyboard_stays";
 /// The shades behind a page ([`watch_backdrop`]).
 const DARK: u8 = 16;
 const WHITE: u8 = 255;
@@ -633,6 +637,13 @@ impl Panes {
         self.list.iter_mut().find(|p| p.id == id && p.gen == gen)
     }
 
+    /// These leave the list.
+    fn take(&mut self, which: impl Fn(&Pane) -> bool) -> Vec<Pane> {
+        let (gone, stay) = std::mem::take(&mut self.list).into_iter().partition(which);
+        self.list = stay;
+        gone
+    }
+
     /// A pane's control is dead or must close: its late events change nothing any more, and
     /// [`start`] opens the page it showed with a new one.
     fn forget_control(&mut self, id: &str) -> Option<(HWND, Option<ICoreWebView2Controller>)> {
@@ -698,7 +709,8 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
         "browser_pane_state" => state_of(&arg_str(args, 0)),
         "browser_pane_close" => close(&arg_str(args, 0)),
         "browser_pane_list" => {
-            let panes: Vec<Value> = with(|p| p.list.iter().map(Pane::state).collect::<Vec<_>>()).into_iter().map(told).collect();
+            let open = with(|p| p.list.iter().filter(|x| !downloads::is_unseen(&x.id)).map(Pane::state).collect::<Vec<_>>());
+            let panes: Vec<Value> = open.into_iter().map(told).collect();
             json!({"ok": true, "pane_count": panes.len(), "panes": panes})
         }
         "browser_pane_hide_all" => hide_all(asker),
@@ -976,12 +988,13 @@ fn new_pane(id: &str, wid: &str, private: bool, host: HWND) -> u64 {
     })
 }
 
+/// `why`: what hides the page, or [`KEYBOARD_STAYS`] for one that is shown.
 fn set_bounds(pid: &str, css: [f64; 4], viewport: [f64; 2], show: bool, why: &str, holes: Vec<[f64; 4]>) -> Value {
     let found = with(|p| {
         let x = p.get(pid)?;
         x.holes = holes;
         let lifted = x.hidden_why.starts_with("covered_by") || x.hidden_why.starts_with("ui_cover");
-        x.take_focus = x.take_focus || (show && !x.visible && !lifted);
+        x.take_focus = !(show && why == KEYBOARD_STAYS) && (x.take_focus || (show && !x.visible && !lifted));
         x.hidden_why = if show { String::new() } else if why.is_empty() { "hidden".into() } else { why.to_string() };
         x.css = css;
         x.viewport = viewport;
@@ -1168,12 +1181,16 @@ fn close(pid: &str) -> Value {
     let full: Vec<String> =
         with(|p| p.list.iter().filter(|x| x.full.is_some() && !pid.is_empty() && owned(pid, &x.id)).map(|x| x.id.clone()).collect());
     full.iter().for_each(|id| fullscreen::leave(id));
-    let gone: Vec<Pane> = with(|p| {
-        let (gone, keep) = std::mem::take(&mut p.list).into_iter().partition(|x| !pid.is_empty() && owned(pid, &x.id));
-        p.list = keep;
-        gone
-    });
+    let gone = with(|p| p.take(|x| !pid.is_empty() && owned(pid, &x.id)));
     let closed = !gone.is_empty();
+    let gone = if downloads::is_unseen(pid) { gone } else { downloads::keep(gone) };
+    leave_profile(gone);
+    downloads::settle();
+    json!({"ok": true, "closed": closed})
+}
+
+/// These pages close, the last one of a profile after its cookies are noted.
+fn leave_profile(gone: Vec<Pane>) {
     // The last saved page of a profile: its browser ends with it, or lets go of the profile, and
     // forgets the cookies without an end date. They are noted first; the page is off the screen at
     // once. (A window's pages all are of one profile.)
@@ -1181,9 +1198,7 @@ fn close(pid: &str) -> Value {
     let others = with(|p| p.list.iter().any(|x| x.ready && !x.private && Some(&x.profile) == profile.as_ref()));
     let last = gone.iter().find(|x| x.ready && !x.private && !others).and_then(|x| x.webview.clone());
     let going = Going(gone);
-    let Some(profile) = profile.filter(|_| !others) else {
-        return json!({"ok": true, "closed": closed});
-    };
+    let Some(profile) = profile.filter(|_| !others) else { return };
     if let Some(page) = last {
         for pane in &going.0 {
             let _ = unsafe { ShowWindow(pane.host, SW_HIDE) };
@@ -1203,7 +1218,6 @@ fn close(pid: &str) -> Value {
     } else {
         session::closed(&profile);
     }
-    json!({"ok": true, "closed": closed})
 }
 
 /// Pages that are off the list. Their controls close with this.
@@ -1255,6 +1269,7 @@ pub(super) fn wants_time() -> bool {
 fn let_go() -> Vec<(String, bool)> {
     warm::drop_it();
     drop(with(|p| std::mem::take(&mut p.leaving)));
+    drop(Going(with(|p| p.take(|x| downloads::is_unseen(&x.id)))));
     let (pages, controls) = with(|p| {
         p.env = None;
         let pages: Vec<(String, bool)> = p.list.iter().map(|x| (x.id.clone(), x.private)).collect();
@@ -1265,6 +1280,7 @@ fn let_go() -> Vec<(String, bool)> {
         let _ = unsafe { control.Close() };
     }
     pages.iter().for_each(|(id, _)| apply(id));
+    downloads::settle();
     pages
 }
 
@@ -1322,12 +1338,7 @@ pub(super) fn account_is(id: &str) {
 
 fn switch(id: &str) {
     let Some(was) = with(|p| p.account.replace(id.to_string())).filter(|was| was != id) else { return };
-    let gone: Vec<Pane> = with(|p| {
-        let (gone, stay) = std::mem::take(&mut p.list).into_iter().partition(|x| was != LOCAL && is_browsers(&x.id));
-        p.list = stay;
-        gone
-    });
-    drop(Going(gone));
+    drop(Going(with(|p| p.take(|x| was != LOCAL && is_browsers(&x.id)))));
     let stay = let_go();
     lock::account_changed();
     for (id, _) in &stay {
@@ -1500,7 +1511,8 @@ fn apply(id: &str) {
             // It sits at 0,0 in the host and never sees the host move: untold, its page's
             // dropdowns, right-click menus and tooltips open where the pane used to be.
             let _ = c.NotifyParentWindowPositionChanged();
-            if focus {
+            // Only in the window the person is in: another one would come to the front with it.
+            if focus && GetParent(host).is_ok_and(|window| window == GetActiveWindow()) {
                 let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
         }
@@ -1578,6 +1590,7 @@ fn browser_gone(id: &str, gen: u64) {
         }
         later(move || drop((env, control))); // this is an event of theirs
     }
+    downloads::died(gen);
 }
 
 fn on_controller(id: &str, gen: u64, ctrl: Option<ICoreWebView2Controller>) {
@@ -2051,6 +2064,24 @@ mod tests {
         assert!(seen("b::t1") && !seen("c::t1"));
         assert_eq!(hide_all(asking_window(&shim::tag_id("focus-1", "js-2")))["hidden"], json!(1));
         assert!(!seen("b::t1"));
+        with(|p| p.list.clear());
+    }
+
+    /// Dec 25 2026: an agent opened a page beside the chat, and the rest of the person's sentence went
+    /// into it.
+    #[test]
+    fn a_page_an_agent_shows_leaves_the_keyboard() {
+        let place = |show, why| set_bounds("b::t1", [0.0, 0.0, 900.0, 600.0], [900.0, 600.0], show, why, Vec::new());
+        let wants = || with(|p| p.get("b::t1").map(|x| x.take_focus)).unwrap();
+        new_pane("b::t1", "main", true, HWND::default());
+        assert!(wants());
+        place(true, KEYBOARD_STAYS);
+        assert!(!wants());
+        place(true, "");
+        assert!(!wants(), "it was on screen already");
+        place(false, "tab_off_screen");
+        place(true, "");
+        assert!(wants(), "the person came back to it");
         with(|p| p.list.clear());
     }
 

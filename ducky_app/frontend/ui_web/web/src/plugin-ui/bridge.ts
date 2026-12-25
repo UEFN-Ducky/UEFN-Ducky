@@ -10,7 +10,8 @@ import { pluginLlmCompleteAsync } from "./pluginLlmAsync";
 import { BRIDGE_CHANNEL, PANEL_ACTION_PREFIX } from "./constants";
 import { requestOpenSettings } from "../navigation/openSettingsTab";
 import type { SettingsTab } from "../views/SettingsView";
-import { requestOpenPluginUiTab } from "./openPluginUiTab";
+import { isTextEditingContext } from "../navigation/useUndoShortcuts";
+import { isAgentsTab, requestOpenPluginUiTab } from "./openPluginUiTab";
 import { requestPanelItem } from "./panelOpenItem";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { getDirectTransport } from "../remote/directTransport";
@@ -538,6 +539,17 @@ function showPaneUncovered(paneId: string, iframe: HTMLIFrameElement, x: number,
   return st.shot === "pending" && now - st.since < SNAPSHOT_WAIT_MS;
 }
 
+/** Instead of a reason to hide, for a page that is shown (the launcher's word). */
+const KEYBOARD_STAYS = "keyboard_stays";
+
+/** A page that comes on screen takes the keyboard, as in any browser: but not out of a field of
+ * Ducky's the person types in, and not because an agent opened it. */
+function keyboardStays(paneId: string, iframe: HTMLIFrameElement): boolean {
+  const at = document.hasFocus() ? document.activeElement : null;
+  if (at === iframe) return false; // the person is in this very panel
+  return isTextEditingContext(at) || isAgentsTab(paneId.split("::")[0]);
+}
+
 /** Re-pin every pane this editor tab owns (its page tabs, or its one pane), each frame. A page
  * tab that is hidden and was already told so is skipped: ten open tabs cost one layout read. */
 export function pushOwnBrowserPanes(tabId: string, iframe?: HTMLIFrameElement | null): void {
@@ -584,9 +596,10 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
   const w = Math.max(iw - left - right, 0);
   const h = Math.max(ih - top - bottom, 0);
   const visible = insetVisible && showPaneUncovered(tabId, el, x, y, w, h);
+  const last = lastSentBounds.get(tabId);
   // Why a pane on screen stays hidden, for browser_status (Nov 1 2026: an agent-opened
   // localhost page stayed blank on screen with nothing saying why).
-  const why = visible ? ""
+  const why = visible ? (last?.shown ? last.why : keyboardStays(tabId, el) ? KEYBOARD_STAYS : "")
     : browserUiCoverDepth > 0 ? `ui_cover ${browserUiCoverDepth}`
     : !insetVisible ? "panel_hidden"
     : `covered_by ${coverStates.get(tabId)?.by || "?"}`;
@@ -597,7 +610,6 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const nums = [x, y, w, h, vw, vh, visible ? 1 : 0, ...holes.flat()].map((n) => Math.round(Number(n)));
-  const last = lastSentBounds.get(tabId);
   const now = Date.now();
   if (sameBounds(last, nums, why) && now - last!.at < BOUNDS_HEARTBEAT_MS) return;
   lastSentBounds.set(tabId, { nums, why, at: now, shown: visible });

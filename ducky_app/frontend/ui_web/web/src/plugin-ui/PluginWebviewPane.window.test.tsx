@@ -28,6 +28,7 @@ vi.mock("../tabs/tabRegistryClient", () => ({ WINDOW_ID: "focus-1" }));
 import { PluginWebviewPane } from "./PluginWebviewPane";
 import { handleBridgeRequest } from "./bridge";
 import { BRIDGE_CHANNEL } from "./constants";
+import { isAgentsTab } from "./openPluginUiTab";
 import { setZen } from "../utils/zen";
 
 const TAB = "plugin:browser:browser";
@@ -57,6 +58,17 @@ it("a panel hears on load and on change whether it sits in a focus window and in
   setZen(true);
   expect(told().at(-1)).toEqual({ type: "panel.window", focus: true, zen: true });
   expect(await asked()).toEqual({ focus: true, zen: true });
+  view.unmount();
+});
+
+it("a tab an agent turns to another page is the agent's until the person presses something", () => {
+  const view = render(<PluginWebviewPane tabId={TAB} />);
+  for (const fn of host.pushes) fn({ type: "browser_tab_command", pane_id: "plugin:browser:browser~two", action: "new" });
+  expect(isAgentsTab(TAB)).toBe(false);
+  for (const fn of host.pushes) fn({ type: "browser_tab_command", pane_id: TAB, action: "switch", tab: "t2" });
+  expect(isAgentsTab(TAB)).toBe(true);
+  fireEvent.pointerDown(document.body);
+  expect(isAgentsTab(TAB)).toBe(false);
   view.unmount();
 });
 

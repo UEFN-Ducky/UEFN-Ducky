@@ -76,6 +76,8 @@ await call("prefs.get", { id: "highScore" });
 | `chat.open` | `{ key?, title?, brief?, conv_id?, place?: "bottom"\|"right"\|"float", size?, expanded?, theme?, offset?, choices?, draft? }` | `{ open, expanded, place, size, conv_id, running }` — Ducky's own chat docked in this panel (see below) |
 | `chat.set` | `{ expanded?, place?, size?, theme?, open? }` | same as `chat.open` — change the open dock |
 | `chat.close` / `chat.state` | — | same — close the dock / read it |
+| `window.get` | — | `{ focus, zen }` — whether the panel sits in a window of its own, and whether that covers the monitor (zen) |
+| `window.zen` | `{ on }` | same as `window.get` — zen on or off, only in a window of its own |
 
 ### Docked chat (`chat.*`)
 
@@ -168,12 +170,13 @@ crashes, tool exceptions and workflow node errors. At most 20 reports per page l
 ### Visibility
 
 A plugin tab stays mounted (hidden) after you switch to another tab, so the panel
-keeps its state instead of restarting; it is released when the tab closes or moves
-to another window. The host pushes
+keeps its state instead of restarting, also in a split or another group; it is released
+when the tab closes or moves to another window. The host pushes
 `{ channel, event: { type: "panel.visibility", visible } }` on every show and hide,
 and on each load. Pause heavy work (animation loops, polling, audio, video) while
 `visible` is false; the iframe's own `document.visibilityState` does not change when
-its tab is hidden.
+its tab is hidden. `{ type: "panel.window", focus, zen }` comes the same way, on each load
+and when it changes.
 
 ```js
 window.addEventListener("message", (ev) => {

@@ -14,7 +14,7 @@ use windows::core::Interface;
 
 use super::ask::Ask;
 use super::environment::profile_dir;
-use super::{extensions, guard, lock, popup, session, with, Going, Pane};
+use super::{downloads, extensions, guard, lock, popup, session, with, Going};
 
 /// WebView2's name for one of them, before its six letters. The main one is its own `Default`.
 const PREFIX: &str = "ducky-";
@@ -115,11 +115,7 @@ fn removed(yes: bool, account: Option<&str>, profile: &str) -> Value {
     if let Err(e) = note_gone(&dir, profile) {
         return no(&format!("The profile couldn't be removed: {e}"));
     }
-    let gone: Vec<Pane> = with(|p| {
-        let (gone, stay) = std::mem::take(&mut p.list).into_iter().partition(|x| !x.private && x.profile == profile);
-        p.list = stay;
-        gone
-    });
+    let gone = with(|p| p.take(|x| !x.private && x.profile == profile));
     if let Some(page) = gone.iter().find_map(|x| x.webview.clone()) {
         // WebView2 deletes the folder itself when this browser ends.
         let marked = unsafe { page.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile8>()).and_then(|p| p.Delete()) };
@@ -128,6 +124,7 @@ fn removed(yes: bool, account: Option<&str>, profile: &str) -> Value {
         }
     }
     drop(Going(gone));
+    downloads::settle();
     session::forget(profile);
     session::closed(profile);
     extensions::profile_gone(profile);

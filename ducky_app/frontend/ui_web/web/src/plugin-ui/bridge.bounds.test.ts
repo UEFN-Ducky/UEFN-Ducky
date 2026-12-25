@@ -16,6 +16,7 @@ import {
   takeBrowserPictures,
 } from "./bridge";
 import { BRIDGE_CHANNEL } from "./constants";
+import { markBackgroundMount, noteAgentsTab } from "./openPluginUiTab";
 
 const TAB = "plugin:browser:main";
 /** The long fake-timer loops below get room to finish on a busy PC (their checks are counts). */
@@ -245,6 +246,37 @@ async function shownPage(name: string) {
   api.browser_pane_snapshot.mockClear();
   return { tab, page, call, sent, frameTick, shown };
 }
+
+it("a page that comes on screen leaves the keyboard to what the person types, and when an agent opened it", async () => {
+  // Dec 25 2026: an agent opened a page beside the chat, and the rest of the person's sentence
+  // went into it.
+  const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const field = document.body.appendChild(document.createElement("textarea"));
+  const why = (p: Awaited<ReturnType<typeof shownPage>>) => p.sent().at(-1)?.slice(7, 9);
+  try {
+    expect(why(await shownPage("free"))).toEqual([true, ""]);
+    field.focus();
+    const typing = await shownPage("typing");
+    expect(why(typing)).toEqual([true, "keyboard_stays"]);
+    field.blur();
+    const told = typing.sent().length;
+    await typing.frameTick();
+    expect(typing.sent().length).toBe(told); // decided when it came on screen
+    await typing.call("browser.bounds", { x: 0, y: 40, width: 800, height: 560, visible: false });
+    await typing.call("browser.bounds", { x: 0, y: 40, width: 800, height: 560, visible: true });
+    expect(why(typing)).toEqual([true, ""]);
+
+    markBackgroundMount("plugin:browser:opened");
+    noteAgentsTab("plugin:browser:turned");
+    expect(why(await shownPage("opened"))).toEqual([true, "keyboard_stays"]);
+    expect(why(await shownPage("persons"))).toEqual([true, ""]);
+    document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    expect(why(await shownPage("turned"))).toEqual([true, ""]); // the person's press ends it
+  } finally {
+    hasFocus.mockRestore();
+    for (const name of ["free", "typing", "opened", "persons", "turned"]) clearBrowserPaneBounds(`plugin:browser:${name}`);
+  }
+});
 
 it("a page whose tab moved to another window is neither hidden, placed nor fetched back from here", async () => {
   const p = await shownPage("moved");

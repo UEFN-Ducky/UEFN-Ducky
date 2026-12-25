@@ -3,9 +3,10 @@
 html:has(> body.ask-page) { background: var(--card); }
 body.ask-page {
   background: transparent;
-  /* A window that couldn't grow to the card's size scrolls. */
-  overflow: auto;
+  overflow: hidden;
 }
+/* A window that couldn't grow to the card's size scrolls (useReportSize.ts). */
+body.ask-page.is-cut { overflow: auto; }
 
 .ask-card {
   position: absolute;
