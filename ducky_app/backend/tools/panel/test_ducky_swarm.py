@@ -600,7 +600,7 @@ def test_from_plan_seat_edits_set_profile_and_lane_and_unknown_edits_are_refused
     assert "Ducky: reviewer" in api2.plan["nodes"][1]["body_markdown"]
     bad = sw.swarm_create("", None, from_plan=True, api=api, store=store,
                           edits=[{"seat": "Widget", "profile": "developer"}, {"wiggle": 1}])
-    assert bad["status"] == "error" and "{seat, profile?, paths?, model?}" in bad["error"]
+    assert bad["status"] == "error" and "{seat, profile?, paths?, model?, thinking?}" in bad["error"]
     assert "Ducky: reviewer" in api.plan["nodes"][1]["body_markdown"]  # nothing applied
 
 
@@ -709,3 +709,19 @@ def test_seats_nobody_picked_a_model_for_follow_the_lead_when_the_suggestion_can
     monkeypatch.setattr(sw, "lead_chat", lambda api=None: None)
     plain = sw.swarm_create("Game", _jobs(["Modeling: props"], model=""), "auto", 8, 5, detail=2, api=FakeApi())
     assert [s["model"] for s in plain["seats"]] == ["claude-sonnet-5-5"]
+
+
+def test_thinking_effort_flows_through_jobs_and_edits(tmp_path):
+    jobs = _jobs(["Verse: combat", "UI: shop"], model="codex:gpt-5")
+    jobs[0]["thinking"] = "high"
+    out = sw.swarm_create("Shop island", jobs, agents="auto", max_agents=8, per_group=5, detail=2,
+                          edits=[{"seat": "UI lead", "thinking": "max"}], api=FakeApi())
+    seats = {s["name"]: s for s in sw.walk_seats(out["preview"]["tree"])}
+    assert seats["Verse lead"]["thinking"] == "high"
+    assert seats["UI lead"]["thinking"] == "max"
+    assert "warnings" not in out["preview"]
+    api, store = _plan_api(tmp_path)
+    out2 = sw.swarm_create("", None, from_plan=True, api=api, store=store,
+                           edits=[{"seat": "Widget", "thinking": "xhigh"}])
+    assert out2["status"] == "needs_confirm"
+    assert "Thinking: xhigh" in api.plan["nodes"][1]["body_markdown"]

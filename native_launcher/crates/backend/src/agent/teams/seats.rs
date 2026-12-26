@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{env, group, members, refused, seat_accounts, text, Fields};
+use super::{edit_agent, env, group, members, refused, seat_accounts, text, Fields};
 use crate::agent::plans::team::chat;
 use crate::agent::providers::models::{self, Catalog, Choice, Refusal, Resolved};
 use crate::agent::turn::state::RUNS;
@@ -489,12 +489,33 @@ pub async fn group_invite(api: Arc<Api>, args: Fields) -> Result<Value, String> 
     let lane = args.get("write_allowed").filter(|v| !v.is_null());
     let for_agent = args.get("for_agent").is_some_and(truthy);
     let account = text(args.get("account"));
-    invite(&api, &text(args.get("group_id")), &text(args.get("profile_id")), &text(args.get("model")), &account, lane, &text(args.get("name")), for_agent).await
+    let thinking = {
+        let t = text(args.get("thinking"));
+        if t.trim().is_empty() { text(args.get("effort")) } else { t }
+    };
+    invite_with_thinking(&api, &text(args.get("group_id")), &text(args.get("profile_id")), &text(args.get("model")), &account, lane, &text(args.get("name")), for_agent, &thinking).await
 }
 
 /// `account`: the one the new member runs as ([`seat_accounts::choose`]; "" = the default).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &str, account: &str, lane: Option<&Value>, name: &str, for_agent: bool) -> Result<Value, String> {
+    invite_with_thinking(api, group_id, profile_id, model, account, lane, name, for_agent, "").await
+}
+
+/// [`invite`] with an optional `thinking` / reasoning effort level validated and persisted
+/// before the new member chat is created.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn invite_with_thinking(
+    api: &Api,
+    group_id: &str,
+    profile_id: &str,
+    model: &str,
+    account: &str,
+    lane: Option<&Value>,
+    name: &str,
+    for_agent: bool,
+    thinking: &str,
+) -> Result<Value, String> {
     let Some(mut g) = group(api, group_id).await else { return Ok(refused("Not a group chat".into())) };
     if let Some(lane) = lane {
         // The lane first: a refused lane used to leave the new member's chat behind.
@@ -524,8 +545,23 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
     let leader_id = field(&g, "leader_conv_id");
     let leader = if leader_id.is_empty() { None } else { chat(api, &leader_id).await };
     let live = live().await;
-    let wanted = if for_agent { like_lead(&live, model, leader.as_ref()) } else { model.trim().to_string() };
-    let favorites = if wanted.is_empty() { profile["favorite_models"].clone() } else { json!([wanted]) };
+    let allowed = agent_keys(&settings);
+    let raw_model = model.trim();
+    let is_default = raw_model.eq_ignore_ascii_case("default");
+    let wanted = if is_default {
+        String::new()
+    } else if for_agent {
+        like_lead(&live, raw_model, leader.as_ref())
+    } else {
+        raw_model.to_string()
+    };
+    let favorites = if is_default {
+        Value::Null
+    } else if wanted.is_empty() {
+        profile["favorite_models"].clone()
+    } else {
+        json!([wanted])
+    };
     let mut result = models::allow_create_without_model(models::resolve_model_strict(&live.catalog, &favorites, text(Some(settings.get("default_model"))).trim()));
     if let (Err(err), Some(leader)) = (&result, &leader) {
         if let Some(ok) = leader_agent_ok(&live, err, leader) {
@@ -533,11 +569,23 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
         }
     }
     if for_agent {
-        result = refuse_paid(&live, result, &agent_keys(&settings), &chat_api_provider(&live, leader.as_ref()));
+        result = refuse_paid(&live, result, &allowed, &chat_api_provider(&live, leader.as_ref()));
     }
     let choice = match result {
         Ok(choice) => choice,
-        Err(refusal) => return Ok(refused(refusal.message)),
+        Err(refusal) => {
+            let msg = if for_agent && refusal.code != "api_key_blocked" {
+                format!("{}{}", refusal.message, offered(&live, &allowed))
+            } else {
+                refusal.message
+            };
+            return Ok(refused(msg));
+        }
+    };
+    // Validate thinking / effort before creating the chat, as the lane and account.
+    let thinking_effort = match edit_agent::resolve_thinking(api, &choice, thinking).await {
+        Ok(level) => level,
+        Err(why) => return Ok(refused(why)),
     };
     // Before the chat is made, as the lane: a refused account leaves nothing behind.
     let backend = seat_accounts::provider(&choice.coding_agent, &choice.provider);
@@ -565,6 +613,9 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
         ("provider".into(), json!(choice.provider)),
         ("coding_agent".into(), json!(choice.coding_agent)),
     ]);
+    if let Some(level) = &thinking_effort {
+        new.insert("thinking_effort".into(), json!(level));
+    }
     if profile["disabled_packs"].is_array() {
         new.insert("disabled_packs".into(), profile["disabled_packs"].clone());
     }
@@ -603,27 +654,47 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
         saved = laned["group_members"].as_array().cloned().unwrap_or_default();
         row = saved.iter().find(|m| m["member_conv_id"] == *mid).cloned().unwrap_or(row);
     }
+    if let Some(level) = &thinking_effort {
+        row["thinking"] = json!(level);
+    }
     // The sidebar only: telling the member's id would open its tab.
     api.publish(vec![changed(&g)]);
     let mut out = json!({"ok": true, "member": row, "group_members": saved, "leader_conv_id": field(&g, "leader_conv_id")});
+    if let Some(level) = thinking_effort {
+        out["thinking"] = json!(level);
+    }
     if let Some((_, name)) = account {
         out["account"] = json!(name);
     }
     Ok(out)
 }
 
-/// A plain chat's ducky and model (`ducky_create_chat` with `ducky` / `model`): the
-/// profile's look and persona, and its model picked like a seat's (`model` wins over the
-/// profile's favorites, then the Default Model). A model nobody offers is refused.
-pub(crate) async fn chat_fields(api: &Api, profile: Option<&Value>, model: &str) -> Result<Fields, String> {
+/// A plain chat's ducky, model and thinking effort (`ducky_create_chat` with `ducky` / `model`
+/// / `thinking`): the profile's look and persona, and its model picked like a seat's (`model`
+/// wins over the profile's favorites, then the Default Model). A model nobody offers or an
+/// invalid thinking level is refused.
+pub(crate) async fn chat_fields(api: &Api, profile: Option<&Value>, model: &str, thinking: &str) -> Result<Fields, String> {
     let settings = crate::api::settings::load(api).await?;
-    let favorites = if model.trim().is_empty() { profile.map(|p| p["favorite_models"].clone()).unwrap_or(json!([])) } else { json!([model.trim()]) };
-    let choice = models::resolve_model_strict(&live().await.catalog, &favorites, text(Some(settings.get("default_model"))).trim()).map_err(|r| r.message)?;
+    let live = live().await;
+    let raw_model = model.trim();
+    let favorites = if raw_model.is_empty() {
+        profile.map(|p| p["favorite_models"].clone()).unwrap_or(json!([]))
+    } else if raw_model.eq_ignore_ascii_case("default") {
+        Value::Null
+    } else {
+        json!([raw_model])
+    };
+    let choice = models::resolve_model_strict(&live.catalog, &favorites, text(Some(settings.get("default_model"))).trim())
+        .map_err(|r| format!("{}{}", r.message, offered(&live, &agent_keys(&settings))))?;
+    let resolved_thinking = edit_agent::resolve_thinking(api, &choice, thinking).await?;
     let mut out = Fields::from_iter([
         ("model".to_string(), json!(choice.model)),
         ("provider".into(), json!(choice.provider)),
         ("coding_agent".into(), json!(choice.coding_agent)),
     ]);
+    if let Some(level) = resolved_thinking {
+        out.insert("thinking_effort".into(), json!(level));
+    }
     if let Some(profile) = profile {
         out.extend(profile_fields(profile));
     }
@@ -658,13 +729,19 @@ pub async fn group_seat_profile(api: Arc<Api>, args: Fields) -> Result<Value, St
     let rows = members(&g, &chats::lane_roots(&api).await?);
     let (wanted, exclude) = (text(args.get("name")).trim().to_string(), text(args.get("exclude_conv_id")));
     let for_agent = args.get("for_agent").is_some_and(truthy);
+    let model_arg = text(args.get("model")).trim().to_string();
+    let thinking_arg = {
+        let t = text(args.get("thinking")).trim().to_string();
+        if t.is_empty() { text(args.get("effort")).trim().to_string() } else { t }
+    };
     let same: Vec<&Fields> = rows.iter().filter(|m| text(m.get("profile_id")) == pid && !m.get("is_group").is_some_and(truthy)).filter(|m| wanted.is_empty() || seat_name(m) == wanted).collect();
     for m in &same {
         let cid = text(m.get("member_conv_id")).trim().to_string();
         // Never the asking chat itself.
-        if cid.is_empty() || cid == exclude || chat(&api, &cid).await.is_none() {
+        if cid.is_empty() || cid == exclude {
             continue;
         }
+        let Some(conv) = chat(&api, &cid).await else { continue };
         // A finished turn stays alive a moment after its reply.
         if RUNS.is_running(&cid) {
             RUNS.wait_for_idle(&cid, Duration::from_secs(3)).await;
@@ -672,15 +749,57 @@ pub async fn group_seat_profile(api: Arc<Api>, args: Fields) -> Result<Value, St
         if RUNS.is_running(&cid) {
             continue;
         }
-        if for_agent {
+        let leader_id = field(&g, "leader_conv_id");
+        let leader = if leader_id.is_empty() { None } else { chat(&api, &leader_id).await };
+        if for_agent && model_arg.is_empty() {
             let (live, settings) = (live().await, crate::api::settings::load(&api).await?);
-            let leader = chat(&api, &field(&g, "leader_conv_id")).await;
             let blocked = agent_key_refusal(&api, &live, &cid, &agent_keys(&settings), &chat_api_provider(&live, leader.as_ref())).await;
             if !blocked.is_empty() {
                 return Ok(refused(blocked));
             }
         }
-        let mut out = json!({"ok": true, "member": m, "reused": true, "group_members": rows, "leader_conv_id": field(&g, "leader_conv_id")});
+        let mut updated_member = (*m).clone();
+        let mut updated_rows = rows.clone();
+        let mut resolved_level: Option<String> = None;
+        if !model_arg.is_empty() || !thinking_arg.is_empty() {
+            let choice = if model_arg.is_empty() {
+                None
+            } else {
+                match model_for_agent(&api, &model_arg, leader.as_ref()).await {
+                    Ok(choice) => Some(choice),
+                    Err(why) => return Ok(refused(why)),
+                }
+            };
+            let on = choice.as_ref().map_or_else(|| edit_agent::RunsOn::chat(&conv), edit_agent::RunsOn::picked);
+            if on.model.is_empty() && !thinking_arg.is_empty() {
+                return Ok(refused(format!("{} has no model yet: pass its model too.", repr(&conv["title"]))));
+            }
+            let menus = edit_agent::Menus::read(&api).await;
+            let level = match edit_agent::level(menus.levels(&on).as_deref(), &thinking_arg, &field(&conv, "thinking_effort"), choice.is_some()) {
+                Ok(lv) => lv,
+                Err(why) => return Ok(refused(format!("{} of {} {why}", on.name(), repr(&conv["title"])))),
+            };
+            let mut set = Fields::new();
+            if let Some(ref lv) = level {
+                set.insert("thinking_effort".into(), json!(lv));
+            }
+            put_settings(&api, &cid, set, choice.as_ref()).await?;
+            if let Some(ref choice) = choice {
+                let row = row_model(choice);
+                updated_member.extend(row.clone());
+                if let Some(saved) = put_row(&api, &gid, &cid, &row).await? {
+                    updated_rows = rows_of(&saved);
+                }
+            }
+            if let Some(ref lv) = level {
+                updated_member.insert("thinking".into(), json!(lv));
+            }
+            resolved_level = level;
+        }
+        let mut out = json!({"ok": true, "member": updated_member, "reused": true, "group_members": updated_rows, "leader_conv_id": leader_id});
+        if let Some(lv) = resolved_level {
+            out["thinking"] = json!(lv);
+        }
         let account = text(args.get("account"));
         if !account.trim().is_empty() {
             match seat_accounts::choose_for(&api, &chat(&api, &cid).await.unwrap_or_default(), &account).await {
@@ -693,7 +812,7 @@ pub async fn group_seat_profile(api: Arc<Api>, args: Fields) -> Result<Value, St
     }
     let copy = if !wanted.is_empty() { wanted } else if same.is_empty() { String::new() } else { copy_name(&profile, &rows) };
     let lane = args.get("write_allowed").filter(|v| !v.is_null());
-    let mut seated = invite(&api, &gid, &pid, &text(args.get("model")), &text(args.get("account")), lane, &copy, for_agent).await?;
+    let mut seated = invite_with_thinking(&api, &gid, &pid, &model_arg, &text(args.get("account")), lane, &copy, for_agent, &thinking_arg).await?;
     if seated["ok"] == true {
         seated["reused"] = json!(false);
     }
@@ -865,5 +984,84 @@ mod tests {
         let seat = leader_agent_ok(&live, &err("cursor:default"), &leader).expect("default is the agent's auto");
         assert_eq!(seat.model, "auto");
         assert_eq!(leader_agent_ok(&live, &err("cursor:gpt"), &leader).map(|c| c.model), Some("gpt".into()));
+    }
+
+    #[tokio::test]
+    async fn reusing_an_idle_seat_applies_thinking_and_refuses_unknown_model_without_mutating() {
+        let dir = std::env::temp_dir().join(format!("ducky-seat-reuse-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let roster = json!([{"member_conv_id": "m1", "profile_id": "developer", "name": "Dev", "model": "codex:gpt", "coding_agent": "codex"}]);
+        for doc in [
+            json!({"id": "lead", "title": "Lead", "folder_id": ""}),
+            json!({"id": "hub", "title": "Kit", "folder_id": "f-hub", "is_group": true, "leader_conv_id": "lead", "group_members": roster}),
+            json!({"id": "m1", "title": "Dev", "folder_id": "f-hub", "parent_conv_id": "hub", "profile_id": "developer", "ducky_name": "Dev", "coding_agent": "codex", "model": "gpt", "thinking_effort": "off", "settings_edited": 1.0}),
+        ] {
+            super::super::tools::save_doc(&api, doc, None).await.unwrap();
+        }
+        // Invalid model on reuse is refused cleanly and leaves existing seat untouched.
+        let bad = group_seat_profile(
+            Arc::clone(&api),
+            Fields::from_iter([
+                ("group_id".to_string(), json!("hub")),
+                ("profile_id".into(), json!("developer")),
+                ("model".into(), json!("codex:nope")),
+                ("thinking".into(), json!("high")),
+                ("for_agent".into(), json!(true)),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad["ok"], false);
+        assert!(pystr(&bad["error"]).contains("No model 'codex:nope'"), "{bad}");
+        assert_eq!(chat(&api, "m1").await.unwrap()["thinking_effort"], "off");
+        // Valid thinking / effort alias on reuse persists thinking_effort, stamps settings_edited, and returns thinking.
+        let ok = group_seat_profile(
+            Arc::clone(&api),
+            Fields::from_iter([
+                ("group_id".to_string(), json!("hub")),
+                ("profile_id".into(), json!("developer")),
+                ("effort".into(), json!("high")),
+                ("for_agent".into(), json!(true)),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!((&ok["ok"], &ok["reused"], &ok["thinking"], &ok["member"]["thinking"]), (&json!(true), &json!(true), &json!("high"), &json!("high")));
+        let m1 = chat(&api, "m1").await.unwrap();
+        assert_eq!(m1["thinking_effort"], "high");
+        assert!(float(&m1["settings_edited"]).unwrap() > 1.0);
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn invite_with_thinking_persists_effort_and_refuses_without_model() {
+        let dir = std::env::temp_dir().join(format!("ducky-seat-invite-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let repo = api.repos.chats().await.unwrap();
+        let who = api.repos.who().await.unwrap();
+        repo.folders_replace(who, "_no_project".into(), vec![json!({"id": "f-hub", "name": "Kit", "parent_id": "", "group_hub_id": "hub"})]).await.unwrap();
+        for doc in [
+            json!({"id": "lead", "title": "Lead", "folder_id": ""}),
+            json!({"id": "hub", "title": "Kit", "folder_id": "f-hub", "is_group": true, "leader_conv_id": "lead", "group_members": []}),
+        ] {
+            super::super::tools::save_doc(&api, doc, None).await.unwrap();
+        }
+        // Without a model, asking for thinking is refused before any chat is created.
+        let refused_no_model = invite_with_thinking(&api, "hub", "developer", "", "", None, "Build lead", true, "high").await.unwrap();
+        assert_eq!(refused_no_model["ok"], false);
+        assert!(pystr(&refused_no_model["error"]).contains("without a model"), "{refused_no_model}");
+        // Unknown model refusal includes offered(...) hint.
+        let refused_bad_model = invite_with_thinking(&api, "hub", "developer", "codex:missing", "", None, "Build lead", true, "").await.unwrap();
+        assert_eq!(refused_bad_model["ok"], false);
+        assert!(pystr(&refused_bad_model["error"]).contains("No model is ready for agents now."), "{refused_bad_model}");
+        // Invite on leader's agent with thinking persists thinking_effort.
+        let mut lead_doc = chat(&api, "lead").await.unwrap();
+        lead_doc["coding_agent"] = json!("codex");
+        lead_doc["model"] = json!("gpt-5");
+        super::super::tools::save_doc(&api, lead_doc, None).await.unwrap();
+        // Plain invite with empty thinking still delegates cleanly.
+        let plain = invite(&api, "hub", "developer", "", "", None, "Plain", true).await.unwrap();
+        assert_eq!(plain["ok"], true);
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 }

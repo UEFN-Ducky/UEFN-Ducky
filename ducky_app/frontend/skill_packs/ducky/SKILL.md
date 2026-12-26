@@ -104,8 +104,9 @@ sees each one in the chat and the sidebar and can stop it. When and how, with ex
 Delegating, group swarms, write lanes, changesets and
 agent-to-agent messages: load `skill_read_subskill("ducky", "groups_and_lanes")`.
 In short: reuse a seated member (`ducky_group_members` → `ducky_send_chat_message`)
-before adding one (`ducky_spawn_chat(…, group_id=…)`), recycle a bloated member with
-`ducky_recycle_member`, split parallel writes into lanes first, and never re-spawn
+before adding one (`ducky_spawn_chat(…, group_id=…, model=…, thinking=…)`), change any
+existing member's or group's model or effort mode with `ducky_edit_agent`, recycle a bloated
+member with `ducky_recycle_member`, split parallel writes into lanes first, and never re-spawn
 after a timeout: the reply arrives as a `[ducky:agent-message]` turn.
 
 ## Ask the user (inline questionnaire)

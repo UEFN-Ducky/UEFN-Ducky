@@ -118,3 +118,63 @@ def test_a_seat_call_right_after_create_finds_the_group_by_its_id_and_by_its_fol
     monkeypatch.setattr(saves, "flush_chat_saves", lambda *a, **kw: True)
     assert ducky_panel._resolve_group_hub_id(group_id=res["id"]) == res["id"]
     assert ducky_panel._resolve_group_hub_id(folder_id=res["folder_id"]) == res["id"]
+
+
+def test_group_seat_profile_reuse_updates_model_and_thinking(monkeypatch):
+    from frontend.favorite_models import ResolveOk
+    from frontend.ui_web import group_orchestrator
+    from frontend.ui_web.agent_turns.testing import patch_turns
+
+    conv = SimpleNamespace(
+        id="m1", title="Dev", folder_id="f1", coding_agent="codex", model="gpt-5",
+        provider="", thinking_effort="off", settings_edited=1.0,
+    )
+    group = SimpleNamespace(
+        id="hub", title="Team", folder_id="f1", is_group=True, leader_conv_id="lead",
+        group_members=[{"member_conv_id": "m1", "profile_id": "developer", "name": "Dev", "model": "codex:gpt-5", "coding_agent": "codex"}],
+    )
+    saved: list = []
+    roster_saved: list = []
+
+    monkeypatch.setattr(_pa, "load_conversation", lambda cid: group if cid == "hub" else (conv if cid == "m1" else None))
+    monkeypatch.setattr(_pa, "save_conversation", lambda c, *a, **kw: saved.append(c))
+    monkeypatch.setattr(_pa, "notify_chats_changed", lambda *a, **kw: None)
+    monkeypatch.setattr(_pa.PanelSettings, "load", staticmethod(lambda: SimpleNamespace(agent_api_keys=[], default_model="")))
+    monkeypatch.setattr(
+        _pa,
+        "resolve_model_selection",
+        lambda favs, settings: ResolveOk(
+            coding_agent="claude_code",
+            model="claude-opus-4-6",
+            provider="",
+            selection=SimpleNamespace(qualified="claude_code:claude-opus-4-6"),
+        ),
+    )
+    monkeypatch.setattr(group_orchestrator, "group_members", lambda g: list(g.group_members))
+    patch_turns(monkeypatch, "is_agent_running", lambda cid: False)
+
+    from frontend import agent_profiles
+    monkeypatch.setattr(agent_profiles, "get_agent_profile", lambda pid: {"id": "developer", "name": "Developer"})
+
+    api = PanelApiChatsMixin()
+    api._save_roster = lambda g, rows: roster_saved.append(rows) or rows
+    res = api.group_seat_profile("hub", "developer", model="claude_code:claude-opus-4-6", thinking="high", for_agent=True)
+    assert res["ok"] is True and res["reused"] is True
+    assert res["thinking"] == "high"
+    assert res["member"]["thinking"] == "high"
+    assert res["member"]["model"] == "claude_code:claude-opus-4-6"
+    assert conv.coding_agent == "claude_code" and conv.model == "claude-opus-4-6"
+    assert conv.thinking_effort == "high" and conv.settings_edited > 1.0
+    assert saved and roster_saved
+
+
+def test_set_conversation_thinking_effort_stamps_settings_edited(monkeypatch):
+    from frontend.ui_web.panel_api_settings import PanelApiSettingsMixin
+
+    conv = SimpleNamespace(id="c1", thinking_effort="off", settings_edited=1.0)
+    saved: list = []
+    monkeypatch.setattr(_pa, "load_conversation", lambda cid: conv if cid == "c1" else None)
+    monkeypatch.setattr(_pa, "save_conversation", lambda c, *a, **kw: saved.append(c))
+    res = PanelApiSettingsMixin().set_conversation_thinking_effort("c1", "max")
+    assert res == {"ok": True, "thinking_effort": "max"}
+    assert conv.thinking_effort == "max" and conv.settings_edited > 1.0 and saved == [conv]

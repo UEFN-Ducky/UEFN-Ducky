@@ -35,10 +35,10 @@ def before_complete(plan: dict[str, Any], node: dict[str, Any], chat_id: str) ->
 
 
 def on_step_completed(plan: dict[str, Any], node: dict[str, Any], project_root: str | None = None) -> None:
-    """Runs (off the tick's call path) after a saved plan has ``node`` (a leaf) newly completed."""
+    """Runs (off the tick's call path) after a saved plan has ``node`` (a leaf) newly finished."""
     step_id = str(node.get("id") or "")
-    hand_over(plan, step_id, project_root)  # "right after the split step"
     start_waiting_seats(plan, step_id, project_root)
+    hand_over(plan, step_id, project_root)  # "right after the split step"
 
 
 def start_waiting_seats(plan: dict[str, Any], step_id: str, project_root: str | None = None) -> None:
@@ -56,6 +56,64 @@ def start_waiting_seats(plan: dict[str, Any], step_id: str, project_root: str | 
         _lead_point(plan, f"Start the seats waiting on {step_id} by hand",
                     f"Seating the swarm groups that wait for `{step_id}` failed: {exc}. Invite and assign "
                     "them with ducky_group_invite and ducky_plan_update_node(assignee=...).", project_root)
+
+
+def _has_waiting_seats(plan: dict[str, Any], project_root: str | None = None) -> bool:
+    keys = {k for k in (str(plan.get("id") or ""), str(plan.get("chat_id") or "")) if k}
+    if not keys:
+        return False
+    try:
+        from backend.tools.panel import swarm_build
+
+        root = project_root if project_root is not None else swarm_build.PanelSwarmApi().project_root()
+        if not root:
+            return False
+        return any(str(r.get("plan_id") or "") in keys and bool(r.get("waiting"))
+                   for r in swarm_build.read_records(root))
+    except Exception:
+        return False
+
+
+def _apply_assignments(plan: dict[str, Any], assigned: dict[str, str]) -> dict[str, Any]:
+    """Overlay newly woken ``{section_id: conv_id}`` onto a copy of *plan* so ``hand_over``
+    sees deferred receivers on the same save."""
+    import copy
+
+    out = copy.deepcopy(plan)
+
+    def patch(nodes: Any) -> None:
+        for n in nodes or []:
+            if isinstance(n, dict):
+                nid = str(n.get("id") or "")
+                if nid in assigned and not n.get("assignee"):
+                    n["assignee"] = assigned[nid]
+                patch(n.get("children"))
+
+    patch(out.get("nodes"))
+    return out
+
+
+def _start_waiting_seats_on_save(plan: dict[str, Any], done_ids: set[str], leaf_ids: list[str],
+                                 project_root: str | None = None) -> dict[str, str]:
+    """Wake waiting seats/groups for *plan* on any plan save. Keeps compatibility when tests
+    monkeypatch ``swarm_build.on_step_completed``."""
+    from backend.tools.panel import swarm_build
+
+    assigned: dict[str, str] = {}
+    if getattr(swarm_build, "on_step_completed", None) is not getattr(swarm_build, "_default_on_step_completed", None):
+        for sid in leaf_ids:
+            start_waiting_seats(plan, sid, project_root)
+        return assigned
+    try:
+        api = swarm_build.PanelSwarmApi(project_root) if project_root is not None else None
+        swarm_build.on_plan_saved(plan, done_ids=done_ids, api=api, assigned_out=assigned)
+    except Exception as exc:
+        what = ", ".join(sorted(done_ids)) if done_ids else str(plan.get("id") or "")
+        log.exception("start-later seats after %s failed", what)
+        _lead_point(plan, f"Start the seats waiting on {what} by hand",
+                    f"Seating the swarm groups that wait for `{what}` failed: {exc}. Invite and assign "
+                    "them with ducky_group_invite and ducky_plan_update_node(assignee=...).", project_root)
+    return assigned
 
 
 def on_section_completed(plan: dict[str, Any], node: dict[str, Any], project_root: str | None = None) -> None:
@@ -171,17 +229,18 @@ def completion_reports(previous: dict[str, Any], plan: dict[str, Any]) -> list[d
 def after_save(previous: dict[str, Any], plan: dict[str, Any], reports: list[dict[str, str]],
                project_root: str | None) -> None:
     """Side work of a written plan: acknowledge the lead's own change, send the reports,
-    then the per-node completion hooks, steps before the sections they closed."""
+    then wake any newly-ready waiting seats and run per-node completion hooks (steps before
+    the sections they closed)."""
     from backend.agent.a2a_client import acknowledge_saved_plan
-    from backend.agent.coding_agents.plans import _flatten_nodes
+    from backend.agent.coding_agents.plans import _DONE, _flatten_nodes
     from backend.agent.coding_agents.team_plan_events import deliver_reports
 
     acknowledge_saved_plan(previous, plan, project_root)
     deliver_reports(plan, reports)
-    was = {str(n.get("id")): n.get("status") for n in _flatten_nodes(previous.get("nodes"))}
+    was = {str(n.get("id")): str(n.get("status") or "") for n in _flatten_nodes(previous.get("nodes"))}
     done = [n for n in _flatten_nodes(plan.get("nodes"))
-            if n.get("status") == "completed" and was.get(str(n.get("id"))) != "completed"]
-    if done:
+            if str(n.get("status") or "") in _DONE and was.get(str(n.get("id"))) not in _DONE]
+    if done or _has_waiting_seats(plan, project_root):
         # Hand-overs and swarm starts call group tools: off the tick's call path, in save order.
         from backend.agent.coding_agents.plans import _after_save
 
@@ -189,14 +248,36 @@ def after_save(previous: dict[str, Any], plan: dict[str, Any], reports: list[dic
 
 
 def _run_completion_hooks(plan: dict[str, Any], done: list[dict[str, Any]], project_root: str | None) -> None:
-    for node in [n for n in done if not n.get("children")] + [n for n in reversed(done) if n.get("children")]:
-        hook = on_section_completed if node.get("children") else on_step_completed
+    ordered = [n for n in done if not n.get("children")] + [n for n in reversed(done) if n.get("children")]
+    leaf_ids = [str(n.get("id") or "") for n in ordered if not n.get("children") and n.get("id")]
+    done_ids = {str(n.get("id") or "") for n in ordered if n.get("id")}
+    # Wake newly-ready waiting seats BEFORE hand_over so Hands over: into a deferred receiver
+    # sees the newly assigned chat id.
+    assigned: dict[str, str] = {}
+    try:
+        assigned = _start_waiting_seats_on_save(plan, done_ids, leaf_ids, project_root)
+    except Exception:
+        log.exception("waiting-seat wake-up failed for plan %s", plan.get("id"))
+    effective_plan = plan
+    lead = str(plan.get("chat_id") or "")
+    if lead:
         try:
-            hook(plan, node, project_root)
+            from backend.agent.coding_agents import plans
+
+            reloaded = plans.load_plan(lead, project_root)
+            if isinstance(reloaded, dict):
+                effective_plan = reloaded
+        except Exception:
+            pass
+    if assigned:
+        effective_plan = _apply_assignments(effective_plan, assigned)
+    for node in ordered:
+        try:
+            hand_over(effective_plan, str(node.get("id") or ""), project_root)
         except Exception:
             log.exception("completion hook failed for %s", node.get("id"))
-    if any(_is_sub_plan(n) for n in done) and team_finished(plan):
-        post_finish_card(plan, project_root)
+    if any(_is_sub_plan(n) for n in done) and team_finished(effective_plan):
+        post_finish_card(effective_plan, project_root)
 
 
 def _is_sub_plan(node: dict[str, Any]) -> bool:

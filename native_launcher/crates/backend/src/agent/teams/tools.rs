@@ -612,6 +612,11 @@ pub(crate) async fn resolve_ducky_profile(api: &Api, ducky: &str) -> Result<Opti
     }
 }
 
+pub(super) fn thinking_arg(args: &Value) -> String {
+    let t = trimmed(args, "thinking");
+    if t.is_empty() { trimmed(args, "effort") } else { t }
+}
+
 async fn group_invite(args: &Value, who: &Value) -> Out {
     let api = app()?;
     let ducky = arg_str(args, "ducky");
@@ -640,6 +645,7 @@ async fn group_invite(args: &Value, who: &Value) -> Out {
         ("group_id", json!(gid)),
         ("profile_id", json!(pid)),
         ("model", json!(trimmed(args, "model"))),
+        ("thinking", json!(thinking_arg(args))),
         ("account", json!(trimmed(args, "account"))),
         ("write_allowed", lane.unwrap_or(Value::Null)),
         ("name", json!(name)),
@@ -995,13 +1001,18 @@ async fn send_chat_message(args: &Value, who: &Value) -> Out {
 }
 
 /// `_seat_model`: a bare model name tied to the agent its caller named ("ducky" = the
-/// model's own API).
+/// model's own API). When `model` is empty and a non-ducky `coding_agent` is named,
+/// resolves that agent's default model from the catalog (or keeps `agent` so resolution
+/// refuses with available models instead of silently dropping `coding_agent`).
 /// ponytail: the provider of a bare model on "ducky" comes from its name's prefix; Python
 /// also asks the plugin gateways and the model capability cache (`infer_provider`).
 fn seat_model(model: &str, coding_agent: &str) -> String {
     let wanted = model.trim();
     let agent = coding_agent.trim().to_lowercase().replace('-', "_");
-    if wanted.is_empty() || agent.is_empty() || wanted.contains(':') {
+    if wanted.is_empty() {
+        return if agent.is_empty() || agent == "ducky" { String::new() } else { format!("{agent}:default") };
+    }
+    if agent.is_empty() || wanted.contains(':') {
         return wanted.to_string();
     }
     if agent != "ducky" {
@@ -1013,6 +1024,26 @@ fn seat_model(model: &str, coding_agent: &str) -> String {
         .find(|(prefix, _)| low.starts_with(prefix))
         .map(|(_, p)| *p);
     provider.map_or_else(|| wanted.to_string(), |p| format!("{p}:{wanted}"))
+}
+
+fn seat_model_with_catalog(catalog: &crate::agent::providers::models::Catalog, model: &str, coding_agent: &str) -> String {
+    let wanted = model.trim();
+    let agent = coding_agent.trim().to_lowercase().replace('-', "_");
+    if wanted.is_empty() && !agent.is_empty() && agent != "ducky" {
+        if let Some(alias) = catalog.aliases.get(&agent).and_then(|names| names.get("default")).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return format!("{agent}:{alias}");
+        }
+        if let Some(info) = catalog.agents.get(&agent) {
+            if info.models.contains("auto") {
+                return format!("{agent}:auto");
+            }
+            if let Some(first) = info.models.iter().next() {
+                return format!("{agent}:{first}");
+            }
+        }
+        return agent;
+    }
+    seat_model(wanted, &agent)
 }
 
 /// `group_find_or_create` for a spawn; its refusal raises.
@@ -1037,8 +1068,15 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         return Err("message must not be empty".into());
     }
     let api = app()?;
-    // With no model the profile's own model seats it.
-    let model = seat_model(&arg_str(args, "model"), &arg_str(args, "coding_agent"));
+    // With no model the profile's own model seats it; with coding_agent alone, pick that agent's default model.
+    let raw_model = arg_str(args, "model");
+    let raw_agent = arg_str(args, "coding_agent");
+    let model = if raw_model.trim().is_empty() && !raw_agent.trim().is_empty() && !raw_agent.trim().eq_ignore_ascii_case("ducky") {
+        seat_model_with_catalog(&seats::catalog().await, &raw_model, &raw_agent)
+    } else {
+        seat_model(&raw_model, &raw_agent)
+    };
+    let thinking = thinking_arg(args);
     let me = sender(&arg_str(args, "sender"), who);
     let ducky = arg_str(args, "ducky");
     if ducky.trim().is_empty() {
@@ -1105,6 +1143,7 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         ("for_agent", json!(true)),
         ("exclude_conv_id", json!(me)),
         ("model", json!(model)),
+        ("thinking", json!(thinking)),
         ("account", json!(trimmed(args, "account"))),
     ]);
     if !name.is_empty() {
@@ -1137,6 +1176,10 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         base["model"] = json!(or(pystr_or(&fresh["model"]), &pystr(&base["model"])));
         base["provider"] = json!(pystr_or(&fresh["provider"]));
         base["coding_agent"] = json!(or(pystr_or(&fresh["coding_agent"]), &pystr(&base["coding_agent"])));
+        let thinking_now = crate::agent::turn::extras::normalize_thinking_effort(&pystr_or(&fresh["thinking_effort"]));
+        if thinking_now != "off" || !thinking.is_empty() {
+            base["thinking"] = json!(thinking_now);
+        }
     }
     let parent = if me.is_empty() { hub.clone() } else { me.clone() };
     let mail = broker::shared(&api).await?;
@@ -1398,6 +1441,19 @@ mod tests {
         assert_eq!(seat_model("claude-opus-5", "ducky"), "anthropic:claude-opus-5");
         assert_eq!(seat_model("cursor:a", "ducky"), "cursor:a");
         assert_eq!(seat_model("local-thing", "ducky"), "local-thing");
+        assert_eq!(seat_model("", "ducky"), "");
+        assert_eq!(seat_model("", ""), "");
+        assert_eq!(seat_model("", "claude-code"), "claude_code:default");
+        let catalog: crate::agent::providers::models::Catalog = serde_json::from_value(json!({
+            "coding_agents": ["claude_code", "codex"],
+            "agents": {"claude_code": {"models": ["opus", "auto"]}, "codex": {"models": ["gpt-5.4"]}},
+            "aliases": {"claude_code": {"default": "auto"}},
+        }))
+        .unwrap();
+        assert_eq!(seat_model_with_catalog(&catalog, "", "claude_code"), "claude_code:auto");
+        assert_eq!(seat_model_with_catalog(&catalog, "", "codex"), "codex:gpt-5.4");
+        assert_eq!(seat_model_with_catalog(&catalog, "", "cursor"), "cursor");
+        assert_eq!(seat_model_with_catalog(&catalog, "", "ducky"), "");
     }
 
     #[test]

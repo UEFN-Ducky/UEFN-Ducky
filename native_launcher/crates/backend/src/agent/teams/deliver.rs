@@ -198,16 +198,55 @@ pub async fn on_agent_stopped(api: &Arc<Api>, conv_id: &str, reason: &str) {
     crate::agent::teams::keep::keep_members(api, &json!({})).await;
 }
 
+/// The next open leaf (`in_progress`, else first `pending`) with `held` propagated from
+/// parent sections down to leaf steps.
+fn next_open_leaf_held<'a>(plan: &'a Value) -> Option<(String, &'a Value, bool)> {
+    use crate::agent::plans::tree::{children, nodes_of, waiting_on};
+    if !plan.is_object() {
+        return None;
+    }
+    fn walk<'a>(
+        plan: &'a Value,
+        items: &'a [Value],
+        prefix: &str,
+        parent_held: bool,
+        pending: &mut Option<(String, &'a Value, bool)>,
+    ) -> Option<(String, &'a Value, bool)> {
+        for (i, node) in items.iter().enumerate() {
+            if !node.is_object() {
+                continue;
+            }
+            let label = if prefix.is_empty() { (i + 1).to_string() } else { format!("{prefix}.{}", i + 1) };
+            let held = parent_held || !waiting_on(plan, node).is_empty();
+            let kids = children(node);
+            if kids.is_empty() {
+                let st = if truthy(&node["status"]) { crate::store::pyjson::pystr(&node["status"]) } else { "pending".to_string() };
+                if st == "in_progress" {
+                    return Some((label, node, held));
+                }
+                if st == "pending" && pending.is_none() {
+                    *pending = Some((label, node, held));
+                }
+            } else if let Some(found) = walk(plan, kids, &label, held, pending) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mut pending = None;
+    walk(plan, nodes_of(plan), "", false, &mut pending).or(pending)
+}
+
 /// The next step a solo chat's own plan lets it start: none for a team plan (the keeper
-/// runs those), a paused or finished one, a step waiting on another, or a reply that ends
-/// with BLOCKED: or WAITING:.
+/// runs those), a paused or finished one, a step waiting on another (directly or through a
+/// parent section), or a reply that ends with BLOCKED: or WAITING:.
 pub fn solo_step(plan: &Value, reply: &str) -> Option<String> {
-    use crate::agent::plans::tree::{flatten, next_open_leaf, nodes_of, s, waiting_on};
+    use crate::agent::plans::tree::{flatten, nodes_of, s};
     if rests(plan, reply) || flatten(nodes_of(plan)).iter().any(|n| truthy(&n["assignee"])) {
         return None;
     }
-    let (label, node) = next_open_leaf(plan)?;
-    if !waiting_on(plan, node).is_empty() {
+    let (label, node, held) = next_open_leaf_held(plan)?;
+    if held {
         return None;
     }
     Some(format!("{label} {}", s(&node["content"]).trim()))
@@ -338,6 +377,16 @@ mod tests {
         assert_eq!(solo_step(&team, ""), None, "a team plan is the keeper's");
         let waits = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "in_progress", "after": ["z"]}, {"id": "z", "content": "Z", "status": "pending"}]});
         assert_eq!(solo_step(&waits, ""), None, "a step waiting on another does not start");
+        let parent_waits = json!({"status": "open", "nodes": [
+            {"id": "sec", "content": "Phase 2", "after": ["z"], "children": [{"id": "a", "content": "A", "status": "pending"}]},
+            {"id": "z", "content": "Z", "status": "pending"},
+        ]});
+        assert_eq!(solo_step(&parent_waits, ""), None, "a step under a held section does not start");
+        let parent_done = json!({"status": "open", "nodes": [
+            {"id": "z", "content": "Z", "status": "completed"},
+            {"id": "sec", "content": "Phase 2", "after": ["z"], "children": [{"id": "a", "content": "A", "status": "pending"}]},
+        ]});
+        assert_eq!(solo_step(&parent_done, "").as_deref(), Some("2.1 A"), "once the section's prerequisite finishes, its step starts");
         let done = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "completed"}]});
         assert_eq!(solo_step(&done, ""), None);
         assert!(solo_text("2 Fix it").contains("next: 2 Fix it"));

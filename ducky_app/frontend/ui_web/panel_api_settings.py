@@ -243,12 +243,15 @@ class PanelApiSettingsMixin:
         return {"ok": True, "coding_agent": agent, "model": model, "provider": conv.provider or ""}
 
     def set_conversation_thinking_effort(self, conv_id: str, effort: str = "off") -> dict[str, Any]:
+        import time
+
         from backend.agent.thinking_effort import normalize_thinking_effort
 
         conv = _pa.load_conversation(conv_id)
         if not conv:
             return {"ok": False, "error": "conversation not found"}
         conv.thinking_effort = normalize_thinking_effort(effort)
+        conv.settings_edited = time.time()
         _pa.save_conversation(conv)
         return {"ok": True, "thinking_effort": conv.thinking_effort}
 

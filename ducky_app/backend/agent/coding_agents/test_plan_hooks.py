@@ -201,3 +201,133 @@ def test_the_finish_card_lands_in_the_lead_chat_as_a_tool_result(monkeypatch):
 def test_sections_are_not_gated(monkeypatch):
     monkeypatch.setattr(tick_gate, "check_tick", lambda cid, node: "refused")
     plan_hooks.before_complete({}, {"id": "sec", "children": [{"id": "s1"}]}, "lead")
+
+
+def test_waiting_seat_wakes_before_handover_on_completion_cancel_or_after_edit(tmp_path, monkeypatch):
+    """Waking a deferred receiver happens BEFORE hand_over so Hands over: moves its files
+    immediately, and plan saves wake waiting seats on cancel or after-removal too."""
+    from types import SimpleNamespace
+
+    from backend.agent import a2a_client
+    from backend.tools.panel import swarm_build
+    from backend.tools.panel.test_swarm_build import Api
+    from frontend.ui_web.chats import conversations as chat_convs
+
+    monkeypatch.setenv("DUCKY_STORE_BACKEND_PLANS", "files")
+    monkeypatch.setattr(chat_convs, "load_conversation_meta",
+                        lambda cid, project_root=None: SimpleNamespace(parent_conv_id="grp"))
+    monkeypatch.setattr(tick_gate, "check_tick", lambda cid, node: None)
+    monkeypatch.setattr(a2a_client, "send_notice", lambda **kw: None)
+    monkeypatch.setattr(plan_hooks, "post_finish_card", lambda plan, root=None: None)
+
+    root = str(tmp_path)
+    lanes: dict[str, list[str]] = {"seat-a": ["x.py", "y.py"]}
+    monkeypatch.setattr(plan_hooks, "_lane", lambda conv: lanes.get(conv))
+    monkeypatch.setattr(plan_hooks, "_set_lane", lambda conv, lane: lanes.__setitem__(conv, lane))
+
+    plan = plans.create_plan("lead", nodes=[
+        {"id": "A", "content": "Split", "assignee": "seat-a",
+         "body_markdown": "**Files:** `x.py`, `y.py`\nHands over: `x.py` → B",
+         "children": [{"id": "a1", "content": "Split file", "status": "pending"}]},
+        {"id": "B", "content": "Use it",
+         "body_markdown": "**Files:** `z.py`\nDucky: developer\nModel: m1",
+         "children": [{"id": "b1", "content": "Consume", "status": "pending", "after": ["a1"]}]},
+        {"id": "C", "content": "Cancel consumer",
+         "body_markdown": "**Files:** `w.py`\nDucky: developer\nModel: m1",
+         "children": [{"id": "c1", "content": "After B", "status": "pending", "after": ["b1"]}]},
+    ], project_root=root)
+
+    class LivePlanApi(Api):
+        def invite(self, group_id, profile, name, model, write_allowed):
+            cid = super().invite(group_id, profile, name, model, write_allowed)
+            lanes[cid] = list(write_allowed or [])
+            return cid
+
+        def assign(self, chat_id, node_id, assignee):
+            self.calls.append(("assign", node_id, assignee))
+            plans.update_node(chat_id, node_id, assignee=assignee, project_root=root)
+
+    fake_api = LivePlanApi(root, plan=plan)
+    monkeypatch.setattr(swarm_build, "PanelSwarmApi", lambda project_root=None: fake_api)
+    monkeypatch.setattr(swarm_build, "handovers_for", lambda nid: swarm_build.handovers_for.__wrapped__(nid) if hasattr(swarm_build.handovers_for, "__wrapped__") else [
+        h for r in swarm_build.read_records(root) for h in r.get("handovers") or [] if h.get("from_section") == nid
+    ])
+
+    # Write a swarm record with B waiting on a1, C waiting on b1, and A -> B handover of x.py
+    record = {
+        "id": "sw1", "dir": ".ducky/swarms/sw1", "plan_id": plan["id"], "lead": "lead",
+        "handovers": [{"from_section": "A", "to_section": "B", "paths": ["x.py"]}],
+        "waiting": [
+            {"after": "a1", "after_all": ["a1"], "section_id": "B", "group_id": "grp",
+             "seat": {"name": "B", "profile": "developer", "model": "m1", "paths": ["z.py"],
+                      "outputs": ".ducky/swarms/sw1/outputs/b", "sub_plan": {"id": "B", "title": "Use it"}}},
+            {"after": "b1", "after_all": ["b1"], "section_id": "C", "group_id": "grp",
+             "seat": {"name": "C", "profile": "developer", "model": "m1", "paths": ["w.py"],
+                      "outputs": ".ducky/swarms/sw1/outputs/c", "sub_plan": {"id": "C", "title": "Cancel consumer"}}},
+        ],
+    }
+    fake_api.save_file(".ducky/swarms/sw1/swarm.json", __import__("json").dumps(record))
+
+    # 1. Completing a1 closes section A -> B wakes BEFORE hand_over -> x.py moves from seat-a to B's new chat!
+    plans.update_node("lead", "a1", status="completed", project_root=root)
+    plans.drain_after_save()
+    plans.drain_after_save()
+    doc = plans.load_plan("lead", root)
+    sec_b = plans._walk_find(doc["nodes"], "B")[2]
+    b_cid = sec_b.get("assignee")
+    assert b_cid, "deferred receiver B should have been woken and assigned"
+    assert "x.py" not in lanes["seat-a"] and "x.py" in lanes[b_cid], f"handover missed deferred receiver: {lanes}"
+    assert not [n for n in doc["nodes"] if n["content"].startswith("Move lane by hand")]
+
+    # 2. Cancelling b1 wakes C!
+    plans.update_node("lead", "b1", status="cancelled", project_root=root)
+    plans.drain_after_save()
+    plans.drain_after_save()
+    doc = plans.load_plan("lead", root)
+    sec_c = plans._walk_find(doc["nodes"], "C")[2]
+    assert sec_c.get("assignee"), "cancelling b1 should wake deferred seat C"
+
+
+def test_clearing_after_triggers_after_save_wakeup_even_without_completed_step(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.agent import a2a_client
+    from backend.tools.panel import swarm_build
+    from backend.tools.panel.test_swarm_build import Api
+    from frontend.ui_web.chats import conversations as chat_convs
+
+    monkeypatch.setenv("DUCKY_STORE_BACKEND_PLANS", "files")
+    monkeypatch.setattr(chat_convs, "load_conversation_meta",
+                        lambda cid, project_root=None: SimpleNamespace(parent_conv_id="grp"))
+    monkeypatch.setattr(tick_gate, "check_tick", lambda cid, node: None)
+    monkeypatch.setattr(a2a_client, "send_notice", lambda **kw: None)
+
+    root = str(tmp_path)
+    plan = plans.create_plan("lead", nodes=[
+        {"id": "A", "content": "A", "children": [{"id": "a1", "content": "A1", "status": "pending"}]},
+        {"id": "B", "content": "B", "children": [{"id": "b1", "content": "B1", "status": "pending", "after": ["a1"]}]},
+    ], project_root=root)
+
+    class LivePlanApi(Api):
+        def assign(self, chat_id, node_id, assignee):
+            plans.update_node(chat_id, node_id, assignee=assignee, project_root=root)
+
+    fake_api = LivePlanApi(root, plan=plan)
+    monkeypatch.setattr(swarm_build, "PanelSwarmApi", lambda project_root=None: fake_api)
+    record = {
+        "id": "sw2", "dir": ".ducky/swarms/sw2", "plan_id": plan["id"], "lead": "lead",
+        "handovers": [],
+        "waiting": [
+            {"after": "a1", "after_all": ["a1"], "section_id": "B", "group_id": "grp",
+             "seat": {"name": "B", "profile": "developer", "model": "m1", "paths": ["b/**"],
+                      "outputs": ".ducky/swarms/sw2/outputs/b", "sub_plan": {"id": "B", "title": "B"}}},
+        ],
+    }
+    fake_api.save_file(".ducky/swarms/sw2/swarm.json", __import__("json").dumps(record))
+
+    # Clearing b1's after (no step completed!) still wakes B!
+    plans.update_node("lead", "b1", after=[], project_root=root)
+    plans.drain_after_save()
+    plans.drain_after_save()
+    doc = plans.load_plan("lead", root)
+    assert plans._walk_find(doc["nodes"], "B")[2].get("assignee")

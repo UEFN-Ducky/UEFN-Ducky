@@ -18,6 +18,7 @@ const BIN_CHUNK: u32 = 0x004E_4942;
 const FLOAT: i64 = 5126;
 const ORIGIN_MODES: [&str; 5] = ["keep", "min", "center", "max", "mass"];
 const MAPS: [&str; 6] = ["base_color", "roughness", "metallic", "normal", "occlusion", "emissive"];
+const MAX_TEX_DIM: u32 = 4096;
 
 pub const TYPES: [&str; 6] = ["mesh.info", "mesh.fit_box", "mesh.set_origin", "mesh.rotate", "mesh.textures_extract", "mesh.textures_apply"];
 
@@ -259,20 +260,32 @@ pub fn bounds(gltf: &Value, binary: &[u8], points: bool) -> Result<([f64; 3], [f
         return Err("That model has no geometry to measure.".into());
     }
     let mass = if points && count > 0 { total.map(|t| t / count as f64) } else { [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0) };
+    if !lo.iter().chain(hi.iter()).chain(mass.iter()).all(|v| v.is_finite()) {
+        return Err("That model contains non-finite (NaN/Inf) vertex coordinates.".into());
+    }
     Ok((lo, hi, mass))
 }
 
 /// `_wrap`: the scene under one new root that moves / turns / scales all of it.
-fn wrap(gltf: &mut Value, translation: Option<[f64; 3]>, rotation: Option<[f64; 4]>, scale: Option<[f64; 3]>) {
+fn wrap(gltf: &mut Value, translation: Option<[f64; 3]>, rotation: Option<[f64; 4]>, scale: Option<[f64; 3]>) -> Result<(), String> {
     let roots = scene_roots(gltf);
-    let mut node = json!({"name": "Ducky transform", "children": roots});
+    let mut node = json!({"name": "DuckyTransform", "children": roots});
     if let Some(t) = translation {
+        if !t.iter().all(|v| v.is_finite()) {
+            return Err("Transform translation contains non-finite (NaN/Inf) values.".into());
+        }
         node["translation"] = json!(t);
     }
     if let Some(r) = rotation {
+        if !r.iter().all(|v| v.is_finite()) {
+            return Err("Transform rotation contains non-finite (NaN/Inf) values.".into());
+        }
         node["rotation"] = json!(r);
     }
     if let Some(s) = scale {
+        if !s.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err("Transform scale must contain positive finite numbers.".into());
+        }
         node["scale"] = json!(s);
     }
     if !gltf["nodes"].is_array() {
@@ -288,6 +301,7 @@ fn wrap(gltf: &mut Value, translation: Option<[f64; 3]>, rotation: Option<[f64; 
     let scene = gltf["scene"].as_i64().filter(|s| (0..count).contains(s)).unwrap_or(0);
     gltf["scenes"][scene as usize]["nodes"] = json!([index]);
     gltf["scene"] = json!(scene);
+    Ok(())
 }
 
 fn title(key: &str) -> String {
@@ -301,9 +315,20 @@ pub fn num(inputs: &Fields, cfg: &Fields, key: &str) -> Result<Option<f64>, Stri
         match raw {
             Value::Null => continue,
             Value::String(s) if s.is_empty() => continue,
-            Value::Number(n) => return Ok(n.as_f64()),
+            Value::Number(n) => {
+                let Some(v) = n.as_f64().filter(|v| v.is_finite()) else {
+                    return Err(format!("{} must be a finite number, not {}.", title(key), repr(raw)));
+                };
+                return Ok(Some(v));
+            }
             Value::Bool(b) => return Ok(Some(*b as i64 as f64)),
-            Value::String(s) => return s.trim().parse::<f64>().map(Some).map_err(|_| format!("{} must be a number, not {}.", title(key), repr(raw))),
+            Value::String(s) => {
+                let v = s.trim().parse::<f64>().map_err(|_| format!("{} must be a number, not {}.", title(key), repr(raw)))?;
+                if !v.is_finite() {
+                    return Err(format!("{} must be a finite number, not {}.", title(key), repr(raw)));
+                }
+                return Ok(Some(v));
+            }
             other => return Err(format!("{} must be a number, not {}.", title(key), repr(other))),
         }
     }
@@ -358,15 +383,21 @@ pub fn fit_box(cfg: &Fields, inputs: &Fields, folder: &Path, data_dir: &Path) ->
     }
     let ratios: Vec<Option<f64>> = (0..3).map(|i| wanted[i].filter(|_| size[i] > 0.0).map(|w| w / size[i])).collect();
     let scale = if cfg.get("stretch") == Some(&Value::Bool(true)) {
-        [0, 1, 2].map(|i| ratios[i].unwrap_or(1.0))
+        let s = [0, 1, 2].map(|i| ratios[i].unwrap_or(1.0));
+        let rigged = gltf["skins"].as_array().is_some_and(|skins| !skins.is_empty());
+        let non_uniform = s.iter().any(|v| (*v - s[0]).abs() > 1e-5 * s[0].abs().max(1.0));
+        if rigged && non_uniform {
+            return Err("Non-uniform stretch cannot be applied to rigged 3D models (it breaks skeleton transforms in UEFN). Turn off Stretch to keep uniform proportions.".into());
+        }
+        s
     } else {
         let factor = ratios.iter().flatten().cloned().fold(f64::INFINITY, f64::min);
-        if !factor.is_finite() {
-            return Err("min() arg is an empty sequence".into());
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err("Model has zero extent on the requested axis.".into());
         }
         [factor; 3]
     };
-    wrap(&mut gltf, None, None, Some(scale));
+    wrap(&mut gltf, None, None, Some(scale))?;
     let new = [0, 1, 2].map(|i| size[i] * scale[i]);
     let mesh = save(&mut gltf, &binary, folder, &source, data_dir)?;
     Ok(step(json!({"mesh": mesh}), json!({"width": new[0], "height": new[1], "depth": new[2], "scale": scale})))
@@ -392,7 +423,7 @@ pub fn set_origin(cfg: &Fields, inputs: &Fields, folder: &Path, data_dir: &Path)
         "mass" => -mass[i],
         _ => -center[i],
     });
-    wrap(&mut gltf, Some(shift), None, None);
+    wrap(&mut gltf, Some(shift), None, None)?;
     let mesh = save(&mut gltf, &binary, folder, &source, data_dir)?;
     Ok(step(json!({"mesh": mesh}), json!({"moved_by": shift, "x": modes[0], "y": modes[1], "z": modes[2]})))
 }
@@ -410,7 +441,7 @@ fn rotate(cfg: &Fields, inputs: &Fields, folder: &Path, data_dir: &Path) -> Resu
     if turns.iter().all(|t| *t == 0.0) {
         return Err("Set how many degrees to turn around X, Y or Z.".into());
     }
-    wrap(&mut gltf, None, Some(quat(turns[0], turns[1], turns[2])), None);
+    wrap(&mut gltf, None, Some(quat(turns[0], turns[1], turns[2])), None)?;
     let mesh = save(&mut gltf, &binary, folder, &source, data_dir)?;
     Ok(step(json!({"mesh": mesh}), json!({"degrees": turns})))
 }
@@ -524,7 +555,13 @@ fn apply_textures(inputs: &Fields, folder: &Path, data_dir: &Path) -> Result<Fie
         if !Path::new(&path).is_file() {
             return Err(format!("{} image {} isn't on this PC any more.", pin.split('_').map(title).collect::<Vec<_>>().join(" "), file_name(Path::new(&path))));
         }
-        image::open(&path).map(Some).map_err(|e| e.to_string())
+        let img = image::open(&path).map_err(|e| e.to_string())?;
+        let capped = if img.width() > MAX_TEX_DIM || img.height() > MAX_TEX_DIM {
+            img.resize(MAX_TEX_DIM, MAX_TEX_DIM, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        Ok(Some(capped))
     };
     let names = ["base_color", "roughness", "metallic", "normal", "occlusion"];
     let mut maps = Vec::new();
@@ -644,7 +681,21 @@ mod tests {
         assert_eq!(moved["result"]["moved_by"], json!([-1.0, -0.0, -3.0]));
         let (gltf, _) = read(Path::new(moved["outputs"]["mesh"]["path"].as_str().unwrap())).unwrap();
         assert_eq!(gltf["scenes"][0]["nodes"], json!([1]));
+        assert_eq!(gltf["nodes"][1]["name"], json!("DuckyTransform"));
         assert_eq!(run("mesh.rotate", &Fields::new(), &inputs, &dir, &dir).unwrap(), Err("Set how many degrees to turn around X, Y or Z.".into()));
+        let nan_cfg: Fields = [("height".to_string(), json!("NaN"))].into_iter().collect();
+        assert!(run("mesh.fit_box", &nan_cfg, &inputs, &dir.join("nan"), &dir).unwrap().is_err());
+
+        // Rigged GLB refuses non-uniform stretch=true
+        let rigged_src = dir.join("rigged.glb");
+        let (mut r_gltf, r_bin) = read(&src).unwrap();
+        r_gltf["skins"] = json!([{"joints": [0]}]);
+        write(&mut r_gltf, &r_bin, &rigged_src).unwrap();
+        let r_inputs: Fields = [("mesh".to_string(), json!(rigged_src.to_string_lossy()))].into_iter().collect();
+        let stretch_cfg: Fields = [("width".to_string(), json!(4)), ("stretch".to_string(), json!(true))].into_iter().collect();
+        let err = run("mesh.fit_box", &stretch_cfg, &r_inputs, &dir.join("rfit"), &dir).unwrap().unwrap_err();
+        assert!(err.contains("rigged"), "{err}");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

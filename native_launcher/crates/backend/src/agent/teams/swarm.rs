@@ -5,17 +5,18 @@
 //! The tools seat builds a swarm with [`seats_from_plan`] then [`validate`]; a plan save
 //! seats the waiting ones with [`on_step_completed`].
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::seats;
-use crate::agent::turn::state::RUNS;
+use crate::agent::plans::tree::{children, flatten, id, is_done, nodes_of, status, waiting_on};
 use crate::api::Api;
 use crate::files::lanes::{self, Env};
-use crate::store::pyjson::{pystr, repr};
+use crate::store::pyjson::{pystr, repr, truthy};
 
 pub const SWARMS_DIR: &str = ".ducky/swarms";
 
@@ -58,6 +59,198 @@ pub fn write_record(root: &str, record: &Value) -> Result<(), String> {
 /// `handovers_for`: the `Hands over:` rows `section_id` gives.
 pub fn handovers<'a>(records: &'a [Value], section_id: &str) -> Vec<&'a Value> {
     records.iter().flat_map(|r| r["handovers"].as_array().into_iter().flatten()).filter(|h| s(&h["from_section"]) == section_id).collect()
+}
+
+// --------------------------------------------------------------------------- plan readiness
+
+fn is_open_status(node: &Value) -> bool {
+    matches!(status(node).trim().to_lowercase().as_str(), "" | "pending" | "in_progress")
+}
+
+/// Whether `node_id` exists in `plan` (last match wins, as `waiting_on` resolves ids).
+pub fn has_node(plan: &Value, node_id: &str) -> bool {
+    let target = node_id.trim();
+    !target.is_empty() && flatten(nodes_of(plan)).iter().any(|n| id(n) == target)
+}
+
+/// Whether `node_id` exists in `plan` AND is done (`completed` or `cancelled`).
+/// Returns `false` when `node_id` is absent or still open.
+pub fn is_node_done(plan: &Value, node_id: &str) -> bool {
+    let target = node_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    flatten(nodes_of(plan)).iter().rev().find(|n| id(n) == target).is_some_and(|n| is_done(&status(n)))
+}
+
+fn push_unique(out: &mut Vec<String>, ids: impl IntoIterator<Item = String>) {
+    for item in ids {
+        if !item.is_empty() && !out.contains(&item) {
+            out.push(item);
+        }
+    }
+}
+
+fn waiting_ids(plan: &Value, node: &Value) -> Vec<String> {
+    waiting_on(plan, node).into_iter().map(|w| s(&w["id"])).filter(|w| !w.is_empty()).collect()
+}
+
+/// Inspect `section_id` in `plan`, propagating `held = held || !waiting_on(plan, node).is_empty()`
+/// top-down from ancestors through the section to every open leaf step.
+/// Returns `(has_startable, unique_blockers)`.
+fn inspect_section(plan: &Value, section_id: &str) -> (bool, Vec<String>) {
+    let target = section_id.trim();
+    if target.is_empty() {
+        return (true, Vec::new());
+    }
+    fn find<'a>(plan: &'a Value, nodes: &'a [Value], target: &str, anc_held: bool, anc_blockers: &[String]) -> Option<(&'a Value, bool, Vec<String>)> {
+        for node in nodes.iter().filter(|n| n.is_object()) {
+            if id(node) == target {
+                return Some((node, anc_held, anc_blockers.to_vec()));
+            }
+            let own = waiting_ids(plan, node);
+            let held = anc_held || !own.is_empty();
+            let mut next_blockers = anc_blockers.to_vec();
+            push_unique(&mut next_blockers, own);
+            if let Some(found) = find(plan, children(node), target, held, &next_blockers) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let Some((section, anc_held, anc_blockers)) = find(plan, nodes_of(plan), target, false, &[]) else {
+        return (true, Vec::new());
+    };
+    fn walk_open(plan: &Value, node: &Value, parent_held: bool, path_blockers: &[String], open_count: &mut usize, any_startable: &mut bool, blockers: &mut Vec<String>) {
+        if !node.is_object() {
+            return;
+        }
+        let own = waiting_ids(plan, node);
+        let held = parent_held || !own.is_empty();
+        let mut next_blockers = path_blockers.to_vec();
+        push_unique(&mut next_blockers, own);
+        let kids = children(node);
+        if kids.is_empty() {
+            if is_open_status(node) {
+                *open_count += 1;
+                if !held {
+                    *any_startable = true;
+                }
+                push_unique(blockers, next_blockers);
+            }
+            return;
+        }
+        for kid in kids {
+            walk_open(plan, kid, held, &next_blockers, open_count, any_startable, blockers);
+        }
+    }
+    let (mut open_count, mut any_startable, mut blockers) = (0usize, false, Vec::new());
+    walk_open(plan, section, anc_held, &anc_blockers, &mut open_count, &mut any_startable, &mut blockers);
+    if open_count == 0 {
+        return (true, Vec::new());
+    }
+    (any_startable, blockers)
+}
+
+/// Whether `section_id` has at least one open (`pending`/`in_progress`) leaf step that is not
+/// held by an unfinished `after` on itself, its section, or any ancestor. Returns `true` if
+/// `section_id` is not found or has no open leaf steps (never falsely defers unknown/empty sections).
+pub fn has_startable_step(plan: &Value, section_id: &str) -> bool {
+    inspect_section(plan, section_id).0
+}
+
+/// Unique unfinished `waiting_on` node IDs blocking `section_id` (from its ancestors, the section
+/// itself, or its open leaf steps).
+pub fn section_blockers(plan: &Value, section_id: &str) -> Vec<String> {
+    inspect_section(plan, section_id).1
+}
+
+fn descendant_ids(plan: &Value, section_id: &str) -> HashSet<String> {
+    let target = section_id.trim();
+    if target.is_empty() {
+        return HashSet::new();
+    }
+    flatten(nodes_of(plan))
+        .into_iter()
+        .find(|n| id(n) == target)
+        .map(|sec| flatten(std::slice::from_ref(sec)).into_iter().map(id).collect())
+        .unwrap_or_default()
+}
+
+/// Pick the primary blocker id for a deferred section (preferring an explicit `start_after`,
+/// else the first blocker outside the section itself, else the first blocker).
+pub fn primary_blocker(plan: Option<&Value>, section_id: &str, explicit: &str, blockers: &[String]) -> String {
+    let explicit = explicit.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if let Some(plan) = plan {
+        let own = descendant_ids(plan, section_id);
+        if let Some(ext) = blockers.iter().find(|b| !own.contains(*b)) {
+            return ext.clone();
+        }
+    }
+    blockers.first().cloned().unwrap_or_else(|| section_id.trim().to_string())
+}
+
+/// Every section id already waiting in `records` for any of `plan_keys`.
+pub fn waiting_section_ids(records: &[Value], plan_keys: &[String]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for rec in records {
+        if !plan_keys.iter().any(|k| !k.is_empty() && s(&rec["plan_id"]) == *k) {
+            continue;
+        }
+        for w in list(&rec["waiting"]) {
+            let sid = s(&w["section_id"]).trim().to_string();
+            if !sid.is_empty() {
+                out.insert(sid);
+            }
+            let seat_sid = s(&w["seat"]["sub_plan"]["id"]).trim().to_string();
+            if !seat_sid.is_empty() {
+                out.insert(seat_sid);
+            }
+            if let Some(group) = w.get("group").filter(|g| g.is_object()) {
+                let gid = s(&group["id"]).trim().to_string();
+                if !gid.is_empty() {
+                    out.insert(gid);
+                }
+                for seat in walk_seats(std::slice::from_ref(group)) {
+                    let gsid = s(&seat["sub_plan"]["id"]).trim().to_string();
+                    if !gsid.is_empty() {
+                        out.insert(gsid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a `record["waiting"]` entry is ready to wake given the live `plan` and `done_ids`.
+pub fn is_waiting_entry_due(entry: &Value, plan: Option<&Value>, done_ids: &HashSet<String>) -> bool {
+    let satisfied = |dep: &str| {
+        let d = dep.trim();
+        !d.is_empty() && (done_ids.contains(d) || plan.is_some_and(|p| is_node_done(p, d)))
+    };
+    if let Some(group) = entry.get("group").filter(|g| g.is_object()) {
+        let explicit = s(&group["start_after"]);
+        let dep = if explicit.trim().is_empty() { s(&entry["after"]) } else { explicit };
+        return dep.trim().is_empty() || satisfied(&dep);
+    }
+    let explicit = s(&entry["seat"]["start_after"]).trim().to_string();
+    if !explicit.is_empty() && !satisfied(&explicit) {
+        return false;
+    }
+    let section_id = s(&entry["section_id"]).trim().to_string();
+    if !section_id.is_empty() {
+        if let Some(p) = plan.filter(|p| has_node(p, &section_id)) {
+            return has_startable_step(p, &section_id);
+        }
+    }
+    if !explicit.is_empty() {
+        return true;
+    }
+    satisfied(&s(&entry["after"]))
 }
 
 // --------------------------------------------------------------------------- the tree
@@ -188,6 +381,10 @@ pub fn seats_from_plan(plan: &Value) -> Vec<Value> {
             .map(|(given, to)| json!({"paths": paths(&given), "to": plain(&to).trim_matches([' ', '.'])}))
             .unwrap_or(Value::Null);
         let account = plain(&line(&body, "Account"));
+        let thinking = {
+            let t = plain(&line(&body, "Thinking"));
+            if t.is_empty() { plain(&line(&body, "Effort")) } else { t }
+        };
         let mut out = json!({
             "name": name, "job": name, "kind": "", "profile": profile, "model": plain(&line(&body, "Model")),
             "planned_assignee": planned, "assignee": s(&sec["assignee"]).trim(), "paths": files, "handover": handover,
@@ -196,6 +393,9 @@ pub fn seats_from_plan(plan: &Value) -> Vec<Value> {
         });
         if !account.is_empty() {
             out["account"] = json!(account);
+        }
+        if !thinking.is_empty() {
+            out["thinking"] = json!(thinking);
         }
         out
     }
@@ -324,16 +524,6 @@ pub(super) fn ping_text(seat: &Value) -> String {
     format!("Seat check for the swarm: reply with one word, ok. Your sub plan comes next. Put every deliverable in {}/ (it outlives your sandbox and this chat).{files}", s(&seat["outputs"]))
 }
 
-/// `PanelSwarmApi.ping`: the seat's first turn.
-/// Hand-off: agent/turn — a public start of a chat's turn with a message (Python's
-/// `run_message_and_wait` through the seat queue). Until it exists the check waits as the
-/// seat's next turn's text, and the seat counts as started: its sub plan's assignment
-/// (`plan_assignment_changed`) is what wakes it.
-fn start_seat(conv_id: &str, text: &str) -> Result<(), String> {
-    RUNS.queue_pending(conv_id, text);
-    Ok(())
-}
-
 /// What seating the waiting ones did: the seats started, and each sub plan to assign to
 /// its new chat (`(node id, chat id)`); the caller writes those into the plan it holds.
 #[derive(Debug, Default, PartialEq)]
@@ -360,15 +550,37 @@ pub fn short_name(goal: &str) -> String {
     format!("{}…", cut.trim_end_matches([' ', ',', '.', ':', ';', '-']))
 }
 
-/// `PanelSwarmApi.invite` (`ducky_group_invite` as an agent): the new chat's id.
-async fn invite(api: &Api, group_id: &str, seat: &Value) -> Result<String, String> {
+/// `PanelSwarmApi.invite` (`ducky_group_invite` as an agent) or moving an existing planned chat
+/// into `group_id` with its lane: returns the seated chat's id.
+async fn seat_member(api: &Api, group_id: &str, seat: &Value) -> Result<String, String> {
+    let existing = s(&seat["existing"]).trim().to_string();
+    if !existing.is_empty() {
+        let arc = api.handle().ok_or_else(|| "API handle unavailable".to_string())?;
+        let add_args: Map<String, Value> = [("group_id".into(), json!(group_id)), ("conv_id".into(), json!(existing))].into_iter().collect();
+        let added = Box::pin(crate::api::chats::group_add_member(Arc::clone(&arc), add_args)).await?;
+        if added["ok"] == false {
+            let err = pystr(&added["error"]);
+            return Err(if err.is_empty() { "group_add_member failed".into() } else { err });
+        }
+        let paths = list(&seat["paths"]);
+        if !paths.is_empty() {
+            let lane_args: Map<String, Value> = [("group_id".into(), json!(group_id)), ("member_conv_id".into(), json!(existing)), ("write_allowed".into(), Value::Array(paths))].into_iter().collect();
+            let set = seats::group_set_member_lane(arc, lane_args).await?;
+            if set["ok"] == false {
+                let err = pystr(&set["error"]);
+                return Err(if err.is_empty() { "group_set_member_lane failed".into() } else { err });
+            }
+        }
+        return Ok(existing);
+    }
     let profile = s(&seat["profile"]);
     if crate::api::chats::for_teams::agent_profile(api, &profile).await?.is_none() {
         return Err(format!("No ducky named {}. Call ducky_list_duckies to see available duckies.", repr(&json!(profile))));
     }
     let paths = list(&seat["paths"]);
     let lane = (!paths.is_empty()).then(|| Value::Array(paths));
-    let res = seats::invite(api, group_id, &profile, &s(&seat["model"]), &s(&seat["account"]), lane.as_ref(), &chat_title(seat), true).await?;
+    let thinking = s(&seat["thinking"]);
+    let res = seats::invite_with_thinking(api, group_id, &profile, &s(&seat["model"]), &s(&seat["account"]), lane.as_ref(), &chat_title(seat), true, &thinking).await?;
     if res["ok"] != true {
         let err = pystr(&res["error"]);
         return Err(if err.is_empty() { "group_invite failed".into() } else { err });
@@ -376,58 +588,144 @@ async fn invite(api: &Api, group_id: &str, seat: &Value) -> Result<String, Strin
     Ok(s(&res["member"]["member_conv_id"]))
 }
 
-/// `on_step_completed`: seat the groups and seats of `plan_id`'s swarms that wait on
-/// `step_id`: invite, start, and hand each its sub plan. Err stops at the first failed
-/// invite, the record unsaved (what waits keeps waiting), as Python raises.
-/// ponytail: a waiting *group* needs `group_create`, which the Rust chats API has not got yet
-/// (Hand-off: api/chats — group_create): seating one fails, and the lead gets the point.
-pub async fn on_step_completed(api: &Api, root: &str, plan_id: &str, step_id: &str) -> Result<Seated, String> {
-    let owned = root.to_string();
-    let records = tokio::task::spawn_blocking(move || read_records(&owned)).await.unwrap_or_default();
-    let mut done = Seated::default();
-    for mut record in records {
-        if s(&record["plan_id"]) != plan_id {
-            continue;
-        }
-        let (due, left): (Vec<Value>, Vec<Value>) = list(&record["waiting"]).into_iter().partition(|w| s(&w["after"]) == step_id);
-        if due.is_empty() {
-            continue;
-        }
-        record["waiting"] = json!(left);
-        let mut ready = Vec::new();
-        for w in due {
-            if w.get("group").is_some() {
-                return Err(format!("seating the waiting group {} needs group_create, which this backend does not have yet", repr(&w["group"]["group"])));
+/// Find or create a waiting group under `parent_folder` and apply its `muted` flag.
+async fn create_group(api: &Api, name: &str, parent_folder: &str, muted: bool) -> Result<(String, String), String> {
+    let arc = api.handle().ok_or_else(|| "API handle unavailable".to_string())?;
+    let args: Map<String, Value> = [("name".into(), json!(name)), ("folder_id".into(), json!(parent_folder)), ("open_tab".into(), json!(false))].into_iter().collect();
+    let res = Box::pin(crate::api::chats::group_find_or_create(Arc::clone(&arc), args)).await?;
+    if res["ok"] != true {
+        let err = pystr(&res["error"]);
+        return Err(if err.is_empty() { "group_find_or_create failed".into() } else { err });
+    }
+    let (gid, folder) = (s(&res["id"]), s(&res["folder_id"]));
+    if muted && !gid.is_empty() {
+        let mute_args: Map<String, Value> = [("conv_id".into(), json!(gid)), ("muted".into(), json!(true))].into_iter().collect();
+        let _ = crate::api::chats::set_muted(arc, mute_args).await;
+    }
+    Ok((gid, folder))
+}
+
+type GroupWakeFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Create a due waiting group and seat its ready members, re-deferring any still-blocked child
+/// seats or nested groups into `redeferred`.
+fn wake_group<'a>(
+    api: &'a Api,
+    mut group: Value,
+    parent_folder: String,
+    plan: Option<&'a Value>,
+    done_ids: &'a HashSet<String>,
+    ready: &'a mut Vec<Value>,
+    redeferred: &'a mut Vec<Value>,
+) -> GroupWakeFuture<'a> {
+    Box::pin(async move {
+        let (gid, folder_id) = create_group(api, &s(&group["group"]), &parent_folder, truthy(&group["muted"])).await?;
+        group["group_id"] = json!(gid);
+        group["folder_id"] = json!(folder_id);
+        group["start_after"] = json!("");
+        for mut seat in list(&group["seats"]) {
+            let explicit = s(&seat["start_after"]).trim().to_string();
+            let explicit_blocked = !explicit.is_empty() && !done_ids.contains(&explicit) && !plan.is_some_and(|p| is_node_done(p, &explicit));
+            let sec_id = s(&seat["sub_plan"]["id"]);
+            let plan_blocked = plan.is_some_and(|p| !has_startable_step(p, &sec_id));
+            if explicit_blocked || plan_blocked {
+                let mut blockers = Vec::new();
+                if explicit_blocked {
+                    blockers.push(explicit.clone());
+                }
+                if let Some(p) = plan {
+                    push_unique(&mut blockers, section_blockers(p, &sec_id));
+                }
+                let primary = primary_blocker(plan, &sec_id, if explicit_blocked { &explicit } else { "" }, &blockers);
+                seat["status"] = json!("waiting");
+                redeferred.push(json!({"after": primary, "after_all": blockers, "section_id": sec_id, "group_id": gid, "seat": seat}));
+                continue;
             }
-            let mut seat = w["seat"].clone();
-            seat["conv_id"] = json!(invite(api, &s(&w["group_id"]), &seat).await?);
+            seat["conv_id"] = json!(seat_member(api, &gid, &seat).await?);
             seat["created"] = json!(true);
             seat["start_after"] = json!("");
             ready.push(seat);
         }
-        // `_start_seats` and `_settle`.
+        for sub in list(&group["groups"]) {
+            let sub_after = s(&sub["start_after"]).trim().to_string();
+            let sub_blocked = !sub_after.is_empty() && !done_ids.contains(&sub_after) && !plan.is_some_and(|p| is_node_done(p, &sub_after));
+            if sub_blocked {
+                redeferred.push(json!({"after": sub_after, "parent_folder": folder_id, "group": sub}));
+            } else {
+                wake_group(api, sub, folder_id.clone(), plan, done_ids, ready, redeferred).await?;
+            }
+        }
+        Ok(())
+    })
+}
+
+async fn wake_waiting(api: &Api, root: &str, plan_keys: &[String], plan: Option<&Value>, done_ids: &HashSet<String>) -> Result<Seated, String> {
+    let owned = root.to_string();
+    let records = tokio::task::spawn_blocking(move || read_records(&owned)).await.unwrap_or_default();
+    let mut done = Seated::default();
+    for mut record in records {
+        if !plan_keys.iter().any(|k| !k.is_empty() && s(&record["plan_id"]) == *k) {
+            continue;
+        }
+        let (due, mut left): (Vec<Value>, Vec<Value>) = list(&record["waiting"]).into_iter().partition(|w| is_waiting_entry_due(w, plan, done_ids));
+        if due.is_empty() {
+            continue;
+        }
+        let mut ready = Vec::new();
+        let mut redeferred = Vec::new();
+        for w in due {
+            if let Some(group) = w.get("group").filter(|g| g.is_object()).cloned() {
+                wake_group(api, group, s(&w["parent_folder"]), plan, done_ids, &mut ready, &mut redeferred).await?;
+                continue;
+            }
+            let mut seat = w["seat"].clone();
+            seat["conv_id"] = json!(seat_member(api, &s(&w["group_id"]), &seat).await?);
+            seat["created"] = json!(true);
+            seat["start_after"] = json!("");
+            ready.push(seat);
+        }
+        left.extend(redeferred);
+        record["waiting"] = json!(left);
+        // Returning `(section_id, cid)` in `done.assign` lets `save_plan` write `assignee = cid`
+        // and immediately invoke `keep::keep_members`, which wakes the seat cleanly with TASK_TEXT
+        // via `seat_queue::start_seat` (never `RUNS.queue_pending`).
         for seat in &mut ready {
             let cid = s(&seat["conv_id"]);
-            match start_seat(&cid, &ping_text(seat)) {
-                Ok(()) => {
-                    done.assign.push((s(&seat["sub_plan"]["id"]), cid));
-                    seat["status"] = json!("assigned");
-                    if let Some(row) = seat.as_object_mut() {
-                        row.shift_remove("error");
-                    }
-                    done.started.push(s(&seat["name"]));
-                }
-                Err(err) => {
-                    let by = if s(&seat["model"]).is_empty() { s(&seat["profile"]) } else { s(&seat["model"]) };
-                    seat["status"] = json!("seat_failed");
-                    seat["error"] = json!(format!("{} ({by}): didn't start ({err}) · Swap model", s(&seat["name"])));
-                }
+            done.assign.push((s(&seat["sub_plan"]["id"]), cid));
+            seat["status"] = json!("assigned");
+            if let Some(row) = seat.as_object_mut() {
+                row.shift_remove("error");
             }
+            done.started.push(s(&seat["name"]));
         }
         let (owned, rec) = (root.to_string(), record.clone());
         tokio::task::spawn_blocking(move || write_record(&owned, &rec)).await.map_err(|e| e.to_string())??;
     }
     Ok(done)
+}
+
+/// `on_plan_saved`: wake every waiting seat or group of `plan`'s swarms that is now ready
+/// (explicit `start_after` satisfied and `has_startable_step` true). Err stops at the first
+/// failed invite, the record unsaved (what waits keeps waiting).
+pub async fn on_plan_saved(api: &Api, root: &str, plan: &Value, done_ids: &HashSet<String>) -> Result<Seated, String> {
+    let mut keys = Vec::new();
+    for k in [s(&plan["id"]), s(&plan["chat_id"])] {
+        if !k.is_empty() && !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    if keys.is_empty() {
+        return Ok(Seated::default());
+    }
+    Box::pin(wake_waiting(api, root, &keys, Some(plan), done_ids)).await
+}
+
+/// `on_step_completed`: seat the groups and seats of `plan_id`'s swarms that wait on
+/// `step_id`: invite and hand each its sub plan. Kept compatible for direct callers/tests.
+pub async fn on_step_completed(api: &Api, root: &str, plan_id: &str, step_id: &str) -> Result<Seated, String> {
+    let keys = vec![plan_id.to_string()];
+    let done_ids = HashSet::from([step_id.to_string()]);
+    wake_waiting(api, root, &keys, None, &done_ids).await
 }
 
 #[cfg(test)]
@@ -505,5 +803,93 @@ mod tests {
         assert!(read_records("").is_empty());
         let text = std::fs::read_to_string(Path::new(&root).join(".ducky/swarms/x/swarm.json")).unwrap();
         assert!(text.starts_with("{\n \"id\": \"x\""), "{text}");
+    }
+
+    #[test]
+    fn has_startable_step_and_section_blockers_cover_all_edge_cases() {
+        let plan = json!({"nodes": [
+            {"id": "done0", "content": "Done", "status": "completed", "children": []},
+            {"id": "canc0", "content": "Cancelled", "status": "cancelled", "children": []},
+            {"id": "sec_a", "content": "A", "children": [{"id": "a1", "content": "A1", "status": "pending", "children": []}]},
+            {"id": "sec_chain", "content": "Chain", "children": [
+                {"id": "b2", "content": "B2", "status": "pending", "after": ["b1"], "children": []},
+                {"id": "b1", "content": "B1", "status": "pending", "after": ["a1"], "children": []},
+            ]},
+            {"id": "sec_partial", "content": "Partial", "children": [
+                {"id": "c1", "content": "C1", "status": "pending", "after": ["a1"], "children": []},
+                {"id": "c2", "content": "C2", "status": "pending", "children": []},
+            ]},
+            {"id": "sec_done_dep", "content": "DoneDep", "children": [
+                {"id": "d1", "content": "D1", "status": "pending", "after": ["done0", "canc0"], "children": []},
+            ]},
+            {"id": "grp_held", "content": "Held Group", "after": ["a1"], "children": [
+                {"id": "sec_in_grp", "content": "InGrp", "children": [{"id": "g1", "content": "G1", "status": "pending", "children": []}]},
+            ]},
+            {"id": "sec_held", "content": "Held Sec", "after": ["sec_a"], "children": [
+                {"id": "h1", "content": "H1", "status": "pending", "children": []},
+            ]},
+            {"id": "sec_finished", "content": "Finished", "children": [
+                {"id": "f1", "content": "F1", "status": "completed", "children": []},
+            ]},
+        ]});
+        assert!(has_startable_step(&plan, "missing") && section_blockers(&plan, "missing").is_empty());
+        assert!(has_startable_step(&plan, "sec_finished") && section_blockers(&plan, "sec_finished").is_empty());
+        assert!(has_startable_step(&plan, "sec_a") && section_blockers(&plan, "sec_a").is_empty());
+        assert!(!has_startable_step(&plan, "sec_chain"));
+        let chain_blockers = section_blockers(&plan, "sec_chain");
+        assert_eq!(chain_blockers, ["b1", "a1"]);
+        assert_eq!(primary_blocker(Some(&plan), "sec_chain", "", &chain_blockers), "a1", "prefers external blocker over internal step");
+        assert!(has_startable_step(&plan, "sec_partial") && section_blockers(&plan, "sec_partial") == ["a1"]);
+        assert!(has_startable_step(&plan, "sec_done_dep") && section_blockers(&plan, "sec_done_dep").is_empty());
+        assert!(!has_startable_step(&plan, "sec_in_grp") && section_blockers(&plan, "sec_in_grp") == ["a1"]);
+        assert!(!has_startable_step(&plan, "sec_held") && section_blockers(&plan, "sec_held") == ["sec_a"]);
+    }
+
+    #[test]
+    fn waiting_entry_due_and_waiting_section_ids_handle_plan_and_legacy_entries() {
+        let mut plan = json!({"id": "p1", "chat_id": "lead", "nodes": [
+            {"id": "sec_a", "content": "A", "children": [
+                {"id": "a1", "content": "A1", "status": "pending", "children": []},
+                {"id": "a2", "content": "A2", "status": "pending", "children": []},
+            ]},
+            {"id": "sec_b", "content": "B", "children": [
+                {"id": "b1", "content": "B1", "status": "pending", "after": ["a1"], "children": []},
+            ]},
+            {"id": "sec_both", "content": "Both", "children": [
+                {"id": "x1", "content": "X1", "status": "pending", "after": ["a2"], "children": []},
+            ]},
+        ]});
+        let entry_b = json!({"after": "a1", "after_all": ["a1"], "section_id": "sec_b", "group_id": "g1", "seat": {"name": "B", "sub_plan": {"id": "sec_b"}}});
+        let entry_both = json!({"after": "P0", "after_all": ["P0", "a2"], "section_id": "sec_both", "group_id": "g1", "seat": {"name": "Both", "start_after": "P0", "sub_plan": {"id": "sec_both"}}});
+        let legacy = json!({"after": "P0", "group_id": "g1", "seat": {"name": "Legacy", "sub_plan": {"id": "sec_leg"}}});
+        let grp = json!({"after": "P0", "parent_folder": "f1", "group": {"group": "Engine", "id": "eng", "start_after": "P0", "seats": [{"name": "E1", "sub_plan": {"id": "sec_e1"}}], "groups": []}});
+
+        let empty = HashSet::new();
+        assert!(!is_waiting_entry_due(&entry_b, Some(&plan), &empty));
+        assert!(!is_waiting_entry_due(&entry_both, Some(&plan), &HashSet::from(["P0".to_string()])), "explicit P0 done, but a2 still blocks");
+        assert!(!is_waiting_entry_due(&legacy, Some(&plan), &empty));
+        assert!(is_waiting_entry_due(&legacy, Some(&plan), &HashSet::from(["P0".to_string()])));
+        assert!(is_waiting_entry_due(&grp, Some(&plan), &HashSet::from(["P0".to_string()])));
+
+        // Cancelling a1 wakes sec_b!
+        plan["nodes"][0]["children"][0]["status"] = json!("cancelled");
+        assert!(is_waiting_entry_due(&entry_b, Some(&plan), &HashSet::from(["a1".to_string()])));
+
+        // Completing a2 + P0 satisfies both explicit and plan `after`!
+        plan["nodes"][0]["children"][1]["status"] = json!("completed");
+        assert!(is_waiting_entry_due(&entry_both, Some(&plan), &HashSet::from(["P0".to_string()])));
+
+        // Adding an unblocked step wakes a still-after-blocked section even with empty done_ids!
+        plan["nodes"][0]["children"][0]["status"] = json!("pending");
+        assert!(!is_waiting_entry_due(&entry_b, Some(&plan), &empty));
+        plan["nodes"][1]["children"].as_array_mut().unwrap().push(json!({"id": "b2", "content": "B2", "status": "pending", "children": []}));
+        assert!(is_waiting_entry_due(&entry_b, Some(&plan), &empty));
+
+        let records = vec![
+            json!({"plan_id": "p1", "waiting": [entry_b, grp]}),
+            json!({"plan_id": "other", "waiting": [{"section_id": "ignored"}]}),
+        ];
+        let ids = waiting_section_ids(&records, &["p1".into(), "lead".into()]);
+        assert_eq!(ids, HashSet::from(["sec_b".into(), "eng".into(), "sec_e1".into()]));
     }
 }

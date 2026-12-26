@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import struct
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,14 @@ _JSON = 0x4E4F534A
 _BIN = 0x004E4942
 _FLOAT = 5126
 _ORIGIN_MODES = ("keep", "min", "center", "max", "mass")
+_DEFAULT_MAX_TEX_DIM = 4096
+
+
+def _max_tex_dim() -> int:
+    raw = os.environ.get("UEFN_DUCKY_MAX_IMPORT_TEX_DIM", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return _DEFAULT_MAX_TEX_DIM
 
 
 # --------------------------------------------------------------------------- read / write
@@ -56,7 +65,7 @@ def write(gltf: dict[str, Any], binary: bytearray | bytes, path: str | Path) -> 
     if binary:
         gltf.setdefault("buffers", [{}])
         gltf["buffers"][0] = {**{k: v for k, v in gltf["buffers"][0].items() if k != "uri"}, "byteLength": len(binary)}
-    doc = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    doc = json.dumps(gltf, separators=(",", ":"), allow_nan=False).encode("utf-8")
     doc += b" " * (-len(doc) % 4)
     body = bytes(binary) + b"\0" * (-len(binary) % 4)
     chunks = struct.pack("<II", len(doc), _JSON) + doc
@@ -193,19 +202,30 @@ def bounds(gltf: dict[str, Any], binary: bytearray, *, points: bool = False):
     if lo[0] == math.inf:
         raise ValueError("That model has no geometry to measure.")
     mass = [t / count for t in total] if points and count else [(a + b) / 2 for a, b in zip(lo, hi)]
+    if not all(math.isfinite(v) for v in (*lo, *hi, *mass)):
+        raise ValueError("That model contains non-finite (NaN/Inf) vertex coordinates.")
     return (lo, hi, mass) if points else (lo, hi)
 
 
 def _wrap(gltf: dict[str, Any], *, translation=None, rotation=None, scale=None) -> None:
     """Put the scene under one new root that moves / turns / scales all of it."""
     roots = _scene_roots(gltf)
-    node: dict[str, Any] = {"name": "Ducky transform", "children": roots}
+    node: dict[str, Any] = {"name": "DuckyTransform", "children": roots}
     if translation:
-        node["translation"] = [float(v) for v in translation]
+        vals = [float(v) for v in translation]
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("Transform translation contains non-finite (NaN/Inf) values.")
+        node["translation"] = vals
     if rotation:
-        node["rotation"] = [float(v) for v in rotation]
+        vals = [float(v) for v in rotation]
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("Transform rotation contains non-finite (NaN/Inf) values.")
+        node["rotation"] = vals
     if scale:
-        node["scale"] = [float(v) for v in scale]
+        vals = [float(v) for v in scale]
+        if not all(math.isfinite(v) and v > 0 for v in vals):
+            raise ValueError("Transform scale must contain positive finite numbers.")
+        node["scale"] = vals
     gltf.setdefault("nodes", []).append(node)
     index = len(gltf["nodes"]) - 1
     scenes = gltf.setdefault("scenes", [{}])
@@ -221,9 +241,12 @@ def _num(inputs: dict[str, Any], cfg: dict[str, Any], key: str) -> float | None:
         if raw in (None, ""):
             continue
         try:
-            return float(raw)
+            val = float(raw)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{key.title()} must be a number, not {raw!r}.") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"{key.title()} must be a finite number, not {raw!r}.")
+        return val
     return None
 
 
@@ -264,8 +287,16 @@ def fit_box(cfg: dict[str, Any], inputs: dict[str, Any], folder: Path) -> dict[s
     ratios = [wanted[i] / size[i] if wanted[i] is not None and size[i] > 0 else None for i in range(3)]
     if cfg.get("stretch") is True:
         scale = [r if r is not None else 1.0 for r in ratios]
+        if gltf.get("skins") and not all(math.isclose(s, scale[0], rel_tol=1e-5, abs_tol=1e-6) for s in scale):
+            raise ValueError(
+                "Non-uniform stretch cannot be applied to rigged 3D models (it breaks skeleton transforms in UEFN). "
+                "Turn off Stretch to keep uniform proportions."
+            )
     else:  # keep proportions: the tightest given side wins
-        factor = min(r for r in ratios if r is not None)
+        valid = [r for r in ratios if r is not None and math.isfinite(r) and r > 0]
+        if not valid:
+            raise ValueError("Model has zero extent on the requested axis.")
+        factor = min(valid)
         scale = [factor] * 3
     _wrap(gltf, scale=scale)
     new = [size[i] * scale[i] for i in range(3)]
@@ -399,6 +430,8 @@ def apply_textures(_cfg: dict[str, Any], inputs: dict[str, Any], folder: Path) -
 
     gltf, binary, source = _open(inputs)
 
+    max_dim = _max_tex_dim()
+
     def load(pin: str):
         path = path_of(inputs.get(pin))
         if not path:
@@ -407,7 +440,11 @@ def apply_textures(_cfg: dict[str, Any], inputs: dict[str, Any], folder: Path) -
             raise ValueError(f"{pin.replace('_', ' ').title()} image {Path(path).name} isn't on this PC any more.")
         with Image.open(path) as img:
             img.load()
-            return img.copy()
+            copy = img.copy()
+        if copy.width > max_dim or copy.height > max_dim:
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            copy.thumbnail((max_dim, max_dim), resample)
+        return copy
 
     maps = {name: load(name) for name in ("base_color", "roughness", "metallic", "normal", "occlusion")}
     if not any(maps.values()):

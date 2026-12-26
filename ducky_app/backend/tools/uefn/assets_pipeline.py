@@ -16,7 +16,14 @@ def create_folder(path: str, pretty: bool = False) -> str:
 @plugin_mcp_tool("uefn")
 def import_asset(source_file: str, destination_path: str, replace_existing: bool = True, pretty: bool = False) -> str:
     """Import a file (fbx/png/wav/...) from disk under content_root. Never an invented /Game/ path."""
-    return tool_json(send_command("import_asset", {"source_file": source_file, "destination_path": destination_path, "replace_existing": replace_existing}), pretty=pretty)
+    return tool_json(
+        send_command(
+            "import_asset",
+            {"source_file": source_file, "destination_path": destination_path, "replace_existing": replace_existing},
+            timeout=180.0,
+        ),
+        pretty=pretty,
+    )
 
 
 @plugin_mcp_tool("uefn")

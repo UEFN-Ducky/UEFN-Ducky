@@ -26,6 +26,16 @@ LISTENER_HEADER = "X-Ducky-Listener"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 # A window's loop ticks every frame; a last nested tick older than this means it closed.
 IN_WINDOW_FRESH_SEC = 2.0
+# Heavy import / script commands routinely exceed the 30s default HTTP wait; keep the
+# HTTP worker parked so the client does not time out while UEFN is still importing.
+_LONG_HTTP_COMMANDS = frozenset({"import_asset", "forge_import_skeletal", "execute_python"})
+LONG_HTTP_TIMEOUT_SEC = 180.0
+
+
+def command_timeout_sec(command: str) -> float:
+    if str(command or "") in _LONG_HTTP_COMMANDS:
+        return max(float(HTTP_TIMEOUT_SEC), LONG_HTTP_TIMEOUT_SEC)
+    return float(HTTP_TIMEOUT_SEC)
 
 
 def request_trusted(headers: Any, *, post: bool) -> bool:
@@ -272,7 +282,7 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
             unreal._mcp_current_command = str(command)
             command_queue.put((req_id, command, params))
 
-        if not done.wait(timeout=HTTP_TIMEOUT_SEC):
+        if not done.wait(timeout=command_timeout_sec(command)):
             with responses_lock:
                 response_events.pop(req_id, None)
             self._send_json(504, json.dumps({"success": False, "error": f"Command '{command}' timed out"}).encode())

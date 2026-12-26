@@ -453,7 +453,8 @@ def _forget_closed(on_screen: list[dict[str, Any]]) -> None:
 # Titles where a lone button could still commit something stay with the AI.
 _LONE_REJECT_RE = re.compile(
     r"\b(delete|discard|remove|overwrite|replace|uninstall|quit|exit|close project"
-    r"|publish|upload|private version|purchase|sign in|log in)\b"
+    r"|publish|upload|private version|purchase|sign in|log in"
+    r"|import|interchange|fbx|cancel)\b"
 )
 _lone_lock = threading.Lock()
 # A message box is small; a floating tool window (Message Log, Output Log) is not.

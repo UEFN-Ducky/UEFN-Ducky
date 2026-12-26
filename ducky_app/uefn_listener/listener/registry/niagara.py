@@ -31,6 +31,7 @@ NiagaraSystem asset yields a NiagaraActor.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -1080,6 +1081,25 @@ def finalize_niagara_system(system_path: str) -> dict:
 _MESH_SHAPES = ("sphere", "box", "cylinder", "cone", "torus", "capsule", "disc")
 
 
+def _require_positive_finite(value: Any, name: str) -> float:
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive finite number (got {value!r})") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number (got {value!r})")
+    return val
+
+
+def _require_positive_finite_vec3(values: Any, name: str, *, pad_with: Optional[float] = None) -> List[float]:
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ValueError(f"{name} must be a non-empty list of positive finite numbers (got {values!r})")
+    out = [_require_positive_finite(v, f"{name}[{i}]") for i, v in enumerate(list(values)[:3])]
+    while len(out) < 3:
+        out.append(out[-1] if pad_with is None else pad_with)
+    return out
+
+
 def create_niagara_mesh(
     asset_name: str,
     shape: str = "sphere",
@@ -1099,6 +1119,11 @@ def create_niagara_mesh(
     look by passing ``material`` (a project material/MI) instead of using Niagara
     ``override_materials``.
     """
+    radius_f = _require_positive_finite(radius, "radius")
+    height_f = _require_positive_finite(height, "height")
+    dims = _require_positive_finite_vec3(size, "size") if size is not None else [100.0, 100.0, 100.0]
+    scale_vals = _require_positive_finite_vec3(scale, "scale", pad_with=1.0) if scale is not None else None
+
     prims = getattr(unreal, "GeometryScript_Primitives", None)
     new_assets = getattr(unreal, "GeometryScript_NewAssetUtils", None)
     if prims is None or new_assets is None:
@@ -1122,36 +1147,30 @@ def create_niagara_mesh(
     opts = unreal.GeometryScriptPrimitiveOptions()
     xf = unreal.Transform()
     steps = max(4, min(int(steps), 64))
-    dims = [float(v) for v in (size or [100.0, 100.0, 100.0])][:3]
-    while len(dims) < 3:
-        dims.append(dims[-1])
     if kind == "sphere":
-        prims.append_sphere_lat_long(mesh, opts, xf, float(radius), steps, steps)
+        prims.append_sphere_lat_long(mesh, opts, xf, radius_f, steps, steps)
     elif kind == "box":
         prims.append_box(mesh, opts, xf, dims[0], dims[1], dims[2])
     elif kind == "cylinder":
-        prims.append_cylinder(mesh, opts, xf, float(radius), float(height), steps, 1)
+        prims.append_cylinder(mesh, opts, xf, radius_f, height_f, steps, 1)
     elif kind == "cone":
-        prims.append_cone(mesh, opts, xf, float(radius), float(radius) * 0.05, float(height), steps, 1)
+        prims.append_cone(mesh, opts, xf, radius_f, radius_f * 0.05, height_f, steps, 1)
     elif kind == "torus":
         revolve_cls = getattr(unreal, "GeometryScriptRevolveOptions", None)
-        major, minor = float(radius), float(radius) * 0.25
+        major, minor = radius_f, radius_f * 0.25
         if revolve_cls is not None:
             prims.append_torus(mesh, opts, xf, revolve_cls(), major, minor, steps, steps)
         else:
             prims.append_torus(mesh, opts, xf, major, minor, steps, steps)
     elif kind == "capsule":
-        prims.append_capsule(mesh, opts, xf, float(radius), float(height), steps, steps)
+        prims.append_capsule(mesh, opts, xf, radius_f, height_f, steps, steps)
     else:
-        prims.append_disc(mesh, opts, xf, float(radius), steps)
+        prims.append_disc(mesh, opts, xf, radius_f, steps)
 
-    if scale:
+    if scale_vals is not None:
         transforms = getattr(unreal, "GeometryScript_MeshTransforms", None)
         if transforms is not None:
-            vals = [float(v) for v in list(scale)[:3]]
-            while len(vals) < 3:
-                vals.append(1.0)
-            transforms.scale_mesh(mesh, unreal.Vector(*vals), unreal.Vector(0.0, 0.0, 0.0))
+            transforms.scale_mesh(mesh, unreal.Vector(*scale_vals), unreal.Vector(0.0, 0.0, 0.0))
 
     create_opts = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
     result = new_assets.create_new_static_mesh_asset_from_mesh(mesh, path, create_opts)

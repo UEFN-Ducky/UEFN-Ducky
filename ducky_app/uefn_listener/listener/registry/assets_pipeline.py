@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 
 import unreal
 
 from listener.dispatch import register
+from listener.import_guard import inspect_import_file, sanitize_destination, stage_source_file
 from listener.project_paths import content_root, import_destination_leaf, pin_project_folder
 
 
@@ -33,23 +36,128 @@ def create_folder(path: str) -> dict:
     ok = unreal.EditorAssetLibrary.make_directory(path)
     return {"path": path, "created": bool(ok)}
 
+def _set_opt(obj, prop: str, value) -> None:
+    try:
+        if hasattr(obj, prop):
+            setattr(obj, prop, value)
+            return
+    except Exception:
+        pass
+    try:
+        if hasattr(obj, "set_editor_property"):
+            obj.set_editor_property(prop, value)
+    except Exception:
+        pass
+
+
+def _verse_skip_active() -> bool:
+    """True when UEFN skipped Verse errors on open so saving packages must be avoided."""
+    try:
+        from backend.tools.core.uefn_popups import verse_skip_active
+
+        return bool(verse_skip_active())
+    except Exception:
+        pass
+    try:
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
+        skip_path = os.path.join(base, "UEFN-Ducky", "uefn_verse_skip.json")
+        with open(skip_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        pids = {int(p) for p in (data.get("uefn_pids") or [])}
+        return not pids or os.getpid() in pids
+    except Exception:
+        return False
+
+
+def _configure_fbx_options(meta: dict):
+    fbx_cls = getattr(unreal, "FbxImportUI", None)
+    if fbx_cls is None:
+        return None
+    try:
+        opts = fbx_cls()
+    except Exception:
+        return None
+    _set_opt(opts, "create_physics_asset", False)
+    sm_data = getattr(opts, "static_mesh_import_data", None)
+    if sm_data is None and hasattr(opts, "get_editor_property"):
+        try:
+            sm_data = opts.get_editor_property("static_mesh_import_data")
+        except Exception:
+            sm_data = None
+    if sm_data is not None:
+        _set_opt(sm_data, "combine_meshes", True)
+        _set_opt(sm_data, "build_nanite", False)
+        _set_opt(sm_data, "auto_generate_collision", int(meta.get("triangles") or 0) <= 100_000)
+    return opts
+
+
 def import_asset(source_file: str, destination_path: str, replace_existing: bool = True) -> dict:
-    """Import a file (fbx/png/wav/...) into a content path under the active project."""
-    if not os.path.isfile(source_file):
-        raise ValueError(f"Source file not found: {source_file}")
+    """Import a file (fbx/glb/png/wav/...) into a content path under the active project."""
+    meta = inspect_import_file(source_file)
     destination_path = pin_project_folder(
         destination_path, default_leaf=import_destination_leaf(source_file)
     )
-    task = unreal.AssetImportTask()
-    task.filename = source_file
-    task.destination_path = destination_path
-    task.replace_existing = bool(replace_existing)
-    task.automated = True
-    task.save = True
-    asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
-    asset_tools.import_asset_tasks([task])
-    imported = [str(p) for p in (task.imported_object_paths or [])]
-    return {"source_file": source_file, "destination_path": destination_path, "imported": imported, "count": len(imported)}
+    destination_path, dest_name = sanitize_destination(destination_path, source_file)
+    unreal.EditorAssetLibrary.make_directory(destination_path)
+
+    if replace_existing:
+        try:
+            existing_path = f"{destination_path}/{dest_name}"
+            if unreal.EditorAssetLibrary.does_asset_exist(existing_path):
+                existing = unreal.EditorAssetLibrary.load_asset(existing_path)
+                aes_cls = getattr(unreal, "AssetEditorSubsystem", None)
+                if existing is not None and aes_cls is not None:
+                    aes = unreal.get_editor_subsystem(aes_cls)
+                    if aes is not None and hasattr(aes, "close_all_editors_for_asset"):
+                        aes.close_all_editors_for_asset(existing)
+        except Exception:
+            pass
+
+    staged_path, temp_dir = stage_source_file(source_file, dest_name)
+    try:
+        task = unreal.AssetImportTask()
+        task.filename = staged_path
+        task.destination_path = destination_path
+        task.destination_name = dest_name
+        task.replace_existing = bool(replace_existing)
+        task.automated = True
+        task.save = False
+        if os.path.splitext(source_file)[1].lower() == ".fbx":
+            fbx_opts = _configure_fbx_options(meta)
+            if fbx_opts is not None:
+                task.options = fbx_opts
+        asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
+        asset_tools.import_asset_tasks([task])
+        imported = [str(p) for p in (task.imported_object_paths or [])]
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    saved: list[str] = []
+    if imported and not _verse_skip_active():
+        seen_pkgs: set[str] = set()
+        for obj_path in imported:
+            pkg = _package_name(obj_path)
+            if not pkg or pkg in seen_pkgs:
+                continue
+            seen_pkgs.add(pkg)
+            try:
+                if unreal.EditorAssetLibrary.save_asset(pkg, only_if_is_dirty=False):
+                    saved.append(pkg)
+            except Exception:
+                pass
+
+    out = {
+        "source_file": source_file,
+        "destination_path": destination_path,
+        "destination_name": dest_name,
+        "imported": imported,
+        "saved": saved,
+        "count": len(imported),
+    }
+    if temp_dir is not None:
+        out["staged"] = True
+    return out
 
 def export_asset(asset_path: str, output_directory: str) -> dict:
     """Export an asset to a directory on disk."""

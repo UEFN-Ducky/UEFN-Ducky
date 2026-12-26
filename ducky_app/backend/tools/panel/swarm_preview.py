@@ -277,7 +277,7 @@ def _seat_name(job: dict[str, Any], taken: set[str]) -> str:
 
 
 def _seat(job: dict[str, Any], taken: set[str]) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "name": _seat_name(job, taken),
         "job": job["name"],
         "kind": job["kind"],
@@ -287,6 +287,10 @@ def _seat(job: dict[str, Any], taken: set[str]) -> dict[str, Any]:
         "sub_plan": {"title": job["name"], "done": 0, "total": len(job["steps"]),
                      "steps": [dict(s) for s in job["steps"]]},
     }
+    thinking = str(job.get("thinking") or "").strip()
+    if thinking:
+        out["thinking"] = thinking
+    return out
 
 
 def _group(name: str, purpose: str, seats: list[dict[str, Any]], per_group: int, depth: int) -> dict[str, Any]:
@@ -666,8 +670,11 @@ def _tree_edits(tree: list[dict[str, Any]], edits: list[dict[str, Any]]) -> None
                 else:
                     hit["content"] = str(e.get("to") or "").strip() or hit["content"]
             seat["sub_plan"]["total"] = len(steps)
-        elif seat is not None and e.get("model"):
-            seat["model"] = str(e["model"]).strip()
+        elif seat is not None and (e.get("model") or e.get("thinking")):
+            if e.get("model"):
+                seat["model"] = str(e["model"]).strip()
+            if e.get("thinking"):
+                seat["thinking"] = str(e["thinking"]).strip()
         elif "mute" in e or "unmute" in e or ("group" in e and "muted" in e):
             key = str(e.get("mute") or e.get("unmute") or e.get("group")).strip()
             if key not in groups:
