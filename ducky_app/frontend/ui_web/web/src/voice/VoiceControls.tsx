@@ -148,6 +148,7 @@ export function VoiceControls({
 }: VoiceControlsProps) {
   // The live reply text comes from its store, so stream frames skip the composer.
   const streamText = useStreamText(chatId);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
   const micTargetRef = useUiTarget("chat.composer.mic", {
     kind: "button",
     label: "Microphone",
@@ -289,6 +290,33 @@ export function VoiceControls({
       abortDictationRef.current = null;
     };
   }, [abortDictationRef, dropDictation]);
+
+  // Ctrl+Space starts/stops dictation (or mutes/unmutes in Live Voice) without hijacking
+  // Monaco autocomplete or embedded terminals.
+  const toggleDictation = dictation.toggle;
+  const dictationBusy = dictation.status === "installing" || dictation.status === "transcribing";
+  useEffect(() => {
+    if (disabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat) return;
+      if (!e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+      if (e.code !== "Space" && e.key !== " ") return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest(".monaco-editor, .xterm")) return;
+      const myPane = controlsRef.current?.closest(".chat-pane");
+      const targetPane = target?.closest(".chat-pane");
+      if (targetPane && myPane && targetPane !== myPane) return;
+      if (!live && dictationBusy) return;
+      e.preventDefault();
+      if (live) {
+        setMuted((m) => !m);
+      } else {
+        void toggleDictation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [disabled, live, dictationBusy, toggleDictation]);
 
   // ── Live voice: auto-send a finished turn, or write it into the chat box ──
   const autoSendRef = useRef(autoSend);
@@ -468,10 +496,10 @@ export function VoiceControls({
       : dictation.status === "connecting"
         ? "Starting the mic… (click to cancel)"
         : dictation.isRecording
-          ? "Stop — your words stay in the box, then press Send"
+          ? "Stop (Ctrl+Space) — your words stay in the box, then press Send"
           : dictation.status === "transcribing"
             ? "Finishing the last words…"
-            : "Dictate — talk and your words appear in the box";
+            : "Dictate (Ctrl+Space) — talk and your words appear in the box";
 
   const micClass = `voice-btn${
     live
@@ -484,9 +512,9 @@ export function VoiceControls({
   }${!live && dictation.isBusy ? " voice-btn--busy" : ""}`;
 
   return (
-    <div className="voice-controls">
+    <div ref={controlsRef} className="voice-controls">
       {!live && dictation.status === "installing" && (
-        <div className="voice-notice voice-notice--info" role="status">Downloading offline dictation (583 MB)…</div>
+        <div className="voice-notice voice-notice--info" role="status">Downloading offline dictation (486 MB)…</div>
       )}
       {!live && dictation.notice ? (
         <VoiceNoticeToast notice={dictation.notice} onDismiss={dictation.dismissNotice} />

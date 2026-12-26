@@ -5,8 +5,6 @@
 //! sidecar's `complete` op (`plugin_host/llm.py`), a voice is the plugin's own synthesizer
 //! (`plugin_tts_work`, `plugin_tts_voices_work`) and a translate batch is the translation
 //! pipeline (`plugin_translate_batch_work`). The checks, the jobs and their answers are here.
-//!
-//! ponytail: no `bridge_job_progress` pushes (these jobs never reported progress).
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -44,6 +42,17 @@ fn jobs() -> MutexGuard<'static, Jobs> {
 
 /// `job_start`: `{ok, job_id, pending}` at once; the work runs on its own task.
 pub fn job_start(work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
+    job_start_inner(None, work)
+}
+
+/// Same as [`job_start`], and publishes a terminal `bridge_job_progress` event on `api`
+/// as soon as the answer is stored so `runBridgeJob` wakes immediately instead of waiting
+/// for its 5 s fallback poll.
+pub fn job_start_notifying(api: Arc<Api>, work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
+    job_start_inner(Some(api), work)
+}
+
+fn job_start_inner(api: Option<Arc<Api>>, work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
     let job_id = crate::api::uuid4().replace('-', "");
     {
         let mut table = jobs();
@@ -57,8 +66,20 @@ pub fn job_start(work: impl std::future::Future<Output = Value> + Send + 'static
     let id = job_id.clone();
     tokio::spawn(async move {
         let result = work.await;
-        if let Some(job) = jobs().running.get_mut(&id) {
-            *job = Some((result, Instant::now()));
+        let state = if result.get("ok").and_then(Value::as_bool) == Some(false) { "error" } else { "done" };
+        let stored = {
+            let mut table = jobs();
+            if let Some(job) = table.running.get_mut(&id) {
+                *job = Some((result, Instant::now()));
+                true
+            } else {
+                false
+            }
+        };
+        if stored {
+            if let Some(api) = api {
+                api.publish(vec![json!({"type": "bridge_job_progress", "job_id": id, "state": state, "percent": 100})]);
+            }
         }
     });
     json!({"ok": true, "job_id": job_id, "pending": true})

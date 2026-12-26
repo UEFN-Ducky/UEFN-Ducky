@@ -293,6 +293,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
 pub async fn shutdown() {
     dictation::HELPER.shutdown().await;
     mic::shutdown().await;
+    whisper::shutdown();
 }
 
 /// Parsers and checks on what a test makes up.

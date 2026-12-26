@@ -1689,6 +1689,11 @@
   animation: voice-notice-in 0.16s ease-out;
 }
 
+.dictation-strip-orb {
+  flex-shrink: 0;
+  display: block;
+}
+
 .dictation-strip-bars {
   --level: 0;
   display: inline-flex;

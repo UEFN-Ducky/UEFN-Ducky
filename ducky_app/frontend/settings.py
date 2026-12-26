@@ -501,8 +501,8 @@ class PanelSettings:
 
     voice_stt_provider: str = ""
     """Live/dictation listen backend: empty = system default (Windows speech in the app, browser speech
-    on a phone), openai = OpenAI Realtime when a key is saved, whisper = offline Whisper for
-    Windows dictation (live voice keeps system speech)."""
+    on a phone), openai = OpenAI Realtime when a key is saved, whisper = offline Parakeet Ultra for
+    fast Windows dictation (live voice keeps system speech)."""
 
     mic_permission: str = "ask"
     """App-level mic consent: ask | allow | block (before getUserMedia)."""

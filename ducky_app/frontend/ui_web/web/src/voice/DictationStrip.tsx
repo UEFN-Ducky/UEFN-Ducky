@@ -1,6 +1,9 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { ThinkingOrb, type OrbState } from "thinking-orbs";
 
+import { useOrbTheme } from "./orbTheme";
 import type { DictationStatus } from "./useDictation";
+import { useVoiceReactiveOrbFrame } from "./voiceReactiveOrb";
 
 /**
  * Per-chat dictation status and mic level for the strip under the chat box. The level is a
@@ -34,12 +37,23 @@ const LABEL: Partial<Record<DictationStatus, string>> = {
   transcribing: "Writing the last words…",
 };
 
+const ORB_STATE: Partial<Record<DictationStatus, OrbState>> = {
+  connecting: "connecting",
+  installing: "working",
+  listening: "listening",
+  transcribing: "composing",
+};
+
 const BARS = [0.45, 0.8, 1, 0.7, 0.5];
 
-/** Bouncing level bars and what the mic is doing, under the textarea while dictating. */
+/** Thinking orb, bouncing level bars and what the mic is doing, under the textarea while dictating. */
 export function DictationStrip({ chatId }: { chatId: string }) {
   const status = useSyncExternalStore(subscribe, () => statuses.get(chatId) ?? "idle");
+  const orbTheme = useOrbTheme();
   const barsRef = useRef<HTMLSpanElement>(null);
+  const orbState = ORB_STATE[status] ?? "listening";
+  const getLevel = useCallback(() => levels.get(chatId) ?? 0, [chatId]);
+  const orbFrame = useVoiceReactiveOrbFrame(orbState, 20, getLevel, status === "listening");
 
   useEffect(() => {
     if (status !== "listening") return;
@@ -60,6 +74,7 @@ export function DictationStrip({ chatId }: { chatId: string }) {
   if (!label) return null;
   return (
     <div className={`dictation-strip dictation-strip--${status}`} role="status" aria-live="polite">
+      <ThinkingOrb className="dictation-strip-orb" state={orbState} size={20} theme={orbTheme} frame={orbFrame} aria-hidden />
       <span className="dictation-strip-bars" ref={barsRef} aria-hidden>
         {BARS.map((weight, i) => (
           <span key={i} style={{ "--weight": weight, "--i": i } as React.CSSProperties} />

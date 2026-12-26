@@ -1,7 +1,8 @@
-"""Offline Whisper dictation: the Python twin of Rust's ``voice/whisper.rs``.
+"""Offline Parakeet Ultra dictation: the Python twin of Rust's ``voice/whisper.rs``.
 
-The desktop app is served by Rust (a warm ``whisper-server.exe``). This twin keeps the same
-files, checks and messages so the parity tests can seed an install and compare answers.
+The desktop app is served by Rust (in-process ``transcribe.cpp`` running Parakeet Ultra
+Q4_K_M GGUF). This twin keeps the same model path, checks and messages so the parity tests
+can seed an install and compare answers.
 """
 from __future__ import annotations
 
@@ -15,37 +16,33 @@ import tempfile
 import threading
 import urllib.request
 import wave
-import zipfile
 from pathlib import Path
 
 from frontend.app_paths import resolve_app_data_dir
 
-_VERSION = "1.9.2"
-_MODEL = "ggml-large-v3-turbo-q5_0.bin"
-_MODEL_URL = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/{_MODEL}"
-_MODEL_SHA = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
-_MODEL_BYTES = 574_041_195
-_OLD_MODEL = "ggml-small-q8_0.bin"
-_VAD = "ggml-silero-v5.1.2.bin"
-_VAD_URL = f"https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/{_VAD}"
-_VAD_SHA = "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"
-_VAD_BYTES = 885_098
-_SERVER = "whisper-server.exe"
-_RUNTIME_URL = f"https://github.com/ggml-org/whisper.cpp/releases/download/v{_VERSION}/whisper-bin-x64.zip"
-_RUNTIME_SHA = "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a"
-_RUNTIME_BYTES = 8_194_445
-_REQUIRED = (_SERVER, _VAD, "whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll")
+_MODEL_DIR = "ultra-q4km"
+_MODEL = "parakeet-ultra-Q4_K_M.gguf"
+_MODEL_URL = (
+    "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/"
+    f"a1539be1b849ea7463b88343e5277b373d0c4ea9/{_MODEL}"
+)
+_MODEL_SHA = "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"
+_MODEL_BYTES = 486_280_096
 _INSTALL_LOCK = threading.Lock()
 
 
 def _folder() -> Path:
-    return resolve_app_data_dir() / "tools" / "whisper" / _VERSION
+    return resolve_app_data_dir() / "tools" / "parakeet" / _MODEL_DIR
+
+
+def _legacy_whisper_folder() -> Path:
+    return resolve_app_data_dir() / "tools" / "whisper"
 
 
 def installed() -> bool:
     root = _folder()
     try:
-        return (root / _MODEL).stat().st_size == _MODEL_BYTES and all((root / name).is_file() for name in _REQUIRED)
+        return (root / _MODEL).stat().st_size == _MODEL_BYTES
     except FileNotFoundError:
         return False
 
@@ -75,27 +72,17 @@ def install() -> dict:
             root.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
                 stage = Path(tmp)
-                archive = stage / "runtime.zip"
-                _download(_RUNTIME_URL, archive, _RUNTIME_BYTES, _RUNTIME_SHA)
-                _download(_VAD_URL, stage / _VAD, _VAD_BYTES, _VAD_SHA)
                 _download(_MODEL_URL, stage / _MODEL, _MODEL_BYTES, _MODEL_SHA)
-                with zipfile.ZipFile(archive) as package:
-                    names = [Path(entry).name for entry in package.namelist()
-                             if entry.startswith("Release/ggml-cpu-") and entry.endswith(".dll")]
-                    for name in dict.fromkeys([*(n for n in _REQUIRED if n != _VAD), *names]):
-                        with package.open(f"Release/{name}") as src, (stage / name).open("wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                # Publish complete files only. The model is the final readiness marker.
-                for path in [*(stage.glob("*.dll")), stage / _SERVER, stage / _VAD, stage / _MODEL]:
-                    path.replace(root / path.name)
-            (root / _OLD_MODEL).unlink(missing_ok=True)
+                # Publish the verified model atomically.
+                (stage / _MODEL).replace(root / _MODEL)
+            shutil.rmtree(_legacy_whisper_folder(), ignore_errors=True)
             return {"ok": True}
-        except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile) as exc:
-            return {"ok": False, "error": f"Whisper installation failed: {exc}"}
+        except (OSError, ValueError, EOFError) as exc:
+            return {"ok": False, "error": f"Offline dictation installation failed: {exc}"}
 
 
 def transcribe(encoded: str, lang: str = "", prompt: str = "") -> dict:
-    """Same checks and answers as Rust up to the server call; the server itself is Rust's."""
+    """Same checks and answers as Rust up to the engine call; the engine itself is Rust's."""
     if not installed():
         return {"ok": False, "error": "Click Dictate to install offline dictation."}
     try:
