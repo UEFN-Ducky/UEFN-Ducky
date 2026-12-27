@@ -240,18 +240,17 @@ pub async fn on_agent_stopped(api: &Arc<Api>, conv_id: &str, reason: &str) {
 }
 
 /// The next step a solo chat's own plan lets it start: none for a team plan (the keeper
-/// runs those), a paused or finished one, a step waiting on another, or a reply that ends
-/// with BLOCKED: or WAITING:.
+/// runs those), a paused or finished one, steps that all wait on others (themselves or by a
+/// section above them), or a reply that ends with BLOCKED: or WAITING:.
 pub fn solo_step(plan: &Value, reply: &str) -> Option<String> {
-    use crate::agent::plans::tree::{flatten, next_open_leaf, nodes_of, s, waiting_on};
+    use crate::agent::plans::tree::{can_start, flatten, nodes_of, outline_numbers, s};
     if rests(plan, reply) || flatten(nodes_of(plan)).iter().any(|n| truthy(&n["assignee"])) {
         return None;
     }
-    let (label, node) = next_open_leaf(plan)?;
-    if !waiting_on(plan, node).is_empty() {
-        return None;
-    }
-    Some(format!("{label} {}", s(&node["content"]).trim()))
+    let open = can_start(plan);
+    let step = open.iter().find(|o| o.step["status"] == "in_progress").or(open.first())?.step;
+    let (label, _) = outline_numbers(nodes_of(plan)).into_iter().find(|(_, n)| std::ptr::eq(*n, step))?;
+    Some(format!("{label} {}", s(&step["content"]).trim()))
 }
 
 /// A paused or finished plan, or a reply that ends with BLOCKED: or WAITING:.
@@ -404,7 +403,13 @@ mod tests {
         let team = json!({"status": "open", "nodes": [{"id": "s", "content": "Sub", "assignee": "m1", "children": [{"id": "c", "content": "x"}]}]});
         assert_eq!(solo_step(&team, ""), None, "a team plan is the keeper's");
         let waits = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "in_progress", "after": ["z"]}, {"id": "z", "content": "Z", "status": "pending"}]});
-        assert_eq!(solo_step(&waits, ""), None, "a step waiting on another does not start");
+        assert_eq!(solo_step(&waits, "").as_deref(), Some("2 Z"), "a step waiting on another does not start: the other does");
+        let mut parent = json!({"status": "open", "nodes": [
+            {"id": "s", "content": "S", "after": ["z"], "children": [{"id": "a", "content": "A", "status": "pending"}]},
+            {"id": "z", "content": "Z", "status": "pending", "after": ["a"]}]});
+        assert_eq!(solo_step(&parent, ""), None, "a step under a waiting section does not start");
+        parent["nodes"][1]["status"] = json!("cancelled");
+        assert_eq!(solo_step(&parent, "").as_deref(), Some("1.1 A"));
         let done = json!({"status": "open", "nodes": [{"id": "a", "content": "A", "status": "completed"}]});
         assert_eq!(solo_step(&done, ""), None);
         assert!(solo_text("2 Fix it").contains("next: 2 Fix it"));

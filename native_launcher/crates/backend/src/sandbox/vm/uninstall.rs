@@ -206,13 +206,16 @@ pub const PODMAN_MISSING: &str = "Ducky's Podman is missing, so the sandbox VM c
 
 /// Windows' `podman.exe` as `engine::windows_exe` picks it: the path `windows::ensure_ready`
 /// saved in `podman-exe` (`<tools>/podman-<version>/usr/bin/podman.exe`), else the tools
-/// folder's. Only a program that is there; None when neither is.
+/// folder's, else the pinned one Ducky downloaded: `podman-exe` is saved only when a set-up ended
+/// ready, and a VM whose first start failed must be removable too. Only a program that is there;
+/// None when none is.
 pub fn windows_podman(app_data: &Path, tools_root: &Path) -> Option<PathBuf> {
     let saved = std::fs::read_to_string(windows_data(app_data).join("podman-exe"))
         .ok()
         .map(|saved| PathBuf::from(saved.trim()))
         .filter(|saved| !saved.as_os_str().is_empty() && saved.is_file());
-    saved.or_else(|| Some(tools_root.join("podman").join("podman.exe")).filter(|p| p.is_file()))
+    let downloaded = tools_root.join(format!("podman-{}", crate::sandbox::wsl::PODMAN_VERSION)).join("usr").join("bin").join("podman.exe");
+    saved.or_else(|| [tools_root.join("podman").join("podman.exe"), downloaded].into_iter().find(|p| p.is_file()))
 }
 
 /// The Windows machine's Podman environment, as `windows::machine_env` sets it: the whole
@@ -846,6 +849,20 @@ mod tests {
         assert_eq!(windows_podman(&app, &tools), Some(fallback.clone()));
         std::fs::write(windows_data(&app).join("podman-exe"), "  \n").unwrap();
         assert_eq!(windows_podman(&app, &tools), Some(fallback));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_vm_whose_first_start_failed_is_removed_with_the_downloaded_podman() {
+        let (base, app, tools) = roots("half-made");
+        // The set-up kept the machine's name and downloaded Podman; it saved no `podman-exe`.
+        let real = tools.join(format!("podman-{}", crate::sandbox::wsl::PODMAN_VERSION)).join("usr").join("bin").join("podman.exe");
+        program(&real);
+        assert_eq!(windows_podman(&app, &tools), Some(real.clone()));
+        let mut w = win();
+        w.podman = windows_podman(&app, &tools);
+        let Step::Run { program, args, .. } = &plan(&w).unwrap()[0] else { panic!() };
+        assert_eq!((program, &args[..3]), (&real, &["machine".to_string(), "rm".into(), "-f".into()][..]));
         let _ = std::fs::remove_dir_all(&base);
     }
 

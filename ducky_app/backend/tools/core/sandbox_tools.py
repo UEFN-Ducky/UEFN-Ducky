@@ -154,7 +154,9 @@ def sandbox_run(command: str, shell: str = "bash", timeout_s: float = 600.0, exp
     On Windows pass NUL, not /dev/null, to native programs (curl -o NUL); > /dev/null works.
 
     background=true for anything over a minute (test suites, builds): the chat stays free;
-    check with sandbox_output. It returns at once with its session_id.
+    check with sandbox_output. It returns at once with its session_id. waiting=true: the
+    sandboxes' memory is nearly used up, it starts by itself when there is room.
+    Never a sleep loop to wait for something: sandbox_output(wait_for=...).
 
     expect_minutes: how long this run should take; shows the person a progress bar, and a run
     three times slower (at least 2 min) comes back still running."""
@@ -172,11 +174,18 @@ def sandbox_run(command: str, shell: str = "bash", timeout_s: float = 600.0, exp
 
 
 @mcp.tool()
-def sandbox_output(session_id: str, offset: int = 0, pretty: bool = False) -> str:
+def sandbox_output(session_id: str = "", offset: int = 0, wait_for: str = "", timeout_s: float = 600.0,
+                   pretty: bool = False) -> str:
     """A background sandbox_run's output: what it printed from ``offset`` on (pass the last
     next_offset to read only what is new), running, and exit_code once it ended. Only this
-    chat's own runs."""
-    return tool_json(_forward("output", session_id=session_id, offset=int(offset or 0)), pretty=pretty)
+    chat's own runs.
+
+    wait_for: Ducky waits for you, no shell open, up to timeout_s (1800 at most), and answers
+    met=true or why not: end (the run ended), line:<text in its output>, file:<path from work>
+    (is there), changed:<path>, port:<a port this sandbox opens>, pid:<a launched program ended>.
+    file, changed, port and pid need no session_id."""
+    return tool_json(_forward("output", session_id=session_id, offset=int(offset or 0), wait_for=str(wait_for or ""),
+                              timeout_s=float(timeout_s or 600.0)), pretty=pretty)
 
 
 @mcp.tool()
@@ -193,7 +202,9 @@ def sandbox_launch(program: str, args: list[str] | None = None, cwd: str = "", n
     file under appdata/Local). Then sandbox_look, browser_open('localhost:<port>'), sandbox_http
     or sandbox_mcp. Asks first unless the chat allows sandbox commands.
 
-    Runs inside the sandbox's walls. open_ports names the port to open from outside."""
+    Runs inside the sandbox's walls. open_ports names the port to open from outside.
+    waiting=true: the sandboxes' memory is nearly used up; it starts by itself when there is
+    room and you get a message, so don't launch it again."""
     command = " ".join([program, *[str(a) for a in (args or [])]])
     why = _refused(command) or _approved("Start a program", command)
     if why:

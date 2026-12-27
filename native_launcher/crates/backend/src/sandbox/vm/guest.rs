@@ -129,6 +129,10 @@ pub fn run_args(spec: &BoxSpec, extra: &[String], image: &str) -> Vec<String> {
         // for work and never keeps the VM up.
         "--label".into(),
         "ducky.box=1".into(),
+        // Without a language programs take every letter outside ASCII for a byte: `ls` said
+        // 'B'$'\303\274''cher' for a folder called Bücher.
+        "--env".into(),
+        "LANG=C.UTF-8".into(),
         "--userns=keep-id".into(),
     ];
     args.extend(limits);
@@ -459,6 +463,7 @@ mod tests {
         assert!(joined.contains("--security-opt no-new-privileges"));
         assert!(joined.contains("--userns=keep-id"));
         assert!(joined.contains("--name ducky-chat-1"));
+        assert!(joined.contains("--env LANG=C.UTF-8"), "names outside ASCII read as they are");
         assert!(joined.contains("--label ducky.chat=chat-1"));
         assert!(!joined.contains("--privileged"));
         assert!(!args.iter().any(|a| a.starts_with("--network") || a.starts_with("--net=")), "the default network only");

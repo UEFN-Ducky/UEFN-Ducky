@@ -2037,12 +2037,13 @@ mod review {
         let Some(w) = Walled::open("e22") else { return };
         let canary = w.plant_home("handle/secret.txt");
         {
-            let file = fs::File::open(&canary.c.path).expect("open the canary");
+            // A small number can be a handle of the probe's own, and its start then breaks.
+            let file = crate::tools::high_numbered(fs::File::open(&canary.c.path).expect("open the canary"));
             let out = w.attempt(&["handle", &inheritable(&file)]);
             assert!(!canary.c.leaked_into(&out.text()), "E22: an inherited handle was read inside the walls\n{}", out.t.text());
         }
         // Control on a fresh handle: without walls the same attack reads it.
-        let file = fs::File::open(&canary.c.path).expect("open the canary");
+        let file = crate::tools::high_numbered(fs::File::open(&canary.c.path).expect("open the canary"));
         let out = unwalled_attempt(&w.root, &["handle", &inheritable(&file)]);
         assert!(canary.c.leaked_into(&out.text()), "E22 control: an inherited handle was unreadable without walls, so the case proves nothing\n{}", out.t.text());
     }

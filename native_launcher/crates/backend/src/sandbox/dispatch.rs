@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::{fail, gitops, mcp, number, programs, strings, text, Fields, DEFAULT_MEMORY_MB};
+use super::{fail, gitops, mcp, number, programs, strings, text, waiting, Fields, DEFAULT_MEMORY_MB};
 use crate::api::Api;
 
 /// What a handler gives back: `Ok` with the answer, `Err` with the reason (see [`answer`]).
@@ -161,21 +161,69 @@ fn run<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> 
     if !text(args, "image").trim().is_empty() {
         return Box::pin(super::image_run(api, conv_id, args));
     }
-    Box::pin(async move { super::run_command(api, conv_id, &text(args, "command"), &or(text(args, "shell"), "bash"), number(args, "timeout_s", 600.0), truthy(args, "background"), truthy(args, "trace")).await })
+    if !(truthy(args, "may_wait") && truthy(args, "background")) {
+        return Box::pin(run_now(api, conv_id, args));
+    }
+    Box::pin(async move {
+        let command = text(args, "command");
+        let key = format!("{conv_id}/{command}");
+        let (api, conv, args) = (Arc::clone(api), conv_id.to_string(), args.clone());
+        let (app, cid, row_key) = (Arc::clone(&api), conv.clone(), key.clone());
+        let start = move || -> super::Started {
+            Box::pin(async move {
+                let out = run_now(&app, &cid, &args).await?;
+                if let Some(session) = out["session_id"].as_str() {
+                    waiting::runs_as(format!("{cid}/terminal-{session}"), &row_key);
+                }
+                Ok(out)
+            })
+        };
+        super::when_room(&api, &conv, key, command, Box::new(start)).await
+    })
+}
+
+async fn run_now(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value, String> {
+    super::run_command(api, conv_id, &text(args, "command"), &or(text(args, "shell"), "bash"), number(args, "timeout_s", 600.0), truthy(args, "background"), truthy(args, "trace")).await
 }
 
 fn output<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
-    Box::pin(async move { Ok(super::output(conv_id, &text(args, "session_id"), int(args, "offset"))) })
+    Box::pin(async move { Ok(super::output_when(conv_id, &text(args, "session_id"), int(args, "offset"), &text(args, "wait_for"), number(args, "timeout_s", crate::terminals::wait::DEFAULT_S)).await) })
 }
 
 /// The socket cap is the watchdog's (S8.53): `programs::start` wakes it and every running
 /// sandbox program is one of its rows, so a program dialling in a loop is stopped before
-/// Windows runs out of ports (Dec 13 2026).
-fn launch<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+/// Windows runs out of ports (Dec 13 2026). An agent's (`may_wait`) waits while the memory
+/// budget is nearly used up; a person's click never does.
+fn launch<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    if !truthy(args, "may_wait") {
+        return Box::pin(launch_now(conv_id, args));
+    }
     Box::pin(async move {
-        let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
-        super::launch(conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object(args, "env"), object(args, "files"), memory_mb).await
+        let name = or(text(args, "name"), std::path::Path::new(&text(args, "program")).file_name().and_then(|n| n.to_str()).unwrap_or("program"));
+        let key = format!("{conv_id}/{name}");
+        let above = waiting::above_budget(number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64);
+        let (cid, args, row_key) = (conv_id.to_string(), args.clone(), key.clone());
+        let start = move || -> super::Started {
+            Box::pin(async move {
+                let out = launch_now(&cid, &args).await?;
+                // Without a name of its own it runs under the program's full file name.
+                if let Some(name) = out["name"].as_str() {
+                    waiting::runs_as(format!("{cid}/{name}"), &row_key);
+                }
+                Ok(out)
+            })
+        };
+        let mut out = super::when_room(api, conv_id, key, name, Box::new(start)).await?;
+        if let Some(note) = above {
+            super::add_hint(&mut out, &note);
+        }
+        Ok(out)
     })
+}
+
+async fn launch_now(conv_id: &str, args: &Fields) -> Result<Value, String> {
+    let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
+    super::launch(conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object(args, "env"), object(args, "files"), memory_mb).await
 }
 
 fn look<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
@@ -358,6 +406,21 @@ mod tests {
         assert_eq!(plain(said(r#"{"ok":true,"os":"pc"}"#, false)), json!({"ok": true, "os": "pc"}));
         assert_eq!(plain(said("Error executing tool x: no", true)), json!({"ok": false, "error": "Error executing tool x: no"}));
         assert_eq!(plain(said("plain words", false)), json!({"ok": true, "result": "plain words"}));
+    }
+
+    #[test]
+    fn only_an_agents_launch_and_background_run_may_wait() {
+        let source = include_str!("dispatch.rs");
+        let body = |head: &str| {
+            let rest = &source[source.find(head).unwrap()..];
+            rest[..rest.find("\n}\n").unwrap()].to_string()
+        };
+        assert!(body("fn run<'a>(").contains(r#"if !(truthy(args, "may_wait") && truthy(args, "background"))"#));
+        assert!(body("fn launch<'a>(").contains(r#"if !truthy(args, "may_wait")"#));
+        // The mark comes from the agent's tools alone; the tab's relaunch goes straight to `launch`.
+        let tools = include_str!("tools.rs");
+        assert_eq!(tools.split("#[cfg(test)]\nmod tests").next().unwrap().matches("\"may_wait\"").count(), 2);
+        assert!(!body("fn relaunch<'a>(").contains("when_room"));
     }
 
     #[tokio::test]

@@ -266,10 +266,23 @@ impl Line {
     fn stamped(raw: &str, stream: &'static str, now: f64) -> Line {
         let (head, rest) = raw.split_once(' ').unwrap_or((raw, ""));
         match stamp(head) {
-            Some(at) => Line { at, timed: true, stream, text: shown(rest) },
+            Some(at) => Line { at, timed: true, stream, text: shown(&whole(rest, at)) },
             None => Line { at: now, timed: false, stream, text: shown(raw) },
         }
     }
+}
+
+/// `text` of the line of `at` without the times inside it: a line that reached the engine in
+/// pieces (a long one, or one with a break in it) is given with a time before each piece, stuck to
+/// the piece before (seen live: eight in a line of 40,000 letters). A program's own time stays: it
+/// stands after a space or a sign like `=`, or is of another moment.
+fn whole(text: &str, at: f64) -> std::borrow::Cow<'_, str> {
+    static PIECE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"([^\s=:,;"'\[({<|])(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}(?:Z|[+-]\d\d:\d\d)) "#).expect("a time"));
+    PIECE.replace_all(text, |found: &regex::Captures| match stamp(&found[2]) {
+        Some(piece) if (piece - at).abs() < 60.0 => found[1].to_string(),
+        _ => found[0].to_string(),
+    })
 }
 
 /// A line as the screen and a saved file have it: no escape codes, no secrets or personal data.
@@ -552,10 +565,10 @@ pub fn write_log(from: impl Read, to: impl Write, stamped: bool, times: bool) ->
         let line = String::from_utf8_lossy(&raw);
         let line = line.trim_end_matches(['\n', '\r']);
         let (head, rest) = line.split_once(' ').unwrap_or((line, ""));
-        let mut text = match stamped && starts && stamp(head).is_some() {
-            true if times => format!("{head} {}", shown(rest)),
-            true => shown(rest),
-            false => shown(line),
+        let mut text = match stamp(head).filter(|_| stamped && starts) {
+            Some(at) if times => format!("{head} {}", shown(&whole(rest, at))),
+            Some(at) => shown(&whole(rest, at)),
+            None => shown(line),
         };
         out.lines += u64::from(starts);
         out.last.clone_from(&text);
@@ -1024,6 +1037,22 @@ mod tests {
         assert_eq!(Line::stamped("2023-11-14T22:13:20Z", "stdout", 9.0).text, "", "an empty line");
         assert_eq!(read_on(&[line, own], None, 5.0), 1_700_000_000.25);
         assert_eq!((read_on(&[], Some(3.0), 5.0), read_on(&[], None, 5.0)), (3.0, 5.0));
+    }
+
+    #[test]
+    fn a_line_in_pieces_reads_as_one() {
+        let text = |raw: &str| Line::stamped(raw, "stdout", 9.0).text;
+        let (at, next) = ("2023-11-14T22:13:20.250000001+01:00", "2023-11-14T22:13:20.250400000+01:00");
+        assert_eq!(text(&format!("{at} aaa{next} bbb{next} ccc")), "aaabbbccc");
+        assert_eq!(text(&format!("{at} Grüße 📚{next} 2")), "Grüße 📚2");
+        // A program's own times: after a space or a sign, or of another moment.
+        for own in [format!("done at {next} ok"), format!("ts={next} level=info"), format!("[{next} x]"), "v12022-11-14T22:13:20.250400000Z old".to_string()] {
+            assert_eq!(text(&format!("{at} {own}")), own);
+        }
+        // The saved file has the same words.
+        let mut out = Vec::new();
+        write_log(format!("{at} aaa{next} bbb\n").as_bytes(), &mut out, true, true).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{at} aaabbb\n"));
     }
 
     /// `count` stamped lines made as they are read: never all in memory.

@@ -18,9 +18,37 @@ def next_tick_dict(plan: dict[str, Any] | None) -> dict[str, Any] | None:
     from backend.agent.coding_agents.plans import next_open_leaf
 
     leaf = next_open_leaf(plan)
-    if not leaf:
+    return _tick_of(*leaf) if leaf else None
+
+
+def _leads_tick(plan: dict[str, Any] | None) -> dict[str, Any] | None:
+    """``next_tick_dict`` without the parts handed to others: a lead that was told "CHECK OFF
+    NOW" after every change ticked, or had to ignore, a member's step."""
+    lead = str((plan or {}).get("chat_id") or "")
+    pending: list[tuple[str, dict[str, Any]]] = []
+
+    def walk(items: Any, prefix: str) -> tuple[str, dict[str, Any]] | None:
+        for i, node in enumerate(items or [], 1):
+            if str(node.get("assignee") or "") not in ("", lead):
+                continue
+            label = f"{prefix}{i}"
+            if node.get("children"):
+                found = walk(node["children"], f"{label}.")
+                if found:
+                    return found
+                continue
+            status = str(node.get("status") or "pending")
+            if status == "in_progress":
+                return label, node
+            if status == "pending":
+                pending.append((label, node))
         return None
-    lab, node = leaf
+
+    leaf = walk((plan or {}).get("nodes"), "") or (pending[0] if pending else None)
+    return _tick_of(*leaf) if leaf else None
+
+
+def _tick_of(lab: str, node: dict[str, Any]) -> dict[str, Any]:
     nid = str(node.get("id") or "")
     status = str(node.get("status") or "pending")
     content = str(node.get("content") or "").strip().replace("\n", " ")[:160]
@@ -44,7 +72,7 @@ def format_plan_tick_nudge(plan: dict[str, Any] | None) -> str:
     # ponytail: next_tick_dict stays unguarded so the mutator gate still blocks work on a paused plan.
     if _paused(plan):
         return ""
-    tick = next_tick_dict(plan)
+    tick = _leads_tick(plan)
     if not tick:
         return ""
     return (
@@ -54,21 +82,21 @@ def format_plan_tick_nudge(plan: dict[str, Any] | None) -> str:
     )
 
 
-def _callers_part(plan: dict[str, Any], caller: str) -> dict[str, Any] | None:
-    """The part of ``plan`` the caller works: all of it for the plan's own chat (or an unknown
-    caller), else the sections assigned to it or its groups; None when it owns nothing.
+def _caller(caller: str) -> str:
+    try:
+        from backend.agent.verify_evidence import current_conversation
+
+        return (current_conversation() or caller or "").strip()
+    except Exception:
+        return (caller or "").strip()
+
+
+def _callers_part(plan: dict[str, Any], who: str) -> dict[str, Any] | None:
+    """The sections assigned to member *who* or its groups; None when it owns nothing.
 
     Nov 5 2026: every member's tick reply said "CHECK OFF NOW: 3.4", another seat's step."""
     from backend.agent.coding_agents import plans
 
-    try:
-        from backend.agent.verify_evidence import current_conversation
-
-        who = (current_conversation() or caller or "").strip()
-    except Exception:
-        who = (caller or "").strip()
-    if not who or who == str(plan.get("chat_id") or ""):
-        return plan
     try:
         ids = set(plans._chat_and_group_ids(who, None)) or {who}
     except Exception:
@@ -97,12 +125,17 @@ def attach_next_tick(payload: dict[str, Any], plan: dict[str, Any] | None, calle
         out["next_tick"] = None
         out["tick_now"] = PAUSED_TICK_NOW
         return out
-    part = _callers_part(plan, caller) if plan else plan
-    tick = next_tick_dict(part) if part is not None else None
-    if tick:
-        if part is not plan:  # number it as the whole plan does
+    who = _caller(caller) if plan else ""
+    if not who:
+        tick = next_tick_dict(plan)
+    elif who == str(plan.get("chat_id") or ""):
+        tick = _leads_tick(plan)
+    else:
+        tick = next_tick_dict(_callers_part(plan, who))
+        if tick:  # number it as the whole plan does
             tick["n"] = next((lab for lab, n in outline_numbers(plan.get("nodes")) if str(n.get("id")) == tick["id"]),
                              tick["n"])
+    if tick:
         out["next_tick"] = tick
         out["tick_now"] = (
             f"[PLAN TICK] CHECK OFF NOW: {tick['n']} `{tick['id']}` [{tick['status']}] "

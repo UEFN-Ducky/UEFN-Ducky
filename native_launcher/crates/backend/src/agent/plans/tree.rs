@@ -5,6 +5,7 @@
 //! `assignee`, `planned_assignee`, `after` and `nudged_at` when set: the very document the
 //! Python backend stores, so a plan saved by either backend loads in the other.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -456,6 +457,59 @@ pub fn next_open_leaf(plan: &Value) -> Option<(String, &Value)> {
     pending
 }
 
+/// An open step that can start now, with the sections above it, outermost first.
+pub struct Startable<'a> {
+    pub step: &'a Value,
+    pub above: Vec<&'a Value>,
+}
+
+/// The open steps that can start now, in plan order: neither the step nor a section above it
+/// still waits by `after`. The one rule for the keeper, a solo chat and a new team's seats.
+pub fn can_start(plan: &Value) -> Vec<Startable<'_>> {
+    fn walk<'a>(nodes: &'a [Value], above: &mut Vec<&'a Value>, open: &HashSet<String>, out: &mut Vec<Startable<'a>>) {
+        for node in nodes.iter().filter(|n| n.is_object()) {
+            if node["after"].as_array().into_iter().flatten().any(|sid| open.contains(&pystr(sid))) {
+                continue;
+            }
+            if !is_leaf(node) {
+                above.push(node);
+                walk(children(node), above, open, out);
+                above.pop();
+            } else if matches!(node["status"].as_str(), Some("pending" | "in_progress")) {
+                out.push(Startable { step: node, above: above.clone() });
+            }
+        }
+    }
+    // The last node with an id wins, as in [`waiting_on`].
+    let by_id: HashMap<String, bool> = flatten(nodes_of(plan)).into_iter().map(|n| (id(n), !is_done(&status(n)))).collect();
+    let open: HashSet<String> = by_id.into_iter().filter(|(_, open)| *open).map(|(sid, _)| sid).collect();
+    let mut out = Vec::new();
+    walk(nodes_of(plan), &mut Vec::new(), &open, &mut out);
+    out
+}
+
+/// What keeps `section_id` from starting: the unfinished `after` steps of the sections above
+/// it, its own and its open steps', once each. Empty when one of its steps can start, or none
+/// is open.
+pub fn held_by(plan: &Value, section_id: &str) -> Vec<String> {
+    let path = path_to(nodes_of(plan), section_id);
+    let Some(section) = path.last().copied() else { return Vec::new() };
+    let open: Vec<&Value> = steps(std::slice::from_ref(section)).into_iter().filter(|n| !is_done(&status(n))).collect();
+    if open.is_empty() || can_start(plan).iter().any(|o| id(o.step) == section_id || o.above.iter().any(|n| id(n) == section_id)) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for node in path.into_iter().chain(flatten(children(section)).into_iter().filter(|n| !is_done(&status(n)))) {
+        for wait in waiting_on(plan, node) {
+            let sid = s(&wait["id"]);
+            if !out.contains(&sid) {
+                out.push(sid);
+            }
+        }
+    }
+    out
+}
+
 /// `waiting_on`: the unfinished steps `node` waits for, with their owners.
 pub fn waiting_on(plan: &Value, node: &Value) -> Vec<Value> {
     let after: Vec<String> = node["after"].as_array().into_iter().flatten().map(pystr).collect();
@@ -548,6 +602,30 @@ mod tests {
         assert_eq!(path_to(nodes_of(&plan), "3a").iter().map(|n| id(n)).collect::<Vec<_>>(), ["3", "3a"]);
         assert_eq!(owners_of(nodes_of(&plan), "3a"), ["m"]);
         assert_eq!(progress(&json!({"todos": [{"status": "completed"}, {"status": "cancelled"}]}))["total"], 1);
+    }
+
+    #[test]
+    fn a_step_can_start_when_neither_it_nor_a_section_above_it_waits() {
+        let step = |id: &str, status: &str, after: &[&str]| json!({"id": id, "content": id, "status": status, "after": after, "children": []});
+        let mut plan = json!({"nodes": [
+            {"id": "build", "status": "pending", "children": [step("b1", "in_progress", &[]), step("b2", "pending", &["b1"])]},
+            {"id": "test", "status": "pending", "after": ["build"], "children": [
+                {"id": "deep", "status": "pending", "children": [step("t1", "pending", &[]), step("t2", "pending", &["t1", "gone"])]}]},
+            {"id": "docs", "status": "pending", "children": [step("d1", "pending", &["b2"]), step("d2", "completed", &[])]},
+            {"id": "over", "status": "completed", "children": [step("o1", "cancelled", &["b1"])]},
+        ]});
+        let can = |plan: &Value| can_start(plan).iter().map(|o| format!("{}<{}", id(o.step), o.above.iter().map(|n| id(n)).collect::<Vec<_>>().join("."))).collect::<Vec<_>>();
+        assert_eq!(can(&plan), ["b1<build"]);
+        assert_eq!(held_by(&plan, "build"), Vec::<String>::new(), "one of its steps can start");
+        assert_eq!(held_by(&plan, "test"), ["build", "t1"]);
+        assert_eq!(held_by(&plan, "deep"), ["build", "t1"], "a section above it holds it too");
+        assert_eq!(held_by(&plan, "docs"), ["b2"]);
+        assert_eq!((held_by(&plan, "over"), held_by(&plan, "nobody")), (vec![], vec![]), "nothing open waits for nothing");
+        // A cancelled step frees what waited for it, like a finished one.
+        plan["nodes"][0]["children"][1]["status"] = json!("cancelled");
+        assert_eq!(can(&plan), ["b1<build", "d1<docs"]);
+        plan["nodes"][0]["status"] = json!("completed");
+        assert_eq!(can(&plan), ["b1<build", "t1<test.deep", "d1<docs"]);
     }
 
     #[test]

@@ -809,8 +809,9 @@ jobs:
       # half minute. With Ducky's VM the only distro, that started the VM again after its idle stop
       # (soak-x64: `idle restart at 902.6280595s`). The soak rows get a small distro first, which
       # stays the default: the agent's calls go there. Without it the row fails, never "unsupported".
+      # The mirrored row asks it for WSL's real networking mode, before anything is built.
       - name: Default distro
-        if: ${{ startsWith(matrix.case, 'soak-') && steps.wsl_setup.outputs.limitation == '' }}
+        if: ${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-mirrored-x64') && steps.wsl_setup.outputs.limitation == '' }}
         shell: pwsh
         env:
           ROOTFS: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
@@ -858,6 +859,13 @@ jobs:
             $wslVer = if ($wsl -match 'WSL[^:]*:\s*([0-9.]+)') { $Matches[1] } else { '' }
             if (-not $wslVer) { $limits += 'WSL is not installed or answers no version' }
             elseif ([version]$wslVer -lt [version]$env:WALLS_MIN_WSL) { $limits += "WSL $wslVer < $($env:WALLS_MIN_WSL)" }
+            # WSL answers `Failed to configure network (networkingMode Mirrored), falling back to
+            # networkingMode None` where Windows can't (GitHub's windows-2025): no VM set-up works then.
+            if ($env:CASE -eq 'next-mirrored-x64' -and -not $limits) {
+              $mode = ((wsl.exe --distribution runner-default --exec wslinfo --networking-mode 2>&1) -join ' ') -replace "`0", ''
+              if ($LASTEXITCODE -ne 0 -or $mode.Trim() -ne 'mirrored') { $limits += "WSL's real networking mode is not mirrored but: $($mode.Trim())" }
+              $global:LASTEXITCODE = 0
+            }
             if (-not ($cs.HypervisorPresent -or $cpu.VirtualizationFirmwareEnabled)) { $limits += 'no hardware virtualization on this runner (WSL 2 cannot start)' }
           }
           $caps = [ordered]@{

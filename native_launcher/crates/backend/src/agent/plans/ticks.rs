@@ -5,7 +5,7 @@
 use serde_json::{json, Value};
 
 use super::rules::plan_is_paused;
-use super::tree::{children, cut, id, is_done, next_open_leaf, nodes_of, outline_numbers, progress, s, waiting_on};
+use super::tree::{children, cut, id, is_done, is_leaf, next_open_leaf, nodes_of, outline_numbers, progress, s, waiting_on};
 use crate::store::pyjson::{dumps_ascii, truthy};
 
 pub const PAUSED_TICK_NOW: &str = "Plan paused — do not start or tick steps until the owner resumes it.";
@@ -50,12 +50,43 @@ fn one_line(node: &Value) -> String {
 
 /// `next_tick_dict`: `{n, id, status, content, action, call}`.
 pub fn next_tick(plan: &Value) -> Option<Value> {
-    let (label, node) = next_open_leaf(plan)?;
+    next_open_leaf(plan).map(tick_of)
+}
+
+/// `_leads_tick`: [`next_tick`] without the parts handed to others: a lead that was told
+/// "CHECK OFF NOW" after every change ticked, or had to ignore, a member's step.
+fn leads_tick(plan: &Value) -> Option<Value> {
+    fn walk<'a>(items: &'a [Value], prefix: &str, lead: &str, pending: &mut Option<(String, &'a Value)>) -> Option<(String, &'a Value)> {
+        for (i, node) in items.iter().enumerate() {
+            let owner = s(&node["assignee"]);
+            if !owner.is_empty() && owner != lead {
+                continue;
+            }
+            let label = if prefix.is_empty() { (i + 1).to_string() } else { format!("{prefix}.{}", i + 1) };
+            if !is_leaf(node) {
+                if let Some(found) = walk(children(node), &label, lead, pending) {
+                    return Some(found);
+                }
+                continue;
+            }
+            match s(&node["status"]).as_str() {
+                "in_progress" => return Some((label, node)),
+                "" | "pending" if pending.is_none() => *pending = Some((label, node)),
+                _ => {}
+            }
+        }
+        None
+    }
+    let mut pending = None;
+    walk(nodes_of(plan), "", &s(&plan["chat_id"]), &mut pending).or(pending).map(tick_of)
+}
+
+fn tick_of((label, node): (String, &Value)) -> Value {
     let nid = s(&node["id"]);
     let status = if truthy(&node["status"]) { s(&node["status"]) } else { "pending".to_string() };
     let action = if status == "in_progress" { "completed" } else { "in_progress" };
     let call = format!("ducky_plan_update_node(node_id=\"{nid}\", status=\"{action}\")");
-    Some(json!({"n": label, "id": nid, "status": status, "content": one_line(node), "action": action, "call": call}))
+    json!({"n": label, "id": nid, "status": status, "content": one_line(node), "action": action, "call": call})
 }
 
 fn tick_text(tick: &Value) -> String {
@@ -69,20 +100,18 @@ fn tick_text(tick: &Value) -> String {
     )
 }
 
-/// `format_plan_tick_nudge`: "" for no plan, a paused one, or nothing left to tick.
+/// `format_plan_tick_nudge`, for the plan's own chat: "" for no plan, a paused one, or
+/// nothing of its own left to tick.
 pub fn tick_nudge(plan: &Value) -> String {
     if plan_is_paused(plan) {
         return String::new();
     }
-    next_tick(plan).map(|tick| tick_text(&tick)).unwrap_or_default()
+    leads_tick(plan).map(|tick| tick_text(&tick)).unwrap_or_default()
 }
 
-/// `_callers_part`: all of the plan for its own chat (or an unknown caller), else the
-/// sections assigned to the caller or its groups (`ids`); None when it owns nothing.
-pub fn callers_part(plan: &Value, who: &str, ids: &[String]) -> Option<Value> {
-    if who.is_empty() || who == s(&plan["chat_id"]) {
-        return Some(plan.clone());
-    }
+/// `_callers_part`: the sections assigned to a member or its groups (`ids`); None when it
+/// owns nothing.
+fn callers_part(plan: &Value, who: &str, ids: &[String]) -> Option<Value> {
     let mine_ids: Vec<String> = if ids.is_empty() { vec![who.to_string()] } else { ids.to_vec() };
     let mut mine = Vec::new();
     let mut stack: Vec<Value> = nodes_of(plan).to_vec();
@@ -118,15 +147,20 @@ pub fn attach_next_tick(mut payload: Value, plan: &Value, who: &str, ids: &[Stri
     if !truthy(plan) {
         return payload;
     }
-    let part = callers_part(plan, who, ids);
-    let whole = who.is_empty() || who == s(&plan["chat_id"]);
-    if let Some(mut tick) = part.as_ref().and_then(next_tick) {
-        if !whole {
+    let tick = if who.is_empty() {
+        next_tick(plan)
+    } else if who == s(&plan["chat_id"]) {
+        leads_tick(plan)
+    } else {
+        callers_part(plan, who, ids).as_ref().and_then(next_tick).map(|mut tick| {
             // Numbered as the whole plan numbers it.
             if let Some((label, _)) = outline_numbers(nodes_of(plan)).into_iter().find(|(_, n)| id(n) == s(&tick["id"])) {
                 tick["n"] = json!(label);
             }
-        }
+            tick
+        })
+    };
+    if let Some(tick) = tick {
         payload["tick_now"] = json!(tick_text(&tick));
         payload["next_tick"] = tick;
     }
@@ -231,6 +265,16 @@ mod tests {
         assert_eq!((member["next_tick"]["n"].clone(), member["next_tick"]["content"].clone()), (json!("2.1"), json!("Line break")));
         assert!(member["tick_now"].as_str().unwrap().starts_with("[PLAN TICK] CHECK OFF NOW: 2.1 `s1` [pending]"));
         assert_eq!(attach_next_tick(json!({}), &plan(), "stranger", &[]), json!({}));
+        // The lead's own step, never a member's: with none of its own open it hears nothing.
+        let mut busy = plan();
+        (busy["nodes"][1]["children"][0]["status"], busy["nodes"][2]["status"]) = (json!("in_progress"), json!("pending"));
+        assert_eq!(attach_next_tick(json!({}), &busy, "lead", &[])["next_tick"]["id"], "b");
+        assert!(tick_nudge(&busy).contains("3 `b` [pending]"), "{}", tick_nudge(&busy));
+        busy["nodes"][2]["status"] = json!("completed");
+        assert_eq!((attach_next_tick(json!({}), &busy, "lead", &[]), tick_nudge(&busy).as_str()), (json!({}), ""));
+        assert_eq!(attach_next_tick(json!({}), &busy, "m", &[])["next_tick"]["id"], "s1");
+        busy["nodes"][1]["assignee"] = json!("lead");
+        assert!(tick_nudge(&busy).contains("2.1 `s1`"), "a section the lead took itself is its own");
         let mut paused = plan();
         paused["status"] = json!("paused");
         assert_eq!(attach_next_tick(json!({}), &paused, "", &[]), json!({"next_tick": null, "tick_now": PAUSED_TICK_NOW}));

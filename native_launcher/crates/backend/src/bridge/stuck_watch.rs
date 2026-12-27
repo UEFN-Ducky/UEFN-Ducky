@@ -41,6 +41,10 @@ pub fn first_check(inner: &str, limit: Option<f64>, arguments: &Value) -> f64 {
         let args = if args.is_object() { args.clone() } else { json!({}) };
         return epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, &args)) + EPIC_GRACE_S;
     }
+    // Asked to wait, up to its own time: not stuck before that.
+    if limits::waits_for(inner, arguments) {
+        return limits::WAIT_LIMIT_S;
+    }
     let normal = NORMAL_TIME_S.iter().find(|(tool, _)| *tool == inner).map_or(STUCK_REPORT_S, |(_, seconds)| *seconds);
     limit.map_or(normal, |limit| limit.min(normal))
 }
@@ -108,6 +112,7 @@ mod tests {
     #[test]
     fn the_first_check_is_the_limit_or_two_minutes_and_epic_gets_its_deadline() {
         assert_eq!(first_check("workspace_read_file", Some(30.0), &json!({})), 30.0);
+        assert_eq!(first_check("sandbox_output", Some(1860.0), &json!({"wait_for": "end"})), 1860.0, "a wait is not stuck");
         assert_eq!(first_check("run_workflow", None, &json!({})), STUCK_REPORT_S);
         assert_eq!(first_check("x", Some(900.0), &json!({})), STUCK_REPORT_S);
         let epic = first_check("unreal__call_tool", None, &json!({"name": "unreal__call_tool", "arguments": {}}));

@@ -49,7 +49,7 @@ pub fn parse(text: &str) -> Vec<Sample> {
 /// look itself is two or three programs (seconds each, far more in a busy VM), and a page that
 /// looked again on every load ran past the 30 s its call gets.
 pub fn machine_ready() -> bool {
-    engine::started().is_some_and(|e| e.ready_lately() || e.machine_state() == MachineState::Ready)
+    engine::started().is_some_and(|e| e.ready_lately() || e.known_state() == MachineState::Ready)
 }
 
 /// A look that may take long, answered within a limit: the look goes on on its own thread and
@@ -112,7 +112,7 @@ pub fn machine_ready_for_page() -> bool {
     if e.ready_lately() {
         return true;
     }
-    LOOK.within(PAGE_LOOK, move || e.machine_state() == MachineState::Ready).unwrap_or(false)
+    LOOK.within(PAGE_LOOK, move || e.known_state() == MachineState::Ready).unwrap_or(false)
 }
 
 #[cfg(test)]

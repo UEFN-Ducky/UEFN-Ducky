@@ -431,13 +431,16 @@ async fn sandbox_run(args: Value, who: Value) -> Value {
         return refused(&args, why);
     }
     let background = arg_bool(&args, "background");
-    let out = forward(&who, "run", run_fields(&args)).await;
+    let mut fields = run_fields(&args);
+    fields["may_wait"] = json!(true);
+    let out = forward(&who, "run", fields).await;
     reply(&args, &if background { out } else { early_return_hint(out) })
 }
 
 async fn sandbox_output(args: Value, who: Value) -> Value {
     let offset = given(&args, "offset", json!(0)).as_i64().unwrap_or(0);
-    reply(&args, &forward(&who, "output", json!({"session_id": arg_str(&args, "session_id"), "offset": offset})).await)
+    let fields = json!({"session_id": arg_str(&args, "session_id"), "offset": offset, "wait_for": arg_str(&args, "wait_for"), "timeout_s": given(&args, "timeout_s", json!(crate::terminals::wait::DEFAULT_S))});
+    reply(&args, &forward(&who, "output", fields).await)
 }
 
 async fn sandbox_launch(args: Value, who: Value) -> Value {
@@ -449,6 +452,7 @@ async fn sandbox_launch(args: Value, who: Value) -> Value {
     let fields = json!({
         "program": program, "args": rest, "cwd": arg_str(&args, "cwd"), "name": arg_str(&args, "name"), "ports": list(&args, "ports"),
         "env": object(&args, "env"), "files": object(&args, "files"), "memory_mb": given(&args, "memory_mb", json!(4096)),
+        "may_wait": true,
     });
     let out = forward(&who, "launch", fields).await;
     reply(&args, &super::launchers::answer_with_open_ports(&chat(&who), out).await)

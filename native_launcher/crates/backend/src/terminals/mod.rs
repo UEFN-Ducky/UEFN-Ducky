@@ -16,7 +16,9 @@ pub mod resource_guard;
 pub mod run_durations;
 pub mod session;
 pub mod shells;
+pub mod simple; // a command that needs no shell
 pub mod tools;
+pub mod wait; // a wait that needs no shell
 
 use std::collections::HashMap;
 use std::path::Path;

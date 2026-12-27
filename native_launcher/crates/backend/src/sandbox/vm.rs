@@ -30,6 +30,7 @@ pub mod linux_slice;
 pub mod logs;
 pub mod macos;
 pub mod mcp_session;
+pub mod memory_back; // the VM's leftover file cache goes back to Windows
 pub mod mounts;
 pub mod names;
 pub mod networks;

@@ -4868,7 +4868,7 @@
   }
  },
  "ducky_terminal_read_output": {
-  "description": "Read recent output from a terminal session (for wait=false / parallel workflows).",
+  "description": "Read recent output from a terminal session (for wait=false / parallel workflows).\n\nwait_for: Ducky waits for you, no loop in the terminal, up to timeout_s (1800 at most), and\nanswers met=true or why not: end (nothing runs in it any more), line:<text in its output>,\nfile:<path in its folder> (is there), changed:<path>, port:<number> (answers), pid:<number>\n(ended).",
   "input": {
    "properties": {
     "max_chars": {
@@ -4883,6 +4883,16 @@
     },
     "session_id": {
      "title": "Session Id",
+     "type": "string"
+    },
+    "timeout_s": {
+     "default": 600.0,
+     "title": "Timeout S",
+     "type": "number"
+    },
+    "wait_for": {
+     "default": "",
+     "title": "Wait For",
      "type": "string"
     }
    },
@@ -6948,7 +6958,7 @@
   }
  },
  "sandbox_launch": {
-  "description": "Start an app or server that keeps running, inside the sandbox (its own profile folders,\na memory cap, stopped with its whole process tree by sandbox_stop or when Ducky closes).\n\nprogram: a path inside the sandbox, or a runtime on its PATH (node, python, npm.cmd, uv).\nports: environment variable names that each get a free port (e.g. [\"PORT\"]; a test Ducky:\n[\"UEFN_DUCKY_PANEL_PORT\", \"UEFN_DUCKY_PORT\"]); the ports come back and count as this\nsandbox's. \"%PORT%\" (any ports or env name) in args becomes its value. files: {path inside the sandbox: text} written first (e.g. a program's settings\nfile under appdata/Local). Then sandbox_look, browser_open('localhost:<port>'), sandbox_http\nor sandbox_mcp. Asks first unless the chat allows sandbox commands.\n\nRuns inside the sandbox's walls. open_ports names the port to open from outside.",
+  "description": "Start an app or server that keeps running, inside the sandbox (its own profile folders,\na memory cap, stopped with its whole process tree by sandbox_stop or when Ducky closes).\n\nprogram: a path inside the sandbox, or a runtime on its PATH (node, python, npm.cmd, uv).\nports: environment variable names that each get a free port (e.g. [\"PORT\"]; a test Ducky:\n[\"UEFN_DUCKY_PANEL_PORT\", \"UEFN_DUCKY_PORT\"]); the ports come back and count as this\nsandbox's. \"%PORT%\" (any ports or env name) in args becomes its value. files: {path inside the sandbox: text} written first (e.g. a program's settings\nfile under appdata/Local). Then sandbox_look, browser_open('localhost:<port>'), sandbox_http\nor sandbox_mcp. Asks first unless the chat allows sandbox commands.\n\nRuns inside the sandbox's walls. open_ports names the port to open from outside.\nwaiting=true: the sandboxes' memory is nearly used up; it starts by itself when there is\nroom and you get a message, so don't launch it again.",
   "input": {
    "properties": {
     "args": {
@@ -7252,7 +7262,7 @@
   }
  },
  "sandbox_output": {
-  "description": "A background sandbox_run's output: what it printed from ``offset`` on (pass the last\nnext_offset to read only what is new), running, and exit_code once it ended. Only this\nchat's own runs.",
+  "description": "A background sandbox_run's output: what it printed from ``offset`` on (pass the last\nnext_offset to read only what is new), running, and exit_code once it ended. Only this\nchat's own runs.\n\nwait_for: Ducky waits for you, no shell open, up to timeout_s (1800 at most), and answers\nmet=true or why not: end (the run ended), line:<text in its output>, file:<path from work>\n(is there), changed:<path>, port:<a port this sandbox opens>, pid:<a launched program ended>.\nfile, changed, port and pid need no session_id.",
   "input": {
    "properties": {
     "offset": {
@@ -7266,13 +7276,21 @@
      "type": "boolean"
     },
     "session_id": {
+     "default": "",
      "title": "Session Id",
+     "type": "string"
+    },
+    "timeout_s": {
+     "default": 600.0,
+     "title": "Timeout S",
+     "type": "number"
+    },
+    "wait_for": {
+     "default": "",
+     "title": "Wait For",
      "type": "string"
     }
    },
-   "required": [
-    "session_id"
-   ],
    "title": "sandbox_outputArguments",
    "type": "object"
   }
@@ -7364,7 +7382,7 @@
   }
  },
  "sandbox_run": {
-  "description": "Run a command in the sandbox's own terminal (cwd = its work folder, its own profile\nfolders and caches; visible in the header's terminal list) and wait for it. Asks first\nunless the chat allows sandbox commands. For servers and apps that keep running, use\nsandbox_launch instead. Never runs: admin, system installers, registry/PATH changes,\nscheduled tasks, releases/publishes/deploys, git push, docker, podman, kubectl.\n\nimage: run the command in this Docker image (Podman), with work mounted at /work.\ntrace=true: report what the walls blocked (denied, denied_report).\nOn Windows pass NUL, not /dev/null, to native programs (curl -o NUL); > /dev/null works.\n\nbackground=true for anything over a minute (test suites, builds): the chat stays free;\ncheck with sandbox_output. It returns at once with its session_id.\n\nexpect_minutes: how long this run should take; shows the person a progress bar, and a run\nthree times slower (at least 2 min) comes back still running.",
+  "description": "Run a command in the sandbox's own terminal (cwd = its work folder, its own profile\nfolders and caches; visible in the header's terminal list) and wait for it. Asks first\nunless the chat allows sandbox commands. For servers and apps that keep running, use\nsandbox_launch instead. Never runs: admin, system installers, registry/PATH changes,\nscheduled tasks, releases/publishes/deploys, git push, docker, podman, kubectl.\n\nimage: run the command in this Docker image (Podman), with work mounted at /work.\ntrace=true: report what the walls blocked (denied, denied_report).\nOn Windows pass NUL, not /dev/null, to native programs (curl -o NUL); > /dev/null works.\n\nbackground=true for anything over a minute (test suites, builds): the chat stays free;\ncheck with sandbox_output. It returns at once with its session_id. waiting=true: the\nsandboxes' memory is nearly used up, it starts by itself when there is room.\nNever a sleep loop to wait for something: sandbox_output(wait_for=...).\n\nexpect_minutes: how long this run should take; shows the person a progress bar, and a run\nthree times slower (at least 2 min) comes back still running.",
   "input": {
    "properties": {
     "background": {

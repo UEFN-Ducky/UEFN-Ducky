@@ -1687,7 +1687,7 @@ fn rewind(file: &fs::File) {
 /// `file` under a handle number no PowerShell reaches by itself: under a small one it can hold
 /// a file of its own, and reading that is no leak.
 #[cfg(windows)]
-fn high_numbered(file: fs::File) -> fs::File {
+pub(crate) fn high_numbered(file: fs::File) -> fs::File {
     use std::os::windows::io::AsRawHandle;
     const FREE_FROM: usize = 0x8000; // the 8,192nd handle; a PowerShell holds under a thousand
     let mut held = vec![file];
@@ -1700,7 +1700,7 @@ fn high_numbered(file: fs::File) -> fs::File {
 }
 
 #[cfg(unix)]
-fn high_numbered(file: fs::File) -> fs::File {
+pub(crate) fn high_numbered(file: fs::File) -> fs::File {
     file
 }
 

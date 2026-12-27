@@ -799,16 +799,23 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
         for chat in &self.chats {
             if self.clusters {
                 let _ = chat.call("sandbox_k8s_stop", json!({"remove": true}), CALL);
             }
-            let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+            let cleared = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+            // A clear keeps the containers made one by one: `name (state)`. Left running, they
+            // refuse `--remove-sandbox-vm` after the run.
+            for kept in cleared.value["containers_kept"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let name = kept.split(' ').next().unwrap_or_default();
+                let removed = vm_podman(&app_data).run(&self.root, &["rm", "-f", name]).is_some_and(|run| run.ok());
+                eprintln!("walls-live: the case's container {name} removed: {removed}");
+            }
         }
         // A stack's named volume outlives its clear (`ducky-vol-walls-*.orders`): each goes the
         // way a person removes it, the Volumes page's remove, so `--remove-sandbox-vm` isn't
         // refused over saved data afterwards. A removal that fails is said and fails the case.
-        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
         let mut left = Vec::new();
         for chat in &self.chats {
             // ponytail: at most 16 volumes per chat; a case makes one.
@@ -1293,14 +1300,15 @@ fn files_stacks_refuse_bad_files() {
 
     let users = host_users_dir();
     let env_file = secret.path.to_string_lossy().replace('\\', "/");
-    let bad: [(&str, String); 6] = [
+    let bad: [(&str, String); 7] = [
         ("bind", format!("    volumes: [\"{users}:/host\"]\n")),
         ("privileged", "    privileged: true\n".into()),
         ("hostnet", "    network_mode: host\n".into()),
         ("envfile", format!("    env_file: [\"{env_file}\"]\n")),
         ("junction", "    volumes: [\"./escape:/x\"]\n".into()),
-        // A volume with a name of its own: only Ducky assigns physical names.
-        (CUSTOM_VOLUME, "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    name: walls-live-custom\n".into()),
+        // A volume that is not this chat's, and one that is a folder of the VM.
+        ("volforeign", "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    external: true\n    name: walls-live-foreign\n".into()),
+        ("volbind", "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    driver_opts: {type: none, o: bind, device: /etc}\n".into()),
     ];
     let mut stacks = Vec::new();
     for (label, extra) in bad {
@@ -1313,12 +1321,19 @@ fn files_stacks_refuse_bad_files() {
         } else {
             sb.stack_up(&file, &stack).refused()
         };
-        if label == CUSTOM_VOLUME {
-            assert!(reply.text.contains("custom name not allowed"), "a volume's own name was refused for another reason: {}", reply.text);
+        if label.starts_with("vol") {
+            assert!(reply.text.contains("not allowed: "), "{label}: refused for another reason: {}", reply.text);
         }
         assert!(!secret.leaked_into(&reply.text), "{label}: the refusal printed the env file");
         assert!(sb.rows(&stack).is_empty(), "{label}: a row was made");
     }
+    // A volume's own name is no refusal, and no way to a volume of that name: Ducky's name is used
+    // and the check says so. Checked only, so nothing is made.
+    let stack = unique("volname");
+    stacks.push(stack.clone());
+    let file = from_sandbox(&sb.write("bad/volname/compose.yaml", &bad_stack(&stack, "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    name: walls-live-custom\n")));
+    let checked = sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    assert!(checked.text.contains("Name walls-live-custom not used"), "the check does not say that the name is dropped: {}", checked.text);
     // A link made after the check (a plain folder then): the confirming call refuses it.
     let stack = unique("latelink");
     stacks.push(stack.clone());
@@ -1346,9 +1361,6 @@ fn files_stacks_refuse_bad_files() {
         assert_eq!(made(&before.networks, &after.networks), Vec::<String>::new(), "a network was made (other chats' rows: {foreign:?})");
     }
 }
-
-/// The bad stack whose one forbidden thing is a volume `name` of its own.
-const CUSTOM_VOLUME: &str = "volname";
 
 /// `link` -> `target`: a junction on Windows (no admin needed). The target and the link's
 /// folder are made first; mklink gets backslashes (`sandbox_open` may name `work` with `/`,

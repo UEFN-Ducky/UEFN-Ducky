@@ -15,8 +15,14 @@ their own `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%` and pip/npm/u
 nothing lands in the person's real profile. Ducky's file tools read and write it without
 approval cards; nothing in it shows as a project change.
 
-Use it for ALL scratch work: never the project, never the OS temp folder.
+Use it for ALL scratch work: never the project, never the OS temp folder. A file you only read,
+write or look at needs no sandbox: `workspace_*` and `view_image` do that.
 
+- **Heavy programs are shared and stopped, not one per agent.** Before a program that needs more
+  than 2 GB (Blender 2 to 6 GB, a compiler, many browsers, a local AI model), look at
+  `sandbox_stats()`: it shows your use and one number for all other sandboxes. Little memory
+  left: wait, or make the job smaller. Not needed for a while: `sandbox_stop(pid)`; starting it
+  again costs less than keeping it. In a team, the lead's plan says how many run at once.
 - Commands and programs ask first (one card), unless the chat chose "Allow sandbox commands".
 - Never runs in a sandbox: admin, system installers (msi, winget), registry/PATH changes,
   scheduled tasks, releases/publishes/deploys, git push. A sandbox ends at a report; commit

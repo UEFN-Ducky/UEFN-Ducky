@@ -5,8 +5,6 @@
 //! sidecar's `complete` op (`plugin_host/llm.py`), a voice is the plugin's own synthesizer
 //! (`plugin_tts_work`, `plugin_tts_voices_work`) and a translate batch is the translation
 //! pipeline (`plugin_translate_batch_work`). The checks, the jobs and their answers are here.
-//!
-//! ponytail: no `bridge_job_progress` pushes (these jobs never reported progress).
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -44,6 +42,16 @@ fn jobs() -> MutexGuard<'static, Jobs> {
 
 /// `job_start`: `{ok, job_id, pending}` at once; the work runs on its own task.
 pub fn job_start(work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
+    start(None, work)
+}
+
+/// [`job_start`] for a job Ducky's own page waits for (`runBridgeJob`): its end is pushed as
+/// `bridge_job_progress`, so the page reads the answer at once and not at its next look 5 s later.
+pub fn job_start_notifying(api: Arc<Api>, work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
+    start(Some(api), work)
+}
+
+fn start(notify: Option<Arc<Api>>, work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
     let job_id = crate::api::uuid4().replace('-', "");
     {
         let mut table = jobs();
@@ -56,9 +64,16 @@ pub fn job_start(work: impl std::future::Future<Output = Value> + Send + 'static
     }
     let id = job_id.clone();
     tokio::spawn(async move {
-        let result = work.await;
-        if let Some(job) = jobs().running.get_mut(&id) {
-            *job = Some((result, Instant::now()));
+        // On a task of its own: work that panics is a failed job, not one that never ends.
+        let result = tokio::spawn(work).await.unwrap_or_else(|_| failed("job failed"));
+        let state = if result["ok"] == false { "error" } else { "done" };
+        // The answer first, then the push: whoever hears it finds the answer there.
+        match jobs().running.get_mut(&id) {
+            Some(job) => *job = Some((result, Instant::now())),
+            None => return, // cancelled meanwhile
+        }
+        if let Some(api) = notify {
+            api.publish(vec![json!({"type": "bridge_job_progress", "job_id": id, "state": state, "percent": 100})]);
         }
     });
     json!({"ok": true, "job_id": job_id, "pending": true})
@@ -313,6 +328,71 @@ mod tests {
         assert_eq!(job_cancel(&held_id)["cancelled"], true);
         assert_eq!(job_poll(&held_id)["error"], "cancelled");
         assert_eq!(job_poll(""), json!({"ok": false, "error": "job_id required"}));
+    }
+
+    fn empty_api() -> (Arc<Api>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-host-llm-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()), dir)
+    }
+
+    /// The push that ends `id`, and how long after `since` it came.
+    async fn ended(api: &Api, id: &str, since: Instant) -> (Value, Duration) {
+        let mut cursor = 0;
+        loop {
+            let page = api.push.poll(cursor, Duration::from_secs(10)).await;
+            assert!(page.cursor > cursor, "no push for the job in 10 s");
+            cursor = page.cursor;
+            if let Some(event) = page.events.into_iter().find(|event| event["type"] == "bridge_job_progress" && event["job_id"] == id) {
+                return (event, since.elapsed());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_page_hears_of_a_jobs_end_at_once_and_finds_its_answer() {
+        let (api, dir) = empty_api();
+        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+        let started = job_start_notifying(Arc::clone(&api), async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = ended_tx.send(Instant::now());
+            json!({"ok": true, "text": "hello"})
+        });
+        let id = started["job_id"].as_str().unwrap().to_string();
+        assert_eq!(job_poll(&id)["pending"], true);
+        let done_at = ended_rx.await.unwrap();
+        let (event, late) = ended(&api, &id, done_at).await;
+        assert_eq!((&event["state"], &event["percent"]), (&json!("done"), &json!(100)));
+        assert!(late < Duration::from_millis(50), "the push came {late:?} after the end");
+        assert_eq!(job_poll(&id), json!({"ok": true, "text": "hello", "pending": false, "job_id": id}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_fails_or_panics_ends_too_and_a_cancelled_one_pushes_nothing() {
+        let (api, dir) = empty_api();
+        let refused = job_start_notifying(Arc::clone(&api), async { failed("no microphone") });
+        let id = refused["job_id"].as_str().unwrap().to_string();
+        assert_eq!(ended(&api, &id, Instant::now()).await.0["state"], "error");
+        assert_eq!(job_poll(&id)["error"], "no microphone");
+
+        let broken = job_start_notifying(Arc::clone(&api), async { panic!("a job's own fault") });
+        let id = broken["job_id"].as_str().unwrap().to_string();
+        assert_eq!(ended(&api, &id, Instant::now()).await.0["state"], "error");
+        assert_eq!(job_poll(&id), json!({"ok": false, "error": "job failed", "pending": false, "job_id": id}));
+
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let held = job_start_notifying(Arc::clone(&api), async move {
+            let _ = wait.await;
+            json!({"ok": true})
+        });
+        let id = held["job_id"].as_str().unwrap().to_string();
+        job_cancel(&id);
+        let head = api.push.head();
+        go.send(()).unwrap();
+        assert!(api.push.poll(head, Duration::from_millis(100)).await.events.is_empty(), "a cancelled job ended twice");
+        assert_eq!(job_poll(&id)["cancelled"], true);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

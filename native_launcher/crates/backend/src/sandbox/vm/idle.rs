@@ -201,7 +201,9 @@ pub fn watch(engine: Arc<VmEngine>) {
             if way_out.changed(health_watch::way_out()) {
                 health_watch::network_changed();
             }
-            engine.stop_if_idle(Instant::now());
+            if !engine.stop_if_idle(Instant::now()) && clock.used() {
+                super::memory_back::tick();
+            }
         }
     });
 }

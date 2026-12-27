@@ -278,10 +278,19 @@ def _terminal_chat(conv_id: str) -> str:
 
 
 @mcp.tool()
-def ducky_terminal_read_output(session_id: str, max_chars: int = 8000, pretty: bool = False) -> str:
-    """Read recent output from a terminal session (for wait=false / parallel workflows)."""
+def ducky_terminal_read_output(session_id: str, max_chars: int = 8000, wait_for: str = "", timeout_s: float = 600.0,
+                               pretty: bool = False) -> str:
+    """Read recent output from a terminal session (for wait=false / parallel workflows).
+
+    wait_for: Ducky waits for you, no loop in the terminal, up to timeout_s (1800 at most), and
+    answers met=true or why not: end (nothing runs in it any more), line:<text in its output>,
+    file:<path in its folder> (is there), changed:<path>, port:<number> (answers), pid:<number>
+    (ended)."""
     from frontend.ui_web.terminal.session import plain_terminal_text
 
+    if (wait_for or "").strip():
+        # ponytail: the backend's own tool (terminals/tools.rs) waits; this fallback only reads.
+        return tool_json({"ok": False, "error": "wait_for needs the Ducky window's own tool server."}, pretty=pretty)
     mgr = _terminal_manager()
     max_chars = max(500, min(int(max_chars), 32000))
     result = mgr.read_output(session_id.strip(), max_chars=max_chars)

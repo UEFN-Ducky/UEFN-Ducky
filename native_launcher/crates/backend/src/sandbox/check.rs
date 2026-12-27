@@ -1102,7 +1102,8 @@ fn on_ecryptfs(mounts: &str, folder: &Path) -> bool {
         .is_some_and(|(_, kind)| kind == "ecryptfs")
 }
 
-/// `.wslconfig` tells WSL to keep the memory a build used. WSL's own default gives it back.
+/// `.wslconfig` tells WSL to keep the memory a build used. WSL's own default gives it back, but
+/// only while no container runs.
 fn keeps_memory(wslconfig: &str) -> bool {
     wslconfig.lines().filter_map(|line| line.split(['#', ';']).next()?.split_once('=')).any(|(key, value)| {
         key.trim().eq_ignore_ascii_case("autoMemoryReclaim") && value.trim().trim_matches('"').eq_ignore_ascii_case("disabled")
@@ -1128,6 +1129,8 @@ pub struct Pc {
     pub windows: Windows,
     pub wsl: Option<super::wsl::WslState>,
     pub wslconfig: String,
+    /// What the Linux VM's memory held at Ducky's last look.
+    pub vm_memory: Option<super::vm::memory_back::Memory>,
     /// A project's folder, and whether its drive is a network's.
     pub projects: Vec<(String, bool)>,
     pub encrypted_home: bool,
@@ -1170,6 +1173,7 @@ impl Pc {
             windows,
             wsl,
             wslconfig: home.and_then(|home| std::fs::read_to_string(home.join(".wslconfig")).ok()).unwrap_or_default(),
+            vm_memory: super::vm::memory_back::now(),
             projects: projects().into_iter().map(|p| (p.clone(), on_network_drive(Path::new(&p)))).collect(),
             encrypted_home: on_ecryptfs(&std::fs::read_to_string("/proc/mounts").unwrap_or_default(), &crate::app_data_dir()),
             root,
@@ -1255,8 +1259,11 @@ pub fn pc_lines(pc: &Pc) -> Vec<Line> {
         Some(WslState::NotInstalled) => say("wsl", Err(Failed::new("WSL isn't on this PC", WSL_MISSING_FIX))),
         _ => {}
     }
-    if keeps_memory(&pc.wslconfig) {
-        say("memory", Ok("WSL keeps the memory a build used: your .wslconfig says autoMemoryReclaim=disabled. Without that line WSL gives it back by itself.".into()));
+    let kept = keeps_memory(&pc.wslconfig).then_some("WSL keeps the memory a build used: your .wslconfig says autoMemoryReclaim=disabled.");
+    let held = pc.vm_memory.map(|memory| format!("The Linux VM's memory: {}.", memory.text()));
+    if kept.is_some() || held.is_some() {
+        let parts = [held.as_deref(), kept, Some("Ducky gives a large file cache back to Windows once builds and pulls are done.")];
+        say("memory", Ok(parts.into_iter().flatten().collect::<Vec<_>>().join(" ")));
     }
     out
 }
@@ -2001,6 +2008,7 @@ mod tests {
             windows: Windows { hypervisor: Some(true), firmware: Some(false), platform: Some(true), security: vec!["Windows Defender".into()] },
             wsl: Some(WslState::Ready),
             wslconfig: String::new(),
+            vm_memory: None,
             projects: vec![(r"C:\code\shop".into(), false)],
             encrypted_home: false,
             root: false,
@@ -2092,6 +2100,10 @@ mod tests {
         }
         let line = line_of(&Pc { wslconfig: "[experimental]\r\nautoMemoryReclaim = Disabled # mine\r\n".into(), ..good_pc() }, "memory").unwrap();
         assert!(line.ok && line.text.contains("autoMemoryReclaim=disabled"), "advice, not a failure");
+        assert!(!line.text.contains("by itself"), "WSL does not give it back while a container runs");
+        let memory = crate::sandbox::vm::memory_back::Memory { programs_mb: 2048, cache_mb: 17306 };
+        let line = line_of(&Pc { vm_memory: Some(memory), ..good_pc() }, "memory").unwrap();
+        assert!(line.ok && line.text.starts_with("The Linux VM's memory: programs 2 GB, file cache 16.9 GB. Ducky gives"), "{}", line.text);
         // The file is read, never written.
         let code = include_str!("check.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
         assert_eq!(code.matches("join(\".wslconfig\")").count(), 1);

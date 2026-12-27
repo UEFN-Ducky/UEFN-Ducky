@@ -1643,6 +1643,7 @@ pub fn pick(facts: &Facts, guest: impl FnOnce() -> Guest) -> Result<Picked, Stri
         MachineState::Ready => {}
         MachineState::Stopped => return Err(VM_STOPPED.into()),
         MachineState::NotSetUp => return Err(VM_NOT_SET_UP.into()),
+        MachineState::EngineDown | MachineState::Unknown => return Err(format!("{}. {}", super::engine::NOT_ANSWERING, super::engine::TRY_AGAIN)),
         MachineState::Cannot { reason, fix } => return Err(format!("{reason} {fix}")),
     }
     let linux = downloaded(&facts.compose_root, ToolOs::Linux, facts.arch);
@@ -1904,6 +1905,9 @@ mod production_tests {
         let empty = temp("empty");
         for (state, says) in [(MachineState::Stopped, VM_STOPPED), (MachineState::NotSetUp, VM_NOT_SET_UP)] {
             assert_eq!(pick(&facts(EngineOs::Windows, state, native(), &ready), lima).unwrap_err(), says);
+        }
+        for unclear in [MachineState::Unknown, MachineState::EngineDown] {
+            assert!(pick(&facts(EngineOs::Windows, unclear, native(), &empty), lima).unwrap_err().contains("is not answering right now"), "never 'stopped'");
         }
         let cannot = MachineState::Cannot { reason: "Virtualization is off.".into(), fix: "Turn it on in the firmware.".into() };
         assert_eq!(pick(&facts(EngineOs::Linux, cannot, native(), &ready), lima).unwrap_err(), "Virtualization is off. Turn it on in the firmware.");

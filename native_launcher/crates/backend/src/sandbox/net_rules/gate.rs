@@ -54,12 +54,22 @@ pub fn closed_network(chat: &str) -> String {
     format!("{}-none", network(chat))
 }
 
+const GATE: &str = "net-gate-";
+const HELPER: &str = "net-build-";
+
 pub fn gate_name(chat: &str) -> String {
-    format!("net-gate-{}", hash12(chat))
+    format!("{GATE}{}", hash12(chat))
 }
 
 fn helper_name(chat: &str) -> String {
-    format!("net-build-{}", hash12(chat))
+    format!("{HELPER}{}", hash12(chat))
+}
+
+/// Is this `podman ps --format json` row a gate or a build's helper? They do no work of their own
+/// and no list shows them. By name and label: an image can bring the label along.
+pub fn is_gate(row: &Value) -> bool {
+    let named = |name: &str| [GATE, HELPER].iter().filter_map(|p| name.strip_prefix(p)).any(|h| h.len() == 12 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    row["Labels"]["ducky.box"] == "gate" && row["Names"].as_array().into_iter().flatten().filter_map(Value::as_str).any(named)
 }
 
 /// Where a project's containers go under its rule.

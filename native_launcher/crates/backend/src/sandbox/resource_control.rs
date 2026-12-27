@@ -1089,17 +1089,17 @@ mod tests {
         // Windows and the Mac at `total`: the VM holds the 4 GB; Ducky leaves it.
         let held = pc(16, Some(8), CapsLevel::Total);
         assert!(ticks(&mut Watchdog::default(), 4, &used, &rows, &held).is_empty());
-        // Linux at `each` and rootless cgroupfs at `watched`: Ducky stops the largest, once.
+        // Linux at `each` and rootless cgroupfs at `watched`: Ducky stops the newest that is enough, once.
         for level in [CapsLevel::Each, CapsLevel::Watched] {
             let s = pc(16, Some(8), level);
-            assert_eq!(ticks(&mut Watchdog::default(), 4, &used, &rows, &s), vec![Action::Stop { name: "db".into(), why: Ended::Budget { mb: 4096 } }]);
+            assert_eq!(ticks(&mut Watchdog::default(), 4, &used, &rows, &s), vec![Action::Stop { name: "api".into(), why: Ended::Budget { mb: 4096 } }]);
         }
         // Apps: the setting is the budget, on every OS.
         let mut s = pc(16, None, CapsLevel::Total);
         s.settings.apps = Setting { memory_gb: 2.0, cores: 0 };
         let apps = [row("s1/vite", Kind::App), row("s1/term", Kind::Terminal)];
         let used = look(false, &[("s1/vite", 1500), ("s1/term", 900)]);
-        assert_eq!(ticks(&mut Watchdog::default(), 2, &used, &apps, &s), vec![Action::Stop { name: "s1/vite".into(), why: Ended::Budget { mb: 2048 } }]);
+        assert_eq!(ticks(&mut Watchdog::default(), 2, &used, &apps, &s), vec![Action::Stop { name: "s1/term".into(), why: Ended::Budget { mb: 2048 } }]);
     }
 
     #[test]

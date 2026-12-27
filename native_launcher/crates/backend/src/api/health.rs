@@ -964,6 +964,8 @@ fn sandbox_idle(vm: Value) -> Value {
         "sampler_ticks": SAMPLER_TICKS.load(SeqCst),
         "engine_calls": ENGINE_CALLS.load(SeqCst),
         "watchdog": crate::sandbox::watchdog::health(),
+        // Programs and file cache apart, so nobody reads the cache as use.
+        "vm_memory": crate::sandbox::vm::memory_back::health(),
     })
 }
 
@@ -1260,7 +1262,7 @@ mod tests {
         use crate::sandbox::inventory::{ENGINE_CALLS, SAMPLER_TICKS};
         use std::sync::atomic::Ordering::SeqCst;
         let before = sandbox_idle(json!({"state": "stopped"}));
-        for key in ["sandbox_vm", "sampler_ticks", "engine_calls", "watchdog"] {
+        for key in ["sandbox_vm", "sampler_ticks", "engine_calls", "watchdog", "vm_memory"] {
             assert!(before.get(key).is_some(), "{key}: {before}");
         }
         assert_eq!(before["sandbox_vm"]["state"], "stopped");

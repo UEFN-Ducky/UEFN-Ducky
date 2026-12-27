@@ -199,7 +199,7 @@ def test_a_leads_urgent_message_reaches_its_working_member_and_stays_in_its_sub_
         sent = json.loads(sending.result(timeout=60)["content"][0]["text"])  # the plan's tick line comes after it
     assert "the file's own words" in read and order not in read, read
     assert (sent["status"], sent["read"], sent["kept_in_plan"]) == ("sent", True, True), sent
-    _wait(lambda: _replies("seat"), 60, "the member's reply")
+    _wait(lambda: any(_replies("seat")[:1]), 60, "the member's reply")  # its row can stand before its text
     heard = _replies("seat")[0]
     assert heard.startswith("heard: [ducky:agent-message] from boss (chat boss) [claude_code]"), heard
     assert "Urgent, from your group leader" in heard and heard.endswith(order), heard

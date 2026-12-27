@@ -248,6 +248,8 @@ struct BigJob {
 pub struct Jobs {
     list: Mutex<Vec<Arc<BigJob>>>,
     next: AtomicU64,
+    /// When the last one ended.
+    ended: Mutex<Option<Instant>>,
 }
 
 /// A big job's place in the list, until it is dropped. A job that was stopped tidies up then.
@@ -272,6 +274,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         lock(&self.jobs.list).retain(|j| j.id != self.job.id);
+        *lock(&self.jobs.ended) = Some(Instant::now());
         if self.stopped() {
             if let Some(tidy) = self.tidy.take() {
                 tidy();
@@ -304,6 +307,11 @@ impl Jobs {
         lock(&self.list).is_empty()
     }
 
+    /// How long no big job ran; None while one does.
+    fn quiet_for(&self) -> Option<Duration> {
+        self.is_empty().then(|| lock(&self.ended).map_or(Duration::MAX, |at| at.elapsed()))
+    }
+
     /// One look: below [`STOP_AT`] every running job is asked to stop, once. The sentence, when
     /// something was stopped now.
     pub fn look(&self, disks: &dyn Disks) -> Option<String> {
@@ -327,6 +335,12 @@ impl Jobs {
 
 static BIG: LazyLock<Arc<Jobs>> = LazyLock::new(Arc::default);
 static WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// How long no build, pull or backup of ours ran ([`Duration::MAX`]: none since start); None
+/// while one does.
+pub fn quiet_for() -> Option<Duration> {
+    BIG.quiet_for()
+}
 
 /// This PC's disk under Ducky's data, and the VM's while it runs.
 #[derive(Default)]
@@ -721,7 +735,7 @@ pub fn span(seconds: u64) -> String {
     }
 }
 
-pub const NOT_RESPONDING: &str = "Ducky's Linux VM is on but gives no answer.";
+pub const NOT_RESPONDING: &str = "Ducky's Linux VM is on but is not answering right now.";
 pub const STOP_AND_START: &str = "Stop and start it in the Sandbox tab: saved data stays.";
 /// WSL's own setting, set by the person: every distro on the PC shares it.
 pub const MIRRORED: &str = "Open the WSL Settings app, choose Networking, set the networking mode to Mirrored, then stop and start the VM. It counts for all your WSL distros, so Ducky doesn't change it.";
@@ -1047,6 +1061,8 @@ pub fn shown(state: &EngineState, on: impl FnOnce() -> bool, answers: impl FnOnc
         EngineState::Starting => "starting",
         EngineState::Stopping => "stopping",
         EngineState::Absent => "not_set_up",
+        // Its state could not be read, and was never known in this run.
+        EngineState::Refused { reason, .. } if reason == engine::NOT_ANSWERING => "not_responding",
         EngineState::Stale | EngineState::Refused { .. } => "cannot",
     }
 }
@@ -1403,6 +1419,8 @@ mod tests {
         assert_eq!(shown(&EngineState::Sleeping, || true, || false), "not_responding");
         assert_eq!(shown(&EngineState::Sleeping, || false, || panic!("off: not asked")), "stopped");
         assert_eq!(shown(&EngineState::Ready, || panic!("known"), || true), "running");
+        assert_eq!(shown(&engine::MachineState::Unknown.engine_state(), || panic!("unread"), || panic!("unread")), "not_responding");
+        assert_eq!(shown(&EngineState::Refused { reason: "no WSL".into(), fix: "f".into() }, || panic!("off"), || panic!("off")), "cannot");
         let said = repair(&Fake { answers: false, ..fake() }, "sleep", true);
         assert_eq!(said, [Finding { text: NOT_RESPONDING.into(), fix: STOP_AND_START.into() }]);
     }

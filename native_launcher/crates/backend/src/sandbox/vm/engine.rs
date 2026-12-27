@@ -58,6 +58,13 @@ pub const STARTING: &str = "Starting the sandbox VM. Try again shortly.";
 pub const TRY_AGAIN: &str = "Try again shortly.";
 pub const CHECKING: &str = "Checking the sandbox VM. Try again shortly.";
 pub const STOPPING: &str = "The sandbox VM is stopping. Try again shortly.";
+/// The machine's state could not be read: never said of one that is known to be stopped.
+pub const NOT_ANSWERING: &str = "Ducky's Linux VM is not answering right now";
+/// How long after an unclear answer the machine is asked again.
+const ASK_AGAIN: Duration = if cfg!(test) { Duration::from_millis(30) } else { Duration::from_secs(3) };
+/// A machine that is on and whose engine refuses for this long is broken, not busy: a start
+/// repairs it.
+const REFUSES_FOR: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(20) };
 
 // ---------------------------------------------------------------- how podman is called
 
@@ -443,6 +450,17 @@ pub enum Wsl {
     Ready,
     Missing,
     VirtualizationOff,
+    /// `wsl --status` gave no answer in time, or its service failed: nothing is known.
+    NoAnswer,
+}
+
+/// What WSL itself says about Ducky's distro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistroWord {
+    Running,
+    Stopped,
+    /// No answer, a late one, a cut-off one or an error.
+    Unread,
 }
 
 /// Facts gathered by `Driver::probe`; `state_from` turns them into a state without I/O.
@@ -454,6 +472,11 @@ pub struct Probes {
     pub machines: Option<String>,
     /// `podman info` answered.
     pub info_ok: bool,
+    /// `podman info` ended with an error: an answer, unlike one that never came.
+    pub info_refused: bool,
+    /// WSL's own word, asked when Podman says the machine is off (Windows). Podman says so too
+    /// when its own question to WSL failed.
+    pub distro_word: Option<DistroWord>,
     /// `wsl --status` (Windows).
     pub wsl: Option<Wsl>,
     /// Why Windows runs no VM and its fix, when it says (`check::why_no_vm`).
@@ -473,7 +496,12 @@ pub struct Probes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MachineState {
     Ready,
+    /// Only on a clear word that it is off.
     Stopped,
+    /// On, and its engine clearly refuses. A start repairs it once that lasts ([`REFUSES_FOR`]).
+    EngineDown,
+    /// No readable answer (a busy PC). Nothing is started, stopped or cleaned because of it.
+    Unknown,
     NotSetUp,
     Cannot { reason: String, fix: String },
 }
@@ -482,7 +510,9 @@ impl MachineState {
     pub fn engine_state(&self) -> EngineState {
         match self {
             MachineState::Ready => EngineState::Ready,
-            MachineState::Stopped => EngineState::Sleeping,
+            // A job may ask for it: that repairs an engine that stays down.
+            MachineState::Stopped | MachineState::EngineDown => EngineState::Sleeping,
+            MachineState::Unknown => EngineState::Refused { reason: NOT_ANSWERING.into(), fix: TRY_AGAIN.trim_end_matches('.').into() },
             MachineState::NotSetUp => EngineState::Absent,
             MachineState::Cannot { reason, fix } => EngineState::Refused { reason: reason.clone(), fix: fix.clone() },
         }
@@ -516,33 +546,104 @@ pub fn install_podman_fix(distro: Option<&str>) -> String {
 /// One machine from a machine list: its name, whether it runs, and what kind it is.
 struct Listed {
     name: String,
-    running: bool,
+    /// None: the list doesn't say.
+    running: Option<bool>,
     kind: Option<String>,
 }
 
-fn listed(os: Os, json: &str) -> Vec<Listed> {
+/// The machines in a list; None when it is empty text or cut off, which is no list without
+/// machines (`[]`; limactl prints nothing then).
+fn listed(os: Os, json: &str) -> Option<Vec<Listed>> {
     // podman: one array. limactl: one object per line (newer versions may print an array).
     let values: Vec<Value> = match serde_json::from_str::<Value>(json.trim()) {
         Ok(Value::Array(items)) => items,
         Ok(one @ Value::Object(_)) => vec![one],
-        _ => json.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect(),
+        _ if os.lima() => json.lines().map(str::trim).filter(|l| l.starts_with(['{', '['])).map(|l| serde_json::from_str::<Value>(l).ok()).collect::<Option<Vec<Value>>>()?,
+        _ => return None,
     };
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    values
+    let all = values
         .iter()
         .filter_map(|v| match os {
             Os::MacOs | Os::Linux => Some(Listed {
                 name: text(v, "name")?,
-                running: text(v, "status").as_deref() == Some("Running"),
+                running: text(v, "status").filter(|s| !s.is_empty()).map(|s| s == "Running"),
                 kind: Some("lima".into()),
             }),
             _ => Some(Listed {
                 name: text(v, "Name")?,
-                running: v.get("Running").and_then(Value::as_bool).unwrap_or(false),
+                running: v.get("Running").and_then(Value::as_bool),
                 kind: text(v, "VMType"),
             }),
         })
-        .collect()
+        .collect();
+    Some(all)
+}
+
+/// What `wsl --status` says. `there`: wsl.exe is on this PC.
+fn wsl_from(status: &VmResult<Ran>, there: bool) -> Wsl {
+    let ran = match status {
+        Ok(ran) => ran,
+        Err(VmError::TimedOut { .. }) => return Wsl::NoAnswer,
+        // Windows could not start it (no memory left): not a PC without WSL.
+        Err(_) => return if there { Wsl::NoAnswer } else { Wsl::Missing },
+    };
+    let said = format!("{}\n{}", ran.stdout, ran.stderr).to_lowercase();
+    if said.contains("virtualization") || said.contains("virtual machine platform") || said.contains("hcs_e_hyperv_not_installed") {
+        Wsl::VirtualizationOff
+    } else if ran.ok {
+        Wsl::Ready
+    } else if said.trim().is_empty() || said.contains("wsl/service") {
+        // `Error code: Wsl/Service/0x…`: WSL is there and its service failed, in any language.
+        Wsl::NoAnswer
+    } else {
+        Wsl::Missing
+    }
+}
+
+/// `distro`'s state in a `wsl --list --verbose` answer: `* name  Stopped  2`. A row is whole when
+/// it ends in its version. None: the state is in a language that isn't read here, so
+/// [`running_word`] is asked.
+fn distro_word(distro: &str, list: &VmResult<Ran>) -> Option<DistroWord> {
+    let Ok(ran) = list else { return Some(DistroWord::Unread) };
+    if !ran.ok {
+        // WSL's own code for a PC with no distro at all; any other error says nothing.
+        let none = format!("{}{}", ran.stdout, ran.stderr).to_uppercase().contains("WSL_E_DEFAULT_DISTRO_NOT_FOUND");
+        return Some(if none { DistroWord::Stopped } else { DistroWord::Unread });
+    }
+    let rows: Vec<Vec<&str>> = ran
+        .stdout
+        .lines()
+        .map(|line| line.trim().trim_start_matches(['\u{feff}', '*']).split_whitespace().collect::<Vec<_>>())
+        .filter(|words| !words.is_empty())
+        .collect();
+    let whole = |words: &[&str]| words.len() >= 3 && matches!(words[words.len() - 1], "1" | "2");
+    match rows.iter().find(|words| words[0] == distro) {
+        Some(words) if whole(words) => match words[1].to_lowercase().as_str() {
+            "running" => Some(DistroWord::Running),
+            "stopped" => Some(DistroWord::Stopped),
+            "installing" | "uninstalling" | "converting" => Some(DistroWord::Unread),
+            _ => None,
+        },
+        Some(_) => Some(DistroWord::Unread),
+        // Gone from a list that came whole: nothing of it runs.
+        None => Some(if rows.last().is_some_and(|words| whole(words)) { DistroWord::Stopped } else { DistroWord::Unread }),
+    }
+}
+
+/// The same from `wsl --list --running --quiet`: names only, in every language. With none
+/// running WSL fails with a sentence; a real error carries its code.
+fn running_word(distro: &str, list: &VmResult<Ran>) -> DistroWord {
+    let Ok(ran) = list else { return DistroWord::Unread };
+    if ran.stdout.lines().any(|line| line.trim().trim_matches('\u{feff}') == distro) {
+        return DistroWord::Running;
+    }
+    let said = format!("{}{}", ran.stdout, ran.stderr).to_lowercase();
+    if said.trim().is_empty() || (!ran.ok && (said.contains("wsl/") || said.contains("0x8"))) {
+        DistroWord::Unread
+    } else {
+        DistroWord::Stopped
+    }
 }
 
 /// The state of Ducky's machine `name` from what `probes` found. No I/O.
@@ -560,6 +661,7 @@ pub fn state_from(os: Os, name: &str, probes: &Probes) -> MachineState {
                     "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS/UEFI settings, then restart the PC.",
                 ),
             },
+            Some(Wsl::NoAnswer) => MachineState::Unknown,
             Some(Wsl::Ready) => machine_state(os, name, probes),
         },
         // Lima with QEMU needs KVM and the PC's QEMU; without them nothing offers a set-up and
@@ -587,7 +689,10 @@ fn machine_state(os: Os, name: &str, probes: &Probes) -> MachineState {
     if !probes.tool {
         return MachineState::NotSetUp;
     }
-    let all = probes.machines.as_deref().map(|j| listed(os, j)).unwrap_or_default();
+    // No list is not a list without the machine: that one would set it up again.
+    let Some(all) = probes.machines.as_deref().and_then(|j| listed(os, j)) else {
+        return MachineState::Unknown;
+    };
     let Some(ours) = all.iter().find(|m| m.name == name) else {
         return MachineState::NotSetUp;
     };
@@ -597,10 +702,17 @@ fn machine_state(os: Os, name: &str, probes: &Probes) -> MachineState {
         let rm = if os.lima() { format!("limactl delete {name}") } else { format!("podman machine rm {name}") };
         return cannot(format!("a machine named {name} exists but is not Ducky's"), format!("Remove it ({rm}), then try again."));
     }
-    if ours.running && probes.info_ok {
-        MachineState::Ready
-    } else {
-        MachineState::Stopped
+    match ours.running {
+        Some(true) if probes.info_ok => MachineState::Ready,
+        Some(true) if probes.info_refused => MachineState::EngineDown,
+        Some(false) if os.lima() => MachineState::Stopped,
+        Some(false) => match probes.distro_word {
+            Some(DistroWord::Stopped) => MachineState::Stopped,
+            // WSL runs it, Podman doesn't see its services.
+            Some(DistroWord::Running) => MachineState::EngineDown,
+            Some(DistroWord::Unread) | None => MachineState::Unknown,
+        },
+        Some(true) | None => MachineState::Unknown,
     }
 }
 
@@ -996,13 +1108,6 @@ impl PodmanDriver {
         EngineCmd { env: super::windows::machine_env(&windows_data(&self.paths), &bin), program, first_args: Vec::new() }
     }
 
-    fn machine_running(&self) -> bool {
-        self.run_tool(&["machine", "list", "--format", "json"], CALL_LIMIT)
-            .ok()
-            .filter(|r| r.ok)
-            .is_some_and(|r| listed(self.os, &r.stdout).iter().any(|m| m.name == self.machine && m.running))
-    }
-
     /// `windows::ensure_ready`: the zip, the machine (made once, started when stopped), the
     /// one-folder mount, the host block, bridges and engine repair. Run on its own small
     /// runtime: the driver is called from plain threads.
@@ -1096,24 +1201,24 @@ impl PodmanDriver {
     fn wsl(&self) -> Wsl {
         let mut cmd = Command::new("wsl.exe");
         no_window(&mut cmd).arg("--status");
-        match run_limited(cmd, CALL_LIMIT) {
-            Err(_) => Wsl::Missing,
-            Ok(ran) => {
-                let said = format!("{}\n{}", ran.stdout, ran.stderr).to_lowercase();
-                if said.contains("virtualization") || said.contains("virtual machine platform") || said.contains("hcs_e_hyperv_not_installed") {
-                    Wsl::VirtualizationOff
-                } else if ran.ok {
-                    Wsl::Ready
-                } else {
-                    Wsl::Missing
-                }
-            }
-        }
+        wsl_from(&run_limited(cmd, CALL_LIMIT), super::super::wsl::wsl_exe().is_file())
     }
 
-    fn info_ok(&self) -> bool {
+    /// WSL's own word on Ducky's distro. Reads lists only: it boots nothing.
+    fn distro_word(&self) -> DistroWord {
+        let distro = format!("podman-{}", self.machine);
+        let ask = |args: &[&str]| {
+            let mut cmd = Command::new(super::super::wsl::wsl_exe());
+            no_window(&mut cmd).args(args).env("WSL_UTF8", "1");
+            run_limited(cmd, CALL_LIMIT)
+        };
+        distro_word(&distro, &ask(&["--list", "--verbose"])).unwrap_or_else(|| running_word(&distro, &ask(&["--list", "--running", "--quiet"])))
+    }
+
+    /// `podman info`: (it answered, it ended with an error).
+    fn info(&self) -> (bool, bool) {
         let cmd = podman(self.os, &self.paths, &self.machine).command(&["info", "--format", "json"]);
-        run_limited(cmd, CALL_LIMIT).map(|r| r.ok).unwrap_or(false)
+        run_limited(cmd, CALL_LIMIT).map_or((false, false), |r| (r.ok, !r.ok && !r.stderr.trim().is_empty()))
     }
 }
 
@@ -1173,9 +1278,11 @@ impl Driver for PodmanDriver {
                 p.machines = self.run_tool(&["list", "--json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
             }
         }
-        let running = p.machines.as_deref().map(|j| listed(self.os, j)).unwrap_or_default().iter().any(|m| m.name == self.machine && m.running);
-        if running {
-            p.info_ok = self.info_ok();
+        let running = p.machines.as_deref().and_then(|j| listed(self.os, j)).unwrap_or_default().iter().find(|m| m.name == self.machine).and_then(|m| m.running);
+        match running {
+            Some(true) => (p.info_ok, p.info_refused) = self.info(),
+            Some(false) if self.os == Os::Windows => p.distro_word = Some(self.distro_word()),
+            _ => {}
         }
         p
     }
@@ -1339,7 +1446,11 @@ struct WinMachine<'a> {
 impl upgrade::Machine for WinMachine<'_> {
     /// A box, stack, build or saved container runs.
     fn busy(&self) -> bool {
-        self.driver.containers().is_ok_and(|ps| running_containers(&ps) > 0)
+        match self.driver.containers() {
+            Ok(ps) => running_containers(&ps) > 0,
+            // No answer in time: something may run, so the update waits.
+            Err(error) => matches!(error, VmError::TimedOut { .. }),
+        }
     }
 
     fn recovery_verified(&self) -> bool {
@@ -1355,8 +1466,8 @@ impl upgrade::Machine for WinMachine<'_> {
         may_start().map_err(|e| e.to_string())?;
         match self.driver.stop() {
             Ok(()) => Ok(()),
-            // Already stopped counts as stopped.
-            Err(_) if !self.driver.machine_running() => Ok(()),
+            // Already stopped counts as stopped; a machine that doesn't say so may still run.
+            Err(_) if matches!(state_from(self.driver.os, &self.driver.machine, &self.driver.probe()), MachineState::Stopped | MachineState::NotSetUp) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -1413,11 +1524,28 @@ struct Work {
     /// it not set up refuses instead of starting another set-up: a set-up that makes a
     /// machine the engine can't see never loops in `setting_up`.
     set_up_unseen: bool,
+    /// The last state a look, a start or a stop was sure of: what an unclear answer is shown as.
+    seen: Option<MachineState>,
+    /// Since when the machine is on with an engine that refuses; any clear state ends it.
+    refusing: Option<Instant>,
     /// When the job in flight began.
     since: Option<Instant>,
     /// A start running longer than this is over (a start that never returns: the Mac's
     /// `limactl start` whose SSH never came up). [`start_limit`]; tests shorten it.
     start_limit: Duration,
+}
+
+impl Work {
+    /// The engine refuses for so long that it is broken, not busy.
+    fn refuses_for_good(&self) -> bool {
+        self.refusing.is_some_and(|since| since.elapsed() >= REFUSES_FOR)
+    }
+
+    /// `state` is sure.
+    fn sure(&mut self, state: MachineState) {
+        self.seen = Some(state);
+        self.refusing = None;
+    }
 }
 
 /// A Ready read this recent stands for the next job and `state()`: a Windows probe (WSL status,
@@ -1456,7 +1584,7 @@ impl VmEngine {
             os,
             name: name.into(),
             driver,
-            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false, since: None, start_limit: start_limit(os) }),
+            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false, seen: None, refusing: None, since: None, start_limit: start_limit(os) }),
             done: Condvar::new(),
             patience,
             idle: Arc::new(Idle::new(idle_after)),
@@ -1590,9 +1718,43 @@ impl VmEngine {
         &self.name
     }
 
-    /// The machine's state now. Reads only: never sets up or starts anything.
+    /// The machine's state now, [`MachineState::Unknown`] when it doesn't say. Reads only: never
+    /// sets up or starts anything.
     pub fn machine_state(&self) -> MachineState {
-        state_from(self.os, &self.name, &self.driver.probe())
+        let began = self.round();
+        let state = state_from(self.os, &self.name, &self.driver.probe());
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        // A start or stop that ended meanwhile knows better than this look.
+        if w.round == began {
+            match &state {
+                MachineState::Unknown => {}
+                MachineState::EngineDown => {
+                    w.refusing.get_or_insert_with(Instant::now);
+                }
+                sure => w.sure(sure.clone()),
+            }
+        }
+        state
+    }
+
+    /// What `state` is shown as: the last sure state while the machine gives no clear answer.
+    fn as_known(&self, state: MachineState) -> MachineState {
+        let w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        let unclear = match state {
+            MachineState::Unknown => true,
+            MachineState::EngineDown => !w.refuses_for_good(),
+            _ => false,
+        };
+        w.seen.clone().filter(|_| unclear).unwrap_or(state)
+    }
+
+    /// [`VmEngine::machine_state`] for what only shows it or asks the engine next.
+    pub fn known_state(&self) -> MachineState {
+        self.as_known(self.machine_state())
+    }
+
+    fn not_answering() -> VmError {
+        VmError::Refused { reason: format!("{NOT_ANSWERING}."), fix: TRY_AGAIN.into() }
     }
 
     /// Keep the machine running while the guard lives (ten idle minutes stop it).
@@ -1729,6 +1891,30 @@ impl VmEngine {
             }
             w = self.work.lock().unwrap_or_else(|p| p.into_inner());
             let after_set_up = std::mem::take(&mut w.set_up_unseen);
+            // No clear answer: nothing is started or set up, it is asked again. A machine that
+            // just changed its client needs its start either way.
+            let unclear = match state {
+                MachineState::Unknown => true,
+                MachineState::EngineDown => !w.refuses_for_good(),
+                _ => false,
+            };
+            if unclear && !moved {
+                w.set_up_unseen = after_set_up;
+                self.finish(&mut w, Err(Self::not_answering()));
+                if Instant::now() + ASK_AGAIN >= long {
+                    return Err(Self::not_answering());
+                }
+                drop(w);
+                let again = Instant::now() + ASK_AGAIN;
+                while Instant::now() < again {
+                    if !go_on() {
+                        return Err(Self::not_answering());
+                    }
+                    std::thread::sleep(again.saturating_duration_since(Instant::now()).min(WAIT_SLICE));
+                }
+                w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+                continue;
+            }
             let job = match state {
                 // Started by the other client only: the folder, the firewall and the engine's
                 // repairs come with a start.
@@ -1769,7 +1955,8 @@ impl VmEngine {
                     return Err(err);
                 }
                 MachineState::NotSetUp => Job::SettingUp,
-                MachineState::Stopped => Job::Starting,
+                // Unknown comes this far only right after the client changed.
+                MachineState::Stopped | MachineState::EngineDown | MachineState::Unknown => Job::Starting,
             };
             // Who starts a machine that was down, for a start nobody expected (a soak's idle
             // window). On stderr: the backend installs no `tracing` subscriber. Never in unit
@@ -1810,6 +1997,9 @@ impl VmEngine {
                         me.inventory_awake();
                     }
                     w.set_up_unseen = job == Job::SettingUp && out.is_ok();
+                    if out.is_ok() {
+                        w.sure(MachineState::Ready);
+                    }
                     me.finish(&mut w, out);
                 })
                 .map_err(|e| VmError::Refused { reason: format!("no thread to start the VM: {e}"), fix: "Try again.".into() })?;
@@ -1823,7 +2013,11 @@ impl VmEngine {
         if !self.idle.due(now) || self.work.lock().map(|w| w.job.is_some()).unwrap_or(true) {
             return false;
         }
-        let held = self.holding_now();
+        let Some(held) = self.holding_now() else {
+            tracing::info!(target: "sandbox_vm", "idle stop: the VM doesn't say what runs in it, it stays up");
+            self.idle.touch(now);
+            return false;
+        };
         if !held.is_empty() {
             tracing::info!(target: "sandbox_vm", ?held, "idle stop: the VM stays up for these containers");
             self.idle.touch(now);
@@ -1833,11 +2027,20 @@ impl VmEngine {
     }
 
     /// The containers that keep the machine up, one `podman ps`: this run's (or adopted)
-    /// running containers that aren't boxes ([`held_by`]). Empty when `ps` fails: a machine
-    /// already gone is no reason to keep it up.
-    fn holding_now(&self) -> Vec<(String, &'static str)> {
+    /// running containers that aren't boxes ([`held_by`]). Empty when `ps` fails on a machine
+    /// that is gone, or whose engine is broken: no reason to keep it up. None when a busy
+    /// machine just didn't answer: a stop would end whatever runs in it.
+    fn holding_now(&self) -> Option<Vec<(String, &'static str)>> {
         let adopted = ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
-        self.driver.containers().map(|ps| held_by(&ps, born(), run_id(), &adopted)).unwrap_or_default()
+        // Cut-off text is no list without containers.
+        if let Some(ps) = self.driver.containers().ok().filter(|ps| serde_json::from_str::<Vec<Value>>(ps.trim()).is_ok()) {
+            return Some(held_by(&ps, born(), run_id(), &adopted));
+        }
+        match self.machine_state() {
+            MachineState::Ready | MachineState::Unknown => None,
+            MachineState::EngineDown => self.work.lock().unwrap_or_else(|p| p.into_inner()).refuses_for_good().then(Vec::new),
+            MachineState::Stopped | MachineState::NotSetUp | MachineState::Cannot { .. } => Some(Vec::new()),
+        }
     }
 
     /// How long the idle watch waits before its next look ([`Idle::next_look`]).
@@ -1862,12 +2065,21 @@ impl VmEngine {
 
     /// A machine an earlier run left running gets the idle timer. Only when Ducky's Podman or
     /// Lima folder exists: a PC that never used the VM runs nothing. A machine this run has
-    /// used is not left over: its idle time goes on from its last use.
+    /// used is not left over: its idle time goes on from its last use. Asked once per run, so an
+    /// unclear answer is asked again a few times.
     pub fn check_left_running(&self, now: Instant) -> bool {
-        if self.idle.used() || !self.driver.set_up_before() || self.machine_state() != MachineState::Ready {
+        if self.idle.used() || !self.driver.set_up_before() {
             return false;
         }
-        self.idle.adopt(now)
+        let mut state = self.machine_state();
+        for _ in 0..5 {
+            if !matches!(state, MachineState::Unknown | MachineState::EngineDown) {
+                break;
+            }
+            std::thread::sleep(ASK_AGAIN);
+            state = self.machine_state();
+        }
+        state == MachineState::Ready && self.idle.adopt(now)
     }
 
     /// Running containers that aren't idle boxes; 0 when the machine isn't up. Never starts it.
@@ -1961,6 +2173,9 @@ impl VmEngine {
             self.idle.touch(Instant::now());
         }
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        if out.is_ok() {
+            w.sure(MachineState::Stopped);
+        }
         self.finish(&mut w, out.clone());
         out
     }
@@ -1997,12 +2212,22 @@ impl VmEngine {
     fn migrate_held(&self, from: &str, to: &str) -> Result<Value, String> {
         self.note_use();
         // A stopped machine can't say whether its data is safe: up first, with the old client.
-        if self.machine_state() == MachineState::Stopped {
-            self.set_progress("starting the sandbox VM");
-            self.driver.start().map_err(|e| e.to_string())?;
+        match self.machine_state() {
+            MachineState::Stopped | MachineState::EngineDown => {
+                self.set_progress("starting the sandbox VM");
+                self.driver.start().map_err(|e| e.to_string())?;
+            }
+            MachineState::Unknown => return Err(Self::not_answering().to_string()),
+            _ => {}
         }
-        if let Some(refusal) = self.driver.containers().ok().and_then(|ps| stop_first(&ps)) {
-            return Err(refusal);
+        match self.driver.containers() {
+            Ok(ps) => {
+                if let Some(refusal) = stop_first(&ps) {
+                    return Err(refusal);
+                }
+            }
+            Err(VmError::TimedOut { .. }) => return Err(Self::not_answering().to_string()),
+            Err(_) => {}
         }
         self.set_progress("updating the engine");
         self.show_upgrade(Some(serde_json::json!({"state": "upgrading", "from_version": from, "to_version": to})));
@@ -2048,7 +2273,8 @@ impl Health for VmEngine {
         if self.ready_lately() {
             return EngineState::Ready;
         }
-        self.state_looked().engine_state()
+        // No clear answer is not asleep: the last sure state stays until the next one.
+        self.as_known(self.state_looked()).engine_state()
     }
 }
 
@@ -2426,7 +2652,157 @@ pub(crate) mod tests {
     }
 
     fn win(machines: &str, info_ok: bool) -> Probes {
-        Probes { tool: true, machines: Some(machines.into()), info_ok, wsl: Some(Wsl::Ready), ..Probes::default() }
+        Probes { tool: true, machines: Some(machines.into()), info_ok, wsl: Some(Wsl::Ready), distro_word: Some(DistroWord::Stopped), ..Probes::default() }
+    }
+
+    fn said(ok: bool, stdout: &str, stderr: &str) -> VmResult<Ran> {
+        Ok(Ran { ok, stdout: stdout.into(), stderr: stderr.into() })
+    }
+
+    fn late() -> VmResult<Ran> {
+        Err(VmError::TimedOut { after: CALL_LIMIT })
+    }
+
+    #[test]
+    fn only_wsls_own_word_says_that_the_distro_is_stopped() {
+        use DistroWord::{Running, Stopped, Unread};
+        let word = |list: VmResult<Ran>| distro_word("podman-ducky-1", &list);
+        let head = "  NAME              STATE           VERSION\n";
+        assert_eq!(word(said(true, &format!("{head}* Ubuntu            Stopped         2\n  podman-ducky-1    Running         2\n"), "")), Some(Running));
+        assert_eq!(word(said(true, &format!("{head}* podman-ducky-1    Stopped         2\n"), "")), Some(Stopped));
+        assert_eq!(word(said(true, &format!("{head}* podman-ducky-10   Running         2\n  podman-ducky-1    Stopped         2\n"), "")), Some(Stopped), "another Ducky's name");
+        // As WSL writes it: UTF-16.
+        let utf16: Vec<u8> = format!("{head}* podman-ducky-1    Stopped         2\r\n").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(word(said(true, &text_of(&utf16), "")), Some(Stopped));
+        // No answer, a late one, a cut-off one, an error.
+        for unread in [
+            said(true, "", ""),
+            late(),
+            said(true, &format!("{head}* podman-ducky-1    Stop"), ""),
+            said(true, &format!("{head}* podman-ducky-1"), ""),
+            said(true, &format!("{head}* Ubu"), ""),
+            said(true, head, ""),
+            said(false, "", "Not enough memory resources are available.\nError code: Wsl/Service/0x8007000e"),
+            said(true, &format!("{head}* podman-ducky-1    Installing      2\n"), ""),
+        ] {
+            assert_eq!(word(unread.clone()), Some(Unread), "{unread:?}");
+        }
+        // A distro that is really gone is noticed.
+        assert_eq!(word(said(true, &format!("{head}* Ubuntu            Running         2\n"), "")), Some(Stopped));
+        assert_eq!(word(said(false, "", "Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND")), Some(Stopped));
+        // A PC in another language: the state isn't read there, the names of the running ones are.
+        assert_eq!(word(said(true, "  NAME            STATUS         VERSION\n* podman-ducky-1  Wird\u{a0}beendet  2\n", "")), None);
+        let running = |list: VmResult<Ran>| running_word("podman-ducky-1", &list);
+        assert_eq!(running(said(true, "Ubuntu\npodman-ducky-1\n", "")), Running);
+        assert_eq!(running(said(true, "Ubuntu\n", "")), Stopped);
+        assert_eq!(running(said(false, "Es werden keine Distributionen ausgef\u{fc}hrt.", "")), Stopped);
+        for unread in [said(true, "", ""), said(false, "", ""), late(), said(false, "", "Fehlercode: Wsl/Service/0x8007274c")] {
+            assert_eq!(running(unread.clone()), Unread, "{unread:?}");
+        }
+    }
+
+    #[test]
+    fn a_wsl_that_gives_no_answer_is_not_a_missing_one() {
+        assert_eq!(wsl_from(&said(true, "Default Version: 2", ""), true), Wsl::Ready);
+        assert_eq!(wsl_from(&late(), true), Wsl::NoAnswer);
+        assert_eq!(wsl_from(&said(false, "", ""), true), Wsl::NoAnswer);
+        assert_eq!(wsl_from(&said(false, "", "Error code: Wsl/Service/0x8007000e"), true), Wsl::NoAnswer);
+        let no_start = Err(VmError::Refused { reason: "wsl.exe did not start".into(), fix: "f".into() });
+        assert_eq!((wsl_from(&no_start, true), wsl_from(&no_start, false)), (Wsl::NoAnswer, Wsl::Missing));
+        assert_eq!(wsl_from(&said(false, "The Windows Subsystem for Linux is not installed.", ""), true), Wsl::Missing);
+        assert_eq!(wsl_from(&said(false, "Please enable the Virtual Machine Platform", ""), true), Wsl::VirtualizationOff);
+    }
+
+    #[test]
+    fn an_unclear_answer_is_unknown_never_stopped_or_not_set_up() {
+        let up = r#"[{"Name":"ducky-1","Running":true,"VMType":"wsl"}]"#;
+        let down = r#"[{"Name":"ducky-1","Running":false,"VMType":"wsl"}]"#;
+        let state = |probes: Probes| state_from(Os::Windows, "ducky-1", &probes);
+        assert_eq!(state(Probes { machines: None, ..win("", false) }), MachineState::Unknown, "the list never came");
+        for cut in ["", r#"[{"Name":"ducky-1","Runn"#, "Error: something", r#"[{"Name":"ducky-1","VMType":"wsl"}]"#] {
+            assert_eq!(state(win(cut, false)), MachineState::Unknown, "{cut}");
+        }
+        assert_eq!(state(Probes { wsl: Some(Wsl::NoAnswer), ..Probes::default() }), MachineState::Unknown);
+        assert_eq!(state(win("[]", false)), MachineState::NotSetUp, "a list without it is clear");
+        // Podman says off: only WSL's word counts.
+        assert_eq!(state(win(down, false)), MachineState::Stopped);
+        for word in [Some(DistroWord::Unread), None] {
+            assert_eq!(state(Probes { distro_word: word, ..win(down, false) }), MachineState::Unknown);
+        }
+        assert_eq!(state(Probes { distro_word: Some(DistroWord::Running), ..win(down, false) }), MachineState::EngineDown);
+        // On: an engine that says nothing is not one that refuses.
+        assert_eq!(state(win(up, false)), MachineState::Unknown);
+        assert_eq!(state(Probes { info_refused: true, ..win(up, false) }), MachineState::EngineDown);
+        // Lima prints one object a line, and nothing at all when it has no machine.
+        let mac = |list: Option<&str>| state_from(Os::MacOs, "ducky-1", &Probes { macos_major: Some(14), tool: true, machines: list.map(String::from), ..Probes::default() });
+        assert_eq!(mac(Some("")), MachineState::NotSetUp);
+        for cut in [None, Some("{\"name\":\"default\",\"status\":\"Running\"}\n{\"name\":\"duc"), Some(r#"{"name":"ducky-1","status":""}"#)] {
+            assert_eq!(mac(cut), MachineState::Unknown, "{cut:?}");
+        }
+        assert!(matches!(MachineState::Unknown.engine_state(), EngineState::Refused { reason, .. } if reason == NOT_ANSWERING));
+    }
+
+    #[test]
+    fn no_answer_starts_nothing_stops_nothing_and_keeps_the_last_state() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_millis(100));
+        no_inventory(&e);
+        let touched = || (fake.set_up.load(Ordering::SeqCst), fake.starts.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst));
+        let silent = |on: bool| fake.silent.store(on, Ordering::SeqCst);
+        *fake.state.lock().unwrap() = (true, true);
+        // Never seen before: the tools say so.
+        silent(true);
+        assert!(matches!(e.state(), EngineState::Refused { reason, .. } if reason == NOT_ANSWERING));
+        match e.ensure_ready() {
+            Err(VmError::Refused { reason, fix }) => assert!(reason.starts_with(NOT_ANSWERING) && fix == TRY_AGAIN, "{reason} {fix}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(fake.probes.load(Ordering::SeqCst) > 2, "asked again before it gave up");
+        // Seen running, then silent: it stays running.
+        silent(false);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        silent(true);
+        e.work.lock().unwrap().ready_at = None;
+        assert_eq!((e.state(), e.machine_state(), e.known_state()), (EngineState::Ready, MachineState::Unknown, MachineState::Ready));
+        assert!(e.migrate_held("1", "2").unwrap_err().contains(NOT_ANSWERING));
+        // The idle stop: what runs in it can't be read.
+        *fake.ps.lock().unwrap() = r#"[{"Names":["db"],"Sta"#.into();
+        assert!(!e.stop_if_idle(later(3600)));
+        assert_eq!(touched(), (0, 0, 0));
+        // A job waits for the clear answer.
+        let asker = {
+            let e = Arc::clone(&e);
+            std::thread::spawn(move || e.ensure_ready_for_job(Duration::from_secs(20), &|| true))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        silent(false);
+        assert_eq!(asker.join().unwrap(), Ok(()));
+        assert_eq!(touched(), (0, 0, 0));
+        // Really gone: the next clear answer says it, and the stop needs no list then.
+        fake.state.lock().unwrap().1 = false;
+        e.work.lock().unwrap().ready_at = None;
+        assert_eq!(e.state(), EngineState::Sleeping);
+        silent(true);
+        assert_eq!(e.state(), EngineState::Sleeping, "and stays the last sure one");
+        silent(false);
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()));
+        assert_eq!(touched(), (0, 1, 0), "a clear Stopped starts it, once");
+    }
+
+    #[test]
+    fn an_engine_that_goes_on_refusing_is_repaired_by_one_start() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_millis(100));
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        fake.refuses.store(true, Ordering::SeqCst);
+        e.work.lock().unwrap().ready_at = None;
+        assert_eq!(e.state(), EngineState::Ready, "one refusal is a busy PC");
+        assert!(matches!(e.ensure_ready(), Err(VmError::Refused { fix, .. }) if fix == TRY_AGAIN));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        // The fake's start brings the engine back.
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()));
+        assert_eq!((fake.starts.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (1, 0));
+        assert_eq!(e.state(), EngineState::Ready);
     }
 
     #[test]
@@ -2435,7 +2811,7 @@ pub(crate) mod tests {
         let down = r#"[{"Name":"ducky-1","Running":false,"VMType":"wsl"}]"#;
         let other = r#"[{"Name":"podman-machine-default","Running":true,"VMType":"wsl"},{"Name":"ducky-10","Running":true}]"#;
         assert_eq!(state_from(Os::Windows, "ducky-1", &win(up, true)), MachineState::Ready);
-        assert_eq!(state_from(Os::Windows, "ducky-1", &win(up, false)), MachineState::Stopped);
+        assert_eq!(state_from(Os::Windows, "ducky-1", &win(up, false)), MachineState::Unknown);
         assert_eq!(state_from(Os::Windows, "ducky-1", &win(down, false)), MachineState::Stopped);
         assert_eq!(state_from(Os::Windows, "ducky-1", &win(other, true)), MachineState::NotSetUp);
         assert_eq!(state_from(Os::Windows, "ducky-1", &Probes { wsl: Some(Wsl::Ready), ..Probes::default() }), MachineState::NotSetUp);
@@ -2563,6 +2939,10 @@ pub(crate) mod tests {
         /// What `note_volumes` kept and nothing dropped yet: did the machine still run then?
         pub note: Mutex<Option<bool>>,
         pub stop_fails: std::sync::atomic::AtomicBool,
+        /// The machine list doesn't come (a busy PC).
+        pub silent: std::sync::atomic::AtomicBool,
+        /// The machine is on and its engine refuses, until a start.
+        pub refuses: std::sync::atomic::AtomicBool,
     }
 
     /// The fake machine as `upgrade::switch` drives it.
@@ -2594,7 +2974,9 @@ pub(crate) mod tests {
             self.probes.fetch_add(1, Ordering::SeqCst);
             let (exists, running) = *self.state.lock().unwrap();
             let json = if exists { format!(r#"[{{"Name":"ducky-1","Running":{running},"VMType":"wsl"}}]"#) } else { "[]".into() };
-            win(&json, running)
+            let refused = running && self.refuses.load(Ordering::SeqCst);
+            let probes = Probes { info_refused: refused, ..win(&json, running && !refused) };
+            if self.silent.load(Ordering::SeqCst) { Probes { machines: None, ..probes } } else { probes }
         }
         fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()> {
             progress("downloading Podman");
@@ -2614,6 +2996,7 @@ pub(crate) mod tests {
                 return Err(VmError::Refused { reason, fix: "f".into() });
             }
             self.state.lock().unwrap().1 = true;
+            self.refuses.store(false, Ordering::SeqCst);
             Ok(())
         }
         fn stop(&self) -> VmResult<()> {

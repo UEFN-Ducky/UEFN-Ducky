@@ -1039,11 +1039,14 @@ def test_only_the_mirrored_row_changes_wsls_network_and_only_the_branch_run_leav
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
     steps = doc["jobs"]["walls-windows"]["steps"]
     names = [s.get("name") for s in steps]
-    writers = [s for s in steps if "networkingMode" in s.get("run", "") or "WALLS_LIVE_TEST_VM" in s.get("run", "")]
+    writers = [s for s in steps if "networkingMode=" in s.get("run", "") or "WALLS_LIVE_TEST_VM" in s.get("run", "")]
     assert [s["name"] for s in writers] == ["Mirrored networking"]
     assert writers[0]["if"] == "${{ matrix.case == 'next-mirrored-x64' }}"
     assert names.index("Mirrored networking") < names.index("WSL 2 setup")
     by = {s.get("name"): s for s in steps}
+    # Asked before anything is built: a PC whose WSL can't mirror ends unsupported with the real mode.
+    assert "matrix.case == 'next-mirrored-x64'" in by["Default distro"]["if"]
+    assert "--exec wslinfo --networking-mode" in by["Capabilities"]["run"] and "$limits += \"WSL's real networking mode is not mirrored" in by["Capabilities"]["run"]
     assert "--show-output" in by["Tests"]["run"] and "unsupported here: " in by["Tests"]["run"]
     assert by["Result"]["env"]["TESTS_UNSUPPORTED"] == "${{ steps.tests.outputs.unsupported }}"
     assert "$status -eq 'passed' -and $env:TESTS_UNSUPPORTED) { $status = 'unsupported'" in by["Result"]["run"]

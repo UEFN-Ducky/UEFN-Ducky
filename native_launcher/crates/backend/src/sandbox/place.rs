@@ -631,6 +631,19 @@ fn clear_short_home(pc: &dyn Pc, disk: &Disk) {
     }
 }
 
+/// Runs a WSL call on a disk file, again while Windows still holds the file: WSL lets go of a
+/// stopped machine's disk after some seconds, and a virus scanner looks at a new file.
+fn when_free(pc: &dyn Pc, call: &Call, cancel: &AtomicBool) -> Result<String, String> {
+    let (limit, pause) = if cfg!(test) { (Duration::from_secs(2), Duration::from_millis(1)) } else { (Duration::from_secs(90), Duration::from_secs(2)) };
+    let began = Instant::now();
+    loop {
+        match pc.run(call, cancel) {
+            Err(why) if why.contains("ERROR_SHARING_VIOLATION") && began.elapsed() < limit => std::thread::sleep(pause),
+            done => return done,
+        }
+    }
+}
+
 fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), cancel: &AtomicBool) -> Result<(), String> {
     let (source, dir) = (disk.source(), disk.copy_dir(to));
     let started = || "The sandbox VM was started while its disk was copied. Try again.".to_string();
@@ -653,7 +666,7 @@ fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), 
     }
     paths::make_private(&dir)?;
     let (distro, copy_name, file) = (disk.distro(), disk.copy_name(), dir.join("ext4.vhdx"));
-    pc.run(&disk.wsl(&["--export", &distro, &text(&file), "--vhd"], COPY_S), cancel)?;
+    when_free(pc, &disk.wsl(&["--export", &distro, &text(&file), "--vhd"], COPY_S), cancel)?;
     // WSL holds the disk during the export: a change after this line is a start.
     let before = stamp(&source);
     let (had, got) = (before.bytes, stamp(&file).bytes);
@@ -661,8 +674,8 @@ fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), 
         return Err(format!("The copy of the VM's disk is too small ({} of {} GB).", gb(got, false), gb(had, false)));
     }
     progress("Starting the VM once from the copy");
-    pc.run(&disk.wsl(&["--import-in-place", &copy_name, &text(&file)], 600), cancel)?;
-    pc.run(&disk.wsl(&["-d", &copy_name, "-u", "root", "--exec", "/bin/true"], 300), cancel)?;
+    when_free(pc, &disk.wsl(&["--import-in-place", &copy_name, &text(&file)], 600), cancel)?;
+    when_free(pc, &disk.wsl(&["-d", &copy_name, "-u", "root", "--exec", "/bin/true"], 300), cancel)?;
     pc.run(&disk.wsl(&["--terminate", &copy_name], 120), &quiet())?;
     if stamp(&source) != before {
         return Err(started());
@@ -1458,12 +1471,14 @@ mod tests {
         calls: Mutex<Vec<String>>,
         /// A call holding this text fails.
         fail: Option<&'static str>,
+        /// The next calls holding this text find the disk still held, so often.
+        held: Mutex<(&'static str, u32)>,
     }
 
     impl Fake {
         fn new(disk: &Disk) -> Fake {
             let names = vec![("Ubuntu".to_string(), PathBuf::new()), (disk.distro(), disk.source())];
-            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None }
+            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None, held: Mutex::default() }
         }
         fn names(&self) -> Vec<String> {
             self.names.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
@@ -1485,6 +1500,13 @@ mod tests {
             self.calls.lock().unwrap().push(line.clone());
             if self.fail.is_some_and(|part| line.contains(part)) {
                 return Err("it failed".into());
+            }
+            {
+                let mut held = self.held.lock().unwrap();
+                if held.1 > 0 && line.contains(held.0) {
+                    held.1 -= 1;
+                    return Err("wsl failed: The process cannot access the file. Error code: Wsl/Service/ERROR_SHARING_VIOLATION".into());
+                }
             }
             let args: Vec<&str> = call.args.iter().map(String::as_str).collect();
             let mut names = self.names.lock().unwrap();
@@ -1637,6 +1659,23 @@ mod tests {
         }
     }
 
+    /// A snapshot right after the VM's stop failed on it (Windows Server 2025, WSL 3.0.5).
+    #[test]
+    fn a_disk_windows_still_holds_is_asked_for_again() {
+        for step in ["--export", "--import-in-place", "--exec"] {
+            let w = world("held");
+            let pc = Fake { held: Mutex::new((step, 2)), ..Fake::new(&w.disk) };
+            copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet()).unwrap();
+            assert_eq!(pc.calls().matches(step).count(), 3, "{step}");
+            assert_eq!(std::fs::metadata(w.to.join("vm").join("ext4.vhdx")).unwrap().len(), MB, "{step}");
+        }
+        // Any other failure is not tried again.
+        let w = world("other");
+        let pc = Fake { fail: Some("--export"), ..Fake::new(&w.disk) };
+        assert!(copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet()).is_err());
+        assert_eq!(pc.calls().matches("--export").count(), 1);
+    }
+
     #[test]
     fn no_shutdown_is_ever_sent() {
         let w = world("shutdown");
@@ -1699,7 +1738,7 @@ mod tests {
         }
         assert_eq!(paths::norm(&copy.join("out")), paths::norm(&outside));
         assert_eq!(paths::norm(&copy.join("own")), paths::norm(&copy.join("store")), "its own old sandbox became the copy");
-        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
+        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
         assert!(outside.join("kept.txt").is_file() && copy.join("own").join("kept.txt").is_file());
     }
 

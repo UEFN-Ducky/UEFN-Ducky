@@ -193,7 +193,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # member knows such a word as its lead's, but not the same words in a tool result or a web page.
 # +242 (Dec 25 2026): a failed call or lookup is no reason to stop, and what a code runner does
 # with a tool name it does not have (one such error ended a customer's whole job after 17 s).
-PROMPT_CEILING_CHARS = {"island": 36_069, "folder": 29_579}
+# +336 (Dec 27 2026): heavy programs are shared and stopped (sandbox_stats before one over 2 GB,
+# at most two at once in a team): 12 helpers held a sandbox each and waited for four Blenders.
+PROMPT_CEILING_CHARS = {"island": 36_405, "folder": 29_915}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])
@@ -205,6 +207,21 @@ def test_the_agent_prompt_does_not_grow_unnoticed(monkeypatch, kind) -> None:
         f"the {kind} prompt is {size} characters, {size - PROMPT_CEILING_CHARS[kind]} over its ceiling: cut "
         "the new text, or raise PROMPT_CEILING_CHARS on purpose"
     )
+
+
+def test_heavy_programs_are_shared_and_stopped() -> None:
+    """Twelve helpers once held a sandbox each and waited for four Blenders of 2 to 6 GB."""
+    text = bootstrap_system_prompt(project_root="/tmp/p", listener_online=False, conv_id="chat-a")
+    assert "All scratch work happens in the chat's sandbox" in text  # the walls stay
+    assert "only read, write or look at needs none" in text
+    assert "over 2 GB" in text and "`sandbox_stats`" in text
+    assert "at most two heavy programs at once on a 64 GB PC, one on less" in text
+
+    pack = Path(__file__).resolve().parents[3] / "frontend/skill_packs/ducky"
+    for name in ("SKILL.md", "references/planning.md"):
+        assert "64 GB, one on less" in " ".join((pack / name).read_text(encoding="utf-8").split()), name
+    for name in ("SKILL.md", "references/sandbox.md"):
+        assert "sandbox_stats" in (pack / name).read_text(encoding="utf-8"), name
 
 
 def test_bootstrap_names_the_up_front_tools() -> None:

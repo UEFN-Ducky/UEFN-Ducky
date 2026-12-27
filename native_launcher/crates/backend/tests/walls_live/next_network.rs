@@ -250,7 +250,11 @@ fn a_dead_gate_lets_nothing_through() {
     // Ducky may bring the gate back: then the allowed name works again, and still only that.
     let back = !gates(&fx, &network, &name).is_empty();
     let open: &[&str] = if back && reached(&report, ALLOWED) == Ok(true) { &[ALLOWED] } else { &[] };
+    // A clear keeps a container made by hand, so the case takes its own away, before the rule
+    // opens and the project's network goes.
+    let removed = podman(&fx, &["rm", "-f", &inside]);
     only_open("with a dead gate", &report, &targets, open);
+    assert!(removed.ok(), "{}", removed.text());
 }
 
 #[test]

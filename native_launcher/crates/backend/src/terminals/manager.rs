@@ -405,6 +405,9 @@ const AGENT_IDLE_CLOSE_S: f64 = 60.0;
 /// A running chat's terminal with nothing running in it closes after this much quiet (600 s
 /// until Dec 24 2026: a working team left dozens of empty shells open).
 pub(crate) const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
+/// The same for a sandbox's shell: every `sandbox_run` starts in `work` again, and a new shell
+/// opens in under a second. A normal terminal may hold variables, so it keeps its two minutes.
+const SANDBOX_EMPTY_CLOSE_S: f64 = 20.0;
 /// Quiet this long, even a hung-child terminal closes.
 const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
@@ -492,7 +495,7 @@ impl Steer {
 }
 
 /// `done`'s value, or None once `steer` says the person wrote first (`done` is dropped).
-async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Option<&Steer>) -> Option<T> {
+pub(crate) async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Option<&Steer>) -> Option<T> {
     let Some(steer) = steer else { return Some(done.await) };
     let mut done = std::pin::pin!(done);
     let mut step = steer.first;
@@ -505,6 +508,22 @@ async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Option<&Steer>) 
         }
         step = steer.every;
     }
+}
+
+/// Why `command` may not run in a terminal whose shell shows `cwd` and that was opened in
+/// `opened_in`: it would change the installed app, or a chat's agent (a command the person typed
+/// into a workflow may clone anywhere) makes scratch outside its sandbox.
+async fn guard_refusal(source: &str, command: &str, cwd: &Path, opened_in: &Path, conv_id: &str) -> Option<Value> {
+    // Every agent and workflow; not Ducky's own start of a coding agent, whose arguments it wrote.
+    if source != "coding_agent" {
+        let folders = tokio::task::spawn_blocking(install_guard::folders).await.unwrap_or_default();
+        let installed = install_guard::refusal(command, cwd, &folders);
+        if !installed.is_empty() {
+            return Some(json!({"ok": false, "fail": "installed_app", "error": installed}));
+        }
+    }
+    let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal_on(command, cwd, opened_in, &crate::files::paths::sandboxes_root()) };
+    (!scratch.is_empty()).then(|| json!({"ok": false, "fail": "outside_sandbox", "error": scratch}))
 }
 
 /// The card's answer within `secs`; None when none came.
@@ -832,6 +851,14 @@ pub(crate) fn should_close_idle(asked: bool, held: bool, done: bool, quiet: f64,
         return false;
     }
     true
+}
+
+/// Whether a sandbox's shell closes: with nothing running in it after [`SANDBOX_EMPTY_CLOSE_S`],
+/// else by [`should_close_idle`].
+#[allow(clippy::too_many_arguments)]
+fn closes_in_sandbox(asked: bool, held: bool, done: bool, quiet: f64, busy: bool, background: Option<bool>, children: bool) -> bool {
+    let empty = !asked && !held && !busy && !children && background == Some(false);
+    (empty && quiet >= SANDBOX_EMPTY_CLOSE_S) || should_close_idle(asked, held, done, quiet, busy, background, children)
 }
 
 /// Whether `close_chat_terminals` closes a terminal (Python's rule): one waiting on an Allow
@@ -1272,6 +1299,50 @@ impl Manager {
         self.opened(&session, false, json!({}))
     }
 
+    /// An agent's terminal for one command without a shell around it: `argv` ([`super::simple`])
+    /// is its process, inside the same walls and budget as a shell in `cwd`, listed and closed
+    /// like one. `run_agent_command` then waits for it. `command`: what the agent asked, for the
+    /// guards a typed one passes; refused here, nothing started.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_program(&'static self, api: &Arc<Api>, argv: Vec<String>, command: &str, cwd: &str, title: &str, conv_id: &str, env: &[(String, String)]) -> Value {
+        if let Some(refused) = guard_refusal("sandbox_run", command, Path::new(cwd), Path::new(cwd), conv_id).await {
+            return refused;
+        }
+        let closed = self.make_room(api, conv_id).await;
+        let owner = Self::resolve_owner(api, conv_id, "").await;
+        let (mut extra, folder) = (env.to_vec(), PathBuf::from(cwd));
+        extra.extend(super::session::AGENT_ENV.iter().map(|(key, value)| (key.to_string(), value.to_string())));
+        let started = tokio::task::spawn_blocking(move || {
+            let mut env = path_env::env_with_fresh_path(None);
+            env.extend(extra.iter().cloned());
+            walled_launch(argv, env, &extra, &folder, WALLS.get().copied())
+        });
+        let Launch { argv, env, held, cwd: on_letter, .. } = match started.await {
+            Ok(Ok(launch)) => launch,
+            Ok(Err(why)) => return json!({"ok": false, "error": why, "walls": false}),
+            Err(error) => return json!({"ok": false, "error": error.to_string()}),
+        };
+        let at = on_letter.map_or_else(|| cwd.to_string(), |on_letter| on_letter.to_string_lossy().into_owned());
+        let session = match Session::spawn_own(&argv, &at, title, &owner, &env) {
+            Ok(session) => session,
+            Err(error) => return json!({"ok": false, "error": error}),
+        };
+        let shown = is_shown(&locked(&self.visible), &session.id);
+        let bridge = bridged(&session, shown).await;
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key: None, run_owned: conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
+        self.let_go_on_exit(&session);
+        let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
+        session.set_on_busy(Arc::new(move |busy| {
+            if let Some(api) = api_weak.upgrade() {
+                self.busy_changed(&api, &sid, busy);
+            }
+        }));
+        Self::emit_open(api, &session, conv_id, false);
+        self.ensure_reaper(api);
+        ensure_budget_ticker();
+        self.opened(&session, false, if closed.is_empty() { json!({}) } else { json!({"closed": closed}) })
+    }
+
     fn opened(&self, session: &Session, fallback: bool, extra: Value) -> Value {
         let mut out = Map::from_iter([("ok".to_string(), json!(true))]);
         if let Value::Object(fields) = session.to_dict() {
@@ -1429,6 +1500,15 @@ impl Manager {
             }
         }
         json!({"ok": true, "states": states})
+    }
+
+    /// The real folder a terminal was opened in, and the one its shell shows: a walled one on
+    /// Windows starts on its sandbox's drive letter.
+    pub fn folders(&self, session_id: &str) -> Option<(PathBuf, PathBuf)> {
+        let sessions = locked(&self.sessions);
+        let entry = sessions.iter().find(|entry| entry.session.id == session_id)?;
+        let real = entry.reuse_key.as_ref().map_or_else(|| entry.session.cwd.clone(), |key| key.2.clone());
+        Some((real.into(), entry.session.cwd.clone().into()))
     }
 
     pub fn read_output(&self, session_id: &str, max_chars: i64) -> Value {
@@ -1602,21 +1682,15 @@ impl Manager {
         let runs_here = wait && !background;
         let known = self.get(session_id);
         let cwd = known.as_ref().map(|session| session.cwd.clone()).unwrap_or_default();
-        // Every agent and workflow; not Ducky's own start of a coding agent, whose arguments it wrote.
-        if source != "coding_agent" {
-            let folders = tokio::task::spawn_blocking(install_guard::folders).await.unwrap_or_default();
-            let installed = install_guard::refusal(command, Path::new(&cwd), &folders);
-            if !installed.is_empty() {
-                return json!({"ok": false, "fail": "installed_app", "error": installed});
+        // A command without a shell passed them before it started ([`Self::spawn_program`]).
+        let started = known.as_ref().is_some_and(|session| session.own);
+        if !started {
+            // The folder the terminal was opened in: a walled one on Windows starts on its sandbox's
+            // drive letter, which names no folder under the sandboxes root.
+            let opened_in = self.folders(session_id).map_or_else(|| PathBuf::from(&cwd), |(real, _)| real);
+            if let Some(refused) = guard_refusal(source, command, Path::new(&cwd), &opened_in, conv_id).await {
+                return refused;
             }
-        }
-        // A chat's agent only: a command the person typed into a workflow may clone anywhere.
-        // The folder the terminal was opened in: a walled one on Windows starts on its sandbox's
-        // drive letter, which names no folder under the sandboxes root.
-        let opened_in = locked(&self.sessions).iter().find(|e| e.session.id == session_id).and_then(|e| e.reuse_key.as_ref().map(|key| key.2.clone())).unwrap_or_else(|| cwd.clone());
-        let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal_on(command, Path::new(&cwd), Path::new(&opened_in), &crate::files::paths::sandboxes_root()) };
-        if !scratch.is_empty() {
-            return json!({"ok": false, "fail": "outside_sandbox", "error": scratch});
         }
         // ponytail: reads the terminal's opening folder; a `cd` typed in an earlier command
         // isn't followed (one in this command is).
@@ -1843,19 +1917,23 @@ impl Manager {
     }
 
     pub(crate) fn close_idle_with(&self, api: &Api, at: f64, running: &HashSet<String>, procs: &crate::proc::Table) -> Vec<String> {
-        let agents: Vec<(Arc<Session>, String)> = locked(&self.sessions)
+        let root = crate::files::paths::sandboxes_root();
+        let agents: Vec<(Arc<Session>, String, Option<String>)> = locked(&self.sessions)
             .iter()
             .filter(|e| !e.chat.is_empty() || e.run_owned)
-            .map(|e| (Arc::clone(&e.session), e.chat.clone()))
+            .map(|e| (Arc::clone(&e.session), e.chat.clone(), e.reuse_key.as_ref().map(|key| key.2.clone())))
             .collect();
         let (asked, held) = (self.asked_sessions(), locked(&self.held).clone());
         let mut closed = Vec::new();
-        for (session, chat) in agents {
+        for (session, chat, folder) in agents {
             let quiet = at - session.last_activity();
             let done = chat.is_empty() || !running.contains(&chat);
             let background = session.background_alive(procs);
             let children = session.is_alive() && running_under(procs, session.pid);
-            let closes = should_close_idle(asked.contains(&session.id), held.contains(&session.id), done, quiet, session.is_busy(), background, children);
+            // Asked only past the 20 s: it resolves the folder on the disk.
+            let boxed = || session.own || folder.as_ref().is_some_and(|folder| crate::sandbox::paths::is_inside(Path::new(folder), &root));
+            let rule = if quiet >= SANDBOX_EMPTY_CLOSE_S && boxed() { closes_in_sandbox } else { should_close_idle };
+            let closes = rule(asked.contains(&session.id), held.contains(&session.id), done, quiet, session.is_busy(), background, children);
             if closes && self.kill(api, &session.id, true)["ok"] == true {
                 closed.push(session.id.clone());
             }
@@ -2734,6 +2812,26 @@ mod tests {
         for ((asked, held, done, quiet, busy, bg, kids), want) in rows {
             assert_eq!(should_close_idle(asked, held, done, quiet, busy, bg, kids), want, "{asked} {held} {done} {quiet} {busy} {bg:?} {kids}");
         }
+    }
+
+    #[test]
+    fn a_sandbox_shell_with_nothing_in_it_closes_after_20_seconds() {
+        use super::closes_in_sandbox;
+        let empty = |quiet| closes_in_sandbox(false, false, false, quiet, false, Some(false), false);
+        assert!(!empty(19.0) && empty(20.5));
+        assert!(!super::should_close_idle(false, false, false, 20.5, false, Some(false), false), "a normal terminal may hold variables");
+        // Whatever still runs, a card or a workflow keeps it, as everywhere.
+        for (asked, held, busy, background, children) in [
+            (true, false, false, Some(false), false),
+            (false, true, false, Some(false), false),
+            (false, false, true, Some(false), false),
+            (false, false, false, Some(true), false),
+            (false, false, false, None, false),
+            (false, false, false, Some(false), true),
+        ] {
+            assert!(!closes_in_sandbox(asked, held, false, 60.0, busy, background, children), "{asked} {held} {busy} {background:?} {children}");
+        }
+        assert!(closes_in_sandbox(false, false, true, 10.5, false, Some(false), false), "a finished chat's still after 10 s");
     }
 
     #[tokio::test]

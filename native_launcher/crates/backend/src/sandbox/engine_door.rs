@@ -612,19 +612,21 @@ impl AsyncWrite for Piped {
 pub(super) fn piped(podman: &super::vm::engine::EngineCmd, args: &[String], up: Option<Box<dyn std::any::Any + Send>>) -> Result<Stream, String> {
     use std::process::Stdio;
     let mut command = tokio::process::Command::from(podman.command(args));
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|e| format!("Podman's client did not start: {e}"))?;
+    let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().map_err(|e| format!("Podman's client did not start: {e}"))?;
+    joined(child, up)
+}
+
+/// A started program's input and output as one stream; `up` is held with it.
+fn joined(mut child: tokio::process::Child, up: Option<Box<dyn std::any::Any + Send>>) -> Result<Stream, String> {
     let (input, output) = (child.stdin.take(), child.stdout.take().ok_or("no output")?);
     Ok(Box::new(Piped { input, output, _child: child, _up: up }))
 }
 
-/// The client's arguments. Windows' client knows its machine; in the Linux VM the client runs
-/// beside the engine and is told its socket (`podman info`).
+/// The client's arguments where it runs beside the engine in the Linux VM: it is told its
+/// socket (`podman info`). Windows goes through `windows::api_stdio`.
 #[allow(clippy::disallowed_methods)] // spawn_blocking
 fn dial_args() -> Result<Vec<String>, String> {
     let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-    if cfg!(windows) {
-        return Ok(words(&["system", "dial-stdio"]));
-    }
     let info = super::vm::podman_quiet_output(&words(&["info", "--format", "json"]))?;
     let socket = super::vm::compose::host_from_info(&String::from_utf8_lossy(&info))?;
     Ok(words(&["--url", &socket, "system", "dial-stdio"]))
@@ -633,15 +635,19 @@ fn dial_args() -> Result<Vec<String>, String> {
 impl Behind for Vm {
     fn dial(&self) -> Later<'_, Result<Stream, String>> {
         Box::pin(async {
-            let (podman, args, up) = tokio::task::spawn_blocking(|| {
+            let (client, up) = tokio::task::spawn_blocking(|| {
                 let engine = super::vm::production().ok_or(super::containers::NO_ENGINE)?;
                 engine.wake().map_err(|e| e.to_string())?;
                 let up = engine.hold();
-                Ok::<_, String>((super::vm::box_podman()?, dial_args()?, up))
+                let client = if cfg!(windows) { None } else { Some((super::vm::box_podman()?, dial_args()?)) };
+                Ok::<_, String>((client, up))
             })
             .await
             .map_err(|e| e.to_string())??;
-            piped(&podman, &args, up)
+            match client {
+                Some((podman, args)) => piped(&podman, &args, up),
+                None => joined(super::vm::windows::api_stdio().await?, up),
+            }
         })
     }
 }
@@ -1276,7 +1282,8 @@ fn write_request(head: &Head, pass: &Pass, how: Framing, upgrade: bool) -> Strin
 
 /// The engine's reply to the client, ended with the connection. `switched` hears a switch to a stream.
 async fn relay_reply<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(from: &mut R, to: &mut W, head_only: bool, switched: tokio::sync::oneshot::Sender<()>) -> std::io::Result<()> {
-    let (start, headers) = read_head(from).await?.ok_or_else(|| bad("the engine closed the connection"))?;
+    // Nothing went to the client yet: it is told, never left with a closed connection.
+    let Ok(Some((start, headers))) = read_head(from).await else { return say_no(to, gone()).await };
     let code = status_of(&start).ok_or_else(|| bad("the engine answered no status"))?;
     let stream = code == 101;
     let mut out = format!("{start}\r\n");
@@ -1299,6 +1306,11 @@ async fn relay_reply<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(from: &mut 
         Framing::Chunked => copy_chunks(from, to, None, true).await,
         Framing::None => copy_all(from, to).await,
     }
+}
+
+/// The engine ended its connection with no answer.
+fn gone() -> No {
+    (502, "Ducky: the container engine closed the connection without an answer. Try again.".into())
 }
 
 async fn say_no<W: AsyncWrite + Unpin>(to: &mut W, (code, message): No) -> std::io::Result<()> {
@@ -1346,8 +1358,9 @@ async fn handle(door: Arc<Door>, client: Stream) -> std::io::Result<()> {
     let upgrade = !header(&head.headers, "upgrade").is_empty() && (pass.path.ends_with("/attach") || pass.path.ends_with("/start"));
     let (back, mut on) = tokio::io::split(engine);
     let mut back = BufReader::new(back);
-    on.write_all(write_request(&head, &pass, how, upgrade).as_bytes()).await?;
-    on.flush().await?;
+    if on.write_all(write_request(&head, &pass, how, upgrade).as_bytes()).await.is_err() || on.flush().await.is_err() {
+        return say_no(&mut to, gone()).await;
+    }
 
     let (tell, switched) = tokio::sync::oneshot::channel();
     let up = async {
@@ -1526,6 +1539,8 @@ mod tests {
         got: Arc<Mutex<Vec<String>>>,
         /// Answers the next passed request with a switch to a stream.
         stream: bool,
+        /// Reads a request and ends its connection.
+        silent: bool,
     }
 
     fn known(start: &str) -> (u16, Value) {
@@ -1549,10 +1564,13 @@ mod tests {
         fn dial(&self) -> Later<'_, Result<Stream, String>> {
             Box::pin(async {
                 let (near, far) = tokio::io::duplex(64 * 1024);
-                let (got, stream) = (self.got.clone(), self.stream);
+                let (got, stream, silent) = (self.got.clone(), self.stream, self.silent);
                 tokio::spawn(async move {
                     let mut far = BufReader::new(far);
                     let Ok(Some((start, headers))) = read_head(&mut far).await else { return };
+                    if silent {
+                        return;
+                    }
                     let body = read_body(&mut far, framing(&headers).unwrap()).await.unwrap_or_default();
                     got.lock().unwrap().push(format!("{start}\n{}", String::from_utf8_lossy(&body)));
                     if stream && start.contains("/attach") {
@@ -1789,6 +1807,15 @@ mod tests {
             assert!(out.starts_with("HTTP/1.1 400"), "{unclear}: {out}");
             assert!(got.lock().unwrap().is_empty());
         }
+    }
+
+    /// Podman's client on Windows did not reach its machine, and `docker` only saw the pipe close.
+    #[tokio::test]
+    async fn an_engine_that_says_nothing_is_said() {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(handle(door(Fake { silent: true, ..Fake::default() }), Box::new(far)));
+        let out = talk(near, "GET /_ping HTTP/1.0\r\nHost: x\r\n\r\n").await;
+        assert!(out.starts_with("HTTP/1.1 502") && out.contains("without an answer"), "{out}");
     }
 
     #[tokio::test]

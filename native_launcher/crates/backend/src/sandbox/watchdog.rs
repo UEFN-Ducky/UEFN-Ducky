@@ -49,6 +49,8 @@ pub const SOCKET_EVERY: Duration = Duration::from_secs(3);
 const CONTAINER_EVERY: u32 = 3;
 /// Ticks in a row over a memory cap or budget before something is stopped.
 const STRIKES: u32 = 2;
+/// Ticks after its last growth in which a row still counts as growing (30 s).
+const LATELY: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -107,9 +109,20 @@ pub struct Member {
     pub up_secs: u64,
 }
 
+/// When a row came, and when it last grew.
+struct Age {
+    /// The tick it was first seen, then its place in that look's list (launch order).
+    order: (u64, usize),
+    grew: u64,
+    /// Its memory then.
+    mb: u64,
+}
+
 /// What the watchdog remembers between ticks: strikes, and what it already acted on.
 #[derive(Default)]
 pub struct Watchdog {
+    tick: u64,
+    ages: HashMap<String, Age>,
     strikes: HashMap<String, u32>,
     stopped: HashSet<String>,
     lowered: HashSet<String>,
@@ -136,6 +149,31 @@ impl Watchdog {
         true
     }
 
+    /// Each measured row's [`Age`]: a tenth more (100 MB at least) is growth.
+    fn note_ages(&mut self, rows: &[Watched], used: &HashMap<&str, &Row>) {
+        self.tick += 1;
+        let tick = self.tick;
+        for (at, w) in rows.iter().enumerate() {
+            let Some(mb) = used.get(w.target.name.as_str()).map(|r| r.memory_mb) else { continue };
+            let age = self.ages.entry(w.target.name.clone()).or_insert(Age { order: (tick, at), grew: tick, mb });
+            if mb > age.mb + (age.mb / 10).max(100) {
+                (age.grew, age.mb) = (tick, mb);
+            }
+            age.mb = age.mb.min(mb);
+        }
+    }
+
+    /// Which of `members` ends when they are `over` MB above their budget: the one that started
+    /// or grew last among those whose end is enough, so the one furthest along goes on. The
+    /// largest only when no single one is enough. Of several that grew lately, the newest.
+    fn to_stop<'a>(&self, members: &[(&'a Watched, &'a Row)], over: u64) -> Option<&'a Watched> {
+        let last = |w: &Watched| {
+            self.ages.get(&w.target.name).map(|age| (if self.tick - age.grew <= LATELY { self.tick } else { age.grew }, age.order))
+        };
+        let enough = members.iter().filter(|(_, r)| r.memory_mb >= over).max_by_key(|(w, _)| last(w));
+        enough.or_else(|| members.iter().max_by_key(|(_, r)| r.memory_mb)).map(|(w, _)| *w)
+    }
+
     /// The socket look: rows over `cap`, each stopped once (a second look, or main's guard
     /// having stopped it already, does nothing).
     pub fn socket_stops(&mut self, rows: &[(String, Vec<i64>)], tcp: &[TcpRow], cap: usize) -> Vec<(String, usize)> {
@@ -151,7 +189,10 @@ impl Watchdog {
         self.lowered.retain(|n| names.contains(n.as_str()));
         self.strikes.retain(|n, _| n.starts_with("budget:") || names.contains(n.as_str()));
 
+        self.ages.retain(|n, _| names.contains(n.as_str()));
+
         let used: HashMap<&str, &Row> = snap.rows.iter().map(|r| (r.name.as_str(), r)).collect();
+        self.note_ages(rows, &used);
         let mut out = Vec::new();
 
         for w in rows {
@@ -196,7 +237,7 @@ impl Watchdog {
                 .collect();
             let memory: u64 = members.iter().map(|(_, r)| r.memory_mb).sum();
             if self.strike(key, budget.memory_mb > 0 && memory > budget.memory_mb) {
-                if let Some((w, _)) = members.iter().max_by_key(|(_, r)| r.memory_mb) {
+                if let Some(w) = self.to_stop(&members, memory - budget.memory_mb) {
                     self.stopped.insert(w.target.name.clone());
                     out.push(Action::Stop { name: w.target.name.clone(), why: Ended::Budget { mb: budget.memory_mb } });
                 }
@@ -302,6 +343,26 @@ pub fn socket_notice(name: &str, held: usize) -> String {
     )
 }
 
+/// What the rows of the same budget as `row` use, without it: (name, MB).
+fn others_use(row: &Watched, rows: &[Watched], snap: &Snapshot) -> Vec<(String, u64)> {
+    let budget = |kind: Kind| if kind == Kind::Terminal { Kind::App } else { kind };
+    rows.iter()
+        .filter(|w| budget(w.kind) == budget(row.kind) && w.target.name != row.target.name)
+        .filter_map(|w| snap.rows.iter().find(|r| r.name == w.target.name).map(|r| (shown(w).to_string(), r.memory_mb)))
+        .collect()
+}
+
+/// Each app's and terminal's memory at the last look, by row name.
+static USE: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
+
+/// What the programs outside the VM use: the running rows with their last measured MB. One
+/// started since the last look is not in it yet.
+pub fn apps_use() -> Vec<(String, u64)> {
+    let rows = rows_now();
+    let used = USE.lock().unwrap_or_else(|p| p.into_inner());
+    rows.iter().filter(|w| !w.kind.is_container()).filter_map(|w| used.get(&w.target.name).map(|mb| (shown(w).to_string(), *mb))).collect()
+}
+
 /// S7.13's sentence for a stop Ducky made, as the tools show it.
 pub fn sentence(why: &Ended) -> String {
     format!("{} Held by Ducky.", why.sentence())
@@ -405,12 +466,16 @@ async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched],
     let budget = Some(host.budgets().containers).filter(|b| b.memory_mb > 0);
     let h = Arc::clone(host);
     let Ok(snap) = tokio::task::spawn_blocking(move || h.snapshot(&targets, with_containers, budget)).await else { return };
+    *USE.lock().unwrap_or_else(|p| p.into_inner()) = snap.rows.iter().map(|r| (r.name.clone(), r.memory_mb)).collect();
     for action in dog.decide(&snap, rows, &host.budgets(), host.held()) {
         let (Action::Stop { name, .. } | Action::LowPriority(name)) = &action;
         let Some(row) = rows.iter().find(|w| &w.target.name == name) else { continue };
         match &action {
             Action::Stop { why, .. } => {
-                let said = sentence(why);
+                let said = format!("{} Held by Ducky.", why.sentence_with(&others_use(row, rows, &snap)));
+                if matches!(why, Ended::Budget { .. }) && !row.kind.is_container() {
+                    super::waiting::stopped(name);
+                }
                 tracing::warn!(row = %name, "watchdog: {said}");
                 remember_stop(row, &snap, &said);
                 super::events::store().append(&row.target.sandbox, &row.target.sandbox, memory_stop(row, &said));
@@ -854,16 +919,59 @@ mod tests {
     }
 
     #[test]
-    fn a_full_budget_stops_its_largest_row() {
+    fn a_full_budget_stops_its_newest_row_that_is_enough() {
         let mut dog = Watchdog::default();
         let rows = [app("a", None, None), app("b", None, None), app("c", None, None)];
         let b = budgets(Budget { memory_mb: 2048, cpus: 0 }, NONE);
         let now = snap(&[("a", 800, 0.0), ("b", 1200, 0.0), ("c", 300, 0.0)]);
         assert!(dog.decide(&now, &rows, &b, HeldByOs::default()).is_empty());
-        assert_eq!(dog.decide(&now, &rows, &b, HeldByOs::default()), vec![stop("b", Ended::Budget { mb: 2048 })]);
-        // `b` is on its way out and no longer counts: 1100 MB fits.
+        assert_eq!(dog.decide(&now, &rows, &b, HeldByOs::default()), vec![stop("c", Ended::Budget { mb: 2048 })], "300 MB are enough: the big one goes on");
+        // `c` is on its way out and no longer counts: 2000 MB fits.
         assert!(dog.decide(&now, &rows, &b, HeldByOs::default()).is_empty());
         assert!(dog.decide(&now, &rows, &b, HeldByOs::default()).is_empty());
+    }
+
+    #[test]
+    fn the_old_big_row_is_stopped_only_when_no_newer_one_is_enough() {
+        let (rows, b, h) = ([app("old", None, None), app("new", None, None)], budgets(Budget { memory_mb: 8192, cpus: 0 }, NONE), HeldByOs::default());
+        let run = |old: u64, new: u64| {
+            let mut dog = Watchdog::default();
+            for _ in 0..10 {
+                assert!(dog.decide(&snap(&[("old", 6000, 0.0)]), &rows[..1], &b, h).is_empty());
+            }
+            let over = snap(&[("old", old, 0.0), ("new", new, 0.0)]);
+            assert!(dog.decide(&over, &rows, &b, h).is_empty(), "one look is not enough");
+            let out = dog.decide(&over, &rows, &b, h);
+            assert!((0..4).all(|_| dog.decide(&over, &rows, &b, h).is_empty()), "never two for one overrun");
+            out
+        };
+        assert_eq!(run(6000, 2500), vec![stop("new", Ended::Budget { mb: 8192 })]);
+        // 400 MB less would not help: only the old one is big enough.
+        assert_eq!(run(8900, 400), vec![stop("old", Ended::Budget { mb: 8192 })]);
+    }
+
+    #[test]
+    fn the_row_that_grew_last_is_stopped_before_a_newer_steady_one() {
+        let mut dog = Watchdog::default();
+        let rows = [app("grows", None, None), app("steady", None, None)];
+        let (b, h) = (budgets(Budget { memory_mb: 8192, cpus: 0 }, NONE), HeldByOs::default());
+        for _ in 0..10 {
+            assert!(dog.decide(&snap(&[("grows", 2000, 0.0), ("steady", 3500, 0.0)]), &rows, &b, h).is_empty());
+        }
+        let over = snap(&[("grows", 5500, 0.0), ("steady", 3520, 0.0)]);
+        assert!(dog.decide(&over, &rows, &b, h).is_empty());
+        assert_eq!(dog.decide(&over, &rows, &b, h), vec![stop("grows", Ended::Budget { mb: 8192 })]);
+    }
+
+    #[test]
+    fn a_budget_stop_names_the_others_of_its_budget() {
+        let mut db = app("db", None, None);
+        db.kind = Kind::Container;
+        let mut run = app("s1/run", None, None);
+        run.kind = Kind::Terminal;
+        let rows = [app("s1/Garage", None, None), run, app("s1/Doors", None, None), db];
+        let look = snap(&[("s1/Garage", 2048, 0.0), ("s1/run", 1024, 0.0), ("s1/Doors", 3000, 0.0), ("db", 900, 0.0)]);
+        assert_eq!(others_use(&rows[2], &rows, &look), [("Garage".to_string(), 2048), ("run".to_string(), 1024)]);
     }
 
     /// `(name, up_secs)` containers of `name`, with `memory_mb` for all of them.

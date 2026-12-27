@@ -456,10 +456,11 @@ fn kept_name(file: &std::path::Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Running containers in a `podman ps --format json` answer.
+/// Running containers in a `podman ps --format json` answer. A project's network gate is no
+/// work: no list shows it, so nobody could stop it first.
 fn running_containers(json: &str) -> Result<usize, String> {
     let list: Vec<serde_json::Value> = serde_json::from_str(json.trim()).map_err(|e| format!("podman ps: {e}"))?;
-    Ok(list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).count())
+    Ok(list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).filter(|c| !crate::sandbox::net_rules::gate::is_gate(c)).count())
 }
 
 /// Ducky's saved-data volumes in a `podman volume ls --format json` answer: the same set the
@@ -1588,6 +1589,11 @@ mod tests {
     fn engine_answers_are_read_strictly() {
         assert_eq!(running_containers(r#"[{"State":"running"},{"State":"exited"},{}]"#), Ok(2));
         assert!(running_containers("Error: not json").is_err());
+        let row = |name: &str, label: &str| format!(r#"{{"State":"running","Names":["{name}"],"Labels":{{"ducky.box":"{label}"}}}}"#);
+        let gate = crate::sandbox::net_rules::gate::gate_name("chat-1");
+        assert_eq!(running_containers(&format!("[{},{}]", row(&gate, "gate"), row("net-build-0123456789ab", "gate"))), Ok(0), "nobody can stop a gate, so it never keeps the VM");
+        // A chat's box is work, and neither the label nor the name alone makes a gate.
+        assert_eq!(running_containers(&format!("[{},{},{}]", row("ducky-chat-1", "1"), row("web", "gate"), row(&gate, ""))), Ok(3));
         assert_eq!(ducky_volumes(r#"[{"Name":"ducky-vol-a"},{"Name":"theirs"}]"#), Ok(words(&["ducky-vol-a"])));
         assert_eq!(inspect_running(r#"[{"State":"running"}]"#), Ok(true));
         assert_eq!(inspect_running(r#"[{"State":"stopped"}]"#), Ok(false));

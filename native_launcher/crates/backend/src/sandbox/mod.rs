@@ -125,6 +125,7 @@ pub mod terms;
 pub mod vm_disk;
 pub mod vm_move;
 pub mod volume_tools;
+pub mod waiting; // an agent's next program waits for room in the memory budget
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -768,18 +769,30 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         .await;
         return Ok(out);
     }
+    // One program with plain arguments needs no PowerShell around it.
+    let mut direct = if native_windows { without_shell(command, &work, &changed).await } else { None };
     let mut out = if background {
         let full = background_full(conv_id);
         if !full.is_empty() {
             return Ok(fail(full));
         }
-        start_background(api, &sandbox, conv_id, command, shell, timeout, &changed, letter).await
+        start_background(api, &sandbox, conv_id, command, shell, timeout, &changed, letter, direct).await
     } else {
         let (mut session, mut result, mut ran) = (String::new(), Value::Null, String::new());
         for reuse in [true, false] {
-            let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, reuse, false, true, &changed).await;
+            let own = direct.take();
+            let started = own.is_some();
+            let opened = match own {
+                Some(argv) => MANAGER.spawn_program(api, argv, command, &work, "sandbox", conv_id, &changed).await,
+                None => MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, reuse, false, true, &changed).await,
+            };
             session = opened["session_id"].as_str().unwrap_or_default().to_string();
             if session.is_empty() {
+                // Nothing ran: the shell tries it and says why.
+                if started {
+                    result = json!({"ok": false, "error": opened["error"]});
+                    continue;
+                }
                 return Ok(fail(opened["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("The sandbox terminal did not open.")));
             }
             if let Some(refusal) = wrong_shell(shell, &opened, native_windows) {
@@ -820,6 +833,9 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     for note in &notes {
         add_hint(&mut out, note);
     }
+    if let Some(hint) = crate::terminals::wait::hint(conv_id, "sandbox_output", command) {
+        add_hint(&mut out, &hint);
+    }
     // Asked for a trace where the walls can't tell (not Windows' native walls): said so.
     if let (true, Value::Object(fields)) = (trace, &mut out) {
         walls::denials::add_to_answer(fields, None);
@@ -831,6 +847,18 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     })
     .await;
     Ok(out)
+}
+
+/// The program and arguments of `command` when it needs no shell ([`crate::terminals::simple`]),
+/// looked up on the sandbox's PATH (`changed`'s, else today's).
+async fn without_shell(command: &str, work: &str, changed: &[(String, String)]) -> Option<Vec<String>> {
+    let (command, work, changed) = (command.to_string(), PathBuf::from(work), changed.to_vec());
+    let found = blocking(move || {
+        let path_in = |env: &[(String, String)]| env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map(|(_, value)| value.clone());
+        let path = path_in(&changed).or_else(|| path_in(&crate::terminals::path_env::env_with_fresh_path(None))).unwrap_or_default();
+        crate::terminals::simple::program(&command, &work, std::ffi::OsStr::new(&path))
+    });
+    found.await.ok().flatten()
 }
 
 /// On Windows native walls, the sandbox's drive-letter lease: the same letter its terminal is
@@ -853,9 +881,16 @@ async fn hold_letter(conv_id: &str, sandbox: &Path) -> Result<Option<walls::driv
 /// A new sandbox terminal runs `command` on its own task; the answer comes at once. `letter`
 /// is held by that task until the run has ended.
 #[allow(clippy::too_many_arguments)]
-async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command: &str, shell: &str, timeout: f64, changed: &[(String, String)], letter: Option<walls::drives::Lease>) -> Value {
+async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command: &str, shell: &str, timeout: f64, changed: &[(String, String)], letter: Option<walls::drives::Lease>, direct: Option<Vec<String>>) -> Value {
     let work = sandbox.join("work").to_string_lossy().into_owned();
-    let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, false, false, true, changed).await;
+    let mut opened = Value::Null;
+    if let Some(argv) = direct {
+        opened = MANAGER.spawn_program(api, argv, command, &work, "sandbox", conv_id, changed).await;
+    }
+    // A program that did not start: the shell tries it and says why.
+    if opened["ok"] != true {
+        opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, false, false, true, changed).await;
+    }
     let session = opened["session_id"].as_str().unwrap_or_default().to_string();
     if session.is_empty() {
         return fail(opened["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("The sandbox terminal did not open."));
@@ -913,6 +948,83 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         wake_chat(&api, &conv, &sid, &body).await;
     });
     json!({"ok": true, "session_id": session, "running": true, "shell": ran, "read_with": format!("sandbox_output(session_id=\"{session}\")")})
+}
+
+/// What [`when_room`] starts once there is room.
+type Start = Box<dyn FnOnce() -> Started + Send>;
+type Started = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>;
+
+/// Start `what` now, or, while the memory budget is nearly used up, answer at once that it
+/// waits ([`waiting`]): it then starts by itself and its chat is told. Only an agent's
+/// `sandbox_launch` and background `sandbox_run` come here. `key`: `<chat>/<name>`.
+async fn when_room(api: &Arc<Api>, conv_id: &str, key: String, what: String, start: Start) -> Result<Value, String> {
+    let Some(place) = blocking(move || waiting::enter(&key)).await? else { return start().await };
+    let id = place.id;
+    let answer = json!({"ok": true, "waiting": true, "session_id": id, "note": format!("{} You get a message when it does; sandbox_stop(session_id=\"{id}\") takes it out of the line.", place.said), "read_with": format!("sandbox_output(session_id=\"{id}\")")});
+    if !place.new {
+        return Ok(answer);
+    }
+    let full = background_full(conv_id);
+    if !full.is_empty() {
+        waiting::leave(&id);
+        return Ok(fail(full));
+    }
+    let began = Instant::now();
+    locked(&BACKGROUND).push((id.clone(), Background { conv_id: conv_id.into(), started: began, result: None, output_full: String::new(), container: None }));
+    let (api, conv) = (Arc::clone(api), conv_id.to_string());
+    tokio::spawn(async move {
+        let started = loop {
+            tokio::time::sleep(waiting::LOOK).await;
+            let mine = id.clone();
+            match blocking(move || waiting::turn(&mine)).await {
+                Ok(waiting::Turn::Wait) => {}
+                Ok(waiting::Turn::Go) => break start().await.unwrap_or_else(fail),
+                Ok(waiting::Turn::GaveUp(why)) => break fail(why),
+                // Stopped: `stop_wait` wrote its end.
+                Ok(waiting::Turn::Gone) => return,
+                Err(error) => {
+                    waiting::leave(&id);
+                    break fail(error);
+                }
+            }
+        };
+        let said = after_waiting(&what, &took(began.elapsed().as_secs_f64()), &started);
+        let mut result = json!({"ok": started["ok"], "output_tail": said, "started": started});
+        if crate::store::pyjson::truthy(&started["error"]) {
+            result["error"] = started["error"].clone();
+        }
+        keep_result(&id, String::new(), result);
+        wake_chat(&api, &conv, &id, &format!("[Background] {said}")).await;
+    });
+    Ok(answer)
+}
+
+/// What a chat hears when its waiting start began, or never did.
+fn after_waiting(what: &str, waited: &str, started: &Value) -> String {
+    let what: String = what.chars().take(200).collect();
+    if started["ok"] != true {
+        return format!("`{what}` waited {waited} and did not start: {}", crate::store::pyjson::pystr(&started["error"]));
+    }
+    match (started["pid"].as_i64(), started["session_id"].as_str()) {
+        (Some(pid), _) => format!("`{what}` started after waiting {waited}: pid {pid}, ports {}. sandbox_look(pid={pid}) shows it.", started["ports"]),
+        (None, Some(session)) => format!("`{what}` started after waiting {waited}. Read it with sandbox_output(session_id=\"{session}\"); you get a message when it ends."),
+        _ => format!("`{what}` started after waiting {waited}."),
+    }
+}
+
+/// Take a waiting start out of the line; false when `id` doesn't wait.
+fn stop_wait(id: &str) -> bool {
+    let gone = waiting::leave(id);
+    if gone {
+        keep_result(id, String::new(), fail("It was stopped while it waited for memory: it never started."));
+    }
+    gone
+}
+
+/// Every waiting start of `only` (None: of every chat) out of the line; which.
+fn stop_waits(only: Option<&str>) -> Vec<String> {
+    let ids: Vec<String> = locked(&BACKGROUND).iter().filter(|(_, run)| run.result.is_none() && only.is_none_or(|conv| run.conv_id == conv)).map(|(id, _)| id.clone()).collect();
+    ids.into_iter().filter(|id| stop_wait(id)).collect()
 }
 
 /// A background run's end, kept for `sandbox_output`.
@@ -1042,6 +1154,9 @@ pub(crate) async fn stop_background(api: &Arc<Api>, conv_id: &str, session_id: &
     if already_done {
         return json!({"ok": true, "session_id": session_id, "stopped": false, "already_finished": true});
     }
+    if stop_wait(session_id) {
+        return json!({"ok": true, "session_id": session_id, "stopped": true});
+    }
     if let Some(container) = container {
         let owner = vm::OwnerKey::new(conv_id, conv_id);
         let name = container.clone();
@@ -1079,7 +1194,9 @@ pub(crate) async fn stop_all_background_images(conv_id: &str) -> Vec<String> {
 /// Stop still-running background image runs: one chat's, or every chat's (`None`: Ducky is
 /// quitting). Their containers live in the VM, not under this process: left alone they kept
 /// running after the backend ended, and `--remove-sandbox-vm` refused ("Sandbox work is running").
+/// What still waits for memory goes with them.
 pub(crate) async fn stop_background_images(only: Option<&str>) -> Vec<String> {
+    let mut waits = stop_waits(only);
     let targets: Vec<(String, String, String)> = {
         let runs = locked(&BACKGROUND);
         runs.iter()
@@ -1088,9 +1205,9 @@ pub(crate) async fn stop_background_images(only: Option<&str>) -> Vec<String> {
             .collect()
     };
     if targets.is_empty() {
-        return Vec::new();
+        return waits;
     }
-    let stopped: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
+    waits.extend(targets.iter().map(|(id, _, _)| id.clone()));
     let gone = blocking(move || {
         let Some(engine) = vm::production() else { return Vec::new() };
         targets.into_iter().filter(|(_, conv, name)| vm::run_image::remove(engine.as_ref(), &vm::OwnerKey::new(conv, conv), name)).map(|(id, _, _)| id).collect::<Vec<_>>()
@@ -1100,7 +1217,7 @@ pub(crate) async fn stop_background_images(only: Option<&str>) -> Vec<String> {
     for id in gone {
         ended_by_stop(&id);
     }
-    stopped
+    waits
 }
 
 /// The note that wakes the chat when its background run ends: what ran, how, its last 20 lines.
@@ -1125,9 +1242,10 @@ fn output(conv_id: &str, session_id: &str, offset: i64) -> Value {
         };
         (run.result.clone(), run.output_full.clone(), (run.started.elapsed().as_secs_f64() * 10.0).round() / 10.0)
     };
+    let waits = if result.is_none() { waiting::says(session_id) } else { None };
     let mut text = live_output(session_id);
     if text.is_empty() {
-        text = kept;
+        text = waits.clone().unwrap_or(kept);
     }
     if text.is_empty() {
         if let Some(result) = &result {
@@ -1144,7 +1262,14 @@ fn output(conv_id: &str, session_id: &str, offset: i64) -> Value {
         "ok": true, "session_id": session_id, "running": result.is_none(), "output": chars[start..end].iter().collect::<String>(),
         "next_offset": end, "more": end < chars.len(), "seconds": seconds,
     });
+    if waits.is_some() {
+        out["waiting"] = json!(true);
+    }
     if let Some(result) = result {
+        // A start that waited for memory: what it answered when it began.
+        if let Some(started) = result.get("started") {
+            out["started"] = started.clone();
+        }
         out["exit_code"] = result["exit_code"].clone();
         out["succeeded"] = json!(crate::store::pyjson::truthy(&result["ok"]));
         if crate::store::pyjson::truthy(&result["error"]) {
@@ -1152,6 +1277,81 @@ fn output(conv_id: &str, session_id: &str, offset: i64) -> Value {
         }
     }
     out
+}
+
+/// [`output`] once `wait_for` came ([`crate::terminals::wait`]), or when the time is up: no shell
+/// is open meanwhile. A file is one of this chat's sandbox (relative: from `work`), a port or a
+/// pid one of its programs.
+async fn output_when(conv_id: &str, session_id: &str, offset: i64, wait_for: &str, timeout_s: f64) -> Value {
+    use crate::terminals::wait::{self, For, Look};
+    if wait_for.trim().is_empty() {
+        return output(conv_id, session_id, offset);
+    }
+    let what = match wait::parse(wait_for) {
+        Ok(what) => what,
+        Err(why) => return fail(why),
+    };
+    let known = if session_id.is_empty() { json!({"ok": true}) } else { output(conv_id, session_id, 0) };
+    if known["ok"] != true {
+        return known;
+    }
+    if session_id.is_empty() && matches!(what, For::End | For::Line(_)) {
+        return fail("end and line: need the session_id of the run they wait on.");
+    }
+    let waited = match what {
+        For::File(ref path) | For::Changed(ref path) => {
+            let (cid, path) = (conv_id.to_string(), PathBuf::from(path));
+            let found = blocking(move || {
+                let path = paths::sandbox_dir(&cid, false)?.join("work").join(path);
+                Ok::<_, String>(paths::is_sandbox_path(&path, &cid).then_some(path))
+            });
+            match found.await.and_then(|found| found) {
+                Ok(Some(path)) => wait::for_file(conv_id, timeout_s, &path, matches!(what, For::Changed(_))).await,
+                Ok(None) => return fail("A file to wait for must be in this chat's sandbox: give its path from the work folder."),
+                Err(error) => return fail(error),
+            }
+        }
+        For::Port(port) => {
+            // Every 3 s: each look reads the process table.
+            wait::until(conv_id, timeout_s, wait::EVERY * 3, || async { if served_ports(conv_id).await.contains(&i64::from(port)) { Look::Met } else { Look::NotYet } }).await
+        }
+        For::Pid(pid) => {
+            wait::until(conv_id, timeout_s, wait::EVERY, || async { if programs::of(conv_id).iter().any(|prog| prog.pid == pid && prog.alive()) { Look::NotYet } else { Look::Met } }).await
+        }
+        For::End => wait::until(conv_id, timeout_s, wait::EVERY, || async { if run_ended(conv_id, session_id) { Look::Met } else { Look::NotYet } }).await,
+        For::Line(line) => {
+            let line = &line;
+            let look = || async move {
+                // Asked first: what it printed last is in the text read after it.
+                let ended = run_ended(conv_id, session_id);
+                match wait::has_line(&whole_output(session_id), line) {
+                    true => Look::Met,
+                    false if ended => Look::Never("The run ended without that line."),
+                    false => Look::NotYet,
+                }
+            };
+            wait::until(conv_id, timeout_s, wait::EVERY, look).await
+        }
+    };
+    let mut out = if session_id.is_empty() { json!({"ok": true}) } else { output(conv_id, session_id, offset) };
+    waited.add_to(&mut out);
+    out
+}
+
+/// The background run has ended (or is no longer known).
+fn run_ended(conv_id: &str, session_id: &str) -> bool {
+    locked(&BACKGROUND).iter().find(|(id, run)| id == session_id && run.conv_id == conv_id).is_none_or(|(_, run)| run.result.is_some())
+}
+
+/// All a background run printed so far, or in the end.
+fn whole_output(session_id: &str) -> String {
+    let live = live_output(session_id);
+    if !live.is_empty() {
+        return live;
+    }
+    let runs = locked(&BACKGROUND);
+    let Some((_, run)) = runs.iter().find(|(id, _)| id == session_id) else { return String::new() };
+    if run.output_full.is_empty() { run.result.as_ref().and_then(|result| result["output_tail"].as_str()).unwrap_or_default().to_string() } else { run.output_full.clone() }
 }
 
 /// `%NAME%` in an argument becomes that variable's value: no shell starts the program.
@@ -1395,6 +1595,8 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     let _ = blocking(move || local_servers::forget(&cid)).await;
     // Its background runs end first: one that finished mid-delete wrote its record into the
     // folder and the delete failed (seen on CI Macs). Each run records, then says it is done.
+    // What still waits for memory never starts.
+    stop_waits(Some(conv_id));
     let running = |cid: &str| -> Vec<String> { locked(&BACKGROUND).iter().filter(|(_, run)| run.conv_id == cid && run.result.is_none()).map(|(id, _)| id.clone()).collect() };
     for sid in running(conv_id) {
         MANAGER.kill(api, &sid, true);
@@ -2737,6 +2939,69 @@ mod tests {
         }
         assert!(!background_full(conv).contains("This chat"), "one that finished frees its slot");
         locked(&BACKGROUND).retain(|(id, _)| !id.starts_with("cap-"));
+    }
+
+    #[tokio::test]
+    async fn a_wait_on_a_run_needs_no_shell() {
+        let conv = format!("chat-wait-{}", crate::api::uuid4());
+        let id = format!("{conv}-run");
+        locked(&BACKGROUND).push((id.clone(), Background { conv_id: conv.clone(), started: Instant::now(), result: None, output_full: "Server ready on 5173\n".into(), container: None }));
+        let ready = output_when(&conv, &id, 0, "line:ready on", 5.0).await;
+        assert_eq!((&ready["met"], &ready["running"]), (&json!(true), &json!(true)), "{ready}");
+        let late = output_when(&conv, &id, 0, "end", 1.0).await;
+        assert_eq!((&late["ok"], &late["met"]), (&json!(true), &json!(false)), "{late}");
+        let end = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            keep_result(&id, "Server ready on 5173\nbye\n".into(), json!({"ok": true, "exit_code": 4}));
+        };
+        let (ended, ()) = tokio::join!(output_when(&conv, &id, 0, "end", 20.0), end);
+        assert_eq!((&ended["met"], &ended["exit_code"]), (&json!(true), &json!(4)), "{ended}");
+        let never = output_when(&conv, &id, 0, "line:no such line", 20.0).await;
+        assert_eq!((&never["met"], &never["why"]), (&json!(false), &json!("The run ended without that line.")));
+        // Another chat's run, a file outside the sandbox and an unknown word are refused at once.
+        assert_eq!(output_when("chat-other", &id, 0, "end", 20.0).await["ok"], false);
+        assert_eq!(output_when(&conv, "", 0, "end", 20.0).await["ok"], false);
+        assert_eq!(output_when(&conv, "", 0, "file:../../../../secret.txt", 20.0).await["ok"], false);
+        assert_eq!(output_when(&conv, "", 0, "soon", 20.0).await["ok"], false);
+        locked(&BACKGROUND).retain(|(run, _)| *run != id);
+    }
+
+    #[test]
+    fn a_simple_command_starts_without_powershell_inside_windows_walls_only() {
+        let run = body_of("async fn run_command(");
+        assert!(run.contains("if native_windows { without_shell(command, &work, &changed).await } else { None }"), "{run}");
+        let direct = run.find("without_shell(").unwrap();
+        assert!(run.find("policy::refusal(command)").unwrap() < direct && run.find("hold_letter(").unwrap() < direct, "refused and leased first");
+        // It opens a terminal like a shell's, so it is listed, watched, capped and closed like one.
+        let spawn = include_str!("../terminals/manager.rs");
+        let body = &spawn[spawn.find("pub async fn spawn_program(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.find("guard_refusal(").unwrap() < body.find("walled_launch(").unwrap() && body.find("walled_launch(").unwrap() < body.find("Session::spawn_own(").unwrap(), "{body}");
+    }
+
+    #[test]
+    fn a_start_that_waited_says_what_it_became() {
+        let app = after_waiting("Garage", "4 m 10 s", &json!({"ok": true, "pid": 77, "ports": {"PORT": 5123}}));
+        assert_eq!(app, "`Garage` started after waiting 4 m 10 s: pid 77, ports {\"PORT\":5123}. sandbox_look(pid=77) shows it.");
+        let run = after_waiting("npm test", "8 s", &json!({"ok": true, "session_id": "ab12"}));
+        assert!(run.contains("sandbox_output(session_id=\"ab12\")"), "{run}");
+        let never = after_waiting("Garage", "30 m 0 s", &fail("It waited 30 minutes for memory and never started."));
+        assert_eq!(never, "`Garage` waited 30 m 0 s and did not start: It waited 30 minutes for memory and never started.");
+    }
+
+    #[test]
+    fn what_a_waiting_start_became_is_read_like_a_run() {
+        let (conv, id) = ("chat-waited", "wait-test-1");
+        locked(&BACKGROUND).push((id.into(), Background { conv_id: conv.into(), started: Instant::now(), result: None, output_full: String::new(), container: None }));
+        assert_eq!(output(conv, id, 0)["running"], true);
+        keep_result(id, String::new(), json!({"ok": true, "output_tail": "it started", "started": {"ok": true, "pid": 9}}));
+        let out = output(conv, id, 0);
+        assert_eq!((&out["running"], &out["started"]["pid"], &out["output"]), (&json!(false), &json!(9), &json!("it started")));
+        assert!(!stop_wait(id), "not in the line: nothing to take out");
+        locked(&BACKGROUND).retain(|(run, _)| run != id);
+        // A clear and a stop of everything take the waiting ones along.
+        assert!(body_of("async fn clear(").contains("stop_waits(Some(conv_id))"));
+        assert!(body_of("async fn stop_background_images(").contains("stop_waits(only)"));
     }
 
     #[test]

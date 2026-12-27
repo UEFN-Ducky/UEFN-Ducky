@@ -1997,10 +1997,20 @@ fn delete_args(cluster: &str, kubeconfig: &Path) -> Vec<String> {
 
 // ---- the real machines ----
 
-/// Runs a program with its environment; Ok(stdout), else Err(what it said, its error lines
-/// first and any Go stack trace left out: [`super::said::telling`]).
+/// The person's own helm settings among `names`. `HELM_KUBEAPISERVER`, `HELM_KUBETOKEN` and the like
+/// count for more than the kubeconfig a command names: with them Ducky's helm would work on the
+/// person's other cluster.
+fn persons_helm(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    names.filter(|name| name.to_string_lossy().to_ascii_uppercase().starts_with("HELM_")).collect()
+}
+
+/// Runs a program with its environment and none of [`persons_helm`]; Ok(stdout), else Err(what it
+/// said, its error lines first and any Go stack trace left out: [`super::said::telling`]).
 async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64) -> Result<String, String> {
     let mut command = tokio::process::Command::new(exe);
+    for name in persons_helm(std::env::vars_os().map(|(name, _)| name)) {
+        command.env_remove(name);
+    }
     command.args(args).envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -3885,6 +3895,16 @@ mod tests {
             assert_eq!(answer["ok"], ok, "{held} {line}: {answer}");
             assert_eq!(ran(&fake, from).iter().any(|call| call.starts_with("apply")), ok, "{line}");
         }
+    }
+
+    #[test]
+    fn the_persons_helm_settings_never_steer_duckys_helm() {
+        let names = ["PATH", "HELM_KUBEAPISERVER", "helm_kubetoken", "HELM_KUBECONTEXT", "HELMET", "KUBECONFIG"].map(std::ffi::OsString::from);
+        assert_eq!(persons_helm(names.into_iter()), ["HELM_KUBEAPISERVER", "helm_kubetoken", "HELM_KUBECONTEXT"]);
+        // Taken out before Ducky's own HELM_ folders go in.
+        let source = include_str!("cluster.rs");
+        let run = &source[source.find("\nasync fn run(").unwrap()..];
+        assert!(run.find("persons_helm(").unwrap() < run.find(".envs(env").unwrap());
     }
 
     #[test]

@@ -174,7 +174,7 @@ pub(crate) fn stop_left_running_roots(procs: &crate::proc::Table, shell_pid: i64
 }
 
 /// An agent's command never waits on a pager or an editor (Oct 22 2026).
-const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"), ("GIT_EDITOR", "true"), ("GH_PROMPT_DISABLED", "1")];
+pub(super) const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"), ("GIT_EDITOR", "true"), ("GH_PROMPT_DISABLED", "1")];
 /// Git for Windows runs node, python2.7 and a few others through winpty in a terminal named
 /// xterm; on a ConPTY winpty outlives its program, waiting on input (Oct 31 2026: every
 /// `node ...` an agent ran waited out its timeout). Only aliases to winpty go.
@@ -182,6 +182,8 @@ const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"),
 /// bash-only `${BASH_ALIASES[…]}` ("bad substitution").
 const DROP_WINPTY: &str =
     "[ -z \"$BASH_VERSION\" ] || eval 'for __d in node ipython php php5 psql python2.7 winget; do [[ ${BASH_ALIASES[$__d]} == winpty\\ * ]] && unalias \"$__d\"; done; unset __d'";
+/// The shell a terminal of one command names ([`Session::spawn_own`]).
+pub const NO_SHELL: &str = "none";
 /// A new terminal's size until its tab says its own.
 const COLS: u16 = 120;
 const ROWS: u16 = 30;
@@ -288,6 +290,8 @@ struct State {
     busy: bool,
     alive: bool,
     exit_code: Option<i64>,
+    /// Everything the pty printed is in the ring: its reader ended.
+    read_all: bool,
     run_tag: String,
     /// The current run's exit code once its done marker showed up.
     done: Option<i64>,
@@ -327,6 +331,8 @@ pub struct Session {
     pub agent: bool,
     pub owner: String,
     pub pid: u32,
+    /// No shell: the terminal's own process is the one command it runs ([`Session::run_own`]).
+    pub own: bool,
     /// `pid` is Git Bash's launcher, not the shell ([`super::shells::is_launcher`]).
     launcher: bool,
     /// An agent's terminal: its shell's job, in the memory budget agent terminals share
@@ -366,6 +372,17 @@ impl Session {
     /// Start `argv` on a new pty in `cwd` with an explicit `owner` label (chat title or workflow name).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_owner(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool, owner: &str, env: &[(String, String)]) -> Result<Arc<Session>, String> {
+        Self::start(argv, shell, cwd, title, agent, hidden, owner, env, false)
+    }
+
+    /// An agent's terminal whose process is `argv` itself, one command without a shell around it
+    /// ([`super::simple`]). Its [`Session::run_command`] waits for that process.
+    pub fn spawn_own(argv: &[String], cwd: &str, title: &str, owner: &str, env: &[(String, String)]) -> Result<Arc<Session>, String> {
+        Self::start(argv, NO_SHELL, cwd, title, true, false, owner, env, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(argv: &[String], shell: &str, cwd: &str, title: &str, agent: bool, hidden: bool, owner: &str, env: &[(String, String)], own: bool) -> Result<Arc<Session>, String> {
         let (program, args) = argv.split_first().ok_or("no shell to start")?;
         let size = PtySize { rows: ROWS, cols: COLS, pixel_width: 0, pixel_height: 0 };
         let (pty, console) = resource_guard::with_console_host(|| portable_pty::native_pty_system().openpty(size).map_err(|error| error.to_string()))?;
@@ -408,6 +425,7 @@ impl Session {
             agent,
             owner,
             pid,
+            own,
             launcher: super::shells::is_launcher(program),
             guard,
             console,
@@ -569,6 +587,12 @@ impl Session {
     /// what that was, by name, "" when nothing was left. Call from `spawn_blocking`, right
     /// after the timeout: collapses Git Bash's launcher shim so the real shell is never killed.
     pub fn stop_left_running(&self) -> String {
+        // No shell to keep: the command is the terminal.
+        if self.own {
+            let alive = self.is_alive();
+            self.kill();
+            return if alive { "the command".into() } else { String::new() };
+        }
         let before = self.state().cmd_before.take();
         let procs = crate::proc::table();
         // Not up yet: nothing it could have left running.
@@ -662,6 +686,9 @@ impl Session {
     /// Type an agent command and, unless `background`, wait for its done marker.
     /// `timeout_s <= 0`: wait until the shell says done.
     pub async fn run_command(&self, command: &str, background: bool, timeout_s: f64) -> Value {
+        if self.own {
+            return self.run_own(command, timeout_s).await;
+        }
         // Beside a background run the line is keys to it as well.
         let beside = self.ran_background();
         let wants_before = !background || !beside;
@@ -776,20 +803,68 @@ impl Session {
         ran
     }
 
-    /// The run's exit code, or `None` when the shell ended first.
-    async fn until_done(&self) -> Option<i64> {
+    /// [`Session::run_command`] of a terminal without a shell ([`Session::spawn_own`]): its
+    /// process runs since the terminal opened, so this waits for its end. The same answer.
+    async fn run_own(&self, command: &str, timeout_s: f64) -> Value {
+        let peak_before = self.guard.as_ref().map_or(0, |guard| guard.peak_mb());
+        let uefn_mb = if self.guard.is_some() { tokio::task::spawn_blocking(|| resource_guard::uefn_mb_now(&crate::proc::table())).await.unwrap_or(0) } else { 0 };
+        if let Some(guard) = self.guard.as_ref().filter(|_| resource_guard::idle_beside_uefn(true, command, uefn_mb)) {
+            guard.set_idle(true);
+        }
+        let became_busy = {
+            let mut state = self.state();
+            let alive = state.alive;
+            !std::mem::replace(&mut state.busy, alive) && alive
+        };
+        if became_busy {
+            self.emit_busy(true);
+        }
+        // A window the command opens while the agent waits on it never takes the person's focus.
+        let _focus = super::focus_guard::NoFocusSteal::hold();
+        let ended = self.until(|state| !state.alive);
+        let in_time = if timeout_s > 0.0 {
+            tokio::time::timeout(Duration::from_secs_f64(timeout_s.max(1.0)), ended).await.is_ok()
+        } else {
+            ended.await;
+            true
+        };
+        if in_time {
+            // Its last words can still be on their way from the pty.
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.until(|state| state.read_all)).await;
+        }
+        if std::mem::replace(&mut self.state().busy, false) {
+            self.emit_busy(false);
+        }
+        let output = agent_command_output(&self.tail(RING_CHARS), "");
+        let code = self.state().exit_code;
+        let mut ran = match code {
+            _ if !in_time => json!({"ok": false, "error": "command timed out", "output_tail": output}),
+            Some(code) => json!({"ok": true, "exit_code": code, "output_tail": output}),
+            None => json!({"ok": false, "error": "The command ended without an exit code.", "output_tail": output}),
+        };
+        if let Some(hint) = self.guard.as_ref().and_then(|guard| resource_guard::watched_hint(guard, peak_before)) {
+            ran["hint"] = json!(hint);
+        }
+        ran
+    }
+
+    /// Returns once `seen` holds.
+    async fn until(&self, seen: impl Fn(&State) -> bool) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
-                let state = self.state();
-                if state.done.is_some() || !state.alive {
-                    return state.done;
-                }
+            if seen(&self.state()) {
+                return;
             }
             changed.await;
         }
+    }
+
+    /// The run's exit code, or `None` when the shell ended first.
+    async fn until_done(&self) -> Option<i64> {
+        self.until(|state| state.done.is_some() || !state.alive).await;
+        self.state().done
     }
 }
 
@@ -830,6 +905,8 @@ fn read(session: Arc<Session>, mut pipe: Box<dyn Read + Send>) {
             }
         }
     }
+    session.state().read_all = true;
+    session.changed.notify_waiters();
 }
 
 /// The shell's whole tree ends when its watch is dropped unfinished (the runtime shutting
@@ -928,6 +1005,51 @@ mod tests {
             assert!(!line.contains("Write-Output") && !line.contains("Invoke-Expression"), "{line}");
         }
         assert_eq!(sh_quote("plain-word_1.txt"), "plain-word_1.txt");
+    }
+
+    /// Every command both ways: typed into a PowerShell, and started without one.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_simple_command_answers_the_same_with_and_without_a_shell() {
+        let dir = std::env::temp_dir().join(format!("ducky-both-ways-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Prints each argument's characters as numbers (the console's code page can't change
+        // those) and ends with the first one's number.
+        std::fs::write(dir.join("say.ps1"), "foreach ($a in $args) { '[' + (($a.ToCharArray() | ForEach-Object { [int]$_ }) -join ',') + ']' }\r\nexit [int]$args[0]\r\n").unwrap();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let say = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NoLogo -NonInteractive -ExecutionPolicy Bypass -File say.ps1");
+        let arguments = [
+            "0", "3", "0 one", "0 one two three", "1 a-b_c", "0 'two words'", "0 \"two words\"", "0 'a  b   c'", "0 100", "0 '100%'",
+            "0 '%PATH%'", "0 'a&b'", "0 'a|b'", "0 'a;b'", "0 'a>b'", "0 '$env:PATH'", "0 '(1+1)'", "0 'a,b'", "0 'a^b'", "0 '!x!'",
+            "0 größe", "0 'größe ü'", "0 'żółć'", "0 sub/dir", r"0 sub\dir", r"0 'C:\Program Files\x'", "0 name=value", "0 '{a}'", "0 '@x'", "7 'last one'",
+        ];
+        assert_eq!(arguments.len(), 30);
+        let cwd = dir.to_string_lossy().into_owned();
+        let shell = super::super::shells::resolve_shell("powershell", true).unwrap();
+        let typed = Session::spawn(&shell, "powershell", &cwd, "both", true, false, &[]).unwrap();
+        for argument in arguments {
+            let command = format!("{say} {argument}");
+            let argv = super::super::simple::program(&command, &dir, std::ffi::OsStr::new("")).unwrap_or_else(|| panic!("{argument} needs no shell"));
+            let own = Session::spawn_own(&argv, &cwd, "both", "", &[]).unwrap();
+            let (with, without) = (typed.run_command(&command, false, 60.0).await, own.run_command(&command, false, 60.0).await);
+            assert_eq!((&with["exit_code"], &with["output_tail"]), (&without["exit_code"], &without["output_tail"]), "{argument}: {with} {without}");
+            assert_eq!(without["exit_code"].as_i64(), argument.split(' ').next().and_then(|code| code.parse().ok()), "{without}");
+        }
+        typed.kill();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_command_without_a_shell_is_stopped_at_its_time() {
+        let argv: Vec<String> = if cfg!(windows) { vec!["powershell".into(), "-NoProfile".into(), "-Command".into(), "Start-Sleep 60".into()] } else { vec!["sleep".into(), "60".into()] };
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let session = Session::spawn_own(&argv, &cwd, "own", "", &[]).unwrap();
+        assert_eq!(session.shown, NO_SHELL);
+        let ran = session.run_command("sleep 60", false, 1.0).await;
+        assert_eq!(ran["error"], "command timed out", "{ran}");
+        assert!(!session.is_busy());
+        assert_eq!(session.stop_left_running(), "the command");
+        tokio::time::timeout(Duration::from_secs(20), session.until(|state| !state.alive)).await.expect("it ends whole");
     }
 
     #[test]

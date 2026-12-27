@@ -403,12 +403,22 @@ pub fn start_again(stopped: &[Value], may: &dyn Fn(&str, &str) -> Result<(), Str
     json!({"started_again": again, "still_stopped": left, "note": note})
 }
 
-/// A program whose stdin and stdout are Podman's API in the machine, over the connection every
-/// other call here takes. For when the machine's Windows pipe is not there: a helper beside the
-/// machine (win-sshproxy) serves it, and it can be gone while the machine runs.
+/// Podman beside its own socket, in the machine: the user's, else the one it names itself.
+const DIAL: &str = r#"s=/run/user/$(id -u)/podman/podman.sock; [ -S "$s" ] || s=$(podman info --format '{{.Host.RemoteSocket.Path}}'); exec podman --url "unix://${s#unix://}" system dial-stdio"#;
+
+/// `dial-stdio` runs in the machine: this PC's client (6.2.1) opens that one connection without
+/// the machine's key, so it never gets in.
+fn dial_args(name: &str) -> Vec<String> {
+    vec!["machine".into(), "ssh".into(), name.into(), "sh".into(), "-c".into(), wsl::quote(DIAL)]
+}
+
+/// A program whose stdin and stdout are Podman's API in the machine. For when the machine's
+/// Windows pipe is not there (a helper beside the machine, win-sshproxy, serves it, and it can be
+/// gone while the machine runs), and for the engine's door: a pipe can't pass on an end of input.
+// ponytail: one ssh login per connection; keep one open and share it if tools feel slow.
 pub async fn api_stdio() -> Result<tokio::process::Child, String> {
     let podman = existing().await.ok_or("Ducky's Podman machine is not set up yet.")?;
-    let args = ["system", "dial-stdio"].map(String::from);
+    let args = dial_args(&podman.name);
     let mut command = tokio::process::Command::new(&podman.exe);
     super::engine::no_window(command.as_std_mut());
     command.args(&args).envs(call_env(&podman.env, &podman.name, &args)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
@@ -511,10 +521,42 @@ pub async fn up_after_init(
     again.await.map_err(|second| format!("{second} (its first start: {error})"))
 }
 
-/// Whether a `podman machine inspect` answer says the machine runs; an unread answer says not.
-fn inspected_running(said: &Result<String, String>) -> bool {
-    let Ok(text) = said else { return false };
-    serde_json::from_str::<Value>(text.trim()).ok().and_then(|list| list[0]["State"].as_str().map(|state| state.eq_ignore_ascii_case("running"))).unwrap_or(false)
+/// What a `podman machine inspect` answer says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inspected {
+    Running,
+    /// Made, and not running.
+    Made,
+    Missing,
+    /// No answer, a late or a cut-off one: never a reason to make the machine, which would stop
+    /// the one that is there.
+    Unread,
+}
+
+/// `was_made`: Ducky's marker says the machine was set up once, so only Podman's clear word
+/// that it does not exist counts as missing.
+fn inspected(said: &Result<String, String>, was_made: bool) -> Inspected {
+    match said {
+        Ok(text) => match serde_json::from_str::<Value>(text.trim()) {
+            Ok(list) if list[0]["State"].as_str().is_some_and(|state| state.eq_ignore_ascii_case("running")) => Inspected::Running,
+            Ok(list) if list[0].is_object() => Inspected::Made,
+            _ => Inspected::Unread,
+        },
+        Err(error) if error.contains("does not exist") => Inspected::Missing,
+        Err(error) if was_made || error.contains("took longer than") => Inspected::Unread,
+        Err(_) => Inspected::Missing,
+    }
+}
+
+/// [`inspected`] now; an unread answer is asked again twice, a few seconds later.
+async fn inspect(podman: &Podman) -> Inspected {
+    for _ in 0..2 {
+        match inspected(&podman.run(&podman.machine("inspect"), 60).await, machine_exists()) {
+            Inspected::Unread => tokio::time::sleep(Duration::from_secs(3)).await,
+            read => return read,
+        }
+    }
+    inspected(&podman.run(&podman.machine("inspect"), 60).await, machine_exists())
 }
 
 /// The environment of one podman call: container commands name Ducky's machine
@@ -786,8 +828,13 @@ pub const BRIDGE_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky-brid
 /// [`lan_script`]'s rules. Rootless Podman's own default (pasta) gives it a namespace of its
 /// own, with no rule in it: it reached the home network (tried live, Podman 6.2.1). Not for a
 /// build's RUN steps: only `podman build --isolation oci` inside the machine puts them there.
+///
+/// A container's log goes into a file of its own. Podman's default is the machine's journal, which
+/// all containers share: past 10,000 lines in 30 s it drops lines, of the quiet containers too (seen
+/// live: 3 of 30 lines kept beside a container that wrote 200 MB, and 27 MB of those). At 100 MB,
+/// `stack_check`'s own limit, a file starts over. A container made before keeps the journal.
 pub fn bridge_default_script() -> String {
-    dropin_script(BRIDGE_DROPIN, "[containers]\nnetns=\"bridge\"\n")
+    dropin_script(BRIDGE_DROPIN, "[containers]\nnetns=\"bridge\"\nlog_driver=\"k8s-file\"\nlog_size_max=104857600\n")
 }
 
 /// User script: stop the engine so it reads the drop-in; [`engine_up`] starts it again.
@@ -1081,9 +1128,12 @@ pub async fn ensure_ready() -> Value {
     let at = data.clone();
     let name = tokio::task::spawn_blocking(move || machine_name(&at)).await.unwrap_or_default();
     let podman = Podman { exe: bin.join("podman.exe"), env: machine_env(&data, &bin), name };
-    let inspected = podman.run(&podman.machine("inspect"), 60).await;
-    let made = inspected.is_ok();
-    if inspected_running(&inspected) {
+    let seen = inspect(&podman).await;
+    if seen == Inspected::Unread {
+        return json!({"ok": false, "runtime": "podman", "error": super::engine::NOT_ANSWERING});
+    }
+    let made = seen != Inspected::Missing;
+    if seen == Inspected::Running {
         // It runs already, with whatever a step below may take down.
         note_running(&podman).await;
     }
@@ -1202,7 +1252,7 @@ pub async fn wsl_ceiling() -> wsl::Ceiling {
 pub async fn update_wsl(click: &wsl::LocalClick) -> Value {
     let podman = existing().await;
     let ran = match &podman {
-        Some(podman) => inspected_running(&podman.run(&podman.machine("inspect"), 60).await),
+        Some(podman) => inspect(podman).await == Inspected::Running,
         None => false,
     };
     let answer = wsl::update_wsl(click).await;
@@ -1500,6 +1550,7 @@ mod tests {
     async fn the_default_network_passes_the_chain() {
         let script = bridge_default_script();
         assert!(script.contains(BRIDGE_DROPIN) && script.contains("[containers]\nnetns=\"bridge\"\n"), "{script}");
+        assert!(script.contains("\nlog_driver=\"k8s-file\"\nlog_size_max=104857600\n"), "a log of its own, never the shared journal: {script}");
         assert_ne!(BRIDGE_DROPIN, NO_FIREWALL_DROPIN);
         assert_ne!(BRIDGE_DROPIN, NO_PIDS_DROPIN, "each setting has its own file: one never drops another");
         let says = |dropin: &'static str| -> Says { Box::new(move |_, script: &str| Ok(if script.contains(BRIDGE_DROPIN) { dropin.into() } else { all_ranges() })) };
@@ -2025,6 +2076,14 @@ mod tests {
     }
 
     #[test]
+    fn the_api_is_dialled_inside_the_machine() {
+        let args = dial_args("uefn-ducky-1a2b3c4d");
+        assert_eq!(args[..5], ["machine", "ssh", "uefn-ducky-1a2b3c4d", "sh", "-c"]);
+        assert!(args[5].starts_with('\'') && args[5].ends_with('\''), "one word for the machine's shell: {}", args[5]);
+        assert!(DIAL.contains("exec podman --url \"unix://") && DIAL.ends_with("system dial-stdio"));
+    }
+
+    #[test]
     fn machine_start_never_waits_for_an_answer() {
         assert_eq!(start_args("m"), ["machine", "start", "--update-connection=false", "m"]);
         let source = include_str!("windows.rs");
@@ -2112,8 +2171,27 @@ mod tests {
         let refused = after_update(json!({"ok": false, "error": "no"}), true, restart).await;
         assert!(refused.get("machine_restarted").is_none());
         assert_eq!(calls.get(), 1, "a failed update leaves the machine as it was");
-        assert!(inspected_running(&Ok(r#"[{"Name":"m","State":"running"}]"#.into())));
-        assert!(!inspected_running(&Ok(r#"[{"State":"stopped"}]"#.into())) && !inspected_running(&Err("gone".into())));
+    }
+
+    #[test]
+    fn an_unread_inspect_never_makes_the_machine_again() {
+        let ok = |text: &str, made: bool| inspected(&Ok(text.into()), made);
+        let err = |text: &str, made: bool| inspected(&Err(text.into()), made);
+        assert_eq!(ok(r#"[{"Name":"m","State":"running"}]"#, true), Inspected::Running);
+        assert_eq!(ok(r#"[{"State":"stopped"}]"#, true), Inspected::Made);
+        for cut in ["", "[]", r#"[{"Name":"m","Sta"#] {
+            assert_eq!((ok(cut, true), ok(cut, false)), (Inspected::Unread, Inspected::Unread), "{cut}");
+        }
+        for made in [true, false] {
+            assert_eq!(err("podman machine inspect took longer than 60 s", made), Inspected::Unread);
+            assert_eq!(err("podman machine inspect: Error: m: VM does not exist", made), Inspected::Missing, "really gone");
+        }
+        assert_eq!((err("out of memory", true), err("no config yet", false)), (Inspected::Unread, Inspected::Missing));
+        // Set-up ends there: before a start, and before `machine init`.
+        let source = include_str!("windows.rs");
+        let ready = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        let unread = ready.find("seen == Inspected::Unread").unwrap();
+        assert!(unread < ready.find("podman.start()").unwrap() && unread < ready.find("&init_args(").unwrap());
     }
 
     #[tokio::test]

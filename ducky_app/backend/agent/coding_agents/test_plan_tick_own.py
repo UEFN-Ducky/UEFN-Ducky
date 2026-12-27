@@ -20,9 +20,13 @@ def test_a_member_gets_a_nudge_only_for_its_own_step(monkeypatch) -> None:
     assert "CHECK OFF NOW: 2.2 `h2`" in out["tick_now"] and "c1" not in out["tick_now"]
 
 
-def test_the_lead_gets_the_first_open_step() -> None:
+def test_the_lead_gets_its_own_step_never_a_members() -> None:
     out = plan_ticks.attach_next_tick({"ok": True}, PLAN, caller="lead")
-    assert out["next_tick"]["id"] == "c1"
+    assert "next_tick" not in out and plan_ticks.format_plan_tick_nudge(PLAN) == ""
+    own = {**PLAN, "nodes": [*PLAN["nodes"], {"id": "z", "content": "Lead", "children": [{"id": "z1", "content": "Join"}]}]}
+    out = plan_ticks.attach_next_tick({"ok": True}, own, caller="lead")
+    assert (out["next_tick"]["id"], out["next_tick"]["n"]) == ("z1", "3.1")
+    assert "CHECK OFF NOW: 3.1 `z1`" in plan_ticks.format_plan_tick_nudge(own)
 
 
 def test_a_caller_with_no_steps_gets_no_nudge(monkeypatch) -> None:
