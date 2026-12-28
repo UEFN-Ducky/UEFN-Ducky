@@ -12,6 +12,13 @@ use serde_json::{json, Map, Value};
 
 use super::{fetch, paths};
 
+pub mod languages;
+mod pins;
+pub mod shelf;
+pub mod versions;
+
+pub use shelf::tab;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
     Windows,
@@ -314,6 +321,8 @@ pub fn rust_toolchain(arch: Arch) -> &'static str {
 pub fn this_arch() -> Arch {
     Target::current().map_or(Arch::X64, |target| target.arch)
 }
+/// The version Rust is listed under: rustup's one channel here.
+pub const RUST_VERSION: &str = "stable";
 /// rustup's proxies: one exe that acts as whichever tool its file name says.
 const RUST_PROXIES: [&str; 3] = ["cargo.exe", "rustc.exe", "rustup.exe"];
 
@@ -515,8 +524,8 @@ pub fn active(spec: &Manifest, named: &[&Manifest], base: &Path) -> Option<PathB
         .map(|entry| entry.path())
         .filter(|folder| ready(folder, spec.check))
         .collect();
-    // ponytail: name order, so node-9 beats node-24; compare parsed versions if two old builds ever coexist
-    older.sort();
+    let name = |folder: &PathBuf| folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    older.sort_by(|a, b| versions::compare(&name(a), &name(b)).then_with(|| a.cmp(b)));
     older.pop()
 }
 
@@ -557,9 +566,14 @@ pub fn select(name: &str) -> Result<Selection<'static>, String> {
 }
 
 /// The newest uv-installed Python, or "". Call from `spawn_blocking`.
-#[allow(clippy::disallowed_methods)]
 pub fn python_exe() -> String {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(paths::tools_root().join("uv-python"))
+    python_in(&paths::tools_root().join("uv-python")).map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The newest Python uv installed into `folder`. Call from `spawn_blocking`.
+#[allow(clippy::disallowed_methods)]
+pub fn python_in(folder: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
@@ -567,8 +581,10 @@ pub fn python_exe() -> String {
         .map(|entry| entry.path().join("python.exe"))
         .filter(|exe| exe.is_file())
         .collect();
-    found.sort();
-    found.pop().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_default()
+    // By number: cpython-3.12.9 is older than cpython-3.12.12.
+    let name = |exe: &PathBuf| exe.parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    found.sort_by(|a, b| versions::compare(&name(a), &name(b)).then_with(|| a.cmp(b)));
+    found.pop()
 }
 
 /// Runtimes ready now on this PC: name to active folder. Call from `spawn_blocking`.
@@ -583,6 +599,9 @@ pub fn installed() -> Map<String, Value> {
                 out.insert(spec.name.into(), json!(folder.to_string_lossy()));
             }
         }
+    }
+    if let Some(here) = here {
+        out.extend(languages::ready(&paths::tools_root(), here));
     }
     let python = python_exe();
     if !python.is_empty() {
@@ -771,36 +790,61 @@ pub fn unzip(archive: &Path, dest: &Path, strip: &str) -> Result<(), String> {
 /// parity tests compare them). `rust` is set up too; Python has none, so it is not named.
 const NOT_A_RUNTIME: &str = "runtime must be node, python, uv or git.";
 
-/// Make `runtime` (node, uv, python, git, rust or an adapter's engine) ready; does nothing when
-/// it already is.
+/// Make `runtime` (a language of [`languages::LANGUAGES`], uv, git, rust or an adapter's engine)
+/// ready; does nothing when it already is.
 pub async fn setup(runtime: &str) -> Value {
+    setup_in(None, runtime).await
+}
+
+/// [`setup`] for one sandbox: the version its project asks for (or `runtime` names, as in
+/// `go@1.26`), which that sandbox then uses.
+pub async fn setup_in(sandbox: Option<&Path>, runtime: &str) -> Value {
+    // Boxed as `dyn … + Send`: a clear of a sandbox reaches the download through its cluster,
+    // and the compiler gave up on proving the whole chain `Send` (E0275, on Linux).
+    let ready: std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + '_>> = Box::pin(setup_one(sandbox, runtime));
+    let out = ready.await;
+    if out["ok"] == true && out["already"] != true {
+        shelf::prune().await;
+    }
+    out
+}
+
+async fn setup_one(sandbox: Option<&Path>, runtime: &str) -> Value {
+    if let Some((language, version)) = languages::named(runtime) {
+        return languages::setup(sandbox.map(Path::to_path_buf), language, version).await;
+    }
     let name = runtime.trim().to_lowercase();
     if name == "rust" {
         return setup_rust().await;
-    }
-    if name == "python" {
-        let uv = setup_pinned("uv").await;
-        if uv["ok"] != true {
-            return uv;
-        }
-        let found = tokio::task::spawn_blocking(python_exe).await.unwrap_or_default();
-        if !found.is_empty() {
-            return json!({"ok": true, "runtime": "python", "path": found, "already": true});
-        }
-        let uv_exe = Path::new(uv["path"].as_str().unwrap_or_default()).join("uv.exe");
-        let mut command = tokio::process::Command::new(uv_exe);
-        command.args(["python", "install", PYTHON_VERSION]).env("UV_PYTHON_INSTALL_DIR", paths::tools_root().join("uv-python"));
-        let ran = run_quiet(command, 900, "uv python install").await;
-        let found = tokio::task::spawn_blocking(python_exe).await.unwrap_or_default();
-        if ran.is_err() || found.is_empty() {
-            return json!({"ok": false, "error": ran.err().unwrap_or_else(|| "uv python install failed".into())});
-        }
-        return json!({"ok": true, "runtime": "python", "path": found, "version": PYTHON_VERSION});
     }
     if group_of(&name).is_none() {
         return json!({"ok": false, "error": NOT_A_RUNTIME});
     }
     setup_pinned(&name).await
+}
+
+/// A Python of [`languages::PYTHONS`], through the pinned uv.
+async fn setup_python(version: &str) -> Value {
+    let uv = setup_pinned("uv").await;
+    if uv["ok"] != true {
+        return uv;
+    }
+    let home = languages::python_home(&paths::tools_root(), version);
+    let find = || {
+        let home = home.clone();
+        async move { tokio::task::spawn_blocking(move || python_in(&home)).await.ok().flatten().map(|exe| exe.to_string_lossy().into_owned()) }
+    };
+    if let Some(found) = find().await {
+        return json!({"ok": true, "runtime": "python", "path": found, "version": version, "already": true});
+    }
+    let uv_exe = Path::new(uv["path"].as_str().unwrap_or_default()).join("uv.exe");
+    let mut command = tokio::process::Command::new(uv_exe);
+    command.args(["python", "install", version]).env("UV_PYTHON_INSTALL_DIR", &home);
+    let ran = run_quiet(command, 900, "uv python install").await;
+    match (ran, find().await) {
+        (Ok(()), Some(found)) => json!({"ok": true, "runtime": "python", "path": found, "version": version}),
+        (ran, _) => json!({"ok": false, "error": ran.err().unwrap_or_else(|| "uv python install failed".into())}),
+    }
 }
 
 /// Set up or update one manifest runtime: download, verify, unpack beside the active build,
@@ -819,6 +863,16 @@ pub async fn setup_pinned(name: &str) -> Value {
         Ok(Selection::Update { from, to }) => (to, Some(from)),
     };
     let base = group_of(name).map(|(base, _)| base).unwrap_or_else(paths::tools_root);
+    place(spec, base, from).await
+}
+
+/// The largest download: .NET 11's SDK is 338 MB.
+const MAX_DOWNLOAD: u64 = 500 * 1024 * 1024;
+
+/// Download, verify and unpack `spec` under `base`, beside the build at `from` it replaces.
+/// The caller holds [`LOCK`].
+async fn place(spec: &'static Manifest, base: PathBuf, from: Option<PathBuf>) -> Value {
+    let name = spec.name;
     // The tools folder is under the sandbox base on Windows: that base is made private first.
     let under = base.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || paths::private_base_first(&under)).await.map_err(|error| error.to_string()).and_then(|made| made) {
@@ -835,7 +889,7 @@ pub async fn setup_pinned(name: &str) -> Value {
     let (to, sha256) = (download.clone(), spec.sha256);
     let fetch_from = |url: String| {
         let to = to.clone();
-        async move { fetch::download(&url, &to, 300 * 1024 * 1024, sha256, 1800.0).await }
+        async move { fetch::download(&url, &to, MAX_DOWNLOAD, sha256, 1800.0).await }
     };
     let got = fetch_first(&sources_in(STORE_FIRST, spec), &download, spec.sha256, fetch_from).await;
     let (at, dest) = (download.clone(), folder.clone());
@@ -849,7 +903,8 @@ pub async fn setup_pinned(name: &str) -> Value {
     };
     #[allow(clippy::disallowed_methods)] // a blocking thread
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(download)).await;
-    // ponytail: the replaced build stays on disk (a running sandbox may still use it); prune when disk matters
+    // The replaced build stays (a running sandbox may still use it) until `shelf::prune` finds
+    // it unused for 30 days.
     match (unpacked, from) {
         (Ok(got), from) => json!({"ok": true, "runtime": name, "path": folder.to_string_lossy(), "version": spec.version, "sha256": got["sha256"], "replaced": from.map(|from| from.to_string_lossy().into_owned())}),
         (Err(error), Some(from)) => json!({"ok": false, "error": format!("Updating {name} failed: {error}"), "active": from.to_string_lossy()}),
@@ -927,9 +982,11 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_runtimes_are_refused() {
-        for name in ["ruby", "", "  "] {
+        for name in ["cobol", "", "  "] {
             assert_eq!(setup(name).await, json!({"ok": false, "error": "runtime must be node, python, uv or git."}), "{name:?}");
         }
+        // A language without a build names its image instead.
+        assert_eq!(setup("ruby").await["image"], "ruby:3");
         // Every runtime the sentence names is one this backend sets up.
         for name in ["node", "uv", "git"] {
             assert!(group_of(name).is_some(), "{name}");
@@ -1153,6 +1210,31 @@ mod tests {
             ];
             for (tool, version) in tools {
                 assert!(text.contains(tool) && text.contains(version), "{tool} {version}: bump the notices with the pin");
+            }
+            // Every other pin too, a language's (`pins.rs`) and an adapter's: its version stands in the
+            // entry that names it. An entry starts with `### ` in the one file and `- ` in the other.
+            let marks = if text.contains("\n### ") { "\n### " } else { "\n- " };
+            for spec in manifests().chain(pins::BUILDS) {
+                let title = match spec.name {
+                    "node" => "Node.js",
+                    "git" => "MinGit",
+                    "go" => "Go",
+                    "java" => "Temurin",
+                    "dotnet" => ".NET SDK",
+                    "bun" => "Bun",
+                    "deno" => "Deno",
+                    "php" => "PHP",
+                    "podman" => "Podman",
+                    "compose" => "Docker Compose",
+                    "helm" => "Helm",
+                    "lima" => "Lima",
+                    same => same,
+                };
+                let named = text.split(marks).any(|entry| entry.lines().next().is_some_and(|line| line.contains(title)) && entry.contains(spec.version));
+                assert!(named, "{title} {}: bump the notices with the pin", spec.version);
+            }
+            for version in languages::PYTHONS {
+                assert!(text.contains(&format!("CPython {version}")) || text.contains(&format!("or {version} when a project asks")), "CPython {version}");
             }
             assert!(text.contains(&format!("CPython {PYTHON_VERSION}")), "the Python version uv installs");
             assert!(!text.to_lowercase().contains("busybox"), "Ducky downloads no busybox");

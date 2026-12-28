@@ -89,6 +89,24 @@ it("a message sent into the running turn shows last at once and is never the edi
   expect(model(false).rows.some((r) => r.id === "waiting-q1")).toBe(false);
 });
 
+it("a message the running turn took in says it has no answer yet, until the first words of one", () => {
+  const messages: ChatMessage[] = [...gapped, { id: 4001, role: "assistant", text: "on it" }, { id: 4002, role: "user", text: "eta?", steered: true }];
+  const view = renderHook(
+    (p: { agentRunning: boolean; streamBuffer: string; streamThinking: string }) =>
+      useChatRowModel({ messages, activeRunId: null, ...p }),
+    { initialProps: { agentRunning: true, streamBuffer: "", streamThinking: "The user" } },
+  );
+  const eta = () => view.result.current.rows.find((r) => r.id === "4002");
+  const first = eta();
+  expect(first).toMatchObject({ unanswered: true });
+  view.rerender({ agentRunning: true, streamBuffer: "", streamThinking: "The user asks" });
+  expect(eta()).toBe(first); // the bubble is not drawn again on every piece of a thought
+  view.rerender({ agentRunning: true, streamBuffer: "About", streamThinking: "The user asks" });
+  expect(eta()).not.toHaveProperty("unanswered");
+  view.rerender({ agentRunning: false, streamBuffer: "", streamThinking: "" });
+  expect(eta()).not.toHaveProperty("unanswered");
+});
+
 it("loading the same gapped rows again keeps one row per id", () => {
   const once = chatRunReducer({ ...initialRunState }, { type: "loaded", rows: gapped });
   const twice = chatRunReducer(once, { type: "loaded", rows: gapped });

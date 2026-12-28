@@ -258,8 +258,8 @@ async fn read_chat(args: &Value, _who: &Value) -> Out {
 async fn create_chat(args: &Value, _who: &Value) -> Out {
     let api = app()?;
     let mut asked = fields([("folder_id", json!(arg_str(args, "folder_id"))), ("title", json!(arg_str(args, "title").trim()))]);
-    let (ducky, model, account) = (arg_str(args, "ducky").trim().to_string(), arg_str(args, "model").trim().to_string(), arg_str(args, "account").trim().to_string());
-    if ducky.is_empty() && model.is_empty() && account.is_empty() {
+    let [ducky, model, thinking, account] = ["ducky", "model", "thinking", "account"].map(|name| arg_str(args, name).trim().to_string());
+    if [&ducky, &model, &thinking, &account].iter().all(|asked| asked.is_empty()) {
         let chat = Value::Object(for_teams::create_conversation(&api, &asked).await?);
         return Ok(json!({"id": chat["id"], "title": chat["title"], "folder_id": chat["folder_id"]}));
     }
@@ -269,7 +269,7 @@ async fn create_chat(args: &Value, _who: &Value) -> Out {
     } else {
         Some(crate::agent::teams::tools::resolve_ducky_profile(&api, &ducky).await?.ok_or_else(|| format!("No ducky named {}. Call ducky_list_duckies to see available duckies.", crate::store::pyjson::repr(&json!(ducky))))?)
     };
-    asked.extend(crate::agent::teams::seats::chat_fields(&api, profile.as_ref(), &model).await?);
+    asked.extend(crate::agent::teams::seats::chat_fields(&api, profile.as_ref(), &model, &thinking).await?);
     let named = |key: &str| asked.get(key).map(text).unwrap_or_default();
     let backend = seat_accounts::provider(&named("coding_agent"), &named("provider"));
     let account = seat_accounts::choose(&backend, &account).await?;
@@ -278,6 +278,9 @@ async fn create_chat(args: &Value, _who: &Value) -> Out {
         "id": chat["id"], "title": chat["title"], "folder_id": chat["folder_id"],
         "ducky_name": chat.get("ducky_name").cloned().unwrap_or(json!("")), "coding_agent": chat["coding_agent"], "model": chat["model"],
     });
+    if let Some(level) = asked.get("thinking_effort") {
+        out["thinking"] = level.clone();
+    }
     if let Some((id, name)) = account {
         seat_accounts::assign(&api, &backend, &pystr(&chat["id"]), &id).await?;
         out["account"] = json!(name);

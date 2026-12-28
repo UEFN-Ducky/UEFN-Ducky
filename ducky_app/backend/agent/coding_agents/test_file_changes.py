@@ -530,6 +530,37 @@ def test_two_agents_in_one_folder_each_get_only_their_own_file(env, tmp_path):
     assert paths == {"Content/team_a.txt"}
 
 
+def test_turns_in_one_folder_hold_each_files_text_once(env, tmp_path):
+    # Dec 27 2026: 12 agents in a project of 36 MB outside git held 420 MB of the same text.
+    import gc
+
+    from backend.agent.coding_agents import file_changes
+
+    _, ledger, ctx = env
+    root = plain_project(tmp_path)
+    game, name = root / "Content" / "Verse" / "game.verse", "Content/Verse/game.verse"
+    a = TurnFileChanges(str(root), ctx, ledger)
+    b = TurnFileChanges(str(root), RunContext(run_id="turn-b", conv_id="chat-b", coding_agent="codex"), ledger)
+
+    def held(turn):
+        return turn.folders[root.resolve()].texts[name]
+
+    assert held(a) is held(b)
+    game.write_bytes(b"after\r\n")
+    edit = event("tool_done", args={"path": str(game)}, id="a-edit")
+    a.process(edit)
+    assert (held(a).text, held(b).text) == ("after\r\n", "before\r\n")  # B has not looked yet
+    look = event("tool_done", "command_execution", {"command": "noop"}, id="b-look")
+    b.process(look)
+    assert edit["tool"]["fileEdit"]["before"] == "before\r\n" and look["tool"]["fileEdits"] == []
+    assert held(a) is held(b)
+    path = str(root.resolve() / name)
+    assert path in file_changes._held
+    del a, b
+    gc.collect()
+    assert path not in file_changes._held
+
+
 def test_a_listed_folder_claims_nothing_and_a_shell_command_claims_what_it_wrote(env, tmp_path):
     _, ledger, ctx = env
     root = plain_project(tmp_path)

@@ -315,7 +315,7 @@ def _ask_app_to_start() -> bool:
     """
     import urllib.request
 
-    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+    from backend.uefn_plugins.plugin_host.events import UNREADABLE_ANSWER, local_secret_headers
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
@@ -327,7 +327,7 @@ def _ask_app_to_start() -> bool:
     try:
         with opener.open(req, timeout=10) as resp:
             body = json.loads(resp.read() or b"{}")
-    except (OSError, ValueError):
+    except (OSError, ValueError, *UNREADABLE_ANSWER):
         return False
     return isinstance(body, dict) and bool(body.get("ok"))
 

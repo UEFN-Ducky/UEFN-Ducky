@@ -48,7 +48,8 @@ fn live_warm_start_is_faster() {
     let taken = warm::taken();
     let (cold, hot) = (median(cold), median(hot));
     assert!(taken >= 10, "pages took {taken} of 10 warm controls");
-    assert!(cold >= hot + Duration::from_millis(250), "cold {cold:?}, warm {hot:?}");
+    // On a fast PC a cold start is short as a whole: there half the time counts.
+    assert!(cold >= hot + Duration::from_millis(250) || cold >= hot * 2, "cold {cold:?}, warm {hot:?}");
 }
 
 #[test]

@@ -128,6 +128,7 @@ def test_a_published_mcp_answers_only_its_token(setup) -> None:
     assert status == 200 and reply["ok"] is True
     state = json.loads((setup.data / "rust_mcp.json").read_text(encoding="utf-8"))
     assert state["url"] == setup.backend.origin + "/mcp" and state["token"]
+    assert 0 < state["frames"] < 65536  # the app's own channel, where a relay goes
     status, _, _ = _post(state["url"], INIT, {})
     assert status == 403
     agent = Agent(setup.backend, {"project_root": str(setup.project)}, token=state["token"])

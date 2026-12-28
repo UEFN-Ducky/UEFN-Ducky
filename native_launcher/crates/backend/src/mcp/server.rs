@@ -3,8 +3,10 @@
 //! behind the gates Python puts around it ([`super::gates`]); every other call passes
 //! through to the Python tool server ([`super::passthrough`]), which applies its own.
 //! Only the app's process has what the gates read (the chats, the question broker), so a
-//! stdio agent's process relays to the app's `/mcp` once the app has [`publish`]ed it,
-//! and passes everything through to Python while it has not.
+//! stdio agent's process relays to the app once the app has [`publish`]ed where it listens,
+//! and passes everything through to Python while it has not. The relay speaks the app's own
+//! channel ([`super::frames`]), not HTTP: an antivirus rewrites web traffic between programs
+//! on this PC.
 //!
 //! What makes a start fast: `initialize` and `tools/list` are answered from the tool
 //! server's last answers, and the list is asked again beside the agent's turn; a new
@@ -17,7 +19,7 @@
 //! arguments carry it today).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,8 +33,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::passthrough::{identity_from_env, Upstream};
-use super::{gates, limits};
+use super::passthrough::{identity_from_env, Gone, Upstream};
+use super::{frames, gates, limits};
 use crate::api::Api;
 
 /// The adapter's words for a call the tool server dropped (`_RESTARTED`, `_DOWN`).
@@ -40,6 +42,9 @@ pub const RESTARTED: &str = "Ducky's tool server restarted while this call was r
                              Check whether it took effect, then call it again if needed.";
 pub const DOWN: &str = "UEFN Ducky is not running or is restarting, so this did not run. Its tools come back by \
                         themselves once Ducky is up: try again in a minute.";
+/// A call whose answer came but can't be read. Not [`DOWN`]: restarting Ducky changes nothing.
+pub const DAMAGED: &str = "The answer to this call arrived damaged. An antivirus that scans local traffic (AVG, Avast) can cause this. \
+                           The call may have run: check before you call it again.";
 const SESSION_HEADER: &str = "mcp-session-id";
 /// A JSON object of identity fields (`IDENTITY_ENV`'s keys) for an HTTP agent.
 const IDENTITY_HEADER: &str = "x-ducky-identity";
@@ -48,7 +53,8 @@ const TOKEN_HEADER: &str = "x-ducky-mcp-token";
 /// On the connection a run's quick helpers have for themselves (the `anthropic` plugin's
 /// `quick_helper.MARK`): it only reads, and nothing meant for the chat's agent goes into its answers.
 const HELPER_HEADER: &str = "x-ducky-helper";
-/// Where the app says its `/mcp` is: `{"url", "token", "pid"}` in the data folder.
+/// Where the app says it listens: `{"url", "token", "pid", "frames"}` in the data folder.
+/// `url` is its `/mcp`, `frames` the port of its own channel (none in an older app's file).
 pub const PUBLISHED: &str = "rust_mcp.json";
 /// An HTTP session ends only on `DELETE /mcp`, which an agent that is killed or crashes never
 /// sends: its link to the tool server stayed open for the app's whole run (Dec 8 2026: 175
@@ -89,9 +95,58 @@ fn make_room(runs: &mut HashMap<String, (String, Value, Instant)>, max: usize) {
     }
 }
 
-/// `/mcp` is served and published in this process: a run can be given its HTTP address.
-pub fn serving() -> bool {
+/// `/mcp` is served and published in this process.
+fn serving() -> bool {
     !lock(&TOKEN).is_empty()
+}
+
+/// Something on this PC damages this app's web answers ([`web_answers`] saw it at the start).
+static WEB_DAMAGED: AtomicBool = AtomicBool::new(false);
+
+/// The address a run can be given to reach `/mcp/<run>` over HTTP itself; None while `/mcp` is
+/// not served, or when its answers arrive damaged: the run keeps the relay, whose own channel
+/// gets through.
+pub fn http_origin() -> Option<&'static str> {
+    crate::plugins::ORIGIN.get().map(String::as_str).filter(|_| serving() && !WEB_DAMAGED.load(Ordering::Relaxed))
+}
+
+/// How long the check at the start waits for one answer, and how often it asks.
+const CHECK_WAIT: Duration = Duration::from_secs(3);
+const CHECK_TRIES: usize = 5;
+
+/// Whether an answer of this app's own `/mcp` (at `url`) arrives as it was sent: false is
+/// damaged on the way. None says nothing either way: no answer in time (a slow PC is no
+/// damage), nobody there, or another answer than the one asked for.
+async fn web_answers(url: &str, token: &str, wait: Duration) -> Option<bool> {
+    let client = reqwest::Client::builder().no_proxy().timeout(wait).build().ok()?;
+    let unknown = |e: &reqwest::Error| e.is_timeout() || e.is_connect();
+    // A run block for nobody: the smallest answer with a length and a body.
+    let response = match client.post(format!("{url}/run")).header(TOKEN_HEADER, token).body("{}").send().await {
+        Ok(response) => response,
+        Err(e) => return (!unknown(&e)).then_some(false),
+    };
+    if response.status() != StatusCode::OK {
+        return None;
+    }
+    match response.bytes().await {
+        Ok(body) => Some(body == run_block(Value::Null).to_string()),
+        Err(e) => (!unknown(&e)).then_some(false),
+    }
+}
+
+/// Once per start, beside it: a damaged answer keeps every run of this app off HTTP.
+async fn check_web_answers(url: String, token: String) {
+    for _ in 0..CHECK_TRIES {
+        match web_answers(&url, &token, CHECK_WAIT).await {
+            Some(true) => return,
+            Some(false) => {
+                WEB_DAMAGED.store(true, Ordering::Relaxed);
+                eprintln!("local web answers arrive damaged (an antivirus that scans local traffic, like AVG or Avast?): agents use Ducky's own channel");
+                return;
+            }
+            None => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
 }
 
 /// The run ended: its URL answers 401 from now on.
@@ -134,16 +189,24 @@ const INSTRUCTIONS: &str = "UEFN Ducky — tools for UEFN (Unreal Editor for For
 /// registry (the built-in tools, the `uefn` plugin's, the plugin hosts') and whose calls run
 /// in the Rust table or on the plugin host's sidecar; only a tool neither has passes
 /// through to Python's tool server, while one runs.
-pub async fn start(origin: &str) -> std::io::Result<()> {
-    publish(origin).await
+pub async fn start(origin: &str, api: &Arc<Api>) -> std::io::Result<()> {
+    publish(origin, api).await?;
+    let token = lock(&TOKEN).clone();
+    tokio::spawn(check_web_answers(format!("{}/mcp", origin.trim_end_matches('/')), token));
+    Ok(())
 }
 
-/// The app serves `/mcp` at `origin` (`http://127.0.0.1:<port>`): stdio agents relay to it.
-/// From then on `/mcp` answers only a caller with the token written beside it.
-pub async fn publish(origin: &str) -> std::io::Result<()> {
+/// The app serves `/mcp` at `origin` (`http://127.0.0.1:<port>`) and its own channel on a port
+/// of its own: stdio agents relay to it. From then on both answer only a caller with the token
+/// written beside them.
+pub async fn publish(origin: &str, api: &Arc<Api>) -> std::io::Result<()> {
     let token = crate::api::uuid4();
     *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = token.clone();
-    let state = json!({"url": format!("{}/mcp", origin.trim_end_matches('/')), "token": token, "pid": std::process::id()});
+    let mut state = json!({"url": format!("{}/mcp", origin.trim_end_matches('/')), "token": token, "pid": std::process::id()});
+    match frames::listen(known, link_sessions(Arc::clone(api)), frames::MAX).await {
+        Ok((port, _held)) => state["frames"] = json!(port), // it listens as long as the app runs
+        Err(why) => eprintln!("agents' own channel is not open, they use HTTP: {why}"),
+    }
     let dir = crate::app_data_dir();
     tokio::fs::create_dir_all(&dir).await?;
     let temp = dir.join(format!("{PUBLISHED}.{}.tmp", std::process::id()));
@@ -161,10 +224,31 @@ pub fn unpublished_token() -> String {
     token.clone()
 }
 
-/// The caller sent the published token. Before [`publish`] there is none, and nobody is let in.
+/// `given` is the published token. Before [`publish`] there is none, and nobody is let in.
+fn known(given: &str) -> bool {
+    let token = lock(&TOKEN).clone();
+    !token.is_empty() && same(given, &token)
+}
+
+/// The caller sent the published token.
 fn allowed(headers: &HeaderMap) -> bool {
-    let token = TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    !token.is_empty() && headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).is_some_and(|given| same(given, &token))
+    headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).is_some_and(known)
+}
+
+/// A session on the app for each link of its own channel. It ends with the link, and so with
+/// the relay's process: unlike an HTTP session it needs no idle limit ([`LINK_IDLE`]).
+fn link_sessions(api: Arc<Api>) -> frames::Open {
+    Arc::new(move |identity, notify| {
+        let api = Arc::clone(&api);
+        Box::pin(async move {
+            let session = Session::open(identity, Some(notify), Some(api)).await.ok()?;
+            let handle: frames::Handle = Arc::new(move |msg| {
+                let session = Arc::clone(&session);
+                Box::pin(async move { session.handle(msg).await })
+            });
+            Some(handle)
+        })
+    })
 }
 
 /// What a caller that isn't [`allowed`] hears: 503 while `/mcp` is not published yet (try
@@ -409,7 +493,7 @@ impl Session {
         let Some(upstream) = self.link().await else { return refusal(DOWN) };
         let inner = limits::inner_name(name, &arguments).to_string();
         let work = upstream.request(id, "tools/call", params);
-        let frame = match limits::call_limit(name, &inner, false) {
+        let frame = match limits::call_limit_of(name, &inner, &arguments) {
             Some(limit) => match tokio::time::timeout(Duration::from_secs_f64(limit + limits::BACKSTOP_S), work).await {
                 Ok(frame) => frame,
                 Err(_) => {
@@ -445,9 +529,9 @@ impl Session {
         }
         let started = Instant::now();
         let inner = limits::inner_name(name, arguments).to_string();
-        let limit = limits::call_limit(name, &inner, false);
+        let limit = limits::call_limit_of(name, &inner, arguments);
         let watched = crate::bridge::stuck_watch::watched(api, name, arguments, &self.identity, limit, work);
-        let (result, timed_out, counted) = match gates::counting_inner(watched).await {
+        let (mut result, timed_out, counted) = match gates::counting_inner(watched).await {
             (Some(result), counted) => (result, false, counted),
             (None, counted) => (refusal(&super::stall::timed_out_message(&inner, limit.unwrap_or_default()).await), true, counted),
         };
@@ -455,6 +539,7 @@ impl Session {
         if !counted {
             gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
         }
+        gates::remind(&self.identity, started, &mut result);
         Some(gates::with_steer(api, &self.identity, result).await)
     }
 
@@ -469,8 +554,9 @@ impl Session {
             return Some(refusal(&why));
         }
         let started = Instant::now();
-        let result = super::dispatch::plugin_call(name.to_string(), arguments.clone(), self.identity.clone()).await;
+        let mut result = super::dispatch::plugin_call(name.to_string(), arguments.clone(), self.identity.clone()).await;
         gates::after(api, name, arguments, &self.identity, &result, started, false).await;
+        gates::remind(&self.identity, started, &mut result);
         Some(gates::with_steer(api, &self.identity, result).await)
     }
 }
@@ -514,14 +600,24 @@ async fn runs_through_call_tool(name: String) -> bool {
     kept.iter().any(|command| command["name"] == name.as_str()) && super::dispatch::is_listener_tool(&name).await
 }
 
-/// The app's published `/mcp` (url, token) in `dir`, when its process is alive.
-async fn published(dir: &std::path::Path) -> Option<(String, String)> {
+/// Where a running app listens ([`PUBLISHED`]).
+#[derive(Clone)]
+struct App {
+    url: String,
+    token: String,
+    /// Its own channel's port; an older app has none.
+    frames: Option<u16>,
+}
+
+/// The app published in `dir`, when its process is alive.
+async fn published(dir: &std::path::Path) -> Option<App> {
     let raw = tokio::fs::read_to_string(dir.join(PUBLISHED)).await.ok()?;
     let state: Value = serde_json::from_str(&raw).ok()?;
     let pid = state["pid"].as_i64()?;
     let alive = tokio::task::spawn_blocking(move || crate::proc::table().contains_key(&pid)).await.unwrap_or(false);
     let (url, token) = (state["url"].as_str()?.to_string(), state["token"].as_str()?.to_string());
-    alive.then_some((url, token))
+    let frames = state["frames"].as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0);
+    alive.then_some(App { url, token, frames })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -534,21 +630,25 @@ fn down(msg: &Value) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": DOWN}}))
 }
 
-/// The app's `/mcp` went away (closed port, new token, ended session): look it up again.
+/// The app went away (closed port, new token, ended session): look it up again.
 struct Lost;
 
-/// One stdio agent's way to Ducky, chosen again for each message: the app's `/mcp` while it
-/// is published, else the Python tool server. An app that restarted is found again and
-/// joined with the agent's own `initialize`, so the agent never needs restarting.
-/// ponytail: no server notifications reach a relayed agent (progress, list_changed); a
-/// relay that needs them holds an SSE stream open on `GET /mcp`.
+/// One stdio agent's way to Ducky, chosen again for each message: the app while it is
+/// published (its own channel, or an older app's `/mcp`), else the Python tool server. An app
+/// that restarted is found again and joined with the agent's own `initialize`, so the agent
+/// never needs restarting. The app's notifications reach the agent over its own channel only.
+/// An older app whose web answers arrive damaged is passed over from then on.
 struct Stdio {
     data_dir: std::path::PathBuf,
     client: reqwest::Client,
     /// The identity header: ASCII, so a path or ducky name outside it goes as JSON's `\uXXXX`.
     identity: String,
     notify: mpsc::UnboundedSender<Value>,
-    app: Mutex<Option<(String, String)>>,
+    app: Mutex<Option<App>>,
+    /// The token of an app whose HTTP answers can't be read.
+    unreadable: Mutex<String>,
+    /// The link on the app's own channel.
+    link: tokio::sync::Mutex<Option<Arc<Upstream>>>,
     sid: Mutex<String>,
     init: Mutex<Option<Value>>,
     direct: tokio::sync::Mutex<Option<Arc<Session>>>,
@@ -562,7 +662,7 @@ impl Stdio {
             .map(|unit| if unit < 0x80 { char::from(unit as u8).to_string() } else { format!("\\u{unit:04x}") })
             .collect();
         let client = reqwest::Client::builder().no_proxy().build().map_err(std::io::Error::other)?;
-        Ok(Stdio { data_dir, client, identity, notify, app: Mutex::default(), sid: Mutex::default(), init: Mutex::default(), direct: Default::default() })
+        Ok(Stdio { data_dir, client, identity, notify, app: Mutex::default(), unreadable: Mutex::default(), link: Default::default(), sid: Mutex::default(), init: Mutex::default(), direct: Default::default() })
     }
 
     async fn answer(&self, msg: Value) -> Option<Value> {
@@ -570,8 +670,12 @@ impl Stdio {
             *lock(&self.init) = Some(msg.clone());
         }
         for _ in 0..2 {
-            let Some((url, token)) = self.app().await else { break };
-            match self.post(&url, &token, &msg).await {
+            let Some(app) = self.app().await else { break };
+            let sent = match app.frames {
+                Some(port) => self.framed(port, &app.token, &msg).await,
+                None => self.post(&app.url, &app.token, &msg).await,
+            };
+            match sent {
                 Ok(answer) => return answer,
                 Err(Lost) => {
                     *lock(&self.app) = None;
@@ -582,17 +686,76 @@ impl Stdio {
         self.direct(msg).await
     }
 
-    async fn app(&self) -> Option<(String, String)> {
+    async fn app(&self) -> Option<App> {
         let kept = lock(&self.app).clone();
         if kept.is_some() {
             return kept;
         }
-        let found = published(&self.data_dir).await?;
+        let found = published(&self.data_dir).await.filter(|app| app.frames.is_some() || *lock(&self.unreadable) != app.token)?;
         *lock(&self.app) = Some(found.clone());
         Some(found)
     }
 
-    /// `msg` on the app, joining it first with the agent's `initialize` when this is a new app.
+    /// `msg` over the app's own channel.
+    async fn framed(&self, port: u16, token: &str, msg: &Value) -> Result<Option<Value>, Lost> {
+        let method = msg["method"].as_str().unwrap_or_default();
+        let Some(id) = msg.get("id").filter(|id| !id.is_null()) else {
+            // The one notification a session acts on.
+            if method == "notifications/cancelled" {
+                let link = self.link.lock().await.clone();
+                if let Some(link) = link {
+                    link.cancel(&msg["params"]["requestId"]).await;
+                }
+            }
+            return Ok(None);
+        };
+        let link = self.join(port, token, method).await.ok_or(Lost)?;
+        match link.request(id, method, &msg["params"]).await {
+            Ok(mut answer) => {
+                if let Some(answer) = answer.as_object_mut() {
+                    answer.remove("op");
+                }
+                Ok(Some(answer))
+            }
+            Err(Gone::Cut) => Self::cut_off(msg, RESTARTED),
+            Err(Gone::Unsent) => Err(Lost),
+        }
+    }
+
+    /// The live link to the app on `port`; a new one is joined with the agent's `initialize`
+    /// first, unless that is the message (`method`) it is for.
+    async fn join(&self, port: u16, token: &str, method: &str) -> Option<Arc<Upstream>> {
+        let mut kept = self.link.lock().await;
+        if let Some(link) = kept.as_ref().filter(|link| !link.is_closed() && link.token == token) {
+            return Some(Arc::clone(link));
+        }
+        let hello = json!({"op": "hello", "token": token, "identity": identity_from_env()});
+        let link = Upstream::join("127.0.0.1", port, hello, frames::MAX).await.ok()?;
+        let (mut notes, notify) = (link.notes.subscribe(), self.notify.clone());
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match notes.recv().await {
+                    Ok(mut note) => {
+                        if let Some(note) = note.as_object_mut() {
+                            note.remove("op");
+                        }
+                        let _ = notify.send(note);
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        });
+        let init = lock(&self.init).clone().filter(|_| method != "initialize");
+        if let Some(init) = init {
+            link.request(&json!("ducky-relay-join"), "initialize", &init["params"]).await.ok()?;
+        }
+        *kept = Some(Arc::clone(&link));
+        Some(link)
+    }
+
+    /// `msg` on an older app's `/mcp`, joining it first with the agent's `initialize` when this is a new app.
     async fn post(&self, url: &str, token: &str, msg: &Value) -> Result<Option<Value>, Lost> {
         let init = lock(&self.init).clone().filter(|_| lock(&self.sid).is_empty() && msg["method"] != "initialize");
         if let Some(init) = init {
@@ -616,11 +779,11 @@ impl Stdio {
         }
         let response = match request.send().await {
             Ok(response) => response,
-            // Only a call that never got there runs again: one cut off may have run.
             Err(e) if e.is_connect() => return Err(Lost),
-            Err(_) => return Ok(down(msg)),
+            Err(_) => return Self::cut_off(msg, RESTARTED),
         };
-        if matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+        // Refused before it ran: a wrong token, an ended session, an app that is still starting.
+        if matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE) {
             return Err(Lost);
         }
         if let Some(new) = response.headers().get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
@@ -629,7 +792,23 @@ impl Stdio {
         if response.status() == StatusCode::ACCEPTED {
             return Ok(None);
         }
-        Ok(response.bytes().await.ok().and_then(|body| serde_json::from_slice::<Value>(&body).ok()).or_else(|| down(msg)))
+        if let Some(answer) = response.bytes().await.ok().and_then(|body| serde_json::from_slice::<Value>(&body).ok()) {
+            return Ok(Some(answer));
+        }
+        *lock(&self.unreadable) = token.to_string();
+        *lock(&self.app) = None;
+        lock(&self.sid).clear();
+        Self::cut_off(msg, DAMAGED)
+    }
+
+    /// `msg` was sent and has no answer this side can read. Only a tool call matters then: it
+    /// may have run, so it is never sent again and its agent hears `why`. The rest is asked again.
+    fn cut_off(msg: &Value, why: &str) -> Result<Option<Value>, Lost> {
+        match msg.get("id").filter(|id| !id.is_null()) {
+            None => Ok(None),
+            Some(id) if msg["method"] == "tools/call" => Ok(Some(json!({"jsonrpc": "2.0", "id": id, "result": refusal(why)}))),
+            Some(_) => Err(Lost),
+        }
     }
 
     /// No app: straight to the Python tool server, joined once it runs.
@@ -649,7 +828,10 @@ impl Stdio {
 
     async fn close(&self) {
         let (app, sid) = (lock(&self.app).clone(), lock(&self.sid).clone());
-        if let (Some((url, token)), false) = (app, sid.is_empty()) {
+        if let Some(link) = self.link.lock().await.take() {
+            link.bye().await;
+        }
+        if let (Some(App { url, token, .. }), false) = (app, sid.is_empty()) {
             let _ = self.client.delete(&url).header(TOKEN_HEADER, &token).header(SESSION_HEADER, &sid).send().await;
         }
         if let Some(session) = self.direct.lock().await.take() {
@@ -718,9 +900,12 @@ async fn post_run_block(headers: HeaderMap, body: Bytes) -> Response {
         return refused().into_response();
     }
     let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let origin = crate::plugins::ORIGIN.get().map(String::as_str);
-    let block = asked["uefn"].as_object().and_then(|uefn| crate::agent::cli::mcp::http_block(uefn, origin));
-    Json(json!({"block": block})).into_response()
+    let block = asked["uefn"].as_object().and_then(|uefn| crate::agent::cli::mcp::http_block(uefn, http_origin()));
+    Json(run_block(json!(block))).into_response()
+}
+
+fn run_block(block: Value) -> Value {
+    json!({"block": block})
 }
 
 /// A run's caller: from this PC, with the run's token; else the status that refuses it.
@@ -1150,6 +1335,189 @@ mod tests {
         let answer = stdio.answer(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).await.unwrap();
         assert_eq!(answer["result"], json!({}), "{answer}");
         assert!(!lock(&stdio.sid).is_empty());
+        stdio.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A data folder of its own, and an app that serves it: its `/mcp` and its own channel,
+    /// each behind an antivirus that damages web answers.
+    async fn app_behind_an_antivirus(label: &str) -> (std::path::PathBuf, Arc<Api>, Value) {
+        let dir = std::env::temp_dir().join(format!("ducky-antivirus-{label}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "hi").unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web = super::super::antivirus_stand_in::before(listener.local_addr().unwrap()).await;
+        let app = router(Arc::clone(&api));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (port, _held) = frames::listen(known, link_sessions(Arc::clone(&api)), frames::MAX).await.unwrap();
+        let own = super::super::antivirus_stand_in::before(([127, 0, 0, 1], port).into()).await;
+        let state = json!({"url": format!("http://{web}/mcp"), "token": app_token(), "pid": std::process::id(), "frames": own.port()});
+        (dir, api, state)
+    }
+
+    fn publish_in(dir: &std::path::Path, state: &Value) {
+        std::fs::write(dir.join(PUBLISHED), state.to_string()).unwrap();
+    }
+
+    fn relay(dir: &std::path::Path) -> (Stdio, mpsc::UnboundedReceiver<Value>) {
+        let (notify, notes) = mpsc::unbounded_channel();
+        (Stdio::new(dir.to_path_buf(), notify).unwrap(), notes)
+    }
+
+    const INIT: &str = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}"#;
+
+    #[tokio::test]
+    async fn an_antivirus_that_damages_web_answers_leaves_an_agent_all_of_the_apps_tools() {
+        let (dir, api, state) = app_behind_an_antivirus("tools").await;
+        publish_in(&dir, &state);
+        let (stdio, _notes) = relay(&dir);
+        let hello = stdio.answer(serde_json::from_str(INIT).unwrap()).await.unwrap();
+        assert_eq!((&hello["id"], &hello["result"]["protocolVersion"]), (&json!(1), &json!("2025-06-18")), "{hello}");
+        assert!(hello.get("op").is_none(), "the channel's own word stays off the agent's line");
+        let listed = stdio.answer(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await.unwrap();
+        let own = super::super::plugin_gate::tools_list(&api).await;
+        let names = |list: &Value| list["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names(&listed["result"]), names(&own));
+        assert!(names(&own).len() > 100);
+        let find = json!({"name": "workspace_find", "arguments": {"pattern": "*.txt", "path": dir.to_string_lossy()}});
+        let session = Session::open_in(dir.clone(), json!({}), None, Some(api)).await.unwrap();
+        let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": find});
+        assert_eq!(stdio.answer(call.clone()).await, session.handle(call).await, "as the app itself answers");
+        assert!(lock(&stdio.sid).is_empty(), "nothing went over HTTP");
+        stdio.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An older app names no `frames`: over HTTP its damaged answers send the agent on to the
+    /// tool server, whose channel gets through.
+    #[tokio::test]
+    async fn an_older_app_whose_answers_arrive_damaged_is_passed_over() {
+        let (dir, _api, mut state) = app_behind_an_antivirus("older").await;
+        state.as_object_mut().unwrap().remove("frames");
+        publish_in(&dir, &state);
+        let (stdio, _notes) = relay(&dir);
+        assert_eq!(stdio.answer(serde_json::from_str(INIT).unwrap()).await.unwrap()["error"]["message"], DOWN, "no tool server either");
+        tool_server(&dir).await;
+        let hello = stdio.answer(serde_json::from_str(INIT).unwrap()).await.unwrap();
+        assert_eq!(hello["result"]["ok"], true, "{hello}");
+        assert!(stdio.app().await.is_none(), "not asked again on every message");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_answer_arrives_damaged_runs_once_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("ducky-damaged-call-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let app = Router::new().route("/mcp", post({
+            let calls = Arc::clone(&calls);
+            move |body: Bytes| async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                if msg["method"] == "tools/call" {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                }
+                ([(SESSION_HEADER, "s1")], Json(json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        publish_in(&dir, &json!({"url": format!("http://{at}/mcp"), "token": "t", "pid": std::process::id()}));
+        let (stdio, _notes) = relay(&dir);
+        assert_eq!(stdio.answer(serde_json::from_str(INIT).unwrap()).await.unwrap()["result"], json!({}));
+
+        // From now on the antivirus reads along.
+        let web = super::super::antivirus_stand_in::before(at).await;
+        lock(&stdio.app).as_mut().unwrap().url = format!("http://{web}/mcp");
+        let said = stdio.answer(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "x"}})).await.unwrap();
+        assert_eq!((&said["id"], &said["result"]), (&json!(2), &refusal(DAMAGED)));
+        assert!(DAMAGED.contains("AVG") && DAMAGED.contains("may have run") && !DAMAGED.contains("not running"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a Claude Code run gets after the check at the start: HTTP, unless its answers
+    /// arrive damaged. A PC too slow to answer in time is no damage.
+    #[tokio::test]
+    async fn only_damaged_web_answers_keep_claude_code_off_http() {
+        let (dir, api, state) = app_behind_an_antivirus("check").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clean = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(api)).await });
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (token, wait) = (app_token(), Duration::from_secs(5));
+        assert_eq!(web_answers(state["url"].as_str().unwrap(), &token, wait).await, Some(false), "damaged");
+        assert_eq!(web_answers(&clean, &token, wait).await, Some(true));
+        assert_eq!(web_answers(&clean, "wrong", wait).await, None, "another app's answer says nothing");
+        let slow = format!("http://{}/mcp", silent.local_addr().unwrap());
+        assert_eq!(web_answers(&slow, &token, Duration::from_millis(200)).await, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app on its own channel that counts its tool calls: one named `slow` never answers.
+    async fn counting_app(dir: &std::path::Path) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let open: frames::Open = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |_, notify| {
+                let seen = Arc::clone(&seen);
+                Box::pin(async move {
+                    let handle: frames::Handle = Arc::new(move |msg: Value| {
+                        let (seen, notify) = (Arc::clone(&seen), notify.clone());
+                        Box::pin(async move {
+                            let what = msg["params"]["name"].as_str().or(msg["method"].as_str()).unwrap_or_default().to_string();
+                            lock(&seen).push(what.clone());
+                            if what == "slow" {
+                                std::future::pending::<()>().await;
+                            }
+                            let _ = notify.send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                            Some(json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}}))
+                        })
+                    });
+                    Some(handle)
+                })
+            })
+        };
+        let (port, held) = frames::listen(known, open, frames::MAX).await.unwrap();
+        publish_in(dir, &json!({"url": "http://127.0.0.1:9/mcp", "token": app_token(), "pid": std::process::id(), "frames": port}));
+        (held, seen)
+    }
+
+    async fn until(what: &str, mut is: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if is() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    #[tokio::test]
+    async fn an_app_that_restarts_is_joined_again_and_no_call_runs_twice() {
+        let dir = std::env::temp_dir().join(format!("ducky-relay-restart-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, seen) = counting_app(&dir).await;
+        let (stdio, mut notes) = relay(&dir);
+        let call = |id: u64, name: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name}});
+        stdio.answer(serde_json::from_str(INIT).unwrap()).await.unwrap();
+        assert_eq!(stdio.answer(call(2, "one")).await.unwrap()["result"], json!({}));
+        assert_eq!(notes.recv().await.unwrap(), json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), "the app's notes reach the agent");
+
+        // The app ends while a call runs: the agent hears that it may have run.
+        let (cut, ()) = tokio::join!(stdio.answer(call(3, "slow")), async {
+            until("the slow call", || lock(&seen).iter().any(|name| name == "slow")).await;
+            first.abort();
+        });
+        let cut = cut.unwrap();
+        assert_eq!((&cut["id"], &cut["result"]), (&json!(3), &refusal(RESTARTED)));
+        assert_eq!(*lock(&seen), ["initialize", "one", "slow"]);
+
+        // The next app is found by itself, and joined with the agent's own initialize.
+        let (_second, seen) = counting_app(&dir).await;
+        assert_eq!(stdio.answer(call(4, "two")).await.unwrap()["result"], json!({}));
+        assert_eq!(*lock(&seen), ["initialize", "two"], "the cut call is not sent again");
         stdio.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

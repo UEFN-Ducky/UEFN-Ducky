@@ -152,8 +152,13 @@ pub trait ImageStore {
     fn load(&self, archive: &Path, preview: &Preview, which: usize, name: &str) -> Result<String, String>;
     /// Remove `name`; its image only when nothing else uses it.
     fn untag(&self, name: &str);
-    /// Write `name` to `to` as an OCI or Docker archive.
+    /// Write `name` to `to` as an OCI or Docker archive; every platform of a list.
     fn save(&self, name: &str, to: &Path) -> Result<(), String>;
+    /// Make `name` one image for several platforms out of the loaded images `ids`; their names
+    /// `parts` go, the images stay.
+    fn join(&self, name: &str, _ids: &[String], _parts: &[String]) -> Result<(), String> {
+        Err(format!("{name} holds several platforms, which this image store can't keep together."))
+    }
 }
 
 /// A checked archive in the staging store; the file goes away when this is dropped.
@@ -242,6 +247,48 @@ pub fn load_staged(store: &dyn ImageStore, owner: &OwnerKey, staged: Staged, whi
     }
     cancelled(cancel).map_err(undo)?;
     Ok(Imported { id, name, platform: image.platform, runs_here: image.runs_here })
+}
+
+/// The archive is one image for several platforms: an OCI index whose images share a name and
+/// differ in platform.
+pub fn is_list(preview: &Preview) -> bool {
+    let [first, _, ..] = preview.images.as_slice() else { return false };
+    let platforms: std::collections::BTreeSet<String> = preview.images.iter().map(|i| i.platform.to_string()).collect();
+    preview.format == Format::Oci && !first.tags.is_empty() && preview.images.iter().all(|i| i.tags == first.tags) && platforms.len() == preview.images.len()
+}
+
+/// The image an import takes when the person names none: the first that runs here.
+fn first_here(preview: &Preview) -> usize {
+    preview.images.iter().position(|i| i.runs_here.is_ok()).unwrap_or(0)
+}
+
+/// [`load_staged`] for a list ([`is_list`]): every platform, under one fresh name. Answers the
+/// image that runs here (the first when none does).
+pub fn load_list(store: &dyn ImageStore, owner: &OwnerKey, staged: Staged, cancel: &AtomicBool) -> Result<Imported, String> {
+    let images = &staged.preview.images;
+    let here = images.get(first_here(&staged.preview)).ok_or("The archive holds no image.")?;
+    cancelled(cancel)?;
+    space(images.iter().map(|i| i.expanded_bytes).sum(), store.free_bytes(), "Ducky's Linux VM")?;
+    let name = fresh_name(store, owner, here)?;
+    let run = format!("ducky-{}/importing-{}-{}", short(owner), std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let mut parts: Vec<String> = Vec::new();
+    let mut load_all = || -> Result<(), String> {
+        for (which, image) in images.iter().enumerate() {
+            parts.push(format!("{run}:{which}"));
+            let id = store.load(staged.path(), &staged.preview, which, &parts[which]).map_err(|e| format!("Could not import the {} image: {e}", image.platform))?;
+            if id != image.id {
+                return Err(format!("The imported {} image is {id}, not the {} the archive declared; it was removed.", image.platform, image.id));
+            }
+            cancelled(cancel)?;
+        }
+        let ids: Vec<String> = images.iter().map(|i| i.id.clone()).collect();
+        store.join(&name, &ids, &parts).map_err(|e| format!("Could not import the image: {e}"))
+    };
+    if let Err(why) = load_all() {
+        parts.iter().for_each(|part| store.untag(part));
+        return Err(why);
+    }
+    Ok(Imported { id: here.id.clone(), name, platform: here.platform.clone(), runs_here: here.runs_here.clone() })
 }
 
 /// Export one of this chat's own images to `req.dest`, checked before it lands there.
@@ -859,12 +906,38 @@ pub type Feed<'a> = &'a mut (dyn FnMut(&mut dyn Write) -> io::Result<()> + Send)
 /// stdout into `sink` (else returned as text). Err carries podman's error.
 pub trait Runner: Send + Sync {
     fn run(&self, args: &[String], feed: Option<Feed>, sink: Option<&mut dyn Write>) -> Result<String, String>;
+    /// Runs a one-line shell script inside the VM, as the user Podman runs as, with `words` as
+    /// `$1`, `$2`, …; its stdout into `sink`.
+    fn guest(&self, _script: &str, _words: &[String], _sink: &mut dyn Write) -> Result<(), String> {
+        Err("this engine runs no script in the VM".into())
+    }
 }
 
 /// Ducky's own Podman (`engine::podman`), the client the VM's other callers use.
 pub struct CommandRunner(pub EngineCmd);
 
+/// `podman` (the call the engine makes) turned into one that runs `script` in the VM.
+fn guest_call(podman: &EngineCmd, script: &str, words: &[String]) -> (EngineCmd, Vec<String>) {
+    let mut cmd = podman.clone();
+    // Lima: `limactl shell <vm> podman`, where any other program can stand for `podman`.
+    if cmd.first_args.last().is_some_and(|last| last == "podman") {
+        cmd.first_args.pop();
+        return (cmd, args(&["sh", "-c", script, "ducky"]).into_iter().chain(words.iter().cloned()).collect());
+    }
+    // Windows: `podman machine …` takes the machine as a word, not as a connection, and ssh
+    // joins its arguments into one remote command line, so everything travels quoted.
+    let machine = cmd.env.iter().find(|(name, _)| name == "CONTAINER_CONNECTION").map(|(_, value)| value.clone()).unwrap_or_default();
+    cmd.env.retain(|(name, _)| name != "CONTAINER_CONNECTION");
+    let quoted: Vec<String> = [script, "ducky"].into_iter().chain(words.iter().map(String::as_str)).map(super::wsl::quote).collect();
+    (cmd, args(&["machine", "ssh", &machine, &format!("sh -c {}", quoted.join(" "))]))
+}
+
 impl Runner for CommandRunner {
+    fn guest(&self, script: &str, words: &[String], sink: &mut dyn Write) -> Result<(), String> {
+        let (cmd, args) = guest_call(&self.0, script, words);
+        CommandRunner(cmd).run(&args, None, Some(sink)).map(drop)
+    }
+
     fn run(&self, args: &[String], feed: Option<Feed>, sink: Option<&mut dyn Write>) -> Result<String, String> {
         let what = args.first().map_or("podman", String::as_str);
         let mut child = self
@@ -932,6 +1005,14 @@ impl<'c> PodmanStore<'c> {
     }
 }
 
+/// Writes the list `$1` with all its platforms to stdout as an OCI archive. `podman save` takes
+/// this PC's image out of a list and leaves the rest, and `manifest push` writes a file only,
+/// so the archive stands in the VM for as long as it is read. One a dropped ssh left behind is
+/// swept by a later export.
+const SAVE_LIST: &str = "find /var/tmp -maxdepth 1 -name 'ducky-export-*' -mmin +120 -exec rm -rf {} + 2>/dev/null; \
+    d=$(mktemp -d /var/tmp/ducky-export-XXXXXX) || exit 125; trap 'rm -rf \"$d\"' EXIT; trap 'exit 129' HUP INT TERM; \
+    podman manifest push --all --quiet --format oci \"$1\" \"oci-archive:$d/image.tar:$1\" >&2 && cat \"$d/image.tar\"";
+
 impl ImageStore for PodmanStore<'_> {
     // ponytail: free space as Podman reports its graph root; unknown (old Podman) skips the
     // check and Podman's own error stands.
@@ -970,8 +1051,28 @@ impl ImageStore for PodmanStore<'_> {
 
     fn save(&self, name: &str, to: &Path) -> Result<(), String> {
         let mut file = File::create(to).map_err(|e| format!("Could not write {}: {e}", to.display()))?;
-        self.runner.run(&args(&["save", &local(name)]), None, Some(&mut file))?;
+        if self.runner.run(&args(&["manifest", "exists", &local(name)]), None, None).is_ok() {
+            self.runner.guest(SAVE_LIST, &[local(name)], &mut file)?;
+        } else {
+            self.runner.run(&args(&["save", &local(name)]), None, Some(&mut file))?;
+        }
         file.sync_all().map_err(|e| format!("Could not write {}: {e}", to.display()))
+    }
+
+    fn join(&self, name: &str, ids: &[String], parts: &[String]) -> Result<(), String> {
+        let list = local(name);
+        let mut create = args(&["manifest", "create", &list]);
+        // By bare id: a name would be looked for in a registry first.
+        create.extend(ids.iter().map(|id| id.trim_start_matches("sha256:").to_string()));
+        if let Err(why) = self.runner.run(&create, None, None) {
+            let _ = self.runner.run(&args(&["manifest", "rm", &list]), None, None);
+            return Err(why);
+        }
+        for part in parts {
+            // Never `rmi`: it would delete the image with its last name, and the list needs it.
+            let _ = self.runner.run(&args(&["untag", &local(part), &local(part)]), None, None);
+        }
+        Ok(())
     }
 }
 
@@ -1024,6 +1125,7 @@ fn df_space(out: &str) -> (u64, u64) {
 ///
 /// `args`, after the job's `transfer <service>`:
 /// - `import <pc file> [image index]`: stage, check, load under a fresh `ducky-<short>/` name.
+///   With no index an image for several platforms comes in whole; else the first that runs here.
 /// - `export <image name> <pc file> [--private-grant] [--allow-private]`: the chosen file
 ///   must not exist; `--private-grant` marks an image that came through a registry grant,
 ///   which is refused unless `--allow-private` is also given.
@@ -1034,15 +1136,20 @@ pub fn run_transfer(owner: &OwnerKey, args: &[String], cancel: &AtomicBool) -> R
 fn transfer(store: &dyn ImageStore, owner: &OwnerKey, args: &[String], staging: &Path, free: &dyn Fn(&Path) -> u64, cancel: &AtomicBool) -> Result<Value, String> {
     let limits = Limits::default();
     let digest = |p: &Preview| json!({"digest": p.digest, "bytes": p.archive_bytes});
+    let platforms = |images: &[ImageInfo]| json!(images.iter().map(|i| json!({"platform": i.platform.to_string(), "runs_here": i.runs_here.is_ok()})).collect::<Vec<_>>());
     match args {
         [dir, file, rest @ ..] if dir == "import" && rest.len() <= 1 => {
-            let which = rest.first().map_or(Ok(0), |n| n.parse::<usize>().map_err(|_| format!("{n:?} is not an image number")))?;
+            let asked = rest.first().map(|n| n.parse::<usize>().map_err(|_| format!("{n:?} is not an image number"))).transpose()?;
             let staged = stage(Path::new(file), staging, free(staging), &limits, cancel)?;
             let archive = digest(&staged.preview);
-            let got = load_staged(store, owner, staged, which, cancel)?;
+            let whole = asked.is_none() && is_list(&staged.preview);
+            let which = asked.unwrap_or_else(|| first_here(&staged.preview));
+            // What came in: each platform of a list, else the one image.
+            let taken = platforms(if whole { &staged.preview.images } else { staged.preview.images.get(which..=which).unwrap_or_default() });
+            let got = if whole { load_list(store, owner, staged, cancel)? } else { load_staged(store, owner, staged, which, cancel)? };
             Ok(json!({
                 "direction": "import", "id": got.id, "name": got.name, "platform": got.platform.to_string(),
-                "runs_here": got.runs_here.is_ok(), "why": got.runs_here.err(), "archive": archive,
+                "runs_here": got.runs_here.is_ok(), "why": got.runs_here.err(), "platforms": taken, "archive": archive,
             }))
         }
         [dir, name, file, flags @ ..] if dir == "export" && flags.iter().all(|f| f == "--private-grant" || f == "--allow-private") => {
@@ -1050,7 +1157,14 @@ fn transfer(store: &dyn ImageStore, owner: &OwnerKey, args: &[String], staging: 
             let has = |f: &str| flags.iter().any(|x| x == f);
             let req = Export { owner, name, dest, private_grant: has("--private-grant"), allow_private: has("--allow-private") };
             let preview = save(store, &req, staging, free(dest).min(free(staging)), &limits, cancel)?;
-            Ok(json!({"direction": "export", "path": file, "id": preview.images.first().map(|i| i.id.clone()), "archive": digest(&preview)}))
+            let id = preview.images.get(first_here(&preview)).map(|i| i.id.clone());
+            // The image is saved either way: a note that can't be written is said, not a failure.
+            let (note, why) = match id.as_deref().map(|id| super::build_insight::export_note(id, dest)) {
+                Some(Ok(beside)) => (beside, None),
+                Some(Err(why)) => (None, Some(format!("The image is saved; the file about its build is not: {why}"))),
+                None => (None, None),
+            };
+            Ok(json!({"direction": "export", "path": file, "id": id, "platforms": platforms(&preview.images), "archive": digest(&preview), "provenance": note, "note": why}))
         }
         _ => Err("transfer needs `import <pc file> [image index]` or `export <image name> <pc file> [--private-grant] [--allow-private]`".into()),
     }
@@ -1416,16 +1530,34 @@ mod tests {
         calls: std::sync::Mutex<Vec<String>>,
         /// Set when `load` starts: a cancel arriving mid-stream.
         stop_on_load: Option<std::sync::Arc<AtomicBool>>,
+        /// Manifest lists: name -> the ids in it.
+        lists: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
+        /// What `SAVE_LIST` writes.
+        list_archive: Vec<u8>,
     }
 
     impl Runner for std::sync::Arc<FakePodman> {
+        fn guest(&self, script: &str, words: &[String], sink: &mut dyn Write) -> Result<(), String> {
+            assert!(script == SAVE_LIST && self.lists.lock().unwrap().contains_key(&words[0]));
+            self.calls.lock().unwrap().push("save list".into());
+            sink.write_all(&self.list_archive).map_err(|e| e.to_string())
+        }
         fn run(&self, args: &[String], feed: Option<Feed>, sink: Option<&mut dyn Write>) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.join(" "));
             let mut images = self.images.lock().unwrap();
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             match a.as_slice() {
                 ["info", ..] => Ok(json!({"store": {"graphRootAllocated": BIG, "graphRootUsed": 0}}).to_string()),
-                ["image", "exists", n] => images.contains_key(*n).then(String::new).ok_or_else(|| "no".into()),
+                ["image", "exists", n] => (images.contains_key(*n) || self.lists.lock().unwrap().contains_key(*n)).then(String::new).ok_or_else(|| "no".into()),
+                ["manifest", "exists", n] => self.lists.lock().unwrap().contains_key(*n).then(String::new).ok_or_else(|| "no".into()),
+                ["manifest", "create", n, ids @ ..] => {
+                    self.lists.lock().unwrap().insert(n.to_string(), ids.iter().map(|id| id.to_string()).collect());
+                    Ok(String::new())
+                }
+                ["untag", n, same] if n == same => {
+                    images.remove(*n);
+                    Ok(String::new())
+                }
                 ["load"] => {
                     if let Some(stop) = &self.stop_on_load {
                         stop.store(true, Ordering::Relaxed);
@@ -1454,6 +1586,101 @@ mod tests {
                 other => Err(format!("unexpected podman call {other:?}")),
             }
         }
+    }
+
+    /// `podman manifest push --all <list> oci-archive:…`: an index in the index, both platforms
+    /// in it, the layers they share stored once. The ids, amd64 first.
+    fn oci_list(tag: &str) -> (Vec<u8>, Vec<String>) {
+        let ls = layers();
+        let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut blob = |bytes: Vec<u8>, media: &str| {
+            let desc = json!({"mediaType": media, "digest": format!("sha256:{}", sha(&bytes)), "size": bytes.len()});
+            blobs.insert(format!("blobs/sha256/{}", sha(&bytes)), bytes);
+            desc
+        };
+        let (mut rows, mut ids) = (Vec::new(), Vec::new());
+        for arch in ["amd64", "arm64"] {
+            let descs: Vec<Value> = ls.iter().map(|l| blob(gz(l), "application/vnd.oci.image.layer.v1.tar+gzip")).collect();
+            let cfg = blob(config(arch, &ls), "application/vnd.oci.image.config.v1+json");
+            ids.push(cfg["digest"].as_str().unwrap().to_string());
+            let manifest = json!({"schemaVersion": 2, "config": cfg, "layers": descs});
+            let mut row = blob(serde_json::to_vec(&manifest).unwrap(), "application/vnd.oci.image.manifest.v1+json");
+            row["platform"] = json!({"os": "linux", "architecture": arch});
+            rows.push(row);
+        }
+        let index = "application/vnd.oci.image.index.v1+json";
+        let mut top = blob(serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": index, "manifests": rows})).unwrap(), index);
+        top["annotations"] = json!({"org.opencontainers.image.ref.name": tag});
+        let top = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": [top]})).unwrap();
+        let mut files: Vec<(&str, &[u8])> = vec![("oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#), ("index.json", &top)];
+        files.extend(blobs.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
+        (tar(&files), ids)
+    }
+
+    #[test]
+    fn an_exported_list_loads_again() {
+        let d = dir("list");
+        let staging = d.0.join("s");
+        let stop = go();
+        let (list_archive, ids) = oci_list("localhost/ducky-b2e65e88/shop:1");
+        let bare: Vec<String> = ids.iter().map(|id| id.trim_start_matches("sha256:").to_string()).collect();
+        let here = usize::from(host_platform().arch == "arm64");
+        let both = json!([{"platform": "linux/amd64", "runs_here": here == 0}, {"platform": "linux/arm64", "runs_here": here == 1}]);
+
+        let a = std::sync::Arc::new(FakePodman { list_archive, ..FakePodman::default() });
+        a.lists.lock().unwrap().insert("localhost/ducky-b2e65e88/shop:1".into(), bare.clone());
+        let store = PodmanStore { runner: Box::new(a.clone()), cancel: &stop };
+        let out = d.0.join("shop.tar");
+        let v = transfer(&store, &owner(), &strings(&["export", "shop:1", out.to_str().unwrap()]), &staging, &free, &stop).unwrap();
+        assert_eq!(v["platforms"], both);
+        assert!(!a.calls.lock().unwrap().iter().any(|c| c.starts_with("save localhost")), "`podman save` would write one platform");
+
+        // On the other PC: whole again, under one name, and it says which part runs there.
+        let b = std::sync::Arc::new(FakePodman::default());
+        let store = PodmanStore { runner: Box::new(b.clone()), cancel: &stop };
+        let v = transfer(&store, &owner(), &strings(&["import", out.to_str().unwrap()]), &staging, &free, &stop).unwrap();
+        assert_eq!((v["name"].as_str(), v["id"].as_str()), (Some("ducky-b2e65e88/shop:1"), Some(ids[here].as_str())));
+        assert_eq!((&v["platforms"], &v["runs_here"]), (&both, &json!(true)));
+        assert_eq!(b.lists.lock().unwrap()["localhost/ducky-b2e65e88/shop:1"], bare);
+        assert!(b.images.lock().unwrap().is_empty(), "the working names are gone");
+        assert!(!b.calls.lock().unwrap().iter().any(|c| c.starts_with("rmi")), "the images stay: the list needs them");
+        assert!(empty(&staging));
+
+        // One of them by number is a plain image.
+        let c = std::sync::Arc::new(FakePodman::default());
+        let store = PodmanStore { runner: Box::new(c.clone()), cancel: &stop };
+        let v = transfer(&store, &owner(), &strings(&["import", out.to_str().unwrap(), "1"]), &staging, &free, &stop).unwrap();
+        assert_eq!((v["platform"].as_str(), v["platforms"].as_array().map(Vec::len)), (Some("linux/arm64"), Some(1)));
+        assert!(c.lists.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_list_import_that_is_cancelled_leaves_nothing() {
+        let d = dir("list-cancel");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let pod = std::sync::Arc::new(FakePodman { stop_on_load: Some(stop.clone()), ..FakePodman::default() });
+        let store = PodmanStore { runner: Box::new(pod.clone()), cancel: &stop };
+        let src = file(&d, "shop.tar", &oci_list("shop:1").0);
+        let err = transfer(&store, &owner(), &strings(&["import", src.to_str().unwrap()]), &d.0.join("s"), &free, &stop).unwrap_err();
+        assert!(err.contains(CANCELLED), "{err}");
+        assert!(pod.images.lock().unwrap().is_empty() && pod.lists.lock().unwrap().is_empty());
+        assert!(pod.calls.lock().unwrap().iter().any(|c| c.starts_with("rmi localhost/ducky-b2e65e88/importing-")), "its working name is removed");
+    }
+
+    #[test]
+    fn the_list_script_runs_in_the_vm_as_podmans_user() {
+        let cmd = |first: &[&str], env: &[(&str, &str)]| EngineCmd {
+            program: PathBuf::from("p"),
+            first_args: strings(first),
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        };
+        let words = strings(&["localhost/x:1"]);
+        let (lima, args) = guest_call(&cmd(&["shell", "vm", "podman"], &[("LIMA_HOME", "/h")]), "cat \"$1\"", &words);
+        assert_eq!((lima.first_args, args), (strings(&["shell", "vm"]), strings(&["sh", "-c", "cat \"$1\"", "ducky", "localhost/x:1"])));
+        let (windows, args) = guest_call(&cmd(&[], &[("APPDATA", "a"), ("CONTAINER_CONNECTION", "vm")]), "cat \"$1\"", &words);
+        assert_eq!(args, ["machine", "ssh", "vm", "sh -c 'cat \"$1\"' 'ducky' 'localhost/x:1'"]);
+        assert_eq!(windows.env, [("APPDATA".to_string(), "a".to_string())]);
+        assert!(!SAVE_LIST.contains('\n') && !SAVE_LIST.contains("sudo"));
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

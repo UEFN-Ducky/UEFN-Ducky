@@ -414,7 +414,7 @@ pub async fn ducky_perf_report(args: Value, _who: Value) -> Value {
 
 // --------------------------------------------------------------------------- memory
 
-/// `{backend: {process}, plugin_host: ...}`: the plugin host answers its own Python report
+/// `{backend: {process, heap, stores}, plugin_host: ...}` ([`super::heap`]): the plugin host answers its own Python report
 /// (`process`, `gc`, `containers`, `tracemalloc`); a stopped one is `{running: false}`, never
 /// started just to be measured.
 pub async fn ducky_memory_report(args: Value, _who: Value) -> Value {
@@ -444,7 +444,9 @@ async fn memory_report(host: Option<&crate::plugins::sidecar::Sidecar>, args: &V
     };
     // the window's own numbers (JS heap, DOM nodes, cached chats), null until it sends them
     let window = super::boot::window_memory().unwrap_or(Value::Null);
-    json!({"backend": {"process": backend_process()}, "plugin_host": plugin_host, "window": window})
+    let mut backend = tokio::task::spawn_blocking(|| super::heap::read(app().map(|api| &**api))).await.unwrap_or_else(|_| json!({}));
+    backend["process"] = backend_process();
+    json!({"backend": backend, "plugin_host": plugin_host, "window": window})
 }
 
 fn backend_process() -> Value {
@@ -489,7 +491,8 @@ mod tests {
         assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
         host.start().unwrap();
         let report = memory_report(Some(&host), &json!({"top": 5})).await;
-        assert!(report["backend"]["process"].is_object());
+        assert!(report["backend"]["process"].is_object() && report["backend"]["stores"].is_array());
+        assert_eq!(report["backend"]["heap"].is_object(), cfg!(windows));
         assert_eq!(report["plugin_host"]["gc"]["top"][0][0], "dict");
         assert_eq!(report["plugin_host"]["asked"]["top"], 5);
         assert_eq!(memory_report(None, &json!({})).await["plugin_host"]["running"], false);

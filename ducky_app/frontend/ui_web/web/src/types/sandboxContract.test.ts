@@ -7,6 +7,8 @@ import {
   LEGACY_SANDBOX_APP,
   LEGACY_SANDBOX_STATUS,
   SANDBOX_FIXTURES,
+  SANDBOX_NEW_ANSWERS,
+  SANDBOX_NEW_METHODS,
   SANDBOX_OS_ANSWER,
   SANDBOX_PAGED_ROWS,
   SANDBOX_PANEL_METHODS,
@@ -30,9 +32,21 @@ const NOT_PANEL_METHODS = new Set([
   "sandbox_apps_memory_gb",
   "sandbox_apps_cpu_budget",
   "sandbox_idle_stop_minutes",
+  "sandbox_data_dir", // the Settings page's fields that no method shares its name with
+  "sandbox_vm_disk_gb",
+  "sandbox_cleanup_days",
+  "sandbox_cleanup_gb",
+  "sandbox_project_budgets",
+  "sandbox_home_ports",
+  "sandbox_own_kubectl",
   "sandbox_run", // DetailsPane: the agent tool that fills denials
   "caps_level", // CheckDialog: a field of the overview
   "linux_vm", // TerminalTab: a SandboxWall value
+  "read_only", // FileEditor: a field of an opened file
+  "start_over", // ResetDialog: an action value of sandbox_reset
+  "open_dialog", // SettingsPage: the page's own callback, served by its shell
+  "keep_mine", // SyncCard: an action value of sandbox_sync
+  "sandbox_stack_up", // TemplatesPage: the agent tool a template's note names
 ]);
 
 const SNAKE = String.raw`[a-z][a-z0-9]*(?:_[a-z0-9]+)+`;
@@ -106,6 +120,16 @@ describe("sandbox method list", () => {
         [...params.matchAll(/"([^"]*)"/g)].map((m) => m[1]),
       );
     }
+  });
+
+  it("every_new_method_is_listed_with_a_sample_answer", () => {
+    const panelRs = read("../../../../../../native_launcher/crates/backend/src/sandbox/panel.rs");
+    const names = [...panelRs.matchAll(/^\s*"(sandbox_[a-z0-9_]+)" => \w+, (?:Read|Write), \[/gm)].map((m) => m[1]);
+    const fresh = names.slice(names.indexOf("sandbox_debug_shell"), names.indexOf("sandbox_reset") + 1);
+    expect(Object.keys(SANDBOX_NEW_METHODS)).toEqual(fresh);
+    expect(Object.keys(SANDBOX_NEW_ANSWERS)).toEqual(fresh);
+    expect(CONTRACT.sandbox_watch).toEqual(["project", "on", "chat_id=''"]);
+    expect(CONTRACT.sandbox_build_watch).toEqual(["job_id", "cursor=''"]);
   });
 
   it("compose preview and apply take the chat as a second argument", () => {
@@ -217,6 +241,29 @@ describe("old, new, stale and refused replies", () => {
 
   it("every fixture is free of secret-named fields", () => {
     expect(sandboxSecretFields([SANDBOX_FIXTURES, SANDBOX_PAGED_ROWS, LEGACY_SANDBOX_STATUS, LEGACY_SANDBOX_APP])).toEqual([]);
+  });
+
+  it("every sample answer is ok to the page and holds no value it should not show", () => {
+    for (const [name, reply] of Object.entries(SANDBOX_NEW_ANSWERS)) {
+      expect(reply.ok, name).toBe(true);
+      // Two exceptions: a pasted `docker run` line's own variables fill the form on this PC, and an
+      // image's come with every key-like value already hidden (image_detail.rs `shown`).
+      const shown: Record<string, string[]> = { sandbox_run_line: ["reading.env"], sandbox_image_detail: ["image.env"] };
+      expect(sandboxSecretFields(reply), name).toEqual(shown[name] ?? []);
+    }
+    expect(JSON.stringify(SANDBOX_NEW_ANSWERS)).not.toMatch(/\b[A-Za-z]:[\\/]|\/Users\/|\/home\/|AppData/);
+  });
+
+  it("a_flag_named_secret_is_no_secret_and_a_value_under_it_is", () => {
+    expect(sandboxSecretFields({ variables: [{ name: "A", secret: true }] })).toEqual([]);
+    expect(sandboxSecretFields({ variables: [{ name: "A", secret: "x" }] })).toEqual(["variables[0].secret"]);
+  });
+
+  it("the_engine_door_stands_off_in_the_words_the_backend_sends", () => {
+    const moreB = read("../../../../../../native_launcher/crates/backend/src/sandbox/tab/more_b.rs");
+    const reply = SANDBOX_NEW_ANSWERS.sandbox_engine_door;
+    expect(reply.ok && reply.on).toBe(false);
+    expect(moreB).toContain(`off: "${reply.ok ? reply.note : ""}"`);
   });
 
   it("a saved row with no current meter shows unavailable and keeps its stable id", () => {

@@ -32,17 +32,22 @@ pub async fn remote_devices_list(api: Arc<Api>, _args: Fields) -> Result<Value, 
 
 pub async fn remote_device_remove(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let store = api.repos.store().await.map_err(failed)?;
-    Ok(json!({"ok": remote_trust::revoke(store, &arg(&args, "viewer_id")).await?}))
+    Ok(match remote_trust::revoke(store, &arg(&args, "viewer_id")).await {
+        Ok(gone) => json!({"ok": gone}),
+        Err(why) => json!({"ok": false, "error": why}),
+    })
 }
 
-/// Allow or deny one waiting device (the pair modal's buttons).
+/// Allow or deny one waiting device (the pair modal's buttons). Why it failed is an answer,
+/// not an error of the call: the window shows only an answer's words.
 pub async fn remote_pair_decide(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let store = api.repos.store().await.map_err(failed)?;
     let allow = args.get("allow").is_some_and(truthy);
-    if !remote_trust::decide(store, &arg(&args, "viewer_id"), allow).await? {
-        return Ok(json!({"ok": false, "error": "That request expired. Ask the device to connect again."}));
-    }
-    Ok(json!({"ok": true}))
+    Ok(match remote_trust::decide(store, &arg(&args, "viewer_id"), allow).await {
+        Ok(true) => json!({"ok": true}),
+        Ok(false) => json!({"ok": false, "error": "That request expired. Ask the device to connect again."}),
+        Err(why) => json!({"ok": false, "error": why}),
+    })
 }
 
 /// Parity probe (`POST /__rs/remote_trust/{what}`): the mailbox's pairing calls, which

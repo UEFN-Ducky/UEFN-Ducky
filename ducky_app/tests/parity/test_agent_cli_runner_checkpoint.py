@@ -9,6 +9,8 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+import frontend.ui_web.panel_api  # noqa: F401 — before a stand-in is in chats.saves: the panel would keep it
+
 from .test_agent_cli import rust  # noqa: F401 — the Rust backend fixture
 
 TS = 1_800_000_123.5

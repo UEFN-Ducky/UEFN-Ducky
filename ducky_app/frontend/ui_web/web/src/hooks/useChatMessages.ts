@@ -262,23 +262,27 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
       void load();
     }
     // Back on screen mid-run: while it was away the app sent this chat a status line, not
-    // its tool rows. The saved copy of the turn fills them in (mergeCommitted).
-    if (becameVisible && isRunActive(s)) void load();
+    // its tool rows. The saved copy of the turn fills them in (mergeCommitted). A trimmed
+    // pane gets its older rows back the same way, whether or not the turn still runs.
+    if (becameVisible && (isRunActive(s) || s.trimmed)) void load();
   }, [chatId, visible, load]);
 
-  // Hidden long enough with nothing running and the reader at the bottom: let go of the rows.
-  // A scrolled-up reader keeps their place; a run keeps its rows (the reducer refuses too).
+  // Hidden long enough with the reader at the bottom: let go of the rows. A run keeps its
+  // newest ones, and all go at the next look once it has ended (a timer that looked only
+  // once kept every row of a turn that ended in a hidden tab). A scrolled-up reader keeps
+  // their place.
   useEffect(() => {
     if (visible) return;
-    const timer = window.setTimeout(() => {
+    const timer = window.setInterval(() => {
       const s = stateRef.current;
+      if (s.status === "running") dispatch({ type: "trim" });
       if (s.status !== "idle" || s.stopped || !s.atBottom || !s.messages.length) return;
       releasedRef.current = true;
       loadSeqRef.current += 1; // a load still in flight must not put the rows back
       setHydrated(false);
       dispatch({ type: "release" });
     }, HIDDEN_RELEASE_MS);
-    return () => window.clearTimeout(timer);
+    return () => window.clearInterval(timer);
   }, [visible]);
 
   // The same when the whole window was covered or minimized and is shown again: the pane

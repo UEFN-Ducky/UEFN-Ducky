@@ -2,6 +2,8 @@
 
 - ``process``: RSS, private bytes, peak working set, threads (by name) and Python's
   allocated blocks.
+- ``python_heap``: the blocks Python's own allocator took (objects up to 512 bytes), and how
+  much of them is in use: what is free there is leftover, not held.
 - ``gc``: what a full collection freed, then live gc-tracked objects by type (top N).
 - ``containers``: the biggest things the app keeps, by approximate deep size: every
   module global outside the standard library (caches, histories, queues, rings and the
@@ -207,6 +209,44 @@ def _native(top: int = 12) -> dict[str, Any]:
     return out
 
 
+_stderr_lock = threading.Lock()
+_MALLOC_LINES = {
+    "arenas": re.compile(r"^# arenas allocated current\s*=\s*([\d,]+)", re.M),
+    "committed": re.compile(r"^[\d,]+ arenas \* [\d,]+ bytes/arena\s*=\s*([\d,]+)", re.M),
+    "used": re.compile(r"^# bytes in allocated blocks\s*=\s*([\d,]+)", re.M),
+}
+
+
+def _malloc_stats() -> str:
+    """What ``sys._debugmallocstats`` prints. It writes to file descriptor 2 only, so that
+    points at a file of ours for the few milliseconds it takes. Another thread's line written
+    then is lost from the log: this runs on demand, never by itself."""
+    import tempfile
+
+    with _stderr_lock, tempfile.TemporaryFile() as out:
+        real = os.dup(2)
+        try:
+            os.dup2(out.fileno(), 2)
+            try:
+                sys._debugmallocstats()
+            finally:
+                os.dup2(real, 2)
+        finally:
+            os.close(real)
+        out.seek(0)
+        return out.read().decode("ascii", "replace")
+
+
+def _python_heap() -> dict[str, Any]:
+    try:
+        text = _malloc_stats()
+        got = {name: int(line.search(text)[1].replace(",", "")) for name, line in _MALLOC_LINES.items()}
+    except (OSError, AttributeError, TypeError, ValueError) as exc:  # no stderr, or another allocator
+        return {"error": str(exc)[:200]}
+    return {"arenas": got["arenas"], "committed_mb": _mb(got["committed"]), "used_mb": _mb(got["used"]),
+            "free_mb": _mb(max(got["committed"] - got["used"], 0))}
+
+
 def _gc(collect: bool, top: int) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if collect:
@@ -369,7 +409,8 @@ def report(*, start_trace: bool = False, stop_trace: bool = False, collect: bool
            top: int = TOP, walk_budget_s: float = WALK_BUDGET_S) -> dict[str, Any]:
     started = time.monotonic()
     top = max(1, min(int(top or TOP), 200))
-    out: dict[str, Any] = {"process": _process(), "native": _native(), "gc": _gc(collect, top),
+    out: dict[str, Any] = {"process": _process(), "native": _native(), "python_heap": _python_heap(),
+                           "gc": _gc(collect, top),
                            "containers": _containers(top, max(1.0, float(walk_budget_s)))}
     traced = _trace(bool(start_trace), bool(stop_trace), min(top, TRACE_TOP))
     if traced is not None:

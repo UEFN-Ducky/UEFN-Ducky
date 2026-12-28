@@ -16,6 +16,12 @@ export const SANDBOX_PAGE_SLOTS = [
   "builds",
   "volumes",
   "storage",
+  "models",
+  "settings",
+  "templates",
+  "usage",
+  "all-logs",
+  "tools",
 ] as const;
 export type SandboxPageId = (typeof SANDBOX_PAGE_SLOTS)[number];
 
@@ -148,6 +154,25 @@ export function rovingIndex(key: string, index: number, count: number): number |
     default:
       return null;
   }
+}
+
+const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex='-1'])";
+
+/** Keys of a modal window: Escape closes it, and Tab goes round inside it, never to the page behind. */
+export function modalKeys(e: { key: string; shiftKey: boolean; currentTarget: HTMLElement; preventDefault(): void; stopPropagation(): void }, onClose: () => void): void {
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    return onClose();
+  }
+  if (e.key !== "Tab") return;
+  const box = e.currentTarget;
+  const stops = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)];
+  const at = box.ownerDocument.activeElement;
+  const edge = e.shiftKey ? stops[0] : stops[stops.length - 1];
+  if (stops.length && at !== edge && at !== box) return;
+  if (at === box && !e.shiftKey && stops.length) return;
+  e.preventDefault();
+  (e.shiftKey ? stops[stops.length - 1] : stops[0])?.focus();
 }
 
 /** Remember the focused element; the returned function puts focus back if it is still mounted. */

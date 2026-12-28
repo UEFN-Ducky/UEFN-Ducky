@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 _procs: dict[str, subprocess.Popen] = {}
 _procs_lock = threading.Lock()
@@ -22,6 +22,9 @@ _writers: dict[str, "StdinWriter"] = {}
 _stop_requesters: dict[str, Callable[[], object]] = {}
 # conv id -> the adapter's send_user_message(steer_id, text): a real user message mid-turn.
 _message_senders: dict[str, Callable[[str, str], object]] = {}
+# conv id -> what the agent was sent -> the person's own words in it (send_user_message's note), and
+# what Ducky says once the agent read it. A message of Ducky's own has no words to show.
+_own_words: dict[str, dict[str, tuple[str, str]]] = {}
 # conv id -> the adapter's stop_helper(helper_id): end one of the turn's quick helpers.
 _helper_stoppers: dict[str, Callable[[str], object]] = {}
 
@@ -167,10 +170,29 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+def _note_pid(conv_id: str, pid: int) -> None:
+    """``agent_pids/<chat>.json`` names the chat's running CLI (0: none runs), so Ducky's memory
+    list can say whose it is (the Rust backend's ``api/health/memory.rs`` reads it)."""
+    if not conv_id or not all(c.isalnum() or c in "-_" for c in conv_id):
+        return
+    try:
+        from backend.skills.discovery import appdata_dir
+
+        note = appdata_dir() / "agent_pids" / f"{conv_id}.json"
+        if pid:
+            note.parent.mkdir(parents=True, exist_ok=True)
+            note.write_text(f'{{"pid": {int(pid)}}}', encoding="utf-8")
+        else:
+            note.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001 - a turn never fails for a note
+        pass
+
+
 def register_process(conv_id: str, proc: subprocess.Popen) -> None:
     with _procs_lock:
         prev = _procs.get(conv_id)
         _procs[conv_id] = proc
+        _note_pid(conv_id, proc.pid)
     if prev is not None and prev is not proc:
         try:
             _terminate_process_tree(prev)
@@ -190,6 +212,7 @@ def unregister_process(conv_id: str, proc: subprocess.Popen) -> None:
     with _procs_lock:
         if _procs.get(conv_id) is proc:
             _procs.pop(conv_id, None)
+            _note_pid(conv_id, 0)
 
 
 def set_stop_requester(conv_id: str, request_stop: Callable[[], object] | None) -> None:
@@ -206,21 +229,49 @@ def set_message_sender(conv_id: str, send: Callable[[str, str], object] | None) 
     with _procs_lock:
         if send is None:
             _message_senders.pop(conv_id, None)
+            _own_words.pop(conv_id, None)
         else:
             _message_senders[conv_id] = send
 
 
-def send_user_message(conv_id: str, steer_id: str, text: str) -> bool:
+def send_user_message(conv_id: str, steer_id: str, text: str, note: str = "", then: str = "") -> bool:
     """Give the person's message to the chat's running agent as a user message. False when its
-    adapter can't take one now: the caller puts it in a tool result instead."""
+    adapter can't take one now: the caller puts it in a tool result instead. ``note``: Ducky's
+    word to the agent after it; ``then``: a message of Ducky's own, sent once the agent read this one
+    (:func:`own_words`). The chat never shows either."""
+    sent = f"{text}\n\n{note}" if note else text
     with _procs_lock:
         send = _message_senders.get(conv_id)
+        if send is not None and note:
+            _own_words.setdefault(conv_id, {})[sent] = (text, then)
     if send is None:
         return False
     try:
-        return send(steer_id, text) is True
+        return send(steer_id, sent) is True
     except Exception:
         return False
+
+
+def own_words(conv_id: str, row: dict[str, Any]) -> dict[str, Any] | None:
+    """An adapter's ``user_steered`` event or ``user`` block, with only what the person wrote. None: a
+    message of Ducky's own. The event says the agent read it: what Ducky says next goes out now, so it
+    is there before the agent's reply ends the turn."""
+    if row.get("type") not in ("user_steered", "user"):
+        return row
+    with _procs_lock:
+        known = _own_words.get(conv_id, {})
+        text, then = known.get(str(row.get("text") or ""), (None, ""))
+        send = _message_senders.get(conv_id)
+        if then and row["type"] == "user_steered":
+            known[then] = ("", "")
+    if text is None:
+        return row
+    if then and row["type"] == "user_steered" and send is not None:
+        try:
+            send("", then)
+        except Exception:  # noqa: BLE001 - the agent goes on without it, or ends its turn
+            pass
+    return {**row, "text": text} if text else None
 
 
 def set_helper_stopper(conv_id: str, stop: Callable[[str], object] | None) -> None:

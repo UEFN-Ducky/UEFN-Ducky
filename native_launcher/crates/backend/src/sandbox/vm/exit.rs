@@ -32,9 +32,24 @@ impl Ended {
                 format!("It was stopped by its memory cap ({mb} MB). Do not retry it as is: use less memory, or raise the cap with sandbox_limits.")
             }
             Ended::Budget { mb } => format!(
-                "It was stopped by the sandbox memory budget ({} GB): stop something else, or ask the person to raise it in the Sandbox tab.",
+                "It was stopped by the sandbox memory budget ({} GB). Start it again when there is room, not at once; the person can raise the budget in the Sandbox tab.",
                 gb(*mb)
             ),
+        }
+    }
+
+    /// [`Ended::sentence`], a budget's with what the others use (name, MB), so an agent sees
+    /// that starting it again at once ends the same way.
+    pub fn sentence_with(&self, others: &[(String, u64)]) -> String {
+        let names = listed(others);
+        match self {
+            Ended::Budget { mb } if !names.is_empty() => format!(
+                "It was stopped by the sandbox memory budget ({} GB): the others use {} GB ({names}). \
+                 Start it again when there is room, not at once; the person can raise the budget in the Sandbox tab.",
+                gb(*mb),
+                gb(others.iter().map(|(_, mb)| mb).sum())
+            ),
+            _ => self.sentence(),
         }
     }
 
@@ -47,8 +62,19 @@ impl Ended {
     }
 }
 
+/// `Garage 2.0, Rig 1.8`: who uses how many GB, the most first, the small ones left out.
+pub(crate) fn listed(rows: &[(String, u64)]) -> String {
+    let mut rows: Vec<&(String, u64)> = rows.iter().filter(|(_, mb)| *mb >= 100).collect();
+    rows.sort_by_key(|(_, mb)| std::cmp::Reverse(*mb));
+    let mut names: Vec<String> = rows.iter().take(6).map(|(name, mb)| format!("{name} {:.1}", *mb as f64 / 1024.0)).collect();
+    if rows.len() > names.len() {
+        names.push(format!("{} more", rows.len() - names.len()));
+    }
+    names.join(", ")
+}
+
 /// `4096` → `4`, `1536` → `1.5`.
-fn gb(mb: u64) -> String {
+pub(crate) fn gb(mb: u64) -> String {
     let tenths = (mb as f64 / 1024.0 * 10.0).round() / 10.0;
     if tenths.fract() == 0.0 { format!("{tenths:.0}") } else { format!("{tenths:.1}") }
 }
@@ -141,6 +167,13 @@ mod tests {
         assert_eq!(ended, Ended::Budget { mb: 6144 });
         assert!(ended.sentence().contains("sandbox memory budget (6 GB)") && ended.sentence().contains("Sandbox tab"));
         assert_eq!((ended.kind(), gb(1536)), ("budget", "1.5".to_string()));
+        let others = [("Rig".to_string(), 1843), ("tiny".to_string(), 40), ("Garage".to_string(), 2048)];
+        let said = ended.sentence_with(&others);
+        assert!(said.starts_with("It was stopped by the sandbox memory budget (6 GB): the others use 3.8 GB (Garage 2.0, Rig 1.8). Start it again when there is room"), "{said}");
+        assert_eq!(ended.sentence_with(&[]), ended.sentence());
+        assert_eq!(Ended::Cap { mb: 512 }.sentence_with(&others), Ended::Cap { mb: 512 }.sentence(), "its own cap has nothing to do with the others");
+        let many: Vec<(String, u64)> = (0..8).map(|n| (format!("p{n}"), 1024)).collect();
+        assert!(listed(&many).ends_with("p5 1.0, 2 more"), "{}", listed(&many));
     }
 
     #[test]

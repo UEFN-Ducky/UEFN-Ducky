@@ -43,6 +43,25 @@ pub fn hash(text: &str) -> String {
     Sha256::digest(text.as_bytes())[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// How the hash of a running reply's row starts. The plugin host saves a turn's blocks one
+/// by one (`repos/live_reply.py`): such a row's hash is made of the header and the blocks'
+/// digests, not of the whole JSON. The turn's last save gives the row a normal hash.
+pub const LIVE: &str = "live";
+
+/// The hash a running row holding `message` has; None when no running row holds such.
+fn live_hash(message: &Value, key: &Key) -> Option<String> {
+    let message = message.as_object()?;
+    let mut taken: String = message.get("blocks")?.as_array()?.iter().map(|block| part_digest(&dumps(block), key)[..32].to_string()).collect();
+    let header: Map<String, Value> = message.iter().filter(|(name, _)| *name != "blocks").map(|(name, value)| (name.clone(), value.clone())).collect();
+    taken.push_str(&dumps(&Value::Object(header)));
+    Some(format!("{LIVE}{}", &hash(&taken)[..12]))
+}
+
+/// `message` (normal hash `h`) is still what its copy read when the row's hash was `known`.
+fn untouched(known: Option<&String>, h: &str, message: &Value, key: &Key) -> bool {
+    known.is_some_and(|known| known == h || (known.starts_with(LIVE) && live_hash(message, key).as_ref() == Some(known)))
+}
+
 /// Python's `len(text)`: characters, not bytes.
 fn chars(text: &str) -> usize {
     text.chars().count()
@@ -53,6 +72,11 @@ fn chars(text: &str) -> usize {
 /// ponytail: emptied whole past OPENED_MAX_BYTES; an LRU if a big account keeps refilling it.
 static OPENED: LazyLock<Mutex<(HashMap<(String, String), String>, usize)>> = LazyLock::new(Default::default);
 const OPENED_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// What [`OPENED`] holds, for the memory report.
+pub fn opened_bytes() -> usize {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).1
+}
 
 /// Plaintext of a stored value: sealed ones are opened, rows from before pass as they are.
 pub(super) fn opened(stored: &str, who: &Who) -> Result<String> {
@@ -444,8 +468,8 @@ pub fn encode_rows(conn: &Connection, chat: &Chat, messages: &[Value], rows: &[i
     let mut parts: Parts = Vec::new();
     for seq in seqs(rows, tail, messages.len()) {
         let h = &enc.pre[&seq].1;
-        let based = chat.base.and_then(|base| base.get(seq as usize)) == Some(h);
-        if stored.get(&seq).is_some_and(|(have, _)| have == h || based) {
+        let known = chat.base.and_then(|base| base.get(seq as usize));
+        if stored.get(&seq).is_some_and(|(have, _)| have == h || untouched(known, h, &messages[seq as usize], chat.key)) {
             continue; // unchanged, or another writer's (theirs): not written
         }
         let prep = prep_row(&messages[seq as usize], &bodies[&seq], h.clone(), chat.who, chat.key)?;
@@ -480,7 +504,7 @@ pub fn sync(conn: &Connection, chat: &Chat, messages: &[Value], start: i64, trun
         let mut got = h.clone();
         match row {
             // Unchanged here, changed by another writer since this copy read it: theirs is newer.
-            Some((have, _)) if *have != h && known == Some(&h) => {
+            Some((have, _)) if *have != h && untouched(known, &h, source, chat.key) => {
                 got = have.clone();
                 theirs.push(seq);
             }

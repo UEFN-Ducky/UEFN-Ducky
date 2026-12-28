@@ -190,6 +190,30 @@ mod tests {
         (Arc::clone(&fake), Shared(fake))
     }
 
+    const STARTING: &str = "a Ducky is starting it";
+    const BRINGING_UP: &str = "a Ducky is bringing it up";
+
+    /// [`stop_free`] while nobody holds the locks that answer `free`. A program another test starts
+    /// holds a copy of a lock's file until it runs, so those answers are asked again: 20 times at
+    /// most. Every other answer counts at once.
+    fn stop_unlocked(dir: &Path, driver: &dyn Driver, free: &[&str]) -> Answer {
+        for _ in 1..20 {
+            match stop_free(dir, driver) {
+                Answer::Kept(why) if free.contains(&why.as_str()) => std::thread::sleep(Duration::from_millis(50)),
+                answer => return answer,
+            }
+        }
+        stop_free(dir, driver)
+    }
+
+    /// `look` holds, asked again for the same reason: a lock that was let go reads free soon.
+    fn soon(look: impl Fn() -> bool) -> bool {
+        (0..20).any(|_| look() || {
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        })
+    }
+
     #[test]
     fn the_helper_is_asked_only_for_what_is_left_on() {
         assert_eq!(words_for(Left::default(), 42), None);
@@ -209,33 +233,36 @@ mod tests {
         assert_eq!(stop_free(&dir, &driver), Answer::Stopped);
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
         assert_eq!(*fake.note.lock().unwrap(), Some(true), "listed while it still ran, for an uninstall");
-        assert!(engine::hold_start_lock(&dir, Duration::ZERO).is_some() && !engine::bring_up_running(&dir), "the next start waits for nothing");
+        assert!(soon(|| engine::hold_start_lock(&dir, Duration::ZERO).is_some()), "the next start waits for nothing");
+        assert!(soon(|| !engine::bring_up_running(&dir)), "no bring-up is left marked");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_machine_someone_needs_stays_on() {
         let (dir, (fake, driver)) = (dir("busy"), machine());
-        let kept = |why: &str| assert_eq!(stop_free(&dir, &driver), Answer::Kept(why.into()));
+        let kept = |why: &str, free: &[&str]| assert_eq!(stop_unlocked(&dir, &driver, free), Answer::Kept(why.into()));
+        let both = [STARTING, BRINGING_UP];
         // A Ducky opened meanwhile holds the start lock, or brings the machine up without it.
         let start = engine::hold_start_lock(&dir, Duration::ZERO);
-        kept("a Ducky is starting it");
+        kept(STARTING, &[]);
         drop(start);
         let mark = engine::mark_bringing_up(&dir);
-        kept("a Ducky is bringing it up");
+        kept(BRINGING_UP, &[STARTING]);
         drop(mark);
         fake.others.store(true, Ordering::SeqCst);
-        kept("another Ducky uses it");
+        kept("another Ducky uses it", &both);
         fake.others.store(false, Ordering::SeqCst);
         assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 0, "none of them needs a program to run");
         // A stack that keeps running after the close; an idle box is no work.
         *fake.ps.lock().unwrap() = r#"[{"Names":["db"],"State":"running"}]"#.into();
-        kept("a container works in it");
+        kept("a container works in it", &both);
         assert_eq!((fake.stops.load(Ordering::SeqCst), *fake.note.lock().unwrap()), (0, None));
         // A stop that fails leaves no note: the machine may still run.
         *fake.ps.lock().unwrap() = "[]".into();
         fake.stop_fails.store(true, Ordering::SeqCst);
-        assert!(matches!(stop_free(&dir, &driver), Answer::Failed(_)));
+        let answer = stop_unlocked(&dir, &driver, &both);
+        assert!(matches!(answer, Answer::Failed(_)), "{answer:?}");
         assert_eq!(*fake.note.lock().unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -303,7 +330,7 @@ mod tests {
         ends.join().unwrap();
         assert!(engine::hold_start_lock(&bring_up, Duration::ZERO).is_none(), "no stop begins under the removal");
         drop(held);
-        assert!(engine::hold_start_lock(&bring_up, Duration::ZERO).is_some());
+        assert!(soon(|| engine::hold_start_lock(&bring_up, Duration::ZERO).is_some()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

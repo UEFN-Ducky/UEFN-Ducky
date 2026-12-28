@@ -66,7 +66,7 @@ impl Session {
                     return Err(format!("HTTPStatusError: HTTP {status}"));
                 }
                 let ctype = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-                let body = response.text().await.map_err(|error| format!("ReadError: {error}"))?;
+                let body = response.text().await.map_err(|error| format!("ReadError: the server answered HTTP {status}, but {}", crate::mcp::unreadable(&error)))?;
                 Ok(Some(if ctype.contains("event-stream") { sse_data(&body).join("\n") } else { body }))
             }
         }

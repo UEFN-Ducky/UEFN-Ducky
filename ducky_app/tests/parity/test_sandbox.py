@@ -177,7 +177,8 @@ def test_fetch_clone_setup_and_mcp_refuse_the_same(rust_store, python) -> None:
         for name, args in (
             ("fetch", {"url": "http://127.0.0.1/x.zip"}), ("fetch", {"url": "ftp://8.8.8.8/x"}), ("fetch", {"url": "http://8.8.8.8:8080/x"}),
             ("clone", {"repo": "git@github.com:a/b.git"}), ("clone", {"repo": "http://8.8.8.8/a.git"}), ("clone", {"repo": "https://10.0.0.1/a.git"}),
-            ("clone", {"repo": "https://localhost/a.git"}), ("setup", {"runtime": "ruby"}), ("setup", {"runtime": ""}),
+            # A language only Rust knows (ruby) answers with its container image instead: runtimes.rs tests that.
+            ("clone", {"repo": "https://localhost/a.git"}), ("setup", {"runtime": "cobol"}), ("setup", {"runtime": ""}),
             ("mcp", {}), ("mcp", {"url": "http://127.0.0.1:1/mcp"}), ("mcp", {"url": "http://8.8.8.8/mcp"}),
         ):
             status, reply = plain(backend.call("sandbox_call", name, {"conv_id": conv, **args}))

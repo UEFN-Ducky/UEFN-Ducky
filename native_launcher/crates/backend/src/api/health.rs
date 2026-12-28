@@ -24,6 +24,7 @@
 #[path = "health_admission.rs"]
 pub mod admission;
 mod findings;
+mod memory;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -512,7 +513,9 @@ fn small_files(base: &Path) -> (Fields, Value, usize) {
     // A sandbox is a chat's folder with its marker, or its own layout (`is_chat_sandbox`).
     let sandbox = |folder: &Path| folder.join(".last_used").is_file() || ["work", "home", "logs"].iter().all(|sub| folder.join(sub).is_dir());
     let named = |name: &str| (1..=80).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    let sandboxes = std::fs::read_dir(base.join("sandboxes")).into_iter().flatten().flatten();
+    // This Ducky's own sandboxes stand where the person put them.
+    let root = if base == crate::app_data_dir() { crate::sandbox::paths::root() } else { base.join("sandboxes") };
+    let sandboxes = std::fs::read_dir(root).into_iter().flatten().flatten();
     let count = sandboxes.filter(|entry| entry.file_name().to_str().is_some_and(named) && entry.path().is_dir() && sandbox(&entry.path())).count();
     (sizes, tool_fallbacks(&falls, now()), count)
 }
@@ -841,32 +844,13 @@ fn program_rows(progs: &[Arc<crate::sandbox::programs::Program>], procs: &Table,
     progs.iter().zip(&trees).map(row).collect()
 }
 
-/// `service.prune`: sandboxes unused for two weeks or whose chat is gone, none with a
-/// running program and none that launched an app. A chat store that can't be read
-/// names no chat gone. The chats removed.
-async fn prune_sandboxes(api: &Arc<Api>) -> Vec<String> {
-    use crate::sandbox::{paths, programs};
-    let busy: HashSet<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
-    let ids = tokio::task::spawn_blocking(paths::list_sandboxes).await.unwrap_or_default();
-    let mut gone: HashSet<String> = HashSet::new();
-    if let Ok(chats) = api.repos.chats().await {
-        for id in ids.iter().filter_map(|row| row["conv_id"].as_str()) {
-            if matches!(chats.conv_account(id.to_string()).await, Ok(None)) {
-                gone.insert(id.to_string());
-            }
-        }
-    }
-    let launched = |dir: &Path| paths::events(dir).iter().any(|event| event["kind"] == "launch" && truthy(&event["name"]));
-    let stale = tokio::task::spawn_blocking(move || {
-        let exists = |id: &str| !gone.contains(id);
-        let stale = paths::stale(paths::now(), Some(&exists));
-        stale.into_iter().filter(|id| !busy.contains(id) && paths::sandbox_dir(id, false).is_ok_and(|dir| !launched(&dir))).collect::<Vec<_>>()
-    });
-    let stale = stale.await.unwrap_or_default();
+/// `service.prune`: clears what `sandbox::prunable` names. The chats removed, or why none was.
+async fn prune_sandboxes(api: &Arc<Api>) -> Result<Vec<String>, String> {
+    let stale = crate::sandbox::prunable(api).await?;
     for id in &stale {
         crate::sandbox::call(api, "clear", &Fields::from_iter([("conv_id".to_string(), json!(id))])).await;
     }
-    stale
+    Ok(stale)
 }
 
 /// `stop_sandbox` (one chat's programs, or every chat's for `all` or none) and
@@ -876,7 +860,14 @@ async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
     let before = rss().await;
     let mut done = Fields::from_iter([("ok".to_string(), true.into()), ("action".to_string(), action.into())]);
     if action == "prune_sandboxes" {
-        done.insert("removed".into(), prune_sandboxes(api).await.into());
+        let (removed, kept) = match prune_sandboxes(api).await {
+            Ok(removed) => (removed, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        done.insert("removed".into(), removed.into());
+        if let Some(why) = kept {
+            done.insert("note".into(), why.into());
+        }
     } else if !target.is_empty() && target != "all" {
         if let Value::Object(said) = crate::sandbox::programs::stop(target, 0).await {
             done.extend(said);
@@ -888,10 +879,22 @@ async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
     done.into()
 }
 
-/// `ducky_health` from an agent's tool server, and the Settings health card.
+/// `ducky_health` from an agent's tool server, and the health page of Settings, which asks for
+/// `detail` "memory": only who uses the memory ([`memory::look`]), a cheap look it may repeat.
 pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    if args.get("detail").is_some_and(|detail| detail == "memory") {
+        return Ok(json!({"ok": true, "memory": memory::look(&api).await}));
+    }
     start_core_wait();
-    snapshot(api, args).await
+    let (report, who) = tokio::join!(snapshot(Arc::clone(&api), args), memory::look(&api));
+    let mut report = report?;
+    if let Some(out) = report.as_object_mut() {
+        // The findings stay last.
+        let found = out.remove("findings").unwrap_or_default();
+        out.insert("memory".into(), who);
+        out.insert("findings".into(), found);
+    }
+    Ok(report)
 }
 
 /// The report itself. Auto-heal asks it without the core-wait meter, which would wake 100
@@ -974,6 +977,8 @@ fn sandbox_idle(vm: Value) -> Value {
         "sampler_ticks": SAMPLER_TICKS.load(SeqCst),
         "engine_calls": ENGINE_CALLS.load(SeqCst),
         "watchdog": crate::sandbox::watchdog::health(),
+        // Programs and file cache apart, so nobody reads the cache as use.
+        "vm_memory": crate::sandbox::vm::memory_back::health(),
     })
 }
 
@@ -1174,8 +1179,11 @@ pub async fn ducky_self_care_run(api: Arc<Api>, args: Fields) -> Result<Value, S
         "compact_history" => return Ok(compact_history(&api).await),
         _ => {}
     }
+    let target = args.get("target").map(super::site::text).unwrap_or_default();
+    if action == "stop_chat" {
+        return Ok(memory::stop_chat(&api, &target).await);
+    }
     if ["stop_sandbox", "prune_sandboxes"].contains(&action.as_str()) {
-        let target = args.get("target").map(super::site::text).unwrap_or_default();
         return Ok(sandbox_care(&api, &action, &target).await);
     }
     let base = api.repos.data_dir().to_path_buf();
@@ -1196,6 +1204,7 @@ pub(super) fn table_of(rows: &Value) -> Table {
         name: pystr(&p["name"]),
         rss: p["rss"].as_u64().unwrap_or(0),
         private: p["private"].as_u64().unwrap_or(0),
+        shown: p["private"].as_u64().unwrap_or(0),
         threads: int(&p["threads"]) as u32,
         handles: int(&p["handles"]) as u32,
         cpu_s: p["cpu_s"].as_f64().unwrap_or(0.0),
@@ -1270,7 +1279,7 @@ mod tests {
         use crate::sandbox::inventory::{ENGINE_CALLS, SAMPLER_TICKS};
         use std::sync::atomic::Ordering::SeqCst;
         let before = sandbox_idle(json!({"state": "stopped"}));
-        for key in ["sandbox_vm", "sampler_ticks", "engine_calls", "watchdog"] {
+        for key in ["sandbox_vm", "sampler_ticks", "engine_calls", "watchdog", "vm_memory"] {
             assert!(before.get(key).is_some(), "{key}: {before}");
         }
         assert_eq!(before["sandbox_vm"]["state"], "stopped");

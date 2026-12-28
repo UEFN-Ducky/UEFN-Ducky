@@ -24,6 +24,13 @@
 //!
 //! `mcp`: the MCP server on stdin/stdout, for an IDE's agent.
 //!
+//! `read-pdf`: one PDF from the web, the file on stdin and its text as JSON on stdout, with
+//! little memory and time (`tools_web::pdf` starts it). No port, no database, no file.
+//!
+//! `sandbox <command> …`: the person's command line for sandboxes (`sandbox::cli`), and
+//! `sandbox-connect <chat>`: what `ssh` starts to reach a Linux sandbox (`sandbox::ssh_door`).
+//! Both ask the running Ducky and start no server of their own.
+//!
 //! `plain-keys`: switch win32 input mode off in the console this runs in
 //! (`terminals::plain_keys` starts it, on Windows).
 //!
@@ -50,6 +57,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::terminals::plain_keys::{self, COMMAND as PLAIN_KEYS};
+use crate::tools_web::pdf::{self, WORD as READ_PDF};
 
 /// `heap-profile` builds: every allocation goes through dhat, so `serve` can report who made it.
 /// Here rather than in a `main.rs`: both binaries (`Ducky-Backend`, the launcher's `--backend`) get it.
@@ -58,7 +66,10 @@ use crate::terminals::plain_keys::{self, COMMAND as PLAIN_KEYS};
 static HEAP: dhat::Alloc = dhat::Alloc;
 
 /// The first word of each command this answers, `--backend`'s own arguments aside.
-pub const COMMANDS: [&str; 9] = ["mcp", "bridge", "migrate", PLAIN_KEYS, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM];
+pub const COMMANDS: [&str; 11] = ["mcp", "bridge", "migrate", PLAIN_KEYS, READ_PDF, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, SANDBOX];
+
+/// The person's command line for sandboxes; its words follow (`sandbox list`).
+pub const SANDBOX: &str = "sandbox";
 
 /// Every `sandbox-*` first word belongs to the backend, unknown ones too (they are refused
 /// there with usage, never taken for a launch).
@@ -449,10 +460,11 @@ fn kept_name(file: &std::path::Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Running containers in a `podman ps --format json` answer.
+/// Running containers in a `podman ps --format json` answer. A project's network gate is no
+/// work: no list shows it, so nobody could stop it first.
 fn running_containers(json: &str) -> Result<usize, String> {
     let list: Vec<serde_json::Value> = serde_json::from_str(json.trim()).map_err(|e| format!("podman ps: {e}"))?;
-    Ok(list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).count())
+    Ok(list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).filter(|c| !crate::sandbox::net_rules::gate::is_gate(c)).count())
 }
 
 /// Ducky's saved-data volumes in a `podman volume ls --format json` answer: the same set the
@@ -868,6 +880,17 @@ pub fn release_freed_memory() -> bool {
     true
 }
 
+/// The commands that talk to the running Ducky, with the words after their own. Their code is
+/// an `i32`: `sandbox run` ends with its program's, and Windows' don't fit an [`ExitCode`].
+fn asks_ducky(args: &[String]) -> Option<i32> {
+    let (first, rest) = args.split_first()?;
+    match first.as_str() {
+        SANDBOX => Some(crate::sandbox::cli::main(rest)),
+        crate::sandbox::ssh_door::WORD => Some(i32::from(crate::sandbox::ssh_door::connect_main(rest))),
+        _ => None,
+    }
+}
+
 /// Run the backend with `args` (argv without the program, and without `--backend`).
 pub fn run(args: Vec<String>) -> ExitCode {
     few_malloc_arenas();
@@ -875,8 +898,15 @@ pub fn run(args: Vec<String>) -> ExitCode {
     if first == Some(PLAIN_KEYS) {
         return if plain_keys::print() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
+    // Before the `sandbox-…` roles, whose prefix `sandbox-connect` shares.
+    if let Some(code) = asks_ducky(&args) {
+        std::process::exit(code);
+    }
     if first.is_some_and(is_sandbox_word) {
         return ExitCode::from(dispatch_sandbox(&args, sandbox_handler));
+    }
+    if first == Some(READ_PDF) {
+        return ExitCode::from(pdf::child());
     }
     if first == Some("migrate") {
         let (ok, line) = crate::store::migrate::cli(&args[1..]);
@@ -1081,6 +1111,41 @@ mod tests {
         }
         assert!(is_command("sandbox-nope"), "unknown sandbox words still go to the backend, to be refused");
         assert!(is_command("mcp") && !is_command("C:/a.verse") && !is_command(""));
+    }
+
+    #[test]
+    fn sandbox_is_a_command() {
+        assert!(is_command("sandbox"));
+        assert!(!is_command("sandboxes") && !is_command("C:/sandbox"));
+        // Its own words and codes, with no Ducky asked: help, and a word it doesn't know.
+        assert_eq!(asks_ducky(&words(&["sandbox", "--help"])), Some(0));
+        assert_eq!(asks_ducky(&words(&["sandbox", "fly"])), Some(i32::from(EXIT_USAGE)));
+    }
+
+    #[test]
+    fn sandbox_connect_reaches_the_door() {
+        assert!(is_command(crate::sandbox::ssh_door::WORD));
+        // The door's own usage: it wants exactly one sandbox.
+        for call in [&["sandbox-connect"][..], &["sandbox-connect", "a", "b"]] {
+            assert_eq!(asks_ducky(&words(call)), Some(i32::from(EXIT_USAGE)));
+        }
+        // `run` asks the door before the roles, which would refuse the word as unknown.
+        assert_eq!(SandboxRole::from_name(crate::sandbox::ssh_door::WORD), None);
+        let source = include_str!("cli.rs");
+        let run = &source[source.find("pub fn run(args: Vec<String>)").unwrap()..];
+        assert!(run.find("asks_ducky(&args)").unwrap() < run.find("is_sandbox_word").unwrap());
+    }
+
+    #[test]
+    fn the_older_words_still_work() {
+        for word in ["mcp", "bridge", "migrate", "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, "sandbox-exec", "sandbox-check", "sandbox-nope"] {
+            assert!(is_command(word), "{word}");
+            assert_eq!(asks_ducky(&words(&[word])), None, "{word} keeps its own route");
+        }
+        assert_eq!(asks_ducky(&[]), None, "a plain start");
+        assert_eq!(asks_ducky(&words(&["--port", "0"])), None);
+        assert_eq!(parse_sandbox(&words(&["sandbox-check", "--full"])).unwrap().role, SandboxRole::Check);
+        assert_eq!(dispatch_sandbox(&words(&["sandbox-nope"]), sandbox_handler), EXIT_USAGE);
     }
 
     #[test]
@@ -1531,6 +1596,11 @@ mod tests {
     fn engine_answers_are_read_strictly() {
         assert_eq!(running_containers(r#"[{"State":"running"},{"State":"exited"},{}]"#), Ok(2));
         assert!(running_containers("Error: not json").is_err());
+        let row = |name: &str, label: &str| format!(r#"{{"State":"running","Names":["{name}"],"Labels":{{"ducky.box":"{label}"}}}}"#);
+        let gate = crate::sandbox::net_rules::gate::gate_name("chat-1");
+        assert_eq!(running_containers(&format!("[{},{}]", row(&gate, "gate"), row("net-build-0123456789ab", "gate"))), Ok(0), "nobody can stop a gate, so it never keeps the VM");
+        // A chat's box is work, and neither the label nor the name alone makes a gate.
+        assert_eq!(running_containers(&format!("[{},{},{}]", row("ducky-chat-1", "1"), row("web", "gate"), row(&gate, ""))), Ok(3));
         assert_eq!(ducky_volumes(r#"[{"Name":"ducky-vol-a"},{"Name":"theirs"}]"#), Ok(words(&["ducky-vol-a"])));
         assert_eq!(inspect_running(r#"[{"State":"running"}]"#), Ok(true));
         assert_eq!(inspect_running(r#"[{"State":"stopped"}]"#), Ok(false));

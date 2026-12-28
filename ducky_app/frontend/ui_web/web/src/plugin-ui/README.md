@@ -78,6 +78,8 @@ await call("prefs.get", { id: "highScore" });
 | `chat.close` / `chat.state` | — | same — close the dock / read it |
 | `window.get` | — | `{ focus, zen }` — whether the panel sits in a window of its own, and whether that covers the monitor (zen) |
 | `window.zen` | `{ on }` | same as `window.get` — zen on or off, only in a window of its own |
+| `panel.restorable` | `{ on? }` | `{ ok }` — this page saves what it shows and opens there again: Ducky may unload it while hidden (say it on each load) |
+| `panel.memory` | `{ mb }` | `{ ok }` — the MB of shapes, pictures and buffers the page holds now, for Ducky's memory report |
 
 ### Docked chat (`chat.*`)
 
@@ -182,8 +184,16 @@ and when it changes.
 window.addEventListener("message", (ev) => {
   const e = ev.data?.channel === "uefn-plugin-ui" ? ev.data.event : null;
   if (e?.type === "panel.visibility") e.visible ? resume() : pause();
+  if (e?.type === "panel.sleep") e.unload ? saveState() : freeWhatCanBeDrawnAgain();
 });
 ```
+
+A tab hidden for 5 minutes gets `{ type: "panel.sleep", unload }`. With `unload: false` the
+page stays: free shapes, pictures and buffers it can make again, and make them on the next
+`panel.visibility`. A page that called `panel.restorable` gets `unload: true`: save where the
+person was (`prefs.set` / `data.put`) within 3 seconds; the page is then removed, and loads
+afresh when its tab is shown. A page with a native browser pane or in a live group is never
+unloaded.
 
 ### Live editing
 

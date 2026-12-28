@@ -63,6 +63,16 @@ const TRACKING_PARAMS: &[&str] = &[
 /// (`FLAGS` in `browser_env.rs`): the blocker refuses those requests itself.
 const CHECKS_LOCAL_SINCE: u32 = 159;
 
+/// The running browser's version; "" when there is none.
+pub(super) fn engine() -> String {
+    with(|p| p.env.clone()).map(|e| read_pwstr(|p| unsafe { e.BrowserVersionString(p) })).unwrap_or_default()
+}
+
+/// This version checks local addresses itself. A version nobody can read counts as a new one.
+pub(super) fn checks_local(version: &str) -> bool {
+    version.split('.').next().and_then(|v| v.parse::<u32>().ok()).is_none_or(|v| v >= CHECKS_LOCAL_SINCE)
+}
+
 /// `host` is this PC or its own network, written as an address or `localhost`.
 fn is_local(host: &str) -> bool {
     match host.parse::<IpAddr>() {
@@ -800,8 +810,7 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile:
         let level = if basic { COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT } else { COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED };
         let _ = p3.SetPreferredTrackingPreventionLevel(level);
     }
-    let version = with(|p| p.env.clone()).map(|e| read_pwstr(|p| e.BrowserVersionString(p))).unwrap_or_default();
-    let unchecked = version.split('.').next().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v < CHECKS_LOCAL_SINCE);
+    let unchecked = !checks_local(&engine());
     if basic || unchecked {
         filter_all(webview)?;
     }
@@ -918,6 +927,12 @@ mod tests {
         assert!(!is_ad_window(&url, "https://www.news.example/"), "the blocker is off there");
         assert!(is_ad_window(&url, "https://other.example/"));
         state(|s| s.off.clear());
+    }
+
+    #[test]
+    fn an_older_engine_leaves_local_addresses_to_us() {
+        assert!(!checks_local("158.0.4300.1") && !checks_local("99.0.1.2 beta"));
+        assert!(checks_local("159.0.4402.55") && checks_local("160.0.1.1 dev") && checks_local(""));
     }
 
     #[test]

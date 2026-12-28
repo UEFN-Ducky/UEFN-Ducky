@@ -18,6 +18,10 @@ It does what the row's steps do, in their order and with their variables (see `w
 - VM build, VM set-up (`guests::setup_vm_on_a_fresh_machine`, its "ready after" line), the walls
   level (`report_level`, VM rows must say vm), the case, then the row's cleanup.
 
+One thing differs from GitHub on Windows, on purpose: the run's sandboxes lie in the root too
+(DUCKY_TESTS_SANDBOX_BASE), never in %ProgramData%\\UEFN-Ducky-<SID>. That folder is empty on a
+runner; here it holds the person's own sandboxes, and a live run on it cleared some of them.
+
 `--per-case-data` keeps the old local mode (no WALLS_LIVE_DATA / DUCKY_FIXTURE_DATA: each case
 in its own folder). `--keep` leaves the VM and the root for another case (`--skip-setup` then
 reuses them). Before each cargo command it waits for 20 GB of free commit (`--gate-gb`, 0 = off).
@@ -82,7 +86,7 @@ VM_NAME = re.compile(r"\b(uefn-ducky-[0-9a-f]{8})\b")
 SETUP_CASE = "guests::setup_vm_on_a_fresh_machine"
 SETUP_READY = "guests::setup_vm_on_a_fresh_machine: ready after"
 # Variables of an earlier local run or the person's shell that would change what the case sees.
-LEAKS = re.compile(r"^(WALLS_LIVE_|DUCKY_FIXTURE_|DUCKY_SOAK_|DUCKY_WALLS_|DUCKY_SANDBOX_WALLS$|DUCKY_TEST_VM_CPUS$|DUCKY_IMAGES_BACKEND$|RUST_TEST_THREADS$)")
+LEAKS = re.compile(r"^(WALLS_LIVE_|DUCKY_FIXTURE_|DUCKY_SOAK_|DUCKY_WALLS_|DUCKY_SANDBOX_WALLS$|DUCKY_TEST_VM_CPUS$|DUCKY_IMAGES_BACKEND$|DUCKY_TESTS_|RUST_TEST_THREADS$)")
 
 
 def windows_matrix(text: str) -> list[dict]:
@@ -131,6 +135,17 @@ def refuse_real_data(root: Path) -> None:
         r = Path(r).resolve()
         if root.resolve() == r or root.resolve() in (r / "UEFN-Ducky").resolve().parents or (r / "UEFN-Ducky").resolve() in root.resolve().parents or root.resolve() == (r / "UEFN-Ducky").resolve():
             raise SystemExit(f"{root} is the person's own data ({r}): give a throwaway --root")
+    # Windows: the installed app's sandboxes are in %ProgramData%\UEFN-Ducky-<SID>. A folder deep
+    # inside one of them (an agent's own sandbox) is a throwaway; that folder itself never is.
+    program_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData").resolve()
+    for d in (root.resolve(), root.resolve().parent):
+        if d.parent == program_data and d.name.lower().startswith("uefn-ducky-"):
+            raise SystemExit(f"{root} is the installed Ducky's own sandbox folder: give a throwaway --root")
+
+
+def own_sandboxes(root: Path) -> dict:
+    """Windows: this run's sandboxes in its own root, for the test process and every child."""
+    return {"DUCKY_TESTS_ISOLATED_APPDATA": "1", "DUCKY_TESTS_SANDBOX_BASE": str(root / "sbx")}
 
 
 def hold_cpus(n: int) -> None:
@@ -269,6 +284,7 @@ def windows_steps(args, root: Path) -> int:
         "COMMIT": subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip(),
     })
     env.pop("DUCKY_SANDBOX_WALLS", None)  # no Windows walls step sets it
+    env.update(own_sandboxes(root))
     if args.target_dir:
         env["CARGO_TARGET_DIR"] = str(args.target_dir)
     toolchain, differs = windows_toolchain(root, env, args.dry_run)

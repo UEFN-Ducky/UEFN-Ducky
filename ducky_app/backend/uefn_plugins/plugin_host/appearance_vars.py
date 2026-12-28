@@ -26,6 +26,7 @@ NAMES = frozenset(
         "btn-pressed",
         "card",
         "card-hover",
+        "chat-answer-color",
         "chat-block-radius",
         "chat-body-color",
         "chat-border-color",

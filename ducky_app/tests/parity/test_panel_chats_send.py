@@ -14,6 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+# Imported before any test runs: test_agent_cli_runner puts a stand-in in ``chats.saves``, and a
+# panel first imported meanwhile keeps that stand-in, so Python's rewind saved nothing.
+import frontend.ui_web.panel_api  # noqa: F401
 from backend.store.repos import chats
 
 _LIST = "_no_project"

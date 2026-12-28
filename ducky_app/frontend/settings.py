@@ -416,6 +416,48 @@ class PanelSettings:
     sandbox_idle_stop_minutes: int = 10
     """Minutes an idle sandbox VM stays up before it stops (1–240)."""
 
+    sandbox_data_dir: str = ""
+    """Folder the sandbox's Linux VM keeps its data in (empty = Ducky's own)."""
+
+    sandbox_vm_disk_gb: int = 0
+    """Largest size of the sandbox VM's disk in GB (0–2048, 0 = as it was made)."""
+
+    sandbox_cleanup_days: int = 0
+    """Clean up sandbox data unused for this many days (0–365, 0 = never)."""
+
+    sandbox_cleanup_gb: int = 0
+    """Clean up sandbox data past this many GB (0–2048, 0 = never)."""
+
+    sandbox_autostart: list[Any] = field(default_factory=list)
+    """Sandbox projects that start with Ducky."""
+
+    sandbox_slow_vm: bool = False
+    """Run sandboxes in a slow, emulated VM on a PC without hardware virtualization."""
+
+    sandbox_project_budgets: dict[str, Any] = field(default_factory=dict)
+    """Sandbox budget per project: {project: {memory_gb, cores}}, 0 = no limit of its own."""
+
+    sandbox_proxy: dict[str, Any] = field(default_factory=dict)
+    """Proxy the sandbox uses. Never a password: the saved secrets hold it."""
+
+    sandbox_certs: list[Any] = field(default_factory=list)
+    """Certificates the sandbox trusts besides the usual ones."""
+
+    sandbox_mirrors: dict[str, Any] = field(default_factory=dict)
+    """Registry mirrors the sandbox pulls images from."""
+
+    sandbox_home_ports: bool = False
+    """Let a sandbox port be opened to the home network. Only the person turns it on."""
+
+    sandbox_own_kubectl: bool = False
+    """Let the person's own kubectl reach the sandbox cluster. Only the person turns it on."""
+
+    sandbox_engine_door: bool = False
+    """Let the person's own tools reach the sandbox engine. Only the person turns it on."""
+
+    sandbox_notices: dict[str, Any] = field(default_factory=dict)
+    """Which sandbox events send a notification."""
+
     prompt_caching_enabled: bool = True
     """Legacy fallback when Anthropic/OpenAI plugin prefs omit promptCaching."""
 
@@ -617,11 +659,23 @@ class PanelSettings:
             ("sandbox_apps_memory_gb", 0.0, 64.0, float, 0.0),
             ("sandbox_apps_cpu_budget", 0, 64, int, 0),
             ("sandbox_idle_stop_minutes", 1, 240, int, 10),
+            ("sandbox_vm_disk_gb", 0, 2048, int, 0),
+            ("sandbox_cleanup_days", 0, 365, int, 0),
+            ("sandbox_cleanup_gb", 0, 2048, int, 0),
         ):
             try:
                 setattr(self, name, max(low, min(high, cast(getattr(self, name)))))
             except (TypeError, ValueError):
                 setattr(self, name, fallback)
+        self.sandbox_data_dir = str(self.sandbox_data_dir or "").strip()
+        for name in ("sandbox_slow_vm", "sandbox_home_ports", "sandbox_own_kubectl", "sandbox_engine_door"):
+            setattr(self, name, getattr(self, name) is True)
+        for name in ("sandbox_autostart", "sandbox_certs"):
+            if not isinstance(getattr(self, name), list):
+                setattr(self, name, [])
+        for name in ("sandbox_project_budgets", "sandbox_proxy", "sandbox_mirrors", "sandbox_notices"):
+            if not isinstance(getattr(self, name), dict):
+                setattr(self, name, {})
         try:
             self.voice_process_talk = max(0.0, min(1.0, float(self.voice_process_talk)))
         except (TypeError, ValueError):

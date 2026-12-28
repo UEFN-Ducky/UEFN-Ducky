@@ -1,0 +1,25 @@
+{
+ "name": "before the repairs (e08a08a53; one round of 10 minutes, its end read 30 s after the last turn, not 150)",
+ "shape": {
+  "minutes": 10.0,
+  "steps": 600,
+  "rounds": 1,
+  "agents": 12,
+  "chats": 300,
+  "history_mb": 50,
+  "plans": 3,
+  "plan_steps": 400,
+  "every_s": 10.0
+ },
+ "numbers": {
+  "host_start": 81.921875,
+  "host_peak": 1532.0703125,
+  "host_after": [410.30859375],
+  "backend_peak": 315.1171875,
+  "backend_after": [125.96484375],
+  "disk_mb_s": 4.6834953961309385,
+  "wait_ms": 0.05,
+  "wait_p95_ms": 21.39,
+  "writes": 1579
+ }
+}

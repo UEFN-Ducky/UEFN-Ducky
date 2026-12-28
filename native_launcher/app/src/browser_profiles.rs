@@ -19,6 +19,11 @@ use super::{downloads, extensions, guard, lock, popup, session, with, Going};
 /// WebView2's name for one of them, before its six letters. The main one is its own `Default`.
 const PREFIX: &str = "ducky-";
 const MAIN: &str = "Default";
+/// The duckies' own: what the web tools read, and where the person answers a site's "are you
+/// human" for them. Named like an added one, so its folder is locked and cleaned up like those.
+pub(super) const DUCKS: &str = "ducky-ducks0";
+/// The Browser window that shows it. The plugin moves the windows of added profiles (`~u…`) away.
+pub(super) const DUCKS_WINDOW: &str = "plugin:browser:browser~duckies";
 /// What WebView2 puts before the name for the folder of every profile but its own `Default`.
 const NAMED: &str = "WV2Profile_";
 /// In the account's folder: removed profiles whose folder is still there, one name per line.
@@ -39,6 +44,9 @@ pub(super) fn from_arg(id: &str) -> Option<String> {
 
 /// The profile of a page: "" for the main one, a private window and another plugin's page.
 pub(super) fn of(pane_id: &str) -> String {
+    if [DUCKS_WINDOW, super::reader::WINDOW].contains(&popup::window_part(pane_id)) {
+        return DUCKS.into();
+    }
     let window = popup::window_part(pane_id).strip_prefix("plugin:browser:browser~u").unwrap_or_default();
     let ours = window.len() == 11 && window.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     if ours { format!("{PREFIX}{}", &window[..6]) } else { String::new() }
@@ -177,6 +185,17 @@ mod tests {
         ] {
             assert_eq!(of(main), "", "{main}");
         }
+    }
+
+    #[test]
+    fn the_duckies_have_a_profile_of_their_own() {
+        assert_eq!(of("plugin:browser:browser~duckies::t1"), DUCKS);
+        assert_eq!(of("plugin:browser:browser~duckiesread::r1"), DUCKS);
+        assert_eq!(of("plugin:browser:browser~duckie::t1"), "");
+        assert_eq!(of("plugin:maps:map~duckies::t1"), "");
+        assert!(is_added(DUCKS), "locked with the others");
+        let kept = |words: &str| super::super::kept("plugin:browser:browser~duckies::t1", words).private;
+        assert!(!kept("keep") && !kept("private"), "the person's answer there has to last");
     }
 
     #[test]

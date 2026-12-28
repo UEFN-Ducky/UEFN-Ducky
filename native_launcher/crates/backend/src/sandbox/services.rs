@@ -11,9 +11,12 @@
 //!   and databases are never rolled back or removed. A change left running by a backend
 //!   exit is `reconcile`d (S6.18 style) before another may start.
 //!
+//! - Shown revisions: `tab` and `agent` read the applied ones back, newest first, with what
+//!   changed and how it ended; a secret-looking value never leaves this file.
+//!
 //! Every engine call goes through `Compose`, the same call shape as vm::stacks::Runner.
 
-#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+#![allow(clippy::disallowed_methods)] // sync code: `tab`, `agent` and async callers wrap it in spawn_blocking
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 // ---------------------------------------------------------------- revisions (S7.22)
 
@@ -104,6 +107,26 @@ pub fn list(dir: &Path, owner: &str, project: &str) -> Vec<Revision> {
     out
 }
 
+/// The copy a stack was just started from (`stacks::apply`), as an applied revision: an agent's
+/// stack has no preview of the Compose page. The same copy started again is no new revision.
+// ponytail: no image ids, so a tag that means another image now shows no change; the page's
+// preview reads them.
+pub fn record_applied(dir: &Path, id: &str, owner: &str, project: &str, checked: &Value, now: u64) -> Result<(), String> {
+    let newest = list(dir, owner, project).into_iter().filter(|r| r.applied.is_some()).max_by_key(|r| (r.applied, r.created));
+    if newest.as_ref().is_some_and(|r| r.checked == *checked) {
+        return Ok(());
+    }
+    // Two starts within one second keep their order.
+    let at = newest.and_then(|r| r.applied).map_or(now, |last| now.max(last + 1));
+    // A check's id is made of the names it was asked with: the same file with other words in it
+    // has the same one, and must not take the older revision's place.
+    let id = if load(dir, id).is_ok() { crate::api::uuid4() } else { id.to_string() };
+    save(dir, &Revision {
+        id, owner: owner.into(), project: project.into(), created: at, expires: at, fingerprint: String::new(),
+        images: BTreeMap::new(), state: String::new(), checked: checked.clone(), applied: Some(at),
+    })
+}
+
 // ---------------------------------------------------------------- the engine call
 
 pub const POLL_SECONDS: u64 = 2;
@@ -179,7 +202,7 @@ fn deps(checked: &Value, service: &str) -> Vec<(String, String)> {
 pub fn order(checked: &Value) -> Result<Vec<String>, String> {
     let all = names(checked);
     let mut done: Vec<String> = Vec::new();
-    // ponytail: O(n²) over at most 12 services (S7.4's cap).
+    // ponytail: O(n²) over at most 50 services (stack_check/limits.rs).
     while done.len() < all.len() {
         let next = all.iter().find(|s| !done.contains(s) && deps(checked, s).iter().all(|(d, _)| done.contains(d) || !all.contains(d)));
         match next {
@@ -571,6 +594,275 @@ pub fn rollback(t: &Target, dir: &Path, id: &str, owner: &str, local_images: &BT
     Ok(out)
 }
 
+// ---------------------------------------------------------------- shown revisions
+
+const MAX_PAGE: usize = 100;
+/// Changes named in one summary; the rest are counted.
+const MAX_WORDS: usize = 4;
+
+/// What the engine side knows about an applied revision.
+struct Ended {
+    /// healthy, unhealthy, done, failed, cancelled, running or applied (outcome not known).
+    state: String,
+    /// The project's name on its rows, which `sandbox_change_*` take.
+    row_project: String,
+}
+
+/// A setting or flag whose value is a secret: the environment's own rule, and the short
+/// spellings a compose file uses (`DB_PASS`, `--requirepass`).
+fn secret_setting(name: &str) -> bool {
+    let name = name.replace(['-', '.'], "_").to_ascii_uppercase();
+    super::walls::environment::secret_name(&name) || ["PASS", "PASSPHRASE", "SALT", "DSN"].iter().any(|end| name.ends_with(end))
+}
+
+/// Numbers for hidden values: the same value has the same number within one project, so a
+/// changed password shows as changed and is still never shown.
+#[derive(Default)]
+struct Hidden(Vec<String>);
+
+impl Hidden {
+    fn mark(&mut self, value: &str) -> String {
+        let at = self.0.iter().position(|v| v == value).unwrap_or_else(|| {
+            self.0.push(value.to_string());
+            self.0.len() - 1
+        });
+        format!("hidden #{}", at + 1)
+    }
+
+    /// `value` of the setting `name` as it may be shown.
+    fn shown(&mut self, name: &str, value: &str) -> String {
+        if !value.is_empty() && secret_setting(name) {
+            return self.mark(value);
+        }
+        let clean = crate::api::privacy::scrub(value);
+        if clean == value { clean } else { format!("{clean} ({})", self.mark(value)) }
+    }
+
+    /// One entry of a list: `NAME=value`, a word after a flag (`--password x`), or a whole
+    /// shell line, read word by word.
+    fn entry(&mut self, before: &str, text: &str) -> String {
+        if text.contains(char::is_whitespace) && !secret_setting(before.trim_start_matches('-')) {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            return words.iter().enumerate().map(|(i, word)| self.entry(if i == 0 { "" } else { words[i - 1] }, word)).collect::<Vec<_>>().join(" ");
+        }
+        if let Some((name, value)) = text.split_once('=') {
+            return format!("{name}={}", self.shown(name.trim_start_matches('-'), value));
+        }
+        let flag = if before.starts_with('-') && !text.starts_with('-') { before.trim_start_matches('-') } else { "" };
+        self.shown(flag, text)
+    }
+}
+
+fn plain(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), String::from)
+}
+
+fn flatten(path: &str, name: &str, value: &Value, hidden: &mut Hidden, out: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Null => {}
+        Value::Object(map) => map.iter().for_each(|(key, value)| flatten(&format!("{path}.{key}"), key, value, hidden, out)),
+        Value::Array(list) if list.iter().any(|v| v.is_object() || v.is_array()) => {
+            list.iter().enumerate().for_each(|(i, value)| flatten(&format!("{path}.{i}"), name, value, hidden, out));
+        }
+        Value::Array(list) => {
+            let words: Vec<String> = list.iter().map(plain).collect();
+            let shown: Vec<String> = words.iter().enumerate().map(|(i, word)| hidden.entry(if i == 0 { "" } else { &words[i - 1] }, word)).collect();
+            out.insert(path.to_string(), shown.join(" "));
+        }
+        value => {
+            out.insert(path.to_string(), hidden.shown(name, &plain(value)));
+        }
+    }
+}
+
+/// A revision's services as `service.setting` -> value, secrets hidden. `image_id` is the
+/// digest the image reference meant at that time.
+fn fields(revision: &Revision, hidden: &mut Hidden) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (service, spec) in revision.checked["services"].as_object().into_iter().flatten() {
+        flatten(service, service, spec, hidden, &mut out);
+        if let Some(id) = spec["image"].as_str().and_then(|image| revision.images.get(image)) {
+            out.insert(format!("{service}.image_id"), id.clone());
+        }
+    }
+    out
+}
+
+/// Every field that differs: `{field, before, after}`; null = not there.
+fn compare(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Vec<Value> {
+    let all: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    all.into_iter().filter(|field| before.get(*field) != after.get(*field)).map(|field| json!({"field": field, "before": before.get(field), "after": after.get(field)})).collect()
+}
+
+/// `postgres:17.2` -> (`postgres`, `17.2`); a registry's port is not a tag.
+fn image_parts(image: &str) -> (&str, &str) {
+    image.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')).unwrap_or((image, ""))
+}
+
+/// What changed from `old` to `new` in a few words: "postgres 17.2 → 18.0 · api environment changed".
+fn in_words(old: &Revision, new: &Revision, changed: &[Value]) -> String {
+    let (was, is) = (names(&old.checked), names(&new.checked));
+    let mut words: Vec<String> = is.iter().filter(|s| !was.contains(s)).map(|s| format!("{s} added")).collect();
+    words.extend(was.iter().filter(|s| !is.contains(s)).map(|s| format!("{s} removed")));
+    for service in is.iter().filter(|s| was.contains(s)) {
+        let mine: Vec<(&str, &Value)> = changed.iter().filter_map(|c| Some((c["field"].as_str()?.strip_prefix(service.as_str())?.strip_prefix('.')?, c))).collect();
+        let image = mine.iter().find(|(setting, _)| *setting == "image").map(|(_, c)| *c);
+        if let Some((before, after)) = image.and_then(|c| Some((c["before"].as_str()?, c["after"].as_str()?))) {
+            let ((repo, from), (now, to)) = (image_parts(before), image_parts(after));
+            words.push(if repo == now && !from.is_empty() && !to.is_empty() { format!("{} {from} → {to}", repo.rsplit('/').next().unwrap_or(repo)) } else { format!("{service} image changed") });
+        } else if mine.iter().any(|(setting, _)| *setting == "image_id") {
+            words.push(format!("{service} image changed"));
+        }
+        let settings: BTreeSet<&str> = mine.iter().map(|(setting, _)| setting.split('.').next().unwrap_or(setting)).filter(|s| !matches!(*s, "image" | "image_id")).collect();
+        words.extend(settings.into_iter().map(|setting| format!("{service} {} changed", setting.replace('_', " "))));
+    }
+    if words.is_empty() {
+        return "nothing changed".into();
+    }
+    let more = words.len().saturating_sub(MAX_WORDS);
+    words.truncate(MAX_WORDS);
+    if more > 0 {
+        words.push(format!("{more} more"));
+    }
+    words.join(" · ")
+}
+
+/// Every applied revision, newest first, numbered per project from its first one. A preview
+/// nobody applied changed nothing, so it isn't one.
+fn told(all: Vec<Revision>, ended: &dyn Fn(&Revision, bool) -> Ended) -> Vec<Value> {
+    let mut projects: BTreeMap<(String, String), Vec<Revision>> = BTreeMap::new();
+    for revision in all.into_iter().filter(|r| r.applied.is_some()) {
+        projects.entry((revision.owner.clone(), revision.project.clone())).or_default().push(revision);
+    }
+    let mut out: Vec<(u64, usize, Value)> = Vec::new();
+    for mut revisions in projects.into_values() {
+        revisions.sort_by_key(|r| (r.applied, r.created));
+        let mut hidden = Hidden::default();
+        let shown: Vec<BTreeMap<String, String>> = revisions.iter().map(|r| fields(r, &mut hidden)).collect();
+        for (i, r) in revisions.iter().enumerate() {
+            let (at, number) = (r.applied.unwrap_or(r.created), i + 1);
+            let summary = if i == 0 { "first version".to_string() } else { in_words(&revisions[i - 1], r, &compare(&shown[i - 1], &shown[i])) };
+            let ended = ended(r, number == revisions.len());
+            out.push((at, number, json!({
+                "id": r.id, "chat_id": r.owner, "project": r.project, "row_project": ended.row_project, "generation": number, "newest": number == revisions.len(),
+                "at": at, "summary": summary, "state": ended.state, "services": names(&r.checked), "images": r.images, "fields": shown[i],
+            })));
+        }
+    }
+    out.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    out.into_iter().map(|(_, _, row)| row).collect()
+}
+
+/// One page after `cursor` (the id of the last row seen, so a new revision shifts nothing), or
+/// with `compare: [id, id]` those two side by side. `chat`: only that chat's.
+fn revisions_answer(all: Vec<Revision>, args: &Map<String, Value>, chat: Option<&str>, ended: &dyn Fn(&Revision, bool) -> Ended) -> Value {
+    use super::panel::refusal;
+    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    let mut rows = told(all.into_iter().filter(|r| chat.is_none_or(|chat| r.owner == chat)).collect(), ended);
+    if let Some(two) = args.get("compare").filter(|v| !v.is_null()) {
+        let ids: Vec<&str> = two.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let [a, b] = ids.as_slice() else { return refusal("invalid", "Name two revisions to compare.".into(), None) };
+        let find = |id: &str| rows.iter().find(|r| r["id"] == id);
+        let (Some(a), Some(b)) = (find(a), find(b)) else { return refusal("not_found", "One of those revisions isn't here.".into(), Some("List the revisions again.")) };
+        if a["project"] != b["project"] || a["chat_id"] != b["chat_id"] {
+            return refusal("invalid", "Those revisions belong to two projects.".into(), None);
+        }
+        let map = |row: &Value| -> BTreeMap<String, String> { serde_json::from_value(row["fields"].clone()).unwrap_or_default() };
+        return json!({"ok": true, "project": a["project"], "before": a["generation"], "after": b["generation"], "changes": compare(&map(a), &map(b))});
+    }
+    let project = text("project");
+    if !project.is_empty() {
+        rows.retain(|r| r["project"] == project.as_str() || r["row_project"] == project.as_str());
+    }
+    let cursor = text("cursor");
+    if !cursor.is_empty() {
+        let Some(at) = rows.iter().position(|r| r["id"] == cursor.as_str()) else { return refusal("invalid", "That page is gone.".into(), Some("List the revisions again.")) };
+        rows.drain(..=at);
+    }
+    let limit = args.get("limit").and_then(Value::as_u64).map_or(MAX_PAGE, |n| (n as usize).clamp(1, MAX_PAGE));
+    let next = if rows.len() > limit { rows[limit - 1]["id"].clone() } else { Value::Null };
+    rows.truncate(limit);
+    json!({"ok": true, "generation": rows.first().map_or(0, |r| r["at"].as_u64().unwrap_or(0)), "items": rows, "next_cursor": next})
+}
+
+/// How the jobs of one apply ended together.
+fn jobs_state(states: &[super::operations::JobState]) -> Option<&'static str> {
+    use super::operations::JobState as S;
+    if states.is_empty() {
+        return None;
+    }
+    let any = |test: fn(&S) -> bool| states.iter().any(test);
+    Some(if any(|s| matches!(s, S::Failed(_) | S::Interrupted | S::Uncertain(_))) {
+        "failed"
+    } else if any(|s| matches!(s, S::Queued | S::Running)) {
+        "running"
+    } else if any(|s| matches!(s, S::Cancelled)) {
+        "cancelled"
+    } else {
+        "done"
+    })
+}
+
+/// The saved revisions with what the job journal and the last listing say. Reads files and
+/// caches only: no engine call. Blocking.
+fn revisions_live(args: &Map<String, Value>, chat: Option<&str>) -> Value {
+    use super::vm::stacks;
+    let dir = stacks::default_root().join("previews");
+    let jobs = super::project_services::operations().list_all();
+    let running = super::inventory::services();
+    let ended = |r: &Revision, newest: bool| {
+        let labels = [r.project.clone(), stacks::project_name(&r.owner, &r.project)];
+        let now: Vec<_> = running.iter().filter(|s| s.owner == r.owner && labels.contains(&s.project)).collect();
+        let row_project = now.first().map_or_else(|| r.project.clone(), |s| s.project.clone());
+        // An apply's jobs carry its preview's id (`project_services::Change::request`).
+        let mark = format!("/{}/", r.id);
+        let states: Vec<_> = jobs.iter().filter(|j| j.key.0.contains(&mark) && !j.key.0.ends_with("#last-good")).map(|j| j.state.clone()).collect();
+        let by_jobs = jobs_state(&states).map(String::from);
+        let by_change = || changes(&dir, &r.owner, &r.project).into_iter().rev().find(|c| r.applied.is_some_and(|at| c.started >= at)).filter(|_| newest).map(|c| c.state);
+        let mut state = by_jobs.or_else(by_change).unwrap_or_else(|| "applied".into());
+        // Only the newest one is what runs now, so only it has a health.
+        if newest && matches!(state.as_str(), "done" | "applied") {
+            if now.iter().any(|s| s.healthy == Some(false)) {
+                state = "unhealthy".into();
+            } else if now.iter().any(|s| s.healthy == Some(true)) && now.iter().all(|s| s.running) {
+                state = "healthy".into();
+            }
+        }
+        Ended { state, row_project }
+    };
+    revisions_answer(read_all::<Revision>(&dir), args, chat, &ended)
+}
+
+/// `sandbox_revisions(cursor, limit)`: every chat's applied revisions, newest first.
+pub async fn tab(_api: std::sync::Arc<crate::api::Api>, _name: &'static str, args: Map<String, Value>) -> Value {
+    if let Some(later) = super::platform_notice::later_here("revisions") {
+        return later;
+    }
+    tokio::task::spawn_blocking(move || revisions_live(&args, None)).await.unwrap_or_else(|error| super::panel::refusal("unknown", error.to_string(), None))
+}
+
+/// The agent's read: its own chat's revisions, a page or `compare: [id, id]`. The chat comes
+/// from the call, never from its arguments.
+pub async fn agent(args: Value, who: Value) -> Value {
+    use super::tools::agent_reads::{caller, failed};
+    if args.get("conv_id").is_some() {
+        return failed("This tool reads this chat only.", "untrusted_caller");
+    }
+    let Some(me) = caller(&who) else { return failed("This tool needs a chat: it reads that chat's revisions.", "no_chat") };
+    if let Some(later) = super::platform_notice::later_here("revisions") {
+        return later;
+    }
+    let args = args.as_object().cloned().unwrap_or_default();
+    let mut out = tokio::task::spawn_blocking(move || revisions_live(&args, Some(&me.chat))).await.unwrap_or_else(|error| failed(&error.to_string(), "unknown"));
+    // A page names what changed; every setting of every revision is only in the comparison.
+    for row in out.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            row.remove("fields");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +1133,78 @@ mod tests {
         assert_eq!(states, ["settled", "done"]);
         assert_eq!(changes(&dir, "chat-1", "shop")[1].id, next.id);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An applied revision of `chat`'s shop: its database's tag and password.
+    fn shown_rev(id: &str, chat: &str, at: u64, tag: &str, password: &str) -> Revision {
+        let image = format!("postgres:{tag}");
+        Revision {
+            id: id.into(), owner: chat.into(), project: "shop".into(), created: at, expires: at + 10, fingerprint: String::new(),
+            images: BTreeMap::from([(image.clone(), format!("sha256:{tag}"))]), state: String::new(),
+            checked: json!({"services": {"db": {"image": image, "command": ["serve", "--password", password],
+                "environment": {"POSTGRES_PASSWORD": password, "MODE": "fast", "URL": format!("postgres://shop:{password}@db/shop")}}}}),
+            applied: Some(at),
+        }
+    }
+
+    fn page(all: &[Revision], args: Value, chat: Option<&str>) -> Value {
+        let ended = |_: &Revision, newest: bool| Ended { state: if newest { "healthy" } else { "done" }.into(), row_project: "ducky-1-shop".into() };
+        revisions_answer(all.to_vec(), args.as_object().unwrap(), chat, &ended)
+    }
+
+    fn ids(out: &Value) -> Vec<&str> {
+        out["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn newest_first_in_pages() {
+        let mut all: Vec<Revision> = [("a1", 10, "17.1"), ("a3", 30, "18.0"), ("a2", 20, "17.2")].iter().map(|(id, at, tag)| shown_rev(id, "chat-1", *at, tag, "p")).collect();
+        all.push(Revision { applied: None, ..shown_rev("a4", "chat-1", 40, "19.0", "p") });
+        let first = page(&all, json!({"limit": 2}), None);
+        assert_eq!((ids(&first), &first["next_cursor"]), (vec!["a3", "a2"], &json!("a2")), "a preview nobody applied is not one");
+        let newest = &first["items"][0];
+        assert_eq!((&newest["generation"], &newest["summary"], &newest["state"]), (&json!(3), &json!("postgres 17.2 → 18.0"), &json!("healthy")));
+        assert_eq!(newest["images"]["postgres:18.0"], "sha256:18.0");
+        // One applied meanwhile doesn't shift the next page.
+        all.push(shown_rev("a5", "chat-1", 50, "18.1", "p"));
+        let second = page(&all, json!({"limit": 2, "cursor": "a2"}), None);
+        assert_eq!((ids(&second), &second["next_cursor"], &second["items"][0]["summary"]), (vec!["a1"], &Value::Null, &json!("first version")));
+        assert_eq!(page(&all, json!({"cursor": "ff"}), None)["code"], "invalid");
+    }
+
+    #[test]
+    fn a_password_is_hidden() {
+        let all = [shown_rev("a1", "chat-1", 10, "17.2", "hunter2-old"), shown_rev("a2", "chat-1", 20, "17.2", "hunter2-new")];
+        let list = page(&all, json!({}), None);
+        let two = page(&all, json!({"compare": ["a1", "a2"]}), None);
+        assert!(!list.to_string().contains("hunter2") && !two.to_string().contains("hunter2"), "{list} {two}");
+        // It still shows that it changed, and what isn't secret stays readable.
+        let row = two["changes"].as_array().unwrap().iter().find(|c| c["field"] == "db.environment.POSTGRES_PASSWORD").unwrap();
+        assert_ne!(row["before"], row["after"]);
+        assert_eq!(list["items"][0]["fields"]["db.environment.MODE"], "fast");
+        assert_eq!(list["items"][0]["summary"], "db command changed · db environment changed");
+        assert_eq!(page(&all, json!({"compare": ["a1"]}), None)["code"], "invalid");
+        let mut hidden = Hidden::default();
+        assert_eq!(hidden.shown("DB_PASS", "abc"), "hidden #1");
+        assert_eq!(hidden.entry("-c", "redis-server --requirepass abc --port 6379"), "redis-server --requirepass hidden #1 --port 6379");
+        assert_eq!(hidden.entry("", "API_TOKEN=xyz"), "API_TOKEN=hidden #2");
+    }
+
+    #[test]
+    fn another_chat_sees_none() {
+        let all = [shown_rev("a1", "chat-1", 10, "17.2", "p"), shown_rev("b1", "chat-2", 20, "17.2", "p")];
+        assert_eq!(ids(&page(&all, json!({}), Some("chat-1"))), ["a1"]);
+        assert!(ids(&page(&all, json!({}), Some("chat-3"))).is_empty());
+        assert_eq!(page(&all, json!({"compare": ["a1", "b1"]}), Some("chat-1"))["code"], "not_found");
+        assert_eq!(page(&all, json!({"compare": ["a1", "b1"]}), None)["code"], "invalid", "two projects");
+    }
+
+    #[test]
+    fn an_apply_ended_as_its_worst_job_did() {
+        use crate::sandbox::operations::JobState as S;
+        assert_eq!(jobs_state(&[]), None);
+        assert_eq!(jobs_state(&[S::Succeeded, S::Succeeded]), Some("done"));
+        assert_eq!(jobs_state(&[S::Succeeded, S::Running]), Some("running"));
+        assert_eq!(jobs_state(&[S::Running, S::Failed("exit 1".into())]), Some("failed"));
     }
 }

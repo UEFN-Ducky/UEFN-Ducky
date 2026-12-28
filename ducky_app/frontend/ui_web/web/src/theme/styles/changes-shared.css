@@ -311,7 +311,6 @@
 
 .changes-row--blocked,
 .changes-row--failed {
-  border-left-color: var(--red);
   background: var(--red-dim);
 }
 

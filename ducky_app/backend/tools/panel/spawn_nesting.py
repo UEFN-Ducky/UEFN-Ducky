@@ -18,9 +18,12 @@ def _dp():
     return ducky_panel
 
 
-def _account_needs_backend(account: str) -> None:
-    """The Rust backend picks a new chat's AI account (``teams/seat_accounts.rs``); a call that
-    ends up here is refused, never seated on another account than the one it named."""
+def _needs_backend(*, thinking: str, account: str) -> None:
+    """The Rust backend checks a new chat's thinking level (``teams/edit_agent.rs``) and picks its
+    AI account (``teams/seat_accounts.rs``); a call that ends up here is refused, never seated on
+    another than the one it named."""
+    if thinking.strip():
+        raise ValueError("thinking needs Ducky's own backend; without it the chat starts with thinking off.")
     if account.strip():
         raise ValueError("account needs Ducky's own backend; without it the chat follows the default account.")
 

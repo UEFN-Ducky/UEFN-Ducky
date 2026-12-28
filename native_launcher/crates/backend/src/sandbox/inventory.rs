@@ -190,15 +190,58 @@ impl Probe for PodmanProbe {
                 let reaped = vm::run_image::reap_stopped(self.engine.as_ref(), &self.owner, rows.iter().map(|r| r.name.as_str()));
                 rows.retain(|r| !reaped.contains(&r.name));
                 let rows = super::rows::with_stack_owners(rows, &vm::stacks::project_owners());
-                super::rows::with_pod_owners(rows, &vm::kube_play::pod_owners(&vm::kube_play::runtime_dir()))
+                let rows = super::rows::with_pod_owners(rows, &vm::kube_play::pod_owners(&vm::kube_play::runtime_dir()));
+                // A unit test never reads this install's records.
+                if cfg!(test) { rows } else { super::rows::with_records(rows, &super::containers::plain_name, &super::containers::volumes_of, &super::watchdog::container_reason) }
             })
         }
     }
 }
 
-/// Images a chat ran or pulled (`sandbox_run(image=...)`), by the name it gave, newest last.
-/// ponytail: in memory only (a restart forgets); an image Ducky built keeps its `ducky.chat` label.
-static RAN_BY: std::sync::LazyLock<std::sync::Mutex<Vec<(String, String)>>> = std::sync::LazyLock::new(Default::default);
+/// Images a chat built, ran or pulled, by the name it gave, newest last. Podman knows of no chat
+/// (a build puts no `ducky.chat` label on its image), so this is kept in a file too: a restart
+/// left every chat without its images.
+static RAN_BY: std::sync::LazyLock<std::sync::Mutex<Vec<(String, String)>>> = std::sync::LazyLock::new(|| {
+    // A unit test never reads this install's list.
+    std::sync::Mutex::new(if cfg!(test) { Vec::new() } else { read_ran(&ran_file()).unwrap_or_else(built_before) })
+});
+
+fn ran_file() -> std::path::PathBuf {
+    crate::app_data_dir().join("sandbox-image-chats.json")
+}
+
+/// None: no list yet, or one that can't be read.
+#[allow(clippy::disallowed_methods)] // one small file, read once in a run
+fn read_ran(file: &std::path::Path) -> Option<Vec<(String, String)>> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// A temp file beside it, then a rename.
+#[allow(clippy::disallowed_methods)] // one small file; callers are on blocking threads
+fn write_ran(file: &std::path::Path, ran: &[(String, String)]) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = file.with_extension("json.tmp");
+    std::fs::write(&part, serde_json::to_vec(ran)?)?;
+    std::fs::rename(&part, file)
+}
+
+/// What the chats' build histories say, for a Ducky that kept no list yet.
+fn built_before() -> Vec<(String, String)> {
+    use super::builds;
+    builds::chats().into_iter().flat_map(|chat| builds::history(&chat).records.into_iter().filter(|r| r.result == "succeeded").map(move |r| (r.target, chat.clone()))).collect()
+}
+
+/// `conv` used `image` last. Whether that is news: only then is the list written.
+fn note_ran(ran: &mut Vec<(String, String)>, image: &str, conv: &str) -> bool {
+    let news = !ran.iter().any(|(name, chat)| name == image && chat == conv);
+    ran.retain(|(name, _)| name != image);
+    ran.push((image.to_string(), conv.to_string()));
+    let over = ran.len().saturating_sub(500);
+    ran.drain(..over);
+    news
+}
 
 /// `conv` ran `image`: its row names that chat, and the cached listings look again.
 pub fn image_ran_by(image: &str, conv: &str) {
@@ -206,10 +249,11 @@ pub fn image_ran_by(image: &str, conv: &str) {
         return;
     }
     if let Ok(mut ran) = RAN_BY.lock() {
-        ran.retain(|(name, _)| name != image);
-        ran.push((image.to_string(), conv.to_string()));
-        let over = ran.len().saturating_sub(500);
-        ran.drain(..over);
+        if note_ran(&mut ran, image, conv) && !cfg!(test) {
+            if let Err(why) = write_ran(&ran_file(), &ran) {
+                tracing::warn!("which chat uses {image} was not saved: {why}");
+            }
+        }
     }
     if let Some(inv) = SHARED.get() {
         inv.invalidate(Some("image"));
@@ -321,8 +365,9 @@ fn services_of(inv: &Inventory) -> Vec<super::resource_control::Service> {
             let project = [s("project"), s("pod"), s("cluster")].into_iter().find(|p| !p.is_empty()).unwrap_or_default();
             let service = if s("service").is_empty() { r.name.clone() } else { s("service") };
             let started = d["started"].as_u64().unwrap_or(0);
-            // Only a current listing says it runs; a saved row is never reported running.
-            let running = snap.live && r.state == "running";
+            // Only a current listing says it runs; a saved row is never reported running. A paused
+            // one holds its memory as a running one does, so the budget counts it too.
+            let running = snap.live && matches!(r.state.as_str(), "running" | "paused");
             Some(super::resource_control::Service {
                 owner: r.owner_chat.clone(),
                 project,
@@ -1010,6 +1055,22 @@ pub(crate) mod tests {
         image_ran_by("", "chat-a");
         image_ran_by("alpine:latest", "");
         assert!(RAN_BY.lock().unwrap().iter().all(|(i, c)| !i.is_empty() && !c.is_empty()), "blank runs are not kept");
+    }
+
+    #[test]
+    fn a_built_image_is_still_its_chats_after_a_restart() {
+        let file = std::env::temp_dir().join(format!("ducky-ran-{}", crate::api::uuid4())).join("chats.json");
+        assert_eq!(read_ran(&file), None, "no list yet");
+        let mut ran = Vec::new();
+        assert!(note_ran(&mut ran, "ducky-c1/plain:1", "c1") && note_ran(&mut ran, "alpine", "c1"));
+        assert!(!note_ran(&mut ran, "ducky-c1/plain:1", "c1"), "known: nothing to write");
+        assert!(note_ran(&mut ran, "alpine", "c2"), "another chat ran it since");
+        write_ran(&file, &ran).unwrap();
+        // As Podman lists a build's image: no label names a chat.
+        let listed = r#"[{"Id":"a1","Names":["localhost/ducky-c1/plain:1"],"Size":1,"Labels":{"ducky.token":"t"}},{"Id":"b2","Names":["docker.io/library/alpine:latest"],"Size":1,"Labels":{}}]"#;
+        let rows = with_runners(crate::sandbox::overview::parse_images(listed).unwrap(), &read_ran(&file).unwrap());
+        assert_eq!(rows.iter().map(|r| r.owner_chat.as_str()).collect::<Vec<_>>(), ["c1", "c2"]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]

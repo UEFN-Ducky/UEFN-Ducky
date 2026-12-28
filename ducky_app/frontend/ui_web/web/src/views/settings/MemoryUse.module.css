@@ -1,0 +1,157 @@
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+.quiet {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.headline {
+  margin: 0;
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.error {
+  margin: 0;
+  color: var(--red);
+  font-size: 13px;
+}
+
+.list,
+.inner,
+.ended ul {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.inner {
+  margin: 10px 0 10px 14px;
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+/* Wraps on a narrow window: the size and the button drop under a long name. */
+.line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+summary.line {
+  cursor: pointer;
+}
+
+.name {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.size {
+  color: var(--fg);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+}
+
+.bar i {
+  display: block;
+  height: 100%;
+  background: var(--blue);
+}
+
+.row[data-kind="chat"] .bar i,
+.row[data-kind="team"] .bar i {
+  background: var(--green);
+}
+
+.row[data-kind="vm"] .bar i {
+  background: var(--purple);
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tab-active);
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+.stop {
+  align-self: flex-start;
+  padding: 3px 12px;
+  border: 1px solid var(--border-light);
+  border-radius: 999px;
+  background: var(--btn-bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.stop:hover:not(:disabled) {
+  background: var(--btn-hover);
+}
+
+.stop:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.ended {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.ended h4 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ended ul {
+  gap: 4px;
+}

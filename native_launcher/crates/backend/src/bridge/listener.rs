@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_PORT: u16 = 4200;
 pub const REQUEST_TIMEOUT_S: f64 = 30.0;
+/// The one command that may take minutes (a big model), whoever sends it.
+const IMPORT: &str = "import_asset";
+const IMPORT_TIMEOUT_S: f64 = 180.0;
 const POST_TIMEOUT_COOLDOWN_S: f64 = 2.0;
 const BUSY_RETRY_SLEEP_S: f64 = 0.15;
 const BUSY_RETRY_SLEEP_MAX_S: f64 = 1.0;
@@ -315,7 +318,10 @@ impl Listener {
             let sent = async {
                 let resp = req.send().await?;
                 let status = resp.status().as_u16();
-                Ok::<_, reqwest::Error>((status, resp.bytes().await?))
+                match resp.bytes().await {
+                    Err(e) if e.is_timeout() => Err(e),
+                    body => Ok((status, body)),
+                }
             }
             .await;
             match sent {
@@ -331,19 +337,26 @@ impl Listener {
                 // Any other HTTP error, or an answer that isn't JSON: something else (or a
                 // listener refusing us) is on the port. Still "not running" for callers, with
                 // what actually answered, so a 403 or another program's page is not a mystery.
-                Ok((status, raw)) if status >= 400 => return Err(BridgeError::Offline(answered(port, status, &raw))),
-                Ok((status, raw)) => return serde_json::from_slice(&raw).map_err(|_| BridgeError::Offline(answered(port, status, &raw))),
+                Ok((status, raw)) if status >= 400 => return Err(BridgeError::Offline(answered(port, status, &raw.unwrap_or_default()))),
+                // It answered, so the command ran: only the answer is lost.
+                Ok((_, Err(e))) if command != "reload_listener" => {
+                    return Err(BridgeError::Timeout(format!(
+                        "{CUT_OFF}{command}' and answered, but {}. The command may have run: check its result before you send it again.",
+                        crate::mcp::unreadable(&e)
+                    )))
+                }
+                Ok((status, Ok(raw))) => return serde_json::from_slice(&raw).map_err(|_| BridgeError::Offline(answered(port, status, &raw))),
                 Err(e) if e.is_timeout() => {
                     tokio::time::sleep(Duration::from_secs_f64(POST_TIMEOUT_COOLDOWN_S)).await;
                     return Err(timed_out(command, timeout, &open_popup_hint().await));
                 }
                 Err(e) if e.is_connect() => return Err(offline_error(port)),
-                Err(_) if command == "reload_listener" => {
+                Ok((_, Err(_))) | Err(_) if command == "reload_listener" => {
                     // The listener restarts its own server: a cut connection is the reload happening.
                     return Ok(json!({"success": true, "result": {"ok": true, "reloaded": true, "note": "The listener restarted before it could answer."}}));
                 }
                 // Reset or cut after the request went out: the command may still run in UEFN.
-                Err(_) => {
+                Ok((_, Err(_))) | Err(_) => {
                     return Err(BridgeError::Timeout(format!(
                         "{CUT_OFF}{command}' but did not answer in time: it may still be running there. Do not send it \
                          again; wait until the editor is idle (ducky_get_status busy=false), then check its result."
@@ -362,6 +375,30 @@ impl Listener {
     /// [`Self::send`] for a tool's caller (`passthrough::IDENTITY_ENV` fields): a change it
     /// makes inside an agent run is journaled for that run (`_record_editor_change`).
     pub async fn send_as(&self, identity: &Value, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        if command == IMPORT {
+            return Box::pin(self.import(identity, params, timeout)).await;
+        }
+        self.send_checked(identity, command, params, timeout).await
+    }
+
+    /// An import: the file is looked at first, before the editor is taken; past Verse errors
+    /// nothing is saved.
+    async fn import(&self, identity: &Value, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
+        let warnings = super::import_check::before(params).await.map_err(BridgeError::Failed)?;
+        let mut params = params.clone();
+        if super::save_first::verse_skip_active().await {
+            if let Some(params) = params.as_object_mut() {
+                params.insert("save".into(), json!(false));
+            }
+        }
+        let mut out = self.send_checked(identity, IMPORT, &params, timeout.max(IMPORT_TIMEOUT_S)).await?;
+        if let Some(out) = out.as_object_mut().filter(|_| !warnings.is_empty()) {
+            out.insert("warnings".into(), json!(warnings));
+        }
+        Ok(out)
+    }
+
+    async fn send_checked(&self, identity: &Value, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {
         let chat = identity["conv_id"].as_str().unwrap_or_default();
         let mutating = !is_read_command(command);
         if mutating {
@@ -507,6 +544,20 @@ mod tests {
     use super::*;
     use crate::store::pyjson::pystr;
     use serde_json::Map;
+
+    /// UEFN ran the command and answered; an antivirus damaged the answer on the way.
+    #[tokio::test]
+    async fn a_damaged_answer_says_the_command_may_have_run() {
+        let app = axum::Router::new().fallback(|| async { axum::Json(json!({"success": true, "result": {}})) });
+        let uefn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = uefn.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(uefn, app).await });
+        let port = crate::mcp::antivirus_stand_in::before(at).await.port();
+        let said = Listener::new(port).post(port, "spawn_actor", &json!({}), 5.0).await.unwrap_err();
+        assert!(said.message().contains("arrived damaged") && said.message().contains("may have run"), "{}", said.message());
+        assert!(!said.message().contains("did not answer") && !said.message().contains("not running"), "{}", said.message());
+        assert_eq!(Listener::new(at.port()).post(at.port(), "spawn_actor", &json!({}), 5.0).await.unwrap()["success"], true);
+    }
 
     #[test]
     fn an_unexpected_answer_says_what_answered() {

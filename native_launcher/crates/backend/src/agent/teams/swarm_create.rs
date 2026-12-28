@@ -21,14 +21,16 @@ use std::sync::{Arc, LazyLock};
 use regex::{NoExpand, Regex};
 use serde_json::{json, Map, Value};
 
-use super::seat_accounts;
+use super::{edit_agent, seat_accounts, seats};
 use super::swarm::{self, walk_groups, walk_seats};
 use super::swarm_preview::{build_preview, parse_agents, price_estimate, questions_for, steps_of, Agents, Answers, DETAILS, DONE_LINE, SUGGESTED_DETAIL, SUGGESTED_MAX_AGENTS, SUGGESTED_PER_GROUP};
 use super::swarm_routing::route;
 use super::tools::{app, caller, field, project_root, resolve_ducky_profile, save_doc, Out};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::chat;
+use crate::agent::plans::tree::{at_mut, flatten, held_by, id, index_path, nodes_of, path_to};
 use crate::agent::turn::agents;
+use crate::agent::turn::keeper::full_body;
 use crate::api::Api;
 use crate::files::lanes::{self, Env};
 use crate::store::pyjson::{dumps_ascii, pystr, repr, truthy};
@@ -44,7 +46,7 @@ sections split by file ownership and interface (a first \"Split:\" step publishe
 the owner's section connects it); more seats starting at once and a shorter longest chain mean less idle time; every test run in \
 one last phase whose `after` names every build section, on one revision; shipping stays with the person. Change the plan, preview \
 again, and tell the person the two numbers.";
-const PLAN_EDIT_SHAPES: &str = "{seat, profile?, paths?, model?, account?} (seat = section title or id), {seat, rename_step|drop_step, to?}, \
+const PLAN_EDIT_SHAPES: &str = "{seat, profile?, paths?, model?, thinking?, account?} (seat = section title or id), {seat, rename_step|drop_step, to?}, \
 {seat, to_group}, {rename, to}, {mute|unmute: group}";
 
 /// `str(x or "")`.
@@ -397,10 +399,72 @@ fn worktree_lanes(tree: &mut [Value], plan: &Value, repo_files: Option<&[String]
 
 // --------------------------------------------------------------------------- the schedule
 
-/// The schedule review of `plan` as it would be seated ([`super::schedule::review`]).
+/// The schedule review of `plan` as it would be seated ([`super::schedule::review`]), its
+/// `Start after:` lines included.
 fn plan_schedule(plan: &Value) -> Value {
-    let (graph, expand) = plan_seats(plan);
-    super::schedule::review(plan, &graph, &step_deps(&graph, &expand))
+    let mut plan = plan.clone();
+    let tree = swarm::seats_from_plan(&plan);
+    for (nid, after) in missing_after(&plan, &tree, &section_ids(&tree)) {
+        if let Some(path) = index_path(nodes_of(&plan), &nid) {
+            if let Some(node) = plan["nodes"].as_array_mut().and_then(|nodes| at_mut(nodes, &path)) {
+                node["after"] = json!(after);
+            }
+        }
+    }
+    let (graph, expand) = plan_seats(&plan);
+    super::schedule::review(&plan, &graph, &step_deps(&graph, &expand))
+}
+
+/// Each seat's section by the seat's name.
+fn section_ids(tree: &[Value]) -> HashMap<String, String> {
+    walk_seats(tree).iter().map(|x| (s(&x["name"]), s(&x["sub_plan"]["id"]))).collect()
+}
+
+/// The `after` links the plan of a new team still lacks, each node's whole list: a seat's or its
+/// group's `start_after`, and what a preview only drew (`Name#2`, `Name`). `ids`: those names'
+/// nodes in the plan. One way to wait, so the keeper starts whoever waited; a drawn link whose
+/// step an edit took away is left out, a wrong `start_after` stays for the plan to refuse.
+fn missing_after(plan: &Value, tree: &[Value], ids: &HashMap<String, String>) -> Vec<(String, Vec<String>)> {
+    fn wanted(nodes: &[Value], above: &[String], known: &dyn Fn(&Value) -> Vec<String>, ids: &HashMap<String, String>, out: &mut Vec<(String, Vec<String>)>) {
+        for node in nodes {
+            let mut waits = above.to_vec();
+            let own = s(&node["start_after"]).trim().to_string();
+            if !own.is_empty() {
+                waits.push(ids.get(&own).cloned().unwrap_or(own));
+            }
+            if node.get("group").is_some() {
+                wanted(&list(&node["seats"]), &waits, known, ids, out);
+                wanted(&list(&node["groups"]), &waits, known, ids, out);
+                continue;
+            }
+            let sub_plan = &node["sub_plan"];
+            waits.extend(known(&sub_plan["after"]));
+            out.push((s(&sub_plan["id"]), waits));
+            for (i, step) in list(&sub_plan["steps"]).iter().enumerate() {
+                if let Some(nid) = ids.get(&format!("{}#{}", s(&node["name"]), i + 1)) {
+                    out.push((nid.clone(), known(&step["after"])));
+                }
+            }
+        }
+    }
+    let nodes: HashMap<String, &Value> = flatten(nodes_of(plan)).into_iter().map(|n| (id(n), n)).collect();
+    let known = |after: &Value| -> Vec<String> {
+        list(after).iter().map(pystr).map(|sid| ids.get(&sid).cloned().unwrap_or(sid)).filter(|sid| nodes.contains_key(sid)).collect()
+    };
+    let mut rows = Vec::new();
+    wanted(tree, &[], &known, ids, &mut rows);
+    rows.into_iter()
+        .filter_map(|(nid, waits)| {
+            let mut after: Vec<String> = list(&nodes.get(&nid)?["after"]).iter().map(pystr).collect();
+            let had = after.len();
+            for sid in waits {
+                if sid != nid && !after.contains(&sid) {
+                    after.push(sid);
+                }
+            }
+            (after.len() > had).then_some((nid, after))
+        })
+        .collect()
 }
 
 /// What a refused build or launch says: the review's problems in one line; None when the
@@ -476,7 +540,7 @@ async fn lead_model(api: &Api, lead: &str) -> String {
 
 fn is_plan_edit(e: &Map<String, Value>) -> bool {
     if e.contains_key("seat") {
-        return ["rename_step", "drop_step", "model", "account", "profile", "paths", "to_group"].iter().any(|k| e.contains_key(*k));
+        return ["rename_step", "drop_step", "model", "thinking", "account", "profile", "paths", "to_group"].iter().any(|k| e.contains_key(*k));
     }
     ["rename", "mute", "unmute"].iter().any(|k| e.contains_key(*k))
 }
@@ -514,9 +578,9 @@ impl PlanStore<'_> {
         call("ducky_plan_move_node", json!({"node_id": node_id, "parent_id": parent_id, "index": index, "chat_id": self.lead}), self.who).await.map(drop)
     }
 
-    /// `swap_seat`: a new chat on `model` (and `account`) in the old member's group with the same
-    /// lane, handed the section; the old id when its group can't be found.
-    async fn swap_seat(&self, api: &Api, seat: &Value, old_id: &str, model: &str, account: &str) -> Result<String, String> {
+    /// `swap_seat`: a new chat on `model` (with `thinking` and `account`) in the old member's group
+    /// with the same lane, handed the section; the old id when its group can't be found.
+    async fn swap_seat(&self, api: &Api, seat: &Value, old_id: &str, model: &str, thinking: &str, account: &str) -> Result<String, String> {
         let old = chat(api, old_id).await.unwrap_or_default();
         let group_id = field(&old, "parent_conv_id");
         if group_id.is_empty() {
@@ -524,7 +588,7 @@ impl PlanStore<'_> {
         }
         let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
         let name = Some(s(&old["title"])).filter(|t| !t.is_empty()).unwrap_or_else(|| s(&seat["name"]));
-        let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "write_allowed": lane, "name": name, "model": model, "account": account}), self.who).await?;
+        let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "write_allowed": lane, "name": name, "model": model, "thinking": thinking, "account": account}), self.who).await?;
         let new = Some(s(&res["member"]["member_conv_id"])).filter(|n| !n.is_empty()).unwrap_or_else(|| old_id.to_string());
         if new != old_id {
             self.update(&s(&seat["sub_plan"]["id"]), json!({"assignee": new})).await?;
@@ -574,7 +638,7 @@ async fn apply_plan_edits(api: &Arc<Api>, store: &PlanStore<'_>, plan: &Value, e
     for e in edits.iter().filter_map(Value::as_object) {
         let has = |k: &str| e.contains_key(k);
         let get = |k: &str| e.get(k).cloned().unwrap_or(Value::Null);
-        if has("seat") && (has("profile") || has("paths") || has("account")) {
+        if has("seat") && (has("profile") || has("paths") || has("thinking") || has("account")) {
             let seat = seat_of(&get("seat"))?;
             let sid = s(&seat["sub_plan"]["id"]);
             let profile = s(&get("profile")).trim().to_string();
@@ -589,9 +653,17 @@ async fn apply_plan_edits(api: &Arc<Api>, store: &PlanStore<'_>, plan: &Value, e
                 bodies.insert(sid.clone(), body);
             }
             let live = s(&seat["assignee"]).trim().to_string();
+            // A live seat changes as it is (a new model below seats a new chat instead).
+            if has("thinking") {
+                let thinking = s(&get("thinking")).trim().to_string();
+                if !live.is_empty() && !thinking.is_empty() && !truthy(&get("model")) {
+                    call("ducky_edit_agent", json!({"conv_id": live, "thinking": thinking}), store.who).await?;
+                }
+                let body = set_line(bodies.get(&sid).map_or("", String::as_str), "Thinking", &thinking);
+                bodies.insert(sid.clone(), body);
+            }
             if has("account") {
                 let account = s(&get("account")).trim().to_string();
-                // A live seat moves as it is (a new model below seats a new chat instead).
                 if !live.is_empty() && !truthy(&get("model")) {
                     call("ducky_set_account", json!({"conv_id": live, "account": account}), store.who).await?;
                 }
@@ -625,8 +697,8 @@ async fn apply_plan_edits(api: &Arc<Api>, store: &PlanStore<'_>, plan: &Value, e
             let old = s(&seat["assignee"]).trim().to_string();
             if !old.is_empty() {
                 // A live seat runs the old model: a new chat takes its section, the old one retires.
-                let account = s(&if has("account") { get("account") } else { seat["account"].clone() });
-                let new = store.swap_seat(api, seat, &old, &model, account.trim()).await?;
+                let [thinking, account] = ["thinking", "account"].map(|name| s(&if has(name) { get(name) } else { seat[name].clone() }).trim().to_string());
+                let new = store.swap_seat(api, seat, &old, &model, &thinking, &account).await?;
                 retire_swapped_seat(api, &old, &new).await?;
             }
         } else if has("seat") && has("to_group") {
@@ -664,26 +736,19 @@ struct Made<'a> {
     made: Vec<String>,
     /// Plan nodes a preview build added.
     nodes: Vec<String>,
-    waiting: Vec<Value>,
-    ready: Vec<String>,
+    seated: Vec<String>,
 }
 
 type Step<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// `seat_in`: a seat invited into its group (a launched plan's planned chat moved in with its
-/// lane), or left waiting on its `start_after` step.
+/// lane).
 fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> Step<'a> {
     Box::pin(async move {
-        let after = s(&seat["start_after"]);
-        if !after.is_empty() {
-            seat["status"] = json!("waiting");
-            ctx.waiting.push(json!({"after": after, "group_id": group_id, "seat": seat.clone()}));
-            return Ok(());
-        }
         let existing = s(&seat["existing"]);
         let cid = if existing.is_empty() {
             let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
-            let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": swarm::chat_title(seat), "model": seat["model"], "account": s(&seat["account"]), "write_allowed": lane}), ctx.who).await?;
+            let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": swarm::chat_title(seat), "model": seat["model"], "thinking": s(&seat["thinking"]), "account": s(&seat["account"]), "write_allowed": lane}), ctx.who).await?;
             let cid = s(&res["member"]["member_conv_id"]);
             ctx.made.push(cid.clone());
             cid
@@ -693,6 +758,9 @@ fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> 
             if truthy(&seat["paths"]) {
                 call("ducky_group_set_lane", json!({"group_id": group_id, "member_conv_id": existing, "write_allowed": seat["paths"]}), ctx.who).await?;
             }
+            if truthy(&seat["thinking"]) {
+                call("ducky_edit_agent", json!({"conv_id": existing, "thinking": seat["thinking"]}), ctx.who).await?;
+            }
             if truthy(&seat["account"]) {
                 call("ducky_set_account", json!({"conv_id": existing, "account": seat["account"]}), ctx.who).await?;
             }
@@ -700,20 +768,14 @@ fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> 
         };
         seat["conv_id"] = json!(cid);
         seat["created"] = json!(true);
-        ctx.ready.push(cid);
+        ctx.seated.push(cid);
         Ok(())
     })
 }
 
-/// `make`: a group made in its parent folder with its seats and groups, or left waiting.
+/// `make`: a group made in its parent folder with its seats and groups.
 fn make<'a>(node: &'a mut Value, parent_folder: String, ctx: &'a mut Made<'_>) -> Step<'a> {
     Box::pin(async move {
-        let after = s(&node["start_after"]);
-        if !after.is_empty() {
-            swarm::walk_seats_mut(std::slice::from_mut(node), &mut |seat| seat["status"] = json!("waiting"));
-            ctx.waiting.push(json!({"after": after, "parent_folder": parent_folder, "group": node.clone()}));
-            return Ok(());
-        }
         let group = call("ducky_group_create", json!({"name": node["group"], "parent_folder_id": parent_folder}), ctx.who).await?;
         let (gid, folder) = (s(&group["id"]), s(&group["folder_id"]));
         if !truthy(&group["reused"]) {
@@ -817,6 +879,17 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
             seat_accounts::choose(&backend, &account).await.map_err(|why| format!("{}: {why}", s(&seat["name"])))?;
         }
     }
+    // A thinking level its model hasn't: the same.
+    let mine = if seats.iter().any(|x| truthy(&x["thinking"])) { chat(api, lead).await } else { None };
+    let mut checked = HashSet::new();
+    for seat in seats.iter().filter(|x| truthy(&x["thinking"]) && truthy(&x["model"]) && !truthy(&x["existing"])) {
+        let (level, model) = (s(&seat["thinking"]), s(&seat["model"]));
+        if checked.insert((model.clone(), level.clone())) {
+            let named = |why: String| format!("{}: {why}", s(&seat["name"]));
+            let choice = seats::model_for_agent(api, &model, mine.as_ref()).await.map_err(named)?;
+            edit_agent::level_for_seat(&choice, &level).await.map_err(named)?;
+        }
+    }
     let targets = known.unwrap_or(seats.as_slice());
     let mut handovers = Vec::new();
     for seat in &seats {
@@ -831,7 +904,9 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
         handovers.push(json!({"from_section": seat["sub_plan"]["id"], "to_section": target["sub_plan"]["id"], "paths": h["paths"]}));
     }
     let home = chat(api, lead).await.map(|c| json!({"folder_id": field(&c, "folder_id"), "parent_conv_id": field(&c, "parent_conv_id")})).unwrap_or(json!({}));
-    let mut ctx = Made { who, made: Vec::new(), nodes: Vec::new(), waiting: Vec::new(), ready: Vec::new() };
+    let mut ctx = Made { who, made: Vec::new(), nodes: Vec::new(), seated: Vec::new() };
+    let store = PlanStore { who, lead };
+    let live = || async { load_plan(api, lead, root).await.ok().flatten().map(Value::Object).unwrap_or_default() };
     let mut led = false;
     let built = async {
         let top = call("ducky_group_create", json!({"name": swarm::short_name(goal)}), who).await?;
@@ -859,9 +934,10 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
             if load_plan(api, lead, root).await.ok().flatten().is_none() {
                 call("ducky_create_plan", json!({"title": goal, "overview": format!("Swarm: {goal}"), "nodes": [], "chat_id": lead}), who).await?;
             }
-            let mut sections = HashMap::new();
+            let mut ids = HashMap::new();
             for seat in walk_seats(&tree) {
-                let job = &preview["jobs"][s(&seat["name"])];
+                let name = s(&seat["name"]);
+                let job = &preview["jobs"][&name];
                 let paths: Vec<String> = list(&job["paths"]).iter().map(pystr).collect();
                 let files = if paths.is_empty() { String::new() } else { format!("Files: {}", paths.join(", ")) };
                 let lines = [s(&job["purpose"]), s(&job["task"]), files, format!("Outputs: {}/", s(&seat["outputs"])), DONE_LINE.to_string()];
@@ -870,17 +946,28 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
                 let sid = s(&res["node"]["id"]);
                 ctx.nodes.push(sid.clone());
                 // Exactly the previewed steps, edits included.
-                for step in list(&seat["sub_plan"]["steps"]) {
+                for (i, step) in list(&seat["sub_plan"]["steps"]).into_iter().enumerate() {
                     let res = call("ducky_plan_add_node", json!({"content": step["content"], "parent_id": sid, "chat_id": lead, "kind": "step", "body_markdown": step["body_markdown"]}), who).await?;
-                    ctx.nodes.push(s(&res["node"]["id"]));
+                    let nid = s(&res["node"]["id"]);
+                    ctx.nodes.push(nid.clone());
+                    ids.insert(format!("{name}#{}", i + 1), nid);
                 }
-                sections.insert(s(&seat["name"]), sid);
+                ids.insert(name, sid);
             }
             swarm::walk_seats_mut(&mut tree, &mut |seat| {
-                if let Some(sid) = sections.get(&s(&seat["name"])) {
+                if let Some(sid) = ids.get(&s(&seat["name"])) {
                     seat["sub_plan"]["id"] = json!(sid);
                 }
             });
+            for (nid, after) in missing_after(&live().await, &tree, &ids) {
+                store.update(&nid, json!({"after": after})).await?;
+            }
+        } else {
+            let plan = live().await;
+            let whole = swarm::seats_from_plan(&plan);
+            for (nid, after) in missing_after(&plan, &whole, &section_ids(&whole)) {
+                store.update(&nid, json!({"after": after})).await?;
+            }
         }
         for node in tree.iter_mut() {
             if node.get("group").is_some() {
@@ -898,7 +985,7 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
         let record = json!({
             "id": root_id, "dir": out_dir, "goal": goal, "lead": lead, "plan_id": if plan_id.is_empty() { lead } else { plan_id },
             "root_group_id": root_id, "root_folder_id": root_folder, "outputs": format!("{out_dir}/outputs"),
-            "handovers": ([list(&old["handovers"]), handovers.clone()].concat()), "waiting": ([list(&old["waiting"]), ctx.waiting.clone()].concat()),
+            "handovers": ([list(&old["handovers"]), handovers.clone()].concat()), "waiting": list(&old["waiting"]),
         });
         // ponytail: with no open project there is no folder for the outputs and the record.
         if !root.is_empty() {
@@ -916,28 +1003,41 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
             return Err(format!("{err}{note}"));
         }
     };
-    // `_start_seats`: each seat's check turn, then its section.
-    let mut started = HashSet::new();
-    for cid in &ctx.ready {
-        let mut text = String::new();
-        swarm::walk_seats_mut(&mut tree, &mut |seat| {
-            if s(&seat["conv_id"]) == *cid {
-                text = swarm::ping_text(seat);
-            }
-        });
-        agents::start_message(cid, &text, "", agents::chat_turn(cid, "agent"));
-        started.insert(cid.clone());
-    }
-    let assign: Vec<(String, String)> = walk_seats(&tree).iter().filter(|x| started.contains(&s(&x["conv_id"]))).map(|x| (s(&x["sub_plan"]["id"]), s(&x["conv_id"]))).collect();
-    for (node, cid) in &assign {
-        call("ducky_plan_update_node", json!({"node_id": node, "chat_id": lead, "assignee": cid}), who).await?;
-    }
+    // `_start_seats`: each seat's check turn, then its section. A seat whose steps all wait gets
+    // its section only: a chat that runs nothing costs nothing, and the keeper starts it the
+    // moment one of its steps can begin (`turn::keeper::open_leaves`), after a restart too.
+    let plan = live().await;
+    let mut held = HashMap::new();
     swarm::walk_seats_mut(&mut tree, &mut |seat| {
-        if started.contains(&s(&seat["conv_id"])) {
-            seat["status"] = json!("assigned");
+        let cid = s(&seat["conv_id"]);
+        if !ctx.seated.contains(&cid) {
+            return;
         }
+        let waits = held_by(&plan, &s(&seat["sub_plan"]["id"]));
+        seat["status"] = json!(if waits.is_empty() { "assigned" } else { "waiting" });
+        held.insert(cid, waits);
     });
-    let waiting: Vec<Value> = ctx.waiting.iter().map(|w| w["after"].clone()).collect();
+    let seats = walk_seats(&tree);
+    for seat in seats.iter().filter(|x| x["status"] == "assigned") {
+        let cid = s(&seat["conv_id"]);
+        agents::start_message(&cid, &swarm::ping_text(seat), "", agents::chat_turn(&cid, "agent"));
+    }
+    let mut waiting: Vec<String> = Vec::new();
+    for seat in seats {
+        let (nid, cid) = (s(&seat["sub_plan"]["id"]), s(&seat["conv_id"]));
+        let Some(waits) = held.get(&cid) else { continue };
+        let mut fields = json!({"assignee": cid});
+        if !waits.is_empty() && !root.is_empty() {
+            // The check turn would have named its folder: its section does.
+            if let Some(node) = path_to(nodes_of(&plan), &nid).pop().cloned() {
+                let owned = root.to_string();
+                let body = tokio::task::spawn_blocking(move || full_body(&node, &owned)).await.map_err(|e| e.to_string())?;
+                fields["body_markdown"] = json!(set_line(&body, "Outputs", &format!("{}/", s(&seat["outputs"]))));
+            }
+        }
+        store.update(&nid, fields).await?;
+        waiting.extend(waits.iter().filter(|sid| !waiting.contains(sid)).cloned().collect::<Vec<_>>());
+    }
     Ok(json!({
         "root_group_id": record["root_group_id"], "lead": lead, "tree": tree, "swarm_id": record["id"], "outputs": record["outputs"],
         "handovers": handovers, "failed": [], "waiting": waiting,
@@ -976,7 +1076,7 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
                     if models.get(s(&e["seat"]).trim()).is_some_and(|m| *m == s(&e["model"]).trim()) {
                         row.as_object_mut()?.shift_remove("model");
                     }
-                    (truthy(&row["model"]) || ["profile", "paths", "account"].iter().any(|k| row.get(*k).is_some())).then_some(row)
+                    (truthy(&row["model"]) || ["profile", "paths", "thinking", "account"].iter().any(|k| row.get(*k).is_some())).then_some(row)
                 })
                 .collect()
         } else {
@@ -1109,7 +1209,8 @@ fn trust_drafts(group_ids: &[String]) -> Result<(), String> {
 /// `launch_plan`: every sub plan of `chat_id`'s plan with a `planned_assignee` and no
 /// `assignee` (any depth) seated through [`build`]: groups nested as the plan (reused when
 /// they exist), the planned ducky invited (or the planned chat moved in) with the section's
-/// Files lane, then started and assigned. A second launch seats nothing.
+/// Files lane, then assigned, and started when one of its steps can begin. A second launch
+/// seats nothing.
 async fn launch_plan(api: &Arc<Api>, chat_id: &str) -> Out {
     let root = project_root(api).await;
     let plan = load_plan(api, chat_id, &root).await?.map(Value::Object).unwrap_or(json!({}));
@@ -1141,7 +1242,7 @@ async fn launch_plan(api: &Arc<Api>, chat_id: &str) -> Out {
     let mut groups = vec![s(&built["root_group_id"])];
     groups.extend(walk_groups(&tree).iter().map(|g| s(&g["group_id"])).filter(|g| !g.is_empty()));
     tokio::task::spawn_blocking(move || trust_drafts(&groups)).await.map_err(|e| e.to_string())??;
-    let seated: Vec<Value> = walk_seats(&tree).iter().filter(|x| x["status"] == "assigned").map(|x| x["name"].clone()).collect();
+    let seated: Vec<Value> = walk_seats(&tree).iter().filter(|x| truthy(&x["conv_id"])).map(|x| x["name"].clone()).collect();
     Ok(merged(json!({"ok": true, "seated": seated}), built))
 }
 
@@ -1187,7 +1288,7 @@ fn seat_row(x: &Value) -> Value {
     for (k, v) in [("profile", json!(s(&x["profile"]))), ("model", json!(name)), ("coding_agent", json!(agent)), ("lane_count", json!(lane)), ("steps", json!(steps))] {
         row[k] = v;
     }
-    for k in ["account", "status"].into_iter().filter(|k| truthy(&x[*k])) {
+    for k in ["thinking", "account", "status"].into_iter().filter(|k| truthy(&x[*k])) {
         row[k] = x[k].clone();
     }
     row
@@ -1326,8 +1427,8 @@ pub(crate) fn normalize_jobs(jobs: &Value, picks: Option<&Value>, profiles: Opti
             "name": name, "purpose": purpose, "task": task, "steps": steps, "paths": paths,
             "kind": routed["kind"], "profile": routed["profile_id"], "suggested_model": routed["model"], "model": text("model"),
         });
-        if !text("account").is_empty() {
-            job["account"] = json!(text("account"));
+        for name in ["thinking", "account"].into_iter().filter(|name| !text(name).is_empty()) {
+            job[name] = json!(text(name));
         }
         out.push(job);
     }
@@ -1521,16 +1622,20 @@ mod tests {
     }
 
     #[test]
-    fn a_sections_account_line_reaches_its_seat_and_its_row() {
+    fn a_sections_account_and_thinking_lines_reach_its_seat_and_its_row() {
         let sec = |body: &str| json!({"nodes": [{"id": "a", "content": "A", "body_markdown": body, "children": [{"id": "a1", "content": "one"}]}]});
-        let tree = swarm::seats_from_plan(&sec("Files: `src/**`\n**Model:** claude_code:opus\n**Account:** `Account 2`"));
+        let tree = swarm::seats_from_plan(&sec("Files: `src/**`\n**Model:** claude_code:opus\n**Thinking:** high\n**Account:** `Account 2`"));
         assert_eq!((tree[0]["account"].clone(), tree[0]["model"].clone()), (json!("Account 2"), json!("claude_code:opus")));
-        assert_eq!(seat_row(&tree[0])["account"], "Account 2");
+        let row = seat_row(&tree[0]);
+        assert_eq!((&row["account"], &row["thinking"], &tree[0]["thinking"]), (&json!("Account 2"), &json!("high"), &json!("high")));
         let plain = swarm::seats_from_plan(&sec("Files: `src/**`"));
-        assert_eq!((plain[0].get("account"), seat_row(&plain[0]).get("account")), (None, None), "no line: as before");
-        assert!(is_plan_edit(json!({"seat": "A", "account": "auto"}).as_object().unwrap()));
-        let jobs = normalize_jobs(&json!([{"name": "Shop", "account": " auto "}, {"name": "HUD"}]), None, None, "");
-        assert_eq!((jobs[0]["account"].clone(), jobs[1].get("account")), (json!("auto"), None));
+        for name in ["account", "thinking"] {
+            assert_eq!((plain[0].get(name), seat_row(&plain[0]).get(name)), (None, None), "no line: as before");
+            assert!(is_plan_edit(json!({"seat": "A", name: "auto"}).as_object().unwrap()));
+        }
+        let jobs = normalize_jobs(&json!([{"name": "Shop", "account": " auto ", "thinking": " low "}, {"name": "HUD"}]), None, None, "");
+        assert_eq!((&jobs[0]["account"], &jobs[0]["thinking"]), (&json!("auto"), &json!("low")));
+        assert_eq!((jobs[1].get("account"), jobs[1].get("thinking")), (None, None));
     }
 
     #[test]
@@ -1558,6 +1663,42 @@ mod tests {
         assert_eq!((&small["schedule"]["seats"], &small["schedule"]["starts"]), (&json!(3), &json!(2)), "B waits for a1");
         assert_eq!(small["seats"][0], json!({"name": "A", "profile": "developer", "model": "", "coding_agent": "", "lane_count": 2, "steps": 1}));
         assert_eq!(slug(2, "Tools & Tests!"), "2-tools-tests");
+    }
+
+    #[test]
+    fn every_way_to_wait_becomes_after_in_the_plan() {
+        let sec = |id: &str, body: &str, after: Value| json!({"id": id, "content": format!("The {id}"), "body_markdown": body, "after": after,
+            "children": [{"id": format!("{id}1"), "content": "Step", "status": "pending", "children": []}]});
+        let plan = json!({"nodes": [
+            sec("build", "Files: `a/**`", json!([])),
+            sec("docs", "Files: `b/**`\nStart after: `build1`", json!(["x"])),
+            {"id": "g", "content": "Tests", "body_markdown": "Start after: The build", "children": [sec("unit", "Start after: docs1", json!([])), sec("live", "", json!(["build"]))]},
+        ]});
+        let tree = swarm::seats_from_plan(&plan);
+        let rows = missing_after(&plan, &tree, &section_ids(&tree));
+        let row = |id: &str, after: &[&str]| (id.to_string(), after.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        // A group's wait is each of its seats'; a seat may be named by its title; what is there already isn't written again.
+        assert_eq!(rows, [row("docs", &["x", "build1"]), row("unit", &["build", "docs1"])]);
+        let wrong = json!({"nodes": [sec("docs", "Start after: nowhere", json!([]))]});
+        let tree = swarm::seats_from_plan(&wrong);
+        assert_eq!(missing_after(&wrong, &tree, &section_ids(&tree)), [row("docs", &["nowhere"])], "the plan refuses it with its name");
+        // Two sections that wait for each other by their lines: refused before a chat is made.
+        let looped = json!({"nodes": [sec("a", "Files: `a/**`\nStart after: b1", json!([])), sec("b", "Files: `b/**`\nStart after: a1", json!([]))]});
+        assert!(schedule_error(&plan_schedule(&looped), "launch").is_some());
+    }
+
+    #[test]
+    fn the_links_a_preview_draws_are_saved_with_real_ids() {
+        let seat = |name: &str, id: &str, after: Value, steps: Value| json!({"name": name, "sub_plan": {"id": id, "after": after, "steps": steps}});
+        let tree = [
+            seat("Integrator", "sec_i", json!([]), json!([{"content": "Pin"}, {"content": "Wire", "after": ["App lead#1", "App lead#9"]}])),
+            json!({"group": "App", "start_after": "Integrator#1", "seats": [seat("App lead", "sec_a", json!(["Integrator#1"]), json!([{"content": "Build"}]))], "groups": []}),
+        ];
+        let ids = HashMap::from([("Integrator", "sec_i"), ("Integrator#1", "i1"), ("Integrator#2", "i2"), ("App lead", "sec_a"), ("App lead#1", "a1")].map(|(k, v)| (k.to_string(), v.to_string())));
+        let plan = json!({"nodes": [{"id": "sec_i", "children": [{"id": "i1"}, {"id": "i2"}]}, {"id": "sec_a", "children": [{"id": "a1"}]}]});
+        let rows = missing_after(&plan, &tree, &ids);
+        // "App lead#9" was cut from the preview: its link goes with it.
+        assert_eq!(rows, [("i2".to_string(), vec!["a1".to_string()]), ("sec_a".to_string(), vec!["i1".to_string()])]);
     }
 
     #[test]

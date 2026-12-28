@@ -89,7 +89,11 @@
 .row[aria-pressed="true"],
 .stages button[aria-pressed="true"] {
   background: var(--tab-active);
-  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.row[aria-pressed="true"] > :first-child,
+.stages button[aria-pressed="true"] > :first-child {
+  font-weight: 600;
 }
 
 .badge {

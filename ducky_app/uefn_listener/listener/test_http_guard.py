@@ -168,6 +168,36 @@ def test_a_negative_length_or_a_non_object_body_gets_400(runtime):
         assert _raw_post(port, body, str(len(body))) == 400
 
 
+def test_only_an_import_may_answer_after_the_short_wait(runtime, monkeypatch, tmp_path):
+    """A big model imports for minutes; anything else that slow sits behind a popup."""
+    import threading
+    import time
+
+    from listener import http
+    from listener.state import command_queue, response_events, responses
+
+    port, unreal = runtime, sys.modules["unreal"]
+    monkeypatch.setenv("UEFN_DUCKY_LOCAL_SECRET_FILE", str(tmp_path / "none"))
+    monkeypatch.setattr(http, "HTTP_TIMEOUT_SEC", 0.1)
+
+    def slow_editor():
+        for _ in range(2):
+            req_id, _command, _params = command_queue.get(timeout=5)
+            time.sleep(0.5)
+            responses[req_id] = {"success": True, "result": {}}
+            unreal._mcp_in_flight = False
+            waiting = response_events.pop(req_id, None)
+            if waiting is not None:
+                waiting.set()
+
+    editor = threading.Thread(target=slow_editor)
+    editor.start()
+    for command, answer in (("import_asset", 200), ("get_level_info", 504)):
+        body = json.dumps({"command": command}).encode()
+        assert _raw_post(port, body, str(len(body))) == answer, command
+    editor.join()
+
+
 def test_errors_file_rotates_past_its_cap(tmp_path, monkeypatch):
     from listener import error_file
 

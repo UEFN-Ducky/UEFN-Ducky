@@ -207,7 +207,7 @@ def _sign_in_in_memory(doc: dict[str, str]) -> None:
     from frontend import remote_trust
 
     store: dict[str, str] = {}
-    secrets.get_key = secrets.get_key_fresh = store.get  # type: ignore[assignment]
+    secrets.get_key = secrets.get_key_fresh = secrets.stored_key = store.get  # type: ignore[assignment]
     secrets.set_key = lambda k, v: store.__setitem__(k, v)  # type: ignore[assignment]
     secrets.clear_key = lambda k: store.pop(k, None)  # type: ignore[assignment]
     base = acct.normalize_base_url(doc.get("base_url") or acct.resolve_base_url())

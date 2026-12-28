@@ -24,6 +24,9 @@ pub struct Proc {
     pub rss: u64,
     /// Private (commit) bytes; resident minus shared on Linux, resident on macOS.
     pub private: u64,
+    /// Memory as Task Manager's list shows it: what only this process holds in RAM (the private
+    /// working set). [`Proc::private`] off Windows.
+    pub shown: u64,
     pub threads: u32,
     pub handles: u32,
     /// User and kernel seconds so far.
@@ -374,6 +377,7 @@ mod windows {
                 name: if name.is_empty() && pid == 0 { "System Idle Process".into() } else { name },
                 rss: info.working_set_size as u64,
                 private: info.pagefile_usage as u64,
+                shown: info.working_set_private_size.max(0) as u64,
                 threads: info.number_of_threads,
                 handles: info.handle_count,
                 cpu_s: (info.user_time + info.kernel_time) as f64 / 1e7,
@@ -560,6 +564,7 @@ fn linux_table(root: &std::path::Path) -> Table {
             name,
             rss: kb("VmRSS:"),
             private: kb("RssAnon:"),
+            shown: kb("RssAnon:"),
             threads: f[17].parse().unwrap_or(0),
             handles: 0,
             cpu_s: ticks(11) + ticks(12),
@@ -600,7 +605,7 @@ fn mac_table(text: &str, now: f64) -> Table {
         let rss = f[2].parse::<u64>().unwrap_or(0) * 1024;
         // The program's path may hold spaces: it is the rest of the line.
         let name = rest.trim().rsplit('/').next().unwrap_or_default().to_string();
-        let proc = Proc { pid, ppid: f[1].parse().unwrap_or(0), name, rss, private: rss, threads: 0, handles: 0, cpu_s: clock_s(f[3]), started: now - clock_s(f[4]) };
+        let proc = Proc { pid, ppid: f[1].parse().unwrap_or(0), name, rss, private: rss, shown: rss, threads: 0, handles: 0, cpu_s: clock_s(f[3]), started: now - clock_s(f[4]) };
         out.insert(pid, proc);
     }
     out
@@ -697,6 +702,7 @@ mod tests {
         let procs = table();
         let mine = &procs[&me];
         assert!(mine.rss > 0 && mine.started > 0.0 && !mine.name.is_empty(), "{mine:?}");
+        assert!(mine.shown > 0 && mine.shown <= mine.rss, "{mine:?}");
         assert!(procs.len() > 5);
         let (args, exe) = cmdline(me);
         assert!(!args.is_empty() && !exe.is_empty(), "{args:?} {exe}");
@@ -772,7 +778,7 @@ mod tests {
         let ps = "    1     0   9000   0:01.50 1-00:00:00 Ss   /sbin/launchd\n  321     1  20480   1:02.00    10:00 S    /Applications/My App.app/Contents/MacOS/My App\n18898   321      0   0:00.00    00:05 Z    (bash)\nnot a row\n";
         let procs = mac_table(ps, 100_000.0);
         assert!(!procs.contains_key(&18898), "a zombie is no running process");
-        assert_eq!(procs[&1], Proc { pid: 1, ppid: 0, name: "launchd".into(), rss: 9_216_000, private: 9_216_000, threads: 0, handles: 0, cpu_s: 1.5, started: 13_600.0 });
+        assert_eq!(procs[&1], Proc { pid: 1, ppid: 0, name: "launchd".into(), rss: 9_216_000, private: 9_216_000, shown: 9_216_000, threads: 0, handles: 0, cpu_s: 1.5, started: 13_600.0 });
         assert_eq!((procs[&321].name.as_str(), procs[&321].cpu_s, procs[&321].started, procs.len()), ("My App", 62.0, 99_400.0, 2));
 
         let root = std::env::temp_dir().join(format!("ducky-proc-{}", std::process::id()));
@@ -792,7 +798,7 @@ mod tests {
         std::fs::write(zombie.join("status"), "Name:\tdefunct-cmd\nState:\tZ (zombie)\n").unwrap();
         let procs = linux_table(&root);
         std::fs::remove_dir_all(&root).unwrap();
-        let expected = Proc { pid: 42, ppid: 7, name: "a (long) name1234".into(), rss: 2_097_152, private: 1_048_576, threads: 3, handles: 0, cpu_s: 3.0, started: 1005.0 };
+        let expected = Proc { pid: 42, ppid: 7, name: "a (long) name1234".into(), rss: 2_097_152, private: 1_048_576, shown: 1_048_576, threads: 3, handles: 0, cpu_s: 3.0, started: 1005.0 };
         assert_eq!(procs, Table::from([(42, expected)]));
     }
 }

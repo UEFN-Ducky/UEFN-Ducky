@@ -69,6 +69,62 @@ describe("CheckDialog", () => {
     expect(within(bad).getByText("Turn on Ducky's Linux VM walls in Settings.")).toBeTruthy();
   });
 
+  it("turns a fixed line green", async () => {
+    const old: CheckLine = { id: "wsl", ok: false, text: "WSL is too old", fix: "Update WSL. Windows asks for an administrator first.", repair: { id: "update_wsl", admin: true } };
+    let repaired = false;
+    const api = {
+      start: vi.fn(async (mode: string) => {
+        if (mode.startsWith("fix:")) repaired = true;
+        return { id: mode };
+      }),
+      result: vi.fn(async (id: string) => {
+        if (id.startsWith("fix:")) return { lines: [{ id: "update_wsl", ok: true, text: "WSL is updated" }], done: true };
+        return { lines: [...QUICK, repaired ? { id: "wsl", ok: true, text: "WSL is up to date" } : old], done: true };
+      }),
+    };
+    render(<CheckDialog api={api} onClose={vi.fn()} pollMs={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "Quick check" }));
+    expect(await screen.findByText("1 of 5 failed.")).toBeTruthy();
+    const button = screen.getByRole("button", { name: "Fix WSL" });
+    // It says what comes before Windows asks.
+    expect(button.textContent).toBe("Fix (asks for an administrator)");
+    fireEvent.click(button);
+    expect(await screen.findByText("All 5 passed.")).toBeTruthy();
+    expect(api.start.mock.calls.map(([mode]) => mode)).toEqual(["quick", "fix:update_wsl", "quick"]);
+    expect((document.querySelector('li[data-line="wsl"]') as HTMLElement).dataset.ok).toBe("true");
+    expect(await screen.findByText("Fixed: WSL is updated.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Fix WSL" })).toBeNull();
+  });
+
+  it("keeps the lines and says why when a fix fails", async () => {
+    const old: CheckLine = { id: "clock", ok: false, text: "the Linux VM's clock is 7 h behind", fix: "Set it.", repair: { id: "clock", admin: false } };
+    const api = {
+      start: vi.fn(async (mode: string) => ({ id: mode })),
+      result: vi.fn(async (id: string) =>
+        id === "fix:clock"
+          ? { lines: [{ id: "clock", ok: false, text: "The clock could not be set.", fix: "Stop and start the VM." }], done: true }
+          : { lines: [old], done: true },
+      ),
+    };
+    render(<CheckDialog api={api} onClose={vi.fn()} pollMs={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "Quick check" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Fix Clock" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("The clock could not be set. Stop and start the VM.");
+    expect(api.start).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "Fix Clock" })).toBeTruthy();
+  });
+
+  it("opens the resets and comes back", async () => {
+    const reset = { preview: vi.fn(async () => ({ ok: false as const, error: "Not now." })), run: vi.fn(), exportVolume: vi.fn() };
+    render(<CheckDialog api={fakeApi([QUICK])} onClose={vi.fn()} pollMs={0} reset={reset} />);
+    fireEvent.click(screen.getByRole("button", { name: "Reset…" }));
+    expect(screen.getByRole("dialog", { name: "Reset the sandbox" })).toBeTruthy();
+    expect((await screen.findByRole("alert")).textContent).toBe("Not now.");
+    expect(reset.run).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("dialog", { name: "Check this PC" })).toBeTruthy();
+  });
+
   it("runs a full check with a real cluster when ticked", async () => {
     const api = fakeApi([QUICK]);
     render(<CheckDialog api={api} onClose={vi.fn()} pollMs={0} />);

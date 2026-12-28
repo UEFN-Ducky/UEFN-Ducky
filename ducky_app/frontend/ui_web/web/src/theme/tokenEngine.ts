@@ -21,6 +21,11 @@ export interface StatusColorDef {
   vars: { bg: string; border: string; text: string; dim: string };
 }
 
+/** A softer text color: darker on a dark theme, lighter on a light one (whose text is dark). */
+function softerText(color: string, ds: number, darker: number, lighter: number): string {
+  return shiftColor(color, 0, ds, hexToHSL(color)[2] < 50 ? lighter : -darker);
+}
+
 const SEMANTIC_COLOR_IDS = ["green", "red", "amber", "blue", "purple", "yellow"] as const;
 
 export const COLOR_TOKENS: TokenDef[] = [
@@ -178,7 +183,7 @@ export const COLOR_TOKENS: TokenDef[] = [
     name: "Dim Text",
     cat: "textborder",
     base: "text",
-    rule: (c) => shiftColor(c, 0, -20, -30),
+    rule: (c) => softerText(c, -20, 30, 25),
     color: true,
   },
   {
@@ -194,7 +199,7 @@ export const COLOR_TOKENS: TokenDef[] = [
     name: "Muted Text",
     cat: "textborder",
     base: "text",
-    rule: (c) => shiftColor(c, 0, -25, -45),
+    rule: (c) => softerText(c, -25, 45, 35),
     color: true,
   },
   { id: "border", name: "Border", cat: "textborder", base: "border", rule: (c) => c, color: true },
@@ -255,7 +260,7 @@ export const GROUPCHAT_COLOR_TOKENS: TokenDef[] = [
     name: "Timestamps & Meta",
     cat: "groupchat",
     base: "text",
-    rule: (c) => shiftColor(c, 0, -25, -40),
+    rule: (c) => softerText(c, -25, 40, 35),
     color: true,
   },
   {

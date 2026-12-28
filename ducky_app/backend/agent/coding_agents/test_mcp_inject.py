@@ -193,7 +193,13 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # member knows such a word as its lead's, but not the same words in a tool result or a web page.
 # +242 (Dec 25 2026): a failed call or lookup is no reason to stop, and what a code runner does
 # with a tool name it does not have (one such error ended a customer's whole job after 17 s).
-PROMPT_CEILING_CHARS = {"island": 36_069, "folder": 29_579}
+# +336 (Dec 27 2026): heavy programs are shared and stopped (sandbox_stats before one over 2 GB,
+# at most two at once in a team): 12 helpers held a sandbox each and waited for four Blenders.
+# +308 (Dec 27 2026): the person's mid-turn message is answered in the chat first, as a full reply
+# (bold answer, sections). Opus 5.6 gave its answer to an angry one in a thought, 3 of 3 times, and
+# the person saw nothing until the job's end; the answers that came were one plain line.
+# +141 (Dec 27 2026): packages and downloaded programs only in the sandbox, the person's hard rule.
+PROMPT_CEILING_CHARS = {"island": 36_854, "folder": 30_364}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])
@@ -205,6 +211,51 @@ def test_the_agent_prompt_does_not_grow_unnoticed(monkeypatch, kind) -> None:
         f"the {kind} prompt is {size} characters, {size - PROMPT_CEILING_CHARS[kind]} over its ceiling: cut "
         "the new text, or raise PROMPT_CEILING_CHARS on purpose"
     )
+
+
+def test_agents_are_told_how_to_research() -> None:
+    """The old text said "call `web_search` once": agents answered from one list of snippets."""
+    from backend.agent.prompt import _rules_body
+
+    coding = bootstrap_system_prompt(project_root="/tmp/p", listener_online=False, conv_id="chat-a")
+    for text in (coding, _rules_body(4200)):
+        for part in ("Quick fact: 1 to 2 searches", "3 to 5 `queries` a call", "open the sources, PDFs too",
+                     "two sources for what matters", "One line per round", "Link each claim to the opened page",
+                     "call a guess an estimate", "`needs_person`: say which page needs a click"):
+            assert part in text, part
+        assert "`web_search` once" not in text and "do not wander" not in text
+    # Claude and Codex may have their own search on (their plugin decides): right either way.
+    assert "your own web search if you have one, else `web_search`" in coding
+    assert "WebSearch" not in coding and "edit, web" not in coding
+
+    skill = Path(__file__).resolve().parents[3] / "frontend/skill_packs/ducky/references/web_research.md"
+    part = skill.read_text(encoding="utf-8").split("## Research a question\n")[1].split("\n## ")[0]
+    assert len(part.strip().splitlines()) <= 40 and "**Example:**" in part
+
+
+def test_every_agent_is_told_packages_stay_in_the_sandbox() -> None:
+    """The person: an agent never downloads a package onto the PC and infects it."""
+    from backend.agent.prompt import _rules_body
+
+    rule = ("Packages, downloaded programs and foreign repos are fetched and run only in the sandbox, never on "
+            "the person's PC, also with Allow everything and also for one quick try.")
+    for text in (bootstrap_system_prompt(project_root="/tmp/p", listener_online=False, conv_id="chat-a"), _rules_body(4200)):
+        assert text.count(rule) == 1
+
+
+def test_heavy_programs_are_shared_and_stopped() -> None:
+    """Twelve helpers once held a sandbox each and waited for four Blenders of 2 to 6 GB."""
+    text = bootstrap_system_prompt(project_root="/tmp/p", listener_online=False, conv_id="chat-a")
+    assert "All scratch work happens in the chat's sandbox" in text  # the walls stay
+    assert "only read, write or look at needs none" in text
+    assert "over 2 GB" in text and "`sandbox_stats`" in text
+    assert "at most two heavy programs at once on a 64 GB PC, one on less" in text
+
+    pack = Path(__file__).resolve().parents[3] / "frontend/skill_packs/ducky"
+    for name in ("SKILL.md", "references/planning.md"):
+        assert "64 GB, one on less" in " ".join((pack / name).read_text(encoding="utf-8").split()), name
+    for name in ("SKILL.md", "references/sandbox.md"):
+        assert "sandbox_stats" in (pack / name).read_text(encoding="utf-8"), name
 
 
 def test_bootstrap_names_the_up_front_tools() -> None:
@@ -277,8 +328,9 @@ def _run_config(monkeypatch, tmp_path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["uefn"]
 
 
-def _stub_app(tmp_path: Path, answer: dict) -> tuple[list, object]:
-    """A stand-in for the app's ``/mcp/run`` behind a ``rust_mcp.json``; what it was asked."""
+def _stub_app(tmp_path: Path, answer: dict, damaged: bool = False) -> tuple[list, object]:
+    """A stand-in for the app's ``/mcp/run`` behind a ``rust_mcp.json``; what it was asked.
+    ``damaged``: as an antivirus that scans local traffic (AVG) hands the answer on."""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -291,7 +343,10 @@ def _stub_app(tmp_path: Path, answer: dict) -> tuple[list, object]:
             data = json.dumps(answer).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
+            if damaged:
+                self.send_header("Transfer-Encoding", "chunked")  # the body stays unchunked
+            else:
+                self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
@@ -332,6 +387,17 @@ def test_a_run_keeps_the_relay_when_the_app_cannot_give_http(monkeypatch, tmp_pa
         server.server_close()
     # The app is gone: the connection is refused.
     assert _run_config(monkeypatch, tmp_path)["command"] == "C:/D/Ducky-Backend.exe"
+
+
+def test_a_run_keeps_the_relay_when_an_antivirus_damages_the_answer(monkeypatch, tmp_path: Path) -> None:
+    block = {"type": "http", "url": "http://127.0.0.1:4399/mcp/r-1", "headers": {"Authorization": "Bearer b"}}
+    asked, server = _stub_app(tmp_path, {"block": block}, damaged=True)
+    try:
+        assert _run_config(monkeypatch, tmp_path)["command"] == "C:/D/Ducky-Backend.exe"
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(asked) == 1  # the app answered: it is the answer that can't be read
 
 
 def test_bridge_adapter_imports_no_backend_or_engines() -> None:

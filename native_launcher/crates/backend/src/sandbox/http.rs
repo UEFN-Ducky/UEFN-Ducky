@@ -75,8 +75,16 @@ pub async fn http(conv_id: &str, port: i64, method: &str, path: &str, body: Opti
             let out = request(port, open, method, path, body, headers, timeout_s).await;
             name_the_cap(out, relay::refused(conv_id, port) > before)
         }
-        Err(why) => fail(why),
+        Err(why) => fail(with_way_in(port, why)),
     }
+}
+
+/// The way in to a container's port, said where the asked port has none: a container listens on
+/// its own network, so its own port number never answers here.
+const CONTAINER_PORT: &str = "For a container's port, call sandbox_publish (or sandbox_k8s_port for a cluster's service) and use the pc_port it answers.";
+
+fn with_way_in(port: u16, why: String) -> String {
+    if why.starts_with(relay::NO_RELAY_YET) || why == relay::not_owned(port) { format!("{why} {CONTAINER_PORT}") } else { why }
 }
 
 /// A call that failed while its forward refused connections met the cap (S3.12): say so.
@@ -122,7 +130,7 @@ async fn request(port: u16, open: u16, method: &str, path: &str, body: Option<&V
         match response.chunk().await {
             Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
             Ok(None) => break,
-            Err(error) => return fail(format!("Nothing answered on port {port}: {error}")),
+            Err(error) => return fail(format!("The program on port {port} answered HTTP {status}, but {}", crate::mcp::unreadable(&error))),
         }
     }
     let truncated = raw.len() > HTTP_MAX;
@@ -181,6 +189,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_damaged_answer_is_not_nothing_answered() {
+        let app = host_echo().await;
+        let open = crate::mcp::antivirus_stand_in::before(([127, 0, 0, 1], app).into()).await.port();
+        let out = request(app, open, "GET", "/", None, &Map::new(), 5.0).await;
+        let said = out["error"].as_str().unwrap();
+        assert!(said.contains("answered HTTP 200") && said.contains("arrived damaged") && !said.contains("Nothing answered"), "{said}");
+    }
+
+    #[tokio::test]
     async fn http_names_the_cap_when_it_meets_it() {
         let app = host_echo().await;
         let relays = relay::Relays::with_caps(relay::IDLE, 0, 0);
@@ -192,6 +209,15 @@ mod tests {
         assert_eq!(name_the_cap(answered.clone(), true), answered, "an app's own error stays");
         let down = fail("Nothing answered on port 1: x");
         assert_eq!(name_the_cap(down.clone(), false), down, "no refusal: not the cap");
+    }
+
+    #[test]
+    fn a_port_with_no_way_in_says_how_a_containers_port_is_reached() {
+        for why in [relay::NO_NATIVE_RELAY.to_string(), relay::not_owned(80)] {
+            let said = with_way_in(80, why.clone());
+            assert!(said.starts_with(&why) && said.contains("sandbox_publish") && said.contains("pc_port"), "{said}");
+        }
+        assert_eq!(with_way_in(80, relay::AT_CAP.into()), relay::AT_CAP, "another reason stays as it is");
     }
 
     #[test]

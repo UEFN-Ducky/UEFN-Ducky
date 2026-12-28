@@ -13,7 +13,7 @@
  */
 import { useEffect } from "react";
 import type { AgentEvent, MessageAuthorDto } from "../types/panel";
-import { installAgentEventBus, subscribeAgentEvents } from "../hooks/useAgentEventBus";
+import { installAgentEventBus, subscribeAgentEvents, subscribeAgentEventsImmediate } from "../hooks/useAgentEventBus";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { onApiReady } from "../hooks/onApiReady";
 import { hasPluginUiTabOpener, pluginUiInstance, requestOpenPluginUiTab } from "../plugin-ui/openPluginUiTab";
@@ -35,6 +35,9 @@ export const UI_CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString
 const WINDOW_METHODS = new Set(["show", "walkthrough_run", "tour_workflow", "navigate", "list_targets"]);
 /** Answered once, by the desktop window that opens plugin tabs (not popped-out windows or the phone). */
 const MAIN_WINDOW_METHODS = new Set(["open_plugin_panel", "browser_pane", "browser_sites"]);
+/** Taken as they arrive. The other events wait for a frame, and a minimized window paints none:
+ * a web search asked for Ducky's browser, heard nothing in time and went on without it. */
+const atOnce = (event: AgentEvent) => event.type === "ui_rpc_request" && MAIN_WINDOW_METHODS.has(event.method ?? "");
 
 /** Settings → "Let Ducky show me things": off = Ducky's Show me only leaves its chat button. */
 async function showMeAutoplay(): Promise<boolean> {
@@ -278,9 +281,10 @@ export function UiRpcBridge() {
         void getApi()?.ui_rpc_respond(requestId, result);
       });
     };
-    const unsubscribe = subscribeAgentEvents((event) => void handler(event));
+    const unsubscribe = subscribeAgentEvents((event) => { if (!atOnce(event)) void handler(event); });
+    const unsubscribeAtOnce = subscribeAgentEventsImmediate((event) => { if (atOnce(event)) void handler(event); });
     const stopReady = onApiReady((api) => void syncPending(api, false));
-    return () => { unsubscribe(); stopReady(); };
+    return () => { unsubscribe(); unsubscribeAtOnce(); stopReady(); };
   }, []);
 
   // Lines of code can be shown too (editor.line.<path>:<n>).

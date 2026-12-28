@@ -144,8 +144,9 @@ fn serve(mut conn: TcpStream, site: &Site) {
     });
     let body = body.replace("COOKIES", &header("cookie"));
     let cache = if extra.contains("Cache-Control:") { "" } else { "Cache-Control: no-store\r\n" };
+    let status = if extra.contains("Location:") { "302 Found" } else { "200 OK" };
     let _ = conn.write_all(
-        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cache}Connection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
+        format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{cache}Connection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
             .as_bytes(),
     );
 }
@@ -653,9 +654,14 @@ fn live_public_page_cannot_reach_localhost() {
     });
     let program = Site::start();
     let page = format!("http://news.example/call?port={}", program.port);
-    assert_eq!(pc.page(TAB, &page, "keep"), "DONE refused");
-    assert!(!program.was_asked("/hit"));
-    assert_eq!(refused_in(TAB), "this PC and its network");
+    let told = pc.page(TAB, &page, "keep");
+    let engine = shield::engine();
+    assert!(!program.was_asked("/hit"), "the program was called: {told}, WebView2 {engine}");
+    // An older engine doesn't check: there our blocker answers in the program's place, and to
+    // the page any answer is one.
+    if shield::checks_local(&engine) {
+        assert_eq!((told.as_str(), refused_in(TAB).as_str()), ("DONE refused", "this PC and its network"), "WebView2 {engine}");
+    }
 }
 
 #[test]

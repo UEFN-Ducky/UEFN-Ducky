@@ -5,6 +5,7 @@
 //! `assignee`, `planned_assignee`, `after` and `nudged_at` when set: the very document the
 //! Python backend stores, so a plan saved by either backend loads in the other.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -410,16 +411,21 @@ pub fn roll_status(plan: &mut Doc) {
     }
 }
 
-/// `todo_progress`: counts over every node, sections too; cancelled ones are not in the total.
+/// The real steps under `nodes`, in tree order: a node with children is a title, not a step.
+pub fn steps(nodes: &[Value]) -> Vec<&Value> {
+    flatten(nodes).into_iter().filter(|n| n.is_object() && is_leaf(n)).collect()
+}
+
+/// `todo_progress`: [`count_steps`] of a plan; an old plan without a tree counts its todos.
 pub fn progress(plan: &Value) -> Value {
-    let flat = flatten(nodes_of(plan));
-    let legacy: Vec<Value>;
-    let statuses: Vec<String> = if flat.is_empty() && truthy(plan) {
-        legacy = plan["todos"].as_array().into_iter().flatten().filter(|t| t.is_object()).cloned().collect();
-        legacy.iter().map(|t| pystr(&t["status"])).collect()
-    } else {
-        flat.iter().map(|n| pystr(&n["status"])).collect()
-    };
+    let nodes = nodes_of(plan);
+    count_steps(if nodes.is_empty() { plan["todos"].as_array().map(Vec::as_slice).unwrap_or_default() } else { nodes })
+}
+
+/// The one count of a plan's steps: titles count nowhere, and a cancelled step is neither
+/// done nor in the total.
+pub fn count_steps(nodes: &[Value]) -> Value {
+    let statuses: Vec<String> = steps(nodes).into_iter().map(|n| pystr(&n["status"])).collect();
     let count = |wanted: &str| statuses.iter().filter(|st| st.as_str() == wanted).count();
     json!({
         "total": statuses.iter().filter(|st| st.as_str() != "cancelled").count(),
@@ -449,6 +455,59 @@ pub fn next_open_leaf(plan: &Value) -> Option<(String, &Value)> {
         }
     }
     pending
+}
+
+/// An open step that can start now, with the sections above it, outermost first.
+pub struct Startable<'a> {
+    pub step: &'a Value,
+    pub above: Vec<&'a Value>,
+}
+
+/// The open steps that can start now, in plan order: neither the step nor a section above it
+/// still waits by `after`. The one rule for the keeper, a solo chat and a new team's seats.
+pub fn can_start(plan: &Value) -> Vec<Startable<'_>> {
+    fn walk<'a>(nodes: &'a [Value], above: &mut Vec<&'a Value>, open: &HashSet<String>, out: &mut Vec<Startable<'a>>) {
+        for node in nodes.iter().filter(|n| n.is_object()) {
+            if node["after"].as_array().into_iter().flatten().any(|sid| open.contains(&pystr(sid))) {
+                continue;
+            }
+            if !is_leaf(node) {
+                above.push(node);
+                walk(children(node), above, open, out);
+                above.pop();
+            } else if matches!(node["status"].as_str(), Some("pending" | "in_progress")) {
+                out.push(Startable { step: node, above: above.clone() });
+            }
+        }
+    }
+    // The last node with an id wins, as in [`waiting_on`].
+    let by_id: HashMap<String, bool> = flatten(nodes_of(plan)).into_iter().map(|n| (id(n), !is_done(&status(n)))).collect();
+    let open: HashSet<String> = by_id.into_iter().filter(|(_, open)| *open).map(|(sid, _)| sid).collect();
+    let mut out = Vec::new();
+    walk(nodes_of(plan), &mut Vec::new(), &open, &mut out);
+    out
+}
+
+/// What keeps `section_id` from starting: the unfinished `after` steps of the sections above
+/// it, its own and its open steps', once each. Empty when one of its steps can start, or none
+/// is open.
+pub fn held_by(plan: &Value, section_id: &str) -> Vec<String> {
+    let path = path_to(nodes_of(plan), section_id);
+    let Some(section) = path.last().copied() else { return Vec::new() };
+    let open: Vec<&Value> = steps(std::slice::from_ref(section)).into_iter().filter(|n| !is_done(&status(n))).collect();
+    if open.is_empty() || can_start(plan).iter().any(|o| id(o.step) == section_id || o.above.iter().any(|n| id(n) == section_id)) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for node in path.into_iter().chain(flatten(children(section)).into_iter().filter(|n| !is_done(&status(n)))) {
+        for wait in waiting_on(plan, node) {
+            let sid = s(&wait["id"]);
+            if !out.contains(&sid) {
+                out.push(sid);
+            }
+        }
+    }
+    out
 }
 
 /// `waiting_on`: the unfinished steps `node` waits for, with their owners.
@@ -535,7 +594,7 @@ mod tests {
         ]});
         let labels: Vec<String> = outline_numbers(nodes_of(&plan)).into_iter().map(|(n, _)| n).collect();
         assert_eq!(labels, ["1", "1.1", "2", "3", "3.1"]);
-        assert_eq!(progress(&plan), json!({"total": 5, "completed": 2, "cancelled": 0, "in_progress": 1, "pending": 2}));
+        assert_eq!(progress(&plan), json!({"total": 3, "completed": 1, "cancelled": 0, "in_progress": 0, "pending": 2}), "titles count nowhere");
         assert_eq!(next_open_leaf(&plan).map(|(n, node)| (n, id(node))), Some(("2".to_string(), "2".to_string())));
         assert_eq!(waiting_on(&plan, &plan["nodes"][1]), [json!({"id": "3", "content": "c", "status": "in_progress", "assignee": "m"})]);
         let path = index_path(nodes_of(&plan), "3a").unwrap();
@@ -543,5 +602,43 @@ mod tests {
         assert_eq!(path_to(nodes_of(&plan), "3a").iter().map(|n| id(n)).collect::<Vec<_>>(), ["3", "3a"]);
         assert_eq!(owners_of(nodes_of(&plan), "3a"), ["m"]);
         assert_eq!(progress(&json!({"todos": [{"status": "completed"}, {"status": "cancelled"}]}))["total"], 1);
+    }
+
+    #[test]
+    fn a_step_can_start_when_neither_it_nor_a_section_above_it_waits() {
+        let step = |id: &str, status: &str, after: &[&str]| json!({"id": id, "content": id, "status": status, "after": after, "children": []});
+        let mut plan = json!({"nodes": [
+            {"id": "build", "status": "pending", "children": [step("b1", "in_progress", &[]), step("b2", "pending", &["b1"])]},
+            {"id": "test", "status": "pending", "after": ["build"], "children": [
+                {"id": "deep", "status": "pending", "children": [step("t1", "pending", &[]), step("t2", "pending", &["t1", "gone"])]}]},
+            {"id": "docs", "status": "pending", "children": [step("d1", "pending", &["b2"]), step("d2", "completed", &[])]},
+            {"id": "over", "status": "completed", "children": [step("o1", "cancelled", &["b1"])]},
+        ]});
+        let can = |plan: &Value| can_start(plan).iter().map(|o| format!("{}<{}", id(o.step), o.above.iter().map(|n| id(n)).collect::<Vec<_>>().join("."))).collect::<Vec<_>>();
+        assert_eq!(can(&plan), ["b1<build"]);
+        assert_eq!(held_by(&plan, "build"), Vec::<String>::new(), "one of its steps can start");
+        assert_eq!(held_by(&plan, "test"), ["build", "t1"]);
+        assert_eq!(held_by(&plan, "deep"), ["build", "t1"], "a section above it holds it too");
+        assert_eq!(held_by(&plan, "docs"), ["b2"]);
+        assert_eq!((held_by(&plan, "over"), held_by(&plan, "nobody")), (vec![], vec![]), "nothing open waits for nothing");
+        // A cancelled step frees what waited for it, like a finished one.
+        plan["nodes"][0]["children"][1]["status"] = json!("cancelled");
+        assert_eq!(can(&plan), ["b1<build", "d1<docs"]);
+        plan["nodes"][0]["status"] = json!("completed");
+        assert_eq!(can(&plan), ["b1<build", "t1<test.deep", "d1<docs"]);
+    }
+
+    #[test]
+    fn only_real_steps_count() {
+        // The same plan is counted in test_plan_progress.py and planOutlineNav.test.ts.
+        let plan = json!({"nodes": [
+            {"id": "t1", "status": "completed", "children": [{"id": "a", "status": "completed", "children": []}, {"id": "b", "status": "cancelled", "children": []}]},
+            {"id": "t2", "status": "in_progress", "children": [{"id": "c", "status": "completed"}, {"id": "d", "status": "in_progress"}, {"id": "e", "status": "pending"}]},
+        ]});
+        assert_eq!(progress(&plan), json!({"total": 4, "completed": 2, "cancelled": 1, "in_progress": 1, "pending": 1}));
+        // One step alone answers 1 of 1.
+        let one = progress(&json!({"nodes": [plan["nodes"][0]["children"][0]]}));
+        assert_eq!((one["completed"].clone(), one["total"].clone()), (json!(1), json!(1)));
+        assert_eq!(progress(&Value::Null), json!({"total": 0, "completed": 0, "cancelled": 0, "in_progress": 0, "pending": 0}));
     }
 }

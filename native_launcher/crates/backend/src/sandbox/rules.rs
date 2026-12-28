@@ -3,6 +3,7 @@
 //! walls off. The helper (`sandbox-exec`) passes [`DENIALS_ENV`] to MXC as the
 //! `captureDenials` report file, with `retainEtl` false.
 
+use super::net_rules::{self, Mode, Rules};
 use super::vm::guest::{BOX_ROOT, FOLDERS};
 use super::vm::mounts::git_mounts;
 use super::walls::denials::{blocked, redact, report_in};
@@ -60,6 +61,9 @@ pub struct SandboxRules {
     pub write: Vec<String>,
     pub read: Vec<String>,
     pub network: Network,
+    /// The person's network rule for this project's containers: `{mode, allow, block, words}`,
+    /// or `{error}` when it can't be read (then no container starts).
+    pub project_rule: Value,
     /// S3.9's newest denial report: `{target, at, op?, program?}`.
     pub blocked: Vec<Value>,
 }
@@ -130,6 +134,35 @@ pub fn network_for(os: Os, policy: &Policy) -> Network {
     }
 }
 
+/// Said while the VM's firewall gave no answer yet (it answers when the VM starts).
+pub const FIREWALL_UNKNOWN: &str = "The Linux VM's firewall has not answered yet, so the home network and this PC count as reachable.";
+
+/// A box's network: the project's rule, and what the VM's firewall really loaded
+/// (`host_blocked` in `status`, true only when the rules for this PC and for the home network
+/// were both read back). Unknown = reachable, as for walled programs. Under a rule there is no
+/// route at all, whatever the firewall says.
+fn vm_network(rules: &Result<Rules, String>, status: &Value) -> Network {
+    match rules {
+        Err(_) => return Network::all(false),
+        Ok(rules) if !rules.is_open() => {
+            let limits = if rules.mode == Mode::Closed { vec![] } else { vec![format!("Network rule: {}.", rules.words()), net_rules::LIMITS.to_string()] };
+            return Network { internet: rules.mode != Mode::Closed, home_network: false, this_pc: false, limits };
+        }
+        Ok(_) => {}
+    }
+    let closed = status["host_blocked"] == true;
+    Network { internet: true, home_network: !closed, this_pc: !closed, limits: if closed { vec![] } else { vec![FIREWALL_UNKNOWN.to_string()] } }
+}
+
+/// The walls' own network, with the one part of a project's rule they know: on or off. The
+/// policy decides what is enforced; this only says that single names are not.
+fn native_network(mut net: Network, rules: &Result<Rules, String>) -> Network {
+    if net.internet && rules.as_ref().is_ok_and(|r| !r.is_open()) {
+        net.limits.push(net_rules::NATIVE.to_string());
+    }
+    net
+}
+
 /// The rules `caller` may see for `conv_id`'s sandbox at `sandbox`. `level` / `backend` are the
 /// walls this machine uses; `policy` is the chat's computed rules (`policy_for`, S3.1), built
 /// only for native walls. A Linux VM sandbox shows its recorded box mounts (S6.4): no engine is
@@ -154,23 +187,26 @@ pub fn sandbox_rules(
         let git = git_mounts(sandbox).into_iter().filter(|m| m.read_only == ro).map(|m| redact(&m.guest, home));
         folders.chain(git).collect()
     };
+    let rule = net_rules::rules_for(conv_id);
     let (walls, walls_backend, write, read, network) = match level {
         Level::Native => {
             let p = policy(conv_id)?;
             // ponytail: no host OS = no native walls; Mac is the weakest answer if it happens.
-            let net = network_for(Os::host().unwrap_or(Os::Mac), &p);
+            let net = native_network(network_for(Os::host().unwrap_or(Os::Mac), &p), &rule);
             ("native", backend.to_string(), shown(&p.rw), shown(&p.ro), net)
         }
-        // The box is on the VM's default network; Ducky reaches it through the relay only.
-        Level::Vm => {
-            let net = Network { internet: true, home_network: false, this_pc: false, limits: vec![] };
-            ("linux_vm", VM_BACKEND.to_string(), box_paths(false), box_paths(true), net)
-        }
+        // Ducky reaches the box through the relay only. The status is the last one heard: no
+        // engine is asked.
+        Level::Vm => ("linux_vm", VM_BACKEND.to_string(), box_paths(false), box_paths(true), vm_network(&rule, &super::vm::status())),
         Level::Off => ("none", String::new(), vec![], vec![], Network::all(true)),
         // Runs are refused: nothing reaches anything.
         Level::Missing(_) => ("none", String::new(), vec![], vec![], Network::all(false)),
     };
-    Ok(SandboxRules { walls, walls_backend, write, read, network, blocked: blocked(sandbox, home) })
+    let project_rule = match rule {
+        Ok(r) => serde_json::json!({"mode": r.mode, "allow": r.allow, "block": r.block, "words": r.words()}),
+        Err(why) => serde_json::json!({"error": why}),
+    };
+    Ok(SandboxRules { walls, walls_backend, write, read, network, project_rule, blocked: blocked(sandbox, home) })
 }
 
 #[cfg(test)]
@@ -250,8 +286,37 @@ mod tests {
         assert_eq!((r.walls, r.walls_backend.as_str()), ("linux_vm", VM_BACKEND));
         assert_eq!(r.write, ["/sandbox/work", "/sandbox/downloads", "/sandbox/home", "/sandbox/appdata", "/sandbox/temp"]);
         assert_eq!(r.read, ["/sandbox/logs"]);
-        assert_eq!(r.network, Network { internet: true, home_network: false, this_pc: false, limits: vec![] });
+        assert!(r.network.internet);
+        assert_eq!(r.project_rule["mode"], "open");
         let _ = std::fs::remove_dir_all(&sbx);
+    }
+
+    #[test]
+    fn an_unloaded_firewall_is_not_called_closed() {
+        let open = Ok(Rules::default());
+        let loaded = vm_network(&open, &serde_json::json!({"host_blocked": true}));
+        assert_eq!(loaded, Network { internet: true, home_network: false, this_pc: false, limits: vec![] });
+        // Not loaded, and never asked: both count as reachable, and it is said.
+        for status in [serde_json::json!({"host_blocked": false}), serde_json::json!({}), Value::Null] {
+            let n = vm_network(&open, &status);
+            assert!(n.home_network && n.this_pc, "{status}");
+            assert_eq!(n.limits, [FIREWALL_UNKNOWN]);
+        }
+    }
+
+    #[test]
+    fn a_project_rule_is_told() {
+        let listed = Rules { mode: Mode::Listed, allow: ["github.com".to_string()].into(), ..Rules::default() };
+        let n = vm_network(&Ok(listed.clone()), &Value::Null);
+        assert!(n.internet && !n.home_network && !n.this_pc, "no route but the gate, which refuses private addresses");
+        assert_eq!(n.limits, ["Network rule: only 1 name.", net_rules::LIMITS]);
+        let none = Rules { mode: Mode::Closed, ..Rules::default() };
+        assert_eq!(vm_network(&Ok(none), &Value::Null), Network::all(false));
+        assert_eq!(vm_network(&Err("damaged".into()), &Value::Null), Network::all(false), "nothing starts then");
+        // Programs on this PC know on and off only: with a list they stay open, and that is said.
+        let native = native_network(network_for(Os::Windows, &Policy { egress: true, ..policy() }), &Ok(listed));
+        assert!(native.internet && native.limits.contains(&net_rules::NATIVE.to_string()));
+        assert!(native_network(network_for(Os::Windows, &Policy { egress: true, ..policy() }), &Ok(Rules::default())).limits.is_empty());
     }
 
     #[test]
@@ -368,11 +433,9 @@ mod tests {
         for os in [Os::Windows, Os::Linux] {
             assert!(network_for(os, &policy()).limits.is_empty());
         }
-        let sbx = temp_sandbox();
-        let r = sandbox_rules("c", "c", &sbx, &Level::Vm, "", None, never).unwrap();
-        let _ = std::fs::remove_dir_all(&sbx);
-        assert!(r.network.limits.is_empty());
-        let json = serde_json::to_value(&r.network).unwrap();
+        let network = vm_network(&Ok(Rules::default()), &serde_json::json!({"host_blocked": true}));
+        assert!(network.limits.is_empty());
+        let json = serde_json::to_value(&network).unwrap();
         assert_eq!(json["limits"], serde_json::json!([]), "the field is always sent");
     }
 

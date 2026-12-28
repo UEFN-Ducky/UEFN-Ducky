@@ -13,6 +13,7 @@ import { requestOpenPluginUiTab } from "../../plugin-ui/openPluginUiTab";
 import { unwrapCodingAgentTool } from "../../utils/unwrapCodingAgentTool";
 import type { ActivityItem } from "../../utils/chatMessageGroups";
 import { MediaLightbox, type LightboxItem } from "../MediaLightbox";
+import { PreviewImage } from "../PreviewImage";
 import { RichBlockList } from "../rich-content/RichBlockList";
 import { bareToolName, toolViewSpec, type ToolViewSpec } from "./toolView";
 
@@ -127,7 +128,7 @@ function ToolMediaGrid({ links }: { links: MediaLink[] }) {
             }
             return (
               <button key={link.url} type="button" className="tool-inline-media tool-inline-media--image" title={`${link.name} · open big`} onClick={() => setShown(i)}>
-                <img src={link.url} alt={link.name} loading="lazy" draggable={false} />
+                <PreviewImage src={link.url} max={1280} alt={link.name} loading="lazy" draggable={false} />
               </button>
             );
           })}

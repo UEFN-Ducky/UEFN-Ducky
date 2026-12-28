@@ -490,18 +490,17 @@ async fn ducky_walkthrough_run(args: Value) -> Value {
     text(tool_json(&out, arg_bool(&args, "pretty")))
 }
 
-/// `POST` one panel call to the page server and parse its answer.
-async fn page_call(method: &str, body: String) -> Result<Value, String> {
-    let port = crate::workflows::nodes::files::page_port(&crate::app_data_dir());
+/// `POST` one panel call to the page server on `port` and parse its answer, or why there is none.
+async fn page_call(port: i64, method: &str, body: String) -> Result<Value, String> {
     let reply = crate::send_secret(reqwest::Client::new().post(format!("http://127.0.0.1:{port}/__panel_api/{method}")))
         .header("Content-Type", "application/json")
         .body(body)
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
-    let raw = reply.text().await.map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+        .map_err(|e| format!("Ducky's window did not answer: {e}"))?;
+    let raw = reply.text().await.map_err(|e| format!("Ducky's window got this, but {}", crate::mcp::unreadable(&e)))?;
+    serde_json::from_str(&raw).map_err(|e| format!("Ducky's window did not answer: {e}"))
 }
 
 /// The picker runs in the app window's process, so the queued answer goes there
@@ -509,10 +508,11 @@ async fn page_call(method: &str, body: String) -> Result<Value, String> {
 async fn ducky_ui_queue_file_pick(args: Value) -> Value {
     let paths = args["paths"].as_array().cloned().unwrap_or_default();
     let body = json!({"args": [paths, arg_bool(&args, "cancel")]}).to_string();
-    let out = match page_call("queue_file_pick", body).await {
+    let port = crate::workflows::nodes::files::page_port(&crate::app_data_dir());
+    let out = match page_call(port, "queue_file_pick", body).await {
         Ok(out) if out["result"].is_object() => out["result"].clone(),
         Ok(out) => out,
-        Err(err) => json!({"ok": false, "error": format!("Ducky's window did not answer: {err}")}),
+        Err(err) => json!({"ok": false, "error": err}),
     };
     text(tool_json(&out, arg_bool(&args, "pretty")))
 }
@@ -547,6 +547,18 @@ async fn ducky_i18n_set_language(args: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_damaged_answer_of_the_window_is_not_a_silent_window() {
+        let app = axum::Router::new().fallback(|| async { axum::Json(json!({"ok": true})) });
+        let window = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = window.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(window, app).await });
+        let damaged = crate::mcp::antivirus_stand_in::before(at).await.port();
+        let said = super::page_call(damaged.into(), "queue_file_pick", "{}".into()).await.unwrap_err();
+        assert!(said.contains("arrived damaged") && !said.contains("did not answer"), "{said}");
+        assert_eq!(super::page_call(at.port().into(), "queue_file_pick", "{}".into()).await.unwrap()["ok"], true);
+    }
 
     /// Every request this file makes to Ducky's own port (the page server) goes through
     /// `crate::send_secret` (S2.5d): one built any other way gets the guard's 401.

@@ -48,8 +48,9 @@ fn link() -> String {
     format!("https://chromewebstore.google.com/detail/ublock-origin-lite/{ID}")
 }
 
-/// The store's button, as a person finds it.
-const BUTTON: &str = "[...document.querySelectorAll('button')].find(b=>!b.closest('header,[role=banner],a')&&b.getClientRects().length&&/chrome|edge/i.test(b.innerText))";
+/// The store's button, as a person finds it: not "Install Chrome" in the strip above it, which has
+/// a label of its own.
+const BUTTON: &str = "[...document.querySelectorAll('button')].find(b=>!b.closest('header,[role=banner],a')&&!b.getAttribute('aria-label')&&b.getClientRects().length&&/chrome|edge/i.test(b.innerText))";
 
 fn press() {
     session::ask(&page(), "Emulation.setFocusEmulationEnabled", json!({"enabled": true}), |_| ());
@@ -58,6 +59,17 @@ fn press() {
         let mouse = json!({"type": kind, "x": at[0], "y": at[1], "button": button, "clickCount": 1});
         session::ask(&page(), "Input.dispatchMouseEvent", mouse, |_| ());
     }
+}
+
+/// What the page shows where the button is, for a press nobody heard of.
+fn at_the_button() -> Value {
+    eval(&format!(
+        r#"(()=>{{const b={BUTTON};if(!b)return 'no button';const r=b.getBoundingClientRect(),
+top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+return {{button:b.outerHTML.slice(0,600),disabled:b.disabled,at:[r.x,r.y,r.width,r.height],page:[innerWidth,innerHeight],
+hit:!!top&&b.contains(top),top:top?top.outerHTML.slice(0,300):'',url:location.href,
+add:String(window.chrome&&chrome.webstorePrivate&&chrome.webstorePrivate.beginInstallWithManifest3).slice(0,80)}}}})()"#
+    ))
 }
 
 /// Not a check of ours: it prints what the engine gives the store's page.
@@ -86,7 +98,8 @@ fn live_store_page_button_adds_and_removes() {
 
     person_presses(false);
     press();
-    let asked = wait_for(Duration::from_secs(90), || Some(questions()).filter(|q| !q.is_empty())).expect("a question");
+    let asked = wait_for(Duration::from_secs(90), || Some(questions()).filter(|q| !q.is_empty()));
+    let asked = asked.unwrap_or_else(|| panic!("no question, WebView2 {}: {:#}", shield::engine(), at_the_button()));
     assert!(asked[0].contains("uBlock Origin Lite"), "{asked:?}");
     assert_eq!(extensions::is_on("", ID), None, "the person said no");
     wait_for(Duration::from_secs(3), || None::<()>); // the store takes the no first
@@ -111,6 +124,6 @@ fn live_store_page_button_adds_and_removes() {
 fn live_store_page_says_no_in_a_private_window() {
     let pc = Pc::with_args(|_| INTERNET.into());
     pc.open(TAB, &link(), "private");
-    until("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='Not in private windows')");
+    until("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='Not in private windows'&&!b.getAttribute('aria-label'))");
     assert!(questions().is_empty());
 }

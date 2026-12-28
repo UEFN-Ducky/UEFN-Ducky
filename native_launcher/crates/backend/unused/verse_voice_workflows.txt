@@ -18,6 +18,7 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
+search/verse_digests.rs::kept_bytes | later: the kept digests' size, for the backend's stores in ducky_memory_report
 verse_editor/agent_sync.rs::build_file_edit_meta | test: only the parity probe and file_edit_meta_for_stream; Ducky's own agent's rows get theirs from file_edit_for_call (agent/turn/chat.rs FileEdits)
 verse_editor/agent_sync.rs::clear | test: only the parity probe's "clear" empties the cache
 verse_editor/agent_sync.rs::clear_state | test: only the parity probe's "clear" and "clear_state"

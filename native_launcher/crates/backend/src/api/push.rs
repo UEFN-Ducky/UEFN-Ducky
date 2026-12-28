@@ -68,6 +68,11 @@ impl Push {
         *self.seq.borrow()
     }
 
+    /// What the backlog holds, for the memory report.
+    pub fn held(&self) -> usize {
+        self.backlog.lock().unwrap_or_else(|e| e.into_inner()).rows.iter().map(|(_, event, _)| super::reports::heap::held(event)).sum()
+    }
+
     /// Add `events` in order; waiting polls wake.
     pub fn publish(&self, events: impl IntoIterator<Item = Value>) {
         let mut backlog = self.backlog.lock().unwrap_or_else(|e| e.into_inner());

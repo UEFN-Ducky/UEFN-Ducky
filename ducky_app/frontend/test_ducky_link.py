@@ -20,6 +20,7 @@ def vault(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     store: dict[str, str] = {}
     monkeypatch.setattr(secrets, "get_key", store.get)
     monkeypatch.setattr(secrets, "get_key_fresh", store.get)
+    monkeypatch.setattr(secrets, "stored_key", store.get)
     monkeypatch.setattr(secrets, "set_key", lambda k, v: store.__setitem__(k, v))
     monkeypatch.setattr(secrets, "clear_key", lambda k: store.pop(k, None))
     monkeypatch.setattr(remote_trust, "_announce", lambda vid, row: None)

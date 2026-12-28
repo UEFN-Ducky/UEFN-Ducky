@@ -1029,6 +1029,84 @@ fn set_up_vm(ready: impl Fn() -> VmResult<()>, wait: Duration, pause: Duration) 
     }
 }
 
+/// The memory of WSL's VM in MB, out of `tasklist /FO CSV /NH`: its row is `vmmemWSL` (older
+/// Windows: `vmmem`). No row: no VM, 0.
+fn wsl_vm_mb(listed: &str) -> u64 {
+    let kb = |line: &str| line.rsplit("\",\"").next().unwrap_or_default().chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap_or(0);
+    listed.lines().filter(|l| l.to_ascii_lowercase().starts_with("\"vmmem")).map(kb).sum::<u64>() / 1024
+}
+
+/// Only on GitHub's clean Windows PC: elsewhere other distros share the same row. It prints and
+/// never fails a case.
+fn memory_is_measured() -> bool {
+    cfg!(windows) && std::env::var_os("GITHUB_ACTIONS").is_some()
+}
+
+fn print_vm_memory(moment: &str) -> Option<u64> {
+    if !memory_is_measured() {
+        return None;
+    }
+    let listed = support::run_with_timeout(std::process::Command::new("tasklist.exe").args(["/FO", "CSV", "/NH"]), Duration::from_secs(60)).ok().filter(|t| t.ok());
+    let mb = listed.map(|t| wsl_vm_mb(&t.stdout));
+    eprintln!("walls-live: vmmemWSL {moment}: {}", mb.map_or_else(|| "not measured (tasklist failed)".into(), |mb| format!("{mb} MB")));
+    mb
+}
+
+/// The VM's memory with one idle nginx, and 2 minutes after a build ended. Everything made here
+/// is removed again, so the idle stop after it sees an empty VM.
+fn print_memory_in_use() {
+    use backend::sandbox::vm::engine;
+    if !memory_is_measured() {
+        return;
+    }
+    let ducky = engine::PodmanDriver::for_this_ducky();
+    let podman = |args: &[&str]| {
+        let ran = support::run_with_timeout(&mut engine::podman(ducky.os, &ducky.paths, &ducky.machine).command(args), Duration::from_secs(600));
+        let ok = ran.as_ref().is_ok_and(|t| t.ok());
+        if !ok {
+            eprintln!("walls-live: for the memory numbers, podman {args:?} failed: {}", ran.map_or_else(|e| e.to_string(), |t| t.text()));
+        }
+        ok
+    };
+    let (web, built) = ("walls-live-memory-web", "walls-live-memory:1");
+    if podman(&["run", "-d", "--name", web, "docker.io/library/nginx:alpine"]) {
+        std::thread::sleep(Duration::from_secs(30));
+        print_vm_memory("with one idle nginx");
+    }
+    podman(&["rm", "-f", "--ignore", web]);
+    let folder = std::env::temp_dir().join(format!("walls-live-memory-{}", std::process::id()));
+    let file = "FROM docker.io/library/alpine:3.20\nRUN apk add --no-cache build-base && head -c 1000000000 /dev/zero > /big && sha256sum /big && rm /big\n";
+    if std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join("Dockerfile"), file)).is_ok() && podman(&["build", "-t", built, &folder.to_string_lossy()]) {
+        print_vm_memory("as a build ended");
+        std::thread::sleep(Duration::from_secs(120));
+        print_vm_memory("2 minutes after a build ended");
+    }
+    podman(&["rmi", "-f", "--ignore", built, "docker.io/library/nginx:alpine"]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The VM's memory after the idle stop. WSL ends its VM a minute after the last distro stopped,
+/// so it is asked for 3 minutes; what still runs then is named.
+fn print_memory_after_the_stop() {
+    if !memory_is_measured() {
+        return;
+    }
+    let started = Instant::now();
+    while print_vm_memory(&format!("{} s after the idle stop", started.elapsed().as_secs())).is_some_and(|mb| mb > 0) && started.elapsed() < Duration::from_secs(180) {
+        std::thread::sleep(Duration::from_secs(20));
+    }
+    let running = support::run_with_timeout(std::process::Command::new("wsl.exe").args(["--list", "--running"]).env("WSL_UTF8", "1"), Duration::from_secs(60));
+    eprintln!("walls-live: distros running after the idle stop: {}", running.map_or_else(|e| e.to_string(), |t| t.text()));
+}
+
+#[test]
+fn the_vms_memory_is_read_from_its_own_row() {
+    let listed = "\"System\",\"4\",\"Services\",\"0\",\"8,192 K\"\r\n\"vmmemWSL\",\"7120\",\"Services\",\"0\",\"1,484,800 K\"\r\n";
+    assert_eq!(wsl_vm_mb(listed), 1450);
+    assert_eq!(wsl_vm_mb("\"vmmem\",\"9\",\"Services\",\"0\",\"2.048 K\"\n"), 2, "an older Windows, another language's dots");
+    assert_eq!(wsl_vm_mb("\"System\",\"4\",\"Services\",\"0\",\"8,192 K\"\r\n"), 0, "no VM");
+}
+
 fn pass(case: &str, r: Result<String, String>) {
     match r {
         Ok(note) => eprintln!("walls-live: guests::{case}: {note}"),
@@ -1052,9 +1130,13 @@ fn setup_vm_on_a_fresh_machine() {
     if support::host_or_skip(hosts_for(case)).is_none() {
         return;
     }
+    if let Err(why) = support::own_sandboxes() {
+        panic!("walls-live: guests::{case}: {why}");
+    }
     let before = if live_engine().is_some() { "set up before" } else { "never set up" };
     let _g = alone();
     eprintln!("walls-live: setting Ducky's Linux VM up as the Sandbox tab does (this PC: {before}); a first set-up downloads the engine and takes minutes");
+    print_vm_memory("before the set-up");
     let took = match set_up_vm(|| vm::vm().set_up_blocking(), SETUP_WAIT, Duration::from_secs(5)) {
         Ok(took) => took,
         Err(why) => panic!("walls-live: guests::{case}: the product's set-up did not end ready: {why}"),
@@ -1066,6 +1148,7 @@ fn setup_vm_on_a_fresh_machine() {
     let op = OperationKey(format!("{}/{}/version", owner.chat, owner.sandbox));
     let asked = job("podman", &["version"], JOB);
     let answered = within(JOB + CALL_GRACE, "podman version", move || engine.run(&op, &owner, &asked));
+    print_vm_memory("after the set-up");
     pass(
         case,
         match answered {
@@ -1144,7 +1227,15 @@ fn vm_bad_request_is_refused() {
 fn vm_idle_guest_shuts_down_and_reads_keep_it_asleep() {
     let Some(engine) = guest_or_skip("vm_idle_guest_shuts_down_and_reads_keep_it_asleep") else { return };
     let _g = vm_to_itself("guests::vm_idle_guest_shuts_down_and_reads_keep_it_asleep");
-    let r = check_idle_shutdown(&Owned::new(&engine, "idle"), idle_limit());
+    let o = Owned::new(&engine, "idle");
+    if memory_is_measured() && ok_out(o.in_box("wake-for-memory", &[], &["true"], JOB)).is_ok() {
+        print_memory_in_use();
+    }
+    let r = check_idle_shutdown(&o, idle_limit());
+    if r.is_ok() {
+        print_memory_after_the_stop();
+    }
+    drop(o);
     pass("vm_idle_guest_shuts_down_and_reads_keep_it_asleep", r.map_err(|why| format!("{why}\n{}", vm_holders())));
 }
 

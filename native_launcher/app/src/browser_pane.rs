@@ -39,7 +39,8 @@
 //! proof and [`extension_window`] its own pages, [`store_page`] the store's own button, [`warm`] the
 //! start before the click, [`sleep`] and [`disk`] what may go, [`info`] the padlock and the trust
 //! panel, [`ask`] Ducky's dialogs and [`dialogs`] what a page asks in them, [`downloads`] the files
-//! it saves, [`fullscreen`] and [`moving`] where it is shown, [`google`] whose account it is.
+//! it saves, [`fullscreen`] and [`moving`] where it is shown, [`google`] whose account it is,
+//! [`reader`] the hidden pages the web tools read.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -137,6 +138,11 @@ mod profiles;
 #[cfg(test)]
 #[path = "browser_profiles_live.rs"]
 mod profiles_live;
+#[path = "browser_reader.rs"]
+mod reader;
+#[cfg(test)]
+#[path = "browser_reader_live.rs"]
+mod reader_live;
 #[path = "browser_session.rs"]
 mod session;
 #[cfg(test)]
@@ -406,7 +412,9 @@ fn kept(pane_id: &str, words: &str) -> Kept {
     let has = |word: &str| words.split_whitespace().any(|w| w == word);
     let window = pane_id.split("::").next().unwrap_or_default();
     let private_window = window.split_once('~').is_some_and(|(_, id)| id.starts_with("private"));
-    Kept { private: has("private") || private_window || !is_browsers(pane_id), lock: has("lock"), session: !has("lasting") }
+    // The duckies' own profile holds none of the person's logins: their setting is not about it.
+    let private = has("private") && profiles::of(pane_id) != profiles::DUCKS;
+    Kept { private: private || private_window || !is_browsers(pane_id), lock: has("lock"), session: !has("lasting") }
 }
 
 pub(super) fn arg_str(args: &[Value], i: usize) -> String {
@@ -709,7 +717,8 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
         "browser_pane_state" => state_of(&arg_str(args, 0)),
         "browser_pane_close" => close(&arg_str(args, 0)),
         "browser_pane_list" => {
-            let open = with(|p| p.list.iter().filter(|x| !downloads::is_unseen(&x.id)).map(Pane::state).collect::<Vec<_>>());
+            let listed = |x: &&Pane| !downloads::is_unseen(&x.id) && !reader::is_reader(&x.id);
+            let open = with(|p| p.list.iter().filter(listed).map(Pane::state).collect::<Vec<_>>());
             let panes: Vec<Value> = open.into_iter().map(told).collect();
             json!({"ok": true, "pane_count": panes.len(), "panes": panes})
         }
@@ -834,6 +843,9 @@ pub(super) fn window_closing(wid: &str) {
 
 /// Send the pane's state to the page of the window it is in.
 fn push_state(id: &str) {
+    if reader::is_reader(id) {
+        return;
+    }
     if let Some((wid, state)) = with(|p| p.get(id).map(|x| (x.wid.clone(), x.state()))) {
         push(&wid, &told(state));
     }
@@ -867,7 +879,7 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
     }
     let kept = kept(pid, logins);
     let private = kept.private;
-    if !private {
+    if !private && profiles::of(pid) != profiles::DUCKS {
         with(|p| p.keep_session = kept.session);
         lock::chosen_is(kept.lock);
     }
@@ -1116,7 +1128,7 @@ fn navigate(pid: &str, url: &str) -> Value {
 
 /// `back` / `forward` / `reload` / `stop`, what the Browser's own page asks (`can_adopt`,
 /// `can_sleep`, `download`, `shield`, `warm`), and for Ducky's own backend, through the page, `accounts`,
-/// `sign_in` (with a login the person saved, by its id), `devtools` and `behind` (a plugin panel's `browser.command` carries no third argument, so it reaches neither
+/// `sign_in` (with a login the person saved, by its id), `read` and its kin ([`reader`]), `devtools` and `behind` (a plugin panel's `browser.command` carries no third argument, so it reaches neither
 /// a DevTools method nor a time). None: answered later.
 fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<Value> {
     let action = cmd.trim().to_ascii_lowercase();
@@ -1131,6 +1143,7 @@ fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<V
         "warm" => return Some(warm::warm()),
         "accounts" => return Some(accounts::list()),
         "sign_in" => return accounts::sign_in(call_id, pid, arg.and_then(Value::as_str).unwrap_or_default()),
+        "read_ready" | "read" | "show_check" => return reader::command(call_id, &action, arg),
         _ => {}
     }
     let Some(wv) = with(|p| p.get(pid).filter(|x| x.ready).and_then(|x| x.webview.clone())) else {
@@ -1370,6 +1383,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 RESTART_TIMER => {}
                 REST_TIMER => rest(&id),
                 WAIT_TIMER => moving::waited(&id),
+                reader::READ_TIMER => reader::tick(&id),
                 _ => apply(&id),
             }
         }
@@ -1731,6 +1745,7 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     watch_backdrop(id, gen, &webview)?;
     guard::lock_down(&webview)?;
     guard::watch(id, gen, &webview)?;
+    reader::watch(id, &webview)?;
     if own.is_empty() {
         shield::watch(id, gen, &webview, &profile)?;
     } else {
@@ -1778,6 +1793,11 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             let Some(a) = args else { return Ok(()) };
             let uri = read_pwstr(|p| a.Uri(p));
             let port = super::ui_port();
+            let mut way = 0;
+            let _ = a.NavigationId(&mut way);
+            if reader::holds(&key, gen, &uri, way) {
+                return a.SetCancel(true);
+            }
             if is_app_ui_url(&uri, port) {
                 a.SetCancel(true)?;
                 with(|s| s.live(&key, gen).map(|x| x.failed = SELF_EMBED.into()));

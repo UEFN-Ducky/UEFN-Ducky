@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import time
+from pathlib import Path
 
 from backend.agent.coding_agents.runner import merge_steered_blocks
 from backend.server import _with_steer
@@ -131,6 +133,14 @@ def test_a_mid_turn_message_adds_to_the_task_and_the_rest_still_gets_done():
     assert "adds to your task" in note and "then finish everything else" in note
     assert "may change what you do next" not in note  # read as "drop the earlier work"
     assert "Never stop with asked work left" in CORE_RULES
+    # Dec 27 2026: agents answered in their thoughts, or not at all, and the person saw nothing.
+    for words in (note, CORE_RULES):
+        assert "before any other tool call" in words and "never see your thoughts" in words
+        # A one-line answer looked thin beside the work: bold first, then sections.
+        assert "bold" in words and "##" in words and "one bold sentence" in words
+    gates = Path(__file__).resolve().parents[3] / "native_launcher/crates/backend/src/mcp/gates.rs"
+    [rust] = re.findall(r'const STEER_NOTE: &str = "(.*?)";', gates.read_text(encoding="utf-8"), re.S)
+    assert note == re.sub(r"\\\n\s*", "", rust).replace("\\n", "\n") + "also stop the agents"
 
 
 def test_merge_puts_message_after_its_tool():

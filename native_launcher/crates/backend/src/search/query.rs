@@ -74,6 +74,13 @@ struct Matrix {
 }
 
 static MATRIX: Mutex<Option<Arc<Matrix>>> = Mutex::new(None);
+
+/// What [`MATRIX`] holds, for the memory report.
+pub fn held() -> usize {
+    let kept = MATRIX.lock().unwrap_or_else(|e| e.into_inner());
+    kept.as_ref().map_or(0, |m| m.data.capacity() * 4 + m.ids.capacity() * 8 + m.kinds.iter().map(|kind| kind.capacity() + 24).sum::<usize>())
+}
+
 /// One load at a time: after an index change, concurrent searches wait for one read.
 static LOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

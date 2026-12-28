@@ -5,6 +5,11 @@ from __future__ import annotations
 import base64
 import json
 import socket
+import threading
+import time
+import zlib
+
+import pytest
 
 from backend.tools.core import web_lookup as web
 from backend.tools.core.web_lookup import HttpResult
@@ -20,6 +25,13 @@ def _public_resolve(host, port, *args, **kwargs):
 def _private_resolve(host, port, *args, **kwargs):
     del host, args, kwargs
     return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_engines(monkeypatch):
+    """No engine is on its ten-minute pause and no chat has seen a link yet."""
+    monkeypatch.setattr(web, "_paused", {})
+    monkeypatch.setattr(web, "_seen", {})
 
 
 class _Conv:
@@ -135,7 +147,7 @@ def test_fetch_allowlist_and_user_typed_url():
         resolve=_public_resolve,
     )
     assert blocked["ok"] is False
-    assert "last search" in blocked["error"]
+    assert "search results" in blocked["error"]
 
     conv.messages = [{"role": "user", "content": "see https://example.com/typed"}]
 
@@ -229,7 +241,7 @@ def test_second_call_in_allowed_chat_skips_the_question(monkeypatch):
     def transport(url: str) -> HttpResult:
         calls.append(url)
         return _html_ok(
-            "<h2><a href=\"https://example.com/ref\">Example</a></h2><p>A snippet</p>"
+            "<h2><a href=\"https://example.com/ref\">Flag colors</a></h2><p>A snippet</p>"
         )
 
     first = web.run_search("flag colors", conv=conv, mode="ask", transport=transport, resolve=_public_resolve)
@@ -414,7 +426,7 @@ def test_bing_tracking_link_unwraps_and_private_image_is_dropped(monkeypatch):
     monkeypatch.setattr(web, "_save_conv", lambda conv: setattr(conv, "saved", conv.saved + 1))
     target = base64.b64encode(b"https://example.com/ref").decode()
     page = (
-        f'<h2><a href="https://www.bing.com/ck/a?u=a1{target}">Example</a></h2>'
+        f'<h2><a href="https://www.bing.com/ck/a?u=a1{target}">Flag pictures</a></h2>'
         "<p>A snippet</p>"
         '<h2><a href="https://www.bing.com/ck/a?u=a1'
         + base64.b64encode(b"http://127.0.0.1/secret").decode()
@@ -467,12 +479,15 @@ def test_query_reaches_each_engine_unchanged(monkeypatch):
 
     out = web.run_search(query, conv=None, mode="on", transport=transport, resolve=_public_resolve)
     assert out["ok"] is True and out["query"] == query
-    assert [urlsplit(u).hostname for u in seen] == ["html.duckduckgo.com", "www.bing.com"]
+    assert sorted(urlsplit(u).hostname for u in seen) == ["html.duckduckgo.com", "www.bing.com"]
     for url in seen:
         assert parse_qs(urlsplit(url).query)["q"] == [query]
+    assert any("setlang=en&mkt=en-US" in url for url in seen)
+    # Roses are no answer: no row at all, and a sentence that says so.
+    assert out["results"] == [] and out["note"].startswith("Nothing found that fits: UEFN editor crash memory.")
 
 
-def test_duckduckgo_on_topic_rows_win_and_bing_is_not_asked(monkeypatch):
+def test_both_engines_are_asked_and_only_fitting_rows_stay(monkeypatch):
     web.begin_web_turn()
     ddg = (
         '<div class="result results_links"><h2 class="result__title">'
@@ -490,14 +505,19 @@ def test_duckduckgo_on_topic_rows_win_and_bing_is_not_asked(monkeypatch):
         return _html_ok("<h2><a href=\"https://www.pandora.com/\">Pandora</a></h2><p>Music</p>")
 
     out = web.run_search("UEFN editor crash memory", conv=None, mode="on", transport=transport, resolve=_public_resolve)
-    assert len(seen) == 1
+    assert len(seen) == 2
     assert out["results"] == [
         {
+            "n": 1,
             "title": "UEFN Memory Leak - Epic Developer Community Forums",
             "url": "https://forums.unrealengine.com/t/uefn-memory-leak/1",
+            "site": "forums.unrealengine.com",
             "snippet": "The editor crashes after an hour.",
+            "date": "",
+            "query": "UEFN editor crash memory",
         }
     ]
+    assert out["searches"] == [{"query": "UEFN editor crash memory", "count": 1, "engine": "DuckDuckGo, Bing", "blocked": ""}]
 
 
 def test_bing_fallback_when_duckduckgo_fails():
@@ -511,6 +531,292 @@ def test_bing_fallback_when_duckduckgo_fails():
     out = web.run_search("UEFN memory", conv=None, mode="on", transport=transport, resolve=_public_resolve)
     assert out["ok"] is True
     assert out["results"][0]["url"] == "https://dev.epicgames.com/uefn"
+
+
+# Built like the pages of Dec 27 2026, with made-up rows.
+_BOT_WALL = '<form id="challenge-form" action="//duckduckgo.com/anomaly.js?sv=html"></form><div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>'
+_ICLOUD = (
+    '<li class="b_algo"><h2><a href="https://www.icloud.com/">iCloud</a></h2><p>Sign in to iCloud on dev devices</p></li>'
+    '<li class="b_algo"><h2><a href="https://www.zhihu.com/question/1">Stormwing.com site</a></h2><p>epicgames com</p></li>'
+)
+
+
+def _engines(ddg: HttpResult, bing: HttpResult, seen: list[str]):
+    def transport(url: str) -> HttpResult:
+        seen.append(url)
+        return ddg if "duckduckgo" in url else bing
+
+    return transport
+
+
+def test_a_site_question_never_gets_rows_of_other_sites():
+    web.begin_web_turn()
+    seen: list[str] = []
+    query = 'site:dev.epicgames.com "Stormwing" "Spawner"'
+    transport = _engines(_html_ok(_BOT_WALL, status=202), _html_ok(_ICLOUD), seen)
+    out = web.run_search(query, conv=None, mode="on", transport=transport, resolve=_public_resolve)
+    assert out["ok"] is True and out["results"] == []
+    assert out["searches"] == [{"query": query, "count": 0, "engine": "Bing", "blocked": "DuckDuckGo"}]
+    assert out["note"] == (
+        f"Nothing found on dev.epicgames.com that fits: {query}. DuckDuckGo refused this PC just now, "
+        "so this is no proof that nothing exists. If you have a web search of your own, use it too. "
+        "Try a looser question: site:dev.epicgames.com Stormwing Spawner"
+    )
+    # The engine that refused is left alone for ten minutes, the other one is asked again.
+    seen.clear()
+    web.run_search("UEFN memory", conv=None, mode="on", transport=transport, resolve=_public_resolve)
+    assert len(seen) == 1 and "bing.com" in seen[0]
+
+
+def test_an_engine_page_without_any_result_is_a_refusal_unless_it_says_none():
+    assert web.engine_refused(0, 202, "") and web.engine_refused(0, 200, _BOT_WALL)
+    assert web.engine_refused(1, 200, "<html><body>One last step</body></html>")
+    assert not web.engine_refused(1, 200, '<li class="b_no">There are no results</li>')
+    # A result about anomalies or captchas is a result.
+    assert not web.engine_refused(0, 200, '<h2><a href="https://a.example/">What anomaly.js does</a></h2>')
+
+
+def test_rows_of_both_engines_merge_into_one_list():
+    lists = [
+        [{"title": "Weights", "url": "https://www.a.example/x/", "snippet": "siting", "site": "a.example", "date": ""},
+         {"title": "Siting weights table", "url": "https://b.example/", "snippet": "", "site": "b.example", "date": ""}],
+        [{"title": "Weights", "url": "http://a.example/x", "snippet": "siting weights in full", "site": "a.example", "date": ""},
+         {"title": "Lifting", "url": "https://c.example/", "snippet": "gym", "site": "c.example", "date": ""}],
+    ]
+    rows = web.merge_rows(web.read_question("siting weights table"), "q", lists)
+    assert [r["url"] for r in rows] == ["https://b.example/", "https://www.a.example/x/"]
+    assert rows[1]["snippet"] == "siting weights in full" and "loose" not in rows[1]
+    loose = web.merge_rows(web.read_question('"siting weights"'), "q", lists)
+    assert [(r["url"], r.get("loose", False)) for r in loose] == [("https://www.a.example/x/", False), ("https://b.example/", False)]
+
+
+def test_rows_without_the_quoted_words_are_few_and_said():
+    web.begin_web_turn()
+    names = ["Item", "VFX", "SUV", "Carryable", "Guard"]
+    page = "".join(f'<h2><a href="https://dev.epicgames.com/{n}">Using {n} Spawner Devices</a></h2><p>x</p>' for n in names)
+    query = 'site:dev.epicgames.com "Stormwing" "Spawner"'
+    said = (
+        'No result holds "Stormwing" and "Spawner" as written; the rows below fit only the rest. '
+        "Try a looser question: site:dev.epicgames.com Stormwing Spawner"
+    )
+
+    def ask(more: str) -> dict:
+        transport = _engines(_html_ok(_BOT_WALL, status=202), _html_ok(page + more), [])
+        return web.run_search(query, conv=None, mode="on", transport=transport, resolve=_public_resolve)
+
+    out = ask("")
+    assert len(out["results"]) == 3 and all(r["loose"] for r in out["results"])
+    assert out["note"] == said and said in out["text"]
+    good = [f'<h2><a href="https://dev.epicgames.com/s{n}">Stormwing Spawner {n}</a></h2><p>x</p>' for n in range(3)]
+    one = ask(good[0])
+    assert one["note"] == "" and [bool(r.get("loose")) for r in one["results"]] == [False] + [True] * 5
+    three = ask("".join(good))
+    assert three["note"] == "" and [bool(r.get("loose")) for r in three["results"]] == [False] * 3
+
+
+def test_most_of_the_words_are_found_when_no_line_holds_all():
+    web.begin_web_turn()
+    page = _html_ok(
+        "<main><p>Every island has a limit.</p><p>Projects</p><p>A project must stay under the memory limit of 300 MB.</p>"
+        "<p>Tools</p><p>Railways</p></main>"
+    )
+    out = _fetch(page, find="memory limit MiB")
+    assert out["found_total"] == 1 and "under the memory limit of 300 MB" in out["found"][0]["text"]
+    assert out["note"] == "No line holds all of these words; these places hold most. Nowhere on the page: mib."
+    apart = _fetch(page, find="railways projects")
+    assert apart["found"] == [] and apart["note"] == "No line holds most of these words. On the page, apart: railways, projects."
+    assert "note" not in _fetch(page, find="memory limit")
+
+
+def test_duckduckgos_badge_and_date_are_not_part_of_the_words():
+    page = (
+        '<h2><a href="https://a.example/rows.pdf"><span><span>PDF</span> Rights-of-Way</span></a></h2>'
+        '<div data-result="snippet"><span><span>Dec 15, 2026</span><span>TL;DR A strip</span></span></div>'
+    )
+    row = web.parse_search_results(page, _public_resolve)[0]
+    assert (row["title"], row["date"], row["snippet"]) == ("Rights-of-Way", "Dec 15, 2026", "TL;DR A strip")
+
+
+def test_a_snippet_loses_read_more_and_gives_its_date():
+    page = '<h2><a href="https://a.example/">A</a></h2><p>Nov 5, 2026 · The race was won.…Read more</p>'
+    row = web.parse_search_results(page, _public_resolve)[0]
+    assert (row["date"], row["snippet"], row["site"]) == ("Nov 5, 2026", "The race was won.", "a.example")
+
+
+def test_five_questions_in_one_call_and_the_limit_of_a_turn(monkeypatch):
+    monkeypatch.setattr(web, "_save_conv", lambda conv: None)
+    web.begin_web_turn()
+
+    def transport(url: str) -> HttpResult:
+        word = "kites" if "kites" in url else "boats"
+        return _html_ok(f'<h2><a href="https://{word}.example/">About {word}</a></h2><p>x</p>')
+
+    conv = _Conv()
+    conv.web_fetch_urls = ["https://old.example/"]
+    asked = ["kites", "boats", "kites", "", "boats 3", "boats 4", "boats 5", "boats 6"]
+    out = web.run_search(asked, conv=conv, mode="on", transport=transport, resolve=_public_resolve)
+    assert [s["query"] for s in out["searches"]] == ["kites", "boats", "boats 3", "boats 4", "boats 5"]
+    assert [(r["n"], r["url"], r["query"]) for r in out["results"]][:2] == [(1, "https://kites.example/", "kites"), (2, "https://boats.example/", "boats")]
+    assert conv.web_fetch_urls[0] == "https://old.example/"  # an earlier search's links stay readable
+    for _ in range(35):
+        assert web._charge("search", web._MAX_SEARCHES) is None
+    assert web.run_search("kites", conv=conv, mode="on", transport=transport, resolve=_public_resolve)["error"] == "web lookup limit for this turn"
+
+
+def pdf_of(streams: list[bytes], packed: str = "", extra: bytes = b"") -> bytes:
+    """A valid PDF with one page per content stream; ``extra`` goes into each page's dictionary."""
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(streams)))
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{kids}] /Count {len(streams)} >>".encode(),
+               b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
+    for i, stream in enumerate(streams):
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+                       + f"/Contents {5 + 2 * i} 0 R ".encode() + extra + b" >>")
+        objects.append(f"<< /Length {len(stream)} {packed} >>\nstream\n".encode() + stream + b"\nendstream")
+    out, offsets = b"%PDF-1.4\n", []
+    for i, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    start = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode() + b"".join(f"{at:010d} 00000 n \n".encode() for at in offsets)
+    return out + f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode()
+
+
+def small_pdf(*pages: str) -> bytes:
+    """One line of text per page (none for an empty string)."""
+    return pdf_of([f"BT /F1 12 Tf 72 700 Td ({text}) Tj ET".encode() if text else b"" for text in pages])
+
+
+def bomb_pdf(size: int = 1_000_000_000) -> bytes:
+    """About 1 MB whose one page unpacks to ``size`` zeros."""
+    packer, chunk = zlib.compressobj(9), bytes(1_000_000)
+    return pdf_of([b"".join(packer.compress(chunk) for _ in range(size // len(chunk))) + packer.flush()], "/Filter /FlateDecode")
+
+
+def deep_pdf(levels: int = 5_000) -> bytes:
+    return pdf_of([b"BT /F1 12 Tf (deep) Tj ET"], extra=b"/X " + b"[" * levels + b"]" * levels)
+
+
+def _fetch(result: HttpResult, conv: _Conv | None = None, url: str = "https://a.example/p", **args):
+    conv = conv or _Conv()
+    conv.web_fetch_urls = conv.web_fetch_urls or [url]
+    return web.run_fetch(url, conv=conv, mode="on", transport=lambda _url: result, resolve=_public_resolve, **args)
+
+
+def test_a_pdf_is_read_by_page_and_a_scanned_one_says_so():
+    web.begin_web_turn()
+    pdf = {"content-type": "application/pdf", "content-disposition": "attachment; filename=siting.pdf"}
+    page = HttpResult(status=200, headers=pdf, body=small_pdf("Introduction", "Built Environment weight 40 percent"))
+    out = _fetch(page)
+    assert out["ok"] is True and out["how"] == "pdf" and out["next_offset"] is None
+    assert "[page 1]\nIntroduction\n[page 2]\nBuilt Environment weight 40 percent" in out["text"]
+    found = _fetch(page, find="weight")
+    assert found["found"] == [{"text": "Built Environment weight 40 percent", "heading": "", "page": 2}] and found["found_total"] == 1
+    scanned = _fetch(HttpResult(status=200, headers=pdf, body=small_pdf("", "")))
+    assert scanned["ok"] is True and scanned["note"] == "This PDF holds pictures only (2 pages): there is no text in it to read."
+
+
+def test_a_refused_pdf_says_what_to_do_and_a_refused_page_stays_403():
+    web.begin_web_turn()
+    refused = HttpResult(status=403, headers={"content-type": "text/html"})
+    assert _fetch(refused, url="https://a.example/files/Manual.PDF?v=2") == {"ok": False, "error": web._REFUSED_PDF}
+    assert _fetch(refused) == {"ok": False, "error": "http 403"}
+    gone = HttpResult(status=404, headers={"content-type": "text/html"})
+    assert _fetch(gone, url="https://a.example/b.pdf") == {"ok": False, "error": "http 404"}
+
+
+def test_a_stray_quote_in_a_tag_swallows_nothing():
+    web.begin_web_turn()
+    page = _html_ok("<main><ul class='sub-menu'\"><li>One</li></ul><p>50 to 70 feet</p></main><script>$('a').b(\"c\"); });</script>")
+    text = _fetch(page)["text"]
+    assert "- One\n50 to 70 feet" in text and "});" not in text
+
+
+def test_a_prepared_pdf_gets_a_clear_answer():
+    web.begin_web_turn()
+    pdf = {"content-type": "application/pdf"}
+    too_much = "This PDF is too big or too deep to read safely."
+    assert _fetch(HttpResult(status=200, headers=pdf, body=bomb_pdf(200_000_000))) == {"ok": False, "error": too_much}
+    assert _fetch(HttpResult(status=200, headers=pdf, body=b"%PDF" + bytes(10_000_001))) == {"ok": False, "error": too_much}
+    deep = _fetch(HttpResult(status=200, headers=pdf, body=deep_pdf()))
+    assert deep["ok"] is True or deep["error"] in (too_much, "this PDF could not be read")
+
+
+def test_sixty_pages_a_turn_five_at_once_and_two_of_one_site():
+    web.begin_web_turn()
+    page = _html_ok("<main><p>Hello</p></main>")
+    assert all(_fetch(page)["ok"] for _ in range(60))
+    assert _fetch(page) == {"ok": False, "error": "web lookup limit for this turn"}
+
+    def most_at_once(urls: list[str]) -> int:
+        lock, now, most = threading.Lock(), [0], [0]
+
+        def transport(_url: str) -> HttpResult:
+            with lock:
+                now[0] += 1
+                most[0] = max(most[0], now[0])
+            time.sleep(0.03)
+            with lock:
+                now[0] -= 1
+            return page
+
+        threads = [threading.Thread(target=web._read_page, args=(url, transport, _public_resolve)) for url in urls]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return most[0]
+
+    assert most_at_once([f"https://s{n}.example/" for n in range(12)]) == 5
+    assert most_at_once(["https://one.example/"] * 6) == 2
+
+
+def test_seen_links_are_let_go_again():
+    def chat(cid: str) -> _Conv:
+        conv = _Conv()
+        conv.id = cid
+        return conv
+
+    long_one = chat("long")
+    web._see(long_one, (f"https://a.example/{n}" for n in range(5_001)))
+    assert web._has_seen(long_one, "https://a.example/5000") and not web._has_seen(long_one, "https://a.example/0")
+    for n in range(39):
+        web._see(chat(f"c{n}"), ["https://a.example/"])
+    assert web._has_seen(long_one, "https://a.example/1")  # it reads on: c0 is the idle one now
+    web._see(chat("c39"), ["https://a.example/"])
+    assert len(web._seen) == 40 and not web._has_seen(chat("c0"), "https://a.example/")
+    for n in range(20):
+        web._see(chat(f"big{n}"), (f"https://a.example/{i}" for i in range(5_000)))
+    assert sum(map(len, web._seen.values())) <= 60_000 and web._has_seen(chat("big19"), "https://a.example/0")
+    web._see(long_one, ["https://a.example/" + "x" * 2_000])
+    assert not web._has_seen(long_one, "https://a.example/" + "x" * 2_000)
+
+
+def test_a_table_page_a_long_page_and_a_word_in_it():
+    web.begin_web_turn()
+    rows = "".join(f"<tr><td>Layer {i}</td><td>{i} %</td></tr>" for i in range(3000))
+    page = _html_ok(f"<title>T</title><nav>Menu</nav><main><h2>Weights</h2><table>{rows}</table></main><footer>Imprint</footer>")
+    first = _fetch(page)
+    assert "## Weights\nLayer 0 | 0 %\nLayer 1 | 1 %" in first["text"] and "Menu" not in first["text"] and "Imprint" not in first["text"]
+    assert 18_000 <= first["next_offset"] <= 20_000
+    second = _fetch(page, offset=first["next_offset"])
+    assert second["next_offset"] > first["next_offset"] and "Weights" not in second["text"]
+    found = _fetch(page, find="layer 2999")
+    assert found["found"] == [{"text": "Layer 2998 | 2998 %\nLayer 2999 | 2999 %", "heading": "Weights", "page": None}]
+    assert "nowhere on this page" in _fetch(page, find="helicopter")["note"]
+
+
+def test_a_link_on_a_page_read_here_may_be_read_and_no_other():
+    web.begin_web_turn()
+    conv = _Conv()
+    conv.id = "c-links"
+    page = _html_ok('<main><p>Read <a href="/report.html">the report</a>.</p></main>')
+    assert _fetch(page, conv, "https://a.example/report.html")["ok"] is True  # its own link: in web_fetch_urls
+    conv.web_fetch_urls = ["https://a.example/p"]
+    web._seen.clear()
+    assert _fetch(page, conv, "https://a.example/report.html")["error"] == web._NOT_SEEN
+    assert "- the report: https://a.example/report.html" in _fetch(page, conv)["text"]
+    assert _fetch(page, conv, "https://a.example/report.html")["ok"] is True
+    assert _fetch(page, conv, "https://a.example/other.html")["error"] == web._NOT_SEEN
 
 
 def test_bing_url_safe_base64_link_unwraps():

@@ -137,4 +137,17 @@ describe("dictation stops on send, chat switch and hidden window", () => {
     expect(mock.abort).not.toHaveBeenCalled();
     expect(box()).toBe("keep me");
   });
+
+  it("Ctrl+Space does what the mic button does", async () => {
+    render(<Harness chatId="a" />);
+    const press = () => act(async () => { fireEvent.keyDown(document.body, { key: " ", code: "Space", ctrlKey: true }); });
+    expect(screen.getByRole("button", { name: "Dictate" }).title).toContain("(Ctrl+Space)");
+    await press();
+    act(() => mock.cb!.onFinal("no hands"));
+    expect(box()).toBe("no hands");
+    expect(mock.stop).not.toHaveBeenCalled();
+    await press();
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(box()).toBe("no hands");
+  });
 });

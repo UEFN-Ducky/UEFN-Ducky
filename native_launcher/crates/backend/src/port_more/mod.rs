@@ -6,7 +6,7 @@
 //! `api::methods()`.
 
 mod calls;
-mod context;
+pub(crate) mod context;
 mod memory;
 mod panels;
 mod profiles;

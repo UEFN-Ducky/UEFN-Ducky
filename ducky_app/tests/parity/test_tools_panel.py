@@ -196,7 +196,7 @@ def test_list_plans(project, rust_store) -> None:
     out = json.loads(first_text(rust_call(rust_store, project, "ducky_list_plans", {})))
     assert (out["ok"], out["total"], out["offset"], "more" in out) == (True, 1, 0, False)
     (line,) = out["plans"]
-    assert line.startswith(f"plan7c1f3 · Ship it · open · 1/4 done · chat {CHAT} · changed 2"), line
+    assert line.startswith(f"plan7c1f3 · Ship it · open · 1/3 done · chat {CHAT} · changed 2"), line
     assert json.loads(first_text(rust_call(rust_store, project, "ducky_list_plans", {"offset": 1})))["plans"] == []
 
 

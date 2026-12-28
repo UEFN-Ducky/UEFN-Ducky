@@ -5,6 +5,7 @@ import { useStreamText } from "../stores/streamText";
 import { Icons } from "../icons/Icons";
 import { getApi } from "../hooks/usePanelApi";
 import { beginDraft, joinWords, renderDraft, type DictationDraft } from "./composerDraft";
+import { useDictationShortcut, useDictationShortcutLabel } from "./dictationShortcut";
 import { getLiveVoiceChatIds } from "./liveChats";
 import { interruptLiveSpeak, startLiveChat, stopLiveChat } from "./liveSpeakService";
 import { runSpeechErrorAction, speechErrorActionLabel } from "./speechErrors";
@@ -148,6 +149,7 @@ export function VoiceControls({
 }: VoiceControlsProps) {
   // The live reply text comes from its store, so stream frames skip the composer.
   const streamText = useStreamText(chatId);
+  const boxRef = useRef<HTMLDivElement | null>(null);
   const micTargetRef = useUiTarget("chat.composer.mic", {
     kind: "button",
     label: "Microphone",
@@ -459,19 +461,30 @@ export function VoiceControls({
     startLiveChat(chatId, { voiceId: voice, speed: rate, isGroup });
   };
 
+  const pressMic = () => {
+    if (live) setMuted((m) => !m);
+    else void dictation.toggle();
+  };
+  useDictationShortcut(boxRef, {
+    recording: !live && (dictation.isRecording || dictation.status === "connecting"),
+    press: disabled ? null : pressMic,
+  });
+  const shortcut = useDictationShortcutLabel();
+  const keys = shortcut ? ` (${shortcut})` : "";
+
   const micTitle = live
     ? muted
-      ? "Unmute mic — type-only right now"
-      : "Mute mic — keep hearing replies"
+      ? `Unmute mic${keys} — type-only right now`
+      : `Mute mic${keys} — keep hearing replies`
     : dictation.status === "installing"
       ? "Downloading offline dictation…"
       : dictation.status === "connecting"
         ? "Starting the mic… (click to cancel)"
         : dictation.isRecording
-          ? "Stop — your words stay in the box, then press Send"
+          ? `Stop${keys} — your words stay in the box, then press Send`
           : dictation.status === "transcribing"
             ? "Finishing the last words…"
-            : "Dictate — talk and your words appear in the box";
+            : `Dictate${keys} — talk and your words appear in the box`;
 
   const micClass = `voice-btn${
     live
@@ -484,7 +497,7 @@ export function VoiceControls({
   }${!live && dictation.isBusy ? " voice-btn--busy" : ""}`;
 
   return (
-    <div className="voice-controls">
+    <div ref={boxRef} className="voice-controls">
       {!live && dictation.status === "installing" && (
         <div className="voice-notice voice-notice--info" role="status">Downloading offline dictation (583 MB)…</div>
       )}
@@ -511,13 +524,8 @@ export function VoiceControls({
         onPointerEnter={() => {
           if (!live && !disabled) prewarmSpeech();
         }}
-        onClick={() => {
-          if (live) {
-            setMuted((m) => !m);
-            return;
-          }
-          void dictation.toggle();
-        }}
+        onClick={pressMic}
+        aria-keyshortcuts={shortcut ? shortcut.replace("Ctrl", "Control") : undefined}
         aria-label={
           live
             ? muted

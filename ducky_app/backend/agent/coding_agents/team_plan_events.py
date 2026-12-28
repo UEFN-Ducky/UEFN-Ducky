@@ -21,13 +21,15 @@ def _leaves(node):
 
 def progress_line(section: dict) -> str:
     """How far a sub plan is, counted from the plan itself (never written by the AI)."""
-    steps = list(_leaves(section))
-    done = [s for s in steps if s.get("status") in {"completed", "cancelled"}]
-    if len(done) == len(steps):
-        return f"All {len(steps)} steps done"
-    following = next(s for s in steps if s not in done)
-    return (f"Progress: {len(done)}/{len(steps)} steps ({round(100 * len(done) / len(steps))}%)"
-            f" · next: {following['content']}")
+    from backend.agent.coding_agents.plans import todo_progress
+    counts = todo_progress({"nodes": [section]})
+    done, total = counts["completed"], counts["total"]
+    if not total:
+        return "Every step was cancelled"
+    if done == total:
+        return f"All {total} steps done"
+    following = next(s for s in _leaves(section) if s.get("status") not in {"completed", "cancelled"})
+    return f"Progress: {done}/{total} steps ({round(100 * done / total)}%) · next: {following['content']}"
 
 
 def completion_reports(before: dict, after: dict) -> list[dict[str, str]]:

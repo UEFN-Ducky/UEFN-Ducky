@@ -338,7 +338,7 @@ impl NestedPool {
         }
         let status = resp.status();
         let sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
-        let raw = resp.bytes().await.map_err(|e| if e.is_timeout() { Failure::Late } else { Failure::Broken(e.to_string()) })?;
+        let raw = resp.bytes().await.map_err(|e| if e.is_timeout() { Failure::Late } else { Failure::Broken(super::unreadable(&e)) })?;
         if id.is_null() {
             return Ok(Value::Null);
         }
@@ -532,7 +532,12 @@ impl NestedPool {
             Err(failure @ (Failure::Rpc(_) | Failure::Broken(_))) => {
                 // It may have run: the session is retired, the call never replayed.
                 self.forget(server);
-                let said = format!("Nested MCP '{server}' tool '{tool}' connection failed; execution may have occurred. Check the result before retrying.");
+                let mut said = format!("Nested MCP '{server}' tool '{tool}' connection failed; execution may have occurred. Check the result before retrying.");
+                if let Failure::Broken(why) = &failure {
+                    if why.starts_with(super::UNREADABLE) {
+                        said = format!("Nested MCP '{server}' tool '{tool}' answered, but {}. It may have run: check the result before retrying.", super::UNREADABLE);
+                    }
+                }
                 Err(if epic && matches!(failure, Failure::Broken(_)) { self.unanswered(&chat, said) } else { said })
             }
             Ok(mut result) => {
@@ -757,6 +762,20 @@ mod tests {
         let (pool, url, _) = fake_epic(true).await;
         pool.call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &build, false, None).await.unwrap_err();
         assert_eq!(marks(&pool), [1, 0]);
+    }
+
+    /// Epic ran the call and answered; an antivirus damaged the answer on the way.
+    #[tokio::test]
+    async fn a_damaged_answer_names_the_damage_not_a_failed_connection() {
+        let (pool, url, seen) = fake_epic(false).await;
+        let at = url.trim_start_matches("http://").trim_end_matches("/mcp").parse().unwrap();
+        let damaged = format!("http://{}/mcp", crate::mcp::antivirus_stand_in::before(at).await);
+        let session = Session { url: damaged.clone(), headers: Vec::new(), id: Mutex::new(None), catalog: Mutex::new(None) };
+        pool.sessions.lock().unwrap().insert(EPIC_MCP_SERVER_ID.to_string(), Arc::new(session));
+        let light = json!({"toolset_name": "Actors", "tool_name": "GetName", "arguments": {}});
+        let said = pool.call_tool(EPIC_MCP_SERVER_ID, &damaged, "call_tool", &light, false, None).await.unwrap_err();
+        assert!(said.contains("arrived damaged") && said.contains("may have run") && !said.contains("connection failed"), "{said}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1, "never sent twice");
     }
 
     #[test]

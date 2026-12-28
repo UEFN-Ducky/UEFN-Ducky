@@ -17,7 +17,7 @@ describe("plan status line", () => {
       { id: "a", content: "App core", status: "pending", children: [step("a1", "pending")] },
       { id: "b", content: "Agents", status: "pending", children: [step("b1", "pending")] },
     ], "paused");
-    expect(line(p)).toBe("Paused · 0/4 · 2 sections, nobody started · press Play");
+    expect(line(p)).toBe("Paused · 0/2 · 2 sections, nobody started · press Play");
   });
 
   it("running: working, waiting on hand-offs (named on hover) and a blocked member", () => {
@@ -26,9 +26,10 @@ describe("plan status line", () => {
         step("h1", "in_progress", { body_markdown: "notes\nBLOCKED: needs p4a-pipe" }),
       ] },
       { id: "w", content: "Workers", status: "in_progress", children: [step("w1", "in_progress"), step("w2", "completed")] },
-      { id: "x", content: "Later", status: "pending", after: ["h"], children: [step("x1", "pending")] } as PlanNode,
+      { id: "x", content: "Later", status: "pending", after: ["h"], children: [step("x1", "pending"), step("x2", "pending")] } as PlanNode,
     ]);
-    expect(line(p)).toBe("1 working · 1 waiting on hand-offs · 1 blocked: Agent host — needs p4a-pipe · 1/7");
+    // The two steps under the waiting title count, the title does not.
+    expect(line(p)).toBe("1 working · 2 waiting on hand-offs · 1 blocked: Agent host — needs p4a-pipe · 1/5");
     expect(planStatusLine(p)[1]!.title).toBe("3 Later waits for 1");
   });
 
@@ -71,7 +72,7 @@ describe("plan status line", () => {
       { id: "b", content: "Second", status: "pending", after: ["a1"], children: [step("b1", "pending")] } as PlanNode,
     ]);
     const { container } = render(<PlanTodoCard plan={p} />);
-    expect(screen.getByRole("status").textContent).toBe("1 working · 1 waiting on hand-offs · 0/4");
+    expect(screen.getByRole("status").textContent).toBe("1 working · 1 waiting on hand-offs · 0/2");
     const waits = container.querySelector('[data-plan-node-id="b"] .plan-todo-waits');
     expect(waits?.textContent).toBe("waits for 1.1");
     expect(container.querySelector('[data-plan-node-id="a"] .plan-todo-waits')).toBeNull();

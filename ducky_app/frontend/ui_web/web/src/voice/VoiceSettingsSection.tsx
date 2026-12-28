@@ -7,6 +7,7 @@ import { runBridgeJob } from "../hooks/bridgeJobAsync";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { GeneralSectionHeader } from "../views/settings/GeneralSectionHeader";
 import { SettingsToggleRow } from "../views/settings/SettingsToggleRow";
+import { DICTATION_SHORTCUT_OPTIONS, getDictationShortcut, setDictationShortcut, type DictationShortcut } from "./dictationShortcut";
 import { SpeedDropdown } from "./SpeedDropdown";
 import { ttsEngine } from "./ttsEngine";
 import { useTtsVoiceOptions } from "./pluginVoices";
@@ -88,6 +89,7 @@ export function VoiceSettingsSection() {
   const [replyLength, setReplyLength] = useState<ReplyLength>("short");
   const [dictationLang, setDictationLang] = useState(getDictationLanguage);
   const [langOptions] = useState(() => dictationLanguageOptions());
+  const [shortcut, setShortcut] = useState(getDictationShortcut);
   const voices = useTtsVoiceOptions();
   const systemListen = windowsSpeechUsable() ? "Windows speech" : "Browser speech";
   const localDictation = localWhisperUsable();
@@ -260,6 +262,26 @@ export function VoiceSettingsSection() {
                 setDictationLanguage(code);
               }}
             />
+          </div>
+          <div className="voice-settings-row">
+            <label className="voice-settings-label" htmlFor="voice-dictation-shortcut">
+              Dictation shortcut
+            </label>
+            <ChoiceDropdown
+              id="voice-dictation-shortcut"
+              aria-label="Dictation shortcut"
+              mode="radio"
+              value={shortcut}
+              options={DICTATION_SHORTCUT_OPTIONS}
+              onChange={(next) => {
+                const value = next as DictationShortcut;
+                setShortcut(value);
+                setDictationShortcut(value);
+              }}
+            />
+            <p className="general-tab-section-desc">
+              Starts and stops the mic of the chat you used last. In live voice it mutes the mic.
+            </p>
           </div>
           <div className="voice-settings-row">
             <label className="voice-settings-label">Live voice model</label>

@@ -343,7 +343,7 @@ async fn run(encoded: &str, lang: &str, prompt: &str) -> Result<(String, String)
         }
     };
     let status = reply.status();
-    let raw = reply.bytes().await.map_err(|error| error.to_string())?;
+    let raw = reply.bytes().await.map_err(|error| format!("the speech program answered, but {}", crate::mcp::unreadable(&error)))?;
     let payload: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     if !status.is_success() {
         return Err(payload["error"].as_str().map_or_else(|| format!("whisper-server HTTP {status}"), str::to_string));

@@ -20,7 +20,7 @@ import {
   sandboxLimitsInfo,
   takeSandboxTarget,
 } from "../navigation/openSandboxTab";
-import type { LimitsInfo } from "../views/sandbox/LimitsPopover";
+import type { BudgetPatch, LimitsInfo } from "../views/sandbox/LimitsPopover";
 
 const ChangesView = lazy(() => import("./changes/ChangesView").then((m) => ({ default: m.ChangesView })));
 // Loaded when first opened: xterm (~280 KB) and Settings (~190 KB) kept the phone parsing
@@ -80,7 +80,7 @@ function SandboxTabPane() {
       window.removeEventListener(SANDBOX_SELECT_EVENT, onSelect);
     };
   }, []);
-  const setBudget = (patch: Record<string, number>) =>
+  const setBudget = (patch: BudgetPatch) =>
     (getApi()?.sandbox_set_budget?.(patch) ??
       Promise.resolve({ ok: false, error: "This Ducky can't set sandbox budgets yet.", fix: "Update Ducky." })) as Promise<SandboxReply<object>>;
   return (

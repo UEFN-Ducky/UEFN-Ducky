@@ -220,7 +220,10 @@ fn saved_target(ctx: &Ctx, row: &str) -> Result<Target, Value> {
     let id = info.get("Id").and_then(Value::as_str).unwrap_or("").to_string();
     let name = info.get("Name").and_then(Value::as_str).map(|n| n.trim_start_matches('/')).unwrap_or("").to_string();
     let display = Some(label("ducky.container")).filter(|d| !d.is_empty()).or_else(|| Some(label("com.docker.compose.service")).filter(|s| !s.is_empty() && !label("com.docker.compose.project").is_empty()));
-    let Some(display) = display.map(str::to_string) else { return Err(unavailable(NOT_OURS)) };
+    // The label keeps the name it was made with; its record has the one it has now. A unit test
+    // never reads this install's records.
+    let renamed = if cfg!(test) { None } else { super::containers::plain_name(&ctx.caller.chat, &name) };
+    let Some(display) = renamed.or_else(|| display.map(str::to_string)) else { return Err(unavailable(NOT_OURS)) };
     if label("ducky.chat") != ctx.caller.chat || id.is_empty() || (row != name && row != id) {
         return Err(unavailable(NOT_OURS));
     }
@@ -549,6 +552,52 @@ pub fn copy_out(ctx: &Ctx, row: &str, path: &str, dry_run: bool, ticket: &Ticket
         return refused("denied");
     }
     json!({"work_path": work_path, "size_bytes": bytes.len()})
+}
+
+// ---------------------------------------------------------------- where a copy in lands
+
+/// Where a copy into a container goes, checked: every link on the way is resolved.
+#[derive(Debug, PartialEq)]
+pub struct Landing {
+    /// The container's exact id.
+    pub id: String,
+    /// The link-free folder it unpacks into, and the name it gets there.
+    pub dir: String,
+    pub name: String,
+    /// What has that name there now.
+    pub existing: Option<NodeKind>,
+}
+
+/// Checks `path` in the caller's own container `row` as the target of a copy in: an absolute
+/// path whose folder exists, not a system folder, and no blocked or read-only mount at it or
+/// below it. Err is `(code, sentence)`. Only reads.
+pub fn landing(ctx: &Ctx, row: &str, path: &str) -> Result<Landing, (&'static str, String)> {
+    let bad = |why: String| ("invalid", why);
+    let mut wanted = clean(path).map_err(|_| bad(format!("The target must be a full path in the container, like /etc/app.conf, not '{}'.", clip(path, 200))))?;
+    let name = wanted.pop().ok_or_else(|| bad("Name the file in the container too, like /etc/app.conf.".into()))?;
+    let t = target(ctx, row).map_err(|no| {
+        let why = no["unavailable"].as_str().unwrap_or("the container can't be reached").to_string();
+        let foreign = why.starts_with("read-only") || why.contains("gone") || why == "not a container";
+        (if foreign { "not_found" } else { "unavailable" }, if foreign { "No such container in this chat's sandbox.".into() } else { why })
+    })?;
+    let folder = join(&wanted);
+    let (dir, node) = walk(ctx.engine, &t.id, &folder, &t.mounts).map_err(|why| bad(format!("{folder} in the container: {}.", why.0)))?;
+    if node.kind != NodeKind::Dir {
+        return Err(bad(format!("{folder} is not a folder in the container.")));
+    }
+    let full = if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") };
+    if let Some(why) = refused_at(&full, &t.mounts) {
+        return Err(("forbidden", format!("{full} in the container: {why}.")));
+    }
+    // The innermost mount holding the target says whether it can be written; one below it
+    // would be written through by a copied folder.
+    let holds = t.mounts.iter().filter(|m| under(&full, &m.guest)).max_by_key(|m| m.guest.len());
+    let below = t.mounts.iter().find(|m| m.guest != full && under(&m.guest, &full) && (m.read_only || m.denied));
+    if let Some(m) = holds.filter(|m| m.read_only).or(below) {
+        return Err(("forbidden", format!("{} in the container is a read-only or blocked mount.", m.guest)));
+    }
+    let existing = ctx.engine.stat(&t.id, &full).map_err(|e| ("unavailable", clip(&e.to_string(), 200)))?.map(|n| n.kind);
+    Ok(Landing { id: t.id, dir, name, existing })
 }
 
 /// `<box>-<file>` with only safe characters, never hidden, never empty.
@@ -1194,6 +1243,30 @@ mod tests {
         assert_eq!(copy_out(&ctx, &name, "/out/huge.bin", false, &ticket()), json!({"refused": "too_large"}));
         assert_eq!(copy_out(&ctx, &name, "/proc/1/environ", false, &ticket()), json!({"refused": "denied"}));
         assert_eq!(copy_out(&ctx, &name, "/out", false, &ticket()), json!({"refused": "denied"}));
+        let _ = std::fs::remove_dir_all(&w);
+    }
+
+    #[test]
+    fn a_copy_in_lands_only_where_it_may() {
+        let (index, owner, name) = setup(Kind::Box);
+        let mut fake = Fake::new(&name, false);
+        fake.file("/etc/app.conf", b"old");
+        fake.link("/conf", "/etc");
+        fake.dir("/ro");
+        fake.dir("/host");
+        fake.dir("/app/in");
+        fake.mount(json!({"Type": "volume", "Name": "v", "Source": "/v", "Destination": "/ro", "RW": false}));
+        fake.mount(json!({"Type": "bind", "Source": "/home/me", "Destination": "/host", "RW": true}));
+        fake.mount(json!({"Type": "bind", "Source": "/home/me", "Destination": "/app/in/secret", "RW": true}));
+        let w = work_dir();
+        let ctx = ctx!(index, owner, fake, w);
+        let at = |path: &str| landing(&ctx, &name, path);
+        let there = |dir: &str, name: &str, existing| Ok(Landing { id: ID.into(), dir: dir.into(), name: name.into(), existing });
+        assert_eq!(at("/etc/new.conf"), there("/etc", "new.conf", None), "a stopped container takes a copy too");
+        assert_eq!(at("/conf/app.conf"), there("/etc", "app.conf", Some(NodeKind::File)), "the folder's link is resolved");
+        for (path, code) in [("etc/app.conf", "invalid"), ("/", "invalid"), ("/gone/a", "invalid"), ("/etc/app.conf/a", "invalid"), ("/proc/a", "invalid"), ("/dev", "forbidden"), ("/ro/a", "forbidden"), ("/host/a", "invalid"), ("/app/in", "forbidden")] {
+            assert_eq!(at(path).unwrap_err().0, code, "{path}");
+        }
         let _ = std::fs::remove_dir_all(&w);
     }
 

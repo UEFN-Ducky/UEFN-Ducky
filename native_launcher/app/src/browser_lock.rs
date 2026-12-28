@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use backend::api::account::vault::{Refused, Sealer};
 use backend::api::browser_vault_box::{self as vault_box, State};
@@ -33,6 +33,9 @@ use super::{google, guard, let_go, push_state, session, start, with};
 const OWN_WAIT: Duration = Duration::from_secs(20);
 /// The browser gets this long to let go of the folder before it is locked or deleted.
 const FREE_WAIT: Duration = Duration::from_secs(10);
+/// A file in a folder to delete may be in use this long: a virus scanner's look, or the
+/// browser's last process.
+const IN_USE_WAIT: Duration = Duration::from_secs(5);
 /// Less when Ducky ends; what stays open then the helper locks.
 const END_WAIT: Duration = Duration::from_secs(3);
 
@@ -607,7 +610,7 @@ fn delete_all(id: String, dir: PathBuf) {
     push_saved();
     let wake = super::super::wake_hwnd();
     std::thread::spawn(move || {
-        let removed = if wait_free(&dir, FREE_WAIT) { remove_folder(&dir) } else { Err(STILL_OPEN.to_string()) };
+        let removed = if wait_free(&dir, FREE_WAIT) { remove_folder(&dir, IN_USE_WAIT) } else { Err(STILL_OPEN.to_string()) };
         super::super::capture::on_ui_from(wake, move || {
             let value = match &removed {
                 Ok(()) => json!({"ok": true}),
@@ -626,10 +629,19 @@ fn delete_all(id: String, dir: PathBuf) {
     });
 }
 
-fn remove_folder(dir: &Path) -> Result<(), String> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Some of the Browser's data couldn't be deleted: {e}")),
-        _ => Ok(()),
+/// Delete the account's folder, trying again for `wait` while a file in it is in use.
+fn remove_folder(dir: &Path, wait: Duration) -> Result<(), String> {
+    // Whoever still tidies or locks it finishes first ([`look`]'s thread, a helper): the file that
+    // says so is in the folder.
+    drop(vault_guard::own(dir, OWN_WAIT).ok_or(HELD)?);
+    let end = Instant::now() + wait;
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if Instant::now() >= end => return Err(format!("Some of the Browser's data couldn't be deleted: {e}")),
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            Ok(()) => return Ok(()),
+        }
     }
 }
 
@@ -954,6 +966,39 @@ mod tests {
         with(|p| p.env_starting = true);
         assert_eq!(forget_refused(true, dir).unwrap()["error"], json!(STARTING));
         with(|p| p.env_starting = false);
+    }
+
+    #[test]
+    fn deleting_waits_for_whoever_still_uses_the_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let alone = |file: PathBuf| std::fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap();
+
+        let dir = signed_in_folder("delete-owned");
+        let owner = vault_guard::own(&dir, Duration::ZERO).unwrap();
+        let tidies = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(owner);
+        });
+        assert_eq!(remove_folder(&dir, IN_USE_WAIT), Ok(()));
+        assert!(!dir.exists());
+        tidies.join().unwrap();
+
+        let dir = signed_in_folder("delete-scanned");
+        let file = alone(cookies(&dir));
+        let scans = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(file);
+        });
+        assert_eq!(remove_folder(&dir, IN_USE_WAIT), Ok(()));
+        assert!(!dir.exists());
+        scans.join().unwrap();
+
+        let dir = signed_in_folder("delete-held");
+        let file = alone(cookies(&dir));
+        assert!(remove_folder(&dir, Duration::from_millis(300)).is_err(), "said, not hidden");
+        drop(file);
+        assert_eq!(remove_folder(&dir, IN_USE_WAIT), Ok(()));
+        assert_eq!(remove_folder(&dir, IN_USE_WAIT), Ok(()), "nothing there is fine too");
     }
 
     #[test]

@@ -30,6 +30,7 @@ class ContentCache:
         self._lock = Lock()
         self._by_path: OrderedDict[str, str] = OrderedDict()
         self._chars = 0
+        self._used: set[str] = set()  # read or set since the last forget_unused
 
     def get(self, relative_path: str) -> str | None:
         norm = _norm_path(relative_path)
@@ -37,6 +38,7 @@ class ContentCache:
             content = self._by_path.get(norm)
             if content is not None:
                 self._by_path.move_to_end(norm)
+                self._used.add(norm)
             return content
 
     def set(self, relative_path: str, content: str) -> None:
@@ -46,16 +48,26 @@ class ContentCache:
             if old is not None:
                 self._chars -= len(old)
             self._by_path[norm] = content
+            self._used.add(norm)
             self._chars += len(content)
             while len(self._by_path) > 1 and (
                 len(self._by_path) > self.MAX_FILES or self._chars > self.MAX_CHARS
             ):
-                _path, dropped = self._by_path.popitem(last=False)
+                path, dropped = self._by_path.popitem(last=False)
+                self._used.discard(path)
                 self._chars -= len(dropped)
+
+    def forget_unused(self) -> None:
+        """Drops each file nobody read or set since the last call (heap_trim, every 5 minutes)."""
+        with self._lock:
+            for path in [p for p in self._by_path if p not in self._used]:
+                self._chars -= len(self._by_path.pop(path))
+            self._used.clear()
 
     def clear(self) -> None:
         with self._lock:
             self._by_path.clear()
+            self._used.clear()
             self._chars = 0
 
 
@@ -64,6 +76,10 @@ _cache = ContentCache()
 
 def _norm_path(relative_path: str) -> str:
     return (relative_path or "").strip().replace("\\", "/")
+
+
+def forget_unused() -> None:
+    _cache.forget_unused()
 
 
 def get_cached(relative_path: str) -> str | None:

@@ -525,7 +525,8 @@ Backend: `api.local_dir(name="")` → a plain folder on this PC for files you ca
 thumbnails, caches): not synced, not encrypted, erased with the plugin's data. Write a proxy there, then
 play it with `api.media_url(path)`. Real records go in `api.data`.
 
-Host pushes: `appearance_theme`, `panel.visibility` (`visible`),
+Host pushes: `appearance_theme`, `panel.visibility` (`visible`), `panel.sleep` (hidden for 5
+minutes: free what you can draw again; see `plugin_look`),
 `plugin_scope_changed` (`reason: "synced"`: merge the `keys` it lists, keep what is open;
 `"switched"`: start over), and the types you subscribed to.
 Visited tabs stay alive while hidden: pause timers, polling and media when

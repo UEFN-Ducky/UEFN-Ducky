@@ -374,6 +374,8 @@ pub(super) async fn set_conversation_thinking_effort(api: Arc<Api>, args: Map<St
     let effort = args.get("effort").map_or_else(|| "off".to_string(), |v| text(Some(v)));
     let effort = thinking_effort(&effort);
     doc.insert("thinking_effort".into(), json!(effort));
+    // A turn that runs now holds the old level and would save it back.
+    doc.insert("settings_edited".into(), json!(crate::store::now()));
     save(&api, &project_id, doc, None).await?;
     Ok(json!({"ok": true, "thinking_effort": effort}))
 }

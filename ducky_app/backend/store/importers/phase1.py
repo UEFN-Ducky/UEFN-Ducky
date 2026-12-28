@@ -11,8 +11,10 @@ during this release (rollback: ``DUCKY_STORE_BACKEND=files``).
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +25,7 @@ from backend.store.repos import kv
 # Duckies import asks for the account key, which imports the secrets store). A plain Lock
 # hung that thread on itself, and every other first import waited on it forever.
 _lock = threading.RLock()
+_log = logging.getLogger(__name__)
 LEGACY_DIR = "legacy"
 
 
@@ -57,8 +60,10 @@ def once(name: str, fn: Callable[[Path], dict[str, Any]]) -> dict[str, Any] | No
 
 
 def reset_for_tests() -> None:
+    global _secrets_wait
     with _lock:
         _done.clear()
+        _secrets_wait = None
 
 
 def _move_to_legacy(root: Path, source: Path, store: str) -> None:
@@ -118,20 +123,48 @@ def import_settings(root: Path) -> dict[str, Any]:
 # --------------------------------------------------------------------------- secrets
 
 
+_SECRETS_AGAIN_S = 10.0
+_secrets_wait: tuple[Path, float, str] | None = None  # (file, monotonic time, why): every key read asks
+
+
 def import_secrets(root: Path) -> dict[str, Any]:
+    """A file that can't be read, or that nothing opens now (a locked keyring), is an
+    ``OSError``: the import is not done, and is tried again."""
+    global _secrets_wait
     from backend.agent import secrets as legacy
     from backend.store.repos import secrets as repo
 
     path = root / "credentials.dat"
-    if not path.is_file() or not legacy._dpapi_available():
+    if not legacy._dpapi_available():
         return {"source": str(path), "found": False}
+    if _secrets_wait and _secrets_wait[0] == path and time.monotonic() - _secrets_wait[1] < _SECRETS_AGAIN_S:
+        raise OSError(_secrets_wait[2])
     try:
-        keys = legacy._deserialize_keys(path.read_bytes())
-    except (OSError, ValueError, json.JSONDecodeError):
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return {"source": str(path), "found": False}
+        except OSError as exc:
+            if path.is_dir():
+                return {"source": str(path), "found": False}
+            _log.warning("reading credentials.dat failed: %s", exc)
+            raise OSError(
+                "Ducky's old key file (credentials.dat) can't be read right now. "
+                "Close what may be using it, then try again."
+            ) from exc
+        keys = legacy.open_or_never(lambda: legacy._deserialize_keys(data))
+    except OSError as exc:
+        _secrets_wait = (path, time.monotonic(), str(exc))
+        raise
+    _secrets_wait = None
+    if keys is None:
         return {"source": str(path), "found": True, "error": "unreadable; left in place"}
-    repo.replace_all({name: legacy.protect_text(value) for name, value in keys.items()})
-    back = {name: legacy.unprotect_text(blob) for name, blob in repo.all_blobs().items()}
-    assert back == keys, "secrets import verification failed"
+    # A key or login saved since is newer than the file's.
+    saved = repo.all_blobs()
+    for name, value in keys.items():
+        if name not in saved:
+            repo.set_blob(name, legacy.protect_text(value))
+            assert legacy.unprotect_text(repo.get_blob(name) or b"") == value, "secrets import verification failed"
     _move_to_legacy(root, path, "secrets")
     return {"source": str(path), "found": True, "names": sorted(keys)}
 

@@ -6,6 +6,10 @@
 
 use std::path::{Component, Path};
 
+use serde_json::Value;
+
+use super::super::paths;
+use super::super::runtimes::{languages, versions, Kind, Manifest, Os, Target};
 use super::engine::EngineCmd;
 use super::guest::{box_name, BoxReady, BOX_ROOT, FOLDERS};
 
@@ -18,6 +22,13 @@ pub const USE_BASH: &str = "This sandbox is a Linux VM: use bash.";
 pub const SETTING_UP: &str = "Ducky's Linux VM is still setting up this sandbox's box; try again in a minute.";
 /// Answered by `uv` setup in a VM sandbox.
 pub const USE_PIP: &str = "Use pip in a VM sandbox.";
+/// Said with every runtime set up in an Alpine box.
+pub const ALPINE_NOTE: &str = "Alpine uses musl, not glibc: programs built for glibc (most ready-made Linux downloads, some npm and pip packages) won't run in this sandbox. Choose Debian, Ubuntu or Fedora for those.";
+/// What [`setup_packages`] sets up, by the names it lists to a caller.
+pub const RUNTIMES: [&str; 3] = ["node", "python", "git"];
+/// What a box gets from the publishers' pinned Linux builds ([`in_box`]): its packages have none
+/// of them, or an old one.
+pub const PINNED: [&str; 5] = ["go", "java", "dotnet", "bun", "deno"];
 /// Answered for a terminal folder the box does not mount.
 pub const NOT_MOUNTED: &str = "This folder is not inside the sandbox's box (only work, downloads, home, appdata, temp and logs are).";
 
@@ -129,7 +140,11 @@ pub fn terminal(
         BoxReady::SettingUp => Err(SETTING_UP.into()),
         BoxReady::Ready(_) => {
             let podman = podman()?;
-            Ok((exec_argv(&podman, conv_id, &dir, &box_env(extra)), podman.env))
+            // Ducky's data may lie outside the PC user's home, where `host_value` sees no PC path:
+            // the PC's temp folder came into the box, and Go and .NET stopped at once.
+            let on_pc = [sandbox.to_path_buf(), paths::build_folder(sandbox), paths::tools_root()].map(|place| place.to_string_lossy().into_owned());
+            let extra: Vec<(String, String)> = extra.iter().filter(|(_, value)| !on_pc.iter().any(|place| value.contains(place.as_str()))).cloned().collect();
+            Ok((exec_argv(&podman, conv_id, &dir, &box_env(&extra)), podman.env))
         }
     }
 }
@@ -146,7 +161,8 @@ pub fn packages_kind(conv_id: &str) -> &'static str {
 }
 
 /// What `sandbox_setup` installs in the box for a runtime with package manager `packages`
-/// (`"apt"`, `"dnf"`, `"apk"`; anything else is apt), or what to say.
+/// (`"apt"`, `"dnf"`, `"apk"`; anything else is apt), or what to say. The names were read from
+/// each system's own package index on 2026-12-24 (`npm` is what Fedora's `nodejs-npm` provides).
 pub fn setup_packages(runtime: &str, packages: &str) -> Result<Vec<&'static str>, String> {
     match runtime.trim().to_ascii_lowercase().as_str() {
         "node" | "nodejs" => Ok(vec!["nodejs", "npm"]),
@@ -157,8 +173,95 @@ pub fn setup_packages(runtime: &str, packages: &str) -> Result<Vec<&'static str>
         }),
         "git" => Ok(Vec::new()), // already in the box image
         "uv" => Err(USE_PIP.into()),
-        other => Err(format!("Ducky can't set up '{other}' in a VM sandbox.")),
+        other => Err(format!("Ducky can't set up '{other}' in a VM sandbox. It sets up: {}.", [&RUNTIMES[..], &PINNED[..]].concat().join(", "))),
     }
+}
+
+/// How a box gets a runtime.
+#[derive(Debug)]
+pub enum InBox {
+    /// From its own system's packages.
+    Packages(Vec<&'static str>),
+    /// A pinned build, and why this version.
+    Build(&'static Manifest, Option<String>),
+    /// Not at all: the answer, which names the image that has it.
+    Answer(Value),
+}
+
+/// How the box with package manager `packages` gets `runtime` (`go`, `java@21`). Node and Python
+/// are its packages unless a version is asked for; the version of the others is the one named,
+/// else what a project file in `sandbox` says, else the default.
+pub fn in_box(runtime: &str, packages: &str, sandbox: &Path) -> Result<InBox, String> {
+    let Some((language, version)) = languages::named(runtime) else { return setup_packages(runtime, packages).map(InBox::Packages) };
+    if matches!(language.id, "node" | "python") && version.is_none() {
+        return setup_packages(language.id, packages).map(InBox::Packages);
+    }
+    if let Some(later) = super::super::platform_notice::later_here("runtimes") {
+        return Ok(InBox::Answer(later));
+    }
+    // Alpine has no glibc, which these builds need.
+    let target = Target::current().filter(|_| packages != "apk").map(|pc| Target { os: Os::Linux, arch: pc.arch });
+    let asked = if version.is_none() { versions::asked_in(language.id, sandbox) } else { None };
+    let found = target.and_then(|target| {
+        let picked = languages::pick(language, target, version.as_deref(), asked.as_ref())?;
+        let spec = languages::builds(language.id, target).into_iter().find(|spec| spec.version == picked.version)?;
+        Some(InBox::Build(spec, picked.note))
+    });
+    Ok(found.unwrap_or_else(|| InBox::Answer(languages::use_image(language))))
+}
+
+/// Unpacks a pinned build in the box and puts its programs on the PATH. `$1` its folder's name,
+/// `$2` the address, `$3` its SHA-256, `$4` `zip` or `tar`, `$5` the one top folder to lift out,
+/// `$6` the program that must be there, `$7` how this box gets `unzip`, `$8` its variables
+/// (`languages::box_lines`), `$9` where. Each program is a small script that sets the variables
+/// first: they hold for whatever starts it, with no shell profile read.
+const UNPACK: &str = r#"set -e
+at="$9/lib/ducky/$1"; part="$9/lib/ducky/.part-$1"
+if [ ! -f "$at/$6" ]; then
+  rm -rf "$part"; mkdir -p "$part/files"
+  curl -fsSL --proto =https --proto-redir =https --retry 2 -o "$part/download" "$2"
+  if ! echo "$3  $part/download" | sha256sum -c - >/dev/null 2>&1; then
+    rm -rf "$part"; echo "The download is not the pinned file (another SHA-256); nothing was installed." >&2; exit 1
+  fi
+  if [ "$4" = zip ]; then
+    command -v unzip >/dev/null 2>&1 || sh -c "$7" >/dev/null
+    unzip -q "$part/download" -d "$part/files"
+  else
+    tar -xzf "$part/download" --no-same-owner -C "$part/files"
+  fi
+  chmod 755 "$part/files/$5/$6"
+  rm -rf "$at"; mv "$part/files/$5" "$at"; rm -rf "$part"
+fi
+mkdir -p "$9/bin"; bin="$9/bin"; vars="$8"
+case "$6" in bin/*) set -- "$at"/bin/* ;; *) set -- "$at/$6" ;; esac
+for program do
+  if [ -f "$program" ] && [ -x "$program" ]; then
+    link="$bin/${program##*/}"
+    printf '#!/bin/sh\n%s\nexec "%s" "$@"\n' "$vars" "$program" > "$link.new"
+    chmod 755 "$link.new"; mv -f "$link.new" "$link"
+  fi
+done"#;
+/// On [`BOX_PATH`], through its `bin`.
+const BOX_LOCAL: &str = "/usr/local";
+
+fn unpack_words(spec: &Manifest, packages_kind: &str, local: &str) -> Vec<String> {
+    let unzip = if packages_kind == "dnf" { "dnf install -y unzip" } else { "apt-get update && apt-get install -y --no-install-recommends unzip" };
+    let kind = if spec.kind == Kind::Zip { "zip" } else { "tar" };
+    let vars = languages::box_lines(spec.name, &format!("{local}/lib/ducky/{}", spec.folder), BOX_ROOT);
+    ["-c", UNPACK, "ducky", spec.folder, spec.url, spec.sha256, kind, spec.strip, spec.check, unzip, &vars, local].map(str::to_string).to_vec()
+}
+
+/// `podman exec -u 0 <box> sh -c …` that installs the pinned build `spec`. Every word is from
+/// Ducky's own table: no caller text gets into the script.
+pub fn build_argv(conv_id: &str, packages_kind: &str, spec: &Manifest) -> Vec<String> {
+    let mut argv: Vec<String> = ["podman", "exec", "-u", "0", &box_name(conv_id), "sh"].map(str::to_string).to_vec();
+    argv.extend(unpack_words(spec, packages_kind, BOX_LOCAL));
+    argv
+}
+
+/// What to tell the caller after a runtime was set up with package manager `packages`.
+pub fn setup_note(packages: &str) -> Option<&'static str> {
+    (packages == "apk").then_some(ALPINE_NOTE)
 }
 
 /// Every package name [`setup_packages`] answers. Only these ever reach an install line, so no
@@ -233,6 +336,16 @@ mod tests {
         let lima = || Ok(EngineCmd { program: PathBuf::from("/Apps/Ducky/limactl"), first_args: vec!["shell".into(), "ducky-1".into(), "podman".into()], env: pairs(&[("LIMA_HOME", "/x/lima")]) });
         let (argv, _) = terminal("chat-1", &sbx(), &sbx().join("work"), "bash", &[], || Ok(BoxReady::Ready("ducky-chat-1".into())), lima).unwrap();
         assert_eq!(argv[..5], ["/Apps/Ducky/limactl", "shell", "ducky-1", "podman", "exec"]);
+    }
+
+    #[test]
+    fn a_sandbox_outside_the_home_folder_keeps_the_boxs_own_temp() {
+        let sandbox = Path::new("/mnt/disk/sandboxes/chat-1");
+        let podman = || Ok(EngineCmd { program: PathBuf::from("podman"), first_args: Vec::new(), env: Vec::new() });
+        let extra = pairs(&[("TMPDIR", "/mnt/disk/sandboxes/chat-1/temp"), ("TOKEN_NAME", "x")]);
+        let (argv, _) = terminal("chat-1", sandbox, &sandbox.join("work"), "bash", &extra, || Ok(BoxReady::Ready("ducky-chat-1".into())), podman).unwrap();
+        assert!(argv.contains(&"TMPDIR=/sandbox/temp".to_string()) && argv.contains(&"TOKEN_NAME=x".to_string()), "{argv:?}");
+        assert!(!argv.iter().any(|word| word.contains("/mnt/disk")), "{argv:?}");
     }
 
     #[test]
@@ -334,6 +447,94 @@ mod tests {
         assert_eq!(setup_argv("chat-1", "apt", &["nodejs", "npm"]).unwrap(), ["podman", "exec", "-u", "0", "ducky-chat-1", "sh", "-c", "apt-get update && apt-get install -y --no-install-recommends nodejs npm"]);
         assert_eq!(setup_argv("chat-1", "apt", &["python3; rm -rf /"]), None, "only known package names reach sh -c");
         assert_eq!(setup_argv("chat-1", "apt", &[]), None);
+    }
+
+    #[test]
+    fn each_runtime_has_a_name_for_each_package_kind() {
+        for os in super::super::image::BOX_OSES {
+            for runtime in RUNTIMES {
+                let names = setup_packages(runtime, os.packages).unwrap_or_else(|e| panic!("{runtime} on {}: {e}", os.id));
+                // Git is in every box image; anything else installs by names the install line accepts.
+                assert_eq!(names.is_empty(), runtime == "git", "{runtime} on {}", os.id);
+                assert_eq!(setup_argv("c1", os.packages, &names).is_some(), runtime != "git", "{runtime} on {}", os.id);
+            }
+        }
+        assert_eq!(setup_packages("cobol", "apk").unwrap_err(), "Ducky can't set up 'cobol' in a VM sandbox. It sets up: node, python, git, go, java, dotnet, bun, deno.");
+    }
+
+    #[test]
+    fn the_five_languages_come_from_their_pinned_linux_builds() {
+        if crate::sandbox::platform_notice::later_here("runtimes").is_some() {
+            return; // a Mac, or Windows on ARM: later
+        }
+        let nowhere = Path::new("no-sandbox-here");
+        for id in PINNED {
+            for packages in ["apt", "dnf"] {
+                let Ok(InBox::Build(spec, None)) = in_box(id, packages, nowhere) else { panic!("{id} on {packages}") };
+                assert_eq!((spec.name, spec.os), (id, Os::Linux));
+                let argv = build_argv("c1", packages, spec);
+                assert_eq!(argv[..7], ["podman", "exec", "-u", "0", "ducky-c1", "sh", "-c"]);
+                assert!(argv.iter().any(|word| word == spec.url) && argv.iter().any(|word| word == spec.sha256), "{id}");
+                assert!(argv.iter().any(|word| word.starts_with(if packages == "dnf" { "dnf " } else { "apt-get " })), "{id}: unzip from its own packages");
+                assert!(!argv.iter().any(|word| word.contains('\\') && word.contains("/sandbox/")), "{id}: a path of the box: {argv:?}");
+            }
+            // Alpine can't run them: the image that has the language.
+            let Ok(InBox::Answer(said)) = in_box(id, "apk", nowhere) else { panic!("{id} on Alpine") };
+            assert_eq!((said["code"].as_str(), said["image"].is_string()), (Some("use_image"), true), "{said}");
+        }
+        let Ok(InBox::Build(java, _)) = in_box("java@21", "apt", nowhere) else { panic!("java@21") };
+        assert!(java.version.starts_with("21."));
+        let Ok(InBox::Build(node, _)) = in_box("node@22", "apt", nowhere) else { panic!("node@22") };
+        assert!(node.version.starts_with("22."));
+        assert!(matches!(in_box("node", "apt", nowhere), Ok(InBox::Packages(names)) if names == ["nodejs", "npm"]), "no version: its packages");
+        assert!(matches!(in_box("ruby", "apt", nowhere), Ok(InBox::Answer(said)) if said["image"] == "ruby:3"));
+        assert_eq!(in_box("uv", "apt", nowhere).unwrap_err(), USE_PIP);
+    }
+
+    /// The script itself, with a `curl` that has the file already.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pinned_build_is_checked_unpacked_and_on_the_path() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("ducky-unpack-{}", crate::api::uuid4()));
+        let program = |file: PathBuf, text: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        program(dir.join("src/go/bin/go"), "#!/bin/sh\necho \"$1 $GOPATH\"\n");
+        program(dir.join("fake/curl"), "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp \"$SOURCE\" \"$2\"; shift; done\nexit 0\n");
+        let tar = dir.join("go.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&tar).arg("-C").arg(dir.join("src")).arg("go").status().unwrap().success());
+        let real: String = Sha256::digest(std::fs::read(&tar).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+        let local = dir.join("local");
+        let install = |sha256: &str| {
+            let mut words = unpack_words(languages::builds("go", Target { os: Os::Linux, arch: super::super::super::runtimes::Arch::X64 })[0], "apt", &local.to_string_lossy());
+            words[5] = sha256.into();
+            Command::new("sh").args(words).env("SOURCE", &tar).env("PATH", format!("{}:{}", dir.join("fake").display(), std::env::var("PATH").unwrap_or_default())).output().unwrap()
+        };
+        let wrong = install(&"0".repeat(64));
+        assert!(!wrong.status.success() && String::from_utf8_lossy(&wrong.stderr).contains("not the pinned file"));
+        assert!(!local.join("bin/go").exists() && !local.join("lib/ducky").join("go-1.27.5").exists(), "a wrong file installs nothing");
+        // Twice: the second finds it there.
+        for _ in 0..2 {
+            let done = install(&real);
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        }
+        let run = |vars: &[(&str, &str)]| String::from_utf8(Command::new(local.join("bin/go")).arg("run").env_remove("GOPATH").envs(vars.iter().copied()).output().unwrap().stdout).unwrap();
+        assert_eq!(run(&[]), "run /sandbox/home/go\n", "its cache is in the sandbox");
+        assert_eq!(run(&[("GOPATH", "/mine")]), "run /mine\n", "the caller's own value stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_alpine_says_that_glibc_programs_wont_run() {
+        for os in super::super::image::BOX_OSES {
+            assert_eq!(setup_note(os.packages).is_some(), os.id == "alpine", "{}", os.id);
+        }
+        assert!(ALPINE_NOTE.contains("glibc"));
     }
 
     #[test]

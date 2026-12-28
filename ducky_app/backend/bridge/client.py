@@ -24,6 +24,7 @@ from backend.util.env_compat import env_int
 DEFAULT_PORT = env_int("PORT", 4200)
 MAX_PORT = 4267
 REQUEST_TIMEOUT = 30.0
+IMPORT_TIMEOUT = 180.0  # a big model imports for minutes
 
 _discovered_port: Optional[int] = None
 _pinned_port: Optional[int] = None
@@ -380,6 +381,7 @@ def _post_json_locked(
     # A bridge older than the running app (left over from before an update) refuses
     # the call and exits before it ever reaches the listener; the app stops them too.
     from backend.bridge import bridge_version
+    from backend.uefn_plugins.plugin_host.events import UNREADABLE, UNREADABLE_ANSWER
 
     bridge_version.ensure_current()
     last_http: Optional[urllib.error.HTTPError] = None
@@ -419,6 +421,9 @@ def _post_json_locked(
                 continue
             _handle_listener_http_error(e)
             raise
+        except UNREADABLE_ANSWER as e:
+            raise RuntimeError(f"UEFN got '{command}' and answered, but {UNREADABLE}. "
+                               "The command may have run: check its result before you send it again.") from e
         except Exception as e:
             if "timed out" in str(e).lower():
                 time.sleep(_POST_TIMEOUT_COOLDOWN_SEC)
@@ -738,6 +743,12 @@ def _send_command(command: str, params: Optional[dict] = None, timeout: float = 
 
         if verse_skip_active():
             raise RuntimeError(SKIP_SAVE_ERROR)
+    if command == "import_asset":  # as Rust's Listener::send_as: a long wait, and no save past Verse errors
+        from backend.tools.core.uefn_popups import verse_skip_active
+
+        timeout = max(timeout, IMPORT_TIMEOUT)
+        if verse_skip_active():
+            params = {**(params or {}), "save": False}
 
     cache_ttl = _CACHEABLE_COMMANDS.get(command)
     key = _cache_key(command, params)

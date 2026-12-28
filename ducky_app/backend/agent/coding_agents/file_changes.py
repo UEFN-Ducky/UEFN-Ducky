@@ -7,6 +7,8 @@ import re
 import subprocess
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -28,6 +30,13 @@ _SHELL_KEYS = ("command", "cmd", "script")
 # Each agent's own file tools (Codex, Claude Code, Cursor): they write files by definition.
 _NATIVE_EDIT_TOOLS = {"file_change", "apply_patch", "Edit", "Write", "MultiEdit", "NotebookEdit",
                       "edit", "write", "edit_file", "write_file", "delete_file"}
+
+# Tools that only read (last part of the name, lower case): a file they name is never their edit.
+_READ_TOOLS = {"read", "grep", "glob", "ls", "notebookread", "read_file", "view_file", "view_image", "list_dir",
+               "list_directory", "grep_search", "file_search", "codebase_search", "find_by_name",
+               "workspace_read_file", "workspace_read_files", "workspace_file_outline", "workspace_find",
+               "workspace_search", "workspace_tree", "workspace_list_dir", "workspace_git"}
+PASSED_MAX_CHARS = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -201,12 +210,29 @@ def _decode(data: bytes) -> Snapshot | None:
         return None
 
 
+# Each file's text as some turn holds it now, by path. Every turn in a project keeps the text of
+# its files (a folder outside git: all of them, up to FOLDER_MAX_TEXT_BYTES), and they are the same
+# ones: 12 agents in a project of 36 MB held 420 MB (Dec 27 2026). An entry goes with its last turn.
+_held: weakref.WeakValueDictionary[str, Snapshot] = weakref.WeakValueDictionary()
+
+
+def _shared(path: Path, snapshot: Snapshot | None) -> Snapshot | None:
+    """The copy another turn already holds of the same text, else *snapshot*."""
+    if snapshot is None or not snapshot.text:
+        return snapshot
+    held = _held.get(str(path))
+    if held is not None and held.text == snapshot.text:
+        return held
+    _held[str(path)] = snapshot
+    return snapshot
+
+
 def _read(path: Path) -> Snapshot | None:
     try:
         if path.is_symlink() or path.stat().st_size > MAX_BYTES:
             return None
         with path.open("rb") as stream:
-            return _decode(stream.read(MAX_BYTES + 1))
+            return _shared(path, _decode(stream.read(MAX_BYTES + 1)))
     except FileNotFoundError:
         return Snapshot()
     except OSError:
@@ -328,6 +354,10 @@ _BINARY_SUFFIXES = frozenset({
 })
 FOLDER_MAX_FILES = 20_000
 FOLDER_MAX_TEXT_BYTES = 64 * 1024 * 1024
+# A file written this close to a look is read again at the next one: a second write of the same
+# size within one tick of the clock leaves its time and size as they were.
+FOLDER_JUST_WRITTEN_NS = 5 * 1_000_000_000
+_READ_AGAIN = (-1, -1)
 
 
 class _Folder:
@@ -338,13 +368,19 @@ class _Folder:
         self.stats: dict[str, tuple[int, int]] = {}
         self.texts: dict[str, Snapshot] = {}
         budget = FOLDER_MAX_TEXT_BYTES
+        looked = time.time_ns()
         for rel, stat in self._walk():
             self.stats[rel] = stat
             if stat[1] <= MAX_BYTES and stat[1] <= budget:
                 snapshot = _read(root / rel)
                 if snapshot is not None:
-                    self.texts[rel] = snapshot
+                    self._keep(rel, stat, snapshot, looked)
                     budget -= stat[1]
+
+    def _keep(self, rel: str, stat: tuple[int, int], text: Snapshot, looked: int) -> None:
+        self.texts[rel] = text
+        if abs(looked - stat[0]) < FOLDER_JUST_WRITTEN_NS:
+            self.stats[rel] = _READ_AGAIN
 
     def _walk(self):
         count = 0
@@ -373,6 +409,7 @@ class _Folder:
                 yield Path(entry.path).relative_to(self.root).as_posix(), (stat.st_mtime_ns, stat.st_size)
 
     def changes(self) -> list[tuple[Path, Snapshot, Snapshot]]:
+        looked = time.time_ns()
         now = dict(self._walk())
         edits = []
         for rel in sorted(set(now) | set(self.stats)):
@@ -388,7 +425,7 @@ class _Folder:
             else:
                 self.stats[rel] = new
                 if after is not None:
-                    self.texts[rel] = after
+                    self._keep(rel, new, after, looked)
             if before is not None and after is not None and is_meaningful_change(before, after):
                 edits.append((path, before, after))
         return edits
@@ -455,6 +492,33 @@ def _named_paths(value: Any, key: str = ""):
             yield from re.findall(r"(?:^|[;&]\s*)(?:cd|Set-Location)\s+([^\s;'\"]+)", value)
 
 
+def _replacements(arguments: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    """(old, new, every one) for each exact replacement an edit call names."""
+    rows = arguments.get("edits")
+    out = []
+    for row in rows if isinstance(rows, list) else [arguments]:
+        if not isinstance(row, dict):
+            return []
+        old = row.get("old_string", row.get("old_text"))
+        new = row.get("new_string", row.get("new_text"))
+        if not isinstance(old, str) or not isinstance(new, str):
+            return []
+        out.append((old, new, bool(row.get("replace_all"))))
+    return out
+
+
+def _replaced(text: str, edits: list[tuple[str, str, bool]]) -> str | None:
+    """*text* with the replacements made; None when one of them has no clear place in it."""
+    for old, new, every in edits:
+        if "\r\n" in text and "\r\n" not in old + new:  # the CLIs name lines with \n
+            old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
+        found = text.count(old) if old else 0
+        if not found or (found > 1 and not every):
+            return None
+        text = text.replace(old, new)
+    return text
+
+
 class TurnFileChanges:
     """Per-turn baselines, tool-row metadata, and the existing Changes journal."""
 
@@ -469,6 +533,10 @@ class TurnFileChanges:
         self.started = time.time()
         # Per running shell call: digest of each changed repo file when the call started.
         self._pre_call: dict[str, dict[str, str]] = {}
+        # By file: the last change a call saw that was not its own: (root, path, before, digest after).
+        # Dec 27 2026: Ducky was behind, a Read was handled after the next edit had landed, moved the
+        # baseline on, and the edit itself found no change: no card, no Changes entry.
+        self._passed: OrderedDict[str, tuple[Path, Path, Snapshot, str]] = OrderedDict()
         self._lock = threading.RLock()
         self.discover({"cwd": str(self.cwd)})
         if not any(self.cwd.is_relative_to(root) for root in self.repos) and _folder_worth_snapshotting(self.cwd):
@@ -538,6 +606,8 @@ class TurnFileChanges:
             arguments = {}
         if any(isinstance(arguments.get(key), str) and arguments[key].strip() for key in _SHELL_KEYS):
             return lambda _path: True
+        if re.split(r"__|[/.]", tool_name)[-1].lower() in _READ_TOOLS:
+            return lambda _path: False
         base = Path(str(arguments.get("cwd") or arguments.get("workdir") or self.cwd))
         if not base.is_absolute():
             base = self.cwd / base
@@ -555,6 +625,75 @@ class TurnFileChanges:
         stamp = self.journal.index_stamp(path.relative_to(root).as_posix(), project_root=str(root)) or {}
         return bool(stamp.get("run_id")) and stamp.get("run_id") != self.ctx.run_id \
             and stamp.get("hash", "") == after.digest
+
+    @staticmethod
+    def _file_key(path: Path) -> str:
+        return os.path.normcase(str(path.resolve()))
+
+    def _pass_by(self, root: Path, path: Path, before: Snapshot, after: Snapshot) -> None:
+        """This call saw a change that is not its own: an edit handled later may ask for it."""
+        key = self._file_key(path)
+        self._passed.pop(key, None)
+        self._passed[key] = (root, path, before, after.digest)
+        while len(self._passed) > 1 and sum(len(row[2].text) for row in self._passed.values()) > PASSED_MAX_CHARS:
+            self._passed.popitem(last=False)
+
+    def _claim(self, path: Path, before: Snapshot, arguments: Any) -> Snapshot:
+        """The 'before' of a change a call owns. A change passed by just ahead of it belongs to it
+        too when the call's own replacement is exactly that change."""
+        row = self._passed.pop(self._file_key(path), None)
+        edits = _replacements(arguments) if row and isinstance(arguments, dict) else []
+        if edits and row[3] == before.digest and _replaced(row[2].text, edits) == before.text:
+            return row[2]
+        return before
+
+    def _take_back(self, tool: dict[str, Any], name: str) -> list[dict[str, Any]]:
+        """The edits of a call that ended well and found its files unchanged, because a call
+        handled before it had already moved their baseline on."""
+        arguments = tool.get("arguments")
+        done = str(tool.get("status") or "success") in {"success", "completed", "done", "ok"}
+        if not self._passed or not done or any(
+                row["edits"] and row["id"] and row["id"] == tool.get("id") for row in self.completed):
+            return []
+        out = []
+        for key in dict.fromkeys(self._file_key(p) for p in self._absolute(arguments)):
+            if key not in self._passed:
+                continue
+            root, path, before, seen = self._passed[key]
+            after = _read(path)
+            if after is None:
+                continue
+            stamp = {} if is_sandbox_path(str(root)) else self.journal.index_stamp(
+                path.relative_to(root).as_posix(), project_root=str(root)) or {}
+            other = bool(stamp.get("run_id")) and stamp.get("run_id") != self.ctx.run_id
+            # Our own workspace_* write: the ledger has it already, only its card is missing.
+            written = stamp.get("run_id") == self.ctx.run_id and stamp.get("hash") == after.digest
+            if name not in _NATIVE_EDIT_TOOLS and not written:
+                continue
+            edits = _replacements(arguments)
+            ahead = _replaced(before.text, edits) if edits and not written else None
+            back = _replaced(after.text, [(new, old, every) for old, new, every in reversed(edits)]) if edits else None
+            if back is not None and _replaced(back, edits) != after.text:
+                back = None
+            if ahead is not None:
+                # Only this call's lines; what is left of the change waits for the next edit.
+                own = Snapshot(ahead, True)
+                if own.digest == seen:
+                    del self._passed[key]
+                else:
+                    self._passed[key] = (root, path, own, seen)
+            elif back is not None:
+                before, own = Snapshot(back, True), after
+                del self._passed[key]
+            elif written or (not edits and after.digest == seen and not (
+                    other and float(stamp.get("ts") or 0) >= self.started and stamp.get("hash") != before.digest)):
+                own = after
+                del self._passed[key]
+            else:
+                continue  # another chat wrote in it too, and nothing says which lines are ours
+            if is_meaningful_change(before, own):
+                out.append(self._record(root, path, before, own, name))
+        return out
 
     @staticmethod
     def _is_shell(arguments: Any) -> bool:
@@ -699,23 +838,32 @@ class TurnFileChanges:
                 # `git checkout -- f`, `git pull`, `git rebase`: git's own history, not an edit.
                 for repo in self.repos.values():
                     repo.sync_baseline()
+                self._passed.clear()
             for root, repo in (self.repos.items() if can_write and not pure_sync else ()):
                 for path, before, after in repo.changes(absorb_vcs_history=has_sync):
                     if not owns(path, root, after):
+                        self._pass_by(root, path, before, after)
                         continue
                     if shell and self._not_this_call(root, path, after, pre):
                         self._record_unknown(root, path, before, after, name)
                         continue
-                    edits.append(self._record(root, path, before, after, name))
+                    edits.append(self._record(root, path, self._claim(path, before, tool.get("arguments")), after, name))
             for root, folder in (self.folders.items() if can_write else ()):
                 for path, before, after in folder.changes():
                     if owns(path, root, after):
-                        edits.append(self._record(root, path, before, after, str(tool.get("name") or "tool")))
+                        edits.append(self._record(root, path, self._claim(path, before, tool.get("arguments")), after, name))
+                    else:
+                        self._pass_by(root, path, before, after)
             for path, before in (self.files.items() if can_write else ()):
                 after = _read(path)
-                if before is not None and after is not None and is_meaningful_change(before, after) and owns(path, path.parent, after):
-                    edits.append(self._record(path.parent, path, before, after, str(tool.get("name") or "tool")))
+                if before is not None and after is not None and is_meaningful_change(before, after):
+                    if owns(path, path.parent, after):
+                        edits.append(self._record(path.parent, path, self._claim(path, before, tool.get("arguments")), after, name))
+                    else:
+                        self._pass_by(path.parent, path, before, after)
                 self.files[path] = after
+            if can_write and not shell:
+                edits += self._take_back(tool, name)
             # These snapshots are authoritative, including no-change and skip cases.
             tool.pop("fileEdit", None)
             tool["fileEdits"] = edits

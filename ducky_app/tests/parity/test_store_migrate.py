@@ -216,9 +216,9 @@ def test_rust_makes_the_database_when_it_opens_it_first(exe: Path, tmp_path: Pat
     monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
     monkeypatch.delenv(db.BACKEND_EXE_ENV, raising=False)
     db.reset_for_tests()
+    assert not db.db_path().exists()  # before the start: the backend may open it at once
     backend = RustBackend(exe)
     try:
-        assert not db.db_path().exists()
         assert backend.store("account_rows", "claimer") == ""
         conn = db.connect()  # nothing left for Python to do
         assert db.user_version(conn) == db.head_version()

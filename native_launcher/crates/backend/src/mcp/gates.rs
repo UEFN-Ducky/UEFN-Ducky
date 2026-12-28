@@ -40,6 +40,7 @@ pub const ASK_READ_TOOLS: &[&str] = &[
     "workspace_find", "workspace_file_outline", "view_image", "workspace_list_verse_errors", "workspace_editor_get_state",
     "web_search", "web_fetch", "web_video", "web_github", "sandbox_open", "sandbox_look", "sandbox_output", "sandbox_stack_logs",
     "sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats",
+    "sandbox_image_search", "sandbox_image_report", "sandbox_revisions", "sandbox_connections",
     "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find", "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template",
     "ducky_list_plan_templates", "code_list_errors", "ducky_get_errors", "ducky_read_tool_spill", "ducky_get_status",
     "ducky_get_local_project", "ducky_list_projects", "ducky_list_chats", "ducky_list_archive", "ducky_read_chat",
@@ -115,9 +116,15 @@ pub fn is_placeholder(title: &str) -> bool {
     lowered.is_empty() || matches!(name, "ducky" | "chat" | "group" | "subagent" | "sub-agent") || matches!(new, Some("ducky" | "chat"))
 }
 
-async fn chat(api: &Api, conv_id: &str, with_messages: bool) -> Option<Value> {
+/// The chat without its messages.
+async fn chat(api: &Api, conv_id: &str) -> Option<Value> {
     let who = api.repos.who().await.ok()?;
-    api.repos.chats().await.ok()?.conv_get(who, conv_id.to_string(), None, with_messages).await.ok().flatten()
+    api.repos.chats().await.ok()?.conv_get(who, conv_id.to_string(), None, false).await.ok().flatten()
+}
+
+async fn run_reply(api: &Api, conv_id: &str, run_id: &str) -> Option<Value> {
+    let who = api.repos.who().await.ok()?;
+    api.repos.chats().await.ok()?.run_reply(who, conv_id.to_string(), run_id.to_string()).await.ok().flatten()
 }
 
 /// The run's requested mode from its checkpoint: the last assistant message of that run.
@@ -136,8 +143,10 @@ pub async fn calling_mode(api: &Api, identity: &Value) -> Result<String, String>
         let mode = match kept {
             Some(mode) => mode,
             None => {
-                let doc = chat(api, &conv_id, true).await.unwrap_or_default();
-                let mode = checkpoint_mode(&doc["messages"], &run_id);
+                // Only that run's row: until its first reply is saved every call asks again, and
+                // each time the whole chat was opened for it (50 MB and more, several at once).
+                let reply = run_reply(api, &conv_id, &run_id).await;
+                let mode = checkpoint_mode(&json!(reply.as_slice()), &run_id);
                 if !mode.is_empty() {
                     let mut modes = MODES.lock().unwrap_or_else(|e| e.into_inner());
                     if modes.len() >= RUNS_MAX {
@@ -231,7 +240,7 @@ async fn self_name_refusal(api: &Api, mode: &str, name: &str, conv_id: &str, aut
     if NAMED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == conv_id) {
         return None;
     }
-    let doc = chat(api, conv_id, false).await?;
+    let doc = chat(api, conv_id).await?;
     let title = pystr(&doc["title"]);
     if !is_placeholder(&title) {
         remember_named(conv_id);
@@ -649,9 +658,20 @@ pub fn mark_inner_counted() {
 }
 
 /// `server._with_steer`'s words before the person's mid-turn messages.
-const STEER_NOTE: &str = "[The person just sent this while you were working. It adds to your task; it replaces \
-     or cancels earlier work only where it says so. Do what it asks, then finish everything \
-     else they asked for earlier in this turn. Keep the turn going unless it asks you to stop.]\n";
+const STEER_NOTE: &str = "[The person just sent this while you were working and is waiting. Answer it in the chat now, \
+     before any other tool call: every question in it, the answer in bold first, then what is done, left or changed in \
+     short ## sections with lists; for an order alone, one bold sentence on what changes. They never see your thoughts. It adds to your task; it replaces or cancels earlier work only where it says so. Do \
+     what it asks, then finish everything else they asked for earlier in this turn.]\n";
+
+/// The person's message is with the agent, and this call, begun after it, ends with no word in
+/// the chat since: its result says so, once. A quick helper's never does.
+pub fn remind(identity: &Value, began: Instant, result: &mut Value) {
+    use crate::panel_chats::steer::{STEER, STILL_WAITING};
+    let conv_id = field(identity, "conv_id");
+    if !is_helper(identity) && STEER.lock().unwrap_or_else(|e| e.into_inner()).remind(&conv_id, began) {
+        push_text(result, STILL_WAITING.into());
+    }
+}
 
 /// The person's messages sent into this chat's running turn, handed over at this tool's end:
 /// as real user messages to an agent that takes them (`steer::hand_over`), else added to this
@@ -682,7 +702,7 @@ pub async fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value
     }
     push_text(&mut result, format!("{STEER_NOTE}{}", texts.join("\n\n")));
     let shown = STEER.lock().unwrap_or_else(|e| e.into_inner()).ack(&conv_id, lease["lease_id"].as_str().unwrap_or_default());
-    api.publish(shown);
+    crate::panel_chats::steer::show(api, &conv_id, shown).await;
     result
 }
 
@@ -705,7 +725,19 @@ mod tests {
         assert_eq!(content.len(), 2);
         assert!(content[1]["text"].as_str().unwrap().ends_with("use blue"));
         assert!(STEER.lock().unwrap().was_delivered(&conv, "s1"));
+        assert!(content[1]["text"].as_str().unwrap().contains("Answer it in the chat now"));
         assert_eq!(with_steer(&api, &identity, plain.clone()).await, plain, "attached once");
+        // The next call ends without a word: its result reminds the agent, and never repeats the message.
+        std::thread::sleep(Duration::from_millis(2));
+        let (began, mut next) = (Instant::now(), plain.clone());
+        remind(&json!({"conv_id": conv, "helper": true}), began, &mut next);
+        assert_eq!(next, plain, "a helper is no place for it");
+        remind(&identity, began, &mut next);
+        assert_eq!(next["content"][1]["text"], crate::panel_chats::steer::STILL_WAITING);
+        assert!(!next.to_string().contains("use blue"));
+        let mut after = plain.clone();
+        remind(&identity, began, &mut after);
+        assert_eq!(after, plain, "once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -890,6 +922,15 @@ mod tests {
         assert_eq!(mode_block_reason("plan", "sandbox_stack_up"), "blocked in Plan mode: tool is not a verified read operation");
         assert_eq!(mode_block_reason("plan", "sandbox_stats"), "");
         assert_eq!(mode_block_reason("ask", "sandbox_inventory"), "");
+        for mode in ["ask", "plan"] {
+            assert_eq!(mode_block_reason(mode, "sandbox_image_search"), "");
+            assert_eq!(mode_block_reason(mode, "sandbox_image_report"), "");
+            assert_eq!(mode_block_reason(mode, "sandbox_revisions"), "");
+            assert_eq!(mode_block_reason(mode, "sandbox_connections"), "");
+            assert!(mode_block_reason(mode, "sandbox_stack_job").starts_with("blocked in"));
+            assert!(mode_block_reason(mode, "sandbox_stack_watch").starts_with("blocked in"));
+            assert!(mode_block_reason(mode, "sandbox_debug").starts_with("blocked in"));
+        }
         // A change that reads like a query stays refused.
         assert_eq!(mode_block_reason("plan", "sandbox_project_preview"), "blocked in Plan mode: tool is not a verified read operation");
         assert_eq!(mode_block_reason("ask", "sandbox_limits"), "blocked in Ask mode: tool is not a verified read operation");

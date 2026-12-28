@@ -29,8 +29,10 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   ``{"agent", "conv_id", "ducky_label"}``: who the call is billed to
 - ``coding_agent_turn``: ``{"conv_id", "run_id", "text", "model", "mode"}`` -> one coding agent
   turn of a chat (Claude Code, Codex, ...): ``run_coding_agent_message``, its pushes as event lines
-- ``steer``: ``{"conv_id", "messages": [{"steer_id", "text"}]}`` -> ``{"sent": [steer_id]}``: the
+- ``steer``: ``{"conv_id", "messages": [{"steer_id", "text", "note", "then"}]}`` -> ``{"sent": [steer_id]}``: the
   person's messages the chat's running agent took as user messages (``proc_exec.send_user_message``)
+- ``steered``: ``{"conv_id", "messages": [{"steer_id", "text"}]}`` -> ``{"shown": bool}``: messages a
+  tool result took to the chat's running agent, for its turn to show and save (``steer.show``)
 - ``stop_helper``: ``{"conv_id", "helper_id"}`` -> ``{"stopped": bool}``: the person ended one quick
   helper of the chat's running agent (``proc_exec.stop_helper``)
 - ``model_catalog``: ``{}`` -> ``{"catalog": {...}}``: the coding agents, gateways and their models
@@ -491,6 +493,8 @@ def _coding_agent_turn(req: dict[str, Any]) -> Any:
     def push(event: dict[str, Any]) -> None:
         events.push_ui_event({"conv_id": conv_id, "run_id": run_id, **event})
 
+    from frontend import heap_trim
+
     ended = threading.Event()
     with _turn_guard:
         previous, _turn_ended[conv_id] = _turn_ended.get(conv_id), ended
@@ -515,6 +519,7 @@ def _coding_agent_turn(req: dict[str, Any]) -> Any:
         with _turn_guard:
             if _turn_ended.get(conv_id) is ended:
                 del _turn_ended[conv_id]
+        heap_trim.turn_ended()
 
 
 def _steer(req: dict[str, Any]) -> dict[str, list[str]]:
@@ -525,10 +530,20 @@ def _steer(req: dict[str, Any]) -> dict[str, list[str]]:
     sent: list[str] = []
     for message in req.get("messages") or []:
         steer_id = str(message.get("steer_id") or "")
-        if not send_user_message(str(req.get("conv_id") or ""), steer_id, str(message.get("text") or "")):
+        text, note, then = (str(message.get(key) or "") for key in ("text", "note", "then"))
+        if not send_user_message(str(req.get("conv_id") or ""), steer_id, text, note, then):
             break
         sent.append(steer_id)
     return {"sent": sent}
+
+
+def _steered(req: dict[str, Any]) -> dict[str, bool]:
+    """A tool result took these messages to the chat's running agent: its turn shows them, and so
+    its saved reply keeps them. Only the window was told before: after a reload the person's words
+    were gone from a Codex turn (Dec 27 2026)."""
+    from frontend.ui_web import steer
+
+    return {"shown": steer.show(str(req.get("conv_id") or ""), req.get("messages") or [])}
 
 
 def _stop_helper(req: dict[str, Any]) -> dict[str, bool]:
@@ -644,6 +659,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "gateway_stream": _gateway_stream,
         "coding_agent_turn": _coding_agent_turn,
         "steer": _steer,
+        "steered": _steered,
         "stop_helper": _stop_helper,
         "model_catalog": _model_catalog,
         "memory_report": _memory_report,
@@ -703,7 +719,9 @@ def main(argv: list[str] | None = None) -> int:
 
     notifications.to_app = lambda event: host.send({"t": "event", "event": event})
     from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded_async
+    from frontend import heap_trim
 
+    heap_trim.keep_giving_back()
     if not only:
         # The plugin loader and the tool server below both import the tool modules; started
         # together they met in a _ModuleLock deadlock (CI Ubuntu 24.04) and the tool server never

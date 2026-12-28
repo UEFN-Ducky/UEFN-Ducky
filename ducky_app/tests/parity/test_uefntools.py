@@ -145,9 +145,34 @@ def _same(both, listener: FakeListener, name: str, args: dict) -> str:
     return py_text
 
 
-@pytest.mark.parametrize("name", _simple_names())
+# import_asset: Rust looks at the file first, so it needs a real one (below).
+@pytest.mark.parametrize("name", [n for n in _simple_names() if n != "import_asset"])
 def test_every_generated_tool_sends_and_answers_as_python(both, listener, name) -> None:
     _same(both, listener, name, _required_args(_python_tool(name)))
+
+
+@pytest.mark.parametrize("past_verse_errors", [False, True])
+def test_an_import_is_sent_the_same_and_never_saved_past_verse_errors(both, listener, tmp_path, past_verse_errors) -> None:
+    picture = tmp_path / "a picture é.png"
+    picture.write_bytes(b"png")
+    if past_verse_errors:
+        skip = tmp_path / "UEFN-Ducky" / "uefn_verse_skip.json"
+        skip.parent.mkdir(exist_ok=True)
+        skip.write_text('{"uefn_pids": []}', encoding="utf-8")
+    _same(both, listener, "import_asset", {"source_file": str(picture), "destination_path": "/P/Textures"})
+    assert listener.calls[-1]["params"].get("save") is (False if past_verse_errors else None)
+
+
+def test_a_broken_model_never_reaches_uefn(both, listener, tmp_path) -> None:
+    _python, rust = both
+    half = tmp_path / "half.fbx"
+    half.write_bytes(b"Kaydara FBX Binary  \0\x1a\0" + (7400).to_bytes(4, "little") + b"\xff" * 40)
+    before = len(listener.calls)
+    for name, args in [("import_asset", {}), ("listener_command", {})]:
+        params = {"source_file": str(half), "destination_path": "/P/Meshes"}
+        said = rust.call(name, params if name == "import_asset" else {"command": "import_asset", "params": params})
+        assert "half.fbx is cut off: its end is missing. Export or download it again." in said
+    assert len(listener.calls) == before
 
 
 @pytest.mark.parametrize("name", ["get_all_actors", "spawn_actor", "set_actor_transform"])

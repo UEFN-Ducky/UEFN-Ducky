@@ -10,14 +10,18 @@
 //! the exit carried a confirmed OOM ([`super::vm::exit::why_it_ended`]), never from exit 137
 //! alone. [`Store::diagnostic_preview`] is local only: versions, check results and redacted
 //! structured events; no logs, paths, env values, file content or tokens, and no upload.
+//! [`Diagnostics`] is the same as one zip, saved where the person picks: the parts they leave
+//! ticked, services numbered instead of named. It is never sent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use super::changes;
+use crate::api::Api;
 
 /// Events kept per project; older ones become a `gap`.
 pub const MAX_EVENTS: usize = 512;
@@ -155,12 +159,14 @@ struct Inner {
 #[derive(Default)]
 pub struct Store {
     inner: Mutex<Inner>,
+    /// The app's own store tells the person what its events mean ([`super::notices`]).
+    tells: bool,
 }
 
 /// The app's one store.
 pub fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
-    STORE.get_or_init(Store::default)
+    STORE.get_or_init(|| Store { tells: true, ..Store::default() })
 }
 
 pub(crate) fn check(reader: Reader, owner: &str) -> Result<(), String> {
@@ -224,7 +230,21 @@ impl Store {
                 ring.spans.remove(&span);
             }
         }
+        if self.tells {
+            let service = ring.events.back().map(|e| e.draft.service.clone()).unwrap_or_default();
+            let mine: Vec<Event> = ring.events.iter().filter(|e| e.draft.service == service).cloned().collect();
+            drop(inner);
+            super::notices::on_events(owner, &mine);
+        }
         Some(seq)
+    }
+
+    /// The newest `limit` events of every chat, oldest first.
+    fn latest(&self, limit: usize) -> Vec<Event> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Vec<Event> = inner.rings.values().flat_map(|ring| ring.events.iter().cloned()).collect();
+        all.sort_by_key(|e| e.order);
+        all.split_off(all.len().saturating_sub(limit))
     }
 
     fn events(&self, reader: Reader, owner: &str, project: &str) -> Result<Vec<Event>, String> {
@@ -407,10 +427,374 @@ fn redacted(e: &Event) -> Value {
     })
 }
 
+// ── the diagnostics as one file ────────────────────────────────────────────
+
+/// The parts of the file: id, what the person reads, its name in the zip.
+pub const PARTS: &[(&str, &str, &str)] = &[
+    ("versions", "Versions of Ducky and this PC's system", "versions.json"),
+    ("checks", "The last check's results", "checks.json"),
+    ("events", "The last events, services numbered instead of named", "events.json"),
+    ("engine_log", "The end of the engine's own log: times, events and exit codes", "engine-log.json"),
+    ("settings", "Which sandbox settings were changed, not their values", "settings.json"),
+    ("rows", "How many containers, images and volumes there are, by state", "rows.json"),
+];
+/// Lines kept of the engine's log.
+const ENGINE_LOG_LINES: usize = 200;
+
+/// What the file is made of, as read; [`Diagnostics::part`] is the only way out and redacts.
+#[derive(Default)]
+pub struct Diagnostics {
+    pub versions: Vec<(String, String)>,
+    pub checks: Vec<(String, bool)>,
+    pub events: Vec<Event>,
+    /// `podman events --format json`, one object per line.
+    pub engine_log: String,
+    /// A setting's name and whether the person changed it.
+    pub settings: Vec<(String, bool)>,
+    /// Each row's kind and state.
+    pub rows: Vec<(String, String)>,
+}
+
+impl Diagnostics {
+    fn part(&self, id: &str) -> Value {
+        match id {
+            "versions" => Value::Object(self.versions.iter().map(|(k, v)| (safe(k), safe(v).into())).collect()),
+            "checks" => self.checks.iter().map(|(name, ok)| json!({"name": safe(name), "ok": ok})).collect(),
+            "events" => {
+                let mut names: Vec<&str> = Vec::new();
+                self.events
+                    .iter()
+                    .map(|e| {
+                        let name = e.draft.service.as_str();
+                        let at = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                            names.push(name);
+                            names.len() - 1
+                        });
+                        let mut out = redacted(e);
+                        out["service"] = format!("service-{}", at + 1).into();
+                        // An operation id can hold the names the service was started with.
+                        out["op_id"] = Value::Null;
+                        out
+                    })
+                    .collect()
+            }
+            "engine_log" => {
+                let lines: Vec<Value> = self.engine_log.lines().filter_map(engine_line).collect();
+                lines[lines.len().saturating_sub(ENGINE_LOG_LINES)..].to_vec().into()
+            }
+            "settings" => Value::Object(self.settings.iter().map(|(k, changed)| (safe(k), if *changed { "changed" } else { "default" }.into())).collect()),
+            "rows" => {
+                let mut counts: std::collections::BTreeMap<String, u64> = Default::default();
+                for (kind, state) in &self.rows {
+                    *counts.entry(format!("{} {}", safe(kind), safe(state))).or_default() += 1;
+                }
+                json!(counts)
+            }
+            _ => Value::Null,
+        }
+    }
+
+    fn text(&self, id: &str) -> String {
+        serde_json::to_string_pretty(&self.part(id)).unwrap_or_default()
+    }
+
+    /// The parts as the person sees them before saving.
+    fn list(&self) -> Vec<Value> {
+        PARTS.iter().map(|(id, label, file)| json!({"id": id, "label": label, "file": file, "bytes": self.text(id).len()})).collect()
+    }
+
+    /// The zip with `parts` only.
+    pub fn zip(&self, parts: &[String]) -> Result<Vec<u8>, String> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let packed = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (id, _, file) in PARTS.iter().filter(|(id, _, _)| parts.iter().any(|p| p == id)) {
+            zip.start_file(*file, packed).map_err(|e| e.to_string())?;
+            zip.write_all(self.text(id).as_bytes()).map_err(|e| e.to_string())?;
+        }
+        Ok(zip.finish().map_err(|e| e.to_string())?.into_inner())
+    }
+}
+
+/// One line of the engine's log: when, what kind of thing, what happened and an exit code.
+/// Never a name, an image or a label; a line that isn't the engine's JSON is left out.
+fn engine_line(line: &str) -> Option<Value> {
+    let said: Value = serde_json::from_str(line.trim()).ok()?;
+    let said = said.as_object()?;
+    let mut out = Map::new();
+    for (key, value) in said {
+        let key = key.to_lowercase();
+        let kept = match (key.as_str(), value) {
+            ("time" | "timenano" | "containerexitcode", Value::Number(n)) => json!(n),
+            ("time", Value::String(at)) if at.len() <= 40 && at.starts_with(|c: char| c.is_ascii_digit()) && at.chars().all(|c| c.is_ascii_digit() || "-:.+TZ".contains(c)) => json!(at),
+            ("type" | "status", Value::String(word)) if word.len() <= 20 && word.chars().all(|c| c.is_ascii_lowercase() || "_-".contains(c)) => json!(word),
+            _ => continue,
+        };
+        out.insert(key, kept);
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Everything the file is made of, read now. The engine is asked only when it is awake.
+async fn collect(api: &Arc<Api>) -> Diagnostics {
+    let checks = Box::pin(super::panel::call(api.clone(), "sandbox_checks", Map::new(), super::panel::Caller::Local)).await;
+    let checks = checks["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        // `<run>:<check>`: the check's own name.
+        .filter_map(|c| Some((c["id"].as_str()?.rsplit(':').next()?.to_string(), c["status"] == "pass")))
+        .collect();
+    let settings = match crate::api::settings::load(api).await {
+        Ok(saved) => super::settings::FIELDS
+            .iter()
+            .map(|key| {
+                let value = saved.get(key);
+                // Every sandbox field is off at 0, empty or false, but the VM's idle time.
+                let changed = if *key == "sandbox_idle_stop_minutes" { value.as_f64().is_some_and(|m| m != 10.0) } else { crate::store::pyjson::truthy(value) };
+                (key.to_string(), changed)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let (engine_log, rows) = tokio::task::spawn_blocking(|| {
+        let args = ["events", "--stream=false", "--since", "24h", "--format", "json"].map(String::from);
+        let log = super::vm::podman_quiet_output(&args).map(|out| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default();
+        let rows = super::inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).map(|r| (r.kind, r.state)).collect()).unwrap_or_default();
+        (log, rows)
+    })
+    .await
+    .unwrap_or_default();
+    Diagnostics {
+        versions: [("ducky", env!("CARGO_PKG_VERSION")), ("system", std::env::consts::OS), ("processor", std::env::consts::ARCH)].map(|(k, v)| (k.to_string(), v.to_string())).to_vec(),
+        checks,
+        events: store().latest(MAX_PAGE),
+        engine_log,
+        settings,
+        rows,
+    }
+}
+
+/// The ticked parts of a call; empty = the person only looks at the list.
+fn ticked(parts: Option<&Value>) -> Result<Vec<String>, String> {
+    let parts = match parts {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(parts)) => parts,
+        Some(_) => return Err("parts must be a list".into()),
+    };
+    parts
+        .iter()
+        .map(|p| {
+            let id = p.as_str().unwrap_or_default();
+            if PARTS.iter().any(|(known, _, _)| *known == id) { Ok(id.to_string()) } else { Err(format!("no part '{id}'")) }
+        })
+        .collect()
+}
+
+/// Why nothing may be written at `path`, in one sentence.
+async fn no_place(path: &str, replace: bool) -> Option<String> {
+    let file = std::path::Path::new(path);
+    if !file.is_absolute() {
+        return Some(format!("'{path}' is not a full path; name the file from its drive or root on."));
+    }
+    let folder = file.parent().unwrap_or(file);
+    if !tokio::fs::metadata(folder).await.is_ok_and(|m| m.is_dir()) {
+        return Some(format!("The folder '{}' is not there.", folder.display()));
+    }
+    if !replace && tokio::fs::symlink_metadata(file).await.is_ok() {
+        return Some(taken(path));
+    }
+    None
+}
+
+fn taken(path: &str) -> String {
+    format!("'{path}' is there already; name another file.")
+}
+
+/// Save the diagnostics at `path`: `{ok, saved, path, bytes}`. No `parts` = every part. A file
+/// that is there is only replaced with `replace` (the save dialog asked the person already).
+/// For the dialog's answer and this PC's own command line; the panel method takes no path, so
+/// no page or remote caller can write a file where it likes.
+pub(crate) async fn save_to(api: &Arc<Api>, path: &str, parts: &[String], replace: bool) -> Value {
+    if let Some(why) = no_place(path, replace).await {
+        return super::panel::refusal("invalid", why, None);
+    }
+    write_to(&collect(api).await, path, parts, replace).await
+}
+
+async fn write_to(all: &Diagnostics, path: &str, parts: &[String], replace: bool) -> Value {
+    use super::panel::refusal;
+    use tokio::io::AsyncWriteExt;
+    let every: Vec<String> = PARTS.iter().map(|(id, _, _)| id.to_string()).collect();
+    let zip = match all.zip(if parts.is_empty() { &every } else { parts }) {
+        Ok(zip) => zip,
+        Err(why) => return refusal("unknown", format!("The file could not be made: {why}"), None),
+    };
+    let mut how = tokio::fs::OpenOptions::new();
+    // `create_new`: a file made since the look is not replaced either.
+    how.write(true).create(replace).truncate(replace).create_new(!replace);
+    let written = async {
+        let mut file = how.open(path).await?;
+        file.write_all(&zip).await?;
+        file.flush().await
+    };
+    match written.await {
+        Ok(()) => json!({"ok": true, "saved": true, "path": path, "bytes": zip.len()}),
+        Err(why) if !replace && why.kind() == std::io::ErrorKind::AlreadyExists => refusal("invalid", taken(path), None),
+        Err(why) => refusal("unknown", format!("The file could not be written: {why}"), Some("Pick another folder, or free some space.")),
+    }
+}
+
+/// `sandbox_diagnostics_save(parts)`: no parts answers the list (`{parts}`); else the window
+/// asks where, and the zip with those parts is written there (`{saved, path, bytes}`;
+/// `saved: false` when the person closed the dialog).
+pub async fn tab(api: Arc<Api>, name: &'static str, args: Map<String, Value>) -> Value {
+    use super::panel::{refusal, unsupported};
+    use crate::port_window::pick;
+    if name != "sandbox_diagnostics_save" {
+        return unsupported(name);
+    }
+    let parts = match ticked(args.get("parts")) {
+        Ok(parts) => parts,
+        Err(why) => return refusal("invalid", why, None),
+    };
+    if parts.is_empty() {
+        return json!({"ok": true, "parts": collect(&api).await.list()});
+    }
+    let today: String = crate::skills::memory::iso_now().chars().take(10).collect();
+    let asked = json!([pick::SAVE, "", false, format!("ducky-sandbox-{today}.zip"), ["Zip files (*.zip)"]]);
+    let Some(picked) = pick::dialog(asked).await else {
+        return refusal("unavailable", "No Ducky window is open to ask where to save it.".into(), Some("Open Ducky's window on this PC and save from there."));
+    };
+    let Some(path) = picked.into_iter().next() else { return json!({"ok": true, "saved": false}) };
+    let path = if path.to_lowercase().ends_with(".zip") { path } else { format!("{path}.zip") };
+    save_to(&api, &path, &parts, true).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+
+    /// The zip's files by name.
+    fn unzip(bytes: Vec<u8>) -> HashMap<String, String> {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut file = zip.by_index(i).unwrap();
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+                (file.name().unwrap().to_string(), text)
+            })
+            .collect()
+    }
+
+    fn all_parts() -> Vec<String> {
+        PARTS.iter().map(|(id, _, _)| id.to_string()).collect()
+    }
+
+    #[test]
+    fn no_path_name_or_key_is_in_the_file() {
+        let store = Store::default();
+        store.append("CANARY-chat", "CANARY-shop", Draft {
+            op_id: Some("up/r1/CANARY-shop/CANARY-db".into()),
+            build: Some("C:/Users/CANARY/app".into()),
+            action: "CANARY".into(),
+            detail: json!({"message": "password=CANARY in /home/CANARY/app"}),
+            ..ev("CANARY-db", Kind::Build)
+        });
+        store.append("CANARY-chat", "CANARY-shop", Draft { exit_code: Some(1), ..ev("CANARY-db", Kind::Exit) });
+        store.append("CANARY-chat", "CANARY-shop", ev("CANARY-web", Kind::Lifecycle));
+        let all = Diagnostics {
+            versions: vec![("ducky".into(), "1.2.600".into()), ("podman".into(), "C:/Users/CANARY/podman.exe".into())],
+            checks: vec![("walls".into(), true), ("CANARY check /home/CANARY".into(), false)],
+            events: store.latest(100),
+            engine_log: [
+                r#"{"Name":"CANARY-db","Image":"CANARY/private:1","Status":"died","Type":"container","Time":"2026-12-24T03:00:00.5+01:00","ContainerExitCode":1,"Attributes":{"key":"CANARY"}}"#,
+                r#"{"Status":"CANARY words","Type":"container","time":1798000000}"#,
+                "time=CANARY not json",
+            ]
+            .join("\n"),
+            settings: vec![("sandbox_cpu_budget".into(), true)],
+            rows: vec![("volume".into(), "present".into()), ("volume".into(), "present".into())],
+        };
+        let files = unzip(all.zip(&all_parts()).unwrap());
+        assert_eq!(files.len(), PARTS.len());
+        for (name, text) in &files {
+            assert!(!text.contains("CANARY"), "{name}: {text}");
+        }
+        let events: Value = serde_json::from_str(&files["events.json"]).unwrap();
+        assert_eq!([&events[0]["service"], &events[1]["service"], &events[2]["service"]], ["service-1", "service-1", "service-2"], "told apart, not named");
+        assert_eq!(events[1]["exit_code"], 1);
+        let log: Value = serde_json::from_str(&files["engine-log.json"]).unwrap();
+        assert_eq!((log.as_array().unwrap().len(), &log[0]["status"], &log[0]["containerexitcode"]), (2, &json!("died"), &json!(1)));
+        assert!(files["settings.json"].contains("\"sandbox_cpu_budget\": \"changed\""));
+        assert!(files["rows.json"].contains("\"volume present\": 2"));
+    }
+
+    #[test]
+    fn an_unticked_part_is_missing() {
+        let parts = ticked(Some(&json!(["versions", "events"]))).unwrap();
+        let files = unzip(Diagnostics::default().zip(&parts).unwrap());
+        let mut names: Vec<&str> = files.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["events.json", "versions.json"]);
+        assert!(ticked(None).unwrap().is_empty(), "no parts: the list is asked for");
+        assert!(ticked(Some(&json!(["passwords"]))).is_err() && ticked(Some(&json!("all"))).is_err());
+        assert_eq!(Diagnostics::default().list().len(), PARTS.len());
+    }
+
+    /// A new folder of this test's own and an app without a window.
+    fn place(tag: &str) -> (std::path::PathBuf, Arc<Api>) {
+        let dir = std::env::temp_dir().join(format!("ducky-diagnostics-{tag}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.join("data"))), HashMap::new());
+        (dir, api)
+    }
+
+    #[tokio::test]
+    async fn the_panel_method_takes_no_path() {
+        let (dir, api) = place("panel");
+        let file = dir.join("out.zip");
+        let call = |args: Value| tab(api.clone(), "sandbox_diagnostics_save", args.as_object().unwrap().clone());
+        assert_eq!(call(json!({"parts": {"file": file}})).await["code"], "invalid");
+        assert_eq!(call(json!({"parts": file})).await["code"], "invalid");
+        // A path beside the parts is not read: the window is asked, and none is open here.
+        assert_eq!(call(json!({"parts": ["versions"], "path": file, "file": file})).await["code"], "unavailable");
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_to_writes_every_part() {
+        let (dir, _) = place("every");
+        let file = dir.join("out.zip");
+        let path = file.to_str().unwrap();
+        let out = write_to(&Diagnostics::default(), path, &[], false).await;
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(out, json!({"ok": true, "saved": true, "path": path, "bytes": bytes.len()}));
+        assert_eq!(unzip(bytes).len(), PARTS.len());
+        // Named parts only, over the longer file before it.
+        assert_eq!(write_to(&Diagnostics::default(), path, &["versions".to_string()], true).await["ok"], true);
+        assert_eq!(unzip(std::fs::read(&file).unwrap()).into_keys().collect::<Vec<_>>(), ["versions.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_existing_file_is_not_replaced_unasked() {
+        let (dir, api) = place("existing");
+        let file = dir.join("mine.zip");
+        std::fs::write(&file, "mine").unwrap();
+        let path = file.to_str().unwrap();
+        let gone = dir.join("no-such-folder").join("out.zip");
+        for (path, said) in [(path, "there already"), ("out.zip", "not a full path"), (gone.to_str().unwrap(), "is not there")] {
+            let out = save_to(&api, path, &[], false).await;
+            assert_eq!(out["code"], "invalid", "{out}");
+            assert!(out["error"].as_str().unwrap().contains(said), "{out}");
+        }
+        // Made between the look and the write: still refused.
+        assert_eq!(write_to(&Diagnostics::default(), path, &[], false).await["code"], "invalid");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn ev(service: &str, kind: Kind) -> Draft {
         Draft { service: service.into(), kind, generation: 1, ..Draft::default() }

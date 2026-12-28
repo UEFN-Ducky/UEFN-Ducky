@@ -1,0 +1,155 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.muted,
+.marks {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.budgets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 16px;
+}
+
+.budget {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.budget b {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+}
+
+.bar i {
+  display: block;
+  height: 100%;
+}
+
+.ok {
+  background: var(--green);
+}
+
+.warn {
+  background: var(--amber);
+}
+
+.high {
+  background: var(--red);
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.table th {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.table th,
+.table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.table th:first-child,
+.table td:first-child {
+  text-align: left;
+}
+
+/* A narrow tab: each row stacks its cells with their labels, so nothing is off the page. */
+:global(.sandbox-tab[data-layout="single"]) .table thead {
+  display: none;
+}
+
+:global(.sandbox-tab[data-layout="single"]) .table tr {
+  display: block;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+:global(.sandbox-tab[data-layout="single"]) .table td {
+  display: block;
+  padding: 2px 0;
+  border: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
+}
+
+:global(.sandbox-tab[data-layout="single"]) .table td[data-label]::before {
+  color: var(--muted);
+  content: attr(data-label) ": ";
+}
+
+.name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.name:hover {
+  text-decoration: underline;
+}
+
+.chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tab-active);
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+.marks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}

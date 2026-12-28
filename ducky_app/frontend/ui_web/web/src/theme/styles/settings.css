@@ -4189,10 +4189,6 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
-.plans-tab-row.is-nested {
-  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
-}
-
 .plans-tab-row.is-dragging {
   opacity: 0.45;
   cursor: grabbing;

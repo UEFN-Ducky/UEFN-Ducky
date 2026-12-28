@@ -4,7 +4,7 @@
 //! server, Ducky included. [`reach`] answers the port itself when the loopback is open (walls
 //! off; macOS and Linux native walls), else [`ensure`]: one listener on `127.0.0.1:0` per
 //! (chat, port), each connection pumped through the sandbox's [`Spawner`]. A VM box relays
-//! with `podman exec -i ducky-<chat> nc 127.0.0.1 <port>`. Linux native walls (bubblewrap in
+//! with [`connect_args`] in `ducky-<chat>`. Linux native walls (bubblewrap in
 //! its own network, loopback closed) relay with [`Namespace`]: each connection is made inside
 //! the listening program's network namespace. Windows native walls have no relay
 //! yet (S1.6: a walled relay is its own container and can't reach the server either, 10013):
@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -113,33 +114,56 @@ pub trait Spawner: Send + Sync {
     fn open(&self, port: u16) -> Opening;
 }
 
-/// A VM box's relay: `podman exec -i ducky-<chat> nc 127.0.0.1 <port>`.
-/// ponytail: plain `podman` on PATH; the engine owner swaps in its resolved program.
+/// `podman <args>` as one connection's byte streams: Ducky's own Podman, or the one on PATH
+/// while no engine is connected. It ends with the connection.
+pub(super) fn podman_pipe(args: &[String]) -> std::io::Result<Pipe> {
+    let command = match super::vm::box_podman() {
+        Ok(podman) => podman.command(args),
+        Err(_) => {
+            let mut command = std::process::Command::new("podman");
+            super::vm::engine::no_window(command.args(args));
+            command
+        }
+    };
+    let mut command = tokio::process::Command::from(command);
+    command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let (Some(write), Some(read)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(std::io::Error::other("the sandbox relay has no pipes"));
+    };
+    Ok(Pipe { read: Box::new(read), write: Box::new(write), keep: Some(child) })
+}
+
+/// One connection to the port `$0` inside a box: what comes in goes there, what it says comes
+/// out, and either side ending ends it. Not `nc`: Debian's and Ubuntu's stays as long as its own
+/// input is open, also after the server closed, so a client that reads to the end waited for good.
+const CONNECT: &str = r#"exec 3<>"/dev/tcp/127.0.0.1/$0" 4<&0 || exit 1
+cat <&4 >&3 &
+cat <&3 &
+wait -n
+kill $(jobs -p) 2>/dev/null
+exit 0"#;
+
+/// The `podman` words for [`CONNECT`] in `container`, one made from a box image (each has bash).
+pub(super) fn connect_args(container: &str, port: u16) -> Vec<String> {
+    ["exec", "-i", container, "bash", "-c", CONNECT, port.to_string().as_str()].map(str::to_string).to_vec()
+}
+
+/// A VM box's relay.
 pub struct Vm {
     pub conv_id: String,
 }
 
 impl Vm {
     pub fn args(&self, port: u16) -> Vec<String> {
-        let name = super::vm::guest::box_name(&self.conv_id);
-        ["exec", "-i", name.as_str(), "nc", "127.0.0.1", port.to_string().as_str()].map(str::to_string).to_vec()
+        connect_args(&super::vm::guest::box_name(&self.conv_id), port)
     }
 }
 
 impl Spawner for Vm {
     fn open(&self, port: u16) -> Opening {
         let args = self.args(port);
-        Box::pin(async move {
-            let mut command = tokio::process::Command::new("podman");
-            command.args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-            #[cfg(windows)]
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            let mut child = command.spawn()?;
-            let (Some(write), Some(read)) = (child.stdin.take(), child.stdout.take()) else {
-                return Err(std::io::Error::other("the sandbox relay has no pipes"));
-            };
-            Ok(Pipe { read: Box::new(read), write: Box::new(write), keep: Some(child) })
-        })
+        Box::pin(async move { podman_pipe(&args) })
     }
 }
 
@@ -402,11 +426,21 @@ impl Relays {
         if !owned.contains(&i64::from(port)) {
             return Err(not_owned(port));
         }
+        self.open_at(conv_id, port, 0, spawner).await
+    }
+
+    /// [`open`](Relays::open) without the owner check, on this PC's port `want` when nothing
+    /// else has it (0 = any). `conv_id` is whatever holds the forwards: a chat or a container.
+    pub(super) async fn open_at(self: &Arc<Self>, conv_id: &str, port: u16, want: u16, spawner: Arc<dyn Spawner>) -> Result<u16, String> {
         let key = (conv_id.to_string(), port);
         if let Some(local) = self.lock().get(&key).filter(|f| !f.task.is_finished()).map(|f| f.local) {
             return Ok(local);
         }
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| format!("no local port for the relay: {e}"))?;
+        let wanted = if want == 0 || answered(Ipv4Addr::LOCALHOST, want).await { None } else { TcpListener::bind((Ipv4Addr::LOCALHOST, want)).await.ok() };
+        let listener = match wanted {
+            Some(listener) => listener,
+            None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|e| format!("no local port for the relay: {e}"))?,
+        };
         let local = listener.local_addr().map_err(|e| e.to_string())?.port();
         let mut forwards = self.lock();
         forwards.retain(|_, f| !f.task.is_finished());
@@ -481,15 +515,35 @@ impl Relays {
         before - forwards.len()
     }
 
+    /// Close one forward; false = there was none.
+    pub(super) fn close_port(&self, conv_id: &str, port: u16) -> bool {
+        self.lock().remove(&(conv_id.to_string(), port)).inspect(|f| f.task.abort()).is_some()
+    }
+
+    /// The local port of an open forward.
+    pub(super) fn local(&self, conv_id: &str, port: u16) -> Option<u16> {
+        self.lock().get(&(conv_id.to_string(), port)).filter(|f| !f.task.is_finished()).map(|f| f.local)
+    }
+
     pub fn count(&self, conv_id: &str) -> usize {
         self.lock().iter().filter(|((chat, _), f)| chat == conv_id && !f.task.is_finished()).count()
     }
 }
 
+/// Whether a program answers at `ip:port` now. Windows lets a second program take one address
+/// of a port whose owner listens on every address, which would cut that one off.
+pub(super) async fn answered(ip: Ipv4Addr, port: u16) -> bool {
+    matches!(tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect((ip, port))).await, Ok(Ok(_)))
+}
+
 /// The local port that answers for `conv_id`'s sandbox `port`: the port itself when one of
 /// the chat's containers publishes it (Ducky's VM forwards those to this PC's loopback, whatever
-/// walls the chat's own programs have), else its programs' ([`program`]).
+/// walls the chat's own programs have), it was opened later (`publish.rs`) or it is the PC's
+/// side of a port of the chat's own cluster (`cluster_options`), else its programs' ([`program`]).
 pub async fn ensure(conv_id: &str, port: u16) -> Result<u16, String> {
+    if opened(conv_id, port, super::publish::open_ports, super::cluster_options::ports_of) {
+        return Ok(port);
+    }
     if super::published_ports(conv_id, false).await.contains(&port) {
         return Ok(port);
     }
@@ -499,6 +553,12 @@ pub async fn ensure(conv_id: &str, port: u16) -> Result<u16, String> {
         Err(_) if super::published_ports(conv_id, true).await.contains(&port) => Ok(port),
         Err(why) => Err(why),
     }
+}
+
+/// `port` was opened for this chat on this PC: on a container (`published`) or on its cluster
+/// (`cluster`, `sandbox_k8s_port`'s rows). Both lists are asked for this chat alone.
+fn opened(conv_id: &str, port: u16, published: impl Fn(&str) -> Vec<u16>, cluster: impl Fn(&str) -> Vec<serde_json::Value>) -> bool {
+    published(conv_id).contains(&port) || super::cluster_ports(&cluster(conv_id)).contains(&port)
 }
 
 /// A local port forwarding to `conv_id`'s program's `port` (VM boxes), or why there is none.
@@ -523,17 +583,17 @@ pub async fn reach(conv_id: &str, port: u16) -> Result<u16, String> {
     ensure(conv_id, port).await
 }
 
-/// The sandbox was cleared: its forwards close.
+/// The sandbox was cleared: its forwards and its ports to the home network close.
 pub fn close_chat(conv_id: &str) -> usize {
     if conv_id.is_empty() {
         return 0;
     }
-    RELAYS.close(conv_id)
+    RELAYS.close(conv_id) + super::publish::close_chat(conv_id)
 }
 
-/// Every forward closes with the backend.
+/// Every forward and port to the home network closes with the backend.
 pub fn close_all() -> usize {
-    RELAYS.close("")
+    RELAYS.close("") + super::publish::close_all()
 }
 
 /// Connections refused at the cap on `conv_id`'s forward for `port`.
@@ -586,6 +646,45 @@ pub(super) mod tests {
         let mut buf = vec![0u8; 5 + text.len()];
         tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut buf)).await.unwrap().unwrap();
         buf
+    }
+
+    /// The script itself, with no box around it.
+    #[cfg(target_os = "linux")]
+    struct Here;
+    #[cfg(target_os = "linux")]
+    impl Spawner for Here {
+        fn open(&self, port: u16) -> Opening {
+            Box::pin(async move {
+                let mut command = tokio::process::Command::new("bash");
+                command.args(["-c", CONNECT, &port.to_string()]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true);
+                let mut child = command.spawn()?;
+                let (write, read) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+                Ok(Pipe { read: Box::new(read), write: Box::new(write), keep: Some(child) })
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_ends_with_its_server_though_the_client_holds_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut asked = [0; 4];
+            socket.read_exact(&mut asked).await.unwrap();
+            socket.write_all(b"the page").await.unwrap();
+        });
+        let relays = Relays::new(Duration::from_secs(60));
+        let local = relays.open("c1", port, &[i64::from(port)], Arc::new(Here)).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, local)).await.unwrap();
+        client.write_all(b"GET ").await.unwrap();
+        // Read to the end with its own half still open, as an HTTP/1.0 client does.
+        let mut page = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), client.read_to_end(&mut page)).await.expect("the answer ends").unwrap();
+        assert_eq!(page, b"the page");
+        relays.close("");
     }
 
     #[tokio::test]
@@ -735,7 +834,7 @@ pub(super) mod tests {
             assert_eq!(way(Walls::Native { loopback_open: true }, windows), Ok(Way::Direct));
             assert_eq!(way(Walls::Vm, windows), Ok(Way::Vm));
         }
-        assert_eq!(Vm { conv_id: "c1".into() }.args(80), ["exec", "-i", "ducky-c1", "nc", "127.0.0.1", "80"]);
+        assert_eq!(Vm { conv_id: "c1".into() }.args(80), ["exec", "-i", "ducky-c1", "bash", "-c", CONNECT, "80"]);
     }
 
     #[test]
@@ -802,6 +901,13 @@ pub(super) mod tests {
         // answered "can't be reached" for a stack this PC's own browser opened).
         let body = body_of("pub async fn ensure(");
         assert!(body.find("published_ports(conv_id, false)").unwrap() < body.find("program(conv_id, port)").unwrap(), "{body}");
+        // Nor does a port of its cluster: `sandbox_http` can fetch what `sandbox_k8s_port` opened.
+        assert!(body.find("cluster_options::ports_of").unwrap() < body.find("program(conv_id, port)").unwrap(), "{body}");
+        let cluster = |chat: &str| if chat == "mine" { vec![serde_json::json!({"cluster": "ducky-mine", "port": 80, "local": 55823})] } else { Vec::new() };
+        let none = |_: &str| Vec::<u16>::new();
+        assert!(opened("mine", 55823, none, cluster) && !opened("other", 55823, none, cluster), "only the chat that opened it");
+        assert!(!opened("mine", 80, none, cluster), "the service's own number is not this PC's");
+        assert!(opened("mine", 18080, |_| vec![18080], |_| Vec::new()));
         // "No relay yet" starts the same everywhere, so a caller can tell it from a failure.
         assert!(way(Walls::Native { loopback_open: false }, true).unwrap_err().starts_with(NO_RELAY_YET));
         // Off Windows a closed loopback (Linux's own network) is relayed into the namespace.

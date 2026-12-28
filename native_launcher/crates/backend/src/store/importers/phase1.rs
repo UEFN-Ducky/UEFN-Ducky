@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use serde_json::{json, Map, Value};
 
 use super::{children, load, read_json, to_legacy, with_ext};
+use crate::agent::providers::secrets::OsSeal;
 use crate::api::project_paths::project_slug;
 use crate::store::plugin_kv::{self, Owner, PREFS_KEY, UNCLAIMED};
 use crate::store::pyjson::{py_eq, pystr, truthy};
@@ -44,25 +45,36 @@ pub async fn import_settings(settings: &Settings, root: &Path) -> Result<Value> 
 }
 
 /// `secrets._deserialize_keys`: `UMCP`, version 1, then the sealed JSON of every key.
-fn legacy_keys(data: &[u8]) -> Result<BTreeMap<String, String>> {
+fn legacy_keys(os: OsSeal, data: &[u8]) -> Result<BTreeMap<String, String>> {
     if data.len() < 5 || &data[..4] != b"UMCP" || data[4] != 1 {
         return Err(Error("Invalid credentials file".into()));
     }
-    let raw = seal::unprotect(&data[5..], Some(b""))?;
+    let raw = os.unprotect(&data[5..])?;
     let Ok(Value::Object(parsed)) = serde_json::from_slice(&raw) else {
         return Err(Error("Invalid credentials payload".into()));
     };
     Ok(parsed.iter().filter(|(_, v)| truthy(v)).map(|(k, v)| (k.clone(), pystr(v))).collect())
 }
 
+/// A file that can't be read, or that nothing opens now (a locked keyring), is an error: the
+/// import is not done, and the next start tries again.
 pub async fn import_secrets(store: &Store, root: &Path) -> Result<Value> {
     let path = root.join("credentials.dat");
     let source = path.to_string_lossy().into_owned();
     let p = path.clone();
-    let Some(bytes) = blocking(move || Ok(p.is_file().then(|| std::fs::read(&p).ok()).flatten())).await? else {
+    let bytes = blocking(move || match std::fs::read(&p) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || p.is_dir() => Ok(None),
+        Err(e) => {
+            eprintln!("reading credentials.dat failed: {e}");
+            Err(Error("Ducky's old key file (credentials.dat) can't be read right now. Close what may be using it, then try again.".into()))
+        }
+    });
+    let Some(bytes) = bytes.await? else {
         return Ok(json!({"source": source, "found": false}));
     };
-    let Ok(keys) = legacy_keys(&bytes) else {
+    let os = OsSeal::of(store);
+    let Some(keys) = blocking(move || os.open_or_never(|os| legacy_keys(os, &bytes))).await? else {
         return Ok(json!({"source": source, "found": true, "error": "unreadable; left in place"}));
     };
     // A key or login saved since is newer than the file's.
@@ -211,9 +223,76 @@ mod tests {
 
     #[test]
     fn legacy_credentials_need_the_header() {
-        assert!(legacy_keys(b"UMCP").is_err());
-        assert!(legacy_keys(b"XXXX\x01abc").is_err());
-        assert!(legacy_keys(b"UMCP\x02abc").is_err());
+        for bad in [b"UMCP".as_slice(), b"XXXX\x01abc", b"UMCP\x02abc"] {
+            assert!(legacy_keys(OsSeal::WORKS, bad).is_err());
+        }
+    }
+
+    fn old_file(keys: &Value) -> Vec<u8> {
+        [b"UMCP\x01".as_slice(), &seal::protect(keys.to_string().as_bytes(), Some(b"")).unwrap()].concat()
+    }
+
+    async fn done(store: &Store) -> bool {
+        kv::meta_get(store, "imported:secrets".into()).await.unwrap().is_some()
+    }
+
+    /// The keyring is locked at the first start: the import waits, the start goes on, and who
+    /// would make a new key for want of an old one hears why.
+    #[tokio::test]
+    async fn old_keys_that_do_not_open_now_come_in_at_a_later_start() {
+        use crate::agent::providers::secrets::{set_key, stored_key, tests::{new_store, refuse}};
+        let (root, store) = new_store("old-keys-locked");
+        let file = root.join("credentials.dat");
+        let bytes = old_file(&json!({"openai": "before", "remote_pc_key": "mine"}));
+        std::fs::write(&file, &bytes).unwrap();
+        refuse(&store, true);
+        super::super::at_open(&store, &Settings::new(store.clone()), &root).await;
+        assert!(!done(&store).await && std::fs::read(&file).unwrap() == bytes);
+        assert!(stored_key(&store, "remote_pc_key").await.unwrap_err().0.contains("then try again."));
+        assert!(secrets::all_blobs(&store).await.unwrap().is_empty());
+
+        refuse(&store, false);
+        set_key(&store, "openai", "since").await.unwrap();
+        super::super::at_open(&store, &Settings::new(store.clone()), &root).await;
+        assert!(done(&store).await && !file.exists());
+        assert_eq!(stored_key(&store, "remote_pc_key").await.unwrap().as_deref(), Some("mine"));
+        assert_eq!(stored_key(&store, "openai").await.unwrap().as_deref(), Some("since"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_old_key_file_another_program_holds_comes_in_at_the_next_try() {
+        use crate::agent::providers::secrets::{stored_key, tests::new_store};
+        let (root, store) = new_store("old-keys-held");
+        let file = root.join("credentials.dat");
+        std::fs::write(&file, old_file(&json!({"openai": "before"}))).unwrap();
+        #[cfg(windows)]
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0).open(&file).unwrap();
+        #[cfg(unix)]
+        let mode = |bits| std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(bits)).unwrap();
+        #[cfg(unix)]
+        mode(0o000);
+        let why = super::super::ensure(&store, &root, "secrets").await.unwrap_err();
+        assert!(why.0.contains("then try again.") && !done(&store).await, "{why}");
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        mode(0o600);
+        // No restart needed: who asks for a key that isn't there tries the import again.
+        assert_eq!(stored_key(&store, "openai").await.unwrap().as_deref(), Some("before"));
+        assert!(done(&store).await);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_old_key_file_of_another_user_is_left_in_place_for_good() {
+        use crate::agent::providers::secrets::tests::{new_store, ANOTHER_USERS};
+        let (root, store) = new_store("old-keys-copied");
+        std::fs::write(root.join("credentials.dat"), ANOTHER_USERS).unwrap();
+        let report = super::super::ensure(&store, &root, "secrets").await.unwrap().unwrap();
+        assert_eq!(report["error"], "unreadable; left in place");
+        assert!(done(&store).await && std::fs::read(root.join("credentials.dat")).unwrap() == ANOTHER_USERS);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Someone who already worked in the new app while their old files waited: what they saved

@@ -19,6 +19,7 @@ pub mod paths;
 pub mod project_ops;
 pub mod serve;
 pub mod session_files;
+pub mod site_icon;
 pub mod tick_gate;
 pub mod tool_record;
 pub mod tools;

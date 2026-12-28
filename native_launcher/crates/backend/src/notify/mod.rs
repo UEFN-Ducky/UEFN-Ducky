@@ -37,7 +37,8 @@ pub const SITE_BATCH_MAX: usize = 20;
 /// After a notification, the ones that follow inside this gap wait and show as one.
 pub const TOAST_GAP_S: f64 = 6.0;
 const LEVELS: [&str; 4] = ["ok", "error", "ask", "info"];
-const KINDS: [&str; 3] = ["chat", "workflow", "settings"];
+/// `sandbox`: its id is `job:<id>` or `row:<chat>/<row>` (`sandbox::notices`).
+const KINDS: [&str; 4] = ["chat", "workflow", "settings", "sandbox"];
 const SITE_KINDS: [&str; 2] = ["chat", "workflow"];
 
 #[derive(Default)]
@@ -424,6 +425,13 @@ mod tests {
         let mut start = toast("Ducky closed unexpectedly last time.", "A crash report was kept.", "info", "settings", "Support");
         start["always"] = true.into();
         assert_eq!(merged(vec![toast("A", "Finished.", "ok", "", ""), start]).unwrap()["always"], true);
+    }
+
+    #[test]
+    fn a_sandbox_notice_opens_on_this_pc_and_is_never_sent_to_the_account() {
+        assert!(KINDS.contains(&"sandbox") && !SITE_KINDS.contains(&"sandbox"));
+        // The kind the notices send is the one a click may carry.
+        assert!(include_str!("../sandbox/notices.rs").contains("kind: \"sandbox\".into()"));
     }
 
     #[tokio::test]

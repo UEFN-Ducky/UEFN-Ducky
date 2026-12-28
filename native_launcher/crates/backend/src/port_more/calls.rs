@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::{flag, plugin_on, text, tool, Fields, Out};
 use crate::api::Api;
-use crate::plugins::host_llm::{job_poll, job_start};
+use crate::plugins::host_llm::{job_poll, job_start_notifying};
 use crate::port_window::pick;
 use crate::store::pyjson::repr;
 
@@ -78,7 +78,7 @@ const JOB_METHODS: &[&str] = &[
 static KNOWN: LazyLock<HashSet<&'static str>> = LazyLock::new(|| crate::api::methods().into_keys().collect());
 
 /// `bridge_job_start(name, args)`: the method on its own task, `{ok, job_id, pending}` at
-/// once; `bridge_job_poll` gives its answer.
+/// once; `bridge_job_poll` gives its answer, and `bridge_job_progress` tells the page when.
 pub(super) async fn bridge_job_start(api: Arc<Api>, args: Fields) -> Out {
     let method = text(&args, "name").trim().to_string();
     if !JOB_METHODS.contains(&method.as_str()) {
@@ -89,7 +89,7 @@ pub(super) async fn bridge_job_start(api: Arc<Api>, args: Fields) -> Out {
     }
     let given = args.get("args").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!([]));
     let named = crate::api::router::named(&method, Some(&given));
-    Ok(job_start(async move {
+    Ok(job_start_notifying(Arc::clone(&api), async move {
         let failed = |error: String| json!({"ok": false, "error": if error.is_empty() { "job failed".to_string() } else { error }});
         match named {
             Ok(fields) => crate::workflows::services::method(&api, &method, Value::Object(fields)).await.unwrap_or_else(failed),

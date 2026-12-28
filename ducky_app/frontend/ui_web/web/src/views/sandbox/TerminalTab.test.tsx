@@ -92,22 +92,86 @@ it("asks once when two views mount together", async () => {
   expect(open).toHaveBeenCalledTimes(1);
 });
 
-it("New terminal ends the old one first", async () => {
-  const calls: string[] = [];
-  const open = vi.fn<OpenSandboxShell>(async (rowId) => {
-    counter += 1;
-    calls.push(`open ${counter}`);
-    return { ok: true, session_id: `${rowId}#${counter}`, ws_url: "ws://x" };
-  });
-  const kill = vi.fn(async (id: string) => {
-    calls.push(`kill ${id}`);
-    return {};
-  });
+it("switches between two shells without closing one", async () => {
+  const open = shellOpener();
+  const kill = vi.fn(async () => ({}));
   render(<TerminalTab row={rowA} visible openShell={open} killTerminal={kill} />);
   await screen.findByTestId("pane");
   fireEvent.click(screen.getByRole("button", { name: "New terminal" }));
   await waitFor(() => expect(screen.getByTestId("pane").dataset.session).toBe("shop/api#2"));
-  expect(calls).toEqual(["open 1", "kill shop/api#1", "open 2"]);
+  expect(open).toHaveBeenLastCalledWith("shop/api", { another: true });
+  expect(screen.getAllByRole("tab").map((chip) => chip.textContent)).toEqual(["api 1", "api 2"]);
+  fireEvent.click(screen.getByRole("tab", { name: "api 1" }));
+  expect(screen.getByTestId("pane").dataset.session).toBe("shop/api#1");
+  expect(screen.getByRole("tab", { name: "api 1" }).getAttribute("aria-selected")).toBe("true");
+  expect(kill).not.toHaveBeenCalled();
+  // Close ends the shown one only; the other keeps its number.
+  fireEvent.click(screen.getByRole("button", { name: "Close terminal" }));
+  await waitFor(() => expect(screen.getByTestId("pane").dataset.session).toBe("shop/api#2"));
+  expect(kill.mock.calls).toEqual([["shop/api#1"]]);
+  expect(screen.getAllByRole("tab").map((chip) => chip.textContent)).toEqual(["api 2"]);
+});
+
+it("opens a shell as root with a folder and variables", async () => {
+  const open = shellOpener();
+  render(<TerminalTab row={rowA} visible openShell={open} />);
+  await screen.findByTestId("pane");
+  fireEvent.click(screen.getByRole("button", { name: "New terminal with options" }));
+  fireEvent.change(screen.getByLabelText("User"), { target: { value: "root" } });
+  fireEvent.change(screen.getByLabelText("Folder"), { target: { value: "/srv" } });
+  fireEvent.change(screen.getByLabelText("Variables"), { target: { value: "not a variable" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  expect(screen.getByRole("alert").textContent).toContain("NAME=value");
+  expect(open).toHaveBeenCalledTimes(1);
+  fireEvent.change(screen.getByLabelText("Variables"), { target: { value: "MODE=a=b\n\nEMPTY=" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  await screen.findByRole("tab", { name: "api 2 (root)" });
+  expect(open).toHaveBeenLastCalledWith("shop/api", { another: true, user: "root", workdir: "/srv", env: { MODE: "a=b", EMPTY: "" } });
+  await waitFor(() => expect(screen.queryByLabelText("User")).toBeNull());
+});
+
+it("offers no user or folder for the sandbox's own shell", async () => {
+  render(<TerminalTab row={{ ...rowA, kind: "sandbox" }} visible openShell={shellOpener()} />);
+  await screen.findByTestId("pane");
+  expect(screen.queryByRole("button", { name: "New terminal with options" })).toBeNull();
+});
+
+it("shows the shells that are already open instead of opening one", async () => {
+  const open = shellOpener();
+  const list = vi.fn(async () => [
+    { session_id: "s1", ws_url: "ws://1" },
+    { session_id: "s2", ws_url: "ws://2", user: "root" },
+    { session_id: "s3", ws_url: "ws://3", debug: true },
+  ]);
+  render(<TerminalTab row={rowA} visible openShell={open} listShells={list} />);
+  await screen.findByTestId("pane");
+  expect(screen.getAllByRole("tab").map((chip) => chip.textContent)).toEqual(["api 1", "api 2 (root)", "debug"]);
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("drops a shell that ended while the tab was hidden", async () => {
+  const open = shellOpener();
+  const list = vi.fn(async () => [{ session_id: "s1", ws_url: "ws://1" }, { session_id: "s2", ws_url: "ws://2" }]);
+  const { rerender } = render(<TerminalTab row={rowA} visible openShell={open} listShells={list} />);
+  await screen.findByRole("tab", { name: "api 2" });
+  list.mockResolvedValue([{ session_id: "s1", ws_url: "ws://1" }]);
+  rerender(<TerminalTab row={rowA} visible={false} openShell={open} listShells={list} />);
+  rerender(<TerminalTab row={rowA} visible openShell={open} listShells={list} />);
+  await waitFor(() => expect(screen.queryByRole("tab", { name: "api 2" })).toBeNull());
+  expect((await screen.findByTestId("pane")).dataset.session).toBe("s1");
+});
+
+it("offers a debug shell when the container has none", async () => {
+  const open = vi.fn<OpenSandboxShell>(async () => ({ ok: false, code: "unsupported", reason: "no_shell", error: "This container has no shell." }));
+  const debug = vi.fn(async (): Promise<SandboxShellReply> => ({ ok: true, session_id: "d1", ws_url: "ws://d" }));
+  render(<TerminalTab row={rowA} visible openShell={open} openDebug={debug} />);
+  await screen.findByText("This container has no shell.");
+  expect(screen.getByText(/\/proc\/1\/root/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Open a debug shell" }));
+  await screen.findByRole("tab", { name: "debug" });
+  expect(debug).toHaveBeenCalledWith("shop/api");
+  expect((await screen.findByTestId("pane")).dataset.session).toBe("d1");
+  expect(screen.getByText(/\/proc\/1\/root/)).toBeTruthy();
 });
 
 it("Close terminal ends the shell and offers to open one", async () => {

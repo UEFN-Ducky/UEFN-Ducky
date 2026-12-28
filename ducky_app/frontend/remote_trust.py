@@ -14,6 +14,8 @@ import hashlib
 import json
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -28,7 +30,27 @@ _LOCK = threading.RLock()
 
 
 class TrustError(ValueError):
-    """A key or signature that can't be used."""
+    """A key or signature that can't be used, or a saved one that doesn't open now."""
+
+
+@contextmanager
+def _changing() -> Iterator[None]:
+    """Read an entry, then write it, one at a time. One that doesn't open now (a locked
+    keyring) is a ``TrustError`` and stays: written over, this PC's identity or every other
+    device would be gone."""
+    with _LOCK:
+        try:
+            yield
+        except (OSError, RuntimeError) as exc:
+            raise TrustError(str(exc)) from exc
+
+
+def _parsed(text: str | None) -> dict[str, Any]:
+    try:
+        rows = json.loads(text or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return rows if isinstance(rows, dict) else {}
 
 
 # --------------------------------------------------------------------------- this PC
@@ -37,8 +59,8 @@ class TrustError(ValueError):
 def pc_key() -> ec.EllipticCurvePrivateKey:
     from backend.agent import secrets
 
-    with _LOCK:
-        pem = secrets.get_key(PC_KEY)
+    with _changing():
+        pem = secrets.stored_key(PC_KEY)
         if pem:
             key = serialization.load_pem_private_key(pem.encode("ascii"), password=None)
             if isinstance(key, ec.EllipticCurvePrivateKey):
@@ -136,13 +158,10 @@ def verify(viewer_id: str, msg: bytes, sig_b64: str) -> bool:
 
 
 def approved() -> dict[str, dict[str, Any]]:
+    """To look a device up in: a list that doesn't open lets nobody in."""
     from backend.agent import secrets
 
-    try:
-        data = json.loads(secrets.get_key_fresh(VIEWERS_KEY) or "{}")
-    except (TypeError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _parsed(secrets.get_key_fresh(VIEWERS_KEY))
 
 
 def _save(rows: dict[str, dict[str, Any]]) -> None:
@@ -156,17 +175,21 @@ def _save(rows: dict[str, dict[str, Any]]) -> None:
 
 def approve(pub_b64: str, label: str) -> str:
     """Pin a viewer key (called only from this PC's own window). Returns its id."""
+    from backend.agent import secrets
+
     vid = pub_id(pub_b64)
-    with _LOCK:
-        rows = approved()
+    with _changing():
+        rows = _parsed(secrets.stored_key(VIEWERS_KEY))
         rows[vid] = {"pub": pub_b64, "label": str(label or "Device").strip()[:40], "added": int(time.time())}
         _save(rows)
     return vid
 
 
 def revoke(viewer_id: str) -> bool:
-    with _LOCK:
-        rows = approved()
+    from backend.agent import secrets
+
+    with _changing():
+        rows = _parsed(secrets.stored_key(VIEWERS_KEY))
         gone = rows.pop(str(viewer_id or ""), None) is not None
         if gone:
             _save(rows)
@@ -257,11 +280,7 @@ PINNED_KEY = "remote_pinned_pcs"  # other PC's key id -> its PC public key (b64)
 def pinned_pc(key_id: str) -> str:
     from backend.agent import secrets
 
-    try:
-        rows = json.loads(secrets.get_key_fresh(PINNED_KEY) or "{}")
-    except (TypeError, ValueError):
-        rows = {}
-    return str(rows.get(str(key_id or "")) or "") if isinstance(rows, dict) else ""
+    return str(_parsed(secrets.get_key_fresh(PINNED_KEY)).get(str(key_id or "")) or "")
 
 
 def pin_pc(key_id: str, pub_b64: str) -> None:
@@ -269,12 +288,8 @@ def pin_pc(key_id: str, pub_b64: str) -> None:
     from backend.agent import secrets
 
     load_pub(pub_b64)
-    with _LOCK:
-        try:
-            rows = json.loads(secrets.get_key_fresh(PINNED_KEY) or "{}")
-        except (TypeError, ValueError):
-            rows = {}
-        rows = rows if isinstance(rows, dict) else {}
+    with _changing():
+        rows = _parsed(secrets.stored_key(PINNED_KEY))
         rows[str(key_id)] = pub_b64
         secrets.set_key(PINNED_KEY, json.dumps(rows, separators=(",", ":")))
 
@@ -364,11 +379,14 @@ def pending_requests() -> list[dict[str, Any]]:
 
 
 def decide(viewer_id: str, allow: bool) -> bool:
-    """This PC's window answers one request. False when it is gone (expired)."""
+    """This PC's window answers one request. False when it is gone (expired). One that can't
+    be saved now keeps waiting, so Allow can be pressed again."""
+    vid = str(viewer_id or "")
     with _LOCK:
-        row = _PENDING.pop(str(viewer_id or ""), None)
-    if row is None:
-        return False
-    if allow:
-        approve(row["pub"], row["label"])
+        row = _PENDING.get(vid)
+        if row is None:
+            return False
+        if allow:
+            approve(row["pub"], row["label"])
+        _PENDING.pop(vid, None)
     return True

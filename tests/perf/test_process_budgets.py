@@ -40,7 +40,8 @@ _DUCKY_APP = Path(__file__).resolve().parents[2] / "ducky_app"
 # real one as its child, so the process a test started would read as 1 MB whatever it loads.
 # Tests start the real one and ``_child_env`` hands it the venv, as the launcher does (and
 # multiprocessing's spawn).
-PYTHON = getattr(sys, "_base_executable", None) or sys.executable
+# Elsewhere a venv's python is a link to the real one, and it alone knows the venv's packages.
+PYTHON = (getattr(sys, "_base_executable", None) if sys.platform == "win32" else None) or sys.executable
 
 
 class _Counters(ctypes.Structure):
@@ -134,6 +135,16 @@ def _report(role: str, value: float, budget: float) -> None:
 BACKEND_BUDGET_MB = 150
 PLUGIN_HOST_BUDGET_MB = 200
 FRESH_HOST_BUDGET_MB = 100
+# A big project (test_big_project): 12 agents side by side, 300 steps each, twice in the same
+# processes. The budgets above were green on Dec 25 2026 while the person's host held 1,640 MB and
+# the backend 1,030. `round`: what a process holds after round two above what it held after round
+# one. A leak grows with every round; memory blocks that Python keeps broken up do not (Dec 27 2026:
+# 99 of the 177 MB a host kept were such free blocks, and nothing in it held more than 6). So the
+# host's end above its start, `growth`, may be far larger than its second round.
+BIG_PROJECT_LIMITS = {
+    "host_mb": 600, "host_round_mb": 50, "host_growth_mb": 250, "backend_mb": 400, "backend_round_mb": 30,
+    "disk_mb_s": 2, "wait_ms": 100,
+}
 
 
 def within_budget(role: str, value: float, budget: float) -> None:
@@ -275,7 +286,8 @@ def backend_exe() -> Path | None:
     """Ducky-Backend as CI builds it (``DUCKY_BACKEND_EXE``) or a local build."""
     given = os.environ.get("DUCKY_BACKEND_EXE")
     found = [Path(given)] if given else []
-    found += [_TARGET / profile / "Ducky-Backend.exe" for profile in ("backend", "release", "debug")]
+    name = "Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend"
+    found += [_TARGET / profile / name for profile in ("backend", "release", "debug")]
     return next((exe for exe in found if exe.is_file()), None)
 
 
@@ -309,7 +321,7 @@ def _isolated(tmp_path: Path, exe: Path, **extra: str) -> dict[str, str]:
     )
     off = subprocess.run(
         [PYTHON, "-c", _NO_NESTED_SERVERS], cwd=str(_DUCKY_APP), env=env, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=READY_TIMEOUT_S, creationflags=subprocess.CREATE_NO_WINDOW,
+        encoding="utf-8", errors="replace", timeout=READY_TIMEOUT_S, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     lines = off.stdout.strip().splitlines()
     assert off.returncode == 0 and lines and lines[-1] == "enabled:", (

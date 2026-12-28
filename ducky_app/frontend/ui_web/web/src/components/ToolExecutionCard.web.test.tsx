@@ -87,31 +87,30 @@ it("keeps a looked-at picture closed until its row is opened", () => {
   expect(container.querySelector(".tool-card-screenshot-img")).not.toBeNull();
 });
 
-it("renders query-only native completion as unavailable details, not an empty search", () => {
+it("renders query-only native completion as its question, not an empty search", () => {
   const { container } = card("success", "Codex MCP", { query: "Codex MCP" });
-  expect(container.textContent).toContain("Result details unavailable.");
-  expect(container.textContent).not.toContain("No results.");
+  expect(container.querySelector(".web-steps")?.textContent).toBe('Searched for "Codex MCP"');
+  expect(container.textContent).not.toContain("No result");
   expect(container.querySelector(".tool-execution-card-toggle-name")?.textContent).toBe("Web lookup");
 });
 
 it("keeps pending, failure and cancellation distinct from empty results", () => {
   const pending = card("pending");
   expect(pending.container.textContent).toContain("running");
-  expect(pending.container.textContent).not.toContain("No results.");
+  expect(pending.container.textContent).not.toContain("No result");
   pending.unmount();
   const failure = card("error", "Page unavailable");
   expect(failure.container.textContent).toContain("Page unavailable");
-  expect(failure.container.textContent).not.toContain("No results.");
+  expect(failure.container.textContent).not.toContain("No result");
   failure.unmount();
   const cancelled = card("cancelled");
   expect(cancelled.container.textContent).toContain("canceled");
-  expect(cancelled.container.textContent).not.toContain("No results.");
-  expect(cancelled.container.textContent).not.toContain("Result details unavailable.");
+  expect(cancelled.container.textContent).not.toContain("No result");
 });
 
 it("renders a real empty search without suppressing its success status", () => {
   const { container } = card("success", '{"results":[]}');
-  expect(container.textContent).toContain("No results.");
+  expect(container.textContent).toContain("No result");
   expect(container.querySelector(".tool-execution-card-shell--success")).not.toBeNull();
 });
 
@@ -124,21 +123,20 @@ it.each([
   expect(container.querySelector(".tool-execution-card-toggle-name")?.textContent).toBe(label);
   expect(container.textContent).toContain("MCP configuration reference");
   expect(container.querySelector('a[href="https://developers.openai.com/codex/mcp"]')).not.toBeNull();
-  expect(container.textContent).not.toContain("No results.");
-  if (type === "find_in_page") expect(container.textContent).toContain("Find in page: MCP");
+  expect(container.textContent).not.toContain("No result");
+  if (type === "find_in_page") expect(container.textContent).toContain('Looked for "MCP" on developers.openai.com');
 });
 
 it("does not call missing find details an empty search or activate an unsafe URL", () => {
   const { container } = card("success", "{}", { action: { type: "find_in_page", url: "javascript:alert(1)", pattern: "MCP" } });
-  expect(container.textContent).toContain("Result details unavailable.");
-  expect(container.textContent).not.toContain("No results.");
+  expect(container.textContent).toContain('Looked for "MCP" on a page');
+  expect(container.textContent).not.toContain("No result");
   expect(container.querySelector("a")).toBeNull();
 });
 
 it("shows search queries when the native action supplies a query list", () => {
   const { container } = card("success", "{}", { action: { type: "search", queries: ["Codex MCP", "MCP configuration"] } });
-  expect(container.textContent).toContain("Codex MCP · MCP configuration");
-  expect(container.textContent).toContain("Result details unavailable.");
+  expect([...container.querySelectorAll(".web-step-say")].map((e) => e.textContent)).toEqual(['Searched for "Codex MCP"', 'Searched for "MCP configuration"']);
 });
 
 it("shows a failed command with its exit code on a red tool row", () => {

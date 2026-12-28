@@ -21,6 +21,7 @@
 terminals/commit_guard.rs::check | test: only its tests; an agent's command goes through manager.rs::foreign_files, which looks each file's writer up in the change journal and calls guarded_files and refuse_theirs
 terminals/commit_guard.rs::scratch_refusal | test: only its tests; ducky_terminal_run calls scratch_refusal_on (terminals/manager.rs), which refuses a commit of scratch files
 terminals/focus_guard.rs::holders | test: only its tests count the holders; the guard itself is held around every command
+terminals/manager.rs::sandbox_shell | test: only manager.rs's tests open a shell without options; the tab calls sandbox_shell_with
 terminals/manager.rs::is_held | test: only the workflow runner's tests read it; close_idle_with reads the holds directly
 terminals/mod.rs::probe | test: parity test routes
 terminals/mod.rs::routes | test: parity test routes

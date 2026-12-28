@@ -182,6 +182,18 @@ def bind_run(conv_id: str, push: PushFn) -> None:
         _run_push[conv_id] = push
 
 
+def show(conv_id: str, messages: list[dict[str, Any]]) -> bool:
+    """Show messages the app's own tool results took to this process's running turn, as its
+    ``user_steered`` events. False: no turn of the chat runs here."""
+    with _lock:
+        push = _run_push.get(conv_id)
+    if push is None:
+        return False
+    for m in messages:
+        push({"type": "user_steered", "conv_id": conv_id, "steer_id": str(m.get("steer_id") or ""), "text": str(m.get("text") or "")})
+    return True
+
+
 def end_run(conv_id: str) -> None:
     with _lock:
         _inbox.pop(conv_id, None)

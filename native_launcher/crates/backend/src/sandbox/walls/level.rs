@@ -321,8 +321,8 @@ pub fn chosen_os(chat: &str) -> String {
     chosen_in(&crate::sandbox::paths::os_choices_path(), chat)
 }
 
-/// Saves `id` for `chat`; `""` removes the entry (back to this PC). A Linux box is not in this
-/// version (`vm::not_in_this_version`): nothing is saved and the sentence is answered.
+/// Saves `id` for `chat`; `""` removes the entry (back to this PC). In a version that leaves
+/// the Linux box out (`vm::not_in_this_version`) nothing is saved and its sentence is answered.
 pub fn choose_os(chat: &str, id: &str) -> Result<(), String> {
     use crate::sandbox::vm::{not_in_this_version, Later};
     if let (false, Some(why)) = (id.is_empty(), not_in_this_version(Later::BoxOs)) {
@@ -351,8 +351,8 @@ pub fn level_for(chat: &str) -> Level {
 /// The pure answer: a chosen Linux box runs in the VM or is refused, never on the native walls.
 fn level_for_choice(pc: &Level, chosen: &str, vm: &VmReq) -> Level {
     use crate::sandbox::vm::{not_in_this_version, Later, SAVED_BOX_OS};
-    // Not in this version: a choice an earlier build saved is refused with the way back. Never
-    // the box, and never this PC's walls without the person switching back.
+    // In a version that leaves the box out, a choice an earlier build saved is refused with the
+    // way back. Never the box, and never this PC's walls without the person switching back.
     if !chosen.is_empty() && *pc != Level::Off && not_in_this_version(Later::BoxOs).is_some() {
         return Level::Missing(SAVED_BOX_OS.to_string());
     }
@@ -550,21 +550,21 @@ mod tests {
     }
 
     #[test]
-    fn a_linux_choice_is_not_in_this_version() {
-        use crate::sandbox::vm::{NO_BOX_OS, SAVED_BOX_OS};
-        // Choosing one saves nothing and answers the sentence; going back to this PC still works.
-        let chat = format!("level-later-{}", crate::api::uuid4());
-        assert_eq!(choose_os(&chat, "ubuntu"), Err(NO_BOX_OS.to_string()));
-        assert_eq!(chosen_os(&chat), "");
+    fn a_linux_choice_runs_in_the_vm_or_is_refused() {
+        let chat = format!("level-choice-{}", crate::api::uuid4());
+        assert_eq!(choose_os(&chat, "ubuntu"), Ok(()));
+        assert_eq!(chosen_os(&chat), "ubuntu");
         assert_eq!(choose_os(&chat, ""), Ok(()));
-        // A choice an earlier build saved: refused with the way back, with the VM ready or not.
-        // Never the box (`Vm`) and never the PC's own walls (`Native`).
+        assert_eq!(chosen_os(&chat), "");
+        // A saved choice, from this build or an earlier one: the box when the VM is ready, else
+        // refused with the fix. Never the PC's own walls (`Native`).
         for pc in [Level::Native("processcontainer"), Level::Vm, Level::Missing("no walls".into())] {
-            for vm in [vm_ready(), VmReq::default()] {
-                assert_eq!(level_for_choice(&pc, "ubuntu", &vm), Level::Missing(SAVED_BOX_OS.to_string()), "{pc:?}");
+            assert_eq!(level_for_choice(&pc, "ubuntu", &vm_ready()), Level::Vm, "{pc:?}");
+            match level_for_choice(&pc, "ubuntu", &VmReq::default()) {
+                Level::Missing(why) => assert!(why.contains("can't start") && why.contains("switch this sandbox back to this PC"), "{pc:?}: {why}"),
+                other => panic!("{pc:?}: {other:?}"),
             }
         }
-        assert!(SAVED_BOX_OS.contains("os=\"pc\"") && SAVED_BOX_OS.contains("Nothing ran"));
         assert_eq!(level_for_choice(&Level::Off, "ubuntu", &vm_ready()), Level::Off, "off stays off");
     }
 

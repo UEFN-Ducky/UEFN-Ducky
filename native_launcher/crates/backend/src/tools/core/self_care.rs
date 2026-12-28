@@ -16,14 +16,26 @@ fn shown(out: Result<Value, String>, pretty: bool) -> Value {
     text(tool_json(&out.unwrap_or_else(|error| json!({"ok": false, "error": error})), pretty))
 }
 
+/// The report as agents read it: `memory` says whose the processes are, so the rows of single
+/// processes stay out (a leftover tool server is a finding).
+fn without_processes(mut report: Value) -> Value {
+    if let Some(out) = report.as_object_mut() {
+        out.retain(|part, _| !matches!(part.as_str(), "helpers" | "other_ducky_processes"));
+    }
+    report
+}
+
 pub async fn ducky_health(args: Value, _identity: Value) -> Value {
     let Some(api) = island_host::app() else { return shown(Err("Ducky's window is not in this process.".into()), false) };
     let fields = Map::from_iter([("detail".to_string(), json!(arg_bool(&args, "detail")))]);
-    shown(health::ducky_health_snapshot(api.clone(), fields).await, arg_bool(&args, "pretty"))
+    shown(health::ducky_health_snapshot(api.clone(), fields).await.map(without_processes), arg_bool(&args, "pretty"))
 }
 
 pub async fn ducky_self_care(args: Value, _identity: Value) -> Value {
     let Some(api) = island_host::app() else { return shown(Err("Ducky's window is not in this process.".into()), false) };
+    if arg_str(&args, "action").trim() == "stop_chat" {
+        return shown(Err("Stopping a chat is the person's button in Settings > General > Memory. An agent stops a member with ducky_agent_stop.".into()), false);
+    }
     let fields = Map::from_iter([("action".to_string(), json!(arg_str(&args, "action"))), ("target".to_string(), json!(arg_str(&args, "target")))]);
     shown(health::ducky_self_care_run(api.clone(), fields).await, arg_bool(&args, "pretty"))
 }

@@ -7,6 +7,7 @@ import os
 import unreal
 
 from listener.dispatch import register
+from listener.logutil import log_msg
 from listener.project_paths import content_root, import_destination_leaf, pin_project_folder
 
 
@@ -33,23 +34,74 @@ def create_folder(path: str) -> dict:
     ok = unreal.EditorAssetLibrary.make_directory(path)
     return {"path": path, "created": bool(ok)}
 
-def import_asset(source_file: str, destination_path: str, replace_existing: bool = True) -> dict:
-    """Import a file (fbx/png/wav/...) into a content path under the active project."""
+
+def _close_editors_of(folder: str, name: str) -> None:
+    """Close the editors of the assets this import replaces: one that changes under its own
+    open editor can take UEFN down. An open editor keeps its asset in memory, so nothing is
+    loaded here. A GLB's parts sit in a folder of its name, an FBX's beside each other."""
+    try:
+        library = unreal.EditorAssetLibrary
+        paths = []
+        if library.does_directory_exist(folder):
+            found = library.list_assets(folder, recursive=False)
+            paths += [str(p) for p in found if str(p).rsplit("/", 1)[-1].startswith(name)]
+        if library.does_directory_exist(f"{folder}/{name}"):
+            paths += [str(p) for p in library.list_assets(f"{folder}/{name}", recursive=True)]
+        editors = unreal.get_editor_subsystem(unreal.AssetEditorSubsystem)
+        for path in paths:
+            asset = unreal.find_object(None, path)
+            if asset is not None:
+                editors.close_all_editors_for_asset(asset)
+    except Exception as exc:  # the import itself still runs
+        log_msg(f"Open asset editors not closed before the import: {exc}", "warning")
+
+
+def _save_imported(paths: list[str]) -> list[str]:
+    """Save each imported package once; the ones that could not be saved."""
+    failed = []
+    for package in dict.fromkeys(_package_name(p) for p in paths):
+        try:
+            saved = unreal.EditorAssetLibrary.save_asset(package, only_if_is_dirty=False)
+        except Exception as exc:
+            log_msg(f"Imported asset not saved: {package}: {exc}", "warning")
+            saved = False
+        if not saved:
+            failed.append(package)
+    return failed
+
+
+def import_asset(source_file: str, destination_path: str, replace_existing: bool = True, save: bool = True) -> dict:
+    """Import a file (fbx/png/wav/...) into a content path under the active project.
+
+    ``save``: Ducky passes False while UEFN has a level open past its Verse errors.
+    """
     if not os.path.isfile(source_file):
         raise ValueError(f"Source file not found: {source_file}")
     destination_path = pin_project_folder(
         destination_path, default_leaf=import_destination_leaf(source_file)
     )
+    if replace_existing:
+        _close_editors_of(destination_path.rstrip("/"), os.path.splitext(os.path.basename(source_file))[0])
     task = unreal.AssetImportTask()
     task.filename = source_file
     task.destination_path = destination_path
     task.replace_existing = bool(replace_existing)
     task.automated = True
-    task.save = True
+    task.save = False  # saved below, once the import is over
     asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
     asset_tools.import_asset_tasks([task])
     imported = [str(p) for p in (task.imported_object_paths or [])]
-    return {"source_file": source_file, "destination_path": destination_path, "imported": imported, "count": len(imported)}
+    out = {"source_file": source_file, "destination_path": destination_path, "imported": imported, "count": len(imported)}
+    if not imported:
+        out["note"] = "UEFN imported nothing from this file: it can't read its format, or what is in it."
+    elif not save:
+        out["note"] = "Imported, not saved: this level is open past Verse errors. Build Verse clean, then save."
+    else:
+        not_saved = _save_imported(imported)
+        if not_saved:
+            out["not_saved"] = not_saved
+    return out
+
 
 def export_asset(asset_path: str, output_directory: str) -> dict:
     """Export an asset to a directory on disk."""

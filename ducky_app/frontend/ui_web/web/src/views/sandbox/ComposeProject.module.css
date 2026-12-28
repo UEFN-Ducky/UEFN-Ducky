@@ -4,6 +4,7 @@
 .order { margin: 0; padding-left: 20px; }
 .table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .table th, .table td { padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); text-align: left; }
+.table td:nth-child(n + 4) { overflow-wrap: anywhere; }
 .table th { color: var(--muted); font-size: 11.5px; font-weight: 400; }
 .link { padding: 0; border: 0; background: none; color: var(--blue); font: inherit; cursor: pointer; }
 .link:hover { text-decoration: underline; }
@@ -13,8 +14,9 @@
 .services { margin: 0; padding: 0; list-style: none; }
 .services li { padding: 6px 8px; border-radius: 8px; cursor: pointer; }
 .services li:hover { background: var(--tab-hover); }
-.services li[aria-selected="true"] { background: var(--tab-active); box-shadow: inset 2px 0 0 var(--accent); }
+.services li[aria-selected="true"] { background: var(--tab-active); font-weight: 600; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.main { padding: 5px 12px; border: 1px solid var(--accent); border-radius: 999px; background: var(--accent); color: var(--fg-inverse); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .create, .ready { color: var(--green); }
 .replace, .waiting, .running { color: var(--amber); }
 .remove, .unhealthy { color: var(--red); }

@@ -29,6 +29,10 @@ type Stamp = (Option<SystemTime>, u64);
 /// Each run file as last read. The panel asks for every run each second while one is live;
 /// with 95 run files and 664 markers that was 759 files opened a second (Dec 10 2026).
 static RUN_FILES: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Value)>>> = LazyLock::new(Mutex::default);
+/// The files kept there are at most this much text together (parsed, a few times that).
+/// ponytail: a file past it is read again each time; keep rows without their outputs if a
+/// day of runs is often bigger.
+const KEPT_BYTES: u64 = 8 * 1024 * 1024;
 /// The hidden cards as last read: (their folder, its time, the rows).
 static DISMISSED: Mutex<Option<(PathBuf, SystemTime, Vec<Value>)>> = Mutex::new(None);
 
@@ -77,11 +81,17 @@ fn read_listed(entry: &std::fs::DirEntry, file: &Path, kept: &mut HashMap<PathBu
             return Some(data.clone());
         }
     }
+    kept.remove(file);
     let data = read(file)?;
-    if let Some(stamp) = stamp {
+    if let Some(stamp) = stamp.filter(|stamp| kept.values().map(|(seen, _)| seen.1).sum::<u64>() + stamp.1 <= KEPT_BYTES) {
         kept.insert(file.to_path_buf(), (stamp, data.clone()));
     }
     Some(data)
+}
+
+/// Bytes of the run files kept in memory (`ducky_memory_report`).
+pub fn held() -> usize {
+    RUN_FILES.lock().unwrap_or_else(|p| p.into_inner()).values().map(|(_, data)| crate::api::reports::heap::held(data)).sum()
 }
 
 /// `psutil.Process().create_time()` of a process; None when it isn't running.
@@ -375,6 +385,25 @@ mod tests {
         chats.sort();
         assert_eq!(chats, ["chat-1", "chat-2"]);
         assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn big_run_files_are_listed_whole_and_not_all_kept() {
+        let dir = std::env::temp_dir().join(format!("wf-big-{}", uuid4()));
+        let output = "x".repeat(3 * 1024 * 1024);
+        for n in 0..5 {
+            let run = format!("r{n}");
+            start(&dir, "wf", &run);
+            record(&dir, &mut json!({"type": "workflow_output", "id": "wf", "run": run, "node": "n", "output": output}));
+        }
+        for _ in 0..2 {
+            let seen = runs(&dir, "wf");
+            assert_eq!(seen.len(), 5);
+            assert!(seen.iter().all(|run| run["events"][0]["output"].as_str().is_some_and(|text| text.len() == output.len())));
+        }
+        let kept: u64 = RUN_FILES.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|(file, _)| file.starts_with(&dir)).map(|(_, (stamp, _))| stamp.1).sum();
+        assert!(kept <= KEPT_BYTES, "{kept}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
-use super::tree::{children, id, is_done, nodes_of, s, status};
+use super::tree::{children, count_steps, id, is_done, nodes_of, s, status, steps};
 
 /// The agent whose call saved the plan; empty for the person in the plan view.
 #[derive(Clone, Debug, Default)]
@@ -28,15 +28,6 @@ fn assigned(nodes: &[Value], owner: &str) -> Vec<(Value, String)> {
     out
 }
 
-fn leaves(node: &Value) -> Vec<&Value> {
-    let kids = children(node);
-    let mut out = if kids.is_empty() { vec![node] } else { Vec::new() };
-    for kid in kids {
-        out.extend(leaves(kid));
-    }
-    out
-}
-
 /// Python's `round`: halves go to the even number.
 fn round_half_even(x: f64) -> i64 {
     let floor = x.floor();
@@ -49,14 +40,18 @@ fn round_half_even(x: f64) -> i64 {
 
 /// `progress_line`: how far a sub plan is, counted from the plan itself.
 pub fn progress_line(section: &Value) -> String {
-    let steps = leaves(section);
-    let done = steps.iter().filter(|st| is_done(&status(st))).count();
-    if done == steps.len() {
-        return format!("All {} steps done", steps.len());
+    let section = std::slice::from_ref(section);
+    let counts = count_steps(section);
+    let (done, total) = (counts["completed"].as_u64().unwrap_or(0), counts["total"].as_u64().unwrap_or(0));
+    if total == 0 {
+        return "Every step was cancelled".into();
     }
-    let following = steps.iter().find(|st| !is_done(&status(st))).map(|st| s(&st["content"])).unwrap_or_default();
-    let pct = round_half_even(100.0 * done as f64 / steps.len() as f64);
-    format!("Progress: {done}/{} steps ({pct}%) · next: {following}", steps.len())
+    if done == total {
+        return format!("All {total} steps done");
+    }
+    let following = steps(section).into_iter().find(|st| !is_done(&status(st))).map(|st| s(&st["content"])).unwrap_or_default();
+    let pct = round_half_even(100.0 * done as f64 / total as f64);
+    format!("Progress: {done}/{total} steps ({pct}%) · next: {following}")
 }
 
 /// `completion_reports`: one report per step or section this save finished, in the order it
@@ -224,6 +219,10 @@ mod tests {
         assert!(completion_reports(&start, &done, &lead).iter().all(|r| r["quiet"] == true));
         assert_eq!(notice(&done, &completion_reports(&start, &done, &lead)), None);
         assert_eq!(progress_line(&plan(["pending", "completed", "pending"], "open")["nodes"][0]), "Progress: 1/2 steps (50%) · next: B");
+        // A cancelled step is neither done nor in the total.
+        assert_eq!(progress_line(&plan(["pending", "cancelled", "pending"], "open")["nodes"][0]), "Progress: 0/1 steps (0%) · next: B");
+        assert_eq!(progress_line(&plan(["completed", "completed", "cancelled"], "open")["nodes"][0]), "All 1 steps done");
+        assert_eq!(progress_line(&plan(["completed", "cancelled", "cancelled"], "open")["nodes"][0]), "Every step was cancelled");
         assert_eq!((round_half_even(12.5), round_half_even(13.5), round_half_even(33.4)), (12, 14, 33));
     }
 

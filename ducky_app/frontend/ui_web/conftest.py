@@ -16,7 +16,7 @@ def _test_files_count_as_opened(request, monkeypatch, tmp_path_factory):
     gate itself asks for ``real_outside_gate``."""
     if "real_outside_gate" in request.fixturenames:
         return
-    base = str(tmp_path_factory.getbasetemp().resolve()).replace("\\", "/").lower()
+    base = open_files._outside_key(tmp_path_factory.getbasetemp())  # a Mac's has a capital: /private/var/…/T/
     real = open_files.outside_allowed
 
     def allowed(path: str | Path) -> bool:

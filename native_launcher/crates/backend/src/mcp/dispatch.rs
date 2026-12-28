@@ -247,6 +247,11 @@ async fn stdio_call(server: String, block: Value, tool: String, args: Value) -> 
     }
 }
 
+/// What [`LISTED`] holds, for the memory report.
+pub fn held() -> usize {
+    LISTED.lock().unwrap_or_else(|e| e.into_inner()).values().flatten().map(crate::api::reports::heap::held).sum()
+}
+
 /// Drop the nested servers' last lists (`invalidate_tools_cache`): a saved config lists anew.
 pub(super) fn forget_lists() {
     LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -935,6 +940,9 @@ async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) ->
         Home::Listener { .. } if dynamic_tools::PREFLIGHT_COMMANDS.contains(&ran.as_str()) => None,
         Home::Listener { params } => Some(Box::pin(listener_call(ran.clone(), a.clone(), params, who.clone(), send)) as Called),
     };
+    // Two copies of every tool there is, 4 MB with one connected site: the call may now wait for
+    // minutes (a run) or hours (a question to the person).
+    drop((tools, catalog));
     let Some(work) = work else { return shaped(python_call(&ran, &a, &who).await, &ran, &note, pretty).await };
     let api = crate::bridge::island_host::app();
     if let Some(api) = api {

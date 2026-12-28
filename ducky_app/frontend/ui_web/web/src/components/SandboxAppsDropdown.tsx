@@ -39,7 +39,7 @@ interface ContainerApi {
 const isApp = (a: SandboxApp) => !a.kind || a.kind === "app";
 /** What the row reads: an app's name is the agent's own, a container's has Ducky's `ducky-<chat>-` in front. */
 const shownName = (a: SandboxApp) => (isApp(a) ? a.name : plainName(a.name, a.conv_id));
-const CLUSTER_STOP = "Removing is the only way to stop a cluster.";
+const CLUSTER_STOP = "Stop or remove a cluster on its Kubernetes page.";
 /** Running and stoppable from the menu (a cluster can only be removed). */
 const canStop = (a: SandboxApp) => a.running && a.kind !== "cluster";
 /** The port to open from this PC: S3.7's `open_ports` (an empty list = no way in through the

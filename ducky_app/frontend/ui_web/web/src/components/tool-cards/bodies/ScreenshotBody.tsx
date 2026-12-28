@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Icons } from "../../../icons/Icons";
 import { assetUrl } from "../../../remote/assetBase";
 import { mediaToken } from "../../../remote/remoteSocket";
+import { PreviewImage } from "../../PreviewImage";
 import type { ToolCardBodyProps } from "../toolCardTypes";
 
 export function asScreenshotRecord(value: unknown): Record<string, unknown> | null {
@@ -173,8 +174,9 @@ export function ScreenshotBody({
     <div className="tool-card-screenshot-body">
       {showImage ? (
         <div className="tool-card-screenshot-frame tool-card-screenshot-frame--live">
-          <img
+          <PreviewImage
             src={src}
+            max={1280}
             alt={path || "Screenshot"}
             className="tool-card-screenshot-img"
             onError={() => setImgFailed(true)}

@@ -29,8 +29,10 @@ pub const WAITS_BY_DESIGN: &[&str] = &[
     "ducky_ask_user", "ducky_terminal_run", "sandbox_run", "run_workflow", "run_workflow_node",
     "ducky_wait_uefn_ready", "uefn_wait_window", "uefn_logs_wait", "fortnite_client_wait", "playtester_wait",
     "sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load",
-    "sandbox_k8s",
+    "sandbox_k8s", "sandbox_models",
 ];
+const WAITING_READS: &[&str] = &["sandbox_output", "ducky_terminal_read_output"];
+pub const WAIT_LIMIT_S: f64 = crate::terminals::wait::LONGEST_S + 60.0;
 /// How much later than Python this side gives up on a passed-through call.
 pub const BACKSTOP_S: f64 = 5.0;
 
@@ -67,6 +69,18 @@ pub fn call_limit(name: &str, inner: &str, unreal_editor: bool) -> Option<f64> {
         return Some(PLUGIN_CALL_LIMIT_S);
     }
     None
+}
+
+/// A read that was asked to wait (`wait_for`): its own `timeout_s` ends it, half an hour at most.
+pub fn waits_for(inner: &str, arguments: &Value) -> bool {
+    // ducky_call_tool(name, arguments)
+    let args = if arguments["name"] == inner && arguments["arguments"].is_object() { &arguments["arguments"] } else { arguments };
+    WAITING_READS.contains(&inner) && args["wait_for"].as_str().is_some_and(|what| !what.trim().is_empty())
+}
+
+/// [`call_limit`] of this call: a read that waits gets the longest wait and a minute more.
+pub fn call_limit_of(name: &str, inner: &str, arguments: &Value) -> Option<f64> {
+    if waits_for(inner, arguments) { Some(WAIT_LIMIT_S) } else { call_limit(name, inner, false) }
 }
 
 /// `call_limits._no_answer`'s words.
@@ -131,8 +145,19 @@ mod tests {
     }
 
     #[test]
+    fn a_read_that_waits_is_not_cut_like_a_quick_one() {
+        let read = "ducky_terminal_read_output";
+        assert_eq!(call_limit_of(read, read, &json!({"session_id": "a"})), Some(30.0));
+        assert_eq!(call_limit_of(read, read, &json!({"session_id": "a", "wait_for": " "})), Some(30.0));
+        assert_eq!(call_limit_of(read, read, &json!({"session_id": "a", "wait_for": "end"})), Some(1860.0));
+        let called = json!({"name": "sandbox_output", "arguments": {"wait_for": "port:5173"}});
+        assert_eq!(call_limit_of("ducky_call_tool", inner_name("ducky_call_tool", &called), &called), Some(1860.0));
+        assert_eq!(call_limit_of("workspace_read_file", "workspace_read_file", &json!({"wait_for": "end"})), Some(30.0));
+    }
+
+    #[test]
     fn a_long_sandbox_build_waits_by_design() {
-        for tool in ["sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load", "sandbox_k8s"] {
+        for tool in ["sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load", "sandbox_k8s", "sandbox_models"] {
             let args = json!({"name": tool, "arguments": {}});
             assert_eq!(call_limit("ducky_call_tool", inner_name("ducky_call_tool", &args), false), None, "{tool}");
         }

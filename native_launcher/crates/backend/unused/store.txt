@@ -46,7 +46,6 @@ store/chats.rs::conv_if_settings_newer | old: api/chats.rs keep_newer_settings
 store/chats.rs::conv_message_summary | test: only the Python store tests and parity tests ask it
 store/chats.rs::conv_set_counts | old: chat_messages.rs upsert_run_message writes the counters with its stats
 store/chats.rs::folder_project_id | old: the old window's chats/folders.py; folders move through Chats::move_to_project
-store/chats.rs::has_rows | test: the Python importers asked it; the Rust importers keep `imported:` marks in meta
 store/chats.rs::message_hashes_since | old: the old window's chats/saves.py checkpoint; Chats::conv_save compares base_hashes itself
 store/duckies.rs::history | test: nothing shows a ducky's earlier copies; only tests read them
 store/events.rs::newest_from | host: backend/tools/panel/panel_plugin_check.py (ai_plugin_errors, sent to the plugin host by plugins/ai_drafts.rs)

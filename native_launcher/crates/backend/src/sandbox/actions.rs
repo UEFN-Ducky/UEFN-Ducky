@@ -7,9 +7,12 @@
 //! `ducky.chat`), never from the caller's text. Named data always stays: no `-v`, no
 //! `--volumes`, no forced `kube down`.
 
+use std::sync::{Arc, Condvar, Mutex};
+
 use serde_json::{json, Value};
 
 use super::inventory::Inventory;
+use super::locked;
 use super::rows::chat_rows;
 use super::vm::control::{self, image_matches, is_box_image, owner_job, remove_jobs, rmi_job, start_job};
 use super::vm::{Engine, EngineState, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
@@ -64,16 +67,40 @@ fn find_row(inv: &Inventory, conv_id: &str, name: &str) -> Result<Value, Value> 
 
 /// `sandbox_start_container(conv_id, name)`: starts the chat's own stopped stack, pod or
 /// container. A cluster answers how to start one.
-pub fn start_container(ctx: &Ctx, _click: &LocalClick, conv_id: &str, name: &str, op: &OperationKey) -> Value {
+pub fn start_container(ctx: &Ctx, click: &LocalClick, conv_id: &str, name: &str, op: &OperationKey) -> Value {
+    start_container_with(ctx, click, conv_id, name, op, &super::containers::start_live)
+}
+
+/// [`start_container`]; `remake` starts a container that is still on the open network, which a
+/// plain `podman start` would put back on it (`containers::start`).
+fn start_container_with(ctx: &Ctx, _click: &LocalClick, conv_id: &str, name: &str, op: &OperationKey, remake: &dyn Fn(&str, &str) -> Value) -> Value {
     let row = match find_row(ctx.inv, conv_id, name) {
         Ok(row) => row,
         Err(answer) => return answer,
     };
     let kind = row["kind"].as_str().unwrap_or_default();
-    let job = match start_job(kind, name, (ctx.model)(kind, name).as_deref()) {
+    let mut job = match start_job(kind, name, (ctx.model)(kind, name).as_deref()) {
         Ok(job) => job,
         Err(why) => return fail("unsupported", why),
     };
+    // Podman starts no paused container: its Start is a resume.
+    let paused = |rows: Vec<super::inventory::Row>| rows.iter().any(|r| r.name == name && r.owner_chat == conv_id && r.state == "paused");
+    if kind == "container" && ctx.inv.snapshot("service").is_some_and(|s| paused(s.rows)) {
+        job.args = vec!["unpause".into(), name.into()];
+    } else if kind == "container" {
+        match ready(ctx.engine).and_then(|engine| super::containers::on_open_network(engine, conv_id, name).map_err(|why| fail("unknown", why))) {
+            Ok(false) => {}
+            Ok(true) => {
+                let made = remake(conv_id, name);
+                ctx.inv.invalidate(Some("service"));
+                if made["ok"] != true {
+                    return made;
+                }
+                return json!({"ok": true, "name": name, "kind": kind, "started": true, "remade": true});
+            }
+            Err(answer) => return answer,
+        }
+    }
     let done = ready(ctx.engine).and_then(|engine| exec(engine, ctx.owner, op, 0, &job));
     ctx.inv.invalidate(Some("service"));
     match done {
@@ -189,15 +216,57 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     }
 }
 
-/// `sandbox_vm_start()`: `ensure` is the VM's `ready_blocking()`. While a set-up, start, check
-/// or stop is still running the code is `setting_up` (wait and ask again); `unsupported` is a
-/// PC that cannot run the VM as it is, with its fix; anything else is `unknown`.
-pub fn vm_start(_click: &LocalClick, ensure: impl FnOnce() -> VmResult<()>) -> Value {
-    match ensure() {
-        Ok(()) => json!({"ok": true}),
-        Err(VmError::Refused { reason, fix }) if fix == super::vm::engine::TRY_AGAIN => fail("setting_up", reason),
-        Err(refused @ VmError::Refused { .. }) => fail("unsupported", refused.to_string()),
-        Err(other) => fail("unknown", other.to_string()),
+/// How long the tab's start waits before it answers "still on its way". The machine's own
+/// set-up answers sooner; its firewall and the sandbox image come after it and took over five
+/// minutes on a PC without KVM, past the route's limit (`lib.rs`'s `SANDBOX_CALL_LIMIT`).
+pub const START_ANSWER: std::time::Duration = std::time::Duration::from_secs(20);
+/// Said when the start goes on past [`START_ANSWER`].
+pub const STILL_STARTING: &str = "Ducky is still making the sandbox VM ready; the first time takes a few minutes. Try again shortly.";
+
+/// A start on its own thread, and its answer once it has one.
+#[derive(Default)]
+pub struct Starting {
+    answer: Mutex<Option<VmResult<()>>>,
+    ended: Condvar,
+}
+
+/// The start in flight: a click beside it waits for that one.
+pub type StartSlot = Mutex<Option<Arc<Starting>>>;
+pub static START: StartSlot = Mutex::new(None);
+
+/// `sandbox_vm_start()`: `ensure` is the VM's `set_up_blocking()`. While a set-up, start, check
+/// or stop is still running the code is `setting_up` (wait and ask again), also when `ensure`
+/// itself is not back within `wait`: it goes on. `unsupported` is a PC that cannot run the VM
+/// as it is, with its fix; anything else is `unknown`.
+pub fn vm_start(slot: &StartSlot, _click: &LocalClick, wait: std::time::Duration, ensure: impl FnOnce() -> VmResult<()> + Send + 'static) -> Value {
+    let start = {
+        let mut slot = locked(slot);
+        match slot.as_ref().filter(|start| locked(&start.answer).is_none()) {
+            Some(start) => Arc::clone(start),
+            None => {
+                let start = Arc::new(Starting::default());
+                let mine = Arc::clone(&start);
+                let spawned = std::thread::Builder::new().name("sandbox-vm-start".into()).spawn(move || {
+                    let stopped = || Err(VmError::Refused { reason: "the start stopped unexpectedly".into(), fix: "Start the VM again.".into() });
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ensure)).unwrap_or_else(|_| stopped());
+                    *locked(&mine.answer) = Some(out);
+                    mine.ended.notify_all();
+                });
+                if let Err(e) = spawned {
+                    return fail("unknown", format!("no thread to start the VM: {e}"));
+                }
+                *slot = Some(Arc::clone(&start));
+                start
+            }
+        }
+    };
+    let (answer, _) = start.ended.wait_timeout_while(locked(&start.answer), wait, |answer| answer.is_none()).unwrap_or_else(|p| p.into_inner());
+    match answer.clone() {
+        None => fail("setting_up", STILL_STARTING),
+        Some(Ok(())) => json!({"ok": true}),
+        Some(Err(VmError::Refused { reason, fix })) if fix == super::vm::engine::TRY_AGAIN => fail("setting_up", reason),
+        Some(Err(refused @ VmError::Refused { .. })) => fail("unsupported", refused.to_string()),
+        Some(Err(other)) => fail("unknown", other.to_string()),
     }
 }
 
@@ -248,7 +317,6 @@ mod tests {
     use crate::sandbox::overview::parse_images;
     use crate::sandbox::rows::parse_ps;
     use crate::sandbox::vm::{Capacity, Commands, Health, Installer, JobResult, Recovery, Services, Storage, VmResult};
-    use std::sync::{Arc, Mutex};
 
     const PS: &str = r#"[
       {"Id":"a1","Names":["shop-web-1"],"Image":"node:22","State":"exited","Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"web"}},
@@ -264,9 +332,10 @@ mod tests {
       {"Id":"i2","Names":["localhost/ducky-box:3"],"Size":1,"Created":1},
       {"Id":"i3","Names":["localhost/old:1"],"Size":1,"Created":1},
       {"Id":"i4","Names":["localhost/ducky-box:2"],"Size":1,"Created":1},
-      {"Id":"i5","Names":["localhost/twin:a"],"Size":1,"Created":1},
-      {"Id":"i5","Names":["localhost/twin:b"],"Size":1,"Created":1}
+      {"Id":"i5","Names":["localhost/twin:a"],"Size":1,"Created":1}
     ]"#;
+    /// The same image under another name: one listing merges its rows, so it comes on its own.
+    const TWIN: &str = r#"[{"Id":"i5","Names":["localhost/twin:b"],"Size":1,"Created":1}]"#;
 
     struct Rec {
         jobs: Mutex<Vec<String>>,
@@ -299,6 +368,7 @@ mod tests {
         let (inv, probe, _) = setup(EngineState::Ready, 0);
         let mut rows: Vec<Row> = parse_ps(PS).unwrap();
         rows.extend(parse_images(IMAGES).unwrap());
+        rows.extend(parse_images(TWIN).unwrap());
         *probe.rows.lock().unwrap() = rows;
         inv.refresh("service");
         inv.refresh("image");
@@ -332,6 +402,34 @@ mod tests {
         let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &none };
         assert_eq!(start_container(&ctx, &click(), "chat-a", "shop", &op())["error"], control::NO_MODEL);
         assert_eq!(engine.jobs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn start_never_puts_an_old_container_back_on_the_open_network() {
+        use crate::sandbox::vm::run_image::tests::{said, Recorder};
+        let (inv, owner) = (loaded(), OwnerKey::new("chat-a", "box"));
+        for (network, started) in [("pasta\n", false), ("bridge\n", true)] {
+            let engine = Recorder::with(EngineState::Ready, move |job| said(0, if job.args[0] == "container" { network } else { "" }));
+            let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
+            let asked = Mutex::new(Vec::new());
+            let out = start_container_with(&ctx, &click(), "chat-a", "api", &op(), &|chat, name| {
+                asked.lock().unwrap().push(format!("{chat}/{name}"));
+                json!({"ok": false, "error": "Rebuild it once"})
+            });
+            assert_eq!(engine.argvs().iter().any(|a| a[0] == "start"), started, "{network}");
+            assert_eq!((out["ok"] == true, asked.into_inner().unwrap().len()), (started, usize::from(!started)), "{out}");
+        }
+    }
+
+    #[test]
+    fn start_on_a_paused_container_resumes_it() {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        *probe.rows.lock().unwrap() = parse_ps(&PS.replace(r#""Image":"localhost/api:1","State":"running""#, r#""Image":"localhost/api:1","State":"paused""#)).unwrap();
+        inv.refresh("service");
+        let (engine, owner) = (rec("chat-a"), OwnerKey::new("chat-a", "box"));
+        let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
+        assert_eq!(start_container(&ctx, &click(), "chat-a", "api", &op())["ok"], true);
+        assert_eq!(*engine.jobs.lock().unwrap(), ["podman unpause api"]);
     }
 
     #[test]
@@ -489,11 +587,16 @@ mod tests {
         assert!(out.get("stopping").is_none(), "{out}");
     }
 
+    /// The tab's start with a slot of its own.
+    fn started(ensure: impl FnOnce() -> VmResult<()> + Send + 'static) -> Value {
+        vm_start(&StartSlot::default(), &click(), START_ANSWER, ensure)
+    }
+
     #[test]
     fn a_linux_pc_without_kvm_is_told_its_fix_by_the_start() {
         use crate::sandbox::vm::kvm::{KVM_MISSING, KVM_MISSING_FIX};
         // Linux starts its Lima VM like any OS; a PC that can't is `unsupported` with the fix.
-        let no_kvm = vm_start(&click(), || Err(VmError::Refused { reason: KVM_MISSING.into(), fix: KVM_MISSING_FIX.into() }));
+        let no_kvm = started(|| Err(VmError::Refused { reason: KVM_MISSING.into(), fix: KVM_MISSING_FIX.into() }));
         assert_eq!(no_kvm["code"], "unsupported", "{no_kvm}");
         assert!(no_kvm["error"].as_str().unwrap().contains("/dev/kvm") && no_kvm["error"].as_str().unwrap().contains("BIOS/UEFI"), "{no_kvm}");
     }
@@ -518,17 +621,47 @@ mod tests {
     fn starting_the_vm_tells_wait_from_never() {
         use crate::sandbox::vm::engine::{SETTING_UP, TRY_AGAIN};
         // Set-up still running: its own code and the words to wait, never "unsupported".
-        let busy = vm_start(&click(), || Err(VmError::Refused { reason: format!("{SETTING_UP} Now: downloading Podman."), fix: TRY_AGAIN.into() }));
+        let busy = started(|| Err(VmError::Refused { reason: format!("{SETTING_UP} Now: downloading Podman."), fix: TRY_AGAIN.into() }));
         assert_eq!(busy["code"], "setting_up", "{busy}");
         let said = busy["error"].as_str().unwrap();
         assert!(said.starts_with("Setting up the sandbox VM") && said.contains("Try again shortly") && said.contains("downloading Podman"), "{said}");
         // A PC without WSL: unsupported, with its fix.
-        let no_wsl = vm_start(&click(), || Err(VmError::Refused { reason: "This PC needs WSL for sandboxes".into(), fix: "Press Turn on WSL".into() }));
+        let no_wsl = started(|| Err(VmError::Refused { reason: "This PC needs WSL for sandboxes".into(), fix: "Press Turn on WSL".into() }));
         assert_eq!(no_wsl["code"], "unsupported", "{no_wsl}");
         assert!(no_wsl["error"].as_str().unwrap().contains("needs WSL") && no_wsl["error"].as_str().unwrap().contains("Turn on WSL"));
         // Neither of the two: not called unsupported.
-        assert_eq!(vm_start(&click(), || Err(VmError::TimedOut { after: std::time::Duration::from_secs(5) }))["code"], "unknown");
-        assert_eq!(vm_start(&click(), || Ok(())), json!({"ok": true}));
+        assert_eq!(started(|| Err(VmError::TimedOut { after: std::time::Duration::from_secs(5) }))["code"], "unknown");
+        assert_eq!(started(|| Ok(())), json!({"ok": true}));
+        // A start that breaks off answers too, instead of leaving every later click waiting.
+        let broke = started(|| panic!("a made-up fault"));
+        assert!(broke["ok"] == false && broke["error"].as_str().unwrap().contains("stopped unexpectedly"), "{broke}");
+    }
+
+    /// A PC without KVM (Dec 25 2026): the machine was up, its image was still being built, and
+    /// the tab's start waited past the route's limit: "timed out after 300000 ms".
+    #[test]
+    fn the_vm_start_answers_in_time_and_a_second_click_waits_for_the_same_start() {
+        let slot = StartSlot::default();
+        let short = std::time::Duration::from_millis(50);
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let asked = std::time::Instant::now();
+        let slow = vm_start(&slot, &click(), short, move || {
+            let _ = held.recv();
+            Ok(())
+        });
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5), "answered at its limit, not the start's end");
+        assert_eq!((slow["ok"].as_bool(), slow["code"].as_str(), slow["error"].as_str()), (Some(false), Some("setting_up"), Some(STILL_STARTING)), "{slow}");
+        assert!(STILL_STARTING.ends_with(crate::sandbox::vm::engine::TRY_AGAIN));
+        // Clicked again meanwhile: no second start beside it, the same answer.
+        let again = vm_start(&slot, &click(), short, || panic!("a second start beside the first"));
+        assert_eq!(again["code"], "setting_up", "{again}");
+        go_on.send(()).unwrap();
+        // Whichever start this one meets (the first, or its own once that ended), it is up.
+        assert_eq!(vm_start(&slot, &click(), START_ANSWER, || Ok(())), json!({"ok": true}));
+        // An ended start is never answered twice: the next click looks for itself.
+        let gone = vm_start(&slot, &click(), START_ANSWER, || Err(VmError::Refused { reason: "WSL is off".into(), fix: "Turn it on.".into() }));
+        assert_eq!(gone["code"], "unsupported", "{gone}");
+        assert!(START_ANSWER < crate::SANDBOX_CALL_LIMIT);
     }
 
     /// Every answer is `{ok: bool}` plus a non-empty `error` string exactly when not ok.
@@ -550,7 +683,7 @@ mod tests {
                 answers.push(image_remove(&inv, engine, &owner, &click(), id, false, &op()));
             }
         }
-        answers.push(vm_start(&click(), || Ok(())));
+        answers.push(started(|| Ok(())));
         answers.push(vm_stop(&inv, &click(), STOP_ANSWER, || Err("busy".into())));
         assert!(answers.iter().any(|a| a["ok"] == true) && answers.iter().any(|a| a["ok"] == false));
         for a in answers {

@@ -723,7 +723,7 @@ impl Writer {
             }
             Op::Import { from } => {
                 fresh(full)?;
-                copy_tree(from, full)?;
+                Self::copy_in(from, full)?;
             }
             Op::ImportOver { from } => {
                 if full.is_dir() || from.is_dir() {
@@ -779,11 +779,29 @@ impl Writer {
         Ok((String::new(), ""))
     }
 
+    /// [`copy_tree`] of files from outside: each shows up under its name only when it is whole.
+    /// UEFN watches its Content folder and would import half a model.
+    #[allow(clippy::disallowed_methods)]
+    fn copy_in(from: &Path, to: &Path) -> Result<(), WriteError> {
+        if !from.is_dir() {
+            return Self::replace_with(from, to);
+        }
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_symlink() {
+                Self::copy_in(&entry.path(), &to.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+
     /// `from`'s bytes copied to a temp file beside `full`, then renamed over it.
     #[allow(clippy::disallowed_methods)]
     fn replace_with(from: &Path, full: &Path) -> Result<(), WriteError> {
         let parent = full.parent().unwrap_or(Path::new(""));
-        let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // Cut short: a name near the limit still leaves room for the rest of the temp name.
+        let name: String = full.file_name().map(|n| n.to_string_lossy().chars().take(40).collect()).unwrap_or_default();
         let tmp = parent.join(format!(".{name}.{}.tmp", crate::api::uuid4().replace('-', "")));
         let replaced = fs::copy(from, &tmp).and_then(|_| {
             let deadline = Instant::now() + Duration::from_secs(1);

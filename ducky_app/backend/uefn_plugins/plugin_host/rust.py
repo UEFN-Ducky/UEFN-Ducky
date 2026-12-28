@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .events import local_secret_headers
+from .events import UNREADABLE, UNREADABLE_ANSWER, local_secret_headers
 
 ORIGIN_ENV = "DUCKY_BACKEND_ORIGIN"
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -39,8 +39,10 @@ def call(name: str, args: Any = None, *, at: str | None = None, timeout: float |
         with exc:  # it holds the connection open until closed
             try:
                 reply = json.loads(exc.read() or b"{}")
-            except ValueError:
+            except (ValueError, *UNREADABLE_ANSWER):
                 reply = {"ok": False, "error": f"HTTP {exc.code}"}
+    except UNREADABLE_ANSWER as exc:
+        raise RuntimeError(f"{name}: Ducky ran this, but {UNREADABLE}") from exc
     if not reply.get("ok"):
         raise RuntimeError(str(reply.get("error") or f"{name} failed"))
     return reply.get("result")

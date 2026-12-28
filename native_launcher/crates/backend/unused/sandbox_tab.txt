@@ -1,0 +1,54 @@
+# The sandbox's calls no agent tool and no page asks yet, and fields only tests read.
+# The rules for a line stand at the top of sandbox_n_z.txt.
+
+mcp/catalog.rs::access | test: a SandboxTool field; only the sandbox tool contract's tests read it (see bridge_mcp_files.txt)
+mcp/catalog.rs::args | test: a SandboxTool field, see access
+mcp/catalog.rs::cancellable | test: a SandboxTool field, see access
+mcp/catalog.rs::live | test: a SandboxTool field, see access
+mcp/catalog.rs::preview | test: a SandboxTool field, see access
+mcp/catalog.rs::step | test: a SandboxTool field, see access
+mcp/catalog.rs::streams | test: a SandboxTool field, see access
+mcp/catalog.rs::timeout_s | test: a SandboxTool field, see access
+
+sandbox/panel.rs::serves | test: only panel.rs's tests ask which names are served; a call goes through tab::serves
+
+sandbox/all_logs.rs::agent | later: only refuses; agents read one service's log (sandbox_stack_logs)
+sandbox/bake.rs::agent | later: an agent's bake build; no agent tool offers it yet, the Builds page's calls use bake.rs::tab
+sandbox/bake.rs::card | later: the Allow card of bake.rs::agent
+sandbox/build_checks.rs::agent | later: no agent tool offers the Dockerfile check yet; the Builds page asks build_checks.rs::tab
+sandbox/build_insight.rs::agent | later: no agent tool offers a build's steps yet; the Builds page asks build_insight.rs::tab
+sandbox/compose_kube.rs::agent | later: no agent tool turns a stack into Kubernetes files yet; the Compose page asks compose_kube.rs::tab
+sandbox/devcontainer.rs::agent | later: no agent tool opens a repo by its devcontainer file yet
+sandbox/devcontainer.rs::card | later: the Allow card of devcontainer.rs::agent
+sandbox/devices.rs::ONLY_YOU | later: belongs to devices.rs::agent
+sandbox/devices.rs::WHERE | later: belongs to devices.rs::agent
+sandbox/devices.rs::agent | later: only refuses; a device is the person's to allow
+sandbox/env_store.rs::agent | later: no agent tool lists the saved variables' names yet
+sandbox/file_edit.rs::agent | later: only refuses; an agent changes a container's files with a command
+sandbox/git_identity.rs::Fields | later: belongs to git_identity.rs::tab
+sandbox/git_identity.rs::agent | later: every start already gets the name (git_identity.rs::for_run); nobody asks for it alone
+sandbox/git_identity.rs::answer | later: belongs to git_identity.rs::agent and tab
+sandbox/git_identity.rs::tab | later: no page shows the name commits get
+sandbox/gpu.rs::ONLY_YOU | later: belongs to gpu.rs::agent
+sandbox/gpu.rs::WHERE | later: belongs to gpu.rs::agent
+sandbox/gpu.rs::agent | later: only refuses; the GPU is the person's to allow
+sandbox/helm_view.rs::agent | later: only refuses; agents run helm with sandbox_k8s
+sandbox/image_detail.rs::agent | later: no agent tool shows an image's layers and settings yet
+sandbox/init_project.rs::agent | later: no agent tool writes a first Dockerfile yet; an agent writes its own
+sandbox/key_gate.rs::ONLY_YOU | later: belongs to key_gate.rs::agent
+sandbox/key_gate.rs::WHERE | later: belongs to key_gate.rs::agent
+sandbox/key_gate.rs::agent | later: no agent tool lists the hidden keys' names yet
+sandbox/kit.rs::agent | later: no agent tool reads a project's sandbox file yet
+sandbox/names.rs::Fields | later: belongs to names.rs::tab
+sandbox/names.rs::agent | later: no agent tool lists the *.localhost names yet
+sandbox/names.rs::chat_in | later: belongs to names.rs::agent and tab
+sandbox/names.rs::list | later: belongs to names.rs::agent and tab
+sandbox/names.rs::listed | later: belongs to names.rs::agent and tab
+sandbox/names.rs::tab | old: the Ports card shows each name with its port (publish.rs, sandbox_open_port)
+sandbox/net_rules.rs::ONLY_YOU | later: belongs to net_rules.rs::agent
+sandbox/net_rules.rs::WHERE | later: belongs to net_rules.rs::agent
+sandbox/net_rules.rs::agent | later: no agent tool reads the project's network rules yet; a refused address names its rule
+sandbox/notices.rs::agent | later: no agent tool reads the sandbox's notices yet
+sandbox/run_files.rs::agent | later: no agent tool lists the files a run can start from yet; a run's answer names them (run_files.rs::hint)
+sandbox/run_line.rs::agent | later: no agent tool reads a docker run line yet
+sandbox/volume_tools.rs::agent | later: only refuses; cloning, emptying and moving a volume are the person's

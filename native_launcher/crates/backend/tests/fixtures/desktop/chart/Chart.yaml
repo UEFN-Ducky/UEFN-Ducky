@@ -1,0 +1,5 @@
+apiVersion: v2
+name: fixture
+description: A page from a ConfigMap, served by one pod.
+type: application
+version: 1.0.0

@@ -224,6 +224,12 @@ static SESSION: LazyLock<String> = LazyLock::new(|| {
     format!("session-{stamp}-{}", std::process::id())
 });
 
+/// What [`RING`] holds, for the memory report.
+pub fn held() -> usize {
+    let ring = ring();
+    ring.entries.iter().chain(&ring.pending).map(super::heap::held).sum()
+}
+
 fn ring() -> MutexGuard<'static, Ring> {
     RING.lock().unwrap_or_else(|e| e.into_inner())
 }

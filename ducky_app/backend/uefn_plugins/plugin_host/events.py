@@ -8,6 +8,7 @@ Callers import ``push_ui_event`` when they send, so the host's swap reaches them
 
 from __future__ import annotations
 
+import http.client
 import json
 import queue
 import threading
@@ -20,6 +21,13 @@ _lock = threading.Lock()
 
 # The launcher's local secret (``server::SECRET_HEADER``): Ducky's own local callers send it.
 SECRET_HEADER = "X-Ducky-Local-Secret"
+
+# An answer of a local program that came but can't be read. An antivirus that scans local
+# traffic (AVG) turns `Content-Length` into `Transfer-Encoding: chunked` and leaves the body.
+# Neither is an OSError or a ValueError, so `except (OSError, ValueError)` lets them through.
+UNREADABLE_ANSWER = (http.client.IncompleteRead, http.client.LineTooLong)
+UNREADABLE = ("its answer arrived damaged or was cut off (an antivirus that scans local traffic, "
+              "like AVG or Avast, can cause this)")
 
 
 def local_secret_headers() -> dict[str, str]:

@@ -5,13 +5,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type {
   SandboxActionName,
+  SandboxAnswer,
   SandboxJob,
   SandboxPermission,
   SandboxPreview,
   SandboxRefusal,
   SandboxReply,
 } from "../../types/panel";
+import HubSearch, { type HubSearchApi } from "./HubSearch";
+import RunOptions, {
+  PasteRunLine,
+  buildOptions,
+  emptyOptions,
+  lines,
+  optionsToForm,
+  toRunLine,
+  type OptionsForm,
+  type RunLineReading,
+  type RunOptionsApi,
+  type RunOptionsValue,
+} from "./RunOptions";
+import { plainName } from "./plainName";
 import styles from "./RunImage.module.css";
+import parts from "./RunOptions.module.css";
 
 // ── API this page needs ──
 
@@ -101,6 +117,20 @@ export interface ContainerSpec {
   env: Record<string, string>;
   limits: { memory_mb: number; cpus: number };
   platform: string;
+  /** The rest is there only when it is set. */
+  workdir?: string;
+  restart?: string;
+  options?: RunOptionsValue;
+  /** Variable name to the saved secret's name; the value is fetched when the container is made. */
+  secrets?: Record<string, string>;
+}
+
+/** One variable of an env file. Its value goes from the backend to the run, never on screen. */
+export interface EnvVariable {
+  name: string;
+  value: string;
+  /** Its name looks like a key's. */
+  secret: boolean;
 }
 
 export interface CreateConflict {
@@ -111,7 +141,8 @@ export interface CreateConflict {
 export type CreateRefusal = SandboxRefusal & { conflict?: CreateConflict };
 export type CreateReply = ({ ok: true; generation: number; job: SandboxJob; row_id: string }) | CreateRefusal;
 
-export interface RunImageApi {
+/** The optional calls belong to parts of the page that are not shown without them. */
+export interface RunImageApi extends RunOptionsApi, HubSearchApi {
   sandbox_image_preview(ref: string, project: string): Promise<SandboxReply<{ preview: ImagePreview }>>;
   sandbox_image_transfer(req: ImageTransferRequest): Promise<TransferReply>;
   sandbox_registry_connect(req: RegistryConnectRequest): Promise<SandboxReply<{ connection: RegistryConnection }>>;
@@ -121,6 +152,11 @@ export interface RunImageApi {
   sandbox_job(job_id: string): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_job_cancel(job_id: string): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_preview(row_id: string): Promise<SandboxReply<{ preview: SandboxPreview }>>;
+  /** One path per line, or `data:,` and the escaped text of a dropped file; a later one wins. */
+  sandbox_env_file?(path: string): Promise<SandboxAnswer<{ variables: EnvVariable[]; problems: string[] }>>;
+  sandbox_build_secrets?(action: "add", name: string, value: string): Promise<SandboxAnswer<{ secrets: string[] }>>;
+  /** The app's own file picker. */
+  pick_workflow_files?(accept: string, multiple: boolean): Promise<{ ok?: boolean; files?: { path: string }[]; error?: string }>;
 }
 
 export interface ApprovedMount {
@@ -171,11 +207,27 @@ export function redact(text: string, secrets: Iterable<string> = []): string {
   return out;
 }
 
-const lines = (text: string) =>
+const KEY_PARTS = new Set(["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD", "KEY", "APIKEY", "CREDENTIAL", "CREDENTIALS", "AUTH", "COOKIE", "SESSION"]);
+
+/** Whether a variable's name looks like it holds a key, as the walls judge it (walls/environment.rs). */
+export function looksLikeKey(name: string): boolean {
+  const upper = name.toUpperCase();
+  if (upper === "PWD" || upper === "OLDPWD") return false;
+  return upper.split("_").some((part) => KEY_PARTS.has(part)) || /(TOKEN|SECRET|PASSWORD|APIKEY)$/.test(upper) || /^(DATABASE_URL|REDIS_URL|MONGODB_URI)$/.test(upper);
+}
+
+/** The saved secret for one variable of a project: another project's DB_PASSWORD is its own. */
+export function secretRef(project: string, name: string): string {
+  const slug = project.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+/, "").slice(0, Math.max(1, 62 - name.length));
+  return `${slug || "run"}.${name}`;
+}
+
+/** `text` without the lines that set one of `names`. */
+const withoutNames = (text: string, names: string[]) =>
   text
     .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+    .filter((l) => !names.includes(l.split("=")[0].trim()))
+    .join("\n");
 
 export interface RunForm {
   name: string;
@@ -189,8 +241,13 @@ export interface RunForm {
   mounts: { id: string; guest: string; read_only: boolean }[];
   /** "NAME=value", one per line. */
   env: string;
+  /** From env files: names are shown, values never. A typed line wins, as `-e` does in Docker. */
+  fileEnv?: Record<string, string>;
+  /** Variable name to the saved secret it gets. */
+  secrets?: Record<string, string>;
   memory_mb: number;
   cpus: number;
+  options?: OptionsForm;
 }
 
 export function buildRunSpec(form: RunForm, preview: ImagePreview, project: string): { spec: ContainerSpec; problems: string[] } {
@@ -216,9 +273,15 @@ export function buildRunSpec(form: RunForm, preview: ImagePreview, project: stri
   for (const l of lines(form.env)) {
     const i = l.indexOf("=");
     const k = i > 0 ? l.slice(0, i) : "";
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) problems.push(`Environment line ${JSON.stringify(redact(l.split("=")[0]))}: use NAME=value.`);
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(k)) problems.push(`Environment line ${JSON.stringify(redact(l.split("=")[0]))}: use NAME=value.`);
     else env[k] = l.slice(i + 1);
   }
+  const secrets = Object.fromEntries(Object.entries(form.secrets ?? {}).filter(([k]) => !(k in env)));
+  for (const [k, v] of Object.entries(form.fileEnv ?? {})) if (!(k in env) && !(k in secrets)) env[k] = v;
+  const more = form.options ? buildOptions(form.options) : { options: {}, problems: [] };
+  problems.push(...more.problems);
+  const workdir = form.options?.workdir.trim();
+  const restart = form.options?.restart;
   for (const m of form.mounts) if (!m.guest.startsWith("/")) problems.push(`Mount "${m.id}": the container path must start with /.`);
   if (form.name && !/^[a-z0-9][a-z0-9_.-]*$/i.test(form.name)) problems.push("Name: letters, digits, '.', '_' and '-' only.");
   if (!(form.memory_mb >= 64)) problems.push("Memory: at least 64 MB.");
@@ -239,6 +302,10 @@ export function buildRunSpec(form: RunForm, preview: ImagePreview, project: stri
       env,
       limits: { memory_mb: form.memory_mb, cpus: form.cpus },
       platform: preview.image?.platform ?? preview.host_platform,
+      ...(workdir ? { workdir } : {}),
+      ...(restart ? { restart } : {}),
+      ...(Object.keys(more.options).length ? { options: more.options } : {}),
+      ...(Object.keys(secrets).length ? { secrets } : {}),
     },
     problems,
   };
@@ -368,7 +435,15 @@ export function RunImage(props: RunImageProps) {
     env: "",
     memory_mb: props.defaultLimits?.memory_mb ?? 2048,
     cpus: props.defaultLimits?.cpus ?? 2,
+    options: emptyOptions(),
   });
+  /** Read from env files, not in the form yet: the person decides about the keys first. */
+  const [readEnv, setReadEnv] = useState<{ variables: EnvVariable[]; problems: string[] } | null>(null);
+  const [saveKeys, setSaveKeys] = useState(true);
+  const [envBusy, setEnvBusy] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  /** `-P` of a pasted line: the exposed ports join the ones it names once the image is known. */
+  const publishAll = useRef(false);
 
   // Secrets typed this session, in memory only, so any echo in an error gets masked.
   const secrets = useRef(new Set<string>());
@@ -404,7 +479,15 @@ export function RunImage(props: RunImageProps) {
         setPreview(r.preview);
         setConnection(r.preview.connection ?? null);
         const exposed = r.preview.image?.exposed_ports ?? [];
-        if (exposed.length) setForm((f) => (f.ports ? f : { ...f, ports: exposed.join("\n") }));
+        const all = publishAll.current;
+        if (exposed.length)
+          setForm((f) => {
+            if (f.ports && !all) return f;
+            const named = lines(f.ports);
+            const missing = exposed.map(String).filter((p) => !named.some((l) => l.split(":").pop() === p));
+            return { ...f, ports: [...named, ...missing].join("\n") };
+          });
+        publishAll.current = false;
       } catch (e) {
         if (alive.current) setMessage({ kind: "error", text: redact(String((e as Error).message ?? e), secrets.current) });
       } finally {
@@ -591,6 +674,216 @@ export function RunImage(props: RunImageProps) {
     if (TERMINAL.has(r.job.state)) void finish(next);
   };
 
+  const pick = (target: string) => {
+    setRef(target);
+    void lookUp(target);
+  };
+
+  /** A pasted line into the form; what the form can't show as it was comes back as notes. */
+  const applyReading = (r: RunLineReading): string[] => {
+    const args = r.args ?? [];
+    const typed = Object.entries(r.env).filter(([, v]) => !/[\r\n]/.test(v));
+    const hidden = Object.entries(r.env).filter(([, v]) => /[\r\n]/.test(v));
+    publishAll.current = r.publish_all;
+    setConflict(null);
+    setForm((f) => ({
+      ...f,
+      name: r.name,
+      command: "",
+      args: args.join("\n"),
+      ports: r.ports.map((p) => (p.host_port ? `${p.host_port}:${p.guest_port}` : String(p.guest_port))).join("\n"),
+      volumes: r.volumes.map((v) => `${v.name}:${v.guest}`).join("\n"),
+      mounts: [],
+      env: typed.map(([k, v]) => `${k}=${v}`).join("\n"),
+      fileEnv: Object.fromEntries(hidden),
+      secrets: {},
+      memory_mb: r.memory_mb ?? f.memory_mb,
+      cpus: r.cpus ?? f.cpus,
+      options: optionsToForm(r.options, r.workdir, r.restart),
+    }));
+    if (r.image) pick(r.image);
+    const same = lines(args.join("\n"));
+    const kept = same.length === args.length && same.every((a, i) => a === args[i]);
+    return kept ? [] : ["Check the arguments: one of them is empty or has a line break, which the form can't hold."];
+  };
+
+  /** Saves values as secrets; the names that were saved, or null when one was refused. */
+  const saveAsSecrets = async (values: Record<string, string>): Promise<Record<string, string> | null> => {
+    const saved: Record<string, string> = {};
+    for (const [name, value] of Object.entries(values)) {
+      secrets.current.add(value); // masked in any error from here on
+      const target = secretRef(project, name);
+      let r: SandboxAnswer<{ secrets: string[] }> | undefined;
+      try {
+        r = await api.sandbox_build_secrets?.("add", target, value);
+      } catch (e) {
+        r = { ok: false, code: "disconnected", error: String((e as Error)?.message ?? e) };
+      }
+      if (!alive.current || !r) return null;
+      if (!r.ok) {
+        refuse(r);
+        return null;
+      }
+      saved[name] = target;
+    }
+    return saved;
+  };
+
+  const typedKeys = lines(form.env)
+    .filter((l) => l.includes("="))
+    .map((l) => ({ name: l.split("=")[0], value: l.slice(l.indexOf("=") + 1) }))
+    .filter((v) => v.value && looksLikeKey(v.name));
+  const saveTyped = async () => {
+    setEnvBusy(true);
+    const saved = await saveAsSecrets(Object.fromEntries(typedKeys.map((v) => [v.name, v.value])));
+    if (!alive.current) return;
+    setEnvBusy(false);
+    if (saved) setForm((f) => ({ ...f, env: withoutNames(f.env, Object.keys(saved)), secrets: { ...f.secrets, ...saved } }));
+  };
+
+  const loadEnv = async (sources: string[]) => {
+    if (!sources.length || !api.sandbox_env_file) return;
+    setMessage(null);
+    setEnvBusy(true);
+    try {
+      const r = await api.sandbox_env_file(sources.join("\n"));
+      if (!alive.current) return;
+      if (!r.ok) refuse(r);
+      else {
+        for (const v of r.variables) if (v.secret) secrets.current.add(v.value);
+        setSaveKeys(true);
+        setReadEnv({ variables: r.variables, problems: r.problems });
+      }
+    } catch (e) {
+      if (alive.current) setMessage({ kind: "error", text: `Could not read it: ${String((e as Error)?.message ?? e)}` });
+    } finally {
+      if (alive.current) setEnvBusy(false);
+    }
+  };
+
+  const pickEnv = async () => {
+    try {
+      const r = await api.pick_workflow_files?.("any", true);
+      if (!alive.current || !r) return;
+      if (r.error) setMessage({ kind: "error", text: r.error });
+      else await loadEnv((r.files ?? []).map((f) => f.path));
+    } catch (e) {
+      if (alive.current) setMessage({ kind: "error", text: `Could not open the file picker: ${String((e as Error)?.message ?? e)}` });
+    }
+  };
+
+  /** A dropped file has no path in the page: its text goes to the same reader. */
+  const dropEnv = async (files: File[]) => {
+    if (files.some((f) => f.size > 1024 * 1024)) {
+      setMessage({ kind: "error", text: "That file is too big for an env file (1 MB at most)." });
+      return;
+    }
+    const texts = await Promise.all(files.map((f) => f.text())).catch(() => null);
+    if (!alive.current) return;
+    if (texts) await loadEnv(texts.map((t) => `data:,${encodeURIComponent(t)}`));
+    else setMessage({ kind: "error", text: "The dropped file could not be read." });
+  };
+
+  const takeEnv = async () => {
+    if (!readEnv) return;
+    const keys = saveKeys && api.sandbox_build_secrets ? readEnv.variables.filter((v) => v.secret && v.value) : [];
+    setEnvBusy(true);
+    const saved = await saveAsSecrets(Object.fromEntries(keys.map((v) => [v.name, v.value])));
+    if (!alive.current) return;
+    setEnvBusy(false);
+    if (!saved) return;
+    setForm((f) => {
+      const fileEnv = { ...f.fileEnv };
+      const refs = { ...f.secrets };
+      for (const v of readEnv.variables) {
+        delete fileEnv[v.name];
+        delete refs[v.name];
+        if (v.name in saved) refs[v.name] = saved[v.name];
+        else fileEnv[v.name] = v.value;
+      }
+      return { ...f, fileEnv, secrets: refs };
+    });
+    const count = Object.keys(saved).length;
+    const read = readEnv.variables.length;
+    setMessage({ kind: "ok", text: `${read} variable${read === 1 ? "" : "s"} read, ${count} saved as secret${count === 1 ? "" : "s"}.` });
+    setReadEnv(null);
+  };
+
+  const dropName = (name: string) =>
+    setForm((f) => {
+      const fileEnv = { ...f.fileEnv };
+      const refs = { ...f.secrets };
+      delete fileEnv[name];
+      delete refs[name];
+      return { ...f, fileEnv, secrets: refs };
+    });
+
+  const keyCount = readEnv?.variables.filter((v) => v.secret && v.value).length ?? 0;
+  const hiddenNames = [...Object.keys(form.secrets ?? {}).map((name) => ({ name, saved: true })), ...Object.keys(form.fileEnv ?? {}).map((name) => ({ name, saved: false }))];
+  const envPart = api.sandbox_env_file && (
+    <div
+      className={parts.env}
+      role="group"
+      aria-label="Env files"
+      data-over={dragOver}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        void dropEnv([...e.dataTransfer.files]);
+      }}
+    >
+      <div className={parts.row}>
+        {api.pick_workflow_files && (
+          <button type="button" disabled={envBusy} onClick={() => void pickEnv()}>
+            Load an env file
+          </button>
+        )}
+        <span className={parts.help}>Or drop .env files here. With several, a later one wins; a line typed above wins over them.</span>
+      </div>
+      {readEnv && (
+        <>
+          <span>{readEnv.variables.length ? `Read: ${readEnv.variables.map((v) => v.name).join(", ")}` : "No variables in there."}</span>
+          {readEnv.problems.map((p) => (
+            <span key={p} className={parts.error}>
+              {p}
+            </span>
+          ))}
+          <div className={parts.row}>
+            {keyCount > 0 && api.sandbox_build_secrets && (
+              <label>
+                <input type="checkbox" checked={saveKeys} onChange={(e) => setSaveKeys(e.target.checked)} />
+                Save the {keyCount} that look{keyCount === 1 ? "s" : ""} like a key as secrets
+              </label>
+            )}
+            <button type="button" disabled={envBusy || !readEnv.variables.length} onClick={() => void takeEnv()}>
+              Use them
+            </button>
+            <button type="button" disabled={envBusy} onClick={() => setReadEnv(null)}>
+              Discard
+            </button>
+          </div>
+        </>
+      )}
+      {hiddenNames.length > 0 && (
+        <div className={parts.chips}>
+          {hiddenNames.map(({ name, saved }) => (
+            <span key={name} className={parts.chip}>
+              {name} {saved ? "(saved secret)" : "(value hidden)"}{" "}
+              <button type="button" aria-label={`Remove ${name}`} onClick={() => dropName(name)}>
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   const img = preview?.image ?? null;
   const notes: { warn: boolean; text: string }[] = [];
   if (preview && img && !img.has_shell)
@@ -643,6 +936,15 @@ export function RunImage(props: RunImageProps) {
           Look up
         </button>
       </form>
+
+      <HubSearch api={api} onPick={pick} />
+      <PasteRunLine
+        api={api}
+        onReading={applyReading}
+        onVolume={(name, guest) => setForm((f) => ({ ...f, volumes: [...lines(f.volumes), `${name}:${guest}`].join("\n") }))}
+        onEnvFile={api.pick_workflow_files && api.sandbox_env_file ? () => void pickEnv() : undefined}
+      />
+      {!preview && readEnv && envPart}
 
       {loading && <p role="status">Looking it up…</p>}
 
@@ -737,7 +1039,7 @@ export function RunImage(props: RunImageProps) {
             <button type="submit" disabled={!registry.trim() || !secret}>
               Connect
             </button>
-            <span className={styles.why}>Kept on this PC for {project} only; never shown in chat.</span>
+            <span className={styles.why}>Kept on this PC{project ? ` for ${plainName(project)}` : ""} only; never shown in chat.</span>
           </form>
         )}
       </section>
@@ -819,6 +1121,15 @@ export function RunImage(props: RunImageProps) {
             Environment (NAME=value)
             <textarea value={form.env} onChange={(e) => setForm({ ...form, env: e.target.value })} rows={2} />
           </label>
+          {typedKeys.length > 0 && api.sandbox_build_secrets && (
+            <p className={styles.note} role="note">
+              {typedKeys.map((v) => v.name).join(", ")} look{typedKeys.length === 1 ? "s" : ""} like a key.{" "}
+              <button type="button" disabled={envBusy} onClick={() => void saveTyped()}>
+                Save as secret
+              </button>
+            </p>
+          )}
+          {envPart}
           <label>
             Memory MB
             <input type="number" value={form.memory_mb} onChange={(e) => setForm({ ...form, memory_mb: Number(e.target.value) })} />
@@ -827,6 +1138,11 @@ export function RunImage(props: RunImageProps) {
             CPUs
             <input type="number" step="0.5" value={form.cpus} onChange={(e) => setForm({ ...form, cpus: Number(e.target.value) })} />
           </label>
+          <RunOptions
+            value={form.options ?? emptyOptions()}
+            onChange={(options) => setForm((f) => ({ ...f, options }))}
+            command={spec ? () => toRunLine({ ...spec, image: preview.ref }) : undefined}
+          />
 
           {spec && (
             <dl className={styles.preview} aria-label="What will run">
@@ -849,7 +1165,7 @@ export function RunImage(props: RunImageProps) {
                   .join(", ") || "none"}
               </dd>
               <dt>Environment</dt>
-              <dd>{Object.keys(spec.env).join(", ") || "none"}</dd>
+              <dd>{[...Object.keys(spec.env), ...Object.keys(spec.secrets ?? {}).map((name) => `${name} (secret)`)].join(", ") || "none"}</dd>
               <dt>Limits</dt>
               <dd>
                 {formatMb(spec.limits.memory_mb)}, {spec.limits.cpus} CPU
