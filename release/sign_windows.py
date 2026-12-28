@@ -60,11 +60,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMESTAMP = "http://timestamp.digicert.com"
 AZURE_TIMESTAMP = "http://timestamp.acs.microsoft.com"
+# Whom a GitHub job's sign-in token is for, as azure/login asks for it.
+AZURE_OIDC_AUDIENCE = "api://AzureADTokenExchange"
 # Everything signing (and the installer build it drives) reads. publish_app loads
 # these from every .env this script reads, so its "signing on?" answer (custom
 # Setup host or not) matches what actually gets signed.
@@ -384,6 +388,63 @@ def _credential_args(mode: str | None, tmp: Path) -> list[str]:
     raise SystemExit(f"DUCKY_SIGN_PROVIDER must be one of {', '.join(_PROVIDERS)} (or blank/none), not {mode!r}")
 
 
+def _github_oidc_token(url: str, bearer: str) -> str:
+    """A new token of this GitHub job for Azure (id-token: write); it lives a few minutes."""
+    request = urllib.request.Request(
+        f"{url}&audience={urllib.parse.quote(AZURE_OIDC_AUDIENCE, safe='')}",
+        headers={"Authorization": f"Bearer {bearer}"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return str(json.loads(answer.read()).get("value") or "")
+
+
+def renew_github_azure_login() -> str | None:
+    """In a GitHub job, sign the Azure CLI in again: "" when that worked, else why it did not;
+    None outside such a job.
+
+    The job signs in before the build. What it gets then ends after an hour, and the GitHub
+    token behind it after minutes, so a build of about an hour could no longer sign. Anywhere
+    else (a person's own az login) this does nothing. When it fails the old sign-in stays, and
+    signtool says whether that one is still good."""
+    url, bearer = _env("ACTIONS_ID_TOKEN_REQUEST_URL"), _env("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    client, tenant = _env("AZURE_CLIENT_ID"), _env("AZURE_TENANT_ID")
+    az = shutil.which("az")
+    if _env("DUCKY_AZURE_AUTH").lower() != "cli" or not (url and bearer and client and tenant and az):
+        return None
+    why = ""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(5)
+        try:
+            token = _github_oidc_token(url, bearer)
+        except (OSError, ValueError) as exc:
+            why = f"GitHub gave no token ({type(exc).__name__})"
+            continue
+        if not token:
+            why = "GitHub gave an empty token"
+            continue
+        # The token goes in through stdin (@-), never on a command line, and is never printed.
+        try:
+            proc = subprocess.run(
+                [az, "login", "--service-principal", "--username", client, "--tenant", tenant,
+                 "--federated-token=@-", "--allow-no-subscriptions", "--output", "none"],
+                input=token, capture_output=True, text=True, timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            why = f"az login did not run ({type(exc).__name__})"
+            continue
+        if proc.returncode == 0:
+            print("  Azure sign-in renewed")
+            return ""
+        # Azure's own code (AADSTS...) says it best; az's first line can be "unexpected error".
+        said = [ln.strip() for ln in (proc.stderr or "").replace(token, "***").splitlines() if ln.strip()]
+        line = next((ln for ln in said if "AADSTS" in ln), None) or next(
+            (ln for ln in reversed(said) if ln.startswith("ERROR")), "no reason given")
+        why = f"az login: {line[:240]}"
+    print(f"  note: the Azure sign-in was not renewed: {why}")
+    return why
+
+
 def _redacted(cmd: list[str]) -> str:
     out: list[str] = []
     hide = False
@@ -418,6 +479,8 @@ def sign_batch(paths: list[Path], *, signtool: Path) -> None:
             *extra_args(),
             *(str(p) for p in paths),
         ]
+        if mode == "azure":
+            renew_github_azure_login()
         # Never print the password: the /p value is redacted in the log.
         print(f"  signtool: {_redacted(cmd)}")
         subprocess.run(cmd, check=True)
@@ -795,6 +858,10 @@ def _check_azure(r: _Report, signtool: Path | None) -> None:
         if not az:
             r.miss("Azure CLI is not installed (it signs you in): winget install -e --id Microsoft.AzureCLI, then az login")
         else:
+            # Before the long build, not after it: signing comes up to an hour later and needs this.
+            why = renew_github_azure_login()
+            if why:
+                r.miss(f"this GitHub job cannot renew its Azure sign-in, which signing after a long build needs: {why}")
             who = _check_az_token(r, az)
             if who:
                 role_checked = _check_az_account(r, az, who)
