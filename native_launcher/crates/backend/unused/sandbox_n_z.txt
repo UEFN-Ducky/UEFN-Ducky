@@ -136,3 +136,4 @@ sandbox/volumes.rs::adopt | old: the Volumes page adopts through adopt_listed, w
 sandbox/volumes.rs::in_memory | test: an index with no file, for tests
 sandbox/volumes.rs::prunable | old: automatic pruning goes through clear (mod.rs prune_now_and_then), which keeps every named volume
 sandbox/volumes.rs::record_bind | later: lists bind-mounted sandbox folders a clear deletes; nothing records them, so a clear's deleted_bind_mounts is always empty
+sandbox/watchdog.rs::sentence | test: only tests (its own and resource_control.rs's); a stop says Ended::sentence_with, which also names what else used the memory
