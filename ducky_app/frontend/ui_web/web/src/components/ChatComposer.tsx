@@ -32,6 +32,7 @@ import type {
   SessionFile,
 } from "../types/panel";
 import { getApi } from "../hooks/usePanelApi";
+import { emitAppHook } from "../sfx/appHooks";
 import {
   enqueuePrompt,
   getPromptQueue,
@@ -280,6 +281,7 @@ export function composerSend(
   // An open ducky_ask_user in this chat: the message is its answer, never also a steer.
   if (!overrideText && answerAskUserWithMessage(ctx.chatId, text)) {
     ctx.setInputText("");
+    emitAppHook("message.sent", { chatId: ctx.chatId });
     return;
   }
 
@@ -319,6 +321,8 @@ export function composerSend(
     });
     if (!item) return;
     enqueuePrompt(ctx.chatId, item);
+    // Here, not when the queue drains: the person hears their own press once.
+    emitAppHook("message.sent", { chatId: ctx.chatId });
     // Text sent mid-turn goes into that turn at its next tool call (it stays queued
     // until then, and runs as the next turn if this one ends first). A turn another AI
     // runs never takes it: it waits, marked, and runs on the AI picked here.
@@ -334,6 +338,7 @@ export function composerSend(
   if (!keepDraft) ctx.setInputText("");
   if (!overrideText) ctx.clearAttachments();
   ctx.dispatchSend(text, apiAttachments, ctx.agentMode, ctx.selectedModel, ctx.codingAgent);
+  emitAppHook("message.sent", { chatId: ctx.chatId });
 }
 
 export interface ChatComposerProps {

@@ -12,6 +12,7 @@ import {
   usePluginContributions,
 } from "../hooks/usePluginContributions";
 import { usePluginUiPrefs } from "../hooks/usePluginUiPrefs";
+import { emitAppHook } from "../sfx/appHooks";
 import {
   openTranslatedChat,
   requestChatTranslateWalk,
@@ -1289,6 +1290,7 @@ export function SidebarFolderTree({
       setSelection((prev) =>
         mods.shift ? rangeSelection(prev, id, visibleOrder()) : toggleSelection(prev, id),
       );
+      emitAppHook("items.selected");
     },
     [visibleOrder],
   );
@@ -1307,6 +1309,7 @@ export function SidebarFolderTree({
       setSelection((prev) =>
         mods.shift ? rangeSelection(prev, id, visibleOrder()) : toggleSelection(prev, id),
       );
+      emitAppHook("items.selected");
     },
     [visibleOrder],
   );

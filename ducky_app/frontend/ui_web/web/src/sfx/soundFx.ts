@@ -9,7 +9,7 @@ import { boundedGet, boundedSet } from "../utils/boundedMap";
 import { assetUrl } from "../remote/assetBase";
 import { mediaToken } from "../remote/remoteSocket";
 import { applyOutputDevice, effectivePlaybackVolume, isAudioMuted } from "../voice/audioSettings";
-import { isBuiltinSoundName, playBuiltinSound, type BuiltinSoundName } from "./builtinSounds";
+import { BUILTIN_SOUND_URLS, isBuiltinSoundName, type BuiltinSoundName } from "./builtinSounds";
 
 export type SoundRef = string;
 
@@ -26,7 +26,10 @@ export const DEFAULT_SOUNDS: SoundsSettings = {
   mapping: {
     "tab.changed": "builtin:click",
     "settings.opened": "builtin:pop",
-    "agent.selected": "builtin:click",
+    "agent.selected": "builtin:select",
+    "file.selected": "builtin:select",
+    "items.selected": "builtin:multi-select",
+    "message.sent": "builtin:swoosh",
     "agent.done": "builtin:ding",
     "agent.error": "builtin:error-buzz",
     "verse.errors": "builtin:error-buzz",
@@ -102,6 +105,7 @@ export function soundUrlForRef(
   pluginFileByKey?: Record<string, string>,
 ): string | null {
   const parsed = parseSoundRef(ref);
+  if (parsed.kind === "builtin") return BUILTIN_SOUND_URLS[parsed.name];
   if (parsed.kind === "plugin") {
     const key = `${parsed.pluginId}:${parsed.soundId}`;
     const file = pluginFileByKey?.[key];
@@ -147,10 +151,6 @@ export function playSoundRef(
       ? Math.max(0, Math.min(1, volume))
       : effectivePlaybackVolume(volume, isAudioMuted());
   if (vol <= 0 && !opts?.ignoreMasterMute) return;
-  if (parsed.kind === "builtin") {
-    playBuiltinSound(parsed.name, vol);
-    return;
-  }
   const url = soundUrlForRef(ref, pluginFileByKey);
   if (url) playUrl(url, vol);
 }

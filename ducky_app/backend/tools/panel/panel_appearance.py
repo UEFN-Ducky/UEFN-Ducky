@@ -28,7 +28,10 @@ CORE_VARIABLES = (
     "radius-sm", "font-ui", "font-mono", "font-ui-size", "font-mono-size", "blur-md",
 )
 # Same as DEFAULT_SOUNDS in web/src/sfx/soundFx.ts.
-APP_SOUND_HOOKS = ("tab.changed", "settings.opened", "agent.selected", "agent.done", "agent.error", "verse.errors")
+APP_SOUND_HOOKS = (
+    "tab.changed", "settings.opened", "agent.selected", "file.selected", "items.selected", "message.sent",
+    "agent.done", "agent.error", "verse.errors",
+)
 PLUGIN_PROFILE_PREFIX = "__plugin__:"
 _ACTIVATE_WAIT_S = 6.0
 

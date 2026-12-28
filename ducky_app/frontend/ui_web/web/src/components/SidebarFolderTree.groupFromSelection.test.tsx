@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { subscribeAppHooks } from "../sfx/appHooks";
 import type { FolderItem } from "../types/panel";
 import { SidebarFolderTree } from "./SidebarFolderTree";
 
@@ -75,6 +76,18 @@ describe("Create group from the selection", () => {
     expect(inGroup).toEqual(["a", "b", "c"]);
     expect(patch.chats.find((c) => c.id === "d")?.folder_id).toBe("");
     expect(editingSeen).toEqual({ kind: "folder", id: "f-new", value: "Group" });
+  });
+
+  it("adding duckies to the selection fires items.selected, a plain press does not", () => {
+    const heard: string[] = [];
+    const stop = subscribeAppHooks((hook) => heard.push(hook.id));
+    render(<Harness />);
+    fireEvent.click(screen.getByText("Alpha"));
+    expect(heard).toEqual([]);
+    fireEvent.click(screen.getByText("Bravo"), { ctrlKey: true });
+    fireEvent.click(screen.getByText("Delta"), { shiftKey: true });
+    expect(heard).toEqual(["items.selected", "items.selected"]);
+    stop();
   });
 
   it("touch: long-press starts selection mode, then taps toggle rows instead of opening them", async () => {
