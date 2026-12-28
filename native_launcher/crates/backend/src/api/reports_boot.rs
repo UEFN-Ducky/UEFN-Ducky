@@ -875,6 +875,16 @@ fn commit_gb() -> Option<(f64, f64)> {
     None
 }
 
+/// What the system may still promise to programs, and its limit, in GB. None where it keeps no
+/// limit: on a Mac, and on Linux unless it is told to (`vm.overcommit_memory` 2), where
+/// `Committed_AS` passes `CommitLimit` on a healthy PC.
+pub fn promise_left_gb() -> Option<(f64, f64)> {
+    if cfg!(target_os = "linux") && fs::read_to_string("/proc/sys/vm/overcommit_memory").ok()?.trim() != "2" {
+        return None;
+    }
+    commit_gb().map(|(commit, limit)| ((limit - commit).max(0.0), limit))
+}
+
 /// `Committed_AS` and `CommitLimit` of a `/proc/meminfo` text, in GB.
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 fn meminfo_commit(text: &str) -> Option<(f64, f64)> {
@@ -1246,6 +1256,10 @@ mod tests {
         if cfg!(any(windows, target_os = "linux")) {
             let sample = memory_sample(None);
             assert!(sample.contains_key("commit_gb") && sample.contains_key("commit_limit_gb"), "{sample:?}");
+        }
+        match promise_left_gb() {
+            Some((left, limit)) => assert!(left >= 0.0 && left <= limit && limit > 0.0, "{left} of {limit}"),
+            None => assert!(!cfg!(windows), "Windows always has a limit"),
         }
     }
 

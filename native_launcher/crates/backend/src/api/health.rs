@@ -903,7 +903,8 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     });
     let small = probe(FILES_LIMIT, move || Some(small_files(&files)));
     let gpu = probe(LOOK_LIMIT, crate::app_services::low_memory::gpu_read);
-    let (look, small, mut storage, gpu) = tokio::join!(look, small, folders(base), gpu);
+    let promise = probe(LOOK_LIMIT, crate::api::reports::boot::promise_left_gb);
+    let (look, small, mut storage, gpu, promise) = tokio::join!(look, small, folders(base), gpu, promise);
     // A look that hung: the same parts, of an empty table.
     let (mut parts, programs) = look.unwrap_or_else(|| (process_parts(&Table::new(), &HashMap::new(), (0, 0), HashMap::new(), idle, &|_| Asked::default(), &HashMap::new()), Vec::new()));
     let programs_mb = round_to(programs.iter().map(|row| row["memory_mb"].as_f64().unwrap_or(0.0)).sum(), 1);
@@ -918,6 +919,11 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let ended = probe(LOOK_LIMIT, move || proc::ended_held(running_now)).await;
     if let Some(pc) = parts.get_mut("pc").and_then(Value::as_object_mut) {
         pc.insert("ended_held".into(), ended.into());
+        // What the system may still promise to programs, where it keeps a limit.
+        if let Some((left, limit)) = promise {
+            pc.insert("promise_left_gb".into(), round_to(left, 1).into());
+            pc.insert("promise_limit_gb".into(), round_to(limit, 1).into());
+        }
     }
     let mut take = |key: &str| parts.remove(key).unwrap_or_default();
     let mut out = json!({

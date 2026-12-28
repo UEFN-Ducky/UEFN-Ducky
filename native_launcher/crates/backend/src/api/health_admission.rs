@@ -2,7 +2,8 @@
 //! once; low memory only warns.
 //!
 //! A sub-lead's or member's agent-started turn holds a slot until it ends (`release`): the
-//! seat queue counts running member turns from it. When free RAM is under the warning line
+//! seat queue counts running member turns from it. When free RAM, or what the system may still
+//! promise to programs (`low_memory::Left`), is under the warning line
 //! (`agent_min_free_ram_gb`, default 15% of the PC's RAM kept between 1.5 and 6 GB; env
 //! `UEFN_DUCKY_AGENT_MIN_FREE_RAM_GB` wins), one warning naming the biggest memory users
 //! goes out; the next only after memory recovered above the line and dropped again. Every
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::Api;
-use crate::app_services::low_memory;
+use crate::app_services::low_memory::{self, Left};
 use crate::proc;
 
 pub const START_FREE_GB: f64 = 6.0;
@@ -37,9 +38,9 @@ static ROLES: LazyLock<Mutex<HashMap<String, (Instant, &'static str)>>> = LazyLo
 static FLOOR: Mutex<Option<(Instant, f64)>> = Mutex::new(None);
 /// A warning went out and memory has not recovered since.
 static WARNED: AtomicBool = AtomicBool::new(false);
-/// Tests' stand-in memory readings `(free, total)` GB, by chat: never the real PC's.
+/// Tests' stand-in memory readings, by chat: never the real PC's.
 #[cfg(test)]
-static PRETEND_RAM: LazyLock<Mutex<HashMap<String, (f64, f64)>>> = LazyLock::new(Mutex::default);
+static PRETEND_LEFT: LazyLock<Mutex<HashMap<String, Left>>> = LazyLock::new(Mutex::default);
 
 fn running() -> std::sync::MutexGuard<'static, HashSet<String>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
@@ -61,23 +62,28 @@ fn total_memory_gb() -> f64 {
     low_memory::ram_gb().map_or(0.0, |(_, total)| total)
 }
 
-/// `(free, total, stand_in)` GB for a turn of `conv`: a test's stand-in, else the PC's. A
-/// stand-in leaves the one-per-spell warning alone: its own test steps through it.
+/// `(what is left, stand_in)` for a turn of `conv`: a test's stand-in, else the PC's (endless
+/// when it can't be read). A stand-in leaves the one-per-spell warning alone: its own test
+/// steps through it.
 #[cfg_attr(not(test), allow(unused_variables))]
-fn ram(conv: &str) -> (f64, f64, bool) {
+fn left(conv: &str) -> (Left, bool) {
     #[cfg(test)]
-    if let Some((free, total)) = PRETEND_RAM.lock().unwrap_or_else(|e| e.into_inner()).get(conv).copied() {
-        return (free, total, true);
+    if let Some(left) = PRETEND_LEFT.lock().unwrap_or_else(|e| e.into_inner()).get(conv).copied() {
+        return (left, true);
     }
-    let (free, total) = low_memory::ram_gb().unwrap_or((f64::INFINITY, 0.0));
-    (free, total, false)
+    (low_memory::left().unwrap_or(Left { ram: f64::INFINITY, total: None, promise: None }), false)
 }
 
 /// Tests: `conv` has this team role and its turns see this much memory.
 #[cfg(test)]
 pub(crate) fn pretend(conv: &str, role: &'static str, free_gb: f64, total_gb: f64) {
+    pretend_left(conv, role, Left { ram: free_gb, total: Some(total_gb), promise: None });
+}
+
+#[cfg(test)]
+fn pretend_left(conv: &str, role: &'static str, left: Left) {
     ROLES.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string(), (Instant::now(), role));
-    PRETEND_RAM.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string(), (free_gb, total_gb));
+    PRETEND_LEFT.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string(), left);
 }
 
 /// 15% of the PC's RAM, at least 1.5 GB and at most 6 GB (8 GB → 1.5, 16 → 2.4, 32 → 4.8).
@@ -136,16 +142,16 @@ pub async fn start_note(api: &Api, conv_id: &str, source: &str) -> (Option<Strin
     let floor = min_free_gb(api).await;
     let conv = conv_id.to_string();
     tokio::task::spawn_blocking(move || {
-        let (free, total, stand_in) = ram(&conv);
-        if free >= floor {
+        let (left, stand_in) = left(&conv);
+        if left.free() >= floor {
             if !stand_in {
                 WARNED.store(false, Ordering::SeqCst);
             }
             return (None, None);
         }
         let top = biggest(5);
-        let task = task_words(&describe(free, total, &top));
-        let event = if stand_in { None } else { warning(&conv, free, floor, total, move || top) };
+        let task = task_words(&describe(&left, &top));
+        let event = if stand_in { None } else { warning(&conv, &left, floor, move || top) };
         (Some(task), event)
     })
     .await
@@ -188,14 +194,14 @@ pub fn biggest(n: usize) -> Vec<Value> {
 
 /// `low_memory.describe` without the freed and falling parts: "Low RAM: 0.6 GB of 16 GB
 /// free. Biggest users: chrome 6.2 GB, …."
-pub fn describe(free: f64, total: f64, rows: &[Value]) -> String {
+pub fn describe(left: &Left, rows: &[Value]) -> String {
     let rows: Vec<(String, f64)> = rows.iter().map(|row| (row["name"].as_str().unwrap_or_default().to_string(), row["gb"].as_f64().unwrap_or_default())).collect();
-    low_memory::describe(free, Some(total).filter(|total| *total > 0.0), false, &rows)
+    low_memory::describe(left, false, &rows)
 }
 
 /// `_warn_if_low`: the one warning of a low-memory spell, None outside one or once sent.
-fn warning(conv_id: &str, free: f64, floor: f64, total: f64, top: impl FnOnce() -> Vec<Value>) -> Option<Value> {
-    if free >= floor {
+fn warning(conv_id: &str, left: &Left, floor: f64, top: impl FnOnce() -> Vec<Value>) -> Option<Value> {
+    if left.free() >= floor {
         WARNED.store(false, Ordering::SeqCst);
         return None;
     }
@@ -203,8 +209,8 @@ fn warning(conv_id: &str, free: f64, floor: f64, total: f64, top: impl FnOnce() 
         return None;
     }
     let top = top();
-    let text = format!("{} Agent turns still start (warning line {floor} GB).", describe(free, total, &top));
-    Some(json!({"type": "low_memory_warning", "conv_id": conv_id, "text": text, "free_gb": round(free, 2), "top": top}))
+    let text = format!("{} Agent turns still start (warning line {floor} GB).", describe(left, &top));
+    Some(json!({"type": "low_memory_warning", "conv_id": conv_id, "text": text, "free_gb": round(left.free(), 2), "top": top}))
 }
 
 #[cfg(test)]
@@ -217,12 +223,13 @@ mod tests {
         assert_eq!(default_min_free_gb(16.0), 2.4);
         assert_eq!(default_min_free_gb(64.0), 6.0);
         let rows = || vec![json!({"name": "chrome", "gb": 6.2}), json!({"name": low_memory::DUCKY_LABEL, "gb": 1.9})];
-        assert!(warning("c", 3.0, 2.4, 16.0, rows).is_none());
-        let first = warning("c", 0.6, 2.4, 16.0, rows).unwrap();
+        let ram = |free: f64| Left { ram: free, total: Some(16.0), promise: None };
+        assert!(warning("c", &ram(3.0), 2.4, rows).is_none());
+        let first = warning("c", &ram(0.6), 2.4, rows).unwrap();
         assert_eq!(first["text"], "Low RAM: 0.6 GB of 16 GB free. Biggest users: chrome 6.2 GB, UEFN Ducky + agents 1.9 GB. Agent turns still start (warning line 2.4 GB).");
-        assert!(warning("c", 0.5, 2.4, 16.0, rows).is_none());
-        assert!(warning("c", 5.0, 2.4, 16.0, rows).is_none());
-        assert!(warning("c", 0.5, 6.0, 0.0, Vec::new).unwrap()["text"] == "Low RAM: 0.5 GB free. Agent turns still start (warning line 6 GB).");
+        assert!(warning("c", &ram(0.5), 2.4, rows).is_none());
+        assert!(warning("c", &ram(5.0), 2.4, rows).is_none());
+        assert!(warning("c", &Left { total: None, ..ram(0.5) }, 6.0, Vec::new).unwrap()["text"] == "Low RAM: 0.5 GB free. Agent turns still start (warning line 6 GB).");
         release("x");
         assert!(!holds("x"));
     }
@@ -246,6 +253,22 @@ mod tests {
         assert!(start_note(&api, &conv, "agent").await.0.is_some());
         release(&conv);
         assert!(!held().contains(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_member_turn_hears_of_promises_running_out_while_ram_looks_free() {
+        let (api, dir) = test_api("promised");
+        let conv = format!("member-promised-{}", crate::api::uuid4());
+        let left = |promise: f64| Left { ram: 26.6, total: Some(63.7), promise: Some((promise, 84.3)) };
+        // Under the default line for 64 GB (6 GB) and any smaller one a setting could give.
+        pretend_left(&conv, "member", left(0.4));
+        let task = start_note(&api, &conv, "agent").await.0.expect("the words");
+        assert!(task.starts_with("[Ducky] Programs have reserved almost all of this PC's memory: 0.4 GB of 84 GB left."), "{task}");
+        assert!(task.ends_with("unless your task needs them."));
+        pretend_left(&conv, "member", left(20.0));
+        assert!(start_note(&api, &conv, "agent").await.0.is_none(), "room for more");
+        release(&conv);
         let _ = std::fs::remove_dir_all(dir);
     }
 
