@@ -939,9 +939,9 @@ impl Mcp {
     }
 
     /// Ok(answer) or Ok(Err(refusal)); a broken call (unknown tool, no answer) panics naming it.
-    /// A `sandbox_stack_up` answered `busy` is called again, as an agent is told ([`crate::busy`]).
+    /// A stack's up or down answered `busy` is called again, as an agent is told ([`crate::busy`]).
     fn call(&self, tool: &str, args: Value, limit: Duration) -> Result<Value, String> {
-        if tool == "sandbox_stack_up" {
+        if crate::busy::goes_on(tool) {
             return crate::busy::again_while_busy(|| self.call_once(tool, args.clone(), limit), |out| out.as_ref().err().is_some_and(|why| crate::busy::says_busy(why)));
         }
         self.call_once(tool, args, limit)

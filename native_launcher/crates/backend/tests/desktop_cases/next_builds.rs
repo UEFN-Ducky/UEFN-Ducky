@@ -394,13 +394,13 @@ impl Bench {
         bring_up_vm(start, VM_UP, Duration::from_secs(10)).unwrap_or_else(|why| panic!("{}: {why}", self.case));
     }
 
-    /// One agent tool call; a `sandbox_stack_up` answered `busy` is called again ([`crate::busy`]).
+    /// One agent tool call; a stack's up or down answered `busy` is called again ([`crate::busy`]).
     pub fn tool(&self, tool: &str, args: Value) -> R<Value> {
         let once = || {
             let msg = json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "tools/call", "params": {"name": tool, "arguments": args}});
             rpc(self.port(), &self.session, None, &msg, UP).and_then(|(answer, _)| tool_answer(tool, &answer))
         };
-        let out = if tool == "sandbox_stack_up" { crate::busy::again_while_busy(once, |out| out.as_ref().err().is_some_and(|why| crate::busy::says_busy(why))) } else { once() };
+        let out = if crate::busy::goes_on(tool) { crate::busy::again_while_busy(once, |out| out.as_ref().err().is_some_and(|why| crate::busy::says_busy(why))) } else { once() };
         self.log(tool, &out);
         out
     }

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,8 @@ const MAX_LINES: u32 = 5_000;
 const CONFIG_SECONDS: u64 = 60;
 const UP_SECONDS: u64 = 900;
 const QUICK_SECONDS: u64 = 120;
+/// How a compose run that was ended at its limit starts its reason.
+const TOO_LONG: &str = "docker-compose took longer than";
 /// In a VM box: the Linux compose binary arrives on stdin, then `config` runs on the box's view.
 const BOX_CONFIG: &str = r#"f=/tmp/ducky-compose; cat > "$f.part" && chmod 755 "$f.part" && mv "$f.part" "$f" && exec "$f" "$@""#;
 
@@ -223,7 +225,7 @@ fn run_blocking(command: &mut Command, input: Input, seconds: u64) -> Result<Str
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("docker-compose took longer than {seconds} s"));
+                return Err(format!("{TOO_LONG} {seconds} s"));
             }
         }
     };
@@ -617,6 +619,15 @@ fn key(chat: &str, name: &str) -> String {
 pub struct Stacks {
     root: PathBuf,
     ledger: Mutex<Ledger>,
+    /// The `down` runs at work now, by compose project ([`Stacks::down_once`]).
+    downs: Mutex<BTreeMap<String, Arc<Down>>>,
+}
+
+/// One `down` at work, and how it ended once it has.
+#[derive(Default)]
+struct Down {
+    ended: Mutex<Option<Result<(), String>>>,
+    said: Condvar,
 }
 
 #[allow(clippy::disallowed_methods)] // small files; callers use spawn_blocking
@@ -629,7 +640,30 @@ impl Stacks {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
             Err(error) => return Err(format!("stack ledger: {error}")),
         };
-        Ok(Self { root, ledger: Mutex::new(ledger) })
+        Ok(Self { root, ledger: Mutex::new(ledger), downs: Mutex::default() })
+    }
+
+    /// `work` takes `project` down. One asked while another is still at it (an agent's call beside
+    /// the tab's Remove, a clear of the chat) waits for that one's end and never starts a second.
+    fn down_once(&self, project: &str, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let (down, running) = {
+            let mut downs = self.downs.lock().unwrap_or_else(|error| error.into_inner());
+            let running = downs.get(project).cloned();
+            let joins = running.is_some();
+            (running.unwrap_or_else(|| Arc::clone(downs.entry(project.to_string()).or_default())), joins)
+        };
+        let stopped = || Err("taking it down stopped unexpectedly".to_string());
+        if running {
+            let ended = down.ended.lock().unwrap_or_else(|error| error.into_inner());
+            let ended = down.said.wait_while(ended, |ended| ended.is_none()).unwrap_or_else(|error| error.into_inner());
+            return ended.as_ref().map_or_else(stopped, Result::clone);
+        }
+        // A panic must not leave the others waiting for good.
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| stopped());
+        self.downs.lock().unwrap_or_else(|error| error.into_inner()).remove(project);
+        *down.ended.lock().unwrap_or_else(|error| error.into_inner()) = Some(out.clone());
+        down.said.notify_all();
+        out
     }
 
     fn lock(&self) -> MutexGuard<'_, Ledger> {
@@ -1396,7 +1430,7 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str, allows: &dyn Allo
         // stack that was already up keeps what still runs.
         if ctx.stacks.get(&me.chat, name).is_none() {
             let down: Vec<String> = ["-p", project, "down", "--remove-orphans"].map(str::to_string).to_vec();
-            let _ = ctx.runner.compose(&down, None, QUICK_SECONDS);
+            let _ = ctx.runner.compose(&down, None, UP_SECONDS);
         }
         return failed(&format!("docker-compose up failed: {why}"), "up_failed");
     }
@@ -1458,10 +1492,18 @@ fn ps(runner: &dyn Runner, project: &str) -> Result<Vec<Value>, String> {
     runner.compose(&args, None, QUICK_SECONDS).map(|text| parse_ps(&text))
 }
 
-/// `down` without `-v`: containers and the stack's network go, named data stays (S7.15).
-fn take_down(runner: &dyn Runner, stack: &Stack) -> Result<(), String> {
-    let args: Vec<String> = ["-p", stack.project.as_str(), "down", "--remove-orphans"].map(str::to_string).to_vec();
-    runner.compose(&args, None, QUICK_SECONDS).map(|_| ())
+/// `down` without `-v`: containers and the stack's network go, named data stays (S7.15). It has
+/// the time an `up` has: on a slow PC stopping a database takes minutes. Ended at that limit, the
+/// stack stays in the ledger, so the next one finishes what is left.
+fn take_down(stacks: &Stacks, runner: &dyn Runner, stack: &Stack) -> Result<(), String> {
+    stacks.down_once(&stack.project, || {
+        let args: Vec<String> = ["-p", stack.project.as_str(), "down", "--remove-orphans"].map(str::to_string).to_vec();
+        match runner.compose(&args, None, UP_SECONDS) {
+            Ok(_) => Ok(()),
+            Err(why) if why.starts_with(TOO_LONG) => Err(format!("{why}, so it was ended part way. Take the stack down again: that finishes the rest")),
+            Err(why) => Err(why),
+        }
+    })
 }
 
 /// `sandbox_stack_down(name)`.
@@ -1469,7 +1511,7 @@ pub fn stack_down(ctx: &Ctx, name: &str) -> Value {
     let Some(stack) = ctx.stacks.get(&ctx.me.chat, name.trim()) else {
         return failed(&format!("No stack '{}' in this chat.", name.trim()), "not_found");
     };
-    if let Err(why) = take_down(ctx.runner, &stack) {
+    if let Err(why) = take_down(ctx.stacks, ctx.runner, &stack) {
         return failed(&format!("docker-compose down failed: {why}"), "down_failed");
     }
     let _ = ctx.volumes.down(&ctx.me.chat, &stack.name, ctx.now_s());
@@ -1544,7 +1586,7 @@ pub fn clear(chat: &str, stacks: &Stacks, volumes: &Volumes, runner: &dyn Runner
     let mut removed = Vec::new();
     let mut failures = Vec::new();
     for stack in stacks.mine(chat).into_iter().filter(|stack| stack.chat == chat && stack.project == project_name(chat, &stack.name)) {
-        match take_down(runner, &stack) {
+        match take_down(stacks, runner, &stack) {
             Ok(()) => {
                 let _ = stacks.forget(chat, &stack.name);
                 removed.push(format!("stack {} ({} containers)", stack.name, stack.services.len()));
@@ -2834,6 +2876,84 @@ mod tests {
         assert_eq!(downs.len(), 1);
         assert!(!downs[0].iter().any(|a| a == "someone-elses-project" || a == "-v"));
         assert_eq!(w.volumes.access(CHAT, "shop", "data").unwrap().state, volumes::State::Retained);
+    }
+
+    /// Compose runs that end when the test says so, each with its time limit.
+    struct Held {
+        asked: Mutex<Vec<(String, u64)>>,
+        answers: Mutex<std::sync::mpsc::Receiver<Result<String, String>>>,
+    }
+
+    impl Runner for Held {
+        fn resolve(&self, _file: &Path, _project: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+        fn compose(&self, args: &[String], _stdin: Option<&[u8]>, seconds: u64) -> Result<String, String> {
+            self.asked.lock().unwrap().push((args[2].clone(), seconds));
+            self.answers.lock().unwrap().recv().unwrap_or_else(|_| Err("the test ended".into()))
+        }
+        fn volume_create(&self, _name: &str, _chat: &str, _stack: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A chat with its stack `shop` up, and compose held by the test.
+    fn held_shop(tag: &str) -> (World, Held, std::sync::mpsc::Sender<Result<String, String>>) {
+        let w = world(tag);
+        w.stacks.record_up(Stack { chat: CHAT.into(), name: "shop".into(), project: project_name(CHAT, "shop"), digest: String::new(), file: String::new(), services: vec!["db".into()] }).unwrap();
+        let (answer, answers) = std::sync::mpsc::channel();
+        (w, Held { asked: Mutex::default(), answers: Mutex::new(answers) }, answer)
+    }
+
+    #[test]
+    fn a_slow_down_has_an_ups_time_and_the_ones_asked_beside_it_join_it() {
+        let (w, held, answer) = held_shop("down-slow");
+        let idle = FakeRunner::default();
+        let project = project_name(CHAT, "shop");
+        // Who holds the running `down`: the map, the one at work and each that waits.
+        let holders = || w.stacks.downs.lock().unwrap().get(&project).map_or(0, Arc::strong_count);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < end, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        std::thread::scope(|s| {
+            let answer = answer; // dropped if a check here fails: the threads end
+            let tool = s.spawn(|| stack_down(&Ctx { runner: &held, ..ctx(&w, &idle, CapsLevel::Total) }, "shop"));
+            until("the down never ran", &|| held.asked.lock().unwrap().len() == 1);
+            let tab = s.spawn(|| stack_action(&Ctx { runner: &held, ..ctx(&w, &idle, CapsLevel::Total) }, &project, "remove", ""));
+            let cleared = s.spawn(|| clear(CHAT, &w.stacks, &w.volumes, &held, 5));
+            until("the tab's Remove and the clear did not join", &|| holders() == 4);
+            assert!(w.stacks.get(CHAT, "shop").is_some(), "in the records until it is down");
+            answer.send(Ok(String::new())).unwrap();
+            let (tool, tab, cleared) = (tool.join().unwrap(), tab.join().unwrap(), cleared.join().unwrap());
+            assert_eq!((&tool["ok"], &tab["ok"]), (&json!(true), &json!(true)), "{tool} {tab}");
+            assert_eq!(cleared["taken_down"], json!(["shop"]), "{cleared}");
+        });
+        assert_eq!(*held.asked.lock().unwrap(), [("down".to_string(), UP_SECONDS)], "one down, with the time an up has");
+        assert!(w.stacks.get(CHAT, "shop").is_none() && holders() == 0);
+    }
+
+    #[test]
+    fn a_failed_down_keeps_its_reason_and_one_ended_at_its_limit_is_finished_by_the_next() {
+        let (w, held, answer) = held_shop("down-fails");
+        let idle = FakeRunner::default();
+        let down = || stack_down(&Ctx { runner: &held, ..ctx(&w, &idle, CapsLevel::Total) }, "shop");
+        answer.send(Err("network shop_default has active endpoints".into())).unwrap();
+        let out = down();
+        assert_eq!((&out["code"], &out["error"]), (&json!("down_failed"), &json!("docker-compose down failed: network shop_default has active endpoints")));
+        answer.send(Err(format!("{TOO_LONG} {UP_SECONDS} s"))).unwrap();
+        let out = down();
+        let why = out["error"].as_str().unwrap();
+        assert_eq!(out["code"], "down_failed");
+        assert!(why.contains("took longer than 900 s") && why.contains("Take the stack down again"), "{why}");
+        assert!(w.stacks.get(CHAT, "shop").is_some(), "still in the records, so the next one finds it");
+        answer.send(Ok(String::new())).unwrap();
+        assert_eq!(down()["ok"], true);
+        assert!(w.stacks.get(CHAT, "shop").is_none());
+        assert_eq!(held.asked.lock().unwrap().len(), 3);
     }
 
     #[test]
