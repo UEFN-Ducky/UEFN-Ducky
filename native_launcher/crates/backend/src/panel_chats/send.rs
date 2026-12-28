@@ -830,6 +830,7 @@ pub(super) async fn steer_message(_api: Arc<Api>, args: Map<String, Value>) -> R
         (ok, steer.was_delivered(&cid, &sid))
     };
     if ok {
+        RUNS.free_cards(&cid); // the person is there: a workflow step's card waits for them now
         past_the_helpers(&cid).await;
     }
     let mut out = json!({"ok": ok, "delivered": delivered});

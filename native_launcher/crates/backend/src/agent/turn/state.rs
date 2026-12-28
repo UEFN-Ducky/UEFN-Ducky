@@ -34,6 +34,8 @@ struct Session {
     tools: HashMap<String, (String, f64)>,
     /// The AI its turn runs on, `{coding_agent, model, provider}` ([`Runs::set_ai`]); null until a turn names it.
     ai: Value,
+    /// When a card it shows ends unanswered: a workflow's step started it ([`Runs::limit_cards`]).
+    cards_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -104,7 +106,7 @@ impl Runs {
             if state.sessions.contains_key(conv_id) {
                 return Err(NotStarted::Busy);
             }
-            let session = Session { run_id: run_id.into(), stop, last_output: 0.0, tools: HashMap::new(), ai: Value::Null };
+            let session = Session { run_id: run_id.into(), stop, last_output: 0.0, tools: HashMap::new(), ai: Value::Null, cards_until: None };
             state.sessions.insert(conv_id.into(), session);
             state.live.insert(run_id.into());
             // This run takes what waits after its own turn.
@@ -223,6 +225,25 @@ impl Runs {
         Some(event)
     }
 
+    /// A workflow's step started this run and waits only so long: an approval card it shows
+    /// (`tools::panel::ask::on_card`) ends at `until`. Gone with the run, or once the person
+    /// writes into the chat: they are there, and it is their turn as much as the step's.
+    pub fn limit_cards(&self, conv_id: &str, until: Instant) {
+        if let Some(session) = self.lock().sessions.get_mut(conv_id) {
+            session.cards_until = Some(until);
+        }
+    }
+
+    pub fn free_cards(&self, conv_id: &str) {
+        if let Some(session) = self.lock().sessions.get_mut(conv_id) {
+            session.cards_until = None;
+        }
+    }
+
+    pub fn cards_until(&self, conv_id: &str) -> Option<Instant> {
+        self.lock().sessions.get(conv_id)?.cards_until
+    }
+
     /// Stop the chat's turn. A person's Stop also drops what waited for it.
     pub fn cancel(&self, conv_id: &str, by_user: bool) -> bool {
         let mut state = self.lock();
@@ -251,6 +272,7 @@ impl Runs {
     /// `resume_by_user`: a person's send (or an assignment the person or lead made) lifts the Stop.
     pub fn resume_by_person(&self, conv_id: &str) {
         self.lock().stopped.remove(conv_id);
+        self.free_cards(conv_id);
     }
 
     /// True once the chat has no run, within `timeout`.
@@ -398,6 +420,30 @@ mod tests {
         // Not the person's Stop: that one drops what waited.
         assert!(runs.live_run_ids().is_empty() && !runs.cancel("c", false));
         assert_eq!(runs.take_agent_messages("c").as_deref(), Some("a\n\nb"));
+    }
+
+    #[tokio::test]
+    async fn a_steps_card_limit_ends_with_its_run_or_when_the_person_writes() {
+        let runs = Arc::new(Runs::default());
+        let until = Instant::now() + Duration::from_secs(60);
+        runs.limit_cards("c", until);
+        assert_eq!(runs.cards_until("c"), None, "an idle chat has none");
+        for lifted in [false, true] {
+            runs.start("c", "r", |cancel| async move { cancel.wait().await }).unwrap();
+            assert_eq!(runs.cards_until("c"), None, "a run nobody limited, also after one that was");
+            runs.limit_cards("c", until);
+            assert_eq!(runs.cards_until("c"), Some(until));
+            // What an agent or a finished command sends meanwhile is still the step's work.
+            runs.queue_pending("c", "[Background] done");
+            assert_eq!(runs.cards_until("c"), Some(until));
+            if lifted {
+                runs.resume_by_person("c");
+                assert_eq!(runs.cards_until("c"), None);
+            }
+            runs.cancel("c", false);
+            assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
+            assert_eq!(runs.cards_until("c"), None);
+        }
     }
 
     #[tokio::test]

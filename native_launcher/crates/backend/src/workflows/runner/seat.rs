@@ -5,11 +5,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::{artifacts, Fields};
 use crate::agent::plans::team::chat;
+use crate::agent::turn::agents;
+use crate::agent::turn::run::{BoxFuture, Cancel};
 use crate::agent::turn::state::RUNS;
 use crate::agent_host::run_folders;
 use crate::api::Api;
@@ -158,6 +161,23 @@ fn gather(data_dir: &Path, conv_id: &str, artifact_dir: &str) -> Vec<Value> {
     if artifact_dir.is_empty() { left } else { artifacts::copy_files_into(&left, Path::new(artifact_dir)) }
 }
 
+/// How long an approval card of the step's ducky waits: a little less than the step does, so
+/// the ducky can still answer that nobody was there. Past it a yes would come too late: the
+/// step has failed, the next run finds the ducky busy, and a retry would send the mail twice.
+fn card_time(timeout: f64) -> Duration {
+    Duration::from_secs_f64((timeout - 15.0).max(timeout / 2.0).max(0.0))
+}
+
+/// The ducky's turn for a step of `timeout` seconds, its cards limited to [`card_time`].
+fn step_turn(conv_id: &str, mode: &str, pictures: Vec<Value>, timeout: f64) -> impl FnOnce(String, Cancel) -> BoxFuture<'static, ()> {
+    let (conv, turn) = (conv_id.to_string(), agents::chat_turn_with(conv_id, mode, pictures));
+    move |text, cancel| {
+        // The run is this step's own from here: a busy chat never gets this far.
+        RUNS.limit_cards(&conv, Instant::now() + card_time(timeout));
+        turn(text, cancel)
+    }
+}
+
 /// `_run_message_and_wait`: the seat's turn and its reply, `{status, conv_id, assistant_text}`,
 /// with `files` ([`gather`]) when it finished.
 /// ponytail: the step's model is the seat's; a chat that was there before keeps its own.
@@ -171,7 +191,8 @@ pub async fn run_and_wait(api: &Api, wait: &Value) -> Result<Value, String> {
     let (kv, data_dir, conv, asked) = (Kv::open().await, api.repos.data_dir().to_path_buf(), conv_id.clone(), wait.clone());
     // Held to the end of the turn, or until a Stop drops this call.
     let _lent = tokio::task::spawn_blocking(move || hand_over(&kv, &data_dir, &conv, &asked, timeout)).await.map_err(|e| e.to_string())??;
-    let mut out = crate::agent::teams::tools::run_and_wait(api, &conv_id, &pystr(&wait["text"]), &mode, &s(wait, "parent"), timeout, false, items(&wait["attachments"])).await;
+    let turn = step_turn(&conv_id, &mode, items(&wait["attachments"]), timeout);
+    let mut out = crate::agent::teams::tools::run_turn_and_wait(api, &conv_id, &pystr(&wait["text"]), &s(wait, "parent"), timeout, false, turn).await;
     if out["status"] == "done" {
         let (data_dir, conv, run) = (api.repos.data_dir().to_path_buf(), conv_id, s(wait, "artifact_dir"));
         out["files"] = json!(tokio::task::spawn_blocking(move || gather(&data_dir, &conv, &run)).await.map_err(|e| e.to_string())?);
@@ -244,6 +265,37 @@ mod tests {
         assert!(hand_over(&rows, &base, "seat", &json!({"started_by": null}), 30.0).unwrap().is_none());
         assert!(allows_everything(&rows, "seat"));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_steps_card_ends_a_little_before_the_step() {
+        for (step, card) in [(180.0, 165.0), (3600.0, 3585.0), (30.0, 15.0), (20.0, 10.0), (1.0, 0.5), (0.0, 0.0)] {
+            assert_eq!(card_time(step), Duration::from_secs_f64(card), "{step} s");
+        }
+    }
+
+    /// The limit is the step's own run's: a chat that is busy with someone else's keeps none.
+    #[tokio::test]
+    async fn a_steps_card_limit_is_on_the_run_it_starts() {
+        let conv = format!("step-turn-{}", crate::api::uuid4());
+        RUNS.start(&conv, "persons", |cancel| async move { cancel.wait().await }).unwrap();
+        assert_eq!(agents::start_message(&conv, "hi", "", step_turn(&conv, "agent", Vec::new(), 180.0)), "queued");
+        assert_eq!(RUNS.cards_until(&conv), None);
+        RUNS.cancel(&conv, true);
+        assert!(RUNS.wait_for_idle(&conv, Duration::from_secs(5)).await);
+
+        let mut limit = None;
+        let turn = step_turn(&conv, "agent", Vec::new(), 180.0);
+        RUNS.start(&conv, "steps", |cancel| {
+            let work = turn("hi".into(), cancel);
+            limit = RUNS.cards_until(&conv);
+            work
+        })
+        .unwrap();
+        let left = limit.expect("set before the turn begins").saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(150) && left <= Duration::from_secs(165), "{left:?}");
+        assert!(RUNS.wait_for_idle(&conv, Duration::from_secs(5)).await);
+        assert_eq!(RUNS.cards_until(&conv), None);
     }
 
     #[test]

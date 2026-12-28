@@ -5,7 +5,8 @@
 //! A question never times out. It ends with an answer, the person's Stop, or the chat moving
 //! past it; until then it is kept in ducky.db (`ui_rpc:questions`), so a reload, a cancelled
 //! call or a restart leaves it open. A card that can't be shown, a stop or a stale question
-//! is never an answer: an approval is then a deny.
+//! is never an answer: an approval is then a deny. One exception: an approval ([`on_card`])
+//! asked by a workflow step's agent ends, as a deny, with the time that step has.
 //!
 //! A group member's card carries its hub ids and author badge (`agent::teams::hubs`).
 //! The window's active chat (`get_active_conv_id`) is not a caller here: a call carries
@@ -16,10 +17,11 @@
 //! permissions and questions marked `person_only` stay the person's ([`person_only`]).
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use crate::agent::turn::state::RUNS;
 use crate::api::Api;
 use crate::panel_rest::ui_rpc;
 use crate::store::pyjson::{dumps, pystr, truthy};
@@ -34,6 +36,9 @@ const MAX_WARNING: usize = 500;
 /// One wait leg; the call asks again until the question ends.
 const LEG: Duration = Duration::from_secs(30);
 const NO_CARD: &str = "Could not show the approval card.";
+/// Why a workflow step's card ended without the person ([`ask_until`]).
+const NOBODY: &str = "nobody answered the card in the time this workflow step has. Don't call it again; say in your answer that it was not done.";
+const TIME_OVER: &str = "the time of the workflow step you work for is over, so the person was not asked. Don't call it again; say in your answer that it was not done.";
 /// The person's answer to this question (allow / deny) lets a lead answer its team's cards.
 pub const GRANT_ID: &str = "answer_for_team";
 /// The lead chat's field holding that answer.
@@ -168,6 +173,17 @@ async fn show_in_lead_chat(payload: &mut Map<String, Value>, conv: &str) {
 /// Show the cleaned questions in `conv` and wait for the person: their answer with the
 /// questions, or `{"ok": false, "stopped" | "stale" | "error"}`.
 pub async fn ask(api: &Api, cleaned: Vec<Value>, title: &str, conv: &str) -> Value {
+    ask_until(api, cleaned, title, conv, || None).await
+}
+
+/// [`ask`] with an end: once `until` has passed the card goes and the answer is an error. It is
+/// read again on every leg, so the end can be lifted while the card is open. With the time
+/// already over nobody is asked.
+async fn ask_until(api: &Api, cleaned: Vec<Value>, title: &str, conv: &str, until: impl Fn() -> Option<Instant>) -> Value {
+    let left = || until().map(|end| end.saturating_duration_since(Instant::now()));
+    if left().is_some_and(|left| left.is_zero()) {
+        return json!({"error": TIME_OVER});
+    }
     let mut payload = Map::new();
     payload.insert("questions".into(), Value::Array(cleaned.clone()));
     if !title.trim().is_empty() {
@@ -185,8 +201,12 @@ pub async fn ask(api: &Api, cleaned: Vec<Value>, title: &str, conv: &str) -> Val
     api.publish(vec![event]);
     wake_lead(&payload, &rid, &cleaned).await;
     let mut out = loop {
-        if let Some(out) = ui_rpc::wait(&rid, LEG).await {
+        if let Some(out) = ui_rpc::wait(&rid, left().map_or(LEG, |left| left.min(LEG))).await {
             break out;
+        }
+        // False: they answered in this very moment, and the next wait hands that over.
+        if left().is_some_and(|left| left.is_zero()) && ui_rpc::expire(api, &rid, NOBODY).await {
+            api.publish(vec![json!({"type": "ui_rpc_settled", "request_id": rid})]);
         }
     };
     let answered = match out.as_object_mut().filter(|o| !o.get("error").is_some_and(truthy)) {
@@ -446,14 +466,15 @@ pub async fn approve_program_tool(who: &Value, tool: &'static str, args: &Value)
 }
 
 /// `decide` with the card of `who`'s chat in hand, off the async workers: it blocks until the
-/// person answers. No window to show the card in: a no.
+/// person answers, or the workflow step the chat works for has no time left
+/// (`Runs::limit_cards`). No window to show the card in: a no.
 pub async fn on_card(who: &Value, decide: impl FnOnce(crate::tools::panel::permission::Ask<'_>) -> Result<(), String> + Send + 'static) -> Result<(), String> {
     let Some(api) = app() else { return Err(NO_CARD.into()) };
     let conv = asking_chat(who);
     let handle = tokio::runtime::Handle::current();
     let asked = tokio::task::spawn_blocking(move || {
         let card = |questions: Value, title: &str| match normalize(&questions) {
-            Ok(cleaned) => handle.block_on(ask(api, cleaned, title, &conv)),
+            Ok(cleaned) => handle.block_on(ask_until(api, cleaned, title, &conv, || RUNS.cards_until(&conv))),
             Err(err) => json!({"error": err}),
         };
         decide(&card)
@@ -538,7 +559,15 @@ async fn ducky_permission_prompt(args: Value, who: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
     use serde_json::{json, Value};
+
+    use crate::agent::turn::state::RUNS;
+    use crate::api::Api;
+    use crate::panel_rest::ui_rpc;
 
     #[test]
     fn a_new_server_that_starts_a_program_is_asked_about_also_with_allow_everything() {
@@ -559,6 +588,74 @@ mod tests {
             assert_eq!(super::asking_chat(&outside), own, "never a chat called \"None\": {outside}");
         }
         assert_eq!(super::asking_chat(&json!({"conv_id": " c1 "})), "c1");
+    }
+
+    /// The open card titled `title`. A card with no chat looks nothing up in this PC's ducky.db.
+    async fn open_card(api: &Api, title: &str) -> Option<String> {
+        let open = ui_rpc::open_question_list(api).await.unwrap();
+        open.into_iter().find(|(_, params)| params.get("title").is_some_and(|t| t == title)).map(|(rid, _)| rid)
+    }
+
+    /// A card of a workflow step's agent: `press` is what the person does once it is open.
+    async fn step_card<F: std::future::Future<Output = ()>>(conv: &str, time: Duration, press: impl FnOnce(Arc<Api>, String) -> F) -> (Value, Duration) {
+        let dir = std::env::temp_dir().join(format!("ducky-step-card-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        RUNS.start(conv, conv, |cancel| async move { cancel.wait().await }).unwrap();
+        RUNS.limit_cards(conv, Instant::now() + time);
+        let card = super::normalize(&json!([{"id": "agent_permission", "prompt": "Send?", "options": [{"id": "once", "label": "Allow once"}]}])).unwrap();
+        let (asked, pressed) = (Instant::now(), async {
+            loop {
+                if let Some(rid) = open_card(&api, conv).await {
+                    break press(Arc::clone(&api), rid).await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let (out, ()) = tokio::join!(super::ask_until(&api, card, conv, "", || RUNS.cards_until(conv)), pressed);
+        assert_eq!(open_card(&api, conv).await, None, "no card is left open");
+        RUNS.cancel(conv, false);
+        assert!(RUNS.wait_for_idle(conv, Duration::from_secs(5)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+        (out, asked.elapsed())
+    }
+
+    async fn says_yes(api: Arc<Api>, rid: String) {
+        assert!(ui_rpc::respond(&api, &rid, &json!({"ok": true, "answers": {"agent_permission": {"selected": ["once"]}}}), "").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_workflow_steps_card_ends_with_the_step_and_a_yes_before_it_counts() {
+        let (out, took) = step_card("step-nobody", Duration::from_millis(1500), |_, _| async {}).await;
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(super::NOBODY)));
+        assert!(took >= Duration::from_millis(1400) && took < super::LEG, "{took:?}");
+
+        let (out, _) = step_card("step-yes", Duration::from_secs(60), says_yes).await;
+        assert_eq!(out["answers"]["agent_permission"]["selected"], json!(["once"]));
+    }
+
+    #[tokio::test]
+    async fn a_card_waits_on_once_the_person_wrote_into_the_chat() {
+        let (out, took) = step_card("step-freed", Duration::from_millis(1500), |api, rid| async move {
+            RUNS.resume_by_person("step-freed");
+            // Past the step's time: the card is still there and takes the click.
+            tokio::time::sleep(Duration::from_millis(1700)).await;
+            says_yes(api, rid).await;
+        })
+        .await;
+        assert_eq!(out["answers"]["agent_permission"]["selected"], json!(["once"]), "after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn with_the_steps_time_over_nobody_is_asked() {
+        let dir = std::env::temp_dir().join(format!("ducky-step-over-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let card = super::normalize(&json!([{"id": "agent_permission", "prompt": "Send?"}])).unwrap();
+        let out = super::ask_until(&api, card, "step-over", "", || Some(Instant::now())).await;
+        assert_eq!(out, json!({"error": super::TIME_OVER}));
+        assert_eq!(open_card(&api, "step-over").await, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -436,6 +436,18 @@ pub async fn respond(api: &Api, request_id: &str, payload: &Value, free_text: &s
     Ok(true)
 }
 
+/// Nobody answered a question within the time its asker had: it ends with `why`, which is a
+/// no. False: the person answered (or stopped the chat) first, and that counts.
+pub async fn expire(api: &Api, request_id: &str, why: &str) -> bool {
+    let broker = BROKER.lock().await;
+    let Some(slot) = broker.get(request_id).filter(|slot| slot.open_question()) else { return false };
+    slot.finish(json!({"ok": false, "expired": true, "error": why}));
+    if let Err(err) = save_questions(api, &broker, "").await {
+        tracing::warn!("an expired question stays in the saved list until the next one: {err}");
+    }
+    true
+}
+
 /// Drop an ordinary request; an unanswered question outlives its caller.
 pub async fn cancel(request_id: &str) {
     let mut broker = BROKER.lock().await;
@@ -657,6 +669,28 @@ mod tests {
         let out = wait(&rid, Duration::from_secs(1)).await.unwrap();
         assert_eq!((out["ok"].clone(), out["cancelled"].clone()), (json!(false), json!(true)));
         assert!(pending_question(&api, "cancel-me").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_expired_question_is_a_no_and_an_answer_before_it_counts() {
+        let (api, dir) = test_api();
+        let params = as_object(&json!({"conv_id": "late", "questions": [{"id": "a", "prompt": "Send?"}]}));
+        let (rid, _) = submit(&api, "ask_user", &params).await.unwrap();
+        assert!(expire(&api, &rid, "nobody answered").await);
+        let yes = json!({"ok": true, "answers": {"a": {"selected": ["once"]}}});
+        assert!(!respond(&api, &rid, &yes, "").await.unwrap(), "a click on the old card changes nothing");
+        assert!(!expire(&api, &rid, "again").await);
+        assert_eq!(wait(&rid, Duration::ZERO).await, Some(json!({"ok": false, "expired": true, "error": "nobody answered"})));
+        assert!(pending_question(&api, "late").await.unwrap().is_none());
+        let saved = kv::meta_get(store(&api).await.unwrap(), QUESTIONS_KEY.into()).await.unwrap().unwrap_or_default();
+        assert!(!saved.contains(&rid), "it does not come back after a restart: {saved}");
+
+        let (rid, _) = submit(&api, "ask_user", &params).await.unwrap();
+        assert!(respond(&api, &rid, &yes, "").await.unwrap());
+        assert!(!expire(&api, &rid, "nobody answered").await);
+        assert_eq!(wait(&rid, Duration::ZERO).await, Some(yes));
+        assert!(!expire(&api, "unknown", "x").await);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
