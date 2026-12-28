@@ -2027,8 +2027,14 @@ fn persons_helm(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi
     names.filter(|name| name.to_string_lossy().to_ascii_uppercase().starts_with("HELM_")).collect()
 }
 
-/// Runs a program with its environment and none of [`persons_helm`]; Ok(stdout), else Err(what it
-/// said, its error lines first and any Go stack trace left out: [`super::said::telling`]).
+/// Why a program failed: what it said, its error lines first and any Go stack trace left out
+/// ([`super::said::telling`]), or its exit code when nothing it said is a reason.
+fn why_failed(said: &str, status: std::process::ExitStatus) -> String {
+    super::said::or_exit_code(super::said::telling(said, 600), "it", status.code())
+}
+
+/// Runs a program with its environment and none of [`persons_helm`]; Ok(stdout), else
+/// Err([`why_failed`]).
 async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64) -> Result<String, String> {
     let mut command = tokio::process::Command::new(exe);
     for name in persons_helm(std::env::vars_os().map(|(name, _)| name)) {
@@ -2043,7 +2049,7 @@ async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64
         Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         Ok(Ok(out)) => {
             let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-            Err(format!("{shown}: {}", super::said::telling(&said, 600)))
+            Err(format!("{shown}: {}", why_failed(&said, out.status)))
         }
         Ok(Err(error)) => Err(format!("{shown}: {error}")),
         Err(_) => Err(format!("{shown} took longer than {seconds} s")),
@@ -2102,7 +2108,7 @@ async fn run_logged(exe: &Path, args: &[String], env: &[(String, String)], secon
     let shown = format!("{program} {}", args.iter().take(2).cloned().collect::<Vec<_>>().join(" "));
     match tokio::time::timeout(Duration::from_secs(seconds), command.status()).await {
         Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(_)) => Err(format!("{shown}: {}", super::said::telling(&said_since(log, from), 600))),
+        Ok(Ok(status)) => Err(format!("{shown}: {}", why_failed(&said_since(log, from), status))),
         Ok(Err(error)) => Err(format!("{shown}: {error}")),
         Err(_) => {
             let last = read_step(log, from).map(|step| format!("; its last words: {step}")).unwrap_or_default();
@@ -2462,10 +2468,10 @@ impl Host for RealHost {
     async fn start(&self) -> Result<(), String> {
         match self.driver()? {
             Driver::Podman { .. } => {
-                match self.podman(self.machine("start"), INIT_SECONDS).await {
-                    Err(error) if !error.contains("already running") => return Err(error),
-                    _ => {}
-                }
+                // One that runs already may have been opened by the person (Explorer lists it under
+                // Linux): it would go off under the cluster.
+                let name = self.name();
+                windows::started(self.podman(self.machine("start"), INIT_SECONDS).await, || windows::keep_on(&name)).await?;
                 // ponytail: modules are VM-wide in WSL; loading them again each start is harmless
                 let _ = self.shell(true, &format!("modprobe -a {NFT_MODULES}")).await;
                 Ok(())
@@ -4502,6 +4508,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// WSL's warning about a folder of the PC's PATH is no reason: alone, the exit code is told.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_cluster_program_never_gives_an_empty_reason() {
+        let dir = scratch();
+        let (sh, script, log) = (Path::new("/bin/sh"), dir.join("fails"), dir.join("words.log"));
+        let warning = r"wsl: Failed to translate 'X:\Program Files\X'";
+        let real = r"wsl: Failed to mount 'X:\', see dmesg for more details.";
+        for (said, reason) in [(warning.to_string(), "it ended with exit code 7"), (format!("{warning}\n{real}"), real)] {
+            std::fs::write(&script, format!("cat >&2 <<'END'\n{said}\nEND\nexit 7\n")).unwrap();
+            let args = [script.to_string_lossy().into_owned()];
+            let told = [run(sh, &args, &[], 30).await.unwrap_err(), run_logged(sh, &args, &[], 30, &log).await.unwrap_err()];
+            for told in told {
+                assert_eq!(told, format!("sh {}: {reason}", args[0]));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A stand-in `limactl` that logs its words; its first `start` makes the instance, says
     /// `fatal` and fails, every later call works.
     fn failing_once(dir: &Path, fatal: &str) -> (RealHost, PathBuf) {
@@ -4728,6 +4753,22 @@ mod tests {
         let made = machine_name(&data);
         assert_eq!(kept_name(&data), Some(made));
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A machine another program booted has nothing that keeps it on. What `started` and the script
+    /// do is tested in `windows`; here: both machines' starts go through them, and no other way
+    /// takes "already running" for started.
+    #[test]
+    fn a_machine_something_else_started_is_kept_on_like_the_sandbox_vm() {
+        let code = |source: &'static str| &source[..source.find("\nmod tests {").unwrap()];
+        let (cluster, vm) = (code(include_str!("cluster.rs")), code(include_str!("windows.rs")));
+        let start = &cluster[cluster.rfind("    async fn start(&self) -> Result<(), String> {").unwrap()..];
+        let start = &start[..start.find("Driver::Lima").unwrap()];
+        assert!(start.contains("windows::started(self.podman(self.machine(\"start\"), INIT_SECONDS).await, || windows::keep_on(&name)).await?;"), "{start}");
+        assert!(vm.contains("started(self.run(&start_args(&self.name), INIT_SECONDS).await, || keep_on(&self.name)).await"));
+        let taken = ["contains(\"already", " running\")"].concat();
+        assert_eq!((cluster.matches(&taken).count(), vm.matches(&taken).count()), (0, 1));
+        assert_eq!(cluster.matches("self.machine(\"start\")").count(), 1);
     }
 
     /// The idle stop only happens if something looks: the watch starts with the machine itself,

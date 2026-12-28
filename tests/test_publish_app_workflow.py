@@ -68,7 +68,7 @@ def test_both_builds_unpack_the_verse_grammar_before_building():
 
 
 def test_every_build_job_runs_python_in_utf8():
-    for name in ("linux-build", "windows-tests", "windows-build", "windows-installer-check", "publish"):
+    for name in ("linux-build", "windows-tests", "windows-slow-tests", "windows-build", "windows-installer-check", "publish"):
         assert _jobs()[name]["env"]["PYTHONUTF8"] == "1", name
 
 
@@ -101,6 +101,22 @@ def test_each_secret_stays_with_the_job_that_needs_it():
     upload = next(s for s in jobs["publish"]["steps"] if s.get("name") == "Upload to the Store")
     assert "--no-commit" in upload["run"]  # main takes pushes only from an admin
     assert "git push" not in yaml.safe_dump(jobs["publish"])
+
+
+def test_the_slow_tests_have_a_job_of_their_own_that_blocks_like_the_suite():
+    """tests/perf measures memory and time: beside the whole suite on four cores it turned red."""
+    jobs, gb = _jobs(), _builds()
+    suite, slow = jobs["windows-tests"], jobs["windows-slow-tests"]
+    assert suite["env"]["DUCKY_SLOW_TESTS_ELSEWHERE"] == "1" and "DUCKY_SLOW_TESTS_ELSEWHERE" not in slow["env"]
+    assert slow["steps"][-1]["run"].strip().endswith("release/publish_app.py --slow-tests")
+    assert (slow["if"], slow["needs"], slow["runs-on"]) == (suite["if"], suite["needs"], suite["runs-on"])  # beside it, in the same runs
+    assert not slow.get("continue-on-error") and not any(s.get("continue-on-error") for s in slow["steps"])
+    assert slow["timeout-minutes"] >= 150
+    for waits in ("publish", "tests-passed"):  # an ARM run reads "all tests passed" of the Intel one
+        assert {"windows-tests", "windows-slow-tests"} <= set(jobs[waits]["needs"]), waits
+    for build in ("windows-x64", "windows-arm64"):
+        assert {"windows-tests", "windows-slow-tests"} <= set(gb.needed_jobs(build)), build
+    assert not {"windows-tests", "windows-slow-tests"} & set(gb.needed_jobs("windows-arm64", "5"))
 
 
 def test_verse_grammar_unpacks_and_a_real_release_needs_the_secret(tmp_path):
@@ -1061,9 +1077,6 @@ def test_the_disk_row_says_what_its_pc_has_left_and_every_case_ends_by_itself():
 
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
     by = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
-    # GitHub's agent starts the default distro every half minute: never a VM of Ducky's here.
-    assert "matrix.case == 'next-vm-x64'" in by["Default distro"]["if"]
-    assert "matrix.case == 'next-round-x64'" in by["Default distro"]["if"]  # a snapshot copies its disk
     tests = by["Tests"]["run"]
     watch = tests.split('if [ "$CASE" = next-vm-x64 ]; then', 1)[1].split("\nfi\n", 1)[0]
     assert "/proc/meminfo" in watch and "df -m /c /d" in watch and "sleep 30" in watch and "trap 'kill '$!'" in watch
@@ -1076,6 +1089,51 @@ def test_the_disk_row_says_what_its_pc_has_left_and_every_case_ends_by_itself():
     # All of WSL is ended on GitHub's throwaway PC only.
     body = case.split("fn end_wsl(", 1)[1].split("\n}\n", 1)[0]
     assert body.index('Ok("github-hosted")') < body.index("return;") < body.index("--shutdown") and case.count('"--shutdown"') == 1
+
+
+def _runs_for(condition: str, row: dict, **outputs: str) -> bool:
+    """A step's `if` for one matrix row: `==`, `!=`, `&&`, `||`, `!`, brackets and startsWith, as GitHub
+    reads them. Anything else in it fails here, so a rule this can't read is never taken as kept."""
+    said = re.fullmatch(r"\$\{\{ (.*) \}\}", condition)[1]
+    known = {**{f"matrix.{key}": value for key, value in row.items()}, **outputs}
+    parts = re.findall(r"'[^']*'|[\w.]+|&&|\|\||==|!=|[!(),]|\S", said)
+    words = {"&&": "and", "||": "or", "!": "not", "startsWith": "str.startswith", **{p: p for p in ("==", "!=", "(", ")", ",")}}
+    python = [p if p.startswith("'") else words.get(p) or repr(known[p]) for p in parts]
+    return bool(eval(" ".join(python), {"__builtins__": {}, "str": str}))
+
+
+def _without_a_distro(doc: dict) -> list[str]:
+    """The rows whose steps use Ducky's VM while it is the PC's default distro."""
+    import json
+
+    steps = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
+    worked = {"steps.wsl_setup.outputs.limitation": "", "steps.caps.outputs.supported": "true"}
+    runs = lambda step, row: _runs_for(steps[step]["if"], row, **worked)  # noqa: E731
+    return [row["case"] for row in json.loads(doc["env"]["WALLS_MATRIX"])
+            if (runs("VM build", row) or runs("VM set-up", row)) and not runs("Default distro", row)]
+
+
+def test_every_row_that_uses_the_vm_has_a_default_distro_of_its_own():
+    """GitHub's agent runs `ls` in the default distro every half minute. Three rows went red on it one
+    after the other (soak, next-round, cluster): with Ducky's VM the only distro, it starts that."""
+    import json
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    # ARM's rows: the distro is x64's, and a runner without virtualization must reach Capabilities.
+    assert _without_a_distro(doc) == ["vm-fallback-arm64"]
+    steps = [s.get("name") for s in doc["jobs"]["walls-windows"]["steps"]]
+    assert steps.index("WSL 2 setup") < steps.index("Default distro") < steps.index("VM build") < steps.index("VM set-up")
+    rows = json.loads(doc["env"]["WALLS_MATRIX"])
+    new = {**next(r for r in rows if r["case"] == "next-apps-x64"), "case": "next-x-x64"}
+    doc["env"]["WALLS_MATRIX"] = json.dumps([*rows, new])
+    assert "next-x-x64" not in _without_a_distro(doc)
+    # A list of names, as it was, misses it.
+    distro = next(s for s in doc["jobs"]["walls-windows"]["steps"] if s.get("name") == "Default distro")
+    distro["if"] = "${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-round-x64') && steps.wsl_setup.outputs.limitation == '' }}"
+    missed = _without_a_distro(doc)
+    assert "next-x-x64" in missed and "cluster-x64" in missed and not {"soak-x64", "soak-idle-x64", "next-round-x64", "native-x64"} & set(missed)
 
 
 def test_the_windows_workflow_accepts_its_own_rows(tmp_path):
@@ -1110,7 +1168,7 @@ def test_only_the_mirrored_row_changes_wsls_network_and_only_the_branch_run_leav
     assert names.index("Mirrored networking") < names.index("WSL 2 setup")
     by = {s.get("name"): s for s in steps}
     # Asked before anything is built: a PC whose WSL can't mirror ends unsupported with the real mode.
-    assert "matrix.case == 'next-mirrored-x64'" in by["Default distro"]["if"]
+    assert names.index("Default distro") < names.index("Capabilities")
     assert "--exec wslinfo --networking-mode" in by["Capabilities"]["run"] and "$limits += \"WSL's real networking mode is not mirrored" in by["Capabilities"]["run"]
     assert "--show-output" in by["Tests"]["run"] and "unsupported here: " in by["Tests"]["run"]
     assert by["Result"]["env"]["TESTS_UNSUPPORTED"] == "${{ steps.tests.outputs.unsupported }}"
