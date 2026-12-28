@@ -544,7 +544,7 @@ impl Podman {
             Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
             Ok(Ok(out)) => {
                 let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-                Err(format!("podman {shown}: {}", super::said::telling(&said, 600)))
+                Err(format!("podman {shown}: {}", super::said::or_exit_code(super::said::telling(&said, 600), "it", out.status.code())))
             }
             Ok(Err(error)) => Err(format!("podman {shown}: {error}")),
             Err(_) => Err(format!("podman {shown} took longer than {seconds} s")),
