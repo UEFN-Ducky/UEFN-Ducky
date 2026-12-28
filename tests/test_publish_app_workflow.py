@@ -1266,7 +1266,7 @@ def test_every_row_that_uses_the_vm_has_a_default_distro_of_its_own():
 
 
 def test_the_default_distros_step_can_not_hold_a_row():
-    """One WSL call without an answer kept a release's row half an hour in a step of ten seconds."""
+    """A WSL call without an answer may not hold a release's row in a step of ten seconds."""
     import re
 
     import yaml
