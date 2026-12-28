@@ -26,7 +26,7 @@ def job(name: str = ROW.job, conclusion: str | None = "success", run: int = 1, s
 def test_every_system_has_its_rows_and_the_builds_beside_them(rows) -> None:
     for system in ("windows", "linux", "macos"):
         assert sum(row.system == system and bool(row.filters) for row in rows.values()) > 5, system
-    for name in ("security gate", "windows tests", "windows build (arm64)", "windows build and sign (Setup)",
+    for name in ("security gate", "windows tests", "windows slow tests", "windows build (arm64)", "windows build and sign (Setup)",
                  "linux build (x86_64)", "linux build (aarch64)", "linux flatpak (x86_64)", "macos build (x64)", "macos build (arm64)",
                  "linux-tests (app, ubuntu-22.04)", "linux-tests (parity, ubuntu-24.04)", "linux-web (vitest)"):
         assert name in rows

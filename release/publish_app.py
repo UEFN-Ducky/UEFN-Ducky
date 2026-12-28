@@ -1662,6 +1662,11 @@ NATIVE_MANIFEST = ROOT / "native_launcher" / "Cargo.toml"
 # The full pytest run names its folders: pytest.ini's testpaths leaves out release/, whose
 # tests pin these release steps.
 PYTEST_PATHS = ("ducky_app", "tests", "release")
+# The tests marked slow, all in this folder: they measure memory and time, so nothing runs beside
+# them. On GitHub a job of their own runs them (--slow-tests) and sets this for the other one.
+SLOW_TESTS = "tests/perf"
+SLOW_TESTS_ELSEWHERE = "DUCKY_SLOW_TESTS_ELSEWHERE"
+NOT_SLOW = ("-m", "not slow")
 # More failed tests than this in one full run are not re-run one by one as flaky.
 FLAKY_RERUN_MAX = 200
 
@@ -1782,7 +1787,60 @@ def rerun_failed_argv(failed: list[str]) -> list[str]:
     so it stops with that instead of re-running them all."""
     if len(failed) > FLAKY_RERUN_MAX:
         raise SystemExit(f"{len(failed)} tests failed: too many to be flaky, not re-run; see above")
-    return [sys.executable, "-m", "pytest", "-q", "--tb=short", "--lf", *PYTEST_PATHS]
+    return [sys.executable, "-m", "pytest", "-q", "--tb=short", "--lf", *NOT_SLOW, *PYTEST_PATHS]
+
+
+def slow_test_files(root: Path = ROOT) -> list[str]:
+    return sorted(path.relative_to(root).as_posix() for path in (root / SLOW_TESTS).glob("test_*.py"))
+
+
+def slow_argv(file: str) -> list[str]:
+    # -s: the numbers they measured. The time limits are the tests' own and pytest.ini's.
+    return [sys.executable, "-m", "pytest", "-q", "-s", "-rA", "--tb=short", "-m", "slow", file]
+
+
+def run_slow_tests() -> None:
+    """The slow tests, one file after the other, each in a process of its own: a test the time
+    limit kills takes no other file with it. A file that fails runs once more, like every failed
+    test of the full run; every file runs, so one run names all that fail."""
+    import retry_scope
+
+    cargo = shutil.which("cargo")
+    if cargo and NATIVE_MANIFEST.is_file():
+        # test_db_growth runs one of these: compiled inside the test, it ran into its time limit.
+        print("=== the backend's own tests (built before the timed ones) ===")
+        with timed("backend tests, build"):
+            subprocess.run([cargo, "test", "-p", "backend", "--lib", "--no-run", "--manifest-path", str(NATIVE_MANIFEST)],
+                           cwd=str(ROOT), check=True)
+    ran, red = 0, []
+    for file in slow_test_files():
+        print(f"=== slow tests: {file} ===", flush=True)
+        with timed(file):
+            code = subprocess.run(slow_argv(file), cwd=str(ROOT), env=pytest_env()).returncode
+        if code == 1:
+            print(f"=== slow tests: {file} failed, once more ===", flush=True)
+            with timed(f"{file}, once more"):
+                code = subprocess.run(slow_argv(file), cwd=str(ROOT), env=pytest_env()).returncode
+        if code == 5:
+            continue  # no slow test in it: the full run has its tests
+        ran += 1
+        if code:
+            red.append(file)
+    if red:
+        retry_scope.record_failure(ROOT, red)
+        raise SystemExit(f"slow tests failed: {', '.join(red)}")
+    if not ran:
+        raise SystemExit(f"no slow test in {SLOW_TESTS}: they have to run")
+    print(f"slow tests ok ({ran} files)")
+
+
+def run_slow_tests_here() -> None:
+    """The end of a test phase: every other test is through, so nothing runs beside them."""
+    if os.environ.get(SLOW_TESTS_ELSEWHERE) == "1":
+        print("=== slow tests: a job of their own runs them ===")
+        return
+    with timed("slow tests"):
+        run_slow_tests()
 
 
 def vitest_failed_files(report: Path, web: Path) -> list[str]:
@@ -1825,13 +1883,7 @@ def run_vitest(npm: str, web: Path, workers: str) -> None:
     print("The failed vitest files passed on their own: they only fail inside the full suite (see above).")
 
 
-def run_regression_tests() -> None:
-    """Refuse to bump/upload unless pytest + panel vitest are green.
-
-    1.2.133 shipped a SyntaxError in ``backend.agent.prompt`` because publish
-    froze without running the suite. That module dropped out of the PYZ and
-    every install crashed on boot.
-    """
+def install_test_requirements() -> None:
     # The build installs requirements.txt too, but only after this: a new
     # dependency would fail the suite here first. requirements-dev.txt adds pytest-xdist.
     print("=== dependencies (requirements-dev.txt) ===")
@@ -1841,6 +1893,16 @@ def run_regression_tests() -> None:
             check=True,
             cwd=str(ROOT),
         )
+
+
+def run_regression_tests() -> None:
+    """Refuse to bump/upload unless pytest + panel vitest are green.
+
+    1.2.133 shipped a SyntaxError in ``backend.agent.prompt`` because publish
+    froze without running the suite. That module dropped out of the PYZ and
+    every install crashed on boot.
+    """
+    install_test_requirements()
     with timed("ruff"):
         run_ruff()
     with timed("Ducky-Backend"):
@@ -1874,14 +1936,18 @@ def run_regression_tests() -> None:
             run_vitest(npm, web, vitest_workers)
         again = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--tb=short", "-n", workers, "--dist", "loadfile",
-             "--max-worker-restart", "0", "--timeout", "300", "--timeout-method", "thread", *retry.targets],
+             "--max-worker-restart", "0", "--timeout", "300", "--timeout-method", "thread", *NOT_SLOW, *retry.targets],
             cwd=str(ROOT),
             env=env,
         )
-        if again.returncode != 0:
+        # Only slow tests to run again: nothing is left for this call (pytest's exit 5).
+        only_slow = all(target.startswith(f"{SLOW_TESTS}/") for target in retry.targets)
+        if again.returncode != 0 and not (only_slow and again.returncode == 5):
             retry_scope.record_failure(ROOT, retry_scope.last_failed(ROOT) or retry.targets)
             raise SystemExit(f"retry tests failed (exit {again.returncode})")
         run_cargo_tests()
+        # All of them: the run that failed may have stopped before it came to them.
+        run_slow_tests_here()
         retry_scope.clear(ROOT)
         print("regression tests ok (retry)")
         return
@@ -1900,7 +1966,7 @@ def run_regression_tests() -> None:
         full = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--tb=short", "-n", workers, "--dist", "loadfile",
              "--max-worker-restart", "0", "--timeout", "300", "--timeout-method", "thread",
-             "--durations=25", *PYTEST_PATHS],
+             "--durations=25", *NOT_SLOW, *PYTEST_PATHS],
             cwd=str(ROOT),
             env=env,
         )
@@ -1922,6 +1988,7 @@ def run_regression_tests() -> None:
         print("The failed tests passed on their own: they only fail inside the full suite (see above).")
     with timed("cargo test"):
         run_cargo_tests()
+    run_slow_tests_here()
     retry_scope.clear(ROOT)
     print("regression tests ok")
 
@@ -1973,6 +2040,11 @@ def main() -> None:
     )
     parser.add_argument("--self-check", action="store_true", help="Run version helper asserts and exit")
     parser.add_argument("--print-version", action="store_true", help="Print __version__ and exit")
+    parser.add_argument(
+        "--slow-tests",
+        action="store_true",
+        help=f"Build the test backend, run the slow tests ({SLOW_TESTS}) and exit: the release's job of their own",
+    )
     parser.add_argument(
         "--fetch-signing-key",
         action="store_true",
@@ -2040,6 +2112,12 @@ def main() -> None:
         return
     if args.print_version:
         print(read_version())
+        return
+    if args.slow_tests:
+        install_test_requirements()
+        with timed("Ducky-Backend"):
+            build_test_backend()
+        run_slow_tests()
         return
     if args.fetch_signing_key:
         preflight_store_signing_key()

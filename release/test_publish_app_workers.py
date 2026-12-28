@@ -136,7 +136,93 @@ def test_the_suite_and_build_use_the_scaled_settings(monkeypatch) -> None:
     pytest_cmd = next(cmd for cmd, _kw in calls if "pytest" in cmd and "-n" in cmd)
     assert pytest_cmd[pytest_cmd.index("-n") + 1] == "16"
     assert "--durations=25" in pytest_cmd
+    assert pytest_cmd[-5:] == ["-m", "not slow", *pa.PYTEST_PATHS]
     assert any(cmd[:2] == ["npm", "test"] and "--maxWorkers=16" in cmd for cmd, _kw in calls)
+
+
+def _slow(monkeypatch, codes: dict[str, list[int]]):
+    """publish_app with a pytest that ends each slow file with its next code (else 0)."""
+    pa = _load()
+    ran: list[str] = []
+
+    class _Done:
+        def __init__(self, code: int) -> None:
+            self.returncode = code
+
+    def fake_run(cmd, **kw):
+        if "pytest" not in cmd:
+            return _Done(0)
+        ran.append(cmd[-1])
+        return _Done((codes.get(cmd[-1]) or [0]).pop(0))
+
+    monkeypatch.syspath_prepend(str(RELEASE))
+    import retry_scope
+
+    recorded: list[str] = []
+    monkeypatch.setattr(retry_scope, "record_failure", lambda root, failed: recorded.extend(failed))
+    monkeypatch.setattr(pa.subprocess, "run", fake_run)
+    monkeypatch.setattr(pa, "slow_test_files", lambda: ["a.py", "b.py", "c.py"])
+    return pa, ran, recorded
+
+
+def test_the_two_pytest_calls_together_run_every_test(monkeypatch) -> None:
+    """The full run leaves out what is marked slow, the slow run takes nothing else: a slow test
+    outside tests/perf would run in neither."""
+    import re
+    import subprocess
+    import sys
+
+    pa = _load()
+    root = RELEASE.parent
+    assert pa.rerun_failed_argv(["x"])[-5:] == ["-m", "not slow", *pa.PYTEST_PATHS]
+    marked = {path.relative_to(root).as_posix() for folder in pa.PYTEST_PATHS for path in (root / folder).rglob("*.py")
+              if "node_modules" not in path.parts and re.search(r"^\s*(pytestmark = |@|)pytest\.mark\.slow\b", path.read_text(encoding="utf-8"), re.M)}
+    assert marked and marked <= set(pa.slow_test_files())
+
+    def collected(*args: str) -> list[str]:
+        out = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
+                             cwd=root, capture_output=True, text=True, encoding="utf-8").stdout
+        return sorted(line for line in out.splitlines() if "::" in line)
+
+    every = collected(pa.SLOW_TESTS)
+    slow, quick = collected("-m", "slow", *pa.slow_test_files()), collected(*pa.NOT_SLOW, pa.SLOW_TESTS)
+    assert slow and quick and sorted(slow + quick) == every
+
+
+def test_a_slow_file_that_fails_runs_once_more_and_every_file_runs(monkeypatch) -> None:
+    import pytest
+
+    pa, ran, recorded = _slow(monkeypatch, {"a.py": [1, 0], "b.py": [5]})
+    pa.run_slow_tests()
+    assert ran == ["a.py", "a.py", "b.py", "c.py"] and recorded == []
+    pa, ran, recorded = _slow(monkeypatch, {"a.py": [1, 1], "b.py": [3]})
+    with pytest.raises(SystemExit, match="slow tests failed: a.py, b.py"):
+        pa.run_slow_tests()
+    assert ran == ["a.py", "a.py", "b.py", "c.py"] and recorded == ["a.py", "b.py"]  # exit 3 is no test: not tried again
+    pa, ran, recorded = _slow(monkeypatch, {name: [5] for name in ("a.py", "b.py", "c.py")})
+    with pytest.raises(SystemExit, match="no slow test"):
+        pa.run_slow_tests()
+
+
+def test_a_local_release_runs_the_slow_tests_last_and_github_in_their_own_job(monkeypatch) -> None:
+    pa, ran, _recorded = _slow(monkeypatch, {})
+    import retry_scope
+
+    order: list[str] = []
+    monkeypatch.setattr(pa, "uefn_open", lambda names=None: False)
+    monkeypatch.setattr(pa.shutil, "which", lambda name: name)
+    monkeypatch.setattr(pa, "build_test_backend", lambda: None)
+    monkeypatch.setattr(pa, "run_cargo_tests", lambda: order.append("cargo") or order.extend(ran))
+    monkeypatch.setattr(retry_scope, "clear", lambda root: None)
+    for retry in (None, retry_scope.Retry(since="a" * 9, targets=["tests/test_x.py"])):
+        monkeypatch.setattr(retry_scope, "retry_targets", lambda root, retry=retry: retry)
+        for elsewhere in ("", "1"):
+            ran.clear()
+            order.clear()
+            monkeypatch.setenv(pa.SLOW_TESTS_ELSEWHERE, elsewhere)
+            pa.run_regression_tests()
+            assert order[0] == "cargo" and not {"a.py", "b.py", "c.py"} & set(order)  # none before the last other test
+            assert [name for name in ran if name in ("a.py", "b.py", "c.py")] == ([] if elsewhere else ["a.py", "b.py", "c.py"])
 
 
 def test_pytest_gets_the_ffmpeg_bundle_when_it_exists(tmp_path, monkeypatch) -> None:

@@ -170,7 +170,10 @@ def test_a_retry_run_also_runs_cargo(pa, tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(retry_scope, "retry_targets", lambda root: _Retry())
     pa.run_regression_tests()
-    assert calls[-1][:2] == ["cargo", "test"]
+    cargo = next(i for i, c in enumerate(calls) if c[:3] == ["cargo", "test", "--no-fail-fast"])
+    slow = [i for i, c in enumerate(calls) if c[-3:-1] == ["-m", "slow"]]
+    # The slow tests too, after everything else: the run that failed may never have come to them.
+    assert len(slow) == len(pa.slow_test_files()) and min(slow) > cargo
 
 
 def test_the_full_pytest_run_collects_every_test_folder(pa, tmp_path, monkeypatch) -> None:
