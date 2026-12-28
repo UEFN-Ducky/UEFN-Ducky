@@ -158,6 +158,16 @@ pub struct Launch {
     pub cwd: Option<PathBuf>,
 }
 
+/// Windows: a walled terminal gets no `BROWSER` unless its caller gave one. `path_env` names the
+/// PC's Chrome or Edge there, and neither works reliably inside the walls
+/// ([`walls::windows::BROWSER_HINT`]).
+fn drop_browser(windows: bool, env: &mut Vec<(String, String)>, caller: &[(String, String)]) {
+    let named = |(key, _): &(String, String)| key.eq_ignore_ascii_case("BROWSER");
+    if windows && !caller.iter().any(named) {
+        env.retain(|pair| !named(pair));
+    }
+}
+
 fn walled_launch(
     argv: Vec<String>,
     mut env: Vec<(String, String)>,
@@ -179,6 +189,7 @@ fn walled_launch(
         None => Ok(plain(argv, env)),
         Some(w) => {
             let (cwd, held) = (w.cwd(), w.held.clone());
+            drop_browser(cfg!(windows), &mut env, caller);
             env.extend(w.env);
             let argv = std::iter::once(w.program.to_string_lossy().into_owned()).chain(w.args).collect();
             Ok(Launch { argv, env, walled: true, held: Some(held), cwd })
@@ -2139,6 +2150,22 @@ mod tests {
         let mut args = words(&["sandbox-exec", "--"]);
         args.extend(argv.iter().cloned());
         Ok(walls::Wrap { program: EXE.into(), args, env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())], ..Default::default() })
+    }
+
+    #[test]
+    fn a_walled_terminal_on_windows_is_handed_no_browser() {
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let sbx = SandboxWork::new();
+        let link = || Some(WallsLink { level: native, wrap: link_wrap, vm_box: no_box, vm_podman: no_podman });
+        let given = || vec![pair("PATH", "p"), pair("BROWSER", "msedge.exe")];
+        let has = |env: &[(String, String)]| env.iter().any(|(key, _)| key == "BROWSER");
+        let (_, env, walled) = walled_argv(words(&["cmd"]), given(), &[], &sbx.1, link()).unwrap();
+        assert!(walled && has(&env) != cfg!(windows), "{env:?}");
+        // Its caller's own choice stays, and so does the one of a terminal outside every sandbox.
+        let (_, env, _) = walled_argv(words(&["cmd"]), given(), &[pair("BROWSER", "msedge.exe")], &sbx.1, link()).unwrap();
+        assert!(has(&env), "{env:?}");
+        let (_, env, walled) = walled_argv(words(&["cmd"]), given(), &[], &std::env::temp_dir(), link()).unwrap();
+        assert!(!walled && has(&env), "{env:?}");
     }
 
     // ---- S1.18n: a walled terminal holds its drive letter while it is open ----

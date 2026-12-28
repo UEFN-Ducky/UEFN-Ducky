@@ -47,8 +47,15 @@ pub fn job_start(work: impl std::future::Future<Output = Value> + Send + 'static
 
 /// [`job_start`] for a job Ducky's own page waits for (`runBridgeJob`): its end is pushed as
 /// `bridge_job_progress`, so the page reads the answer at once and not at its next look 5 s later.
+/// Every window and connected device hears the push, so it names the job by [`short`] only:
+/// the answer goes to whoever holds the whole id.
 pub fn job_start_notifying(api: Arc<Api>, work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
     start(Some(api), work)
+}
+
+/// The start of a job's id: enough for its own page to know it, too little to poll with.
+fn short(job_id: &str) -> &str {
+    job_id.get(..8).unwrap_or(job_id)
 }
 
 fn start(notify: Option<Arc<Api>>, work: impl std::future::Future<Output = Value> + Send + 'static) -> Value {
@@ -73,7 +80,7 @@ fn start(notify: Option<Arc<Api>>, work: impl std::future::Future<Output = Value
             None => return, // cancelled meanwhile
         }
         if let Some(api) = notify {
-            api.publish(vec![json!({"type": "bridge_job_progress", "job_id": id, "state": state, "percent": 100})]);
+            api.publish(vec![json!({"type": "bridge_job_progress", "job_id": short(&id), "state": state, "percent": 100})]);
         }
     });
     json!({"ok": true, "job_id": job_id, "pending": true})
@@ -343,7 +350,7 @@ mod tests {
             let page = api.push.poll(cursor, Duration::from_secs(10)).await;
             assert!(page.cursor > cursor, "no push for the job in 10 s");
             cursor = page.cursor;
-            if let Some(event) = page.events.into_iter().find(|event| event["type"] == "bridge_job_progress" && event["job_id"] == id) {
+            if let Some(event) = page.events.into_iter().find(|event| event["type"] == "bridge_job_progress" && event["job_id"] == short(id)) {
                 return (event, since.elapsed());
             }
         }
@@ -364,6 +371,8 @@ mod tests {
         let (event, late) = ended(&api, &id, done_at).await;
         assert_eq!((&event["state"], &event["percent"]), (&json!("done"), &json!(100)));
         assert!(late < Duration::from_millis(50), "the push came {late:?} after the end");
+        let heard = event["job_id"].as_str().unwrap();
+        assert!(id.starts_with(heard) && job_poll(heard)["ok"] == false, "what every window hears must not fetch the answer: {heard}");
         assert_eq!(job_poll(&id), json!({"ok": true, "text": "hello", "pending": false, "job_id": id}));
         let _ = std::fs::remove_dir_all(dir);
     }

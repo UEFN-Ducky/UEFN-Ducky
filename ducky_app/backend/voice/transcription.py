@@ -157,11 +157,11 @@ def _openai_first() -> bool:
 
 
 def _offline_transcribe(b64_audio: str, setup: bool) -> dict[str, Any]:
-    """Ducky's own offline Whisper (Ducky-Backend serves it): 16 kHz mono WAV, no key, no account."""
+    """Ducky's own offline engine (Ducky-Backend picks and serves it): 16 kHz mono WAV, no key, no account."""
     try:
         from backend.uefn_plugins.plugin_host import rust
 
-        if not rust.call("voice_whisper_installed", {}, timeout=15):
+        if not (rust.call("voice_whisper_installed", {}, timeout=15) or {}).get("ready"):
             if not setup:
                 return {"ok": False, "code": "not_installed",
                         "error": "Offline speech isn't set up yet: press the mic (Dictate) in a chat once."}
@@ -182,8 +182,8 @@ def transcribe_audio(
     setup_offline: bool = False,
 ) -> dict[str, Any]:
     """Words from a base64 audio blob with whatever engine this PC has: Settings → Voice's
-    choice first, the other as fallback. Offline Whisper takes WAV only; ``setup_offline``
-    lets it download itself (~580 MB, once) when nothing else worked."""
+    choice first, the other as fallback. The offline engine takes WAV only; ``setup_offline``
+    lets it download itself (486 or 583 MB, once) when nothing else worked."""
     wav = (mime or "").split(";")[0].strip().lower() in _WAV_MIMES
     tries = [lambda: _openai_transcribe(b64_audio, mime, model=model)]
     if wav:

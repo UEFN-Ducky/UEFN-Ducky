@@ -5,9 +5,11 @@ import { DuckyModelPicker } from "../components/ducky/DuckyModelPicker";
 import { Icons } from "../icons/Icons";
 import { runBridgeJob } from "../hooks/bridgeJobAsync";
 import { getApi, isRemote } from "../hooks/usePanelApi";
+import type { OfflineDictation, OfflineEngine } from "../types/panel";
 import { GeneralSectionHeader } from "../views/settings/GeneralSectionHeader";
 import { SettingsToggleRow } from "../views/settings/SettingsToggleRow";
 import { DICTATION_SHORTCUT_OPTIONS, getDictationShortcut, setDictationShortcut, type DictationShortcut } from "./dictationShortcut";
+import { OFFLINE_ENGINES } from "./offlineEngines";
 import { SpeedDropdown } from "./SpeedDropdown";
 import { ttsEngine } from "./ttsEngine";
 import { useTtsVoiceOptions } from "./pluginVoices";
@@ -28,46 +30,65 @@ import {
   subscribeVoiceSettings,
 } from "./voiceSettings";
 
-type WhisperState = "checking" | "missing" | "installing" | "installed" | "failed";
+type EngineState = "missing" | "installing" | "installed" | "failed";
 
-/** Offline dictation as a one-time add-on: kept in app data, so app updates never download it again. */
-export function OfflineDictationRow() {
-  const [state, setState] = useState<WhisperState>("checking");
+function OfflineEngineRow({ engine, installed }: { engine: OfflineEngine; installed: boolean }) {
+  const { name, size, about } = OFFLINE_ENGINES[engine];
+  const [state, setState] = useState<EngineState>(installed ? "installed" : "missing");
   const [error, setError] = useState("");
-  useEffect(() => {
-    let live = true;
-    void Promise.resolve(getApi()?.voice_whisper_installed?.()).then((ok) => {
-      if (live) setState(ok === true ? "installed" : "missing");
-    });
-    return () => {
-      live = false;
-    };
-  }, []);
   const install = async () => {
     setState("installing");
     setError("");
-    const result = await runBridgeJob<{ ok: boolean; error?: string }>("voice_whisper_install", [], 1_800_000)
+    const result = await runBridgeJob<{ ok: boolean; error?: string }>("voice_whisper_install", [engine], 1_800_000)
       .catch((e: unknown) => ({ ok: false, error: String(e) }));
     setState(result?.ok ? "installed" : "failed");
     if (!result?.ok) setError(result?.error || "Installation failed.");
   };
   const status = {
-    checking: "Checking…",
-    missing: "Not installed — 583 MB, downloaded once",
-    installing: "Downloading (583 MB)…",
-    installed: "Installed — ready for 99 languages",
+    missing: `Not installed — ${size}, downloaded once`,
+    installing: `Downloading (${size})…`,
+    installed: "Installed",
     failed: error,
   }[state];
   return (
     <div className="voice-settings-row">
-      <span className="voice-settings-label">Offline dictation</span>
+      <span className="voice-settings-label">{name}: {about}</span>
       <p className="general-tab-section-desc" role="status">{status}</p>
       {state === "missing" || state === "failed" ? (
         <button type="button" className="voice-notice-action" onClick={() => void install()}>
-          {state === "failed" ? "Retry install" : "Install offline dictation"}
+          {state === "failed" ? "Retry install" : `Install ${name}`}
         </button>
       ) : null}
     </div>
+  );
+}
+
+/** The offline engines as one-time add-ons: kept in app data, so app updates never download them again. */
+export function OfflineDictationRow() {
+  const [status, setStatus] = useState<OfflineDictation | null>(null);
+  useEffect(() => {
+    let live = true;
+    void Promise.resolve(getApi()?.voice_whisper_installed?.(getDictationLanguage())).then((next) => {
+      if (live && next) setStatus(next);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return (
+    <>
+      <div className="voice-settings-row">
+        <span className="voice-settings-label">Offline dictation</span>
+        <p className="general-tab-section-desc">
+          {status?.available.includes("parakeet") === false
+            ? "Whisper works without internet."
+            : "Both work without internet, and one is enough. With both installed, Parakeet Ultra takes its languages and Whisper all others."}
+        </p>
+      </div>
+      {status?.available.map((engine) => (
+        <OfflineEngineRow key={engine} engine={engine} installed={status.installed.includes(engine)} />
+      )) ?? <p className="general-tab-section-desc" role="status">Checking…</p>}
+    </>
   );
 }
 
@@ -234,7 +255,7 @@ export function VoiceSettingsSection() {
               options={[
                 { value: "", label: systemListen, hint: "Free, no extra key" },
                 ...(localDictation ? [
-                  { value: "whisper", label: "Offline Whisper (dictation)", hint: "99 languages, no internet — a 583 MB download on first use. Live voice keeps Windows speech." },
+                  { value: "whisper", label: "Offline (dictation)", hint: "No internet: Whisper for 100 languages (583 MB) or Parakeet Ultra, faster, for 25 European ones (486 MB). Live voice keeps Windows speech." },
                 ] : []),
                 { value: "openai", label: "OpenAI", hint: "Fastest live words — needs an OpenAI key" },
               ]}

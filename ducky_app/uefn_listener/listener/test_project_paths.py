@@ -41,6 +41,8 @@ def test_project_materials_folder_is_kept():
 
 def test_import_leaf_follows_extension():
     assert mod.import_destination_leaf("C:/out/SM_X.fbx") == "Meshes"
+    for kind in ("usd", "usdz", "usda", "USDC"):
+        assert mod.import_destination_leaf(f"C:/out/SM_X.{kind}") == "Meshes"
     assert mod.import_destination_leaf("C:/out/T.png") == "Textures"
     assert mod.import_destination_leaf("C:/out/a.wav") == "Audio"
     assert mod.import_destination_leaf("C:/out/notes.txt") == "Imported"

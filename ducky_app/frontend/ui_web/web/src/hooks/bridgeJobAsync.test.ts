@@ -39,6 +39,17 @@ it("a 2-minute job polls on its done push, not every 100 ms", async () => {
   expect(bus.handlers.size).toBe(0);
 });
 
+it("the push names a job by the start of its id; the answer is read with the whole one", async () => {
+  api.bridge_job_start.mockResolvedValue({ ok: true, job_id: "0123456789abcdef", pending: true });
+  const result = runBridgeJob("test_key", []);
+  await vi.advanceTimersByTimeAsync(1000);
+  done = true;
+  push({ type: "bridge_job_progress", job_id: "01234567", state: "done", percent: 100 });
+  await vi.advanceTimersByTimeAsync(0);
+  await expect(result).resolves.toEqual({ ok: true, text: "drafted" });
+  expect(api.bridge_job_poll).toHaveBeenLastCalledWith("0123456789abcdef");
+});
+
 it("an instant job is read on the first early look", async () => {
   done = true;
   const result = runBridgeJob("test_key", []);

@@ -32,6 +32,7 @@ describe("VoiceOrb", () => {
     expect(orb.classList.contains(`voice-orb--${status}`)).toBe(true);
     expect(orb.getAttribute("data-animated")).toBe("true");
     expect(orb.classList.contains("voice-orb--still")).toBe(false);
+    expect(orb.querySelector("canvas.voice-orb-canvas")).toBeTruthy();
   });
 
   it("scales with the mic level while listening", () => {

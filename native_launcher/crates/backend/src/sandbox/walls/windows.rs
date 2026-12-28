@@ -20,6 +20,28 @@ use super::{Loopback, Policy, POLICY_VERSION};
 /// The sandbox folders its programs write.
 const WORK_FOLDERS: [&str; 5] = ["work", "downloads", "home", "appdata", "temp"];
 
+/// Said when a run with the PC's own Chrome or Edge failed inside the Windows walls. Measured
+/// Dec 28 2026: Chrome drew nothing in 8 of 8 runs, Edge started from Python hung in 3 of 8 and
+/// its crash reporter ended with 0xC0000142; Edge outside the walls was fine in 12 of 12.
+pub const BROWSER_HINT: &str = "The PC's own Chrome and Edge don't work reliably inside the Windows sandbox walls: Chrome stops at start, Edge can hang. \
+    To see a page use browser_open and browser_capture; for a browser test here use Playwright's own Chromium (playwright install chromium, no channel).";
+
+/// Whether `text` (a program, a command or its output) names the PC's Chrome or Edge.
+pub fn is_browser(text: &str) -> bool {
+    // `msedgewebview2` is an app's own view, not the browser.
+    let text = text.to_ascii_lowercase().replace("msedgewebview2", "");
+    ["msedge", "chrome.exe"].iter().any(|name| text.contains(name))
+}
+
+/// [`BROWSER_HINT`] for a failed run inside Windows' native walls that names such a browser, else ''.
+pub fn browser_hint(native: bool, failed: bool, text: &str) -> &'static str {
+    if native && failed && is_browser(text) {
+        BROWSER_HINT
+    } else {
+        ""
+    }
+}
+
 /// The drive letters `walls::drives` leased for one walled run: the sandbox's own, the shared
 /// tools letter, and the shared build letter when this sandbox builds in the shared target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +228,18 @@ mod tests {
         let ui = request(Os::Windows, &p, &command()).unwrap().ui.unwrap();
         assert!(!ui.disable && !ui.allow_input_injection);
         assert_eq!(ui.clipboard, mxc_sdk::v1::ClipboardPolicy::None);
+    }
+
+    #[test]
+    fn only_a_failed_walled_browser_run_gets_the_browser_hint() {
+        for text in ["C:/Edge/Application/MSEDGE.exe --headless=new", "C:/Chrome/Application/chrome.exe"] {
+            assert_eq!(browser_hint(true, true, text), BROWSER_HINT, "{text}");
+            assert_eq!(browser_hint(false, true, text), "", "outside the walls");
+            assert_eq!(browser_hint(true, false, text), "", "it worked");
+        }
+        for text in ["git status", "msedgewebview2.exe", "chrome extension notes"] {
+            assert_eq!(browser_hint(true, true, text), "", "{text}");
+        }
     }
 
     // ---- the drive-letter layout (S1.18e) ----

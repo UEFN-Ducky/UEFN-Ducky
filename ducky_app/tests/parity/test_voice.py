@@ -72,7 +72,12 @@ def test_dictation_errors_and_settings_pages_are_pythons(rust_store) -> None:
         assert _probe(rust_store, "settings_uri", page=page) == windows_speech._SETTINGS_PAGES.get(page), page
 
 
-def test_the_panel_methods_answer_the_same(rust_store, python) -> None:
+def test_the_panel_methods_answer_the_same(rust_store, python, monkeypatch) -> None:
+    from backend.voice import offline_engine
+
+    # Only Rust knows whether its build and this processor can run Parakeet Ultra.
+    available = plain(rust_store.call("voice_whisper_installed"))[1]["result"]["available"]
+    monkeypatch.setattr(offline_engine, "_runs_parakeet", lambda: "parakeet" in available)
     seen = []
     for backend in (python, rust_store):
         replies = []

@@ -4177,6 +4177,21 @@ export interface AppDataActionResult {
   cleared?: string[];
 }
 
+export type OfflineEngine = "whisper" | "parakeet";
+
+/** voice_whisper_installed: offline dictation on this PC, for one language ("" = detect). */
+export interface OfflineDictation {
+  /** An installed engine takes phrases in this language now. */
+  ready: boolean;
+  /** That engine, "" for none. */
+  engine: OfflineEngine | "";
+  /** The engine that fits the language best and isn't installed, "" when it is. */
+  offer: OfflineEngine | "";
+  installed: OfflineEngine[];
+  /** The engines this PC can run. */
+  available: OfflineEngine[];
+}
+
 /** One Windows dictation event from voice_win_stt_poll. */
 export interface WinSttEvent {
   t: "started" | "interim" | "final" | "speech_started" | "speech_stopped" | "error" | "ended" | "exit";
@@ -5417,8 +5432,8 @@ export interface PanelApi {
   bridge_job_poll?(
     job_id: string,
   ): Promise<Record<string, unknown> & { ok?: boolean; pending?: boolean; job_id?: string; error?: string }>;
-  voice_whisper_installed?(): Promise<boolean>;
-  voice_whisper_install?(): Promise<{ ok: boolean; error?: string }>;
+  voice_whisper_installed?(lang?: string): Promise<OfflineDictation>;
+  voice_whisper_install?(engine?: string): Promise<{ ok: boolean; error?: string }>;
   voice_whisper_transcribe?(
     audio: string,
     lang?: string,

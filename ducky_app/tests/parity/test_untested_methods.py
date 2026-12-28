@@ -161,8 +161,10 @@ CASES: list[tuple[str, tuple, Callable[[Any], str] | None, tuple[str, ...]]] = [
     ("terminal_approve_command", ("no-such-request", "once", ""), None, ()),
     # Voice
     ("voice_create_realtime_token", (), None, ()),
-    ("voice_whisper_install", (), _whisper_in_place, ()),
-    ("voice_whisper_transcribe", (_WAV,), None, ()),
+    # Whisper by name: the default engine depends on this PC's language and processor, and
+    # only Whisper is in place.
+    ("voice_whisper_install", ("whisper",), _whisper_in_place, ()),
+    ("voice_whisper_transcribe", (_WAV, "ja"), None, ()),
     ("voice_win_tts_voices_start", (), None, ("job_id",)),
     # Python bodies gone: Rust's answers, recorded (PARITY_RECORD=test_untested_methods)
     ("get_context_usage", (_GONE, ""), None, ()),

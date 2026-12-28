@@ -1,6 +1,6 @@
 /**
- * TranscriptionSession — one interface, three engines (plus offline Whisper for Windows
- * dictation when Listen is set to "whisper", localDictation.ts):
+ * TranscriptionSession — one interface, three engines (plus offline dictation on Windows,
+ * Parakeet Ultra or Whisper, when Listen is set to "whisper": localDictation.ts):
  *   windows:   Windows dictation through the desktop backend (no key, live words)
  *   webspeech: browser SpeechRecognition — phones / real browsers only
  *   openai:    OpenAI Realtime (live words) when an OpenAI key is saved
@@ -15,7 +15,7 @@
 
 import { runBridgeJob } from "../hooks/bridgeJobAsync";
 import { getApi, isRemote } from "../hooks/usePanelApi";
-import type { WinSttEvent } from "../types/panel";
+import type { OfflineEngine, WinSttEvent } from "../types/panel";
 import {
   TARGET_RATE, blobToBase64, concatFloat32, encodeWavPcm16, floatTo16BitPcm, int16ToBase64,
   isTooShortRecording, resampleLinear, startPcmCapture, type PcmCapture,
@@ -37,6 +37,8 @@ export type TranscriptionHandlers = {
   onNotice?: (message: string) => void;
   /** 0..1 mic loudness, per captured frame (engines that own the mic in this window). */
   onLevel?: (level: number) => void;
+  /** The offline engine whose download starts (state "installing" follows). */
+  onInstalling?: (engine: OfflineEngine) => void;
 };
 
 export type TranscriptionState = "idle" | "connecting" | "installing" | "listening" | "transcribing" | "error";
@@ -151,8 +153,9 @@ function currentChoice(openaiReady: boolean): BackendChoice {
 }
 
 /**
- * Warm the engine the next mic press will use: spawn the Windows speech helper,
- * or mint an OpenAI token. Cheap and idempotent — call on hover / panel open.
+ * Warm the engine the next mic press will use: spawn the Windows speech helper or mint an
+ * OpenAI token. Cheap and idempotent — call on hover / panel open. An offline model (about
+ * 500 MB of memory) loads only at the press: localDictation.ts.
  */
 export function prewarmSpeech(): void {
   void (async () => {
@@ -948,8 +951,8 @@ export function _resetWhisperDeclined(): void {
 }
 
 /**
- * Dictation — words land in the chat box; never sends. Offline Whisper is the default on the
- * Windows desktop (99 languages); system speech is the fallback.
+ * Dictation — words land in the chat box; never sends. Offline dictation is the default on the
+ * Windows desktop (100 languages); system speech is the fallback.
  */
 export function createBatchTranscriptionSession(): TranscriptionSession {
   const pref = getVoiceSettings().sttProvider;

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,6 +10,7 @@ type Callbacks = {
 };
 const mock = vi.hoisted(() => ({
   cb: null as null | Callbacks,
+  start: vi.fn(),
   abort: vi.fn(),
   stop: vi.fn(async () => {}),
 }));
@@ -18,6 +19,7 @@ vi.mock("./transcriptionSession", () => ({
   prewarmSpeech: () => {},
   createBatchTranscriptionSession: () => ({
     start: async (cb: Callbacks) => {
+      mock.start();
       mock.cb = cb;
       cb.onStateChange("listening");
     },
@@ -149,5 +151,22 @@ describe("dictation stops on send, chat switch and hidden window", () => {
     await press();
     expect(mock.stop).toHaveBeenCalledOnce();
     expect(box()).toBe("no hands");
+  });
+
+  it("Ctrl+Space with three open chats records in the visible one only", async () => {
+    render(["left", "seen", "right"].map((id) => (
+      <div key={id} data-testid={id} className={`chat-pane-root${id === "seen" ? "" : " chat-pane-root--hidden"}`}>
+        <Harness chatId={id} />
+      </div>
+    )));
+    await act(async () => { fireEvent.keyDown(document.body, { key: " ", code: "Space", ctrlKey: true }); });
+    expect(mock.start).toHaveBeenCalledOnce();
+    act(() => mock.cb!.onFinal("only here"));
+    const words = ["left", "seen", "right"].map((id) => within(screen.getByTestId(id)).getByTestId("box").textContent);
+    expect(words).toEqual(["", "only here", ""]);
+    expect(within(screen.getByTestId("seen")).getByRole("button", { name: "Stop dictation" })).toBeTruthy();
+    for (const id of ["left", "right"]) {
+      expect(within(screen.getByTestId(id)).getByRole("button", { name: "Dictate" })).toBeTruthy();
+    }
   });
 });

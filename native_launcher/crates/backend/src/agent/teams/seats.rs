@@ -359,6 +359,11 @@ fn offered(live: &Live, allowed: &[String]) -> String {
     if lines.is_empty() { " No model is ready for agents now.".into() } else { format!(" There are: {}.", lines.join("; ")) }
 }
 
+/// A refused new chat's reason, with the models there are; a shut API key's says what to do.
+fn refusal_with_offer(live: &Live, allowed: &[String], refusal: Refusal) -> String {
+    if refusal.code == "api_key_blocked" { refusal.message } else { refusal.message + &offered(live, allowed) }
+}
+
 fn choice_for_agent(live: &Live, model: &str, default_model: &str, allowed: &[String], lead: Option<&Value>) -> Resolved {
     let favorites = if model.trim().eq_ignore_ascii_case("default") { Value::Null } else { json!([like_lead(live, model, lead)]) };
     let mut result = models::resolve_model_strict(&live.catalog, &favorites, default_model);
@@ -533,12 +538,14 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
             result = Ok(ok);
         }
     }
+    let allowed = agent_keys(&settings);
     if for_agent {
-        result = refuse_paid(&live, result, &agent_keys(&settings), &chat_api_provider(&live, leader.as_ref()));
+        result = refuse_paid(&live, result, &allowed, &chat_api_provider(&live, leader.as_ref()));
     }
     let choice = match result {
         Ok(choice) => choice,
-        Err(refusal) => return Ok(refused(refusal.message)),
+        // The person picks from a menu; an agent is told what there is.
+        Err(refusal) => return Ok(refused(if for_agent { refusal_with_offer(&live, &allowed, refusal) } else { refusal.message })),
     };
     // Before the chat is made, as the lane: a refused level or account leaves nothing behind.
     let level = match edit_agent::level_for_seat(&choice, thinking).await {
@@ -629,7 +636,8 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
 pub(crate) async fn chat_fields(api: &Api, profile: Option<&Value>, model: &str, thinking: &str) -> Result<Fields, String> {
     let settings = crate::api::settings::load(api).await?;
     let favorites = if model.trim().is_empty() { profile.map(|p| p["favorite_models"].clone()).unwrap_or(json!([])) } else { json!([model.trim()]) };
-    let choice = models::resolve_model_strict(&live().await.catalog, &favorites, text(Some(settings.get("default_model"))).trim()).map_err(|r| r.message)?;
+    let live = live().await;
+    let choice = models::resolve_model_strict(&live.catalog, &favorites, text(Some(settings.get("default_model"))).trim()).map_err(|refusal| refusal_with_offer(&live, &agent_keys(&settings), refusal))?;
     let mut out = Fields::from_iter([
         ("model".to_string(), json!(choice.model)),
         ("provider".into(), json!(choice.provider)),
@@ -827,6 +835,14 @@ mod tests {
         assert_eq!(offered(&live, &[]), " There are: claude_code: opus.");
         assert_eq!(offered(&live, &["openai".into()]), " There are: claude_code: opus; openai: gpt.");
         assert_eq!(offered(&Live::default(), &[]), " No model is ready for agents now.");
+    }
+
+    #[test]
+    fn a_refused_seat_says_which_models_there_are() {
+        let live = live();
+        let refusal = |code: &'static str| Refusal { code, message: "Why.".into(), requested: "codex:nope".into(), from_default: false };
+        assert_eq!(refusal_with_offer(&live, &[], refusal("model_unavailable")), "Why. There are: claude_code: opus.");
+        assert_eq!(refusal_with_offer(&live, &[], refusal("api_key_blocked")), "Why.", "it already says what to use instead");
     }
 
     #[test]

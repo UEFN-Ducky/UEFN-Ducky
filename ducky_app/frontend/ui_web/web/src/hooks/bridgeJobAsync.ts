@@ -6,6 +6,8 @@ const FALLBACK_POLL_MS = 5000;
 /** One early look: most jobs (key checks, small reads) are done within 100 ms. */
 const FIRST_POLL_MS = 100;
 const FINAL_STATES = new Set(["done", "error", "cancelled"]);
+/** A push reaches every window, so it carries only the start of the job's id. */
+const short = (jobId: string) => jobId.slice(0, 8);
 
 /**
  * Run an allowlisted PanelApi method on a Python worker thread. Looks once after
@@ -34,7 +36,7 @@ export async function runBridgeJob<T = Record<string, unknown>>(
     const unsubscribe = subscribeAgentEvents((event) => {
       const ev = event as { type: string; job_id?: string; state?: string };
       if (ev.type !== "bridge_job_progress" || !ev.job_id || !FINAL_STATES.has(String(ev.state))) return;
-      finished.add(ev.job_id);
+      finished.add(short(ev.job_id));
       wake?.();
     });
     try {
@@ -43,10 +45,11 @@ export async function runBridgeJob<T = Record<string, unknown>>(
         throw new Error(String(started?.error || `${name} failed to start`));
       }
       const jobId = String(started.job_id);
+      const key = short(jobId);
       const deadline = Date.now() + timeoutMs;
       let wait = FIRST_POLL_MS;
       while (Date.now() < deadline) {
-        if (!finished.has(jobId)) {
+        if (!finished.has(key)) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(done, Math.min(wait, Math.max(0, deadline - Date.now())));
             function done() {
@@ -54,13 +57,13 @@ export async function runBridgeJob<T = Record<string, unknown>>(
               wake = null;
               resolve();
             }
-            wake = () => { if (finished.has(jobId)) done(); };
+            wake = () => { if (finished.has(key)) done(); };
           });
         }
         wait = FALLBACK_POLL_MS;
         const polled = await poll(jobId);
         if (polled?.pending) {
-          finished.delete(jobId);
+          finished.delete(key);
           continue;
         }
         // Non-dict Python returns arrive as { ok, result }.

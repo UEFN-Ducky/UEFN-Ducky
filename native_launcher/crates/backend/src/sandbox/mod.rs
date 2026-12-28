@@ -485,6 +485,17 @@ fn add_trust_hint_on(mac: bool, answer: &mut Value) {
     }
 }
 
+/// What to use instead of the PC's Chrome or Edge when a run with one failed inside Windows'
+/// native walls (its `command`, its output or what it left running names the browser).
+fn add_browser_hint(native_windows: bool, command: &str, answer: &mut Value) {
+    let failed = answer["ok"] == false || answer["exit_code"].as_i64().is_some_and(|code| code != 0);
+    let text = format!("{command}\n{}\n{}", said(answer), answer["stopped"].as_str().unwrap_or_default());
+    let hint = walls::windows::browser_hint(native_windows, failed, &text);
+    if !hint.is_empty() {
+        add_hint(answer, hint);
+    }
+}
+
 /// The walls' hint ([`walls::denials::HINT`]) for a failed run inside Windows' native walls
 /// whose output says access was denied: run again with `trace=true` and the answer names
 /// what the walls blocked. Only there, since a trace elsewhere can't tell; never on a traced
@@ -768,6 +779,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         drop(held);
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
+        add_browser_hint(native_windows, command, &mut out);
         loopback_hint(conv_id, &mut out);
         for hint in notes.into_iter().chain(work_hints(conv_id).await) {
             add_hint(&mut out, &hint);
@@ -834,6 +846,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         add_watchdog_reason(conv_id, &session, &mut out);
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
+        add_browser_hint(native_windows, command, &mut out);
         loopback_hint(conv_id, &mut out);
         add_denied_hint(native_windows, trace, &mut out);
         for hint in work_hints(conv_id).await {
@@ -1396,6 +1409,7 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
     if mine >= programs::MAX_PROGRAMS_PER_CHAT || all >= programs::MAX_PROGRAMS {
         return Ok(fail(format!("Too many sandbox programs running ({mine} here, {all} in all). Stop some with sandbox_stop first.")));
     }
+    let launched = program.to_string();
     let (cid, program, cwd, name, box_dir) = (conv_id.to_string(), program.to_string(), cwd.to_string(), name.to_string(), sandbox.clone());
     let git = git_vars(conv_id).await;
     let started = blocking(move || -> Result<Result<(Arc<programs::Program>, Vec<String>), Value>, String> {
@@ -1504,6 +1518,8 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
                 None => exited_at_once(&prog.name, code, &tail_text),
             });
         }
+        let native = cfg!(windows) && matches!(relay::walls_of(conv_id), Ok(relay::Walls::Native { .. }));
+        add_browser_hint(native, &launched, &mut out);
     }
     for note in &notes {
         add_hint(&mut out, note);
@@ -3361,6 +3377,25 @@ mod tests {
         assert!(fine.get("hint").is_none());
         let run = body_of("async fn run_command(");
         assert_eq!(run.matches("add_trust_hint(&mut out)").count(), 2, "the traced run and the plain one");
+    }
+
+    #[test]
+    fn a_failed_walled_browser_run_is_told_what_to_use_instead() {
+        let hint = walls::windows::BROWSER_HINT;
+        // Edge hung: the run timed out, and only what was stopped names it.
+        let mut hung = json!({"ok": false, "error": "command timed out", "stopped": "python.exe, msedge.exe", "hint": "It timed out."});
+        add_browser_hint(true, "python draw.py", &mut hung);
+        assert_eq!(hung["hint"], format!("It timed out. {hint}"));
+        let mut named = json!({"ok": false, "exit_code": 66});
+        add_browser_hint(true, "msedge.exe --headless=new", &mut named);
+        assert_eq!(named["hint"], hint);
+        let mut fine = json!({"ok": true, "exit_code": 0, "output_tail": "msedge.exe"});
+        add_browser_hint(true, "msedge.exe", &mut fine);
+        let mut elsewhere = json!({"ok": false, "exit_code": 66});
+        add_browser_hint(false, "msedge.exe", &mut elsewhere);
+        assert!(fine.get("hint").is_none() && elsewhere.get("hint").is_none(), "{fine} {elsewhere}");
+        assert_eq!(body_of("async fn run_command(").matches("add_browser_hint(native_windows, command").count(), 2, "the traced run and the plain one");
+        assert!(body_of("async fn launch(").contains("add_browser_hint(native, &launched"));
     }
 
     #[test]

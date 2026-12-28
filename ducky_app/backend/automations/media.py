@@ -907,6 +907,20 @@ def _run_once(ntype: str, backend: dict[str, Any], cfg: dict[str, Any], inputs: 
 # --------------------------------------------------------------------------- send on
 
 
+def _no_importer(path: str) -> str:
+    """Why UEFN can't import this kind of file; empty when it may (`import_check.rs: no_importer`)."""
+    name, ext = Path(path).name, Path(path).suffix.lower()
+    if ext == ".blend":
+        return f"UEFN can't read Blender files. Export {name} as FBX or GLB first."
+    if ext in (".zip", ".rar", ".7z", ".tar", ".gz"):
+        return f"{name} is an archive. Unpack it and import the file inside."
+    if ext in (".stl", ".ply", ".dae", ".3ds", ".max", ".c4d", ".lwo", ".ma", ".mb"):
+        return f"UEFN can't import {ext} files. Turn {name} into FBX or GLB first."
+    if ext in (".exe", ".dll", ".html", ".htm"):
+        return f"{name} is no model, picture or sound."
+    return ""
+
+
 def send_to_uefn(cfg: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
     """Import files into the open UEFN project's Content Browser (needs UEFN running).
     A list (every animation, every picture) imports each one."""
@@ -919,12 +933,16 @@ def send_to_uefn(cfg: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "UEFN tools are off: turn on the UEFN plugin."}
     folder = str(inputs.get("folder") or cfg.get("folder") or "").strip() or "Ducky"
     assets: list[str] = []
-    for item in items[:50]:
-        path = path_of(item)
+    paths = [path_of(item) for item in items[:50]]
+    for path in paths:  # all of them first: a list is never left half imported
         if path.lower().startswith(("http://", "https://", "data:")):
             return {"ok": False, "error": "Send to UEFN takes files on this PC; wire a generator's file or pick one."}
         if not Path(path).is_file():
             return {"ok": False, "error": f"{Path(path).name} isn't on this PC any more."}
+        why = _no_importer(path)
+        if why:
+            return {"ok": False, "error": why}
+    for path in paths:
         try:
             data = _parse(fn(source_file=path, destination_path=folder, replace_existing=cfg.get("replace") is not False))
         except RuntimeError as exc:

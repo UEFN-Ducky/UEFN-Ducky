@@ -1,7 +1,8 @@
 //! Voice for chats (`backend/voice/`, `panel_chats/voice.py`): offline read-aloud on
 //! every OS ([`speech`]), dictation (Windows' engine in [`dictation`], a recorder plus
-//! OpenAI transcription elsewhere in [`mic`]), local Whisper ([`whisper`]), OpenAI speech
-//! ([`openai`]) and the live voice lane's prompts ([`lane`]).
+//! OpenAI transcription elsewhere in [`mic`]), offline dictation ([`offline`] picks Parakeet
+//! Ultra ([`parakeet`]) or Whisper ([`whisper`]) for each phrase), OpenAI speech ([`openai`])
+//! and the live voice lane's prompts ([`lane`]).
 //!
 //! [`methods`] is this area's part of the route table; [`routes`] adds the test-only probe
 //! (`/__rs/voice/<what>`).
@@ -16,7 +17,9 @@
 pub mod dictation;
 pub mod lane;
 pub mod mic;
+pub mod offline;
 pub mod openai;
+pub mod parakeet;
 pub mod speech;
 pub mod tools;
 pub mod whisper;
@@ -124,20 +127,17 @@ async fn voice_win_tts_poll(_api: Arc<Api>, args: Fields) -> Result<Value, Strin
     Ok(job_poll(&text(&args, "job_id")))
 }
 
-async fn voice_whisper_installed(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    let ready = whisper::installed().await;
-    if ready && cfg!(windows) {
-        whisper::warm();
-    }
-    Ok(json!(ready))
+// The `voice_whisper_*` names are from when Whisper was the only offline engine.
+async fn voice_whisper_installed(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    Ok(offline::status(&text(&args, "lang")).await)
 }
 
-async fn voice_whisper_install(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    Ok(whisper::install().await)
+async fn voice_whisper_install(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    Ok(offline::install(&text(&args, "engine")).await)
 }
 
 async fn voice_whisper_transcribe(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(whisper::transcribe(&text(&args, "b64_audio"), &text(&args, "lang"), &text(&args, "prompt")).await)
+    Ok(offline::transcribe(&text(&args, "b64_audio"), &text(&args, "lang"), &text(&args, "prompt")).await)
 }
 
 async fn voice_transcribe_audio(api: Arc<Api>, args: Fields) -> Result<Value, String> {
