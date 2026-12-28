@@ -1258,6 +1258,26 @@ impl PodmanDriver {
 /// (walls soak-x64: the VM back up a minute after its idle stop).
 static LOOKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// [`LOOKING`] covers this process only: a look of another Ducky can still boot the distro right
+/// after its stop, and whoever copies or swaps its disk next finds it in use. Ended again until
+/// two looks find it off. True: it was back.
+fn end_while_back(back: &dyn Fn() -> bool, end: &dyn Fn() -> bool, pause: Duration) -> bool {
+    let (mut was, mut off) = (false, 0);
+    for _ in 0..10 {
+        std::thread::sleep(pause);
+        if back() {
+            (was, off) = (true, 0);
+            end();
+        } else {
+            off += 1;
+            if off == 2 {
+                break;
+            }
+        }
+    }
+    was
+}
+
 impl Driver for PodmanDriver {
     fn probe(&self) -> Probes {
         let mut p = Probes::default();
@@ -1352,16 +1372,20 @@ impl Driver for PodmanDriver {
                 // Meant to stop: nothing noted before it comes back by itself.
                 super::windows::forget_stopped();
                 let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
-                self.must("podman machine stop", ran).or_else(|error| {
-                    // A stop that hung or failed leaves WSL holding the machine's disk: end
-                    // Ducky's own distro, never another one or all of WSL.
+                // Ducky's own distro, never another one or all of WSL.
+                let end = || {
                     let mut wsl = Command::new("wsl.exe");
                     no_window(&mut wsl).args(own_distro_end_args(&self.machine));
-                    match run_limited(wsl, CALL_LIMIT) {
-                        Ok(Ran { ok: true, .. }) => Ok(()),
-                        _ => Err(error),
-                    }
-                })
+                    run_limited(wsl, CALL_LIMIT).is_ok_and(|ran| ran.ok)
+                };
+                // A stop that hung or failed leaves WSL holding the machine's disk.
+                self.must("podman machine stop", ran).or_else(|error| if end() { Ok(()) } else { Err(error) })?;
+                // One that another Ducky starts for its own work stays up.
+                let back = || !self.bringing_up_elsewhere() && self.distro_word() == DistroWord::Running;
+                if end_while_back(&back, &end, Duration::from_secs(1)) {
+                    eprintln!("sandbox_vm: pid {} the VM was up again right after its stop and was stopped once more", std::process::id());
+                }
+                Ok(())
             }
             Os::MacOs | Os::Linux => {
                 let ran = self.run_tool(&["stop", &self.machine], CALL_LIMIT);
@@ -3859,6 +3883,35 @@ pub(crate) mod tests {
         let look = LOOKING.read().unwrap_or_else(|p| p.into_inner());
         assert!(LOOKING.try_write().is_err(), "a stop waits for a look in flight");
         drop(look);
+    }
+
+    /// A snapshot failed on it: the VM ran again while its disk was copied, and Ducky had not
+    /// started it.
+    #[test]
+    fn a_distro_that_is_back_right_after_its_stop_is_ended_again() {
+        // What each look finds, and how often the distro is ended for it.
+        for (looks, ends) in [(&[false, false][..], 0), (&[true, false, false], 1), (&[false, true, false, false], 1), (&[true, true, false, false], 2)] {
+            let (at, ended) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let back = || {
+                at.set(at.get() + 1);
+                looks[at.get() - 1]
+            };
+            let end = || {
+                ended.set(ended.get() + 1);
+                true
+            };
+            assert_eq!(end_while_back(&back, &end, Duration::ZERO), ends > 0, "{looks:?}");
+            assert_eq!((at.get(), ended.get()), (looks.len(), ends), "{looks:?}");
+        }
+        // One that comes back every time has an end too.
+        let ended = std::cell::Cell::new(0);
+        assert!(end_while_back(&|| true, &|| { ended.set(ended.get() + 1); false }, Duration::ZERO));
+        assert_eq!(ended.get(), 10);
+        // The Windows stop asks for it, and leaves a machine alone that another Ducky brings up.
+        let source = include_str!("engine.rs").replace("\r\n", "\n");
+        let stop = &source[source.find("    fn stop(&self) -> VmResult<()> {\n        match self.os").unwrap()..];
+        let stop = &stop[..stop.find("Os::MacOs | Os::Linux").unwrap()];
+        assert!(stop.contains("end_while_back(") && stop.contains("!self.bringing_up_elsewhere() &&"), "{stop}");
     }
 
     #[test]

@@ -68,7 +68,7 @@ def test_both_builds_unpack_the_verse_grammar_before_building():
 
 
 def test_every_build_job_runs_python_in_utf8():
-    for name in ("linux-build", "windows-tests", "windows-build", "windows-installer-check", "publish"):
+    for name in ("linux-build", "windows-tests", "windows-slow-tests", "windows-build", "windows-installer-check", "publish"):
         assert _jobs()[name]["env"]["PYTHONUTF8"] == "1", name
 
 
@@ -101,6 +101,22 @@ def test_each_secret_stays_with_the_job_that_needs_it():
     upload = next(s for s in jobs["publish"]["steps"] if s.get("name") == "Upload to the Store")
     assert "--no-commit" in upload["run"]  # main takes pushes only from an admin
     assert "git push" not in yaml.safe_dump(jobs["publish"])
+
+
+def test_the_slow_tests_have_a_job_of_their_own_that_blocks_like_the_suite():
+    """tests/perf measures memory and time: beside the whole suite on four cores it turned red."""
+    jobs, gb = _jobs(), _builds()
+    suite, slow = jobs["windows-tests"], jobs["windows-slow-tests"]
+    assert suite["env"]["DUCKY_SLOW_TESTS_ELSEWHERE"] == "1" and "DUCKY_SLOW_TESTS_ELSEWHERE" not in slow["env"]
+    assert slow["steps"][-1]["run"].strip().endswith("release/publish_app.py --slow-tests")
+    assert (slow["if"], slow["needs"], slow["runs-on"]) == (suite["if"], suite["needs"], suite["runs-on"])  # beside it, in the same runs
+    assert not slow.get("continue-on-error") and not any(s.get("continue-on-error") for s in slow["steps"])
+    assert slow["timeout-minutes"] >= 150
+    for waits in ("publish", "tests-passed"):  # an ARM run reads "all tests passed" of the Intel one
+        assert {"windows-tests", "windows-slow-tests"} <= set(jobs[waits]["needs"]), waits
+    for build in ("windows-x64", "windows-arm64"):
+        assert {"windows-tests", "windows-slow-tests"} <= set(gb.needed_jobs(build)), build
+    assert not {"windows-tests", "windows-slow-tests"} & set(gb.needed_jobs("windows-arm64", "5"))
 
 
 def test_verse_grammar_unpacks_and_a_real_release_needs_the_secret(tmp_path):
@@ -1063,6 +1079,7 @@ def test_the_disk_row_says_what_its_pc_has_left_and_every_case_ends_by_itself():
     by = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
     # GitHub's agent starts the default distro every half minute: never a VM of Ducky's here.
     assert "matrix.case == 'next-vm-x64'" in by["Default distro"]["if"]
+    assert "matrix.case == 'next-round-x64'" in by["Default distro"]["if"]  # a snapshot copies its disk
     tests = by["Tests"]["run"]
     watch = tests.split('if [ "$CASE" = next-vm-x64 ]; then', 1)[1].split("\nfi\n", 1)[0]
     assert "/proc/meminfo" in watch and "df -m /c /d" in watch and "sleep 30" in watch and "trap 'kill '$!'" in watch
