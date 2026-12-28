@@ -73,6 +73,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         sandbox_k8s_load,
         sandbox_k8s_stop,
         sandbox_os,
+        sandbox_disk,
         sandbox_copy_in,
         sandbox_publish,
         sandbox_debug,
@@ -2165,6 +2166,26 @@ async fn sandbox_os(args: Value, who: Value) -> Value {
     reply(&args, &out)
 }
 
+// ── the disk: every sandbox's size and keep note, this chat's own note ──────────────────────
+
+/// `sandbox_disk(keep, hours, release)`: no argument reads every sandbox on this PC (size, owner
+/// chat, keep note, what the next sweep does); `keep` leaves this chat's keep note for `hours`,
+/// `release=true` takes it away. Only this chat's own note ever changes.
+async fn sandbox_disk(args: Value, who: Value) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let Some(api) = crate::bridge::island_host::app() else {
+        return reply(&args, &json!({"ok": false, "error": "Ducky's window didn't answer (this is not the app process). Is Ducky open?"}));
+    };
+    // An empty `keep` is a read, as the mode gate counts it (`catalog::is_read_call`).
+    let keep = args.get("keep").and_then(Value::as_str).map(str::trim).filter(|why| !why.is_empty()).map(str::to_string);
+    let release = args.get("release").and_then(Value::as_bool) == Some(true);
+    let hours = args.get("hours").and_then(Value::as_f64).unwrap_or(0.0);
+    reply(&args, &super::disk(api, &me.chat, keep, hours, release).await)
+}
+
 // ── one container of this chat: copy a file in, open a port, debug ──────────────────────────
 
 /// A change on the container `args.name` names, made by its feature's `agent`: the caller first,
@@ -3328,7 +3349,7 @@ mod tests {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 49);
+        assert_eq!(super::tools().len(), 50);
         assert!(super::planned_tools().is_empty());
     }
 

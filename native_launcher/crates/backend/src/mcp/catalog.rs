@@ -538,6 +538,10 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
     // OS13: no `os` reads the chat's sandbox OS and the choices; `os` sets it after the Allow card.
     SandboxTool { name: "sandbox_os", step: "OS13", live: true, access: Access::ReadUnless(&["os"]), preview: NeedsPreview::Never,
         args: &[("os", "string", false)], streams: false, cancellable: false, timeout_s: 60, max_output_chars: 4_000 },
+    // The disk (`sandbox::keep`): no argument reads every sandbox on this PC; `keep` or `release`
+    // changes this chat's own keep note.
+    SandboxTool { name: "sandbox_disk", step: "keep", live: true, access: Access::ReadUnless(&["keep", "release"]), preview: NeedsPreview::Never,
+        args: &[("keep", "string", false), ("hours", "number", false), ("release", "boolean", false)], streams: false, cancellable: false, timeout_s: 120, max_output_chars: 16_000 },
     // Containers: each acts on one container or service of the calling chat.
     SandboxTool { name: "sandbox_copy_in", step: "at-table", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("name", "string", true), ("path", "string", true), ("target", "string", true), ("replace", "boolean", false)],
@@ -628,6 +632,7 @@ pub const REFUSES: &[(&str, &str)] = &[
     ("sandbox_k8s_load", "Refuses images this chat didn't build."),
     ("sandbox_k8s_stop", "remove=true deletes it; refused while it holds persistent volume claims."),
     ("sandbox_os", "Refuses any other os, and setting it in Ask and Plan mode."),
+    ("sandbox_disk", "Changes only this chat's own keep note, never in Ask and Plan mode; deletes nothing."),
     ("sandbox_copy_in", "Refuses another chat's container, and a path outside this chat's sandbox."),
     ("sandbox_publish", "Refuses another chat's service; never opens a port beyond this PC."),
     ("sandbox_debug", "Refuses another chat's container, and Ask and Plan mode."),
@@ -807,6 +812,9 @@ pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
     ("sandbox_os", r#"{}"#),
     ("sandbox_os", r#"{"os": "ubuntu"}"#),
     ("sandbox_os", r#"{"os": "pc"}"#),
+    ("sandbox_disk", r#"{}"#),
+    ("sandbox_disk", r#"{"keep": "the release guard runs from this sandbox until the deploy ends", "hours": 6}"#),
+    ("sandbox_disk", r#"{"release": true}"#),
     ("sandbox_copy_in", r#"{"name": "web", "path": "work/app.conf", "target": "/etc/app.conf"}"#),
     ("sandbox_publish", r#"{"name": "shop/api", "port": 8080}"#),
     ("sandbox_debug", r#"{"name": "shop/api", "command": "ps aux"}"#),

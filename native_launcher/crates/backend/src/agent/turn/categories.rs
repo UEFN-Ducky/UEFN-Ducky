@@ -112,7 +112,7 @@ const PANEL: &[&str] = &[
     "sandbox_clear", "sandbox_stats", "sandbox_limits", "sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status",
     "sandbox_events", "sandbox_project_preview", "sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel", "sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs",
     "sandbox_volume_attach", "sandbox_volume_detach", "sandbox_image_build", "sandbox_kube_apply", "sandbox_kube_delete", "sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load",
-    "sandbox_k8s_stop", "sandbox_os", "sandbox_copy_in", "sandbox_publish", "sandbox_debug", "sandbox_image_search",
+    "sandbox_k8s_stop", "sandbox_os", "sandbox_disk", "sandbox_copy_in", "sandbox_publish", "sandbox_debug", "sandbox_image_search",
     "sandbox_image_report", "sandbox_stack_watch", "sandbox_revisions", "sandbox_models", "sandbox_stack_job",
     "sandbox_k8s_port", "sandbox_template", "sandbox_connections", "sandbox_image_save", "ducky_health", "ducky_self_care", "ducky_generate_image", "ducky_get_local_project", "ducky_list_projects",
     "ducky_set_project", "ducky_launch_uefn", "ducky_sync_project_to_uefn", "ducky_get_errors", "ducky_agent_transcript",

@@ -101,6 +101,8 @@ def test_agents_clean_their_own_scratch_and_commit_as_they_go() -> None:
     assert "SolarisEditor." not in AGENT_HARD_RULES  # rules name the tool, never its toolset
     assert "never a chore for the person" in AGENT_HARD_RULES
     assert "commit and push each repo as you finish" in AGENT_HARD_RULES
+    # Dec 28 2026: agents left 70 GB of sandboxes and build folders on the person's disk.
+    assert 'Your sandbox: `sandbox_clear()`, or `sandbox_disk(keep="<why>")`.' in AGENT_HARD_RULES
     # Fortnite catalog is allowed; the cook bug is placement method, not the folder.
     assert "never spawn or scatter" not in AGENT_HARD_RULES
 

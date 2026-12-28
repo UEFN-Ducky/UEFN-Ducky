@@ -28,6 +28,7 @@ pub mod http;
 pub mod image_archive;
 pub mod inspect;
 pub mod inventory;
+pub mod keep;
 pub mod kube_check;
 pub mod launchers;
 pub mod local_servers;
@@ -2044,10 +2045,11 @@ async fn deleted_chats(api: &Arc<Api>) -> Vec<String> {
     gone
 }
 
-/// The chats whose sandbox a prune may clear now: unused for two weeks, or whose chat this
-/// store has no row for and unused for an hour (`paths::ORPHAN_AFTER_S`: another process's chat
-/// in use is never one), none with a running program, none that launched an app. `Err`: why
-/// this prune is refused as a whole (`paths::prunable`).
+/// The chats whose sandbox a prune may clear now: unused past `keep::rules_now()` (two days,
+/// half a day on a nearly full disk), or whose chat this store has no row for and unused for an
+/// hour (`paths::ORPHAN_AFTER_S`: another process's chat in use is never one), none with a
+/// running program, a live keep note or an app it launched. `Err`: why this prune is refused as
+/// a whole (`paths::prunable`).
 pub(crate) async fn prunable(api: &Arc<Api>) -> Result<Vec<String>, String> {
     let stores_chats = match api.repos.chats().await {
         Ok(chats) => chats.has_rows().await.unwrap_or(false),
@@ -2058,9 +2060,104 @@ pub(crate) async fn prunable(api: &Arc<Api>) -> Result<Vec<String>, String> {
     blocking(move || {
         let exists = |id: &str| !gone.iter().any(|g| g == id);
         let spared = |id: &str| busy.iter().any(|b| b == id) || !paths::sandbox_dir(id, false).is_ok_and(|dir| launches(&paths::events(&dir)).is_empty());
-        paths::prunable(paths::now(), stores_chats, &exists, &spared)
+        paths::prunable(paths::now(), keep::rules_now().remove_after_s, stores_chats, &exists, &spared)
     })
     .await?
+}
+
+/// The sweep's first pass after the backend starts, then one every half hour.
+const SWEEP_FIRST: Duration = Duration::from_secs(120);
+const SWEEP_EVERY: Duration = Duration::from_secs(1800);
+static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One pass of the disk sweep (`keep`): every sandbox [`prunable`] names is cleared, idle ones
+/// lose their build folders, and an overfull shared build folder is emptied. What it freed.
+pub(crate) async fn sweep(api: &Arc<Api>) -> Value {
+    *locked(&LAST_PRUNE) = Some(Instant::now());
+    let cleared = match prunable(api).await {
+        Ok(ids) => ids,
+        Err(why) => {
+            tracing::warn!(target: "sandbox", "sandbox prune stopped: {why}");
+            Vec::new()
+        }
+    };
+    for id in &cleared {
+        let _ = clear(api, id).await;
+    }
+    programs::reap().await;
+    let busy: Vec<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
+    let swept = blocking(move || {
+        let (now, rules) = (paths::now(), keep::rules_now());
+        let builds = keep::sweep_builds(&paths::list_sandboxes(), now, &rules, &|id| busy.iter().any(|b| b == id));
+        let shared = keep::sweep_shared(&paths::cargo_target_root(), now, !busy.is_empty());
+        (builds, shared, rules)
+    })
+    .await;
+    let Ok((builds, shared, rules)) = swept else { return fail("The sweep stopped unexpectedly.") };
+    let freed = builds.bytes + shared.unwrap_or(0);
+    if !cleared.is_empty() || freed > 0 {
+        tracing::info!(target: "sandbox", "sandbox sweep: {} sandboxes cleared, {} build folders and {:.2} GB freed", cleared.len(), builds.folders.len(), keep::gb(freed));
+    }
+    json!({
+        "ok": true, "sandboxes_cleared": cleared, "build_folders_removed": builds.folders.len(), "freed_gb": keep::gb(freed),
+        "shared_build_folder_emptied": shared.is_some(), "low_disk": rules.low_disk,
+        "kept": builds.kept.iter().map(|(id, why)| json!({"conv_id": id, "reason": why})).collect::<Vec<_>>(),
+    })
+}
+
+/// The sweep on a timer, once per backend. A weak handle: the loop ends with the app.
+pub fn start_sweeper(api: Arc<Api>) {
+    if SWEEPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let api = Arc::downgrade(&api);
+    tokio::spawn(async move {
+        tokio::time::sleep(SWEEP_FIRST).await;
+        loop {
+            let Some(app) = api.upgrade() else { return };
+            sweep(&app).await;
+            drop(app);
+            tokio::time::sleep(SWEEP_EVERY).await;
+        }
+    });
+}
+
+/// `sandbox_disk` for `chat`: `keep` leaves its keep note (for `hours`), `release` takes it
+/// away, neither reads every sandbox's size, owner, note and what the next sweep does.
+pub(crate) async fn disk(api: &Arc<Api>, chat: &str, keep_reason: Option<String>, hours: f64, release: bool) -> Value {
+    let cid = chat.to_string();
+    if release || keep_reason.is_some() {
+        let out = blocking(move || {
+            let sandbox = paths::sandbox_dir(&cid, false)?;
+            if release {
+                let had = keep::release(&sandbox);
+                return Ok(json!({"ok": true, "released": had, "note": if had { "The keep note is gone: the sweep's limits apply to this sandbox again." } else { "This sandbox had no keep note." }}));
+            }
+            let kept = keep::write(&sandbox, &cid, &keep_reason.unwrap_or_default(), hours, paths::now())?;
+            Ok::<_, String>(json!({"ok": true, "keep": kept, "note": "The sweep leaves this sandbox alone until then. sandbox_clear it, or sandbox_disk(release=true), once it can go."}))
+        })
+        .await;
+        return dispatch::answer(out.and_then(|out| out));
+    }
+    programs::reap().await;
+    let busy: Vec<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
+    let Ok(mut out) = blocking(move || {
+        let rows = paths::list_sandboxes();
+        let free = keep::free_now();
+        keep::report(&rows, paths::now(), &keep::rules(free), &|id| busy.iter().any(|b| b == id), &paths::cargo_target_root(), free)
+    })
+    .await
+    else {
+        return fail("Reading the sandboxes stopped unexpectedly.");
+    };
+    if let Some(rows) = out["sandboxes"].as_array_mut() {
+        for row in rows {
+            let id = crate::store::pyjson::pystr(&row["conv_id"]);
+            row["title"] = json!(chat_title(api, &id).await);
+            row["yours"] = json!(id == chat);
+        }
+    }
+    out
 }
 
 /// At most once an hour: every sandbox [`prunable`] names is cleared.

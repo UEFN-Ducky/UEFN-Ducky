@@ -915,6 +915,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if owns_service("DUCKY_TEAM_KEEPER") {
         agent::teams::keep::start_ticker(Arc::clone(&api));
     }
+    // The sandbox sweep: forgotten sandboxes and build folders go, ones with a keep note stay.
+    if owns_service("DUCKY_SANDBOX_SWEEP") {
+        sandbox::start_sweeper(Arc::clone(&api));
+    }
     // The session services: the newest-bits ship and the Ducky sync loop between your PCs.
     if owns_service("DUCKY_APP_SERVICES") {
         app_services::start(Arc::clone(&api));
@@ -1254,7 +1258,7 @@ mod tests {
     }
 
     /// Every background service `serve` starts, by its flag.
-    const SERVICES: [&str; 12] = [
+    const SERVICES: [&str; 13] = [
         "DUCKY_USAGE_SENDER",
         "DUCKY_INSTALL_REFRESH",
         "DUCKY_SHARED_MCP_START",
@@ -1264,6 +1268,7 @@ mod tests {
         "DUCKY_EDIT_WATCH",
         "DUCKY_SOCKET_WATCH",
         "DUCKY_TEAM_KEEPER",
+        "DUCKY_SANDBOX_SWEEP",
         "DUCKY_APP_SERVICES",
         "DUCKY_SHELL_ENTRIES",
         "DUCKY_PLUGIN_UPDATES",

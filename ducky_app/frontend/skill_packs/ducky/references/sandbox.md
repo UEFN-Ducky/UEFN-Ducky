@@ -106,6 +106,28 @@ engine. Run in an image with `sandbox_run(command, image="<image>")` and build o
   `sandbox_run("timeout 60 <command>")`. On a timeout the sandbox stops what it left running.
 - `sandbox_stop(pid)`, `sandbox_clear()`: stop, or delete everything (worktrees removed too).
 
+## Cleaning up, and keep notes
+
+Clear your sandbox when its work is done (`sandbox_clear()`): committed work is in the repo,
+so nothing is lost. Ducky also sweeps by itself every half hour:
+
+- **6 hours unused:** the sandbox's build folders go (`temp/cargo-target` and every `target` folder
+  marked as a cache). Its code stays.
+- **2 days unused:** the whole sandbox goes.
+- **Under 50 GB free on the disk:** 1 hour and 12 hours.
+- **Shared Rust build folder over 40 GB:** emptied when no sandbox program runs and no build wrote
+  to it for half an hour.
+- **Never swept:** a sandbox with a running program or a live keep note.
+
+A sandbox that must outlive your work (a guard or a release still running, a build the person
+waits on) gets a keep note: `sandbox_disk(keep="the release guard runs from here until the deploy ends", hours=6)`.
+24 hours when not given, 168 at most; `sandbox_disk(release=true)` takes it away.
+
+`sandbox_disk()` lists every sandbox on the PC: size, chat title, hours unused, programs, keep
+note and what the next sweep does to it, plus the shared build folder and the free space. Read it
+before you delete another chat's sandbox, and to answer "what fills my disk?". A sandbox with a
+keep note is that chat's: tell the person its reason instead of deleting it.
+
 Open every picture with `view_image(path)` and describe what you see.
 
 ## Build a web page or app

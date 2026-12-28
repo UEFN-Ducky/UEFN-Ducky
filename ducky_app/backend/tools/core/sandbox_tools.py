@@ -541,6 +541,21 @@ def sandbox_os(os: str = None, pretty: bool = False) -> str:  # type: ignore[ass
 
 
 @mcp.tool()
+def sandbox_disk(keep: str = "", hours: float = 0.0, release: bool = False, pretty: bool = False) -> str:
+    """Every sandbox on this PC: its size, chat, last use, whether a program runs, its keep
+    note and what Ducky's sweep does to it next, plus the shared build folder and free space.
+    Read it before you delete another chat's sandbox or tell the person what fills the disk.
+    The sweep removes build folders after 6 hours unused and a sandbox after 2 days (1 hour and
+    12 hours when the disk is nearly full). keep='<why>': this chat's sandbox is spared for
+    hours (24 when not given, 168 at most), only when it must outlive your work, like a guard
+    still running. release=true takes the note away.
+    Changes only this chat's own keep note, never in Ask and Plan mode; deletes nothing."""
+    if release or keep.strip():
+        return tool_json(_forward("disk", keep=keep, hours=hours, release=bool(release)), pretty=pretty)
+    return tool_json(_forward("disk"), pretty=pretty)
+
+
+@mcp.tool()
 def sandbox_copy_in(name: str, path: str, target: str, replace: bool = False, pretty: bool = False) -> str:
     """Copy one file from this chat's sandbox into one of its running containers. Asks first
     unless the chat allows sandbox commands.
