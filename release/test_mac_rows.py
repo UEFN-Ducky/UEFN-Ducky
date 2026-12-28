@@ -3,6 +3,7 @@ git repository and a stand-in GitHub; no network."""
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -185,6 +186,23 @@ NOT_TESTED_THERE = {
     "ducky_app/frontend/ui_web/": "the Sandbox tab's page: vitest runs in every release",
     "ducky_app/frontend/skill_packs/": "texts agents read",
 }
+# The sandbox's code names them, and they are the same on every system: the whole Rust suite runs
+# in every Windows release.
+CALLED_ONLY = {
+    "agent/": "chats and teams that hear about a sandbox",
+    "api/project_files.rs": "a team member's folders",
+    "api/usage_events.rs": "counters",
+    "bridge/": "the running app and the projects it knows",
+    "guard.rs": "how long any request may run",
+    "notify/": "notifications",
+    "port_window/": "the Choose file window",
+    "skills/memory.rs": "the time as text",
+    "sources/known.rs": "links to a chat's pictures",
+    "store/": "the database (what seals a login is on PATHS)",
+    "tools/panel/settings_schema.rs": "the table of every setting: nearly each release adds one",
+    "tools_web/text.rs": "which addresses are public",
+    "workflows/scheduler.rs": "when a timed job is due",
+}
 
 
 def test_the_big_rows_are_the_workflows(tmp_path, monkeypatch) -> None:
@@ -205,4 +223,21 @@ def test_every_sandbox_file_is_on_a_list() -> None:
     for path in NOT_TESTED_THERE:
         assert any(f.startswith(path) for f in files), f"{path} is gone"
     lost = [f for f in files if "sandbox" in f.lower() and not f.startswith((*mac_rows.PATHS, *NOT_TESTED_THERE))]
+    assert not lost, "\n".join(lost)
+
+
+def test_every_file_the_sandbox_calls_is_on_a_list() -> None:
+    """A file its code names as `crate::...` belongs to PATHS, or to CALLED_ONLY with its reason."""
+    crate = "native_launcher/crates/backend/src/"
+    called: dict[str, str] = {}
+    for file in (ROOT / crate / "sandbox").rglob("*.rs"):
+        for path in re.findall(r"\bcrate::((?:[a-z_0-9]+::)*[a-z_0-9]+)", file.read_text(encoding="utf-8")):
+            parts = path.split("::")
+            names = (f"{'/'.join(parts[:n])}{end}" for n in range(len(parts), 0, -1) for end in (".rs", "/mod.rs"))
+            if name := next((n for n in names if (ROOT / crate / n).is_file()), ""):
+                called.setdefault(name, file.name)
+    for path in CALLED_ONLY:
+        assert any(name.startswith(path) for name in called), f"{path}: the sandbox calls it no more"
+    lost = [f"{name} (from {by})" for name, by in sorted(called.items())
+            if not f"{crate}{name}".startswith(mac_rows.PATHS) and not name.startswith(tuple(CALLED_ONLY))]
     assert not lost, "\n".join(lost)
