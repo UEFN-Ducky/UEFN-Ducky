@@ -1063,6 +1063,7 @@ def test_the_disk_row_says_what_its_pc_has_left_and_every_case_ends_by_itself():
     by = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
     # GitHub's agent starts the default distro every half minute: never a VM of Ducky's here.
     assert "matrix.case == 'next-vm-x64'" in by["Default distro"]["if"]
+    assert "matrix.case == 'next-round-x64'" in by["Default distro"]["if"]  # a snapshot copies its disk
     tests = by["Tests"]["run"]
     watch = tests.split('if [ "$CASE" = next-vm-x64 ]; then', 1)[1].split("\nfi\n", 1)[0]
     assert "/proc/meminfo" in watch and "df -m /c /d" in watch and "sleep 30" in watch and "trap 'kill '$!'" in watch
