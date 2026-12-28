@@ -1169,6 +1169,20 @@ impl Commands for Vm {
         self.jobs.once(op, |cancel| self.job(owner, job, cancel))
     }
 
+    /// The state is asked once: a stop that begins after it ends the listing, and nothing starts
+    /// the machine again. (An inventory read a second after the idle stop began waited it out
+    /// and woke the machine: walls vm-x64-soak-idle.)
+    fn run_awake(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        match self.engine.state() {
+            EngineState::Ready => self.jobs.once(op, |cancel| self.podman_job(job, cancel)),
+            EngineState::Starting => self.run(op, owner, job),
+            state => {
+                gate(&state)?;
+                Err(VmError::Refused { reason: "the sandbox VM is asleep".into(), fix: "Start it on the Sandbox tab, or run something in it.".into() })
+            }
+        }
+    }
+
     /// The same gate and wake as a job's.
     fn wake(&self) -> VmResult<()> {
         match self.engine.state() {
@@ -3117,6 +3131,22 @@ mod tests {
         let (vm, fake, client) = asleep(Duration::from_millis(400));
         assert_eq!(Commands::wake(&*vm), Ok(()));
         assert_eq!((fake.starts.load(Ordering::SeqCst), fake.state.lock().unwrap().1, client.calls.lock().unwrap().len()), (1, true, 0));
+    }
+
+    #[test]
+    fn a_listing_sent_while_the_vm_goes_to_sleep_never_wakes_it() {
+        let listing = podman_job(&crate::sandbox::rows::PS_ALL);
+        let (vm, fake, client) = asleep(Duration::ZERO);
+        assert!(matches!(vm.run_awake(&OperationKey("list-1".into()), &owner(), &listing), Err(VmError::Refused { reason, .. }) if reason.contains("asleep")));
+        assert_eq!((fake.starts.load(Ordering::SeqCst), client.calls.lock().unwrap().len()), (0, 0));
+        // As the inventory holds it: shared, behind the trait.
+        let engine: Arc<dyn Engine> = Arc::new(Arc::clone(&vm));
+        assert!(engine.run_awake(&OperationKey("list-2".into()), &owner(), &listing).is_err());
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        // A machine that is up answers.
+        let (vm, fake, client) = with_fake_client((true, true));
+        assert_eq!(vm.run_awake(&OperationKey("list-3".into()), &owner(), &listing).unwrap().exit_code, 0);
+        assert_eq!((fake.starts.load(Ordering::SeqCst), client.calls.lock().unwrap().len()), (0, 1));
     }
 
     #[test]
