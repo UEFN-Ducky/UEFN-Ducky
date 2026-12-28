@@ -698,6 +698,8 @@ pub const USERS_LOCK: &str = ".users.lock";
 
 /// The machine has no container but kind's nodes: a cluster runs when this prints one.
 const NODES_UP: &str = "podman ps -q";
+/// Why a stop leaves the machine on: somebody's cluster is at work in it.
+const CLUSTER_RUNS: &str = "a cluster runs on it";
 
 /// The cluster machines' lock files: this user's temp folder, which every Ducky data folder on
 /// the PC shares (each live case has a data folder of its own, while the Mac's cluster VM is one
@@ -967,11 +969,26 @@ impl<H: Host> ClusterMachine<H> {
         }
         match self.host.shell(true, NODES_UP).await {
             Ok(nodes) if nodes.trim().is_empty() => {}
-            Ok(_) => return Answer::Kept("a cluster runs on it".into()),
+            Ok(_) => return Answer::Kept(CLUSTER_RUNS.into()),
             // Off already, or it can't say what runs in it.
             Err(why) => return Answer::Kept(format!("it does not answer ({why})")),
         }
         match self.host.stop().await {
+            Ok(()) => Answer::Stopped,
+            Err(why) => Answer::Failed(why),
+        }
+    }
+
+    /// The sandbox VM's disk is about to be swapped: this machine goes off first when no cluster
+    /// needs it, whoever brought it up. Its own idle stop comes ten minutes later.
+    pub async fn make_way(&self) -> Answer {
+        if !self.is_up() {
+            return self.stop_free().await;
+        }
+        if !self.free_at_close() {
+            return Answer::Kept(CLUSTER_RUNS.into());
+        }
+        match self.stop().await {
             Ok(()) => Answer::Stopped,
             Err(why) => Answer::Failed(why),
         }
@@ -2103,18 +2120,22 @@ pub fn data_dir() -> PathBuf {
     crate::app_data_dir().join("vm").join("k8s")
 }
 
+/// The cluster machine's name kept in `data`; None before the first cluster.
+#[allow(clippy::disallowed_methods)] // a small file, called from spawn_blocking or tests
+fn kept_name(data: &Path) -> Option<String> {
+    let kept = std::fs::read_to_string(data.join("machine-name")).ok()?;
+    let name = kept.trim();
+    let valid = name.starts_with("uefn-ducky-") && name.ends_with("-k8s") && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    valid.then(|| name.to_string())
+}
+
 /// This install's cluster machine name `uefn-ducky-<id>-k8s`, made once and kept in `data`
 /// (WSL distro names are global, so two installs must not share one).
 #[allow(clippy::disallowed_methods)] // a small file, called from spawn_blocking or tests
 pub fn machine_name(data: &Path) -> String {
     let file = data.join("machine-name");
-    let valid = |name: &str| {
-        name.starts_with("uefn-ducky-") && name.ends_with("-k8s") && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    };
-    if let Ok(kept) = std::fs::read_to_string(&file) {
-        if valid(kept.trim()) {
-            return kept.trim().to_string();
-        }
+    if let Some(kept) = kept_name(data) {
+        return kept;
     }
     let id: String = crate::api::uuid4().chars().filter(char::is_ascii_hexdigit).take(8).collect::<String>().to_ascii_lowercase();
     let name = format!("uefn-ducky-{id}-k8s");
@@ -2601,6 +2622,35 @@ impl ClusterMachine<RealHost> {
 /// Ducky's one cluster machine.
 pub static MACHINE: LazyLock<ClusterMachine<RealHost>> = LazyLock::new(|| ClusterMachine::new(RealHost::new()));
 static WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// Before the sandbox VM's disk is swapped or resized on Windows. WSL keeps a stopped distro's
+/// disk open while any other one runs, and this one of `running` is Ducky's own: it is switched
+/// off here, never named to the person as one of theirs. Err: a cluster is at work in it, so
+/// nothing may be stopped. Any other trouble is left to the swap itself. Blocks.
+pub fn make_way(running: &[String]) -> Result<(), String> {
+    if !own_machine_runs(kept_name(&data_dir()).as_deref(), running) {
+        return Ok(());
+    }
+    way_made(super::block_on(|| MACHINE.make_way()).unwrap_or_else(Answer::Failed))
+}
+
+fn own_machine_runs(name: Option<&str>, running: &[String]) -> bool {
+    let own = name.map(|name| format!("podman-{name}"));
+    own.is_some_and(|own| running.iter().any(|distro| distro.eq_ignore_ascii_case(&own)))
+}
+
+fn way_made(answer: Answer) -> Result<(), String> {
+    match answer {
+        Answer::Stopped => Ok(()),
+        Answer::Kept(why) if why == CLUSTER_RUNS => {
+            Err("a Kubernetes cluster runs in Ducky, and Windows keeps the Linux VM's disk open beside it. Stop the cluster on the Sandbox tab's Clusters page, then try again.".into())
+        }
+        Answer::Kept(why) | Answer::Failed(why) => {
+            tracing::warn!(target: "sandbox_vm", %why, "the cluster machine stays on beside a change of the VM's disk");
+            Ok(())
+        }
+    }
+}
 
 /// This install's clusters for the inventory (`inventory::ClusterList`): starts nothing.
 pub fn list() -> Vec<(String, OwnerKey, bool)> {
@@ -4627,6 +4677,57 @@ mod tests {
         // Its own idle stop gives the share back.
         next.stop().await.unwrap();
         assert_eq!(stop_unused(&helper).await, Answer::Stopped);
+    }
+
+    /// WSL keeps the sandbox VM's disk open beside a running cluster machine: a restore named it
+    /// to the person as one of their own distros.
+    #[tokio::test]
+    async fn an_unused_cluster_machine_goes_off_before_the_vms_disk_is_changed() {
+        let (fake, dir) = (Arc::new(Fake::default()), scratch());
+        let ducky = || ClusterMachine::with_dir(fake.clone(), dir.clone());
+        let machine = ducky();
+        assert_eq!(machine.ensure().await["ok"], true);
+        machine.cluster_started();
+        let busy = machine.make_way().await;
+        assert_eq!((&busy, fake.stops.load(Ordering::SeqCst)), (&Answer::Kept(CLUSTER_RUNS.into()), 0));
+        assert!(way_made(busy).unwrap_err().contains("Clusters page"), "said before anything is stopped");
+        machine.cluster_stopped();
+        assert_eq!(machine.make_way().await, Answer::Stopped);
+        assert_eq!((machine.is_up(), fake.stops.load(Ordering::SeqCst)), (false, 1));
+
+        // Left up by a Ducky that is gone: this one never brought it up.
+        assert_eq!(machine.ensure().await["ok"], true);
+        drop(machine);
+        let next = ducky();
+        *fake.nodes_up.lock().unwrap() = "4f1c2d\n".into();
+        assert_eq!(stop_unused(&next).await, Answer::Kept(CLUSTER_RUNS.into()));
+        fake.nodes_up.lock().unwrap().clear();
+        let mut answer = next.make_way().await;
+        for _ in 1..20 {
+            if answer != Answer::Kept("another Ducky uses it".into()) {
+                break;
+            }
+            // See `stop_unused`.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            answer = next.make_way().await;
+        }
+        assert_eq!((answer, fake.stops.load(Ordering::SeqCst)), (Answer::Stopped, 2));
+        assert!(way_made(Answer::Stopped).is_ok() && way_made(Answer::Failed("no answer".into())).is_ok(), "the swap says what is wrong");
+    }
+
+    #[test]
+    fn only_duckys_own_cluster_machine_is_asked_to_make_way() {
+        let running = ["Ubuntu".to_string(), "podman-uefn-ducky-1a2b3c4d-k8s".into()];
+        assert!(own_machine_runs(Some("uefn-ducky-1a2b3c4d-k8s"), &running));
+        assert!(!own_machine_runs(Some("uefn-ducky-99999999-k8s"), &running), "another Ducky's");
+        assert!(!own_machine_runs(None, &running) && !own_machine_runs(Some("uefn-ducky-1a2b3c4d-k8s"), &running[..1]));
+        let data = scratch();
+        assert_eq!(kept_name(&data), None, "asking for the name makes none");
+        assert!(!data.join("machine-name").exists());
+        assert_eq!(kept_name(&data), None);
+        let made = machine_name(&data);
+        assert_eq!(kept_name(&data), Some(made));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// The idle stop only happens if something looks: the watch starts with the machine itself,

@@ -358,6 +358,11 @@ impl Live {
         let own = distro(&self.driver.machine);
         self.runtime.block_on(super::wsl::running_distros()).into_iter().filter(|name| !name.eq_ignore_ascii_case(&own)).collect()
     }
+
+    /// Before anything is stopped: Ducky's own cluster machine would keep the disk open too.
+    fn make_way(&self) -> Result<(), String> {
+        super::vm::cluster::make_way(&self.other_distros()).map_err(|why| format!("Nothing was changed: {why}"))
+    }
 }
 
 /// Time limit of one disk command: a check of a large disk reads all of it.
@@ -568,7 +573,7 @@ async fn resize(api: Arc<Api>, gb: u32) -> Value {
     let live = Live::here();
     let work = move || {
         let containers = running_containers();
-        let done = resize_with(&live, gb, before);
+        let done = live.make_way().and_then(|()| resize_with(&live, gb, before));
         let left = start_again(&containers);
         running.end(match done {
             Ok(_) => match live.runtime.block_on(save_choice(&api, gb)) {
@@ -940,6 +945,7 @@ fn give_back(live: &Live) -> Result<String, String> {
         // The disk file lets go of trimmed blocks itself: nothing stops.
         None => trimmed?,
         Some(base) => {
+            live.make_way()?;
             let work = base.parent().ok_or("The Linux VM's disk has no folder of its own.")?.join(format!("{own}-shrink"));
             let containers = running_containers();
             let disk = WslDisk { distro: own, base, work, wsl: &wsl_command, registered: &distro_base };
