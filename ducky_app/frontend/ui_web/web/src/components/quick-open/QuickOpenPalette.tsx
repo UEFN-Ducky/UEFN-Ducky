@@ -9,11 +9,12 @@ import { getApi } from "../../hooks/usePanelApi";
 import { useProjectFileIndex } from "../../hooks/useProjectFileIndex";
 import { useQuickOpenBridge } from "../../contexts/QuickOpenBridge";
 import { useProjectFilesSettings } from "../../contexts/ProjectFilesSettingsContext";
-import type { WorkspaceSearchResult } from "../../types/panel";
+import type { WorkspaceChatMatch, WorkspaceSearchResult } from "../../types/panel";
 import { isVerseFile } from "../../verse-editor/utils/isVerseFile";
 import { requestOpenSettings } from "../../navigation/openSettingsTab";
 import { requestOpenSidebarPanel } from "../../navigation/openSidebarPanel";
 import { requestOpenChatReference } from "../../navigation/openChatReference";
+import { requestChatMatch } from "../../navigation/chatMatch";
 import { DuckyAvatar } from "../ducky/DuckyAvatars";
 import { ChatRefIcon } from "../ChatRefChip";
 import { useChatReferenceCatalog } from "../useChatReferenceCatalog";
@@ -60,7 +61,7 @@ type PaletteRow =
   | { kind: "command"; id: string; label: string }
   | { kind: "symbol"; name: string; line: number; kindNum: number; sub?: string }
   | { kind: "search-file"; path: string; label: string; sub: string; line: number; column: number }
-  | { kind: "search-chat"; id: string; label: string; sub: string }
+  | { kind: "search-chat"; id: string; label: string; sub: string; match?: WorkspaceChatMatch }
   | { kind: "section"; label: string }
   | { kind: "memory"; name: string; label: string; sub: string }
   | { kind: "ledger"; path: string; label: string; sub: string };
@@ -269,7 +270,7 @@ export function QuickOpenPalette() {
       }
       for (const cr of searchResults.chat_results) {
         for (const m of cr.matches.slice(0, 2)) {
-          out.push({ kind: "search-chat", id: cr.id, label: cr.title, sub: m.preview.trim() });
+          out.push({ kind: "search-chat", id: cr.id, label: cr.title, sub: m.preview.trim(), match: m });
         }
       }
       return out.slice(0, 50);
@@ -305,6 +306,7 @@ export function QuickOpenPalette() {
             id: cr.id,
             label: cr.title,
             sub: (cr.matches[0]?.preview || "").trim(),
+            match: cr.matches[0],
           });
         }
         for (const mem of searchResults.memory_results || []) {
@@ -375,6 +377,7 @@ export function QuickOpenPalette() {
           id: cr.id,
           label: cr.title,
           sub: (cr.matches[0]?.preview || "").trim(),
+            match: cr.matches[0],
         });
       }
       for (const led of searchResults.ledger_results || []) {
@@ -560,9 +563,10 @@ export function QuickOpenPalette() {
       }
       if (row.kind === "search-chat") {
         openChat(row.id, row.label);
+        if (row.match) requestChatMatch(row.id, row.match, strippedQuery);
       }
     },
-    [handlers, closePalette, setMode, verseEditor, rememberQuery, query, openFile, openChat, activateService],
+    [handlers, closePalette, setMode, verseEditor, rememberQuery, query, strippedQuery, openFile, openChat, activateService],
   );
 
   const moveIdle = (delta: number, from = selectedIndex) => {
