@@ -1309,9 +1309,9 @@ impl Live {
         self.mark(Err(format!("untested: {key}: {call:?} has no adapter in data.rs yet")))
     }
 
-    /// A `sandbox_stack_up` answered `busy` is called again, as an agent is told ([`crate::busy`]).
+    /// A stack's up or down answered `busy` is called again, as an agent is told ([`crate::busy`]).
     fn tool(&self, chat: &Chat, name: &str, args: Value, limit: Duration) -> R<Value> {
-        let out = if name == "sandbox_stack_up" {
+        let out = if crate::busy::goes_on(name) {
             crate::busy::again_while_busy(|| chat.call(name, args.clone(), limit), |out| out.as_ref().err().is_some_and(|why| crate::busy::says_busy(why)))
         } else {
             chat.call(name, args, limit)
