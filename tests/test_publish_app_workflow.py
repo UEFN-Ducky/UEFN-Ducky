@@ -248,7 +248,7 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
     assert set(needs) == {"linux-version", "security-gate", "intel-tests"} | {job for own in gb.RELEASE_JOBS.values() for job in own}
     after = {"tests-passed", "publish"}
     for build in gb.RELEASE_JOBS:
-        for tests_run in (["", "5"] if build.endswith("-arm64") else [""]):
+        for tests_run in (["", "5"] if gb.takes_intel_tests(build) else [""]):
             own = set(gb.needed_jobs(build, tests_run))
             helpers = {"innoextract-tool"} if build == "windows-x64" else {"linux-repos"} if build.startswith("linux") else set()
             # Exactly the jobs it needs run, and no job of the other five.
@@ -262,8 +262,9 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
     for bad in ("", "linux", "linux-x64,linux-arm64", gb.ALL_PLATFORMS, "window"):
         with pytest.raises(SystemExit, match="a release is for"):
             gb.gate(bad, passed)
-    with pytest.raises(SystemExit, match="tests_run is for an ARM release"):
-        gb.one_build("linux-x64", "5")
+    for alone in ("linux-x64", "macos-x64", "macos-arm64"):
+        with pytest.raises(SystemExit, match=f"{alone} runs its own tests and waits for no other release"):
+            gb.one_build(alone, "5")
     # The other modes still build every system and chip.
     assert _runs(gb.ALL_PLATFORMS, mode="linux-packages") == {"linux-version", "security-gate", "linux-build", "linux-flatpak", "linux-repo", "windows-arm64", "macos-build"}
     assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "security-gate", "macos-build"}
@@ -288,10 +289,12 @@ def test_an_arm_release_waits_for_intels_tests_only_after_its_own_build():
     """The wait holds one of the account's 20 runners: it starts after the build, which publish
     needs too, and a failed build ends the release without it."""
     job, gb = _jobs()["intel-tests"], _builds()
-    builds = {"linux-build", "windows-arm64", "macos-build"}
+    builds = {"linux-build", "windows-arm64"}
     assert set(job["needs"]) == builds and "!failure()" in job["if"] and "!cancelled()" in job["if"]
+    assert [build for build in gb.RELEASE_JOBS if gb.takes_intel_tests(build)] == ["windows-arm64", "linux-arm64"]
+    assert "intel-tests" not in _runs("macos-arm64") | _runs("macos-arm64", "5")
     for build in gb.RELEASE_JOBS:
-        if build.endswith("-arm64"):
+        if gb.takes_intel_tests(build):
             assert len(builds & set(gb.needed_jobs(build, "5"))) == 1, build  # its own build, and only that one
             assert "intel-tests" in _runs(build, "5") and "intel-tests" not in _runs(build)
             assert "intel-tests" in gb.needed_jobs(build, "5")  # skipped after a failed build: the gate still stops
@@ -324,10 +327,12 @@ def test_a_release_builds_and_tests_on_its_own_chip():
         x64, arm = rows(f"{system}-x64"), rows(f"{system}-arm64")
         assert len(x64) == len(arm) == 1 and sorted(x64 + arm) == sorted(rows("linux,macos,windows"))
         assert not {"macos-26", "ubuntu-22.04-arm"} & {x64[0][0]} and arm[0][0] in ("macos-26", "ubuntu-22.04-arm")
-    for name in GATES:
+    # A Windows or Linux ARM release beside the Intel one leaves Intel's rows to it; alone, it runs
+    # them all. The M chip Mac runs its own row either way.
+    for name, system in (("linux-tests", "linux"), ("walls-windows", "windows"), ("walls-macos", "macos")):
         arch = jobs[name]["with"]["arch"]
-        # An ARM release beside the Intel one leaves Intel's rows to it; alone, it runs them all.
-        assert (_gh(arch, "macos-x64"), _gh(arch, "macos-arm64", "5"), _gh(arch, "macos-arm64")) == ("x64", "arm64", "")
+        alone = "arm64" if system == "macos" else ""
+        assert (_gh(arch, f"{system}-x64"), _gh(arch, f"{system}-arm64", "5"), _gh(arch, f"{system}-arm64")) == ("x64", "arm64", alone), name
 
 
 def test_a_run_for_one_build_downloads_and_uploads_only_that_one():
@@ -360,7 +365,7 @@ def test_a_mac_release_asks_for_the_big_rows_before_any_mac_starts():
     for waits in ("publish", "tests-passed"):
         assert "mac-sandbox-rows" in jobs[waits]["needs"], waits
     for build in gb.RELEASE_JOBS:
-        for tests_run in (["", "5"] if build.endswith("-arm64") else [""]):
+        for tests_run in (["", "5"] if gb.takes_intel_tests(build) else [""]):
             assert ("mac-sandbox-rows" in gb.needed_jobs(build, tests_run)) == build.startswith("macos-"), (build, tests_run)
 
 
@@ -474,7 +479,8 @@ def test_the_release_passes_walls_all_to_each_os():
     arch = jobs["linux-tests"]["with"]["arch"]
     assert jobs["linux-tests"]["with"] == {"walls": "all", "commit": "${{ github.sha }}", "arch": arch}
     # The Mac's long rows run before a release, and only when sandbox code changed.
-    assert jobs["walls-macos"]["with"] == {"walls": "release", "candidate_sha": "${{ github.sha }}", "vm_runner": "macos-15-intel", "arch": arch}
+    assert jobs["walls-macos"]["with"] == {"walls": "release", "candidate_sha": "${{ github.sha }}", "vm_runner": "macos-15-intel",
+                                           "arch": "${{ endsWith(inputs.platforms, '-x64') && 'x64' || 'arm64' }}"}
     assert jobs["walls-windows"]["with"] == {"suite": "walls", "wsl": True, "commit": "${{ github.sha }}", "arch": arch}
     # github.sha is what the builds test: none of them checks out another ref.
     for name in ("linux-build", "macos-build", "windows-build", "windows-arm64"):
@@ -1260,7 +1266,7 @@ def test_every_row_that_uses_the_vm_has_a_default_distro_of_its_own():
 
 
 def test_the_default_distros_step_can_not_hold_a_row():
-    """One WSL call without an answer kept a release's row half an hour in a step of ten seconds."""
+    """A WSL call without an answer may not hold a release's row in a step of ten seconds."""
     import re
 
     import yaml

@@ -19,8 +19,10 @@ def _on(doc):
 def test_macos_build_runs_before_publish():
     jobs = _doc()["jobs"]
     assert "macos-build" in jobs["publish"]["needs"]
-    assert jobs["macos-build"]["needs"] == "linux-version"
-    assert jobs["macos-build"]["if"] == "inputs.mode != 'linux-bumps' && contains(inputs.platforms, 'macos')"
+    # A release's Mac starts only after the big rows' check; the other modes skip that check and still build.
+    assert jobs["macos-build"]["needs"] == ["linux-version", "mac-sandbox-rows"]
+    assert jobs["macos-build"]["if"] == ("${{ !failure() && !cancelled() && inputs.mode != 'linux-bumps' "
+                                         "&& contains(inputs.platforms, 'macos') }}")
 
 
 def test_both_mac_runners():

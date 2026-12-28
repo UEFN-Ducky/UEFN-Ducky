@@ -816,9 +816,9 @@ jobs:
       # gets a small distro first, which stays the default: the agent's calls go there. Without it
       # the row fails, never "unsupported". The mirrored row asks it for WSL's real networking mode.
       # Not on ARM: the distro is x64's, and its runner without virtualization has to reach
-      # Capabilities, which ends the row as unsupported. A call without an answer once held a row
-      # here for half an hour (next-round-x64; it takes 10 seconds): each has a limit, then WSL's
-      # service starts again and all of it is done once more.
+      # Capabilities, which ends the row as unsupported. It takes 10 seconds, and a WSL call can
+      # stay without an answer: each has a limit, then WSL's service starts again and all of it is
+      # done once more. (A runner GitHub loses here still holds its row until GitHub ends it.)
       - name: Default distro
         if: ${{ matrix.cap == 'wsl' && matrix.arch == 'x64' && steps.wsl_setup.outputs.limitation == '' }}
         timeout-minutes: 15

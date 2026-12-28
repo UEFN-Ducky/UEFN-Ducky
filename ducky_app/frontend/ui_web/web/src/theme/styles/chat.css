@@ -2207,6 +2207,12 @@
   color: var(--fg);
 }
 
+/* The words of a clicked search hit (markChatMatch), the sidebar match's color. */
+::highlight(ducky-chat-match) {
+  background-color: color-mix(in srgb, var(--amber) 35%, transparent);
+  color: var(--fg);
+}
+
 .voice-settings-row {
   margin-top: 12px;
   display: flex;
