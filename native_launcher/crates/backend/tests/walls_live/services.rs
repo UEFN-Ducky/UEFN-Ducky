@@ -1656,7 +1656,7 @@ fn files_stacks_image_run_row_is_one_shot() {
     let name = sb.rows(&conv).iter().find(|r| r["id"] == id.as_str()).map(|r| name_of(r).to_string()).unwrap_or_default();
     let again = sb.act(&id, "restart").refused();
     assert!(again.text.contains("one-shot"), "a restart of an image run was refused for another reason: {}", again.text);
-    sb.act(&id, "delete").done();
+    sb.act_done(&id, "delete");
     wait_until("the image run's row gone", GONE, || sb.rows(&conv).iter().all(|r| r["id"] != id.as_str()).then_some(()));
     no_container(&fx, &name);
 }
@@ -1718,7 +1718,8 @@ fn files_stacks_run_image_create_then_start() {
     let id = row_where(&sb, "the created row", &name, |r| kind_of(r) == "container");
     sb.act_done(&id, "start");
     wait_until("the created container answering", READY, || get(port, "/").filter(|b| b.contains(&token)));
-    sb.act(&id, "delete").done();
+    // `GONE` counts from the finished delete: on a slow PC the job itself takes most of it.
+    sb.act_done(&id, "delete");
     wait_until("its port to close", GONE, || (!answers(local(port))).then_some(()));
     wait_until("its row gone", GONE, || sb.rows(&name).iter().all(|r| r["id"] != id.as_str()).then_some(()));
     no_container(&fx, &name);

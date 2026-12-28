@@ -150,6 +150,10 @@ pub fn remove_container(
     }
     let done = jobs.iter().enumerate().try_for_each(|(i, job)| exec(engine, ctx.owner, op, i + 1, job).map(|_| ()));
     ctx.inv.invalidate(Some("service"));
+    // On a slow PC the engine's next list takes a minute: the row goes now.
+    if let (Ok(()), "container", Some(id)) = (&done, kind, row["id"].as_str().map(String::from)) {
+        ctx.inv.gone("service", move |r| r.id == id);
+    }
     match done {
         Ok(()) => json!({"ok": true, "name": name, "kind": kind, "removed": true, "kept": "named volumes"}),
         Err(answer) => answer,
@@ -201,6 +205,10 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     // the last one takes the image with it.
     let jobs: Vec<JobSpec> = if names.len() > 1 { names.iter().map(|name| rmi_job(name)).collect() } else { vec![rmi_job(&image.id)] };
     let done = ready(engine).and_then(|engine| jobs.iter().enumerate().try_for_each(|(i, job)| exec(engine, owner, op, i, job).map(|_| ())));
+    if done.is_ok() {
+        let id = image.id.clone();
+        inv.gone("image", move |r| r.id == id);
+    }
     // The Images page reads the engine again now, not a listing marked stale.
     if inv.refresh("image").is_none() {
         inv.invalidate(Some("image"));
@@ -453,6 +461,38 @@ mod tests {
         let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
         let out = remove_container(&ctx, &click(), "chat-a", "dev", &|name| Ok(format!("cluster {name} and its 1 node")), &op());
         assert_eq!(out["impact"], "cluster dev and its 1 node");
+    }
+
+    #[test]
+    fn a_deleted_container_or_image_leaves_the_rows_though_the_engines_list_is_late() {
+        use crate::sandbox::vm::run_image::tests::{said, Recorder};
+        let owner = OwnerKey::new("chat-a", "box");
+        let no_teardown = |_: &str| -> Result<String, String> { panic!("not a cluster") };
+        for removes in [true, false] {
+            let (inv, probe, _) = setup(EngineState::Ready, 0);
+            let mut rows = parse_ps(PS).unwrap();
+            rows.extend(parse_images(IMAGES).unwrap());
+            *probe.rows.lock().unwrap() = rows;
+            inv.refresh("service");
+            inv.refresh("image");
+            let listed = |kind: &str, id: &str| inv.snapshot(kind).unwrap().rows.iter().any(|r| r.id == id);
+            let engine = Recorder::with(EngineState::Ready, move |job| match job.args[0].as_str() {
+                "inspect" => said(0, "chat-a\n"),
+                "rm" | "rmi" if !removes => said(1, ""),
+                _ => said(0, ""),
+            });
+            // Every list from here on fails, as one that takes longer than its limit does.
+            *probe.fail.lock().unwrap() = Some("timed out".into());
+            let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
+            let out = remove_container(&ctx, &click(), "chat-a", "api", &no_teardown, &op());
+            assert_eq!((out["ok"] == true, listed("service", "b1")), (removes, !removes), "a failed delete keeps its row: {out}");
+            assert!(listed("service", "a1"), "the others stay");
+            inv.refresh("service");
+            assert_eq!(chat_rows(&inv).iter().any(|r| r["name"] == "api"), !removes, "also after a list that failed");
+            let out = image_remove(&inv, Some(&engine), &owner, &click(), "i3", false, &op());
+            assert_eq!((out["ok"] == true, listed("image", "i3")), (removes, !removes), "{out}");
+            assert!(listed("image", "i1"));
+        }
     }
 
     #[test]

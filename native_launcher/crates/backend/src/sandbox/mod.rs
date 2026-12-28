@@ -2529,6 +2529,10 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 let restart = action == "restart";
                 return defer(op.0, Box::new(move || {
                     let out = stop_container_row(&row, restart);
+                    // An image run's container goes with its stop.
+                    if out["removed"] == true {
+                        services_gone(move |r| r.id == row.id);
+                    }
                     relist_shared();
                     out
                 }));
@@ -2711,6 +2715,9 @@ fn stack_project_action(args: &Fields, id: &str, action: &str, service: &str, ke
         };
         let me = tools::agent_reads::Caller { chat, project: String::new() };
         let out = tools::stack_call(&me, &sandbox, false, |ctx| vm::stacks::stack_action(ctx, &project, &action, &service));
+        if out["ok"] == true && matches!(action.as_str(), "delete" | "remove") {
+            services_gone(move |r| of_stack(r, &me.chat, &project));
+        }
         relist_shared();
         out
     }))
@@ -2723,6 +2730,13 @@ fn stack_service(row: &inventory::Row) -> Option<(String, String)> {
     let field = |key: &str| detail[key].as_str().unwrap_or_default().to_string();
     let (project, service) = (field("project"), field("service"));
     (row.kind == "service" && !project.is_empty() && !service.is_empty() && field("pod").is_empty() && field("cluster").is_empty()).then_some((project, service))
+}
+
+/// Whether a container row is part of `chat`'s compose project `project`: what taking the
+/// stack down removes.
+fn of_stack(row: &inventory::Row, chat: &str, project: &str) -> bool {
+    let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    row.owner_chat == chat && detail["project"] == project
 }
 
 /// What a container row is a part of: a Kubernetes-file pod or a stack's service. `None`: a
@@ -2772,6 +2786,14 @@ fn relist(inv: &inventory::Inventory) {
 fn relist_shared() {
     if let Some(inv) = inventory::shared() {
         relist(&inv);
+    }
+}
+
+/// A delete ended well: its container rows leave the list now ([`inventory::Inventory::gone`]),
+/// before the engine is asked again, which on a slow PC takes a minute.
+fn services_gone(deleted: impl Fn(&inventory::Row) -> bool + Send + 'static) {
+    if let Some(inv) = inventory::shared() {
+        inv.gone("service", deleted);
     }
 }
 
@@ -3653,6 +3675,25 @@ mod tests {
         let run_path = out["note"] == json!(IMAGE_RUN_ONE_SHOT) && out["removed"] == true;
         assert!(run_path || out["error"] == json!(containers::NO_ENGINE), "{out}");
         assert!(out.get("kept").is_none(), "{out}");
+    }
+
+    #[test]
+    fn a_deleted_stacks_and_an_ended_runs_rows_go_before_the_engine_is_asked_again() {
+        let (inv, probe, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 0);
+        let part = |id: &str, chat: &str, project: &str| json!({"Id": id, "Names": [id], "State": "running", "Labels": {"ducky.chat": chat, "com.docker.compose.project": project, "com.docker.compose.service": id}});
+        let ps = json!([part("web", "a", "shop"), part("db", "a", "shop"), part("blog", "a", "blog"), part("theirs", "b", "shop"), part("lone", "a", "")]);
+        *probe.rows.lock().unwrap() = rows::parse_ps(&ps.to_string()).unwrap();
+        inv.refresh("service");
+        inv.gone("service", |r| of_stack(r, "a", "shop"));
+        let left: Vec<String> = inv.snapshot("service").unwrap().rows.into_iter().map(|r| r.id).collect();
+        assert_eq!(left, ["blog", "theirs", "lone"], "that chat's project only");
+        // Only after a delete that ended well, and before the relist that may take long.
+        for (head, when) in [("fn row_actions_with(", "if out[\"removed\"] == true {"), ("fn stack_project_action(", "if out[\"ok\"] == true && matches!(action.as_str(), \"delete\" | \"remove\") {")] {
+            let body = body_of(head);
+            let at = body.find(when).unwrap_or_else(|| panic!("{head} drops the rows"));
+            let after = &body[at..];
+            assert!(after.find("services_gone(").unwrap() < after.find("relist_shared();").unwrap(), "{head}");
+        }
     }
 
     #[test]
