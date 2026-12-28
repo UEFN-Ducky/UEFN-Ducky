@@ -875,14 +875,16 @@ fn commit_gb() -> Option<(f64, f64)> {
     None
 }
 
-/// What the system may still promise to programs, and its limit, in GB. None where it keeps no
-/// limit: on a Mac, and on Linux unless it is told to (`vm.overcommit_memory` 2), where
-/// `Committed_AS` passes `CommitLimit` on a healthy PC.
+/// What the system may still promise to programs, and its limit, in GB, with what Windows can
+/// still add to its page file (it does when a program asks for more than is left). None where
+/// it keeps no limit: on a Mac, and on Linux unless it is told to (`vm.overcommit_memory` 2),
+/// where `Committed_AS` passes `CommitLimit` on a healthy PC.
 pub fn promise_left_gb() -> Option<(f64, f64)> {
     if cfg!(target_os = "linux") && fs::read_to_string("/proc/sys/vm/overcommit_memory").ok()?.trim() != "2" {
         return None;
     }
-    commit_gb().map(|(commit, limit)| ((limit - commit).max(0.0), limit))
+    let room = crate::proc::page_file_room()? as f64 / GB;
+    commit_gb().map(|(commit, limit)| ((limit - commit).max(0.0) + room, limit + room))
 }
 
 /// `Committed_AS` and `CommitLimit` of a `/proc/meminfo` text, in GB.

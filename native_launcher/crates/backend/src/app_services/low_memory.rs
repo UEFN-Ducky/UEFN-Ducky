@@ -13,8 +13,8 @@
 //! Each names the three programs using the most memory.
 //!
 //! What is left is the shorter of two ([`Left`]): free RAM, and what the system may still
-//! promise to programs. Dec 28 2026: UEFN had 48 GB promised and 2 GB in RAM, so 26 GB of RAM
-//! looked free while programs ended for lack of memory, with no warning.
+//! promise to programs. Dec 28 2026: UEFN held 48 GB of promises and 2 GB of RAM, so RAM looked
+//! free when the promises ran out and programs ended, with no warning.
 //!
 //! Graphics memory (`frontend/gpu_memory.py` and `check_gpu`): when the main card is
 //! [`GPU_FULL_SHARE`] full, one calm alert per spell says who fills it (UEFN, usually) and
@@ -58,9 +58,6 @@ pub const WARN_EVERY_S: f64 = 600.0;
 pub const DROP_GB: f64 = 2.0;
 pub const DROP_WINDOW_S: f64 = 60.0;
 pub const DROP_UNDER_GB: f64 = 4.0;
-/// Promises are short under this share of their limit: Windows makes its own page file bigger
-/// from there on, so what stays under it can't grow any more.
-pub const PROMISE_SHARE: f64 = 0.10;
 /// Linux: share of the last 10 s every task waited on memory (`/proc/pressure/memory`).
 pub const PSI_FULL_PCT: f64 = 10.0;
 pub const DUCKY_LABEL: &str = "UEFN Ducky + agents";
@@ -142,8 +139,8 @@ pub struct Warning {
 }
 
 /// What the PC has left, in GB: RAM, and what the system may still promise to programs (RAM
-/// and page file). A program takes its promise when it asks, used or not; without any left,
-/// programs end while RAM still looks free.
+/// and page file, as big as it may grow). A program takes its promise when it asks, used or
+/// not; without any left, programs end while RAM still looks free.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Left {
     pub ram: f64,
@@ -155,29 +152,12 @@ pub struct Left {
 impl Left {
     /// `(left, limit)` of the promises when the PC runs out of them before RAM.
     pub fn promised(&self) -> Option<(f64, f64)> {
-        self.promise.filter(|(left, limit)| *left < self.ram && *left < limit * PROMISE_SHARE)
+        self.promise.filter(|(left, _)| *left < self.ram)
     }
 
     /// The shorter of the two.
     pub fn free(&self) -> f64 {
         self.promised().map_or(self.ram, |(left, _)| left)
-    }
-}
-
-/// Promises count from the second short reading in a row, under [`RUN_GB`] at once: Windows
-/// needs a moment to make its page file bigger.
-#[derive(Default)]
-pub struct Promises {
-    short: bool,
-}
-
-impl Promises {
-    /// `left` with its promises only when they count.
-    pub fn settled(&mut self, left: Left) -> Left {
-        let short = left.promised().map(|(free, _)| free).filter(|free| *free < warn_below_gb(left.total));
-        let before = std::mem::replace(&mut self.short, short.is_some());
-        let counts = short.is_some_and(|free| before || free < RUN_GB);
-        Left { promise: left.promise.filter(|_| counts), ..left }
     }
 }
 
@@ -321,7 +301,7 @@ pub fn ram_text(free: f64, total: Option<f64>) -> String {
     }
 }
 
-/// "Programs have reserved almost all of this PC's memory: 4.1 GB of 84 GB left".
+/// "Programs have reserved almost all of this PC's memory: 4.1 GB of 95 GB left".
 pub fn promise_text(left: f64, limit: f64) -> String {
     format!("Programs have reserved almost all of this PC's memory: {left:.1} GB of {limit:.0} GB left")
 }
@@ -790,21 +770,18 @@ async fn check_gpu(api: &Api, spell: &mut GpuSpell, now: f64) {
 pub fn start(api: Arc<Api>) {
     tokio::spawn(async move {
         let clock = Instant::now();
-        let (mut ram, mut promises, mut spell, mut leftovers) = (Ram::default(), Promises::default(), GpuSpell::default(), Leftovers::default());
+        let (mut ram, mut spell, mut leftovers) = (Ram::default(), GpuSpell::default(), Leftovers::default());
         let mut tick = tokio::time::interval(Duration::from_secs_f64(EVERY_S));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             check_gpu(&api, &mut spell, clock.elapsed().as_secs_f64()).await;
-            let Some((reading, stalled)) = read_left().await else { continue };
-            let mut left = promises.settled(reading);
+            let Some((mut left, stalled)) = read_left().await else { continue };
             let mut freed = Value::Null;
             if leftovers.due(clock.elapsed().as_secs_f64(), left.free(), left.total) {
                 freed = free_leftovers(&api).await;
                 if freed_any(&freed) {
-                    if let Some((again, _)) = read_left().await {
-                        left = Left { promise: again.promise.filter(|_| left.promise.is_some()), ..again };
-                    }
+                    left = read_left().await.map_or(left, |(again, _)| again);
                     if left.free() >= warn_below_gb(left.total) {
                         continue; // Ducky's own leftovers were enough: nothing to tell the person
                     }
@@ -1108,23 +1085,22 @@ mod tests {
         assert!(alert.detail.starts_with("Ducky already freed 1.4 GB (2 leftover bridges, 3 idle terminals). Low RAM: 1.1 GB"), "{}", alert.detail);
     }
 
-    /// Dec 28 2026, 18:39: a 64 GB PC with a 20 GB page file, UEFN holding 48 GB of promises.
+    /// A 64 GB PC whose page file may grow to 32 GB.
     fn promised(ram: f64, left: f64) -> Left {
-        Left { ram, total: Some(63.7), promise: Some((left, 84.3)) }
+        Left { ram, total: Some(63.1), promise: Some((left, 95.1)) }
     }
 
     #[test]
     fn promises_running_out_warn_while_ram_looks_free_and_name_uefn() {
-        let (mut ram, mut promises) = (Ram::default(), Promises::default());
-        let first = promises.settled(promised(26.6, 4.1));
-        assert_eq!((first.free(), ram.check(0.0, &first, false)), (26.6, None), "Windows may still make its page file bigger");
-        let left = promises.settled(promised(26.6, 4.1));
-        let warning = ram.check(EVERY_S, &left, false).expect("still short: a warning");
+        let mut ram = Ram::default();
+        let left = promised(26.6, 4.1);
+        let warning = ram.check(0.0, &left, false).expect("a warning");
         assert_eq!(warning, Warning { critical: false, falling: false });
+        assert_eq!(ram.check(EVERY_S, &left, false), None, "one in ten minutes, as for RAM");
         let rows = [("UEFN".to_string(), 48.0), ("chrome".to_string(), 3.1)];
         let alert = ram_alert(warning, &left, &rows, "");
         assert_eq!(alert.status, "Your PC is running out of memory.");
-        assert!(alert.detail.starts_with("Programs have reserved almost all of this PC's memory: 4.1 GB of 84 GB left. Biggest users: UEFN 48 GB, chrome 3.1 GB."), "{}", alert.detail);
+        assert!(alert.detail.starts_with("Programs have reserved almost all of this PC's memory: 4.1 GB of 95 GB left. Biggest users: UEFN 48 GB, chrome 3.1 GB."), "{}", alert.detail);
         assert!(alert.detail.contains("close UEFN and open it again. Only that gives its memory back."), "{}", alert.detail);
         // Another program holds the most: nothing about reopening UEFN.
         let other = ram_alert(warning, &left, &rows[1..], "");
@@ -1132,8 +1108,8 @@ mod tests {
     }
 
     #[test]
-    fn the_last_promises_are_critical_at_once() {
-        let left = Promises::default().settled(promised(26.6, 0.4));
+    fn the_last_promises_are_critical() {
+        let left = promised(26.6, 0.4);
         let warning = Ram::default().check(0.0, &left, false).expect("an alert");
         assert!(warning.critical);
         let alert = ram_alert(warning, &left, &[("UEFN".to_string(), 48.0)], "");
@@ -1143,20 +1119,14 @@ mod tests {
 
     #[test]
     fn promises_with_room_or_unknown_or_longer_than_ram_change_nothing() {
-        for left in [promised(26.6, 20.0), promised(26.6, 8.4), Left { promise: None, ..promised(26.6, 0.0) }] {
-            let mut promises = Promises::default();
-            promises.settled(left);
-            assert_eq!(promises.settled(left).free(), 26.6, "{left:?}");
+        // Dec 28 2026, 18:39: 4 GB left of the page file's size then, and 11 GB it could still grow.
+        for left in [promised(26.6, 14.9), promised(26.6, 40.0), Left { promise: None, ..promised(26.6, 0.0) }] {
+            assert_eq!(Ram::default().check(0.0, &left, false), None, "{left:?}");
         }
         // RAM is the shorter one: today's words.
         let both = promised(1.1, 4.1);
         assert_eq!((both.promised(), both.free()), (None, 1.1));
-        assert_eq!(describe(&both, false, &[]), "Low RAM: 1.1 GB of 64 GB free.");
-        // One short reading between two good ones: Windows made room.
-        let mut promises = Promises::default();
-        for left in [4.1, 20.0, 4.1] {
-            assert_eq!(promises.settled(promised(26.6, left)).free(), 26.6);
-        }
+        assert_eq!(describe(&both, false, &[]), "Low RAM: 1.1 GB of 63 GB free.");
     }
 
     #[test]

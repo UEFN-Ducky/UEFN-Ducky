@@ -260,11 +260,11 @@ mod tests {
     async fn a_member_turn_hears_of_promises_running_out_while_ram_looks_free() {
         let (api, dir) = test_api("promised");
         let conv = format!("member-promised-{}", crate::api::uuid4());
-        let left = |promise: f64| Left { ram: 26.6, total: Some(63.7), promise: Some((promise, 84.3)) };
+        let left = |promise: f64| Left { ram: 26.6, total: Some(63.1), promise: Some((promise, 95.1)) };
         // Under the default line for 64 GB (6 GB) and any smaller one a setting could give.
         pretend_left(&conv, "member", left(0.4));
         let task = start_note(&api, &conv, "agent").await.0.expect("the words");
-        assert!(task.starts_with("[Ducky] Programs have reserved almost all of this PC's memory: 0.4 GB of 84 GB left."), "{task}");
+        assert!(task.starts_with("[Ducky] Programs have reserved almost all of this PC's memory: 0.4 GB of 95 GB left."), "{task}");
         assert!(task.ends_with("unless your task needs them."));
         pretend_left(&conv, "member", left(20.0));
         assert!(start_note(&api, &conv, "agent").await.0.is_none(), "room for more");

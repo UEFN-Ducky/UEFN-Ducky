@@ -74,6 +74,16 @@ fn kept_for(took: Duration) -> Duration {
     (took * 20).min(Duration::from_secs(3))
 }
 
+/// Bytes Windows may still add to its page files, up to each one's limit and what its disk has
+/// free: `MEMORYSTATUSEX` counts only the size they have now. None when Windows can't say; 0 off
+/// Windows, where swap doesn't grow by itself.
+pub fn page_file_room() -> Option<u64> {
+    #[cfg(windows)]
+    return windows::page_file_room();
+    #[cfg(not(windows))]
+    Some(0)
+}
+
 /// Processes that have ended and Windows still holds, `running` being those that run: a driver
 /// (or Windows) that never lets go of them. Task Manager shows none, yet each keeps memory and
 /// makes every look and every start slower; only a restart of the PC frees them. 0 off Windows.
@@ -262,6 +272,10 @@ mod windows {
     const INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
     const SYSTEM_PROCESS_INFORMATION: u32 = 5;
     const SYSTEM_POOL_TAG_INFORMATION: u32 = 22;
+    /// Since Windows 8.1: each page file with the sizes it may have.
+    const SYSTEM_PAGE_FILE_INFORMATION_EX: u32 = 144;
+    /// A page, on x64 and ARM64 alike.
+    const PAGE: u64 = 4096;
     const PROCESS_COMMAND_LINE: u32 = 60;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
@@ -435,10 +449,73 @@ mod windows {
         0
     }
 
+    /// `SYSTEM_PAGEFILE_INFORMATION_EX`; sizes in pages.
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct PageFile {
+        next_entry_offset: u32,
+        total: u32,
+        in_use: u32,
+        peak: u32,
+        name: UnicodeString,
+        min: u32,
+        max: u32,
+    }
+
+    pub fn page_file_room() -> Option<u64> {
+        // Windows keeps at most 16 page files, their names inside the reply.
+        let mut reply = vec![0u64; 4096];
+        let size = reply.len() * 8;
+        let mut needed = 0u32;
+        // SAFETY: `reply` is `size` bytes long and outlives the call.
+        if unsafe { NtQuerySystemInformation(SYSTEM_PAGE_FILE_INFORMATION_EX, reply.as_mut_ptr().cast(), size as u32, &mut needed) } != 0 {
+            return None;
+        }
+        let filled = (needed as usize).min(size);
+        let base = reply.as_ptr().cast::<u8>();
+        let (mut room, mut offset) = (0u64, 0usize);
+        // A PC without a page file has no entry at all.
+        while offset + std::mem::size_of::<PageFile>() <= filled {
+            // SAFETY: the entry lies inside `reply` (checked above); Windows linked it.
+            let file = unsafe { std::ptr::read_unaligned(base.add(offset).cast::<PageFile>()) };
+            let name = if file.name.buffer.is_null() {
+                String::new()
+            } else {
+                // SAFETY: an entry's name is `length` bytes of UTF-16 inside the same reply.
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(file.name.buffer, usize::from(file.name.length) / 2) })
+            };
+            let grows = u64::from(file.max.saturating_sub(file.total)) * PAGE;
+            room += grows.min(disk_of(&name).map_or(u64::MAX, |disk| crate::sandbox::image_archive::disk_free(std::path::Path::new(&disk))));
+            if file.next_entry_offset == 0 {
+                break;
+            }
+            offset += file.next_entry_offset as usize;
+        }
+        Some(room)
+    }
+
+    /// `C:\` of the kernel's `\??\C:\pagefile.sys`; None for a name without a drive letter.
+    fn disk_of(name: &str) -> Option<String> {
+        let path = name.strip_prefix(r"\??\").unwrap_or(name);
+        let drive = path.get(..2).filter(|drive| drive.ends_with(':') && drive.as_bytes()[0].is_ascii_alphabetic())?;
+        Some(format!(r"{drive}\"))
+    }
+
     #[cfg(test)]
     #[test]
     fn a_pool_row_has_windows_size() {
         assert_eq!(std::mem::size_of::<PoolTag>(), 40);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_page_file_row_has_windows_size_and_names_its_disk() {
+        assert_eq!(std::mem::size_of::<PageFile>(), 40);
+        assert_eq!(disk_of(r"\??\C:\pagefile.sys").as_deref(), Some(r"C:\"));
+        assert_eq!(disk_of(r"D:\pagefile.sys").as_deref(), Some(r"D:\"));
+        assert_eq!((disk_of(r"\Device\HarddiskVolume3\pagefile.sys"), disk_of("")), (None, None));
+        // Any PC answers; the room is no more than the page files' biggest size.
+        assert!(page_file_room().is_some_and(|room| room < 1 << 50), "{:?}", page_file_room());
     }
 
     struct Handle(*mut c_void);
