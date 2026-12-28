@@ -354,6 +354,10 @@ _BINARY_SUFFIXES = frozenset({
 })
 FOLDER_MAX_FILES = 20_000
 FOLDER_MAX_TEXT_BYTES = 64 * 1024 * 1024
+# A file written this close to a look is read again at the next one: a second write of the same
+# size within one tick of the clock leaves its time and size as they were.
+FOLDER_JUST_WRITTEN_NS = 5 * 1_000_000_000
+_READ_AGAIN = (-1, -1)
 
 
 class _Folder:
@@ -364,13 +368,19 @@ class _Folder:
         self.stats: dict[str, tuple[int, int]] = {}
         self.texts: dict[str, Snapshot] = {}
         budget = FOLDER_MAX_TEXT_BYTES
+        looked = time.time_ns()
         for rel, stat in self._walk():
             self.stats[rel] = stat
             if stat[1] <= MAX_BYTES and stat[1] <= budget:
                 snapshot = _read(root / rel)
                 if snapshot is not None:
-                    self.texts[rel] = snapshot
+                    self._keep(rel, stat, snapshot, looked)
                     budget -= stat[1]
+
+    def _keep(self, rel: str, stat: tuple[int, int], text: Snapshot, looked: int) -> None:
+        self.texts[rel] = text
+        if abs(looked - stat[0]) < FOLDER_JUST_WRITTEN_NS:
+            self.stats[rel] = _READ_AGAIN
 
     def _walk(self):
         count = 0
@@ -399,6 +409,7 @@ class _Folder:
                 yield Path(entry.path).relative_to(self.root).as_posix(), (stat.st_mtime_ns, stat.st_size)
 
     def changes(self) -> list[tuple[Path, Snapshot, Snapshot]]:
+        looked = time.time_ns()
         now = dict(self._walk())
         edits = []
         for rel in sorted(set(now) | set(self.stats)):
@@ -414,7 +425,7 @@ class _Folder:
             else:
                 self.stats[rel] = new
                 if after is not None:
-                    self.texts[rel] = after
+                    self._keep(rel, new, after, looked)
             if before is not None and after is not None and is_meaningful_change(before, after):
                 edits.append((path, before, after))
         return edits

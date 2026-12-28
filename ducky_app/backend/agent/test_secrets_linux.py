@@ -129,6 +129,16 @@ def test_a_keyring_that_is_away_at_one_start_makes_no_new_key(linux, monkeypatch
     assert (linux / "master.key").is_file() and not note.exists()
 
 
+def test_keyrings_are_looked_for_again_whether_or_not_it_ever_looked() -> None:
+    backend = pytest.importorskip("keyring.backend")
+    for looked in (False, True, False):
+        vars(backend.get_all_keyring).pop("saved_result", None)
+        if looked:
+            backend.get_all_keyring()
+        sec._look_for_keyrings_again()
+        assert "saved_result" not in vars(backend.get_all_keyring)
+
+
 def test_a_damaged_key_file_is_kept_and_refused_never_replaced(linux, monkeypatch) -> None:
     _fake_keyring(monkeypatch, {})
     key_file = linux / "master.key"

@@ -470,6 +470,10 @@ impl Backend {
     fn start_as(root: &DataRoot, persons: bool) -> Result<Self, String> {
         let exe = backend_exe().ok_or("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND")?;
         let mut cmd = root.command(&exe);
+        // Where Linux's key ring answers: an address, no login, though `root.command` drops it for
+        // the SESSION in its name. Without it the backend asks a bus with no key ring.
+        const KEY_RING_BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+        cmd.envs(std::env::var_os(KEY_RING_BUS).map(|address| (KEY_RING_BUS, address)));
         if persons {
             cmd.env_remove(backend::sandbox::vm::at_close::KEEP);
         }

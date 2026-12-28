@@ -120,7 +120,7 @@ def _look_for_keyrings_again() -> None:
 
         core._keyring_backend = None
         backend.get_all_keyring.reset()
-    except (ImportError, AttributeError):
+    except (ImportError, AttributeError, KeyError):  # KeyError: it never looked, so nothing is kept
         pass
 
 

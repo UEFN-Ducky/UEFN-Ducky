@@ -1,5 +1,7 @@
 """Ducky is behind its agents: a call handled after the next edit has landed never takes that
 edit's card, and another chat's lines never become this agent's."""
+import os
+
 import pytest
 
 from backend.agent.coding_agents.file_changes import TurnFileChanges
@@ -94,7 +96,10 @@ def test_a_second_edit_landing_before_the_first_is_handled_loses_neither(place):
     tracker = TurnFileChanges(str(root), ctx, ledger)
     put(file, START.replace("two", "TWO"))
     done(tracker, "Read", {"file_path": "docs/1.md"}, "read")
+    first = file.stat()
     put(file, START.replace("two", "TWO").replace("four", "FOUR"))
+    os.utime(file, ns=(first.st_atime_ns, first.st_mtime_ns))  # both within one tick of the clock, as on a fast PC
+    assert (file.stat().st_mtime_ns, file.stat().st_size) == (first.st_mtime_ns, first.st_size)
     [edit] = done(tracker, "Edit", swap(file, "two", "TWO"), "e1")
     assert edit["before"] == START and "TWO" in edit["after"] and "FOUR" in edit["after"]
 

@@ -499,7 +499,8 @@ fn c09_background(s: &Sbx) -> Case {
     let begun = Instant::now();
     let cut = if powershell {
         // 45 s: a second PowerShell takes long to start on a busy machine; the output says when it had.
-        s.run_plain("Start-Process -NoNewWindow powershell '-NoProfile -Command \"$i=0; while (1) { $i++; Set-Content c9-beat $i; Start-Sleep 1 }\"'; while (!(Test-Path c9-beat)) { Start-Sleep 1 }; 'heartbeat began'; Start-Sleep 300", 45)
+        // On ARM64 a walled PowerShell loads its core commands by name only, as Ducky's own shell does.
+        s.run_plain("Start-Process -NoNewWindow powershell '-NoProfile -Command \"Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management; $i=0; while (1) { $i++; Set-Content c9-beat $i; Start-Sleep 1 }\"'; while (!(Test-Path c9-beat)) { Start-Sleep 1 }; 'heartbeat began'; Start-Sleep 300", 45)
     } else {
         s.run("i=0; (while true; do i=$((i+1)); echo $i > c9-beat; sleep 1; done) & sleep 300", 5)
     };

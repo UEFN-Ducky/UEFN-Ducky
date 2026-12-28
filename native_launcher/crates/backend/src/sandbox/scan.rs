@@ -148,11 +148,9 @@ async fn start(image: &str) -> Value {
 /// result nobody has had yet is handed out, once, before a new job starts.
 async fn as_job(image: &str, wait: Duration, work: impl FnOnce(&str) -> Value + Send + 'static) -> Value {
     let key = format!("tab-scan-{image}");
-    if let Some(result) = take_result(&key) {
+    if let Some(result) = take_or_start(&key, work) {
         return result;
     }
-    let id = key.clone();
-    super::tab_job(key.clone(), Box::new(move || work(&id)));
     let until = Instant::now() + wait;
     loop {
         if let Some(result) = take_result(&key) {
@@ -166,14 +164,29 @@ async fn as_job(image: &str, wait: Duration, work: impl FnOnce(&str) -> Value + 
     }
 }
 
+/// The finished job's result, else None with the job running. Both under one lock: a scan that
+/// ended between the look and the start was thrown away and run again.
+fn take_or_start(key: &str, work: impl FnOnce(&str) -> Value + Send + 'static) -> Option<Value> {
+    let mut jobs = super::locked(&super::TAB_JOBS);
+    let result = take_from(&mut jobs, key);
+    if result.is_none() {
+        let id = key.to_string();
+        super::tab_job_in(&mut jobs, key.to_string(), Box::new(move || work(&id)));
+    }
+    result
+}
+
 /// How long a result waits for the next ask. Later the name may mean another image.
 const UNREAD_SECS: f64 = 60.0;
 
 /// The finished job's result, the first time it is asked for.
 fn take_result(key: &str) -> Option<Value> {
+    take_from(&mut super::locked(&super::TAB_JOBS), key)
+}
+
+fn take_from(jobs: &mut super::TabJobs, key: &str) -> Option<Value> {
     let now = (agent_reads::now_ms() / 1000) as f64;
     let recent = |job: &Value| job["ended"].as_f64().is_some_and(|ended| now - ended <= UNREAD_SECS);
-    let mut jobs = super::locked(&super::TAB_JOBS);
     let (_, job) = jobs.iter_mut().find(|(id, job)| id == key && job["state"] != "running" && job["read"] != true && recent(job))?;
     job["read"] = json!(true);
     Some(job["result"].clone())
@@ -752,6 +765,29 @@ mod tests {
         assert_eq!(facts("2026-12-14T12:00:00Z").base_age_days, Some(10));
         assert_eq!(facts("1970-01-01T00:00:00Z").base_age_days, None);
         assert_eq!(facts("").base_age_days, None);
+    }
+
+    #[test]
+    fn a_scan_that_ends_while_it_is_asked_for_is_never_run_again() {
+        for n in 0..500 {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let first = take_or_start("tab-scan-test-just-ended", move |_| {
+                let _ = wait.recv();
+                json!({"scan": 1})
+            });
+            assert!(first.is_none());
+            go.send(()).unwrap();
+            // Another moment of the job's end each time.
+            for _ in 0..n * 20 {
+                std::hint::spin_loop();
+            }
+            let mut result = take_or_start("tab-scan-test-just-ended", |_| json!({"scan": 2}));
+            while result.is_none() {
+                std::thread::yield_now();
+                result = take_result("tab-scan-test-just-ended");
+            }
+            assert_eq!(result.unwrap()["scan"], 1, "round {n}");
+        }
     }
 
     #[tokio::test]

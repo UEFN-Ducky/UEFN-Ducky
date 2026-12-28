@@ -2378,26 +2378,29 @@ type Defer<'a> = &'a dyn Fn(String, Box<dyn FnOnce() -> Value + Send>) -> Value;
 /// The tab's Start, Stop and Restart, off the panel's call: a restart took about 45 s and a stop
 /// up to 30 s, so the 30 s call answered "timed out" for work that went on and finished (S9.23
 /// rerun 4). Keyed like the operation; read with `sandbox_job(job_id)` ([`tab_job_status`]).
-static TAB_JOBS: LazyLock<Mutex<Vec<(String, Value)>>> = LazyLock::new(Mutex::default);
+static TAB_JOBS: LazyLock<Mutex<TabJobs>> = LazyLock::new(Mutex::default);
+type TabJobs = Vec<(String, Value)>;
 /// Finished tab jobs kept for the tab to read.
 const TAB_JOBS_KEPT: usize = 64;
 
 /// Run `work` as tab job `key` and answer `{ok, job}` at once. That job still running (a double
 /// click) is answered again, never run twice; a finished one runs again.
 fn tab_job(key: String, work: Box<dyn FnOnce() -> Value + Send>) -> Value {
+    tab_job_in(&mut locked(&TAB_JOBS), key, work)
+}
+
+/// [`tab_job`] for a caller that looked at the jobs first and holds them still.
+fn tab_job_in(jobs: &mut TabJobs, key: String, work: Box<dyn FnOnce() -> Value + Send>) -> Value {
     let job = json!({"id": key, "state": "running", "started": compose_preview::now_secs(), "ended": null});
-    {
-        let mut jobs = locked(&TAB_JOBS);
-        if let Some((_, running)) = jobs.iter().find(|(id, job)| *id == key && job["state"] == "running") {
-            return json!({"ok": true, "job": running});
-        }
-        jobs.retain(|(id, _)| *id != key);
-        while jobs.len() >= TAB_JOBS_KEPT {
-            let Some(at) = jobs.iter().position(|(_, job)| job["state"] != "running") else { break };
-            jobs.remove(at);
-        }
-        jobs.push((key.clone(), job.clone()));
+    if let Some((_, running)) = jobs.iter().find(|(id, job)| *id == key && job["state"] == "running") {
+        return json!({"ok": true, "job": running});
     }
+    jobs.retain(|(id, _)| *id != key);
+    while jobs.len() >= TAB_JOBS_KEPT {
+        let Some(at) = jobs.iter().position(|(_, job)| job["state"] != "running") else { break };
+        jobs.remove(at);
+    }
+    jobs.push((key.clone(), job.clone()));
     std::thread::spawn(move || {
         let out = work();
         let mut jobs = locked(&TAB_JOBS);

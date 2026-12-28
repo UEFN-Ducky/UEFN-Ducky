@@ -217,8 +217,9 @@ impl Known {
 }
 
 /// A resize and a shrink name the other WSL distros that hold the disk and ask the person to
-/// close them. GitHub's own agent starts one, and the row's first step leaves its VM on: closed
-/// here as the person would, and only there. This case's own VM is Ducky's to stop.
+/// close them. The row's first step leaves its VM on, and GitHub's own agent runs `ls` in WSL's
+/// default distro about every 32 s, which starts that VM again: closed here as the person would,
+/// and only there. This case's own VM is Ducky's to stop.
 fn close_other_distros(fx: &Fixture) {
     if !cfg!(windows) || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
         return;
@@ -243,11 +244,28 @@ fn ended(answer: &Value) -> Result<bool, String> {
     }
 }
 
-/// Starts a change and follows it through `look` (that method's own reading) to its end.
+/// Changes the VM's disk and follows it to its end, with the other distros closed at each look.
+/// GitHub's agent can still start one in between: then again, as Ducky's own words say.
 #[track_caller]
-fn change(sb: &Sandbox, method: &str, args: Value, look: &str, what: &str) {
-    sb.panel(method, args, CHANGE).done();
-    follow(sb, method, look, what);
+fn change_disk(fx: &Fixture, sb: &Sandbox, args: &Value, what: &str) {
+    const TRIES: u32 = 5;
+    for attempt in 1..=TRIES {
+        close_other_distros(fx);
+        sb.panel("sandbox_vm_disk", args.clone(), CHANGE).done();
+        let done = wait_until(&format!("{what} to end"), CHANGE, || {
+            close_other_distros(fx);
+            let answer = sb.panel("sandbox_vm_disk", json!({"action": "read"}), CALL).ok();
+            match ended(&answer.value) {
+                Ok(done) => done.then_some(Ok(())),
+                Err(why) => Some(Err(why)),
+            }
+        });
+        match done {
+            Ok(()) => return,
+            Err(why) if attempt < TRIES && why.contains("your other Linux distros run") => eprintln!("walls-live: {what}, try {attempt}: {why}"),
+            Err(why) => panic!("{what} failed: {why}"),
+        }
+    }
 }
 
 #[track_caller]
@@ -310,8 +328,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         assert!(Snapshot::of(&place).bytes > 100 << 20, "the VM's disk is not in the chosen folder: {:?}", Snapshot::of(&place));
 
         const GB: u64 = 40;
-        close_other_distros(&world.fx);
-        change(&sb, "sandbox_vm_disk", json!({"action": "resize", "gb": GB}), "read", "the resize");
+        change_disk(&world.fx, &sb, &json!({"action": "resize", "gb": GB}), "the resize");
         // The VM's own word for its size; a file system keeps a part for itself.
         let size = disk(&sb)["size_mb"].as_u64().expect("the disk's size");
         assert!((GB * 1024 * 8 / 10..=GB * 1024).contains(&size), "the disk was set to {GB} GB and the VM sees {size} MB");
@@ -323,8 +340,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         let filled = podman(&world.fx, &["exec", inside.as_str(), "sh", "-c", "head -c 2147483648 /dev/urandom > /data/big && sync && rm /data/big && sync"]);
         assert!(filled.ok(), "the disk could not be filled: {}", filled.text());
         let before = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
-        close_other_distros(&world.fx);
-        change(&sb, "sandbox_vm_disk", json!({"action": "shrink"}), "read", "the shrink");
+        change_disk(&world.fx, &sb, &json!({"action": "shrink"}), "the shrink");
         let after = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
         eprintln!("walls-live: the disk's file went from {before} MB to {after} MB");
         assert!(after + 1024 < before, "2 GB were deleted and the disk's file went from {before} MB to {after} MB only");
