@@ -175,6 +175,7 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552
 
     monkeypatch.setattr(gb.time, "sleep", sleep)
     monkeypatch.setattr(gb, "migration_warning", lambda *_a: "")
+    monkeypatch.setattr(gb, "stop_without_mac_rows", lambda *_a: None)  # test_mac_rows.py
     monkeypatch.setattr(gb, "notes_inputs", lambda _v: [])
     monkeypatch.setattr(gb, "RELEASE_RUN", tmp_path / "release-github-run")
     if jobs:

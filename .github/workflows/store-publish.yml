@@ -366,8 +366,9 @@ jobs:
   # release/sign_macos.py Developer ID signs and notarizes, no change here.
   macos-build:
     name: macos build (${{ matrix.arch }})
-    needs: linux-version
-    if: inputs.mode != 'linux-bumps' && contains(inputs.platforms, 'macos')
+    needs: [linux-version, mac-sandbox-rows]
+    # mac-sandbox-rows is skipped outside a release, which alone would skip this one too.
+    if: ${{ !failure() && !cancelled() && inputs.mode != 'linux-bumps' && contains(inputs.platforms, 'macos') }}
     strategy:
       fail-fast: true
       matrix:
@@ -575,15 +576,33 @@ jobs:
       # An Intel release runs the Intel rows; an ARM one its own, plus Intel's without tests_run.
       arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || inputs.tests_run != '' && 'arm64' || '' }}
 
+  # Before any Mac starts: the big Mac rows (macos-tests.yml, walls=big) were green on a Mac for the
+  # sandbox code of this commit. A release runs none of them itself; without them it ends here.
+  mac-sandbox-rows:
+    name: mac sandbox rows
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'macos')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.17"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -u release/mac_rows.py "$GITHUB_SHA"
+
+  # One Mac a chip: what every Mac release tests, whatever it changed.
   # Names start with "walls": release/github_builds.py maps only "<os> build" jobs to platforms.
   walls-macos:
     name: walls macos
+    needs: mac-sandbox-rows
     if: inputs.mode == 'release' && contains(inputs.platforms, 'macos')
     permissions:
       contents: read
     uses: ./.github/workflows/macos-tests.yml
     with:
-      walls: all
+      walls: release
       candidate_sha: ${{ github.sha }}
       vm_runner: macos-15-intel
       arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || inputs.tests_run != '' && 'arm64' || '' }}
@@ -626,7 +645,7 @@ jobs:
   # GitHub found no machine for makes its workflow "cancelled", which failure() doesn't count.
   tests-passed:
     name: all tests passed
-    needs: [linux-version, security-gate, windows-tests, windows-slow-tests, linux-tests, walls-macos, walls-windows]
+    needs: [linux-version, security-gate, windows-tests, windows-slow-tests, linux-tests, mac-sandbox-rows, walls-macos, walls-windows]
     if: ${{ inputs.mode == 'release' && !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -937,7 +956,7 @@ jobs:
   # the app's release workflow commits the version on the PC after this.
   publish:
     name: publish to the Store
-    needs: [linux-version, security-gate, linux-build, linux-flatpak, windows-arm64, macos-build, windows-tests, windows-slow-tests, linux-tests, walls-macos, walls-windows, intel-tests, windows-build, windows-installer-check]
+    needs: [linux-version, security-gate, linux-build, linux-flatpak, windows-arm64, macos-build, windows-tests, windows-slow-tests, linux-tests, mac-sandbox-rows, walls-macos, walls-windows, intel-tests, windows-build, windows-installer-check]
     # The other releases' jobs are skipped, which alone would skip this one too; the first step
     # then checks that every job of this release ran and passed.
     if: ${{ inputs.mode == 'release' && !failure() && !cancelled() }}

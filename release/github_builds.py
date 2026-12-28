@@ -261,8 +261,9 @@ RELEASE_JOBS = {
     "windows-arm64": ("windows-tests", "windows-slow-tests", "walls-windows", "windows-arm64", "windows-build"),
     "linux-x64": ("linux-tests", "linux-build", "linux-flatpak"),
     "linux-arm64": ("linux-tests", "linux-build"),
-    "macos-x64": ("walls-macos", "macos-build"),
-    "macos-arm64": ("walls-macos", "macos-build"),
+    # mac-sandbox-rows: the big Mac rows were green for this sandbox code (mac_rows.py).
+    "macos-x64": ("mac-sandbox-rows", "walls-macos", "macos-build"),
+    "macos-arm64": ("mac-sandbox-rows", "walls-macos", "macos-build"),
 }
 # They run on Intel machines only, so an ARM run takes the Intel run's results for them.
 INTEL_SUITES = ("windows-tests", "windows-slow-tests")
@@ -460,6 +461,17 @@ def wait_for_intel(platform: str, commit: str) -> None:
     print(f"no {intel_name(platform)} release of {commit[:9]} after 10 minutes: this one runs its tests too")
 
 
+def stop_without_mac_rows(platform: str, commit: str) -> None:
+    """A Mac release's first job asks for the big rows too; asked here, no run starts for nothing."""
+    if not platform.startswith("macos-"):
+        return
+    import mac_rows
+
+    lines, stop = mac_rows.missing(commit)
+    if stop:
+        raise SystemExit("\n".join([*lines, stop]))
+
+
 def release_start(version: str, platform: str) -> None:
     """One release run at a time per build. A run still going with nothing failed is followed,
     whatever version or commit is asked for: the workflow started again after this PC restarted
@@ -517,6 +529,7 @@ def release_start(version: str, platform: str) -> None:
             gh("run", "rerun", run, "--failed")
             print(f"release {was}: {reason or 'no fix to take from main'}, running run {run}'s failed jobs again on {sha[:9]}")
             return
+    stop_without_mac_rows(platform, main_sha)
     before = run_ids()
     gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=release",
        "-f", f"set_version={version}", "-f", "channel=stable",
