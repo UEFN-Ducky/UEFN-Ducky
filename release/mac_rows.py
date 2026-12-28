@@ -35,7 +35,8 @@ PATHS = (
     *(f"{_CRATE}/src/{name}" for name in (
         "main.rs", "console_main.rs", "cli.rs", "lib.rs", "proc.rs", "api/mod.rs", "api/router.rs", "api/health.rs",
         "api/health/", "api/privacy.rs", "api/settings.rs", "api/socket_watch.rs", "store/os_keyring.rs", "store/pyjson.rs",
-        "store/seal.rs", "tools/mod.rs", "tools/core/mod.rs")),
+        "store/seal.rs", "tools/mod.rs", "tools/core/mod.rs", "tools/panel/ask.rs", "tools/panel/permission.rs",
+        "workflows/grants.rs")),
     f"{_CRATE}/tests/walls_live.rs", f"{_CRATE}/tests/walls_live/", f"{_CRATE}/tests/desktop_cases.rs",
     f"{_CRATE}/tests/desktop_cases/", f"{_CRATE}/tests/fixtures/", f"{_CRATE}/Cargo.toml", f"{_CRATE}/build.rs",
     "native_launcher/crates/supervisor/", "native_launcher/vendor/", "native_launcher/.cargo/",
