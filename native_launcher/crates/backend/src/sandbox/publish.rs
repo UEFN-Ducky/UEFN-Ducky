@@ -534,7 +534,7 @@ impl Ports {
             }
             // Only the restarted container's own listener stays: its helper is made again.
             if let Some((id, _)) = one.on.as_ref().filter(|(id, _)| !now.as_ref().is_some_and(|(new, _)| new == id)) {
-                self.relays.close_port(id, one.port);
+                self.relays.free_port(id, one.port).await;
             }
             let set = |failed: Option<Instant>| {
                 self.with(|list| {
@@ -1072,6 +1072,9 @@ mod tests {
         first.follow(&[], &straight()).await;
         // Made again by compose: another id, the same name.
         first.follow(&[Row { id: "77aa".into(), ..row("chat") }], &straight()).await;
+        assert_eq!(first.of_chat("chat"), [pc]);
+        // And made again between two looks.
+        first.follow(&[Row { id: "88bb".into(), ..row("chat") }], &straight()).await;
         assert_eq!(first.of_chat("chat"), [pc]);
         first.relays.close("");
         // And in the next run of Ducky.
