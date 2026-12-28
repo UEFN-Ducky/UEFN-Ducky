@@ -1588,7 +1588,7 @@ impl Manager {
         }
         let Some(session) = self.get(session_id) else { return Err(json!({"ok": false, "fail": "not_found", "error": "session not found"})) };
         // Background too: its text would go to whatever the running command waits on.
-        if session.is_busy() {
+        if session.is_taken() {
             return Err(json!({
                 "ok": false, "fail": "busy", "error": "session busy",
                 "hint": "Wait for the current command or open another terminal with ducky_terminal_open.",
@@ -1807,6 +1807,10 @@ impl Manager {
         }
         let Some(session) = self.get(session_id) else { return json!({"ok": false, "fail": "not_found", "error": "session not found"}) };
         if !runs_here {
+            // It could not be typed (the shell has ended): "running" would be waited for in vain.
+            if approval["run"]["ok"] == false {
+                return run_answer(&approval["run"], &request_id, session_id);
+            }
             return json!({"ok": true, "request_id": request_id, "session_id": session_id, "status": "running"});
         }
         // The chat's progress bar: the length the agent named, else the median of past runs.
@@ -3159,6 +3163,32 @@ mod tests {
         // No chat, no steer: nothing comes back early.
         assert!(super::Steer::for_chat("").is_none());
         mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A background command that could not start is never told as "running": nothing would ever
+    /// say that it ended.
+    #[tokio::test]
+    async fn a_background_command_that_can_not_start_is_not_told_as_running() {
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let (argv, label) = if cfg!(windows) { (super::shells::resolve_shell("powershell", true).expect("PowerShell"), "powershell") } else { (words(&["sh"]), "bash") };
+        let session = super::Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
+        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-dead".into(), reuse_key: None, walled: false, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
+        let ask = |line: &'static str| mgr.approve_and_run(&api, &session.id, line, "ducky_terminal_run", "chat-dead", true, false, true, 30.0, 60.0, 0.0, None);
+        let held = ask(if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" }).await;
+        assert_eq!((held["ok"].clone(), held["status"].clone()), (serde_json::json!(true), serde_json::json!("running")), "{held}");
+        if cfg!(windows) {
+            let beside = ask("echo beside").await;
+            assert_eq!((beside["ok"].clone(), beside["fail"].clone()), (serde_json::json!(false), serde_json::json!("busy")), "{beside}");
+        }
+        session.kill();
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while session.is_alive() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let dead = ask("echo dead").await;
+        assert_eq!((dead["ok"].clone(), dead["fail"].clone()), (serde_json::json!(false), serde_json::json!("error")), "{dead}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

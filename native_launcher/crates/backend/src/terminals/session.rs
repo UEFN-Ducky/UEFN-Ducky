@@ -514,6 +514,17 @@ impl Session {
         self.state().busy
     }
 
+    /// Whether a line typed now would go to a running program instead of the shell: a waited
+    /// command's, or a background one's in PowerShell, which runs it in the shell itself. In
+    /// bash the prompt stays free beside one.
+    pub fn is_taken(&self) -> bool {
+        self.taken(&self.state())
+    }
+
+    fn taken(&self, state: &State) -> bool {
+        state.busy || (state.alive && self.shell == "powershell" && !state.bg_tags.is_empty())
+    }
+
     pub fn last_activity(&self) -> f64 {
         self.state().last_activity
     }
@@ -736,7 +747,7 @@ impl Session {
         let (wrapped, became_busy, idle) = {
             let mut state = self.state();
             // Background too: its text would go to whatever the running command waits on.
-            if state.busy {
+            if self.taken(&state) {
                 return json!({"ok": false, "error": "session busy", "hint": "Wait for the current command or open another terminal."});
             }
             // A test or build run beside UEFN runs at idle priority, so UEFN keeps the CPU.
@@ -1266,6 +1277,29 @@ mod tests {
         let said = session.tail(4000);
         // `{said:?}`: a terminal's raw codes, printed, would act on the terminal the test runs in.
         assert!(said.lines().any(|line| line.trim().ends_with("gone-by-now")) && BG_DONE.is_match(&said), "{said:?}");
+        session.kill();
+    }
+
+    /// PowerShell runs a background command in the shell itself: a second one typed beside it
+    /// went to its program (`wsl` took the whole line), never ran, and its agent was told
+    /// "running" and waited for good (Dec 28 2026).
+    #[tokio::test]
+    async fn a_second_command_is_never_typed_into_a_background_one() {
+        let (argv, label) = shell();
+        let session = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
+        let hold = if label == "powershell" { "Start-Sleep 4" } else { "sleep 4" };
+        assert_eq!(session.run_command(hold, true, 0.0).await["status"], "running");
+        for background in [true, false] {
+            let beside = session.run_command("echo beside", background, 60.0).await;
+            assert_eq!(beside["error"] == "session busy", label == "powershell", "background {background}: {beside}");
+        }
+        let until = now() + 60.0;
+        while session.is_taken() {
+            assert!(now() < until, "free again once it ended: {:?}", session.tail(2000));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let after = session.run_command("echo after", false, 60.0).await;
+        assert!(after["exit_code"] == 0 && after["output_tail"].as_str().unwrap_or_default().contains("after"), "{after}");
         session.kill();
     }
 
