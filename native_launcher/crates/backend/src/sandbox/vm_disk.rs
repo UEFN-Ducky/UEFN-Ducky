@@ -622,24 +622,49 @@ fn for_wsl(path: &Path) -> String {
 }
 
 /// Length and last write of a disk: the same again means nobody ran the machine in between.
+/// Refused while WSL still holds it: Linux may still write to it, and it can't be moved.
 fn stamp(path: &Path) -> Result<(u64, SystemTime), String> {
-    wait_until_free(path);
+    if !wait_until_free(path) {
+        return Err(format!("{} is being used by another process (os error 32)", path.display()));
+    }
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
 }
 
-/// WSL lets go of a disk a moment after the command that used it ended.
-fn wait_until_free(path: &Path) {
+/// The step the tab shows while WSL still holds a disk.
+pub const HELD_STEP: &str = "Waiting for WSL to let go of the disk";
+/// WSL lets go of a stopped distro's disk when its own VM ends, a minute after the last distro.
+#[cfg(windows)]
+const LET_GO: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 90 });
+
+/// Waits until nobody has `path` open; false when somebody still has. WSL 3 keeps every disk
+/// it used for as long as any other distro runs.
+fn wait_until_free(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        let until = Instant::now() + Duration::from_secs(30);
-        while path.is_file() && Instant::now() < until && std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(path).is_err() {
-            std::thread::sleep(Duration::from_millis(500));
+        let free = || !path.is_file() || std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(path).is_ok();
+        if free() {
+            return true;
         }
+        let before = job().map(|job| job.step);
+        step(HELD_STEP);
+        let until = Instant::now() + LET_GO;
+        let mut done = false;
+        while !done && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(500));
+            done = free();
+        }
+        if let Some(before) = before {
+            step(&before);
+        }
+        done
     }
     #[cfg(not(windows))]
-    let _ = path;
+    {
+        let _ = path;
+        true
+    }
 }
 
 fn rename(from: &Path, to: &Path) -> Result<(), String> {
@@ -920,7 +945,7 @@ fn give_back(live: &Live) -> Result<String, String> {
             let disk = WslDisk { distro: own, base, work, wsl: &wsl_command, registered: &distro_base };
             let renewed = renew(live, &disk, &journal_path());
             left = start_again(&containers);
-            renewed.map_err(|why| joined(why, left.clone()))?;
+            renewed.map_err(|why| joined(in_use(why, &live.other_distros()), left.clone()))?;
         }
     }
     let after = live.look();
@@ -1280,6 +1305,27 @@ mod tests {
         assert!(in_use("Error code: Wsl/Service/WSL_E_DISTRO_NOT_STOPPED".into(), &others).contains("Ubuntu"));
         assert!(in_use("ext4.vhdx: Der Prozess kann nicht zugreifen (os error 32)".into(), &others).contains("Ubuntu"));
         assert_eq!(in_use("disk full".into(), &others), "disk full", "another fault is not blamed on them");
+    }
+
+    /// WSL 3.0.5 with another distro running: the stopped machine's disk could be archived, but
+    /// was still held 90 seconds later. The shrink failed with Windows' bare "os error 32".
+    #[cfg(windows)]
+    #[test]
+    fn a_disk_wsl_holds_is_not_moved_and_the_other_distros_are_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tmp("held-disk");
+        let (pc, wsl) = (Fake::failing(&[]), FakeWsl::at(&root, &[]));
+        let disk = root.join("podman-m").join("ext4.vhdx");
+        let holds = std::fs::OpenOptions::new().read(true).share_mode(1).open(&disk).unwrap();
+        let why = in_use(renewed(&root, &pc, &wsl).unwrap_err(), &["Ubuntu".to_string()]);
+        assert!(why.contains("your other Linux distros run: Ubuntu"), "{why}");
+        assert!(!wsl.said.borrow().iter().any(|line| line.starts_with("--import")), "no second disk is written for nothing");
+        assert_eq!(*pc.did.borrow(), ["stop", "start"], "the machine runs again");
+        drop(holds);
+        assert_eq!(wsl.disk().as_deref(), Some(OLD));
+        assert!(!root.join("podman-m-shrink").exists() && !root.join("journal.json").exists());
+        renewed(&root, &pc, &wsl).unwrap();
+        assert_eq!(wsl.disk().as_deref(), Some(FRESH), "let go: the next try works");
     }
 
     #[test]

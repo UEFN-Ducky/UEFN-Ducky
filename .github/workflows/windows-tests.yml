@@ -685,8 +685,9 @@ jobs:
                   need("steps.caps.outputs.supported == 'true'" in str(by["Tests"].get("if", "")), f"{name}: an unsupported runner runs no tests")
                   need(by["Cleanup"].get("if") == ALWAYS, f"{name}: cleanup always runs")
                   # Every WSL case (VM fallback, fixtures and soak) gets the VM set up first, in one data folder.
-                  for vm_step in ("VM build", "VM set-up"):
-                      need(by.get(vm_step, {}).get("if") == OPEN + " steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", f"{name}: {vm_step} runs for every WSL case")
+                  # next-vm alone is built only: its cases make VMs of their own.
+                  for vm_step, but in (("VM build", ""), ("VM set-up", " && matrix.case != 'next-vm-x64'")):
+                      need(by.get(vm_step, {}).get("if") == OPEN + f" steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl'{but} }}}}", f"{name}: {vm_step} runs for every WSL case{but}")
                   need("next-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA=" in by["Tests"].get("run", ""), f"{name}: the WSL cases share the data folder the VM was set up in")
                   need('soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA"' in by["Tests"].get("run", ""), f"{name}: the soak case shares the VM's data folder too")
                   # The removal's real exit code: Ducky-Backend.exe is windowed, & would not wait for it.
@@ -813,8 +814,9 @@ jobs:
       # (soak-x64: `idle restart at 902.6280595s`). The soak rows get a small distro first, which
       # stays the default: the agent's calls go there. Without it the row fails, never "unsupported".
       # The mirrored row asks it for WSL's real networking mode, before anything is built.
+      # next-vm changes the disks of VMs of its own: the agent's calls must not start one of them.
       - name: Default distro
-        if: ${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-mirrored-x64') && steps.wsl_setup.outputs.limitation == '' }}
+        if: ${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-mirrored-x64' || matrix.case == 'next-vm-x64') && steps.wsl_setup.outputs.limitation == '' }}
         shell: pwsh
         env:
           ROOTFS: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
@@ -897,6 +899,9 @@ jobs:
       # the live case that calls its own set-up (guests::setup_vm_on_a_fresh_machine), in the
       # runner's own data folder: the one the VM cases then use. The build is its own step so the
       # set-up's 35 minute limit times the set-up only (the case itself waits at most 25).
+      # next-vm gets none, as on Linux: each of its cases makes a VM of its own and ends all of WSL
+      # to change its disk. A VM of the row's own was found stopped by Cleanup then, which keeps a
+      # stopped VM (it may hold data), and the row ended red with every test passed.
       - name: VM build
         id: vm_build
         if: ${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}
@@ -906,7 +911,7 @@ jobs:
       # the VM test sets are not run (they would all fail on the same line).
       - name: VM set-up
         id: vm_setup
-        if: ${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}
+        if: ${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' && matrix.case != 'next-vm-x64' }}
         timeout-minutes: 35
         shell: bash
         env:
@@ -990,6 +995,15 @@ jobs:
           # watches a 30-minute window, not its 120-minute default; the restart soak reads no minutes
           # and keeps its cycles, so its row keeps the 180 minutes that soak needs.
           case "$CASE" in soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;; esac
+          # GitHub once lost this row's whole PC ("lost communication with the server") and with it
+          # the log: what is free on it, every 30 seconds, for whoever watches the run.
+          if [ "$CASE" = next-vm-x64 ]; then
+            while :; do
+              echo "pc $(date -u +%H:%M:%S): $(awk '/^(MemFree|SwapFree)/ {printf "%s %d MB, ", $1, $2/1024}' /proc/meminfo) $(df -m /c /d 2>/dev/null | awk 'NR>1 {printf "%s %d MB free, ", $NF, $(NF-2)}')"
+              sleep 30 > /dev/null 2>&1
+            done &
+            trap 'kill '$!' 2> /dev/null' EXIT
+          fi
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           # --show-output: a passed case's own lines too (why it was skipped here, what it measured).

@@ -864,7 +864,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     mac_doc, mac = steps_of("macos-tests.yml", "walls")
     _, linux = steps_of("linux-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
-        (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
+        (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' && matrix.case != 'next-vm-x64' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
         (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/debug/Ducky-Backend"),
         (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm && !matrix.own_vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
@@ -891,7 +891,8 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
         assert "was left" in cleanup["run"] or 'left="the sandbox VM' in cleanup["run"]  # what stayed is named
 
     by = {s.get("name"): s for s in win if s.get("name")}
-    assert by["VM build"]["if"] == by["VM set-up"]["if"]
+    # The next_vm cases make VMs of their own, and Cleanup keeps a VM they left stopped: no set-up.
+    assert by["VM build"]["if"].replace(" }}", " && matrix.case != 'next-vm-x64' }}") == by["VM set-up"]["if"]
     cleanup = by["Cleanup"]["run"]
     # Ducky-Backend.exe is windowed: & would not wait or set an exit code. The real code is read,
     # and a removal without one says why it did not run; either way a VM left fails Cleanup.
@@ -1050,6 +1051,30 @@ def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchan
     assert product.count("fn soak_live_idle_window_stays_flat() {\n") == 1  # the one case --skip names
     tests = next(s for s in win["jobs"]["walls-windows"]["steps"] if s.get("name") == "Tests")["run"]
     assert 'soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;;' in tests
+
+
+def test_the_disk_row_says_what_its_pc_has_left_and_every_case_ends_by_itself():
+    """Dec 28 2026: GitHub lost the PC of next-vm-x64 in the middle of its tests, without a log."""
+    import json
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    by = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
+    # GitHub's agent starts the default distro every half minute: never a VM of Ducky's here.
+    assert "matrix.case == 'next-vm-x64'" in by["Default distro"]["if"]
+    tests = by["Tests"]["run"]
+    watch = tests.split('if [ "$CASE" = next-vm-x64 ]; then', 1)[1].split("\nfi\n", 1)[0]
+    assert "/proc/meminfo" in watch and "df -m /c /d" in watch and "sleep 30" in watch and "trap 'kill '$!'" in watch
+    assert tests.index("/proc/meminfo") < tests.index("cargo test")
+    row = next(c for c in json.loads(doc["env"]["WALLS_MATRIX"]) if c["case"] == "next-vm-x64")
+    assert row["filter"] == "next_vm:: --test-threads=1"  # no case is left out
+    case = (ROOT / "native_launcher/crates/backend/tests/walls_live/next_vm.rs").read_text(encoding="utf-8")
+    limit = int(re.search(r"const CASE: .*cfg!\(windows\) \{ (\d+) \}", case)[1])
+    assert limit <= 25 and case.count("    on_its_own_vm(\"") * limit + 60 <= row["timeout"]  # an hour to build and set up
+    # All of WSL is ended on GitHub's throwaway PC only.
+    body = case.split("fn end_wsl(", 1)[1].split("\n}\n", 1)[0]
+    assert body.index('Ok("github-hosted")') < body.index("return;") < body.index("--shutdown") and case.count('"--shutdown"') == 1
 
 
 def test_the_windows_workflow_accepts_its_own_rows(tmp_path):
