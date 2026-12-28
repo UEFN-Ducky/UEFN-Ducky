@@ -25,18 +25,20 @@ def job(name: str = ROW.job, conclusion: str | None = "success", run: int = 1, s
 
 def test_every_system_has_its_rows_and_the_builds_beside_them(rows) -> None:
     for system in ("windows", "linux", "macos"):
-        assert sum(row.system == system and bool(row.filters) for row in rows.values()) > 5, system
+        # A Mac release has one job a chip; its big rows run before it (mac_rows).
+        assert sum(row.system == system and bool(row.filters) for row in rows.values()) >= (2 if system == "macos" else 6), system
     for name in ("security gate", "windows tests", "windows slow tests", "windows build (arm64)", "windows build and sign (Setup)",
-                 "linux build (x86_64)", "linux build (aarch64)", "linux flatpak (x86_64)", "macos build (x64)", "macos build (arm64)",
+                 "linux build (x86_64)", "linux build (aarch64)", "linux flatpak (x86_64)", "macos build (x64)", "macos build (arm64)", "mac sandbox rows",
                  "linux-tests (app, ubuntu-22.04)", "linux-tests (parity, ubuntu-24.04)", "linux-web (vitest)"):
         assert name in rows
     assert not any("${{" in name for name in rows)
 
 
 def test_a_red_row_blocks_and_only_an_unsupported_one_may_pass(rows) -> None:
-    mac = rows["walls · lib-x64 (macos-15-intel)"]
-    assert mac.blocks and not mac.may_be_unsupported
-    assert rr.line(mac, rr.NEVER, "") == "macos lib-x64: BLOCKS, NEVER RAN"
+    mac = rows["walls · release-x64 (macos-15-intel)"]
+    assert mac.blocks and not mac.may_be_unsupported and len(mac.filters) == 4
+    assert rr.line(mac, rr.NEVER, "") == "macos release-x64: BLOCKS, NEVER RAN"
+    assert not any(row.name in rr.mac_rows.BIG for row in rows.values())
     # `required: false` in the Windows table is no licence to be red: the row's job and the summary
     # both fail, and github_builds.gate wants "success" of the whole workflow.
     vm = rows["walls next-vm-x64"]
@@ -73,6 +75,12 @@ def test_a_run_of_single_cases_is_not_the_row() -> None:
     state, detail = rr.last_run(ROW, [job(run=2), job(run=1, conclusion="failure")], log)
     assert state == rr.RED and "only some of its cases" in detail
     assert rr.last_run(ROW, [job()], lambda j: "")[0] == rr.PART  # no log: nothing proves it whole
+
+
+def test_the_big_mac_rows_say_whether_a_mac_is_needed() -> None:
+    said = rr.big_lines([rr.mac_rows.Verdict("vm-x64-images", True, "green on a"), rr.mac_rows.Verdict("vm-x64-files", False, "last green on b")])
+    assert said.splitlines() == ["macos vm-x64-files: needed on a Mac: yes, because last green on b",
+                                 "macos vm-x64-images: needed on a Mac: no, because green on a"]
 
 
 def test_never_ran_and_red_stand_first_and_fail_the_command() -> None:

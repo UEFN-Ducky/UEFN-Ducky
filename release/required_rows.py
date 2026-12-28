@@ -4,7 +4,9 @@
 
 The rows come from this checkout: github_builds.RELEASE_JOBS, store-publish.yml and the plan step
 of each test workflow, run here as GitHub runs it. One line per row, what never ran and what is
-red first. It only reads; exit code 1 while a row that blocks a release is not green.
+red first. The big Mac rows run before a release, and only when sandbox code changed: they stand at
+the end with "needed on a Mac: yes / no" for this checkout's code (mac_rows.py). It only reads; exit
+code 1 while a row that blocks a release is not green or a big Mac row is needed.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import github_builds as gb
+import mac_rows
 import yaml
 
 WORKFLOWS = gb.ROOT / ".github" / "workflows"
@@ -98,7 +101,7 @@ def called_rows(system: str, name: str, given: dict, chip: str) -> list[Row]:
             for case in planned(name, doc, inputs):
                 rows.append(Row(
                     system, case.get("case") or case["id"], named(job, key, case),
-                    tuple(case[k] for k in ("filter", "filters", "sets", "desktop", "lib") if case.get(k)),
+                    tuple(case[k] for k in ("filter", "filters", "native", "sets", "desktop", "lib") if case.get(k)),
                     blocks(job), case.get("required") is False or bool(case.get("may_be_unsupported"))))
         elif "inputs.arch" in str(job.get("if", "")) and chip == "x64":  # the suites beside them
             for values in itertools.product(*matrix.values()):
@@ -172,6 +175,12 @@ def report(found: list[tuple[Row, str, str]]) -> tuple[str, int]:
     return "\n".join(lines), int(any(row.blocks and state != GREEN for row, state, _ in found))
 
 
+def big_lines(verdicts: list[mac_rows.Verdict]) -> str:
+    """The big Mac rows, the needed ones first."""
+    return "\n".join(f"macos {v.row}: needed on a Mac: {'no' if v.ok else 'yes'}, because {v.why}"
+                     for v in sorted(verdicts, key=lambda v: v.ok))
+
+
 def branch_jobs(branch: str) -> list[dict]:
     """The jobs of the branch's last runs of the release's workflows, the newest run first."""
     runs = [run for name in (PUBLISH, *PLANS) for run in json.loads(gb.gh(
@@ -202,8 +211,9 @@ def main(branch: str) -> int:
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         states = list(pool.map(lambda row: last_run(row, jobs, job_log), rows))
     text, code = report([(row, *state) for row, state in zip(rows, states)])
-    print(f"{branch}: what a release has to pass, by the workflows of {git('rev-parse', '--short=9', 'HEAD')}\n\n{text}")
-    return code
+    big = mac_rows.check(git("rev-parse", "HEAD"))
+    print(f"{branch}: what a release has to pass, by the workflows of {git('rev-parse', '--short=9', 'HEAD')}\n\n{text}\n\n{big_lines(big)}")
+    return code or int(any(not v.ok for v in big))
 
 
 if __name__ == "__main__":
