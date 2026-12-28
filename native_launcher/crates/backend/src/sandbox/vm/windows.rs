@@ -427,6 +427,25 @@ pub async fn api_stdio() -> Result<tokio::process::Child, String> {
 
 /// The PC's own addresses (every adapter, the WSL one included).
 async fn pc_addresses() -> Vec<IpAddr> {
+    asked_again(ask_windows_addresses, Duration::from_secs(2)).await
+}
+
+/// `ask` until it names an address a container could dial, three times at most. On a busy PC the
+/// command below can come back empty, and one empty list refused the VM (GitHub, Dec 28 2026).
+/// Still empty: `block_host` refuses, as ever.
+async fn asked_again<A: std::future::Future<Output = Vec<IpAddr>>>(ask: impl Fn() -> A, pause: Duration) -> Vec<IpAddr> {
+    let mut found = ask().await;
+    for _ in 0..2 {
+        if !dialable(&found).is_empty() {
+            break;
+        }
+        tokio::time::sleep(pause).await;
+        found = ask().await;
+    }
+    found
+}
+
+async fn ask_windows_addresses() -> Vec<IpAddr> {
     let mut command = tokio::process::Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
     super::engine::no_window(command.as_std_mut());
     command
@@ -1463,6 +1482,28 @@ mod tests {
         assert!(body.find("create_dir_all(&root)").unwrap() < body.find("mount_data(&podman, &root)").unwrap());
         assert!(body.find("mount_data(&podman, &root)").unwrap() < body.find("blocked_or_stopped(&podman)").unwrap());
         assert!(body.rfind("mount_data(&podman, &root)").unwrap() < body.find("engine_up(&podman)").unwrap(), "the engine it may stop is brought up after");
+    }
+
+    #[tokio::test]
+    async fn an_empty_address_list_is_asked_for_again_and_stays_a_refusal() {
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        for (answers, asked, dials) in [
+            (vec![vec!["192.168.86.231"]], 1, 1),
+            (vec![vec![], vec!["127.0.0.1"], vec!["127.0.0.1", "192.168.86.231"]], 3, 1),
+            (vec![vec![], vec![], vec!["127.0.0.1"], vec!["192.168.86.231"]], 3, 0),
+        ] {
+            let count = std::cell::Cell::new(0);
+            let ask = || {
+                let said: Vec<IpAddr> = answers[count.get()].iter().map(|a| ip(a)).collect();
+                count.set(count.get() + 1);
+                async move { said }
+            };
+            let found = asked_again(ask, Duration::ZERO).await;
+            assert_eq!((count.get(), dialable(&found).len()), (asked, dials), "{answers:?}");
+        }
+        // Three times nothing: no block, so no VM.
+        let silent = Fake::new(vec![Ok("up".into())], Ok("ducky-host-rules:4:4\n".into()));
+        assert!(block_host(&silent, &asked_again(|| async { Vec::new() }, Duration::ZERO).await).await.is_err());
     }
 
     #[tokio::test]
