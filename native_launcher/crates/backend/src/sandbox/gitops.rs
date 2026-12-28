@@ -444,6 +444,103 @@ async fn remove_worktrees_in(sandbox: PathBuf) -> Vec<String> {
     removed
 }
 
+// ── code saved nowhere else ────────────────────────────────────────────────
+
+/// How deep under `work` a repository is looked for.
+const REPO_DEPTH: usize = 4;
+
+/// A repository checked out in a sandbox.
+#[derive(Debug, PartialEq)]
+struct Repo {
+    tree: PathBuf,
+    /// Its commits lie in a repository outside the sandbox (a worktree of the person's project),
+    /// so a branch there keeps them. A clone's own branches go with the clone.
+    outside: bool,
+    /// The commit `sandbox_clone` checked out: it came from the remote though no branch says so.
+    cloned: Option<String>,
+}
+
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn repos_in(sandbox: &Path) -> Vec<Repo> {
+    let clones: Vec<Value> = paths::events(sandbox).into_iter().filter(|event| event["kind"] == "clone").collect();
+    let (mut out, mut folders) = (Vec::new(), vec![(sandbox.join("work"), 0usize)]);
+    while let Some((folder, depth)) = folders.pop() {
+        let dot = folder.join(".git");
+        if dot.exists() {
+            // A worktree's (and a submodule's) `.git` is a file naming the real one.
+            let named = std::fs::read_to_string(&dot).ok().and_then(|text| text.trim().strip_prefix("gitdir:").map(|dir| folder.join(dir.trim())));
+            let cloned = clones.iter().rev().find(|event| event["path"].as_str().is_some_and(|path| paths::norm(Path::new(path)) == paths::norm(&folder)));
+            out.push(Repo {
+                outside: named.is_some_and(|dir| !paths::is_inside(&dir, sandbox)),
+                cloned: cloned.and_then(|event| event["head"].as_str()).map(str::to_string),
+                tree: folder.clone(),
+            });
+        }
+        if depth == REPO_DEPTH {
+            continue;
+        }
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            // A link is no folder here: what it points at stays anyway.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && name != ".git" && name != "node_modules" {
+                folders.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// Code in `sandbox` that would be lost with it, in words: changes not committed, or commits no
+/// branch outside it has. A repository git can't answer for counts. Git runs inside the
+/// sandbox's walls: the repository's own config may name programs.
+pub(crate) async fn unsaved(sandbox: PathBuf) -> Option<String> {
+    let there = sandbox.clone();
+    let looked = blocking(move || (repos_in(&there), paths::sandbox_env(&there, &serde_json::Map::new()))).await;
+    let Ok((repos, env)) = looked else { return Some("its code can't be read".into()) };
+    unsaved_of(&repos, &env).await
+}
+
+async fn unsaved_of(repos: &[Repo], env: &BTreeMap<String, String>) -> Option<String> {
+    for repo in repos {
+        if let Some(why) = unsaved_in(repo, env).await {
+            return Some(format!("{} {why}", repo.tree.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    }
+    None
+}
+
+async fn unsaved_in(repo: &Repo, env: &BTreeMap<String, String>) -> Option<&'static str> {
+    let ask = |args: Vec<String>| async move {
+        // A look writes nothing and starts no program the repository names.
+        let all: Vec<&str> = ["--no-optional-locks", "-c", "core.fsmonitor=false"].into_iter().chain(args.iter().map(String::as_str)).collect();
+        git_in(&all, &repo.tree, 120, Some(env)).await
+    };
+    let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+    const UNREADABLE: &str = "can't be read by git";
+    match ask(words("status --porcelain --untracked-files=normal")).await {
+        Ok(said) if said.is_empty() => {}
+        Ok(_) => return Some("has changes that are not committed"),
+        Err(_) => return Some(UNREADABLE),
+    }
+    if repo.outside {
+        return match ask(words("for-each-ref --count=1 --contains HEAD")).await {
+            Ok(said) if said.is_empty() => Some("has commits that are on no branch"),
+            Ok(_) => None,
+            Err(_) => Some(UNREADABLE),
+        };
+    }
+    let log = words("log -n 1 --format=%H HEAD --branches --not --remotes");
+    match ask(log.into_iter().chain(repo.cloned.clone()).collect()).await {
+        Ok(said) if said.is_empty() => {}
+        Ok(_) => return Some("has commits that were never pushed"),
+        Err(_) => return Some(UNREADABLE),
+    }
+    match ask(words("stash list")).await {
+        Ok(said) if said.is_empty() => None,
+        _ => Some("has stashed changes"),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -664,6 +761,50 @@ pub(crate) mod tests {
         let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The sweep deleted a sandbox after two days whatever it held: work an agent had not
+    /// committed, or committed on no branch, was gone with it.
+    #[tokio::test]
+    async fn code_saved_nowhere_else_is_found_and_pushed_code_is_not() {
+        let base = temp_base("unsaved");
+        let (repo, sandbox, tree) = repo_with_worktree(&base);
+        // Windows spells it `Path`; a sandbox's variables always have `PATH`.
+        let env: BTreeMap<String, String> = std::env::vars().map(|(name, value)| (if name.eq_ignore_ascii_case("path") { "PATH".into() } else { name }, value)).collect();
+        let look = || async { unsaved_of(&repos_in(&sandbox), &env).await };
+        let commit = |at: &Path| run_git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "y"], at);
+        assert_eq!(repos_in(&sandbox), [Repo { tree: tree.clone(), outside: true, cloned: None }]);
+        assert_eq!(look().await, None, "the project's own branch has this commit");
+        std::fs::write(tree.join("new.txt"), "work").unwrap();
+        assert_eq!(look().await.unwrap(), "wt has changes that are not committed");
+        run_git(&["add", "new.txt"], &tree);
+        commit(&tree);
+        assert_eq!(look().await.unwrap(), "wt has commits that are on no branch");
+        run_git(&["branch", "kept", run_git(&["rev-parse", "HEAD"], &tree).trim()], &repo);
+        assert_eq!(look().await, None, "a branch in the project keeps it");
+
+        // A clone: its own branches go with it, so only what the remote has is saved.
+        let clone = sandbox.join("work").join("deep").join("clone");
+        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        run_git(&["clone", "-q", &repo.to_string_lossy(), &clone.to_string_lossy()], &base);
+        assert_eq!(look().await, None);
+        commit(&clone);
+        assert_eq!(look().await.unwrap(), "clone has commits that were never pushed");
+        run_git(&["push", "-q", "origin", "HEAD:refs/heads/theirs"], &clone);
+        assert_eq!(look().await, None);
+        std::fs::write(clone.join("new.txt"), "other work").unwrap();
+        run_git(&["-c", "user.name=t", "-c", "user.email=t@t", "stash", "push", "-q", "-u"], &clone);
+        assert_eq!(look().await.unwrap(), "clone has stashed changes");
+        run_git(&["stash", "drop", "-q"], &clone);
+        // `sandbox_clone` at a commit leaves it on no branch: its record says where it came from.
+        commit(&clone);
+        let head = run_git(&["rev-parse", "HEAD"], &clone).trim().to_string();
+        paths::record(&sandbox, "clone", json!({"path": clone.to_string_lossy(), "head": head}));
+        assert_eq!(look().await, None);
+        // Not a repository any more: nobody can say what is in it.
+        std::fs::write(clone.join(".git").join("HEAD"), "broken").unwrap();
+        assert_eq!(look().await.unwrap(), "clone can't be read by git");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // Dec 11 2026: clearing a sandbox emptied half of the person's node_modules through the

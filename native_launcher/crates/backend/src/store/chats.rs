@@ -384,6 +384,14 @@ impl Chats {
             .await
     }
 
+    /// When this chat (any account's) was last written to, or None when there is no such chat.
+    pub async fn conv_updated(&self, conv_id: String) -> Result<Option<f64>> {
+        self.store
+            .readers
+            .read(move |conn| conn.query_row("SELECT coalesce(updated, 0.0) FROM conversations WHERE id=?1", [&conv_id], |r| r.get(0)).optional())
+            .await
+    }
+
     pub async fn conv_list(&self, who: Who, project_id: String, with_messages: bool) -> Result<Vec<Value>> {
         self.store
             .readers

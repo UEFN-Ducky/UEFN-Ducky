@@ -117,7 +117,10 @@ so nothing is lost. Ducky also sweeps by itself every half hour:
 - **Under 50 GB free on the disk:** 1 hour and 12 hours.
 - **Shared Rust build folder over 40 GB:** emptied when no sandbox program runs and no build wrote
   to it for half an hour.
-- **Never swept:** a sandbox with a running program or a live keep note.
+- **Never swept:** a sandbox with a live keep note, one a program or command runs in, one whose
+  chat was used in that time, one whose chat has containers, a stack or a cluster, and one with code
+  saved nowhere else (not committed, not pushed, on no branch): there only the build folders go.
+- The sweep never touches containers, volumes, clusters or the person's saved variables.
 
 A sandbox that must outlive your work (a guard or a release still running, a build the person
 waits on) gets a keep note: `sandbox_disk(keep="the release guard runs from here until the deploy ends", hours=6)`.

@@ -26,6 +26,7 @@ use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::{chat, team_plan_for};
 use crate::agent::providers::models::Catalog;
 use crate::agent::turn::agents;
+use crate::agent::turn::run::Cancel;
 use crate::agent::turn::state::{Runs, RUNS};
 use crate::api::Api;
 use crate::bridge::island_host;
@@ -920,7 +921,16 @@ async fn last_reply(api: &Api, conv_id: &str) -> String {
 /// `pictures` go with the message as a person's would.
 #[allow(clippy::too_many_arguments)] // Python's own keyword arguments
 pub(crate) async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool, pictures: Vec<Value>) -> Value {
-    let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn_with(conv_id, mode, pictures)).await;
+    run_turn_and_wait(api, conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn_with(conv_id, mode, pictures)).await
+}
+
+/// [`run_and_wait`] with the chat's `turn` in hand ([`agents::start_and_wait`]).
+pub(crate) async fn run_turn_and_wait<F, Fut>(api: &Api, conv_id: &str, text: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool, turn: F) -> Value
+where
+    F: FnOnce(String, Cancel) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, turn).await;
     if outcome["status"] == "done" {
         outcome["assistant_text"] = json!(last_reply(api, conv_id).await);
     }

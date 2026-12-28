@@ -66,7 +66,13 @@ async fn clear_sandbox(conv_id: &str) -> serde_json::Value {
     }
     let ended = teardown::chat(None, conv_id, Why::Clear).await;
     if let Ok(dir) = paths::sandbox_dir(conv_id, false) {
-        let _ = tokio::task::spawn_blocking(move || paths::remove_tree(&dir)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            // Something outside Ducky holds a file: the next clean-up finishes this delete.
+            if !paths::remove_tree(&dir).is_empty() {
+                paths::mark_gone(&dir);
+            }
+        })
+        .await;
     }
     ended
 }
