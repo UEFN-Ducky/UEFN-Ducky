@@ -693,7 +693,7 @@ fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), 
         return Ok(());
     }
     let (distro, copy_name, file) = (disk.distro(), disk.copy_name(), dir.join("ext4.vhdx"));
-    for wait_s in [20, 0] {
+    for wait_s in [20, 0, 0] {
         paths::make_private(&dir)?;
         // Another Ducky's look at the machine can boot it after its stop. Nobody needs it now: the
         // caller holds its start lock.
@@ -723,14 +723,12 @@ fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), 
         super::vm::start_menu::hide(&copy_name);
         when_free(pc, &disk.wsl(&["-d", &copy_name, "-u", "root", "--exec", "/bin/true"], 300), 90, cancel)?;
         pc.run(&disk.wsl(&["--terminate", &copy_name], 120), &quiet())?;
-        if stamp(&source) == before {
+        if stamp(&source) == before && !runs(pc, disk) {
             return Ok(());
         }
-        if !held {
-            break;
-        }
         // A held disk is still mounted: Linux writes its rest and unmounts it when the next distro
-        // starts, which was this copy. The second copy has everything, and nothing changes any more.
+        // starts, which was this copy. Or the VM was started beside the copy. The next copy has it.
+        eprintln!("sandbox_vm: the VM's disk was in use while it was copied (held: {held}): this copy is not taken");
         pc.run(&disk.wsl(&["--unregister", &copy_name], 300), &quiet())?;
         progress("Copying the VM's disk");
     }
@@ -1531,12 +1529,14 @@ mod tests {
         late: Mutex<(u32, PathBuf)>,
         /// The machine's distro runs.
         on: AtomicBool,
+        /// So many exports have it started beside them.
+        back: Mutex<u32>,
     }
 
     impl Fake {
         fn new(disk: &Disk) -> Fake {
             let names = vec![("Ubuntu".to_string(), PathBuf::new()), (disk.distro(), disk.source())];
-            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default(), on: AtomicBool::default() }
+            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default(), on: AtomicBool::default(), back: Mutex::default() }
         }
         fn names(&self) -> Vec<String> {
             self.names.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
@@ -1581,6 +1581,11 @@ mod tests {
                 ["--export", name, file, "--vhd"] => {
                     let from = names.iter().find(|(known, _)| known == name).unwrap().1.clone();
                     std::fs::copy(from, file).unwrap();
+                    let mut back = self.back.lock().unwrap();
+                    if *back > 0 {
+                        *back -= 1;
+                        self.on.store(true, Ordering::SeqCst);
+                    }
                 }
                 ["--import-in-place", name, file] => names.push((name.to_string(), PathBuf::from(file))),
                 ["--unregister", name] => {
@@ -1751,6 +1756,30 @@ mod tests {
         }
     }
 
+    /// The same, but started while the copy was on its way: that copy is never taken, even when
+    /// the disk looks unchanged. It is copied again, and given up after the third.
+    #[test]
+    fn a_vm_that_starts_beside_the_copy_is_ended_and_copied_again() {
+        for (back, late, copies) in [(1, 0, 2), (2, 0, 3), (0, 1, 2), (0, 2, 3), (3, 0, 3), (0, 3, 3)] {
+            let w = world("beside");
+            let pc = Fake { back: Mutex::new(back), late: Mutex::new((late, w.disk.source())), ..Fake::new(&w.disk) };
+            let done = copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet());
+            let calls = pc.calls();
+            assert_eq!(calls.matches("--export").count(), copies, "{calls}");
+            if back + late == 3 {
+                assert!(done.unwrap_err().contains("was started"), "{calls}");
+                assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro()]);
+                assert!(!w.to.join("vm").exists());
+                continue;
+            }
+            done.unwrap();
+            let ended = calls.lines().filter(|line| line.ends_with(&format!("--terminate {}", w.disk.distro()))).count();
+            assert_eq!(ended, back as usize, "{calls}");
+            assert_eq!(std::fs::read(w.to.join("vm").join("ext4.vhdx")).unwrap(), std::fs::read(w.disk.source()).unwrap());
+            assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro(), w.disk.copy_name()], "one copy is registered");
+        }
+    }
+
     /// A snapshot right after the VM's stop failed on it (Windows Server 2025, WSL 3.0.5).
     #[test]
     fn a_disk_windows_still_holds_is_asked_for_again() {
@@ -1790,14 +1819,12 @@ mod tests {
         assert_eq!((copy.len() as u64, copy.last()), (MB + 1, Some(&9)));
         assert_eq!(pc.calls().matches("--exec").count(), 2, "the second copy is started too");
         assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro(), w.disk.copy_name()], "one copy is registered");
-        // Changed again after that, or changed although WSL's own export went through: a start.
-        for (held, late) in [(u32::MAX, 2), (0, 1)] {
-            let w = world("started");
-            let pc = Fake { held: Mutex::new(("--export", held)), late: Mutex::new((late, w.disk.source())), ..Fake::new(&w.disk) };
-            assert!(copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet()).unwrap_err().contains("was started"));
-            assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro()]);
-            assert!(!w.to.join("vm").exists());
-        }
+        // Changed beside every copy: something starts the VM again and again.
+        let w = world("started");
+        let pc = Fake { held: Mutex::new(("--export", u32::MAX)), late: Mutex::new((3, w.disk.source())), ..Fake::new(&w.disk) };
+        assert!(copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet()).unwrap_err().contains("was started"));
+        assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro()]);
+        assert!(!w.to.join("vm").exists());
 
         let (from, to, stop) = (w.disk.source(), w.temp.0.join("half"), quiet());
         stop.store(true, Ordering::SeqCst);
@@ -1870,7 +1897,7 @@ mod tests {
         }
         assert_eq!(paths::norm(&copy.join("out")), paths::norm(&outside));
         assert_eq!(paths::norm(&copy.join("own")), paths::norm(&copy.join("store")), "its own old sandbox became the copy");
-        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default(), on: AtomicBool::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
+        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default(), on: AtomicBool::default(), back: Mutex::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
         assert!(outside.join("kept.txt").is_file() && copy.join("own").join("kept.txt").is_file());
     }
 
