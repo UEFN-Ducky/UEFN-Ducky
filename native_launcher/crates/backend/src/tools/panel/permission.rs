@@ -419,6 +419,19 @@ pub fn approve_ducky_tool(rows: &dyn Rows, conv: &str, tool: &str, args: &Value,
     }
 }
 
+/// A card the person answers every time: no rule and no "Allow everything" stands in for
+/// their yes, and the card offers neither. Err: why not, for the agent.
+pub fn approve_each_time(says: &str, tool: &str, detail: &str, ask: Ask) -> Result<(), String> {
+    let card = json!({"prompt": format!("Allow the agent to {says}?"), "detail": detail, "each_time": true});
+    let (answer, note) = ask_card(&card, says, ask);
+    match answer.as_str() {
+        ONCE => Ok(()),
+        DENY if note.is_empty() => Err(format!("The person said no to {tool}: nothing was sent or changed. Don't call it again; ask them what to do instead.")),
+        DENY => Err(format!("The person said no to {tool}, nothing was sent or changed. They wrote: {note}")),
+        other => Err(format!("{tool} did not run, nothing was sent or changed. No approval: {other}")),
+    }
+}
+
 fn shared_folders(rows: &dyn Rows) -> Vec<String> {
     texts(rows.get(SHARED_FOLDERS_KEY).ok().flatten())
 }
@@ -634,11 +647,14 @@ fn ask_card(card: &Value, tool: &str, ask: Ask) -> (String, String) {
         let description = Some(arg_str(card, "always_description")).filter(|d| !d.is_empty()).unwrap_or_else(|| "Don't ask again for this in this chat.".into());
         options.push(json!({"id": ALWAYS, "label": label, "description": description}));
     }
-    options.push(json!({
-        "id": ALL,
-        "label": "Allow everything in this chat",
-        "description": "Never ask again in this chat or the agents it starts: pushes, deletes and publishes run too. Turn it off with the chat's permissions button.",
-    }));
+    // A card that comes every time offers nothing that would stop it.
+    if !truthy(&card["each_time"]) {
+        options.push(json!({
+            "id": ALL,
+            "label": "Allow everything in this chat",
+            "description": "Never ask again in this chat or the agents it starts: pushes, deletes and publishes run too. Turn it off with the chat's permissions button.",
+        }));
+    }
     options.push(json!({"id": DENY, "label": "Deny", "description": "Don't run it. The agent is told you said no."}));
     let mut question = json!({"id": QUESTION_ID, "prompt": card["prompt"], "detail": arg_str(card, "detail"), "options": options, "allow_free_text": true});
     if truthy(&card["warning"]) {
@@ -1169,6 +1185,25 @@ mod tests {
         assert_eq!(rules(&rows, "c1"), ["ducky:edits"]);
         assert!(approve_ducky_tool(&rows, "c1", "workspace_edit_file", &json!({"relative_path": "Verse/other.verse"}), "Ducky", &card.ask()));
         assert_eq!(card.count(), 1);
+    }
+
+    #[test]
+    fn a_card_that_comes_every_time_takes_only_allow_once_for_a_yes() {
+        let once = Card::picks(&["once"], "");
+        for _ in 0..2 {
+            assert_eq!(approve_each_time("send this email", "gmail_send", "To: sam@example.com", &once.ask()), Ok(()));
+        }
+        assert_eq!((once.count(), once.ids(1)), (2, vec!["once".to_string(), "deny".to_string()]), "it asks again and offers no way around it");
+        let question = once.asked.borrow()[0].clone();
+        assert_eq!((&question["prompt"], &question["detail"]), (&json!("Allow the agent to send this email?"), &json!("To: sam@example.com")));
+        let answers: [(&[&str], &str, &str); 6] = [(&["deny"], "", "said no"), (&[], "wrong address", "wrong address"), (&[], "", "said no"), (&["once", "deny"], "", "said no"), (&["all"], "", "No approval"), (&["always"], "", "No approval")];
+        for (picked, note, says) in answers {
+            let refused = approve_each_time("send this email", "gmail_send", "", &Card::picks(picked, note).ask()).unwrap_err();
+            assert!(refused.contains(says) && refused.contains("nothing was sent"), "{picked:?} {note}: {refused}");
+        }
+        for broken in [json!({"error": "panel not running"}), json!({"ok": false, "stopped": true}), json!({"ok": false, "stale": true}), json!("not json"), Value::Null] {
+            assert!(approve_each_time("send this email", "gmail_send", "", &|_: Value, _: &str| broken.clone()).is_err(), "{broken}");
+        }
     }
 
     #[test]

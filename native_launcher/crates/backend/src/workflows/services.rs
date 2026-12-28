@@ -29,13 +29,18 @@ pub async fn method(api: &Arc<Api>, name: &str, args: Value) -> Result<Value, St
     (found.run)(api.clone(), args).await
 }
 
-/// A tool's MCP result: the Rust tool of that name, else the plugin host that lists it.
+/// A tool's MCP result: the Rust tool of that name, else the plugin host that lists it. In a
+/// run an agent started, sending a mail, trashing and sharing wait for the person's yes.
 pub async fn tool(name: &str, arguments: Value, identity: Value, limit: Duration) -> Result<Value, String> {
     if let Some(called) = crate::tools::run(name, &arguments, &identity) {
         return Ok(called.await);
     }
     let Some(pool) = crate::plugins::pool() else { return Err(format!("unknown tool: {name}")) };
-    pool.call_tool(name, arguments, &super::grants::caller(&identity).await, limit).await
+    let who = super::grants::caller(&identity).await;
+    if !who.is_null() {
+        crate::tools::panel::ask_first::approve(&who, name, &arguments).await?;
+    }
+    pool.call_tool(name, arguments, &who, limit).await
 }
 
 /// What a tool said, as `_invoke_tool` saw it: one text block as its text, else the

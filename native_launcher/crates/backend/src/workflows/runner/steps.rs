@@ -760,6 +760,11 @@ fn spotlight(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
 
 /// A plugin's own step (`plugin.get_handler(type)(ctx)`), run by the plugin host that owns it.
 fn plugin_step(run: &Runner, node: &Value, ntype: &str, cfg: &Fields, values: &Fields, payload: &Fields) -> Fields {
+    match until_stopped(run, crate::tools::panel::ask_first::approve_step(&run.run_chat, ntype, cfg, values)) {
+        Some(Ok(())) => {}
+        Some(Err(why)) => return fail(why),
+        None => return stopped(),
+    }
     let pid = text(run.specs.get(ntype).and_then(|s| s.get("plugin_id")));
     let ctx = json!({
         "config": cfg, "payload": payload, "node": node, "inputs": values,

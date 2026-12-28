@@ -2,6 +2,7 @@
 //! release lock, the plans and the window tools that only ask the windows.
 
 pub mod ask;
+pub mod ask_first;
 pub mod permission;
 pub mod plans;
 pub mod release;

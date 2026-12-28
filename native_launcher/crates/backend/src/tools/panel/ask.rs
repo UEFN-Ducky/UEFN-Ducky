@@ -445,6 +445,22 @@ pub async fn approve_program_tool(who: &Value, tool: &'static str, args: &Value)
     if approved { Ok(()) } else { Err(format!("the person did not allow {tool}: it starts a program on this PC. Don't retry it; ask them first.")) }
 }
 
+/// `decide` with the card of `who`'s chat in hand, off the async workers: it blocks until the
+/// person answers. No window to show the card in: a no.
+pub async fn on_card(who: &Value, decide: impl FnOnce(crate::tools::panel::permission::Ask<'_>) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    let Some(api) = app() else { return Err(NO_CARD.into()) };
+    let conv = asking_chat(who);
+    let handle = tokio::runtime::Handle::current();
+    let asked = tokio::task::spawn_blocking(move || {
+        let card = |questions: Value, title: &str| match normalize(&questions) {
+            Ok(cleaned) => handle.block_on(ask(api, cleaned, title, &conv)),
+            Err(err) => json!({"error": err}),
+        };
+        decide(&card)
+    });
+    asked.await.unwrap_or_else(|_| Err(NO_CARD.into()))
+}
+
 /// An agent's file tool named `path`, outside the person's Ducky projects: the card "Allow
 /// the agent to use files in this folder?" (`permission::ask_to_lend`). Ok: the folder is
 /// lent to the calling chat. Err: why not, for the agent.
