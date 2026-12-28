@@ -61,6 +61,8 @@ WAITS_BY_DESIGN = frozenset({
     "ducky_wait_uefn_ready", "uefn_wait_window", "uefn_logs_wait", "fortnite_client_wait", "playtester_wait",
     "sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load",
     "sandbox_k8s", "sandbox_models",
+    # They wait for the person's yes (ask_first.rs).
+    "gmail_send", "gmail_draft_send", "gmail_reply", "gmail_forward", "gmail_trash", "gdrive_trash", "gdrive_share",
 })
 
 

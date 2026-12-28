@@ -17,6 +17,7 @@ Inside that run:
 
     python release/github_builds.py one-build <build>    # its first step: it is one of the six
     python release/github_builds.py intel-tests <build>  # an ARM run waits for TESTS_RUN's test results
+    python release/github_builds.py tests-gate <build>   # "all tests passed": NEEDS says every test passed
     python release/github_builds.py gate <build>         # the publish job: NEEDS says every job passed
 
 A platform that passed stays passed for the whole release: it is never built again. A failed
@@ -275,13 +276,30 @@ TESTS_JOB = "all tests passed"  # in every run: one job that says so
 INTEL_JOB = "Intel test results"  # in a Windows or Linux ARM run: waits for that job of the Intel run
 # These run after the Store has the release: one failing is a warning, never a failed release.
 AFTER_PUBLISH = ("Homebrew tap bump", "AUR + Flathub bumps")
-_FAILED = ("failure", "timed_out", "cancelled", "startup_failure")
+# The publish job's needs that test: what "all tests passed" speaks for. The rest builds.
+TEST_JOBS = ("linux-version", "security-gate", "windows-tests", "windows-slow-tests", "linux-tests",
+             "mac-sandbox-rows", "walls-macos", "walls-windows")
+# These two only repeat what other jobs of the run said (`gate`).
+JUDGES = (TESTS_JOB, PUBLISH_JOB)
+
+
+def ended_badly(job: dict) -> bool:
+    """It ended, and not with a pass. Never a list of the bad words: GitHub has more of them than it
+    names. Dec 28 2026: "abandoned" stood on none, and a release went out past three Intel tests
+    that had never run."""
+    return job.get("conclusion") not in (None, "", "success", "skipped")
+
+
+def bad_jobs(jobs: list[dict]) -> list[dict]:
+    """The jobs a release failed on. A judge is named only when nothing else failed."""
+    bad = [j for j in jobs if ended_badly(j) and j["name"] not in AFTER_PUBLISH]
+    return [j for j in bad if j["name"] not in JUDGES] or bad
 
 
 def no_machine(job: dict) -> bool:
     """GitHub gave up finding a machine for this job (it marks the job cancelled, hours later):
     no step ran, so no commit can fix it."""
-    if job.get("steps") or job.get("conclusion") not in _FAILED or not job.get("databaseId"):
+    if job.get("steps") or not ended_badly(job) or not job.get("databaseId"):
         return False
     notes = gh("api", f"repos/{{owner}}/{{repo}}/check-runs/{job['databaseId']}/annotations", "--jq", ".[].message")
     return "not acquired by Runner" in notes
@@ -291,8 +309,7 @@ def no_fix_reason(jobs: list[dict]) -> str:
     """Why a failed run has nothing to fix in this release, or ''. Such a run waits for its other
     jobs and runs the failed ones again: GitHub had no machine for them, or (an ARM release) the
     Intel release's tests failed, which that release fixes. A summary job only repeats its rows."""
-    bad = [j for j in jobs if j.get("conclusion") in _FAILED and j["name"] not in AFTER_PUBLISH
-           and not j["name"].endswith("summary")]
+    bad = [j for j in bad_jobs(jobs) if not j["name"].endswith("summary")]
     lacked = [j["name"] for j in bad if j["name"] != INTEL_JOB and no_machine(j)]
     waits = [j["name"] for j in bad if j["name"] == INTEL_JOB]
     if not bad or len(lacked) + len(waits) != len(bad):
@@ -307,7 +324,7 @@ def release_result(jobs: list[dict], run_ended: bool = False, platform: str = ""
     """('ok', []) once the publish job passed (Linux: and the apt + dnf lists), ('failed', the jobs
     that failed) as soon as one did (the fix starts while the rest still build), else
     ('running', [])."""
-    bad = [j["name"] for j in jobs if j.get("conclusion") in _FAILED and j["name"] not in AFTER_PUBLISH]
+    bad = [j["name"] for j in bad_jobs(jobs)]
     if bad:
         return "failed", bad
     passed = {j["name"] for j in jobs if j.get("conclusion") == "success"}
@@ -336,15 +353,17 @@ def needed_jobs(platform: str, tests_run: str = "") -> tuple[str, ...]:
     return ("linux-version", "security-gate", *own)
 
 
-def gate(platform: str, needs: dict, tests_run: str = "") -> None:
-    """Stop the publish job unless every job of its release ran and passed. The other releases'
-    jobs are skipped in this run, so a skipped one only counts for its own release."""
+def gate(platform: str, needs: dict, tests_run: str = "", only: tuple[str, ...] = ()) -> None:
+    """The one judge of a run's `needs`: stop unless every job of this release (`only`: those of
+    them) ran and passed. The other releases' jobs are skipped in this run, so a skipped one only
+    counts for its own release; any other word, known or not, stops it."""
     one_build(platform, tests_run)
-    wanted = needed_jobs(platform, tests_run)
-    bad = [f"{job}: {needs.get(job, {}).get('result', 'missing')}" for job in wanted
-           if needs.get(job, {}).get("result") != "success"]
+    wanted = [job for job in needed_jobs(platform, tests_run) if not only or job in only]
+    said = {job: needs.get(job, {}).get("result", "missing") for job in (*wanted, *needs)}
+    bad = [f"{job}: {result}" for job, result in said.items()
+           if result != "success" and (job in wanted or result != "skipped")]
     if bad:
-        raise SystemExit(f"nothing is published: {', '.join(bad)}")
+        raise SystemExit(f"{'not all tests passed' if only else 'nothing is published'}: {', '.join(bad)}")
     print(f"{platform}: {len(wanted)} jobs passed")
 
 
@@ -361,6 +380,24 @@ def same_code(tested: str, commit: str) -> bool:
     return said[:1] == ["ahead"] and set(said[1:]) <= {VERSION_FILE}
 
 
+def tests_of(jobs: list[dict]) -> list[dict]:
+    """The jobs of a run that test: neither a build nor its upload."""
+    return [j for j in jobs if not platform_of(j["name"]) and j["name"] not in (PUBLISH_JOB, *AFTER_PUBLISH)
+            and not j["name"].startswith(("windows installer check", "innoextract"))]
+
+
+def red_tests(jobs: list[dict]) -> list[str]:
+    """The tests of a run that did not pass, by their own word. A pass without a single step is none."""
+    return [f"{j['name']}: {j['conclusion'] if ended_badly(j) else 'never ran'}" for j in tests_of(jobs)
+            if ended_badly(j) or j.get("conclusion") == "success" and not j.get("steps")]
+
+
+def tests_passed(jobs: list[dict]) -> bool:
+    """"All tests passed" is green, and so is every test beside it: nothing rests on that one job."""
+    return (any(j["name"] == TESTS_JOB and j.get("conclusion") == "success" for j in jobs)
+            and not red_tests(jobs) and all(j.get("conclusion") for j in tests_of(jobs)))
+
+
 def intel_tests(platform: str, run: str, commit: str) -> None:
     """In an ARM release's run: wait until the Intel release `run` passed all its tests, on this
     very code. That run ending without them ends this wait too (`no_fix_reason`)."""
@@ -374,11 +411,11 @@ def intel_tests(platform: str, run: str, commit: str) -> None:
             continue
         if not same_code(view["headSha"], commit) or not view["displayTitle"].startswith(f"release {intel_name(platform)} "):
             raise SystemExit(f"run {run} is {view['displayTitle']!r} on {view['headSha'][:9]}, not {intel_name(platform)}'s release of {commit[:9]}")
-        if any(j["name"] == TESTS_JOB and j.get("conclusion") == "success" for j in view["jobs"]):
+        if tests_passed(view["jobs"]):
             print(f"every test of run {run} passed on {commit[:9]}")
             return
         if view["status"] == "completed":
-            raise SystemExit(f"run {run} ended and its tests did not all pass")
+            raise SystemExit(f"run {run} ended and its tests did not all pass: {', '.join(red_tests(view['jobs'])) or 'none says so'}")
         time.sleep(60)
 
 
@@ -453,8 +490,7 @@ def intel_run(platform: str, commit: str) -> str:
         return ""
     view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
     failed = release_result(view["jobs"], view["status"] == "completed", intel_name(platform))[0] == "failed"
-    tested = any(j["name"] == TESTS_JOB and j.get("conclusion") == "success" for j in view["jobs"])
-    return "" if failed and not tested else run
+    return "" if failed and not tests_passed(view["jobs"]) else run
 
 
 def wait_for_intel(platform: str, commit: str) -> None:
@@ -622,10 +658,10 @@ def release_status(version: str, platform: str) -> int:
 if __name__ == "__main__":
     commands = {"start": start, "wait": wait, "cancel": cancel, "release-start": release_start,
                 "release-wait": release_wait, "release-status": release_status}
-    if len(sys.argv) == 3 and sys.argv[1] in ("one-build", "intel-tests", "gate"):
+    if len(sys.argv) == 3 and sys.argv[1] in ("one-build", "intel-tests", "gate", "tests-gate"):
         tests_run = os.environ.get("TESTS_RUN", "").strip()
-        if sys.argv[1] == "gate":
-            gate(sys.argv[2], json.loads(os.environ["NEEDS"]), tests_run)
+        if sys.argv[1] in ("gate", "tests-gate"):
+            gate(sys.argv[2], json.loads(os.environ["NEEDS"]), tests_run, TEST_JOBS if sys.argv[1] == "tests-gate" else ())
         elif sys.argv[1] == "intel-tests":
             intel_tests(sys.argv[2], tests_run, os.environ["GITHUB_SHA"])
         else:

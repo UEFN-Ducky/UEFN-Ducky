@@ -23,7 +23,7 @@ STARTER_AI_PLUGIN_SLUGS: tuple[str, ...] = ("ducky-auto",)
 # UEFN Asset Viewer: .uasset files open as previews instead of binary.
 STARTER_UEFN_PLUGIN_SLUGS: tuple[str, ...] = ("uefn", "playtester", "typesafe", "uefn-asset-viewer")
 
-STARTER_CREATE_PLUGIN_SLUGS: tuple[str, ...] = ("blender", "forge", "meshy", "tripo", "adobe", "island-media-kit")
+STARTER_CREATE_PLUGIN_SLUGS: tuple[str, ...] = ("blender", "meshy", "tripo", "adobe", "island-media-kit")
 
 # The in-app web browser, translation, and offline neural voices so every ducky can read
 # its replies aloud.
@@ -51,7 +51,6 @@ STARTER_PLUGIN_LABELS: dict[str, str] = {
     "typesafe": "TypeSafe",
     "uefn-asset-viewer": "UEFN Asset Viewer",
     "blender": "Blender",
-    "forge": "Ducky Forge",
     "meshy": "Meshy",
     "tripo": "Tripo",
     "adobe": "Adobe",

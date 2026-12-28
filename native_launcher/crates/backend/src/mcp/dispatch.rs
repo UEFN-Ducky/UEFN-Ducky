@@ -31,6 +31,7 @@ use crate::agent::turn::toolsets::{mode_tool_block_reason, resolve_invented_tool
 use crate::store::pyjson::{pystr, sorted, truthy};
 use crate::tools::core::spill::inline_or_spill;
 use crate::tools::core::{arg_bool, arg_int, arg_str, error, text, tool_json};
+use crate::tools::panel::ask_first;
 use crate::tools::{Called, Run};
 use crate::workflows::grants;
 
@@ -743,9 +744,17 @@ fn failed(message: &str) -> Value {
 }
 
 /// A plugin's tool, called by the agent `who` (or by a workflow's step, as [`grants::caller`]).
+/// Sending a mail, trashing and sharing wait for the person's yes ([`ask_first`]), except in a
+/// workflow the person or a trigger started.
 pub(super) async fn plugin_call(tool: String, args: Value, who: Value) -> Value {
     let Some(pool) = crate::plugins::pool() else { return failed("the plugin host is not running") };
-    let who = if grants::in_workflow(&who) { grants::caller(&who).await } else { who };
+    let step = grants::in_workflow(&who);
+    let who = if step { grants::caller(&who).await } else { who };
+    if !(step && who.is_null()) {
+        if let Err(why) = ask_first::approve(&who, &tool, &args).await {
+            return failed(&why);
+        }
+    }
     match pool.call_tool(&tool, args, &who, crate::plugins::PANEL_LIMIT).await {
         Ok(Value::String(out)) => text(out),
         Ok(out) => text(tool_json(&out, false)),

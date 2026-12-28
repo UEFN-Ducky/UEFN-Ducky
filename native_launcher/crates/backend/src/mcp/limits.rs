@@ -30,6 +30,8 @@ pub const WAITS_BY_DESIGN: &[&str] = &[
     "ducky_wait_uefn_ready", "uefn_wait_window", "uefn_logs_wait", "fortnite_client_wait", "playtester_wait",
     "sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load",
     "sandbox_k8s", "sandbox_models",
+    // They wait for the person's yes (`tools::panel::ask_first`).
+    "gmail_send", "gmail_draft_send", "gmail_reply", "gmail_forward", "gmail_trash", "gdrive_trash", "gdrive_share",
 ];
 const WAITING_READS: &[&str] = &["sandbox_output", "ducky_terminal_read_output"];
 pub const WAIT_LIMIT_S: f64 = crate::terminals::wait::LONGEST_S + 60.0;

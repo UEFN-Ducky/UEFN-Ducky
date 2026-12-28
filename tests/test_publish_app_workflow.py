@@ -196,15 +196,20 @@ def _builds():
     return mod
 
 
+# What GitHub calls a job that did not pass. failure() and cancelled() see the first alone; the
+# last stands for the next word nobody knows yet.
+NOT_PASSED = ("failure", "cancelled", "abandoned", "a word of tomorrow")
+
+
 def _gh(text: str, build: str, tests_run: str = "", mode: str = "release", ran: set[str] | None = None,
-        results: tuple[str, ...] = ("success", "skipped")):
+        ended: dict[str, str] | None = None):
     """One of store-publish.yml's own expressions, worked out as GitHub does for a run's inputs.
-    ``ran``: the jobs that ran and passed, for ``needs.<job>.result``; ``results``: ``needs.*.result``."""
+    ``ran``: the jobs that ran and passed, for ``needs.<job>.result``; ``ended``: how others ended."""
     import json
 
+    said = {**dict.fromkeys(ran or (), "success"), **(ended or {})}
     expr = re.sub(r"\s+", " ", text.strip()).removeprefix("${{").removesuffix("}}").strip()
-    expr = re.sub(r"needs\.([\w-]+)\.result", lambda m: "'success'" if m.group(1) in (ran or set()) else "'skipped'", expr)
-    expr = expr.replace("needs.*.result", repr(results))
+    expr = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(said.get(m.group(1), "skipped")), expr)
     texts = re.findall(r"'[^']*'", expr)
     expr = re.sub(r"'[^']*'", "\0", expr)  # never rewrite inside a string
     for old, new in (("!=", "\1"), ("!", " not "), ("\1", "!="), ("&&", " and "), ("||", " or "), ("inputs.dry_run", "False"),
@@ -228,7 +233,18 @@ def _runs(build: str, tests_run: str = "", mode: str = "release") -> set[str]:
         """Every job before ``name``: its needs, theirs, and so on."""
         return {up for need in needs_of(name) for up in {need} | chain(need)}
 
-    for name, job in jobs.items():
+    order: list[str] = []
+
+    def after_its_needs(name: str) -> None:
+        for need in needs_of(name):
+            after_its_needs(need)
+        if name not in order:
+            order.append(name)
+
+    for name in jobs:
+        after_its_needs(name)
+    for name in order:
+        job = jobs[name]
         cond = str(job.get("if", ""))
         if name in ("linux-bumps", "macos-bumps"):
             continue  # the bumps after the upload
@@ -255,10 +271,15 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
             assert _runs(build, tests_run) == own | after | helpers, (build, tests_run)
             passed = {name: {"result": "success" if name in own else "skipped"} for name in needs}
             gb.gate(build, passed, tests_run)
-            for name in own:  # its own job skipped, failed or cancelled: nothing is published
-                for result in ("skipped", "failure", "cancelled"):
-                    with pytest.raises(SystemExit, match=name):
+            for name in own:  # its own job skipped, failed or anything else but passed: nothing is published
+                for result in ("skipped", *NOT_PASSED):
+                    with pytest.raises(SystemExit, match=f"nothing is published: {name}: {result}"):
                         gb.gate(build, {**passed, name: {"result": result}}, tests_run)
+            with pytest.raises(SystemExit, match="missing"):
+                gb.gate(build, {}, tests_run)
+            for name in set(needs) - own:  # another release's job is skipped here, never red
+                with pytest.raises(SystemExit, match=f"{name}: abandoned"):
+                    gb.gate(build, {**passed, name: {"result": "abandoned"}}, tests_run)
     for bad in ("", "linux", "linux-x64,linux-arm64", gb.ALL_PLATFORMS, "window"):
         with pytest.raises(SystemExit, match="a release is for"):
             gb.gate(bad, passed)
@@ -290,7 +311,7 @@ def test_an_arm_release_waits_for_intels_tests_only_after_its_own_build():
     needs too, and a failed build ends the release without it."""
     job, gb = _jobs()["intel-tests"], _builds()
     builds = {"linux-build", "windows-arm64"}
-    assert set(job["needs"]) == builds and "!failure()" in job["if"] and "!cancelled()" in job["if"]
+    assert set(job["needs"]) == builds
     assert [build for build in gb.RELEASE_JOBS if gb.takes_intel_tests(build)] == ["windows-arm64", "linux-arm64"]
     assert "intel-tests" not in _runs("macos-arm64") | _runs("macos-arm64", "5")
     for build in gb.RELEASE_JOBS:
@@ -300,12 +321,71 @@ def test_an_arm_release_waits_for_intels_tests_only_after_its_own_build():
             assert "intel-tests" in gb.needed_jobs(build, "5")  # skipped after a failed build: the gate still stops
 
 
-def test_a_dropped_test_never_says_all_tests_passed():
-    """GitHub cancels a job it finds no machine for, and neither failure() nor cancelled() sees it:
-    1.2.553's Mac ARM run said "all tests passed" with two tests that never ran."""
-    cond = _jobs()["tests-passed"]["if"]
-    assert _gh(cond, "macos-x64") is True
-    assert _gh(cond, "macos-x64", results=("success", "cancelled", "skipped")) is False
+def test_all_tests_passed_is_said_only_when_every_test_says_success():
+    """Tests GitHub finds no machine for make their workflow "cancelled" or "abandoned", and neither
+    failure() nor cancelled() sees it: 1.2.553's Mac ARM run said "all tests passed" with two tests
+    that never ran, and 1.2.555's went to the Store past one red Intel row and three that never ran."""
+    import pytest
+
+    job, gb = _jobs()["tests-passed"], _builds()
+    assert set(job["needs"]) == set(gb.TEST_JOBS) and len(job["needs"]) == len(gb.TEST_JOBS)
+    # It runs whatever its needs did, and the judge the publish job asks says no.
+    assert job["if"] == "${{ inputs.mode == 'release' && !cancelled() }}"
+    judge = job["steps"][-1]
+    assert judge["run"] == 'python release/github_builds.py tests-gate "$PLATFORMS"' and not judge.get("continue-on-error")
+    publish = next(s for s in _jobs()["publish"]["steps"] if s.get("name") == "Every job of this release passed")
+    assert judge["env"] == publish["env"]
+    for build in gb.RELEASE_JOBS:
+        for tests_run in (["", "5"] if gb.takes_intel_tests(build) else [""]):
+            own = set(gb.needed_jobs(build, tests_run)) & set(gb.TEST_JOBS)
+            assert len(own) > 2, build  # more than the version and the security gate: something tests it
+            passed = {name: {"result": "success" if name in own else "skipped"} for name in gb.TEST_JOBS}
+            gb.gate(build, passed, tests_run, gb.TEST_JOBS)
+            for name in gb.TEST_JOBS:
+                for result in (("skipped", *NOT_PASSED) if name in own else NOT_PASSED):
+                    with pytest.raises(SystemExit, match=f"not all tests passed: {name}: {result}"):
+                        gb.gate(build, {**passed, name: {"result": result}}, tests_run, gb.TEST_JOBS)
+
+
+def test_the_judges_command_stops_the_job():
+    """The step itself, as GitHub starts it: its needs' words in, exit code out."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    gb = _builds()
+
+    def judge(result: str) -> subprocess.CompletedProcess:
+        needs = {name: {"result": "skipped", "outputs": {}} for name in gb.TEST_JOBS}
+        needs |= {name: {"result": "success", "outputs": {}} for name in ("linux-version", "security-gate", "mac-sandbox-rows")}
+        needs["walls-macos"] = {"result": result, "outputs": {}}
+        return subprocess.run([sys.executable, "release/github_builds.py", "tests-gate", "macos-x64"], cwd=ROOT, capture_output=True, text=True,
+                              env={**os.environ, "NEEDS": json.dumps(needs), "TESTS_RUN": ""})
+
+    assert judge("success").returncode == 0
+    red = judge("abandoned")
+    assert red.returncode == 1 and "not all tests passed: walls-macos: abandoned" in red.stderr
+
+
+def test_no_job_of_a_release_starts_past_one_that_did_not_pass():
+    """A job whose condition looks past skipped jobs has to ask for each need's "success" itself."""
+    jobs, gb = _jobs(), _builds()
+    asked = set()
+    for build in gb.RELEASE_JOBS:
+        for tests_run in (["", "5"] if gb.takes_intel_tests(build) else [""]):
+            ran = _runs(build, tests_run)
+            for name in ran - {"tests-passed", "publish"}:  # these two run the judge
+                cond, needs = str(jobs[name].get("if", "")), jobs[name].get("needs", [])
+                if not any(f in cond for f in ("failure()", "cancelled()", "always()")):
+                    continue  # GitHub starts it only past needs that passed
+                assert _gh(cond, build, tests_run, ran=ran) is True, (build, name)
+                for need in {needs} if isinstance(needs, str) else set(needs) & ran:
+                    asked.add((name, need))
+                    for result in NOT_PASSED:
+                        assert _gh(cond, build, tests_run, ran=ran, ended={need: result}) is False, (build, name, need, result)
+    assert {("macos-build", "mac-sandbox-rows"), ("windows-build", "windows-arm64"), ("intel-tests", "linux-build"),
+            ("intel-tests", "windows-arm64"), ("windows-installer-check", "windows-build"), ("linux-repos", "publish")} <= asked
 
 
 def test_a_release_download_that_hangs_ends_before_its_job():
@@ -361,7 +441,10 @@ def test_a_mac_release_asks_for_the_big_rows_before_any_mac_starts():
     assert first["steps"][-1]["run"] == 'python -u release/mac_rows.py "$GITHUB_SHA"'
     for name in ("walls-macos", "macos-build"):  # the jobs that run on Macs
         assert "mac-sandbox-rows" in jobs[name]["needs"], name
-    assert "!failure()" in jobs["macos-build"]["if"] and "!cancelled()" in jobs["macos-build"]["if"]
+    # Skipped, it lets only the builds go on that release nothing.
+    skipped = {"ran": {"linux-version"}, "ended": {"mac-sandbox-rows": "skipped"}}
+    assert _gh(jobs["macos-build"]["if"], "macos-x64", **skipped) is False
+    assert _gh(jobs["macos-build"]["if"], gb.ALL_PLATFORMS, mode="macos-packages", **skipped) is True
     for waits in ("publish", "tests-passed"):
         assert "mac-sandbox-rows" in jobs[waits]["needs"], waits
     for build in gb.RELEASE_JOBS:

@@ -6457,6 +6457,35 @@
    "type": "object"
   }
  },
+ "sandbox_disk": {
+  "description": "Every sandbox on this PC: its size, chat, last use, whether a program runs, its keep\nnote and what Ducky's sweep does to it next, plus the shared build folder and free space.\nRead it before you delete another chat's sandbox or tell the person what fills the disk.\nThe sweep removes build folders after 6 hours unused and a sandbox after 2 days (1 hour and\n12 hours when the disk is nearly full). keep='<why>': this chat's sandbox is spared for\nhours (24 when not given, 168 at most), only when it must outlive your work, like a guard\nstill running. release=true takes the note away.\nChanges only this chat's own keep note, never in Ask and Plan mode; deletes nothing.",
+  "input": {
+   "properties": {
+    "hours": {
+     "default": 0.0,
+     "title": "Hours",
+     "type": "number"
+    },
+    "keep": {
+     "default": "",
+     "title": "Keep",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "release": {
+     "default": false,
+     "title": "Release",
+     "type": "boolean"
+    }
+   },
+   "title": "sandbox_diskArguments",
+   "type": "object"
+  }
+ },
  "sandbox_events": {
   "description": "This chat's sandbox events (start, stop, health, caps, builds), oldest first: pass\nnext_since from the last answer to read only new ones; name narrows it to one resource.\nOnly reads: never starts the engine.\nRefuses resources this chat doesn't own; messages are bounded.",
   "input": {

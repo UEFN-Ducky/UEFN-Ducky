@@ -11,7 +11,7 @@ import github_builds as gb  # noqa: E402
 
 
 def job(name: str, status: str = "completed", conclusion: str = "success") -> dict:
-    return {"name": name, "status": status, "conclusion": conclusion}
+    return {"name": name, "status": status, "conclusion": conclusion, "steps": [{}] if conclusion == "success" else []}
 
 
 def test_each_job_counts_for_its_platform() -> None:
@@ -65,6 +65,16 @@ def test_the_whole_release_is_ok_once_it_published() -> None:
     assert gb.release_result(up, platform="linux-arm64") == ("running", []) and gb.release_result(up, platform="macos-x64") == ("ok", [])
     assert gb.release_result([job(gb.PUBLISH_JOB), job(gb.REPO_JOB)], platform="linux-arm64") == ("ok", [])
     assert gb.release_result([job(gb.PUBLISH_JOB), job(gb.REPO_JOB, conclusion="failure")], platform="linux-x64") == ("failed", [gb.REPO_JOB])
+
+
+@pytest.mark.parametrize("word", ["failure", "cancelled", "timed_out", "abandoned", "a word of tomorrow"])
+def test_whatever_is_no_pass_fails_the_release(word) -> None:
+    red = job("walls macos / walls · vm-x64-data-b", conclusion=word)
+    assert gb.release_result([job("release version"), red]) == ("failed", [red["name"]])
+    # The two jobs that only repeat it are not named beside it: the fix starts at the test.
+    judges = [job(gb.TESTS_JOB, conclusion="failure"), job(gb.PUBLISH_JOB, conclusion="failure")]
+    assert gb.release_result([*judges, red], run_ended=True) == ("failed", [red["name"]])
+    assert gb.release_result(judges[1:], run_ended=True) == ("failed", [gb.PUBLISH_JOB])  # the upload itself failed
 
 
 def test_the_failure_excerpt_ends_at_the_first_error_not_at_the_jobs_cleanup() -> None:
@@ -213,6 +223,10 @@ def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path,
         capsys.readouterr()
         gb.release_status("1.2.552", "macos-x64")
         assert ("NO_FIX|GitHub had no free machine for walls · native-arm64" in capsys.readouterr().out.splitlines()) is told
+    # "All tests passed" and the publish job say no then, and that is nothing to fix either.
+    judges = [{**job(name, conclusion="failure"), "databaseId": 8, "steps": [{}]} for name in (gb.TESTS_JOB, gb.PUBLISH_JOB)]
+    assert start_after(monkeypatch, tmp_path, [passed, starved, summary, *judges]) == ["cancel", "rerun 9 --failed"]
+    assert gb.no_fix_reason([passed, *judges]) == ""
     # A real failure beside it, or a job someone cancelled: main's new commit gets a new run.
     assert start_after(monkeypatch, tmp_path, [passed, starved, broken]) == ["cancel", "dispatch"]
     assert start_after(monkeypatch, tmp_path, [passed, by_hand]) == ["cancel", "dispatch"]
@@ -242,8 +256,10 @@ def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tm
     never sends a fixer after a failure the Intel release already fixes."""
     running, tested = [job("walls · vm", "in_progress", "")], [job(gb.TESTS_JOB), job("linux build (x86_64)", "in_progress", "")]
     red = [job("walls · vm", conclusion="failure")]
+    # "All tests passed" beside a test that never ran is no result to take.
+    dropped = [job(gb.TESTS_JOB), job("walls · native", conclusion="cancelled")]
     # The first run of a release: the Intel run of main's commit, as long as nothing failed in it.
-    for intel, asked in ((("5", "new", running), "dispatch tests_run=5"), (("5", "new", tested), "dispatch tests_run=5"),
+    for intel, asked in ((("5", "new", dropped), "dispatch"), (("5", "new", running), "dispatch tests_run=5"), (("5", "new", tested), "dispatch tests_run=5"),
                          (("5", "new", red), "dispatch"), (("5", "old", running), "dispatch"), (None, "dispatch")):
         for left in tmp_path.glob("release-github-run*"):
             left.unlink()
@@ -330,6 +346,22 @@ def test_the_intel_tests_job_waits_for_that_commits_run(monkeypatch) -> None:
     run(going, going, {"status": "in_progress", "jobs": [job(gb.TESTS_JOB), job("publish to the Store", "queued", "")]})
     with pytest.raises(SystemExit, match="did not all pass"):
         run(going, {"status": "completed", "jobs": [job("linux tests", conclusion="failure"), job(gb.TESTS_JOB, conclusion="skipped")]})
+    # Dec 28 2026: "all tests passed" was green beside one red row and three that never got a
+    # machine, and this wait believed it. Each test speaks for itself.
+    for name, word in (("walls · data-b", "failure"), ("walls · native", "cancelled"), ("walls · lib", "abandoned"), ("walls · x", "a word of tomorrow")):
+        beside = [job(gb.TESTS_JOB), job(name, conclusion=word), job("linux build (x86_64)")]
+        with pytest.raises(SystemExit, match=f"did not all pass: {name}: {word}"):
+            run({"status": "in_progress", "jobs": beside}, {"status": "completed", "jobs": beside})
+    with pytest.raises(SystemExit, match="walls · data-b: never ran"):  # passed, without a single step
+        run({"status": "completed", "jobs": [job(gb.TESTS_JOB), {**job("walls · data-b"), "steps": []}]})
+    with pytest.raises(SystemExit, match="none says so"):  # every test green, and no word on the whole
+        run({"status": "completed", "jobs": [job("linux tests")]})
+    # One started again after that word: wait for it. Its build and upload are never this wait's business.
+    still = {"status": "in_progress", "jobs": [job(gb.TESTS_JOB), job("walls · data-b", "in_progress", "")]}
+    run(still, {"status": "completed", "jobs": [
+        job(gb.TESTS_JOB), job("walls · data-b"), job("linux tests (arm)", conclusion="skipped"), job("linux build (x86_64)", conclusion="failure"),
+        job("windows installer check", conclusion="failure"), job(gb.PUBLISH_JOB, conclusion="failure"), job(gb.REPO_JOB, conclusion="failure"),
+        job(gb.AFTER_PUBLISH[0], conclusion="failure")]})
     # Only a version commit in between: the same code. Anything else is not.
     monkeypatch.setattr(gb, "same_code", lambda tested, commit: (tested, commit) in (("abc", "abc"), ("old", "abc")))
     run({"status": "in_progress", "jobs": [job(gb.TESTS_JOB)]}, sha="old")
