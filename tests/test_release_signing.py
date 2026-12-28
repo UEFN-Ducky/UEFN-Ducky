@@ -30,7 +30,8 @@ def _load(name: str):
 def sw(monkeypatch, tmp_path):
     """sign_windows with no signing settings and no real tool folders in reach."""
     mod = _load("sign_windows")
-    for key in (*mod.SIGNING_KEYS, "AZURE_CLIENT_CERTIFICATE_PATH", "DUCKY_SIGN_PYTHON"):
+    for key in (*mod.SIGNING_KEYS, "AZURE_CLIENT_CERTIFICATE_PATH", "DUCKY_SIGN_PYTHON",
+                "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf"))
@@ -183,6 +184,85 @@ def test_azure_sign_command_uses_the_dlib_metadata_and_microsoft_timestamp(sw, t
     assert "AzureCliCredential" not in seen["meta"]["ExcludeCredentials"]
 
 
+def _github_job(sw, monkeypatch, tmp_path, *, az_fails: bool = False, github_down: bool = False):
+    """A GitHub job that signs with Azure: stand-ins for GitHub's token service, az and signtool.
+    Returns what ran, in order: ("token", request), ("az", argv, stdin), ("signtool", argv)."""
+    _touch(tmp_path / "local" / "Microsoft" / "MicrosoftArtifactSigningClientTools" / "Azure.CodeSigning.Dlib.dll")
+    for key, value in {
+        "DUCKY_SIGN_PROVIDER": "azure", "DUCKY_AZURE_AUTH": "cli",
+        "AZURE_TRUSTED_SIGNING_ENDPOINT": "https://eus.codesigning.azure.net",
+        "AZURE_TRUSTED_SIGNING_ACCOUNT": "ducky", "AZURE_CERT_PROFILE_NAME": "ducky-public",
+        "AZURE_CLIENT_ID": "client", "AZURE_TENANT_ID": "tenant",
+        "ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.test/token?api-version=2.0",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "job-bearer",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sw.shutil, "which", lambda name: "az.cmd" if name == "az" else None)
+    monkeypatch.setattr(sw.time, "sleep", lambda _s: None)
+    ran: list[tuple] = []
+
+    def urlopen(request, timeout=0):
+        ran.append(("token", request))
+        if github_down:
+            raise OSError("no route")
+        number = sum(1 for step in ran if step[0] == "token")
+        return _Resp(json.dumps({"value": f"fresh-token-{number}"}).encode())
+
+    def run(cmd, **kwargs):
+        class Done:
+            returncode, stdout, stderr = 0, "", ""
+
+        if cmd[0] == "az.cmd":
+            ran.append(("az", cmd, kwargs.get("input")))
+            if az_fails:
+                Done.returncode, Done.stderr = 1, f"ERROR: AADSTS700024 for {kwargs.get('input')}\n"
+        elif "sign" in cmd:
+            ran.append(("signtool", cmd))
+        return Done()
+
+    monkeypatch.setattr(sw.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(sw.subprocess, "run", run)
+    return ran
+
+
+def test_a_github_job_signs_in_again_before_every_batch(sw, tmp_path, monkeypatch, capsys):
+    """The sign-in of the job's start ends after an hour, and a build can take that long."""
+    ran = _github_job(sw, monkeypatch, tmp_path)
+    files = [_touch(tmp_path / f"{n}.dll") for n in range(3)]
+    sw.sign_files(files, signtool=Path("signtool.exe"), batch=2)
+    assert [step[0] for step in ran] == ["token", "az", "signtool"] * 2
+    request = ran[0][1]
+    assert request.full_url == "https://github.test/token?api-version=2.0&audience=api%3A%2F%2FAzureADTokenExchange"
+    assert request.get_header("Authorization") == "Bearer job-bearer"
+    for step, token in ((ran[1], "fresh-token-1"), (ran[4], "fresh-token-2")):
+        _, argv, stdin = step
+        assert stdin == token and token not in " ".join(argv)
+        assert argv[1:7] == ["login", "--service-principal", "--username", "client", "--tenant", "tenant"]
+        # The release's identity can list no subscription, only sign.
+        assert "--federated-token=@-" in argv and "--allow-no-subscriptions" in argv
+    out = capsys.readouterr().out
+    assert out.count("Azure sign-in renewed") == 2
+    assert "fresh-token" not in out and "job-bearer" not in out
+
+
+@pytest.mark.parametrize("broken", ["az_fails", "github_down"])
+def test_a_sign_in_that_cannot_be_renewed_leaves_the_answer_to_signtool(sw, tmp_path, monkeypatch, capsys, broken):
+    ran = _github_job(sw, monkeypatch, tmp_path, **{broken: True})
+    sw.sign_file(_touch(tmp_path / "app.exe"), signtool=Path("signtool.exe"))
+    assert [step[0] for step in ran].count("token") == 3 and ran[-1][0] == "signtool"
+    out = capsys.readouterr().out
+    assert "the Azure sign-in was not renewed" in out
+    assert "fresh-token" not in out and "job-bearer" not in out
+
+
+@pytest.mark.parametrize("missing", ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "AZURE_CLIENT_ID"])
+def test_a_persons_own_az_login_is_never_touched(sw, tmp_path, monkeypatch, missing):
+    ran = _github_job(sw, monkeypatch, tmp_path)
+    monkeypatch.delenv(missing)
+    sw.sign_file(_touch(tmp_path / "app.exe"), signtool=Path("signtool.exe"))
+    assert [step[0] for step in ran] == ["signtool"]
+
+
 def test_azure_with_a_blank_account_stops_with_the_key_to_fill(sw, monkeypatch):
     monkeypatch.setenv("DUCKY_SIGN_PROVIDER", "azure")
     with pytest.raises(SystemExit) as exc:
@@ -243,6 +323,19 @@ def test_check_is_ready_when_azure_is_filled_in_and_signed_in(sw, monkeypatch, t
     monkeypatch.setenv("AZURE_CERT_PROFILE_NAME", "ducky-public")
     _ready_tools(sw, monkeypatch, tmp_path, az="az.cmd")
     assert sw.check() == []
+
+
+def test_check_stops_a_github_job_that_cannot_renew_its_sign_in(sw, monkeypatch, tmp_path):
+    """Said before the build, not by signtool an hour later."""
+    ran = _github_job(sw, monkeypatch, tmp_path)
+    _ready_tools(sw, monkeypatch, tmp_path, az="az.cmd")
+    assert sw.check() == []
+    assert [step[0] for step in ran] == ["token", "az"]
+    _github_job(sw, monkeypatch, tmp_path, az_fails=True)
+    _ready_tools(sw, monkeypatch, tmp_path, az="az.cmd")
+    missing = sw.check()
+    assert len(missing) == 1 and "cannot renew its Azure sign-in" in missing[0]
+    assert "AADSTS700024" in missing[0] and "fresh-token" not in missing[0]
 
 
 def test_check_rejects_a_signtool_too_old_for_the_dlib(sw, monkeypatch, tmp_path):

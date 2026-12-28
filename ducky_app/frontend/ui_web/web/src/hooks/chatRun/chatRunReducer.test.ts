@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentEvent, ChatMessage } from "../../types/panel";
 import { agentStepText } from "../../utils/agentActivity";
+import { appendStreamRow, buildCommittedChatRows, coalesceActivityRows, type ChatRow } from "../../utils/chatMessageGroups";
 import {
   chatRunReducer,
   initialRunState,
@@ -781,6 +782,67 @@ describe("chatRunReducer — Send now into a running turn", () => {
     ];
     const s = chatRunReducer(live, { type: "loaded", rows });
     expect(texts(s)).toEqual(["build it", "use blue too"]);
+  });
+});
+
+describe("chatRunReducer — a thought after the answer to the person's message", () => {
+  const think = (text: string) => ev({ type: "thinking", text });
+  const words = (text: string) => ev({ type: "text_delta", text });
+  const read = (id: string): RunAction[] => {
+    const tool = { id, name: "Read", arguments: {} };
+    return [ev({ type: "tool", text: "", tool }), ev({ type: "tool_done", success: true, text: "ok", tool: { ...tool, status: "success" } })];
+  };
+  const eta = (text = "eta?") => ev({ type: "user_steered", text });
+  const live = (...actions: RunAction[]) =>
+    run(initialRunState, { type: "send", text: "build it" }, { type: "sendAccepted", runId: "r1" }, ...actions);
+  /** Rows as they read: words, `*` for the answer; a group as its thoughts (quiet in brackets) and tools. */
+  const asText = (rows: ChatRow[]) =>
+    rows.map((r) =>
+      r.kind === "activity"
+        ? r.items.map((i) => (i.kind === "tool" ? "tool" : i.quiet ? `(${i.text})` : i.text))
+        : r.kind === "bubble" ? `${r.answer ? "*" : ""}${r.text}` : "tool",
+    );
+  const shown = (s: RunState) =>
+    asText(coalesceActivityRows(appendStreamRow(buildCommittedChatRows([], s.messages, true), s.stream, true, s.thinking)));
+
+  // The turn as the backend saves it: each thought and each text its own row, in order.
+  const said = (id: number, text: string): ChatMessage => ({ id, role: "assistant", text });
+  const thought = (id: number, thinking: string): ChatMessage => ({ id, role: "assistant", text: "", thinking });
+  const saved = (id: number): ChatMessage[] => [
+    { id, role: "tool", text: "", tool: { id: `t${id}`, name: "Read", arguments: {}, status: "success" } },
+    { id: id + 1, role: "success", text: "ok", tool: { id: `t${id}`, name: "Read", arguments: {}, status: "success" } },
+  ];
+
+  it("stays after the answer and folded, the same live and from the saved chat", () => {
+    const s = live(...read("a"), eta(), think("They ask."), words("About "), words("10 minutes left."), think("Now "), think("file 7."), ...read("b"));
+    const rows: ChatMessage[] = [
+      { id: 0, role: "user", text: "build it" }, ...saved(1), { id: 3, role: "user", text: "eta?", steered: true },
+      thought(4, "They ask."), said(5, "About 10 minutes left."), thought(6, "Now file 7."), ...saved(7),
+    ];
+    const expected = ["build it", ["tool"], "eta?", ["(They ask.)"], "*About 10 minutes left.", ["(Now file 7.)", "tool"]];
+    expect(shown(s)).toEqual(expected);
+    expect(asText(buildCommittedChatRows(rows, [], false))).toEqual(expected);
+  });
+
+  it("words after the answer, with a thought between them, keep their order too", () => {
+    const s = live(eta(), words("About 10 minutes."), think("Count."), words("6 of 10 are read."), think("Now file 7."));
+    expect(shown(s)).toEqual(["build it", "eta?", "*About 10 minutes.", ["(Count.)"], "6 of 10 are read.", ["(Now file 7.)"]]);
+    const ended = run(s, ev({ type: "assistant_done" }));
+    expect(ended.messages.map((m) => m.text || m.thinking)).toEqual(["build it", "eta?", "About 10 minutes.", "Count.", "6 of 10 are read.", "Now file 7."]);
+  });
+
+  it("a duration that comes late does not cut the answer", () => {
+    const s = live(eta(), think("They ask."), words("About 10"), ev({ type: "thinking", text: "", duration_ms: 900 }), words(" minutes."));
+    expect(s.stream).toBe("About 10 minutes.");
+    expect(s.thinkingDurationMs).toBe(900);
+  });
+
+  it("a turn without a message from the person, and one past its answer, draw what they always drew", () => {
+    const steps = [think("One."), words("Reading on."), think("Two."), ...read("b")];
+    const joined = ["Reading on.", ["One.Two.", "tool"]];
+    expect(shown(live(...steps))).toEqual(["build it", ...joined]);
+    expect(shown(live(eta("[Team plan] Writer B completed step b1."), ...steps)).slice(2)).toEqual(joined);
+    expect(shown(live(eta(), words("10 minutes."), ...read("a"), ...steps)).slice(4)).toEqual(joined);
   });
 });
 

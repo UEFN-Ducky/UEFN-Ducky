@@ -193,11 +193,14 @@ class Conversation:
     """Each row's stored hash when this copy last read or saved it (``conv_save``'s
     ``base_hashes``; "" or None = unknown). Shared with the save snapshots, which the
     chat writer updates in place."""
+    _parked = None
+    """A running turn's copy that holds only its own reply (``chats.saves.park_messages``):
+    the first look at ``messages`` reads them from the store again."""
 
     def mark_dirty(self, index: int) -> None:
         """Message *index* changed in place or was added; the next save writes it. The last
         message (an append) starts the tail; an older one is a single row."""
-        if index >= len(self._messages) - 1:
+        if index >= len(self.messages) - 1:
             cur = self._dirty_from
             self._dirty_from = index if cur is None else min(cur, index)
         else:
@@ -211,6 +214,7 @@ class Conversation:
         """Install a copy-on-write edit of the transcript that differs only from
         *changed_from* on (None = not at all). Unlike ``conv.messages = ...`` it keeps
         the dirty state instead of marking everything."""
+        self._parked = None
         self._messages = messages
         if changed_from is not None:
             cur = self._dirty_from
@@ -218,6 +222,7 @@ class Conversation:
 
     def take_messages(self, fresh: Conversation) -> None:
         """Replace the transcript with a just-loaded copy's, and its save state with it."""
+        self._parked = None
         self._messages = list(fresh.messages)
         self._dirty_from = fresh._dirty_from
         self._dirty_rows = set(fresh._dirty_rows)
@@ -386,10 +391,14 @@ class Conversation:
 
 
 def _get_messages(self: Conversation) -> list[dict[str, Any]]:
+    parked = self._parked
+    if parked is not None:
+        parked.open(self)
     return self._messages
 
 
 def _set_messages(self: Conversation, value: list[dict[str, Any]]) -> None:
+    self._parked = None
     self._messages = value
     self._dirty_from, self._dirty_rows = 0, set()
     self._base_hashes = None

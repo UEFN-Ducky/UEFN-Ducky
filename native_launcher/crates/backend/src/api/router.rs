@@ -52,6 +52,10 @@ pub struct Method {
 /// How long a finished request's answer is kept for a resend.
 const KEEP: Duration = Duration::from_secs(300);
 const MAX_KEPT: usize = 4096;
+/// Answers bigger than this count towards [`BIG_MAX_BYTES`]: they are reads (a chat, a plugin's
+/// data), which may run again. A write's small answer always stays for its [`KEEP`].
+const BIG: usize = 16 * 1024;
+const BIG_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How long a resend waits for the run it joined.
 const RESEND_WAIT: Duration = Duration::from_secs(60);
 
@@ -75,18 +79,32 @@ struct Ledger {
 struct Row {
     answer: watch::Receiver<Option<Outcome>>,
     done_at: Option<Instant>,
+    /// The answer's size once it is done ([`super::push::size`]).
+    bytes: usize,
 }
 
 impl Ledger {
+    /// Old answers go, wherever they stand: a call that still waits (a question to the person)
+    /// kept every answer behind it. Then the oldest past [`MAX_KEPT`], and the oldest big ones
+    /// past [`BIG_MAX_BYTES`].
     fn prune(&mut self) {
-        while let Some(oldest) = self.order.front() {
-            let stale = self.rows.get(oldest).is_none_or(|row| row.done_at.is_some_and(|at| at.elapsed() > KEEP));
-            if self.order.len() <= MAX_KEPT && !stale {
-                break;
+        let mut over = self.order.len().saturating_sub(MAX_KEPT);
+        let mut big: usize = self.rows.values().map(|row| row.bytes).filter(|bytes| *bytes > BIG).sum();
+        let rows = &mut self.rows;
+        self.order.retain(|id| {
+            let Some(row) = rows.get(id) else { return false };
+            let stale = row.done_at.is_some_and(|at| at.elapsed() > KEEP);
+            let heavy = row.bytes > BIG && big > BIG_MAX_BYTES;
+            if !stale && !heavy && over == 0 {
+                return true;
             }
-            let oldest = self.order.pop_front().expect("a front row");
-            self.rows.remove(&oldest);
-        }
+            over = over.saturating_sub(1);
+            if row.bytes > BIG {
+                big -= row.bytes;
+            }
+            rows.remove(id);
+            false
+        });
     }
 }
 
@@ -372,6 +390,11 @@ impl Api {
         self.ledger.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What the answers kept for a resend take, for the memory report.
+    pub fn held_answers(&self) -> usize {
+        self.ledger().rows.values().map(|row| row.bytes).sum()
+    }
+
     /// `work`'s answer, run once per request id; true when this caller did not run it.
     async fn once(self: &Arc<Self>, id: &str, work: impl Future<Output = Outcome> + Send + 'static, wait: Duration) -> (Outcome, bool) {
         let (mut answer, owner) = {
@@ -381,20 +404,22 @@ impl Api {
                 Some(row) => (row.answer.clone(), false),
                 None => {
                     let (done, answer) = watch::channel(None);
-                    ledger.rows.insert(id.to_string(), Row { answer: answer.clone(), done_at: None });
+                    ledger.rows.insert(id.to_string(), Row { answer: answer.clone(), done_at: None, bytes: 0 });
                     ledger.order.push_back(id.to_string());
                     let (api, id) = (Arc::clone(self), id.to_string());
                     tokio::spawn(async move {
                         let out = finished(work).await;
+                        let bytes = out.as_ref().map_or(0, |value| super::push::size(value));
                         let mut ledger = api.ledger();
                         match (&out, ledger.rows.get_mut(&id)) {
-                            (Ok(_), Some(row)) => row.done_at = Some(Instant::now()),
+                            (Ok(_), Some(row)) => (row.done_at, row.bytes) = (Some(Instant::now()), bytes),
                             // A failed call may be tried again for real.
                             _ => {
                                 ledger.rows.remove(&id);
                                 ledger.order.retain(|kept| *kept != id);
                             }
                         }
+                        ledger.prune();
                         drop(ledger);
                         done.send_replace(Some(out));
                     });
@@ -887,6 +912,38 @@ mod tests {
         let ledger = api.ledger();
         assert!(ledger.order.len() <= MAX_KEPT + 1 && ledger.rows.len() == ledger.order.len(), "{}", ledger.order.len());
         assert!(!ledger.rows.contains_key("id-0") && ledger.rows.contains_key(&format!("id-{}", MAX_KEPT + 9)));
+    }
+
+    #[tokio::test]
+    async fn big_answers_kept_for_a_resend_have_a_limit_and_small_ones_stay() {
+        let api = api();
+        let answer = |bytes: usize| async move { Ok(Arc::new(json!("x".repeat(bytes)))) };
+        api.once("write", answer(10), RESEND_WAIT).await.0.unwrap();
+        for n in 0..20 {
+            api.once(&format!("chat-{n}"), answer(1024 * 1024), RESEND_WAIT).await.0.unwrap();
+        }
+        assert!(api.held_answers() <= BIG_MAX_BYTES + 1024, "{}", api.held_answers());
+        let ledger = api.ledger();
+        assert!(ledger.rows.contains_key("write") && ledger.rows.contains_key("chat-19") && !ledger.rows.contains_key("chat-0"));
+        assert_eq!(ledger.rows.len(), ledger.order.len());
+    }
+
+    #[tokio::test]
+    async fn a_call_that_still_waits_keeps_no_old_answer_behind_it() {
+        let api = api();
+        let waiting = tokio::spawn({
+            let api = Arc::clone(&api);
+            async move { api.once("question", std::future::pending::<Outcome>(), RESEND_WAIT).await }
+        });
+        while api.ledger().order.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        api.once("old", async { Ok(Arc::new(Value::Null)) }, RESEND_WAIT).await.0.unwrap();
+        let Some(long_ago) = Instant::now().checked_sub(KEEP + Duration::from_secs(1)) else { return };
+        api.ledger().rows.get_mut("old").unwrap().done_at = Some(long_ago);
+        api.ledger().prune();
+        assert_eq!(api.ledger().order, ["question"]);
+        waiting.abort();
     }
 
     #[tokio::test]

@@ -6,10 +6,15 @@
 //! "Allow everything". With no answer yet the tool asks in the chat (the windows' question
 //! broker), remembers "allow" or "deny", and runs once on "once".
 
+pub mod browser;
 pub mod github;
 pub mod lookup;
 pub mod media;
 pub mod net;
+pub mod pdf;
+pub mod question;
+pub mod reader;
+pub mod seen;
 pub mod text;
 pub mod video;
 
@@ -91,6 +96,29 @@ async fn probe(what: &str, body: Value) -> Value {
                 "search" => json!({"ok": true, "rows": lookup::parse_search_results(&page).await}),
                 "images" => json!({"ok": true, "rows": lookup::parse_image_results(&page).await}),
                 "page" => json!({"ok": true, "page": lookup::extract_html_text(&page)}),
+                // `page` is JSON: {query, pages}, {engine, status, page} or {html, base, find}.
+                "merge" => {
+                    let ask: Value = serde_json::from_str(&page).unwrap_or_default();
+                    let query = arg_str(&ask, "query");
+                    let mut lists = Vec::new();
+                    for one in ask["pages"].as_array().into_iter().flatten() {
+                        lists.push(lookup::parse_search_results(&pystr(one)).await);
+                    }
+                    let question = question::Question::read(&query);
+                    let rows = lookup::merge_rows(&question, &query, &lists);
+                    json!({"ok": true, "loose_note": lookup::loose_note(&query, &rows), "rows": rows, "note": lookup::nothing_note(&query, &["Bing"]), "words": question.words, "market": question::market(&query).1})
+                }
+                "refused" => {
+                    let ask: Value = serde_json::from_str(&page).unwrap_or_default();
+                    let engine = usize::from(arg_int(&ask, "engine").unwrap_or(0) == 1);
+                    json!({"ok": true, "refused": lookup::engine_refused(engine, arg_int(&ask, "status").unwrap_or(200) as u16, &arg_str(&ask, "page"))})
+                }
+                "read" => {
+                    let ask: Value = serde_json::from_str(&page).unwrap_or_default();
+                    let read = reader::readable(&arg_str(&ask, "html"), &arg_str(&ask, "base"));
+                    let (places, count, note) = reader::find_places(&read.lines, &arg_str(&ask, "find"));
+                    json!({"ok": true, "title": read.title, "date": read.date, "text": reader::whole_text(&read.lines), "links": reader::links_text(&read.links, 30), "found": places, "count": count, "note": note})
+                }
                 "sanitize" => json!({"ok": true, "text": text::sanitize(&page)}),
                 "video_id" => json!({"ok": true, "id": video::video_id(&page)}),
                 "split_repo" => json!({"ok": true, "repo": github::split_repo(&page)}),
@@ -104,8 +132,12 @@ async fn probe(what: &str, body: Value) -> Value {
 /// One tool call: its arguments read as FastMCP would, the gate, then its JSON answer.
 async fn call(name: &str, args: Value, identity: Value) -> Value {
     let request = match name {
-        "web_search" => Request::Search { query: arg_str(&args, "query"), images: arg_bool(&args, "images") },
-        "web_fetch" => Request::Fetch { url: arg_str(&args, "url") },
+        "web_search" => {
+            let mut queries = vec![arg_str(&args, "query")];
+            queries.extend(args["queries"].as_array().into_iter().flatten().map(pystr));
+            Request::Search { queries, images: arg_bool(&args, "images") }
+        }
+        "web_fetch" => Request::Fetch { url: arg_str(&args, "url"), find: arg_str(&args, "find"), offset: arg_int(&args, "offset").unwrap_or(0).max(0) as usize },
         "web_video" => Request::Video(video::Ask {
             url: arg_str(&args, "url"),
             frames: args["frames"].as_array().cloned().unwrap_or_default(),
@@ -130,16 +162,16 @@ async fn call(name: &str, args: Value, identity: Value) -> Value {
 }
 
 pub enum Request {
-    Search { query: String, images: bool },
-    Fetch { url: String },
+    Search { queries: Vec<String>, images: bool },
+    Fetch { url: String, find: String, offset: usize },
     Video(video::Ask),
     Github(github::Ask),
 }
 
 async fn run(request: &Request, ctx: &mut Ctx, granted: bool) -> Value {
     match request {
-        Request::Search { query, images } => lookup::run_search(query, *images, ctx, granted).await,
-        Request::Fetch { url } => lookup::run_fetch(url, ctx, granted).await,
+        Request::Search { queries, images } => lookup::run_search(queries, *images, ctx, granted).await,
+        Request::Fetch { url, find, offset } => lookup::run_fetch(url, find, *offset, ctx, granted).await,
         Request::Video(ask) => video::run_video(ask, ctx, granted).await,
         Request::Github(ask) => github::run_github(ask, ctx, granted).await,
     }
@@ -170,10 +202,13 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The calling chat (with its transcript, for the links the person typed) and the setting.
+/// The calling chat and the setting. Never its messages: this is held until the page is read, or
+/// until the person answered, and a long chat's are 50 MB and more.
 pub struct Ctx {
     pub conv_id: String,
     pub conv: Option<Map<String, Value>>,
+    /// How many messages the person wrote: the turn [`Ctx::charge`] counts for.
+    turn: usize,
     /// `web_access`: off, ask or on.
     pub mode: String,
 }
@@ -187,16 +222,18 @@ impl Ctx {
         };
         let mode = mode.trim().to_lowercase();
         let mode = if ["off", "ask", "on"].contains(&mode.as_str()) { mode } else { "ask".into() };
-        let conv = if conv_id.is_empty() {
-            None
+        let (conv, turn) = if conv_id.is_empty() {
+            (None, 0)
         } else {
             let got = async {
-                let who = REPOS.who().await?;
-                REPOS.chats().await?.conv_get(who, conv_id.clone(), None, true).await
+                let (who, chats) = (REPOS.who().await?, REPOS.chats().await?);
+                let doc = chats.conv_get(who.clone(), conv_id.clone(), None, false).await?;
+                Ok::<_, crate::store::Error>((doc, chats.person_count(who, conv_id.clone()).await?))
             };
-            got.await.ok().flatten().and_then(|doc| doc.as_object().cloned())
+            let (doc, turn) = got.await.unwrap_or_default();
+            (doc.and_then(|doc| doc.as_object().cloned()), turn)
         };
-        Ctx { conv_id, conv, mode }
+        Ctx { conv_id, conv, turn, mode }
     }
 
     pub fn field(&self, name: &str) -> Value {
@@ -224,8 +261,8 @@ impl Ctx {
     /// message from the person; with no chat there is no count, as outside a Python turn.
     pub fn charge(&self, kind: &str, limit: u32) -> Option<String> {
         static SPENT: LazyLock<Mutex<HashMap<String, (usize, HashMap<String, u32>)>>> = LazyLock::new(Mutex::default);
-        let conv = self.conv.as_ref()?;
-        let turn = conv.get("messages").and_then(Value::as_array).map_or(0, |m| m.iter().filter(|m| m["role"] == "user").count());
+        self.conv.as_ref()?;
+        let turn = self.turn;
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         let entry = spent.entry(self.conv_id.clone()).or_default();
         if entry.0 != turn {
@@ -336,6 +373,17 @@ mod tests {
         let body = source.split("async fn ask_web_access").nth(1).and_then(|rest| rest.split("\nfn web_answer").next()).unwrap_or_default();
         assert!(body.contains("crate::tools::panel::ask::ask(api, vec![question()]"), "ask_web_access must go through ducky_ask_user's path");
         assert!(!body.contains("ui_rpc::submit"));
+    }
+
+    #[test]
+    fn a_limit_is_the_turns_and_a_new_message_of_the_person_starts_it_again() {
+        let ctx = |turn: usize| Ctx { conv_id: "charge-test".into(), conv: Some(Map::new()), turn, mode: "on".into() };
+        assert_eq!((ctx(3).charge("fetch", 2), ctx(3).charge("fetch", 2)), (None, None));
+        assert_eq!(ctx(3).charge("fetch", 2).as_deref(), Some("web lookup limit for this turn"));
+        assert_eq!(ctx(3).charge("search", 2), None, "each kind has its own");
+        assert_eq!(ctx(4).charge("fetch", 2), None, "the fourth message");
+        let nobody = Ctx { conv: None, ..ctx(3) };
+        assert!((0..5).all(|_| nobody.charge("fetch", 2).is_none()), "no chat, no count");
     }
 
     #[test]

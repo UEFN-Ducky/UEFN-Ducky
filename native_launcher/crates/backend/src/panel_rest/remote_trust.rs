@@ -54,10 +54,11 @@ fn now_s() -> f64 {
 
 // ------------------------------------------------------------------ this PC
 
-/// This PC's key, made and saved the first time.
+/// This PC's key, made and saved the first time. A saved one that doesn't open now is an
+/// error: a new key would make this PC a stranger to every paired device.
 pub async fn pc_key(store: &Store) -> Result<SecretKey> {
     let _one = WRITE.lock().await;
-    if let Some(pem) = secrets::get_key(store, PC_KEY).await.map_err(|e| e.0)? {
+    if let Some(pem) = secrets::stored_key(store, PC_KEY).await.map_err(|e| e.0)? {
         if let Ok(key) = SecretKey::from_pkcs8_pem(&pem) {
             return Ok(key);
         }
@@ -156,12 +157,22 @@ pub async fn verify(store: &Store, viewer_id: &str, msg: &[u8], sig_b64: &str) -
 
 // ------------------------------------------------------------------ approved viewers
 
-async fn rows(store: &Store, name: &str) -> Map<String, Value> {
-    let text = secrets::get_key(store, name).await.ok().flatten().unwrap_or_default();
-    match serde_json::from_str(&text) {
+fn parsed(text: Option<String>) -> Map<String, Value> {
+    match serde_json::from_str(&text.unwrap_or_default()) {
         Ok(Value::Object(rows)) => rows,
         _ => Map::new(),
     }
+}
+
+/// A list to look something up in: one that doesn't open lets nobody in.
+async fn rows(store: &Store, name: &str) -> Map<String, Value> {
+    parsed(secrets::get_key(store, name).await.ok().flatten())
+}
+
+/// A list to change and save: one that doesn't open now is an error, or the save would drop
+/// every other device.
+async fn rows_to_change(store: &Store, name: &str) -> Result<Map<String, Value>> {
+    secrets::stored_key(store, name).await.map(parsed).map_err(|e| e.0)
 }
 
 /// `{viewer id: {pub, label, added}}`.
@@ -177,21 +188,25 @@ async fn save(store: &Store, rows: &Map<String, Value>) -> Result<()> {
     secrets::set_key(store, VIEWERS_KEY, &text).await.map_err(|e| e.0)
 }
 
+fn viewer(pub_b64: &str, label: &str) -> Value {
+    // `str(label or "Device").strip()[:40]`
+    let label: String = if label.is_empty() { "Device" } else { label }.trim().chars().take(40).collect();
+    json!({"pub": pub_b64, "label": label, "added": now_s() as i64})
+}
+
 /// Pin a viewer key (only from this PC's own window). Its id.
 pub async fn approve(store: &Store, pub_b64: &str, label: &str) -> Result<String> {
     let id = pub_id(pub_b64)?;
-    // `str(label or "Device").strip()[:40]`
-    let label: String = if label.is_empty() { "Device" } else { label }.trim().chars().take(40).collect();
     let _one = WRITE.lock().await;
-    let mut rows = approved(store).await;
-    rows.insert(id.clone(), json!({"pub": pub_b64, "label": label, "added": now_s() as i64}));
+    let mut rows = rows_to_change(store, VIEWERS_KEY).await?;
+    rows.insert(id.clone(), viewer(pub_b64, label));
     save(store, &rows).await?;
     Ok(id)
 }
 
 pub async fn revoke(store: &Store, viewer_id: &str) -> Result<bool> {
     let _one = WRITE.lock().await;
-    let mut rows = approved(store).await;
+    let mut rows = rows_to_change(store, VIEWERS_KEY).await?;
     let gone = rows.shift_remove(viewer_id).is_some();
     if gone {
         save(store, &rows).await?;
@@ -270,7 +285,7 @@ pub async fn pinned_pc(store: &Store, key_id: &str) -> String {
 pub async fn pin_pc(store: &Store, key_id: &str, pub_b64: &str) -> Result<()> {
     load_pub(pub_b64)?;
     let _one = WRITE.lock().await;
-    let mut pinned = rows(store, PINNED_KEY).await;
+    let mut pinned = rows_to_change(store, PINNED_KEY).await?;
     pinned.insert(key_id.into(), pub_b64.into());
     let text = serde_json::to_string(&pinned).map_err(|e| e.to_string())?;
     secrets::set_key(store, PINNED_KEY, &text).await.map_err(|e| e.0)
@@ -346,18 +361,47 @@ pub fn pending_requests() -> Value {
     pending().iter().map(|(id, row)| json!({"id": id, "label": row.label, "code": row.code})).collect()
 }
 
-/// This PC's window answers one request. False when it is gone (expired).
+/// This PC's window answers one request. False when it is gone (expired). One that can't be
+/// saved now keeps waiting, so Allow can be pressed again.
 pub async fn decide(store: &Store, viewer_id: &str, allow: bool) -> Result<bool> {
-    let row = {
-        let mut rows = pending();
-        let at = rows.iter().position(|(vid, _)| vid == viewer_id);
-        at.map(|at| rows.remove(at).1)
-    };
+    let row = pending().iter().find(|(vid, _)| vid == viewer_id).map(|(_, row)| row.clone());
     let Some(row) = row else { return Ok(false) };
     if allow {
-        approve(store, &row.public, &row.label).await?;
+        return allow_waiting(store, viewer_id, &row, rows_to_change(store, VIEWERS_KEY)).await;
     }
-    Ok(true)
+    Ok(answered(viewer_id, &row))
+}
+
+/// Is it this very request, not a later one of the same device?
+fn is_request(entry: &(String, Pending), viewer_id: &str, row: &Pending) -> bool {
+    entry.0 == viewer_id && entry.1.at == row.at
+}
+
+/// Take one request off the list. False when it was gone already.
+fn answered(viewer_id: &str, row: &Pending) -> bool {
+    let mut rows = pending();
+    let before = rows.len();
+    rows.retain(|entry| !is_request(entry, viewer_id, row));
+    rows.len() < before
+}
+
+/// Approve the device of a request that still waits once the list was `read` (a locked keyring
+/// can hold that for minutes). Denied or expired meanwhile: false, and the device stays out.
+async fn allow_waiting(store: &Store, viewer_id: &str, row: &Pending, read: impl std::future::Future<Output = Result<Map<String, Value>>>) -> Result<bool> {
+    let _one = WRITE.lock().await;
+    let before = read.await?;
+    if !pending().iter().any(|entry| is_request(entry, viewer_id, row)) {
+        return Ok(false);
+    }
+    let mut rows = before.clone();
+    rows.insert(viewer_id.into(), viewer(&row.public, &row.label));
+    save(store, &rows).await?;
+    if answered(viewer_id, row) {
+        return Ok(true);
+    }
+    // Denied during the save itself: the last word counts.
+    save(store, &before).await?;
+    Ok(false)
 }
 
 /// Tests: forget the waiting requests and the used signatures.
@@ -369,6 +413,9 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The waiting requests are one list per process, three at most: such tests take turns.
+    static REQUESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn key() -> (SecretKey, String) {
         let key = new_key();
@@ -392,6 +439,150 @@ mod tests {
         let shared = p256::ecdh::diffie_hellman(mine.to_nonzero_scalar(), theirs.public_key().as_affine());
         assert_eq!(hex(shared.raw_secret_bytes()), "69d220c6ab7e6194927a8ca5da112e573c08dfccb743d3f7f76900484511feb5");
         assert_eq!(SecretKey::from_pkcs8_pem(&mine.to_pkcs8_pem(LineEnding::LF).unwrap()).unwrap(), mine);
+    }
+
+    /// The keyring is locked when the person allows a new phone: nothing is written over, and
+    /// after unlocking this PC is the same, with every device.
+    #[tokio::test]
+    async fn a_seal_that_refuses_changes_no_identity_and_drops_no_device() {
+        use crate::agent::providers::secrets::tests::{new_store, refuse};
+        let _alone = REQUESTS.lock().await;
+        let (root, store) = new_store("trust-refuses");
+        let blobs = || async { crate::store::secrets::all_blobs(&store).await.unwrap() };
+        let me = pc_pub_b64(&store).await.unwrap();
+        let (phone, old) = key();
+        let (_, new) = key();
+        let id = approve(&store, &old, "Old phone").await.unwrap();
+        pin_pc(&store, "k1", &old).await.unwrap();
+        let signature: Signature = SigningKey::from(phone).sign(b"hello");
+        let signature = B64.encode(signature.to_bytes());
+        assert!(verify(&store, &id, b"hello", &signature).await);
+        let (asked, _) = pair_request(&store, &json!({"pub": new, "label": "New phone"})).await;
+        assert_eq!(asked["result"]["pending"], true);
+        let before = blobs().await;
+
+        refuse(&store, true);
+        let new_id = pub_id(&new).unwrap();
+        for refused in [
+            pc_pub_b64(&store).await.map(drop),
+            approve(&store, &new, "New phone").await.map(drop),
+            decide(&store, &new_id, true).await.map(drop),
+            revoke(&store, &id).await.map(drop),
+            pin_pc(&store, "k2", &new).await,
+        ] {
+            assert!(refused.as_ref().is_err_and(|why| why.contains("then try again.")), "{refused:?}");
+        }
+        assert!(!verify(&store, &id, b"hello", &signature).await, "nobody gets in while it refuses");
+        assert_eq!(pinned_pc(&store, "k1").await, "");
+        assert_eq!(blobs().await, before, "not one byte written");
+
+        refuse(&store, false);
+        assert!(decide(&store, &new_id, true).await.unwrap(), "the request still waits");
+        assert!(!decide(&store, &new_id, true).await.unwrap(), "answered once");
+        assert_eq!(pc_pub_b64(&store).await.unwrap(), me);
+        assert_eq!(approved(&store).await.keys().collect::<Vec<_>>(), [&id, &new_id]);
+        assert!(verify(&store, &id, b"hello", &signature).await);
+        pin_pc(&store, "k2", &new).await.unwrap();
+        assert_eq!((pinned_pc(&store, "k1").await, pinned_pc(&store, "k2").await), (old, new));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A request that waits, put there by hand: `(id, its public key)`.
+    fn waiting(label: &str) -> (String, String) {
+        let (_, public) = key();
+        let id = pub_id(&public).unwrap();
+        pending().push((id.clone(), Pending { public: public.clone(), label: label.into(), code: "ABCDEF".into(), at: Instant::now() }));
+        (id, public)
+    }
+
+    /// Deny is pressed while Allow waits for the keyring to give out the list.
+    #[tokio::test]
+    async fn a_deny_while_allow_still_reads_the_list_keeps_the_device_out() {
+        use crate::agent::providers::secrets::tests::new_store;
+        let _alone = REQUESTS.lock().await;
+        let (root, store) = new_store("trust-deny");
+        let (_, old) = key();
+        let old_id = approve(&store, &old, "Old phone").await.unwrap();
+        let before = crate::store::secrets::all_blobs(&store).await.unwrap();
+        for asks_again in [false, true] {
+            let (id, public) = waiting("Phone");
+            let row = pending().iter().find(|(vid, _)| *vid == id).unwrap().1.clone();
+            let (reads, reading) = tokio::sync::oneshot::channel();
+            let (open, opened) = tokio::sync::oneshot::channel::<()>();
+            let read = async {
+                reads.send(()).unwrap();
+                opened.await.unwrap();
+                rows_to_change(&store, VIEWERS_KEY).await
+            };
+            let deny = async {
+                reading.await.unwrap();
+                assert!(decide(&store, &id, false).await.unwrap(), "Deny doesn't wait");
+                if asks_again {
+                    let at = row.at + Duration::from_millis(1);
+                    pending().push((id.clone(), Pending { public, label: "Phone".into(), code: "ABCDEF".into(), at }));
+                }
+                open.send(()).unwrap();
+            };
+            let (allowed, ()) = tokio::join!(allow_waiting(&store, &id, &row, read), deny);
+            assert_eq!(allowed, Ok(false));
+            assert_eq!(crate::store::secrets::all_blobs(&store).await.unwrap(), before, "not one byte written");
+            assert_eq!(approved(&store).await.keys().collect::<Vec<_>>(), [&old_id]);
+            assert_eq!(pending().iter().any(|(vid, _)| *vid == id), asks_again, "a later request still waits");
+        }
+        reset();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_deny_during_the_save_counts_and_an_expired_request_saves_nothing() {
+        use crate::agent::providers::secrets::tests::new_store;
+        let _alone = REQUESTS.lock().await;
+        let (root, store) = new_store("trust-deny-save");
+        // The one writer is busy, so the save waits.
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let holds = tokio::spawn({
+            let store = store.clone();
+            async move { store.writer.write("test::hold", move |_| { let _ = busy.recv(); Ok(()) }).await }
+        });
+        let (id, _) = waiting("Phone");
+        let deny = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(decide(&store, &id, false).await.unwrap());
+            free.send(()).unwrap();
+        };
+        let (allowed, ()) = tokio::join!(decide(&store, &id, true), deny);
+        assert_eq!(allowed, Ok(false));
+        assert!(approved(&store).await.is_empty());
+        holds.await.unwrap().unwrap();
+
+        let (late, _) = waiting("Late");
+        pending().iter_mut().find(|(vid, _)| *vid == late).unwrap().1.at = Instant::now().checked_sub(PENDING_TTL + Duration::from_secs(1)).unwrap();
+        assert_eq!(decide(&store, &late, true).await, Ok(false));
+        assert!(approved(&store).await.is_empty());
+
+        let (kept, _) = waiting("Kept");
+        assert_eq!(decide(&store, &kept, true).await, Ok(true));
+        assert_eq!(approved(&store).await.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(decide(&store, &kept, true).await, Ok(false), "answered once");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A copied profile: the rows were sealed for somebody else, the seal itself works.
+    #[tokio::test]
+    async fn rows_of_another_user_give_way_to_a_new_identity() {
+        use crate::agent::providers::secrets::tests::{new_store, ANOTHER_USERS};
+        let (root, store) = new_store("trust-copied");
+        for name in [PC_KEY, VIEWERS_KEY, PINNED_KEY] {
+            crate::store::secrets::set_blob(&store, name.into(), ANOTHER_USERS.into()).await.unwrap();
+        }
+        let me = pc_pub_b64(&store).await.unwrap();
+        assert_eq!(pc_pub_b64(&store).await.unwrap(), me, "saved");
+        let (_, phone) = key();
+        let id = approve(&store, &phone, "Phone").await.unwrap();
+        assert!(approved(&store).await.contains_key(&id));
+        pin_pc(&store, "k1", &phone).await.unwrap();
+        assert_eq!(pinned_pc(&store, "k1").await, phone);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

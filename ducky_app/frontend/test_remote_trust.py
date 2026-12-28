@@ -21,6 +21,7 @@ def vault(monkeypatch):
     store: dict[str, str] = {}
     monkeypatch.setattr(secrets, "get_key", store.get)
     monkeypatch.setattr(secrets, "get_key_fresh", store.get)
+    monkeypatch.setattr(secrets, "stored_key", store.get)
     monkeypatch.setattr(secrets, "set_key", lambda k, v: store.__setitem__(k, v))
     monkeypatch.setattr(secrets, "clear_key", lambda k: store.pop(k, None))
     monkeypatch.setattr(rt, "_announce", lambda vid, row: None)
@@ -58,6 +59,40 @@ def test_only_an_approved_unrevoked_viewer_verifies() -> None:
     assert rt.verify(vid, b"rtc1|s|1", sig)
     assert rt.approved()[vid]["label"] == "Pixel 9"
     assert rt.revoke(vid) and not rt.verify(vid, b"rtc1|s|1", sig)
+
+
+def test_an_entry_that_does_not_open_now_is_never_written_over(vault, monkeypatch) -> None:
+    """The keyring is locked when the person allows a new phone (secrets.stored_key raises)."""
+    from backend.agent import secrets
+
+    me = rt.pc_pub_b64()
+    key, old = _viewer()
+    _, new = _viewer()
+    vid, new_vid = rt.approve(old, "Old phone"), rt.pub_id(new)
+    rt.pin_pc("k1", old)
+    assert rt.pair_request({"pub": new, "label": "New phone"})["result"]["pending"]
+    before = dict(vault)
+
+    def locked(_name):
+        raise OSError("this computer's keyring didn't give out Ducky's key. Unlock the keyring, then try again.")
+
+    with monkeypatch.context() as m:
+        m.setattr(secrets, "stored_key", locked)
+        m.setattr(secrets, "get_key_fresh", lambda _name: None)
+        for change in (rt.pc_pub_b64, lambda: rt.approve(new, "New phone"), lambda: rt.decide(new_vid, True),
+                       lambda: rt.revoke(vid), lambda: rt.pin_pc("k2", new)):
+            with pytest.raises(rt.TrustError, match="Unlock the keyring, then try again"):
+                change()
+        assert not rt.verify(vid, b"m", _raw_sig(key, b"m"))
+        assert "Unlock the keyring" in rt.serve("pair_request", {"pub": new})["error"]
+    assert vault == before
+
+    assert rt.decide(new_vid, True)  # the request still waited
+    assert not rt.decide(new_vid, True)
+    assert rt.pc_pub_b64() == me and list(rt.approved()) == [vid, new_vid]
+    assert rt.verify(vid, b"m", _raw_sig(key, b"m"))
+    rt.pin_pc("k2", new)
+    assert (rt.pinned_pc("k1"), rt.pinned_pc("k2")) == (old, new)
 
 
 def test_der_signatures_and_other_curves_are_refused() -> None:

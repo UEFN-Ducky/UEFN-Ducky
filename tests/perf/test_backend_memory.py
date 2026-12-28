@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.perf.test_process_budgets import BACKEND_BUDGET_MB, _isolated, _tail, private_mb, within_budget
+from tests.perf.test_process_budgets import BACKEND_BUDGET_MB, _isolated, _tail, backend_exe, private_mb, within_budget
 
 pytestmark = [
     pytest.mark.slow,
@@ -56,6 +56,139 @@ class _Backend:
         self.conn.request("POST", path, json.dumps(body), self.headers())
         reply = self.conn.getresponse()
         return json.loads(reply.read() or b"null")
+
+
+# A big project: many chats in the list, a dozen agents saving longer and longer replies at the
+# same time while the window reads them and one very long chat. On Dec 27 2026 a real backend
+# held 1.1 GB after three days.
+LISTED_CHATS = 300
+WORKING_CHATS = 12
+LONG_CHAT_MESSAGES = 5000
+# Two turns of the same length do the same work: what is held after the second and was not after
+# the first is a leak. Not counted: freed memory the heap has not handed back yet (the shipped
+# Launcher does that every 5 s, the plain Ducky-Backend built for tests when Windows likes to:
+# 98 MB 10 s after a turn, 80 MB after 15 s), and the stores below, which fill up to a limit of
+# their own. Over eight turns the heap in use beside them stayed at 12 to 13 MB (Dec 28 2026).
+TURN_ROUNDS = 60
+ROUNDS = 2 * TURN_ROUNDS
+# The goal is 400; eight runs peaked at 408 to 454 MB. Most of it is twelve saves at the same
+# moment, each holding its whole 5 MB reply several times over (`upsert_run_message`, and here
+# the request's own copy). Lower this when a save takes only what changed.
+BUSY_BUDGET_MB = 500
+SECOND_TURN_KEEPS_MB = 10
+GIVE_BACK_S = 30
+# `store/conn.rs`: a 32 MB page cache for the writer, 2 MB for each of two idle readers, and
+# their statements. `store/messages.rs`: OPENED_MAX_BYTES.
+LIMITED_STORES_MB = {"the database (pages and statements)": 40, "opened chat messages": 16.1}
+
+
+def test_backend_stays_small_with_a_dozen_agents_at_work(tmp_path: Path) -> None:
+    import random
+    from concurrent.futures import ThreadPoolExecutor
+
+    launcher, plain = launcher_exe(), backend_exe()
+    if launcher is None and plain is None:
+        pytest.skip("neither Ducky-Launcher nor Ducky-Backend is built")
+    exe = launcher or plain
+    argv = [str(exe), "--backend", "--port", "0"] if launcher else [str(exe), "--port", "0"]
+    log = tmp_path / "backend.log"
+    out = open(log, "wb")  # noqa: SIM115
+    env = _isolated(tmp_path, exe, DUCKY_PLUGIN_HOST="off")
+    proc = subprocess.Popen(argv, cwd=str(tmp_path), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=out,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    links: list[_Backend] = []
+    rng = random.Random(7)
+    try:
+        hello = json.loads(proc.stdout.readline() or b"{}")
+        assert hello.get("port"), _tail(log)
+        links = [_Backend(int(hello["port"]), tmp_path / "UEFN-Ducky") for _ in range(WORKING_CHATS + 1)]
+        backend = links[-1]
+
+        def save(link: _Backend, chat: str, messages: list[dict]) -> None:
+            doc = {"id": chat, "title": chat, "updated": time.time()}
+            saved = link.post("/__rs/store/chats/conv_save", {"project_id": "_no_project", "doc": doc, "messages": messages})
+            assert saved.get("ok"), saved
+
+        def block(n: int) -> dict:
+            text = f"{n} " + "x" * rng.randint(1_000, 40_000)
+            return {"type": "tool_call", "id": f"t{n}", "status": "success", "name": "workspace_read_file",
+                    "arguments": {"path": f"f{n}.txt"}, "result": {"data": text}}
+
+        for n in range(LISTED_CHATS):
+            save(backend, f"small-{n}", [{"role": "user", "content": "go"}, {"role": "assistant", "content": "done", "blocks": [block(n)]}])
+        replies: dict[str, list[dict]] = {f"work-{n}": [] for n in range(WORKING_CHATS)}
+        save(backend, "long", [{"role": "assistant", "content": f"step {n}", "blocks": [block(n)]} for n in range(LONG_CHAT_MESSAGES)])
+
+        def work(link: _Backend, chat: str, step: int) -> None:
+            """One step of a running turn: its reply so far is saved, as `agent/turn/chat.rs` does."""
+            if step % TURN_ROUNDS == 0:
+                save(link, chat, [{"role": "user", "content": "go"}])
+            run = f"run-{chat}-{step // TURN_ROUNDS}"
+            row = {"role": "assistant", "content": f"step {step}", "blocks": replies[chat], "run_id": run}
+            link.post("/__rs/store/chats/upsert_run_message", {"conv_id": chat, "run_id": run, "message": row, "updated": time.time()})
+
+        def report() -> dict:
+            told = backend.post("/__panel_api/memory_report", {"args": {}})
+            held = (told.get("result") or {}).get("backend") or {}
+            assert held.get("heap") and held.get("stores"), told
+            return held
+
+        def settle() -> None:
+            """After a turn: the lowest private bytes, and the heap in use beside the limited stores."""
+            lows = []
+            for _ in range(GIVE_BACK_S):
+                time.sleep(1.0)
+                lows.append(private_mb(proc.pid))
+            settled.append(min(lows))
+            held = report()
+            stores = {row["name"]: row["mb"] for row in held["stores"]}
+            for name, limit in LIMITED_STORES_MB.items():
+                assert name in stores, f"{name} is not in the report: {held}"
+                assert stores[name] <= limit, f"{name}: {stores[name]} MB, its limit is {limit} MB"
+            holds.append(held["heap"]["used_mb"] - sum(stores[name] for name in LIMITED_STORES_MB))
+
+        readings, settled, holds = [private_mb(proc.pid)], [], []
+        with ThreadPoolExecutor(WORKING_CHATS) as pool:
+            for step in range(ROUNDS):
+                for blocks in replies.values():
+                    if step % TURN_ROUNDS == 0:
+                        blocks.clear()
+                    blocks.extend(block(step * 4 + k) for k in range(4))
+                running = [pool.submit(work, link, chat, step) for link, chat in zip(links, replies)]
+                backend.post("/__panel_api/list_all_conversations", {"args": []})
+                # The window reads a chat when it is shown or its turn ends, not at every save.
+                for chat in ("long", f"small-{step}", f"work-{step % WORKING_CHATS}"):
+                    backend.post("/__panel_api/load_messages", {"args": [chat, None, 300]})
+                readings.append(private_mb(proc.pid))
+                for done in running:
+                    done.result()
+                readings.append(private_mb(proc.pid))
+                if (step + 1) % TURN_ROUNDS == 0:
+                    settle()
+        for chat in replies:
+            shown = json.dumps(backend.post("/__panel_api/load_messages", {"args": [chat, None, 300]}))
+            assert f"step {ROUNDS - 1}" in shown, f"{chat} did not save its turn: {shown[:300]}"
+        held = report()
+        print(f"backend with {WORKING_CHATS} agents at work: start {readings[0]:.0f}, peak {max(readings):.0f}, "
+              f"after each turn {[round(mb) for mb in settled]} MB private, {[round(mb) for mb in holds]} MB held beside the limited stores; "
+              f"heap {held['heap']}; stores {held['stores']}")
+        assert proc.poll() is None, _tail(log)
+        within_budget(f"backend at its peak with {WORKING_CHATS} agents at work", max(readings), BUSY_BUDGET_MB)
+        within_budget("backend after its agents' turns", max(settled), BACKEND_BUDGET_MB)
+        assert holds[-1] <= holds[0] + SECOND_TURN_KEEPS_MB, f"the second turn left more than the first: {holds} MB held, {settled} MB private"
+    finally:
+        for link in links:
+            link.conn.close()
+        if proc.stdin is not None:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        out.close()
 
 
 def test_backend_gives_memory_back_after_big_calls(tmp_path: Path) -> None:

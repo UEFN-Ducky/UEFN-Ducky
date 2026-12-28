@@ -452,8 +452,11 @@ def checkpoint_coding_turn(
     project_root: str | None = None,
     requested_mode: str = "",
     effective_mode: str = "",
+    live: Any = None,
 ) -> None:
-    """Write the in-flight assistant to disk. Survives taskkill /F (no shutdown hooks)."""
+    """Write the in-flight assistant to disk. Survives taskkill /F (no shutdown hooks).
+    *live*: the run's encoder (``LiveReply``, or its ``at_end()`` for the turn's last save);
+    *blocks* are this save's own copies then."""
     try:
         from frontend.ui_web.chats.saves import upsert_in_flight_assistant
 
@@ -470,10 +473,11 @@ def checkpoint_coding_turn(
             "effective_mode": effective_mode,
         }
         if blocks:
-            msg["blocks"] = [dict(b) if isinstance(b, dict) else b for b in blocks]
+            msg["blocks"] = blocks if live is not None else [dict(b) if isinstance(b, dict) else b for b in blocks]
         if error:
             msg["error"] = error
-        upsert_in_flight_assistant(conv, msg, run_id=run_id, project_root=project_root)
+        how = {} if live is None else {"live": live}
+        upsert_in_flight_assistant(conv, msg, run_id=run_id, project_root=project_root, **how)
         _notify_saved(conv.id)
     except Exception:
         pass
@@ -494,11 +498,32 @@ def _notify_saved(conv_id: str, final: bool = False) -> None:
 
 
 _CHECKPOINT_EVERY_S = 0.8
+# The next save waits this many times what the last one took, so saving stays under 5% of a
+# turn's time however slow the disk or crowded the write lock is.
+_CHECKPOINT_COST_TIMES = 20.0
+# A running reply's row names every finished block, so it grows with the reply (some 90 KB at 600
+# steps), and a save puts about three times its size on the disk (the new pages, the old ones
+# cleared, SQLite's copy into ducky.db). A turn writes this much of its row a second at most: 12
+# turns of 600 steps wrote 2.5 MB/s together without this limit, 1.9 with it (Dec 27 2026).
+_CHECKPOINT_ROW_BYTES_S = 32 * 1024
+_CHECKPOINT_MAX_S = 10.0
+
+
+def _owned(value: Any) -> Any:
+    """*value* with its own dicts and lists around the same strings: whoever else holds the
+    event can't change a block that is already encoded."""
+    if type(value) is dict:
+        return {k: _owned(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_owned(v) for v in value]
+    return value
 
 
 class _TurnCheckpoint:
     """Rebuild persisted blocks from live push events; save them at most every
-    ``_CHECKPOINT_EVERY_S`` while tools run, with one trailing save after a burst."""
+    ``_CHECKPOINT_EVERY_S`` (longer when a save is slow or its row big, :meth:`_every`) while tools run,
+    with one trailing save after a burst. ``_live`` encodes each block once, so a save costs
+    the same however long the reply is."""
 
     def __init__(
         self,
@@ -517,6 +542,9 @@ class _TurnCheckpoint:
         self.requested_mode = requested_mode
         self.effective_mode = effective_mode
         self.blocks: list[dict[str, Any]] = []
+        from backend.store.repos.live_reply import LiveReply
+
+        self._live = LiveReply()
         self._last = 0.0
         # The lock guards the blocks and the timer, held only to change or copy them: the
         # thread reading the agent's output takes it for every event. A save writes a copy
@@ -548,12 +576,19 @@ class _TurnCheckpoint:
         with self._save_lock:  # a save under way ends first; a later one sees _closed
             pass
 
+    def _every(self) -> float:
+        """Seconds between two saves: by what the last one took, waiting for the write lock
+        included, and by the size of the row it wrote (``saves._write_run_row`` measures both)."""
+        cost = float(getattr(self.conv, "_save_cost_s", 0.0) or 0.0)
+        row = int(getattr(self.conv, "_save_row_bytes", 0) or 0)
+        return min(_CHECKPOINT_MAX_S, max(_CHECKPOINT_EVERY_S, _CHECKPOINT_COST_TIMES * cost, row / _CHECKPOINT_ROW_BYTES_S))
+
     def _flush_soon(self) -> None:
         """Save on the timer thread, at most once per window, with the blocks as they are
         when it fires (latest wins). The thread reading the agent's output never waits
         on the database or DPAPI."""
         if self._timer is None and not self._closed:
-            wait = max(0.0, _CHECKPOINT_EVERY_S - (time.monotonic() - self._last))
+            wait = max(0.0, self._every() - (time.monotonic() - self._last))
             self._timer = threading.Timer(wait, self._trailing)
             self._timer.daemon = True
             self._timer.start()
@@ -577,7 +612,7 @@ class _TurnCheckpoint:
     def flush(self, *, error: str = "", force: bool = True) -> None:
         with self._lock:
             now = time.monotonic()
-            if self._closed or (not force and now - self._last < _CHECKPOINT_EVERY_S):
+            if self._closed or (not force and now - self._last < self._every()):
                 return
             self._last = now
             if self._timer is not None:
@@ -599,7 +634,12 @@ class _TurnCheckpoint:
                 effective_mode=self.effective_mode,
                 error=error,
                 project_root=self.project_root,
+                live=self.last_save() if error else self._live,  # a failed turn's row is its last
             )
+
+    def last_save(self) -> Any:
+        """The ``live`` of the turn's last save, which writes only what is not stored yet."""
+        return self._live.at_end()
 
     @staticmethod
     def _thinking_duration_ms(ev: dict[str, Any]) -> int:
@@ -646,12 +686,12 @@ class _TurnCheckpoint:
             block = next((b for b in self.blocks if b.get("type") == "tool_call" and b.get("id") == call_id), None)
             if block is None:
                 block = {"type": "tool_call", "id": call_id, "name": str(tool.get("name") or "tool"),
-                         "arguments": tool.get("arguments") if isinstance(tool.get("arguments"), dict) else {}}
+                         "arguments": _owned(tool.get("arguments")) if isinstance(tool.get("arguments"), dict) else {}}
                 self.blocks.append(block)
             block["status"] = status
             block["duration_ms"] = int(tool.get("durationMs") or 0)
             block["result"] = {"ok": status == "success", "data": str(tool.get("result") or ""), "hint": ""}
-            block["helper"] = ev["helper"]
+            block["helper"] = _owned(ev["helper"])
             self._flush_soon()
         elif t in ("text_delta", "text") and text:
             if self.blocks and self.blocks[-1].get("type") == "text":
@@ -672,7 +712,7 @@ class _TurnCheckpoint:
                     "type": "tool_call",
                     "id": str(tool.get("id") or f"{tool.get('name') or 'tool'}:{len(self.blocks)}"),
                     "name": str(tool.get("name") or "tool"),
-                    "arguments": tool.get("arguments") if isinstance(tool.get("arguments"), dict) else {},
+                    "arguments": _owned(tool.get("arguments")) if isinstance(tool.get("arguments"), dict) else {},
                     "status": "pending",
                     "result": {"ok": False, "data": "", "hint": ""},
                 }
@@ -699,9 +739,9 @@ class _TurnCheckpoint:
                         "hint": str(tool.get("hint") or ""),
                     }
                     if isinstance(tool.get("fileEdit"), dict):
-                        b["file_edit"] = tool["fileEdit"]
+                        b["file_edit"] = _owned(tool["fileEdit"])
                     if isinstance(tool.get("fileEdits"), list):
-                        b["file_edits"] = tool["fileEdits"]
+                        b["file_edits"] = _owned(tool["fileEdits"])
                     found = True
                     break
             if not found:
@@ -710,7 +750,7 @@ class _TurnCheckpoint:
                         "type": "tool_call",
                         "id": call_id or name or f"tool:{len(self.blocks)}",
                         "name": name or "tool",
-                        "arguments": tool.get("arguments") if isinstance(tool.get("arguments"), dict) else {},
+                        "arguments": _owned(tool.get("arguments")) if isinstance(tool.get("arguments"), dict) else {},
                         "status": status,
                         "duration_ms": int(tool.get("durationMs") or 0),
                         "result": {
@@ -719,11 +759,11 @@ class _TurnCheckpoint:
                             "hint": str(tool.get("hint") or ""),
                         },
                         **(
-                            {"file_edit": tool["fileEdit"]}
+                            {"file_edit": _owned(tool["fileEdit"])}
                             if isinstance(tool.get("fileEdit"), dict)
                             else {}
                         ),
-                        **({"file_edits": tool["fileEdits"]} if isinstance(tool.get("fileEdits"), list) else {}),
+                        **({"file_edits": _owned(tool["fileEdits"])} if isinstance(tool.get("fileEdits"), list) else {}),
                     }
                 )
             self._flush_soon()
@@ -745,7 +785,9 @@ def _emit_assistant(
     requested_mode: str = "",
     effective_mode: str = "",
     images_since: float = 0.0,
+    live: Any = None,
 ) -> dict[str, Any]:
+    """The turn's last save and its closing events. *live*: ``_TurnCheckpoint.last_save()``."""
     from frontend.ui_web.chats.saves import save_conversation, upsert_in_flight_assistant
 
     mode_metadata = {"requested_mode": requested_mode, "effective_mode": effective_mode}
@@ -799,7 +841,7 @@ def _emit_assistant(
         msg["incomplete"] = True
         if error:
             msg["error"] = error
-    upsert_in_flight_assistant(conv, msg, run_id=run_id)
+    upsert_in_flight_assistant(conv, msg, run_id=run_id, **({} if live is None else {"live": live}))
     if terminal_session_id:
         conv.terminal_session_id = terminal_session_id
     # Written before the app hears "final": in an agent host the app reads the database
@@ -1067,7 +1109,7 @@ def _run_coding_agent_message(
         ckpt.close()
         # Hooks cannot supply their own identity for this core-owned request.
         return _emit_assistant(*args, **{**kwargs, "requested_mode": mode,
-                                       "effective_mode": effective_mode})
+                                       "effective_mode": effective_mode, "live": ckpt.last_save()})
 
     from backend.bridge import set_port_override
     from frontend.settings import UEFN_LISTENER_PORT
@@ -1209,6 +1251,22 @@ def _run_coding_agent_message(
     try:
         file_changes = TurnFileChanges(cwd, run_ctx, build_journal())
         push = file_changes.wrap(push)
+        from backend.agent.coding_agents.proc_exec import own_words
+
+        shown, last = push, ""
+
+        def push(event: dict[str, Any]) -> None:
+            nonlocal last
+            said = own_words(conv.id, event)  # Ducky's words beside a message are for the agent only
+            if said is None and last == "text_delta":
+                # The agent's answer ends here and it goes on: two paragraphs, not one run-on line.
+                said = {"type": "text_delta", "text": "\n\n", "conv_id": conv.id, "run_id": rid}
+            if said is None:
+                return
+            if said.get("type") in ("text_delta", "thinking", "tool", "tool_done", "user_steered"):
+                last = said["type"]
+            shown(said)
+
         steer.bind_run(conv.id, push)
         from frontend.ui_web.live_agent_runs import set_live_writer
 
@@ -1249,6 +1307,10 @@ def _run_coding_agent_message(
             push({"type": "error", "text": err, "conv_id": conv.id, "run_id": rid})
             push({"type": "agent_stopped", "reason": "error", "detail": err, "conv_id": conv.id, "run_id": rid})
             return {"ok": False, "error": err, "run_id": rid}
+        from frontend.ui_web.chats.saves import park_messages
+
+        # The prompt is built: from here on the turn needs only its own reply.
+        park_messages(conv, rid)
         ckpt.seed()
         from backend.agent.coding_agents.readiness import launch_with_ready_tools
 
@@ -1276,6 +1338,8 @@ def _run_coding_agent_message(
         )
         if not isinstance(result, CodingAgentLaunchResult):
             raise ValueError("Coding agent returned an invalid launch result")
+        if result.blocks is not None:
+            result.blocks[:] = [b for b in (own_words(conv.id, block) for block in result.blocks) if b is not None]
         file_changes.enrich_blocks(result.blocks)
         # An adapter that took the messages itself has them in its blocks, where they came in.
         if result.blocks is not None and not _has_user_blocks(result.blocks):
@@ -1380,4 +1444,5 @@ def _run_coding_agent_message(
         requested_mode=mode,
         effective_mode=effective_mode,
         images_since=turn_started,
+        live=ckpt.last_save(),
     )

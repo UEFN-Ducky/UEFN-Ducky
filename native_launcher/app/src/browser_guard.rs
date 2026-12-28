@@ -1,22 +1,26 @@
 //! What a page in the Browser may load and reach: http(s) and about: only and never Ducky's
 //! own UI, no host objects or web messages, no saved passwords or autofill ([`lock_down`]);
-//! camera, screen, downloads and other programs only while the person sees the page
+//! camera, screen and the like only while the person sees the page, and after they said yes
 //! ([`watch`]); the one DevTools channel Ducky's own backend has to a page ([`devtools`]), on
 //! pages agents may use ([`agents_may`]); and the question before something is deleted
-//! ([`confirmed`]).
+//! ([`ask`]).
 //!
 //! A child of `browser_pane.rs`, which holds the panes.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use backend::api::browser_sites;
 use serde_json::{json, Map, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler, CallDevToolsProtocolMethodCompletedHandler, DownloadStartingEventHandler,
-    LaunchingExternalUriSchemeEventHandler, PermissionRequestedEventHandler, ScreenCaptureStartingEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
+    PermissionRequestedEventHandler, ScreenCaptureStartingEventHandler,
 };
 use windows::core::{w, Interface, HSTRING};
 
-use super::{push, push_state, read_pwstr, url_parts, with};
+use super::ask::{Ask, Reply};
+use super::{push_state, read_pwstr, url_parts, with};
 
 pub(super) const SELF_EMBED: &str = "Cannot navigate to the app's own UI (self-embed blocked)";
 const VITE_PORT: u16 = 5173;
@@ -68,9 +72,10 @@ const LOOPBACK_NETWORK: COREWEBVIEW2_PERMISSION_KIND = COREWEBVIEW2_PERMISSION_K
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grant {
     Never,
-    /// WebView2 asks the person, at each visit again.
+    /// Ducky asks the person, at each visit again unless they want it remembered.
     AskEachTime,
-    /// What WebView2 does by itself: ask, or allow what no browser asks for.
+    /// As in every browser: Ducky asks, or WebView2 allows what no browser asks for
+    /// ([`permission_wish`]).
     Usual,
 }
 
@@ -99,47 +104,141 @@ fn permission_name(kind: COREWEBVIEW2_PERMISSION_KIND) -> &'static str {
     }
 }
 
+/// What a permission is for the dialog: the name of its picture, and the words after "wants to".
+/// None: nothing a browser asks about, so WebView2 decides (a page that plays sound by itself).
+fn permission_wish(kind: COREWEBVIEW2_PERMISSION_KIND) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA => ("camera", "use your camera"),
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => ("microphone", "use your microphone"),
+        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => ("location", "know your location"),
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => ("notifications", "show notifications"),
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => ("clipboard", "see what you copied"),
+        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE => ("files", "read and change files you pick"),
+        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => ("downloads", "save several files"),
+        COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS => ("fonts", "see the fonts on this PC"),
+        COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT => ("windows", "place windows on all your screens"),
+        _ => return None,
+    })
+}
+
+/// What the person answered on this page since it loaded, by site and permission: a page that asks
+/// for the camera again gets the same answer, and the next visit asks anew.
+#[derive(Default)]
+struct Visit(Vec<(String, COREWEBVIEW2_PERMISSION_KIND, bool)>);
+
+impl Visit {
+    fn said(&self, site: &str, kind: COREWEBVIEW2_PERMISSION_KIND) -> Option<bool> {
+        self.0.iter().find(|(on, what, _)| on == site && *what == kind).map(|(_, _, yes)| *yes)
+    }
+
+    /// Only a press counts: no answer because the page went on is none for the next one.
+    fn note(&mut self, site: &str, kind: COREWEBVIEW2_PERMISSION_KIND, reply: &Reply) {
+        if reply.shown && reply.fields.is_object() {
+            self.0.push((site.to_string(), kind, reply.yes));
+        }
+    }
+}
+
+fn state_for(yes: bool) -> COREWEBVIEW2_PERMISSION_STATE {
+    if yes {
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+    } else {
+        COREWEBVIEW2_PERMISSION_STATE_DENY
+    }
+}
+
 /// File types that run something when opened.
 const PROGRAMS: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "scr", "pif", "cpl", "dll", "lnk",
     "url", "iso", "img", "vhd", "vhdx", "jar", "reg",
 ];
 
-fn is_program(name: &str) -> bool {
+pub(super) fn is_program(name: &str) -> bool {
     name.trim_end_matches(['.', ' ']).rsplit_once('.').is_some_and(|(_, ext)| PROGRAMS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What tests handed over: nothing is started there.
+    pub(super) static HANDED_OVER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Open a file or a link with the program Windows has for it (`args`: for a program). Every rule
+/// about what may start is the caller's.
+pub(super) fn hand_over(what: &str, args: &str) {
+    #[cfg(test)]
+    HANDED_OVER.with(|h| h.borrow_mut().push(format!("{what} {args}").trim().to_string()));
+    #[cfg(not(test))]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        ShellExecuteW(None, w!("open"), &HSTRING::from(what), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
 /// The page is on screen, in a tab the person looks at.
-fn seen(id: &str, gen: u64) -> bool {
+pub(super) fn seen(id: &str, gen: u64) -> bool {
     with(|p| p.live(id, gen).is_some_and(|x| x.shown()))
 }
 
 /// Note what the page was refused, for the padlock's bubble.
-fn refused(id: &str, gen: u64, what: String) {
+pub(super) fn refused(id: &str, gen: u64, what: String) {
     if with(|p| p.live(id, gen).map(|x| x.refused = what)).is_some() {
         push_state(id);
     }
 }
 
-/// What a page asks the PC for: devices, the screen, saving a file, starting another program.
+/// What a page asks the PC for: devices and the screen. (Files it saves: `browser_downloads.rs`;
+/// other programs: `browser_dialogs.rs`.)
 pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windows::core::Result<()> {
     let mut token = Default::default();
+    let visit = Rc::new(RefCell::new(Visit::default()));
+    let over = Rc::clone(&visit);
+    let loading = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+        over.borrow_mut().0.clear();
+        Ok(())
+    }));
+    webview.add_ContentLoading(&loading, &mut token)?;
     let key = id.to_string();
     let asked = PermissionRequestedEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2PermissionRequestedEventArgs>| {
         let Some(a) = args else { return Ok(()) };
         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
         a.PermissionKind(&mut kind)?;
         let grant = grant(kind, seen(&key, gen));
-        if grant != Grant::Usual {
-            // A remembered answer would skip this rule at the next visit.
-            if let Ok(a3) = a.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
-                let _ = a3.SetSavesInProfile(false);
-            }
+        let wish = permission_wish(kind);
+        if grant == Grant::Usual && wish.is_none() {
+            return Ok(());
         }
-        if grant == Grant::Never {
+        // Kept for the site's next visits only when the person says so: a kept answer never comes
+        // through here again.
+        let keep = {
+            let a3 = a.cast::<ICoreWebView2PermissionRequestedEventArgs3>().ok();
+            move |keep: bool| a3.as_ref().map(|a3| a3.SetSavesInProfile(keep))
+        };
+        keep(false);
+        let (Some((what, words)), true) = (wish, grant != Grant::Never) else {
             a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
             refused(&key, gen, permission_name(kind).into());
+            return Ok(());
+        };
+        let site = super::dialogs::site_of(&read_pwstr(|p| a.Uri(p)));
+        if let Some(yes) = visit.borrow().said(&site, kind) {
+            return a.SetState(state_for(yes));
         }
+        let deferral = a.GetDeferral()?;
+        let question = Ask {
+            kind: "permission",
+            pane: key.clone(),
+            fields: json!({"site": site, "what": what, "wants": words}),
+            plain: format!("{site} wants to {words}. Allow it?"),
+        };
+        let answers = Rc::clone(&visit);
+        super::ask::show(question, move |reply| {
+            answers.borrow_mut().note(&site, kind, &reply);
+            keep(reply.fields["remember"] == json!(true));
+            let _ = a.SetState(state_for(reply.yes));
+            let _ = deferral.Complete();
+        });
         Ok(())
     }));
     webview.add_PermissionRequested(&asked, &mut token)?;
@@ -153,33 +252,6 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windo
             Ok(())
         }));
         w27.add_ScreenCaptureStarting(&capture, &mut token)?;
-    }
-    if let Ok(w4) = webview.cast::<ICoreWebView2_4>() {
-        let key = id.to_string();
-        let download = DownloadStartingEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2DownloadStartingEventArgs>| {
-            let Some(a) = args else { return Ok(()) };
-            let path = read_pwstr(|p| a.ResultFilePath(p));
-            let name = path.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
-            if !seen(&key, gen) {
-                a.SetCancel(true)?;
-                refused(&key, gen, format!("downloading {name}"));
-            } else if let Some(wid) = with(|p| p.live(&key, gen).map(|x| x.wid.clone())) {
-                push(&wid, &json!({"type": "browser_pane_download", "pane_id": key, "name": name, "program": is_program(&name)}));
-            }
-            Ok(())
-        }));
-        w4.add_DownloadStarting(&download, &mut token)?;
-    }
-    if let Ok(w18) = webview.cast::<ICoreWebView2_18>() {
-        let key = id.to_string();
-        let launch = LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2LaunchingExternalUriSchemeEventArgs>| {
-            if let Some(a) = args.filter(|_| !seen(&key, gen)) {
-                a.SetCancel(true)?;
-                refused(&key, gen, "opening another program".into());
-            }
-            Ok(())
-        }));
-        w18.add_LaunchingExternalUriScheme(&launch, &mut token)?;
     }
     Ok(())
 }
@@ -206,18 +278,11 @@ pub(super) fn agents_may(url: &str) -> bool {
     with(|p| p.sites.all_until > now || p.sites.hosts.iter().any(|site| within(&host, site)))
 }
 
-/// Ducky asks the person itself, in a box of its own: No unless they press Yes. Every caller
+/// Ducky asks the person itself, in a dialog of its own: no unless they press yes. Every caller
 /// passes here (the settings, an agent, any plugin's script in the window), and no script can
-/// press a button in it.
-pub(super) fn confirmed(question: &str) -> bool {
-    #[cfg(test)]
-    return super::live::person_says(question);
-    #[cfg(not(test))]
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
-        let owner = super::super::window_of("main").map(|(hwnd, _)| hwnd);
-        unsafe { MessageBoxW(owner, &HSTRING::from(question), w!("UEFN Ducky"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES }
-    }
+/// press a button in it. The answer comes later: check again then what it was about.
+pub(super) fn ask(question: Ask, then: impl FnOnce(bool) + 'static) {
+    super::ask::show(question, move |reply| then(reply.yes));
 }
 
 /// The DevTools methods the Browser and Playtester plugins use, and no other: DevTools hands
@@ -313,6 +378,34 @@ mod tests {
         ] {
             assert_eq!((grant(kind, true), grant(kind, false)), (on_screen, Never), "{}", kind.0);
         }
+    }
+
+    #[test]
+    fn what_a_browser_asks_about_is_asked_in_words() {
+        for kind in [COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION] {
+            assert_eq!(grant(kind, true), Grant::AskEachTime);
+            assert!(permission_wish(kind).is_some(), "{}", kind.0);
+        }
+        assert_eq!(permission_wish(COREWEBVIEW2_PERMISSION_KIND_CAMERA), Some(("camera", "use your camera")));
+        for kind in [COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION, LOCAL_NETWORK] {
+            assert_eq!(permission_wish(kind), None, "{}", kind.0);
+        }
+    }
+
+    #[test]
+    fn an_answer_holds_for_its_site_until_the_page_is_left() {
+        let press = |yes: bool| Reply { yes, fields: json!({"id": 1}), shown: true };
+        let (camera, microphone) = (COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE);
+        let mut visit = Visit::default();
+        assert_eq!(visit.said("meet.google.com", camera), None);
+        visit.note("meet.google.com", camera, &press(true));
+        visit.note("meet.google.com", microphone, &press(false));
+        assert_eq!(visit.said("meet.google.com", camera), Some(true), "isn't asked again");
+        assert_eq!(visit.said("meet.google.com", microphone), Some(false));
+        assert_eq!(visit.said("ads.example", camera), None, "a frame of another site");
+        // The page went on before the person pressed anything.
+        visit.note("news.example", camera, &Reply { yes: false, fields: Value::Null, shown: true });
+        assert_eq!(visit.said("news.example", camera), None);
     }
 
     #[test]

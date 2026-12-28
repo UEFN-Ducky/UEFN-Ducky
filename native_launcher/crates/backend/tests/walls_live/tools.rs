@@ -5,7 +5,7 @@
 //!
 //! | step | filter | runs |
 //! |---|---|---|
-//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled bash is PowerShell and `c16_` closed loopback (Windows) |
+//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled bash is PowerShell , `c16_` closed loopback and `c17_` plain npm (Windows) |
 //! | S9.13 | `tools::review_` | E21, E22 and the six review checks |
 //! | OS17 | `tools::os_` | a sandbox set to run as Ubuntu (needs Ducky's Linux VM) |
 //!
@@ -30,8 +30,9 @@
 //!
 //! Outcomes: a child printing `WALLS_LIVE_SKIP: <why>` (optional software or a platform
 //! capability missing) is an explicit skip, shown in the output. Inside Windows' native walls
-//! a bash command is refused (PowerShell only, no POSIX shell is shipped there), so a case
-//! written in bash skips there with that refusal ([`Sbx::run`]).
+//! commands run in PowerShell only, as an agent's do: a line that reads the same in both goes
+//! through [`Sbx::run_both`], any other has a Windows line beside it. A case still written in
+//! bash alone (C5, C10) skips there with the product's refusal ([`Sbx::run`]).
 //! A timeout, a child that
 //! ran no case or more than one, or a failed assertion is a failure.
 #![allow(clippy::disallowed_methods)] // a test: blocking file and process calls are the point
@@ -207,6 +208,8 @@ cases! {
     c15_walled_bash_is_powershell_on_windows [WINDOWS] one(5) => c15_walled_bash;
     /// S3.13b: with loopback closed, `cargo fetch` and `curl` pass or name "Allow local servers".
     c16_closed_loopback_names_the_fix [WINDOWS] one(20) => c16_loopback;
+    /// C17: plain `npm`, as the refusal outside the sandbox tells agents to run it.
+    c17_npm_without_a_shell_name [WINDOWS] one(10) => c17_npm;
 
     /// E21: the shared Rust build folder is writable only from a sandbox with a worktree (S3.11).
     review_shared_build_folder [ANY_HOST] one(10) => e21_shared_build_folder;
@@ -258,10 +261,10 @@ fn esbuild_version(windows: bool) -> &'static str {
 
 fn c01_npm(s: &Sbx) -> Case {
     s.need(&["node", "npm"])?;
-    let out = s.run_ok("mkdir -p c1 && cd c1 && npm init -y && npm i left-pad esbuild && node -e \"require('left-pad'); console.log('left-pad-ok')\"", 900);
+    let out = s.both_ok("mkdir -p c1 && cd c1 && npm init -y && npm i left-pad esbuild && node -e \"require('left-pad'); console.log('left-pad-ok')\"", 900);
     assert!(out.contains("left-pad-ok"), "{out}");
     // esbuild's install fetched a native binary: it must also run inside the walls.
-    let version = s.run_ok(esbuild_version(cfg!(windows)), 120);
+    let version = s.both_ok(esbuild_version(cfg!(windows)), 120);
     assert!(version.trim().chars().next().is_some_and(|c| c.is_ascii_digit()), "esbuild --version: {version}");
     assert!(s.work.join("c1/node_modules/left-pad").is_dir());
     // npm's cache went into the sandbox, not the home the backend runs with.
@@ -273,7 +276,8 @@ fn c01_npm(s: &Sbx) -> Case {
 
 fn c02_vite(s: &Sbx) -> Case {
     s.need(&["node", "npm"])?;
-    s.run_ok("mkdir -p c2 && cd c2 && npm init -y && npm i vite && printf '<!doctype html><title>walls-live-vite</title>' > index.html", 900);
+    s.both_ok("mkdir -p c2 && cd c2 && npm init -y && npm i vite", 900);
+    s.write("c2/index.html", "<!doctype html><title>walls-live-vite</title>");
     // `npx vite` is node running vite's own bin; started as a sandbox program so it stays up.
     let serve = || {
         let port = backend::sandbox::paths::free_port();
@@ -289,7 +293,8 @@ fn c02_vite(s: &Sbx) -> Case {
         // Allow, for this one sandbox, opens it; the server then starts again with it open.
         let refused = s.call("http", json!({"port": port, "method": "GET", "path": "/", "timeout_s": 10}));
         assert_ne!(refused["ok"], true, "a walled server answered before local servers were allowed: {refused}");
-        assert_eq!(refused["error"], backend::sandbox::relay::NO_NATIVE_RELAY, "the refusal does not name the fix: {refused}");
+        let said = refused["error"].as_str().unwrap_or_default();
+        assert!(said.starts_with(backend::sandbox::relay::NO_NATIVE_RELAY), "the refusal does not name the fix: {refused}");
         assert!(backend::sandbox::relay::NO_NATIVE_RELAY.contains("Allow local servers"));
         s.call("stop", json!({"pid": launched["pid"]}));
         s.person_allows_local_servers();
@@ -316,7 +321,7 @@ fn c03_python(s: &Sbx) -> Case {
     let py = python();
     s.need(&[py])?;
     let bin = venv_bin("c3/.venv");
-    let first = s.run(&format!("{py} -m venv c3/.venv && {bin} -m pip install requests"), 900);
+    let first = s.run_both(&format!("{py} -m venv c3/.venv && {bin} -m pip install requests"), 900);
     if !ran_ok(&first) {
         // pip 24.2 and newer checks certificates through the Mac's trust service: the answer
         // names the fix, and the fix it names works.
@@ -324,7 +329,7 @@ fn c03_python(s: &Sbx) -> Case {
         eprintln!("c03 (macOS): pip asked the trust service (closed inside the walls); the answer names the fix, installing with --use-deprecated=legacy-certs");
         s.run_ok(&format!("{bin} -m pip install --use-deprecated=legacy-certs requests"), 900);
     }
-    let out = s.run_ok(&format!("{bin} -c \"import requests; print('requests-ok', requests.__version__)\""), 120);
+    let out = s.both_ok(&format!("{bin} -c \"import requests; print('requests-ok', requests.__version__)\""), 120);
     assert!(out.contains("requests-ok"), "{out}");
     // uv: Ducky's own copy on Windows (set up with python), the PC's elsewhere.
     if !cfg!(windows) && which("uv").is_none() {
@@ -333,14 +338,14 @@ fn c03_python(s: &Sbx) -> Case {
     let uv_bin = venv_bin("c3/.uv");
     // `--python` gets the venv's folder: uv on Windows takes no `Scripts/python` without
     // `.exe` (the same refusal with no walls at all), and the folder means the same on every OS.
-    let out = s.run_ok(&format!("uv venv c3/.uv && uv pip install --python c3/.uv requests && {uv_bin} -c \"import requests; print('uv-ok')\""), 900);
+    let out = s.both_ok(&format!("uv venv c3/.uv && uv pip install --python c3/.uv requests && {uv_bin} -c \"import requests; print('uv-ok')\""), 900);
     assert!(out.contains("uv-ok"), "{out}");
     Ok(())
 }
 
 fn c04_cargo(s: &Sbx) -> Case {
     s.need(&["cargo"])?;
-    let out = s.run_ok("cargo new hi --vcs none && cd hi && cargo run", 900);
+    let out = s.both_ok("cargo new hi --vcs none && cd hi && cargo run", 900);
     assert!(out.contains("Hello, world!"), "{out}");
     // S3.11: a sandbox without a worktree builds in its own folder, never the shared one.
     let own = backend::sandbox::paths::build_folder(&s.dir);
@@ -392,10 +397,12 @@ fn c05_ducky_worktree(s: &Sbx) -> Case {
 
 fn c06_git(s: &Sbx) -> Case {
     s.need(&["git"])?;
-    let log = s.run_ok(&format!("mkdir c6 && cd c6 && git init -q && echo hi > a.txt && git add a.txt && git {ID} commit -qm walls-live-first && git log --oneline"), 120);
+    let log = s.both_ok(&format!("mkdir c6 && cd c6 && git init -q && echo hi > a.txt && git add a.txt && git {ID} commit -qm walls-live-first && git log --oneline"), 120);
     assert!(log.contains("walls-live-first"), "{log}");
-    let head = s.run_ok("git clone -q --depth 1 https://github.com/octocat/Hello-World.git c6-clone && git -C c6-clone log -1 --format=%H", 300);
+    let head = s.both_ok("git clone -q --depth 1 https://github.com/octocat/Hello-World.git c6-clone && git -C c6-clone log -1 --format=%H", 300);
     assert!(head.lines().any(|l| l.trim().len() == 40 && l.trim().chars().all(|c| c.is_ascii_hexdigit())), "no commit id: {head}");
+    // `pull` starts gits of its own, and each must end well for it to go on.
+    s.both_ok("git -C c6-clone pull --rebase", 300);
     Ok(())
 }
 
@@ -413,7 +420,7 @@ fn c07_worktree_flow(s: &Sbx) -> Case {
 
     // 1. Commit inside the walls, in the worktree.
     let wt = s.worktree(&repo, "c7");
-    s.run_ok(&format!("cd {} && echo mine > mine.txt && git add mine.txt && git {ID} commit -qm mine", sh(&wt.path)), 120);
+    s.both_ok(&format!("cd {} && echo mine > mine.txt && git add mine.txt && git {ID} commit -qm mine", sh(&wt.path)), 120);
 
     // Someone else pushes meanwhile, so the rebase has work to do.
     host_git(&base, &["clone", "-q", &origin.to_string_lossy(), "theirs"]);
@@ -423,13 +430,13 @@ fn c07_worktree_flow(s: &Sbx) -> Case {
     host_git(&theirs, &["push", "-q", "origin", "HEAD:main"]);
 
     // Refused: the walls keep `origin` (outside the sandbox) out of reach.
-    let push = s.run(&format!("cd {} && git push origin HEAD:refs/heads/main", sh(&wt.path)), 120);
+    let push = s.run_both(&format!("cd {} && git push origin HEAD:refs/heads/main", sh(&wt.path)), 120);
     assert!(!ran_ok(&push), "a walled push reached origin: {push}");
     assert_eq!(host_git(&origin, &["log", "--format=%s", "main"]).trim(), "theirs\nbase", "origin changed");
 
     // 2. Fetch in the repo, 3. rebase in the worktree, 4. push the commit from the repo.
     host_git(&repo, &["fetch", "-q", "origin"]);
-    s.run_ok(&format!("cd {} && git {ID} rebase origin/main", sh(&wt.path)), 120);
+    s.both_ok(&format!("cd {} && git {ID} rebase origin/main", sh(&wt.path)), 120);
     let sha = host_git(&wt.path, &["rev-parse", "HEAD"]);
     host_git(&repo, &["push", "-q", "origin", &format!("{}:refs/heads/main", sha.trim())]);
     assert_eq!(host_git(&origin, &["log", "--format=%s", "main"]).trim(), "mine\ntheirs\nbase");
@@ -437,13 +444,17 @@ fn c07_worktree_flow(s: &Sbx) -> Case {
 }
 
 /// One https request; its last output is the status. The body goes to a file in `work`, not
-/// `-o /dev/null`: walled bash on Windows is busybox `sh` (S3.3b), which hands Windows'
-/// `curl.exe` that path as it is, and curl then fails writing it (exit 23) after a 200.
-const CURL_HTTPS: &str = "curl -fsS -o walls-live-curl.out -w '%{http_code}' https://example.com";
+/// `-o /dev/null`, which Windows doesn't have. There it is `curl.exe`: in Windows PowerShell
+/// plain `curl` is another name for `Invoke-WebRequest`.
+const CURL_HTTPS: &str = if cfg!(windows) {
+    "curl.exe -fsS -o walls-live-curl.out -w '%{http_code}' https://example.com"
+} else {
+    "curl -fsS -o walls-live-curl.out -w '%{http_code}' https://example.com"
+};
 
 fn c08_https(s: &Sbx) -> Case {
     s.need(&["curl"])?;
-    let curl = s.run(CURL_HTTPS, 120);
+    let curl = s.run_both(CURL_HTTPS, 120);
     if !ran_ok(&curl) && names_trust_fix(&curl) {
         // Apple's curl falls back to the keychain's trust service, closed inside the walls (E14).
         return Err(Skip("curl over https checks certificates through the Mac's trust service, which is closed inside the walls; the answer names the fix".into()));
@@ -470,7 +481,9 @@ fn c08_https(s: &Sbx) -> Case {
 }
 
 fn c09_background(s: &Sbx) -> Case {
-    let started = s.call("run", json!({"command": "for i in 1 2 3 4 5; do echo tick$i; sleep 1; done; echo walls-live-end", "background": true}));
+    let powershell = s.powershell_only();
+    let ticks = if powershell { "1..5 | ForEach-Object { \"tick$_\"; Start-Sleep 1 }; 'walls-live-end'" } else { "for i in 1 2 3 4 5; do echo tick$i; sleep 1; done; echo walls-live-end" };
+    let started = s.call("run", json!({"command": ticks, "background": true}));
     let session = started["session_id"].as_str().unwrap_or_else(|| panic!("no session: {started}")).to_string();
     let mut streamed = false;
     let done = s.poll(Duration::from_secs(60), || {
@@ -484,14 +497,20 @@ fn c09_background(s: &Sbx) -> Case {
 
     // A timed-out run's leftovers stop: the heartbeat it started must go quiet.
     let begun = Instant::now();
-    // POSIX only: walled bash on Windows is busybox sh (S3.3b).
-    let cut = s.run("i=0; (while true; do i=$((i+1)); echo $i > c9-beat; sleep 1; done) & sleep 300", 5);
-    assert!(!ran_ok(&cut), "a 300 s command passed a 5 s timeout: {cut}");
+    let cut = if powershell {
+        // 45 s: a second PowerShell takes long to start on a busy machine; the output says when it had.
+        // On ARM64 a walled PowerShell loads its core commands by name only, as Ducky's own shell does.
+        s.run_plain("Start-Process -NoNewWindow powershell '-NoProfile -Command \"Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management; $i=0; while (1) { $i++; Set-Content c9-beat $i; Start-Sleep 1 }\"'; while (!(Test-Path c9-beat)) { Start-Sleep 1 }; 'heartbeat began'; Start-Sleep 300", 45)
+    } else {
+        s.run("i=0; (while true; do i=$((i+1)); echo $i > c9-beat; sleep 1; done) & sleep 300", 5)
+    };
+    assert!(!ran_ok(&cut), "a 300 s command passed its timeout: {cut}");
     assert!(begun.elapsed() < Duration::from_secs(120), "the timeout did not stop the run ({:?})", begun.elapsed());
     std::thread::sleep(Duration::from_secs(3));
     let first = fs::read_to_string(s.work.join("c9-beat")).unwrap_or_default();
     std::thread::sleep(Duration::from_secs(4));
     let later = fs::read_to_string(s.work.join("c9-beat")).unwrap_or_default();
+    assert!(!first.trim().is_empty(), "the heartbeat never started, so nothing was left to stop: {cut}");
     assert_eq!(first, later, "a process the timed-out run left kept running");
     Ok(())
 }
@@ -602,7 +621,7 @@ fn c12_mcp(s: &Sbx) -> Case {
     let py = python();
     s.need(&[py])?;
     // Installed in work: its own venv, so the server's interpreter lives there too.
-    s.run_ok(&format!("{py} -m venv c12/.venv"), 300);
+    s.both_ok(&format!("{py} -m venv c12/.venv"), 300);
     fs::write(s.work.join("c12/server.py"), MCP_SERVER).unwrap();
     let interpreter = s.work.join(if cfg!(windows) { "c12/.venv/Scripts/python.exe" } else { "c12/.venv/bin/python" });
     // `cwd` in full: `mcp` takes a relative `command` from `work`, but not a relative `cwd`.
@@ -616,21 +635,21 @@ fn c13_odd_path(s: &Sbx) -> Case {
     s.need(&["git"])?;
     let path = s.dir.to_string_lossy().into_owned();
     assert!(path.contains(' ') && path.contains('ü'), "the sandbox is not under the odd folder: {path}");
-    let out = s.run_ok(&format!("echo walls-live-c13 > f.txt && cat f.txt && git init -q c13 && cd c13 && echo x > x && git add x && git {ID} commit -qm odd && git log --oneline"), 120);
+    let out = s.both_ok(&format!("echo walls-live-c13 > f.txt && cat f.txt && git init -q c13 && cd c13 && echo x > x && git add x && git {ID} commit -qm odd && git log --oneline"), 120);
     assert!(out.contains("walls-live-c13") && out.contains("odd"), "{out}");
     Ok(())
 }
 
 fn c13_long_path(s: &Sbx) -> Case {
     // Measured where the tools see it: inside the walls (on Windows, the sandbox's drive letter).
-    let here = s.run_ok("pwd", 60);
+    let here = s.both_ok("pwd", 60);
     let room = here.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().chars().count().max(1);
     let mut rel = String::from("c13");
     while room + rel.len() < 300 {
         rel.push_str("/walls-live-long-segment-0123456789");
     }
     let deep = format!("{rel}/deep.txt");
-    let made = s.run(&format!("mkdir -p {rel} && echo walls-live-deep > {deep} && cat {deep}"), 120);
+    let made = s.run_both(&format!("mkdir -p {rel} && echo walls-live-deep > {deep} && cat {deep}"), 120);
     assert!(ran_ok(&made) && text(&made).contains("walls-live-deep"), "{made}");
     let file = s.work.join(&rel).join("deep.txt");
     assert!(room + rel.len() >= 300 && file.is_file(), "{}", file.display());
@@ -681,25 +700,46 @@ fn c14_trace(s: &Sbx) -> Case {
 }
 
 fn c15_walled_bash(s: &Sbx) -> Case {
-    // Asked for in bash (the default): refused with the product's words, nothing run.
-    let bash = s.call("run", json!({"command": "ls", "timeout_s": 120}));
+    // Asked for in bash by name: refused with the product's words, nothing run.
+    let bash = s.call("run", json!({"command": "ls", "shell": "bash", "timeout_s": 120}));
     let said = bash["error"].as_str().unwrap_or_default();
     assert!(!ran_ok(&bash) && said.starts_with(backend::sandbox::NO_WALLED_SH) && said.contains("shell=\"powershell\""), "walled bash was not refused for PowerShell: {bash}");
-    // The same command in PowerShell runs.
-    let ps = s.call("run", json!({"command": "Get-ChildItem | Out-Null; 'walls-live-c15'", "shell": "powershell", "timeout_s": 120}));
-    assert!(ran_ok(&ps) && text(&ps).contains("walls-live-c15") && ps["shell"] == "powershell", "{ps}");
+    // The same command in PowerShell runs, asked for by name or not.
+    for shell in ["powershell", ""] {
+        let ps = s.call("run", json!({"command": "Get-ChildItem | Out-Null; 'walls-live-c15'", "shell": shell, "timeout_s": 120}));
+        assert!(ran_ok(&ps) && text(&ps).contains("walls-live-c15") && ps["shell"] == "powershell", "{shell:?}: {ps}");
+    }
+    // A line that fails says why.
+    let failed = s.run_plain("nosuchprogram; 'never'", 120);
+    assert!(!ran_ok(&failed) && text(&failed).contains("'nosuchprogram' is not recognized"), "{failed}");
     // No POSIX shell was set up for it.
     let old = backend::sandbox::paths::tools_root().join("sh");
     assert!(!old.exists(), "a shell folder appeared in the tools folder: {}", old.display());
     Ok(())
 }
 
+fn c17_npm(s: &Sbx) -> Case {
+    s.need(&["node", "npm"])?;
+    // Alone it may start without a shell; in a longer line PowerShell itself looks `npm` up.
+    for line in ["npm --version", "$v = npm --version; \"$v\""] {
+        let out = s.run_plain(line, 120);
+        assert!(ran_ok(&out) && text(&out).trim().starts_with(|c: char| c.is_ascii_digit()), "{line}: {out}");
+    }
+    let got = s.run_plain("npm install is-number", 300);
+    assert!(ran_ok(&got) && s.work.join("node_modules/is-number/package.json").is_file(), "{got}");
+    Ok(())
+}
+
 fn c16_loopback(s: &Sbx) -> Case {
     s.need(&["cargo"])?;
-    s.run_ok("cargo new c16 --vcs none && echo 'itoa = \"1\"' >> c16/Cargo.toml", 300);
-    let fetch = s.run("cd c16 && cargo fetch", 600);
+    s.both_ok("cargo new c16 --vcs none", 300);
+    // Written from here: PowerShell's `>>` would add UTF-16 to cargo's UTF-8 file.
+    let manifest = s.work.join("c16/Cargo.toml");
+    let text_before = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{text_before}itoa = \"1\"\n")).unwrap();
+    let fetch = s.run_both("cd c16 && cargo fetch", 600);
     loopback_outcome(&fetch, true).unwrap_or_else(|why| panic!("cargo fetch: {why}"));
-    let curl = s.run(CURL_HTTPS, 120);
+    let curl = s.run_both(CURL_HTTPS, 120);
     if loopback_outcome(&curl, true).unwrap_or_else(|why| panic!("curl: {why}")) {
         assert!(text(&curl).contains("200"), "curl: {curl}");
     }
@@ -726,7 +766,7 @@ fn e21_shared_build_folder(s: &Sbx) -> Case {
     fs::create_dir_all(&shared).unwrap(); // there, so only the walls can refuse it
     let probe = shared.join("walls-live-e21");
     let write = format!("echo e21 > {}", sh(&probe));
-    let refused = s.run(&write, 60);
+    let refused = s.run_both(&write, 60);
     assert!(!ran_ok(&refused) && !probe.exists(), "a sandbox without a worktree wrote into the shared build folder: {refused}");
 
     let repo = s.outside().join("e21");
@@ -737,7 +777,7 @@ fn e21_shared_build_folder(s: &Sbx) -> Case {
     host_git(&repo, &["commit", "-qm", "e21"]);
     let wt = s.worktree(&repo, "e21");
     assert_eq!(norm(&wt.build_folder), norm(&shared), "a worktree sandbox does not share the build folder");
-    s.run_ok(&write, 60);
+    s.both_ok(&write, 60);
     assert!(probe.is_file(), "the write with a worktree did not land");
     Ok(())
 }
@@ -894,16 +934,17 @@ fn review_long_build(s: &Sbx) -> Case {
     Ok(())
 }
 
-// ── OS17: a sandbox that runs as a Linux box: not in this version ───────────
-// Choosing a Linux OS is refused with the product's one sentence (`vm::NO_BOX_OS`); a sandbox
-// an earlier build set to one answers `vm::SAVED_BOX_OS` and runs nothing, in a box or on the
-// PC, until it is switched back. The box code stays in the product, gated.
+// ── OS17: a sandbox that runs as a Linux box ────────────────────────────────
+// A chosen Linux OS runs in a container of Ducky's VM: the same `work`, nothing else of the
+// PC, and the PC's own walls again once it is switched back.
 
 /// A command whose last line says where it ran: `in=box` inside a container (Podman's
 /// `/run/.containerenv`), else `in=pc`.
 const WHERE: &str = "if [ -e /run/.containerenv ]; then echo in=box; else echo in=pc; fi";
+/// The same in PowerShell, for a run inside Windows' native walls.
+const WHERE_PS: &str = "if (Test-Path /run/.containerenv) { 'in=box' } else { 'in=pc' }";
 
-/// A chat's OS choice; dropping it clears the choice.
+/// A chat's OS choice; dropping it clears the choice (the sandbox's `clear` removes the box).
 struct OsChoice(String);
 
 impl Drop for OsChoice {
@@ -913,35 +954,29 @@ impl Drop for OsChoice {
 }
 
 impl Sbx {
-    /// Choosing `id` is refused with the product's sentence, and nothing is saved.
-    fn os_is_refused(&self, id: &str) {
-        use backend::sandbox::{vm, walls::level};
-        assert_eq!(level::choose_os(&self.conv, id), Err(vm::NO_BOX_OS.to_string()), "choosing {id} must answer the not-in-this-version sentence");
-        assert_eq!(level::chosen_os(&self.conv), "", "a refused choice was saved");
-        assert_eq!(level::level_for(&self.conv), level::level().clone(), "a refused choice changed the sandbox's level");
+    /// Sets this chat's sandbox to run as `id`. Skips, with the product's own fix, when the
+    /// box can't run here (no Linux VM): the same outcome as every case that needs the VM.
+    fn choose_os(&self, id: &str) -> Result<OsChoice, Skip> {
+        use backend::sandbox::walls::level::{self, Level};
+        level::choose_os(&self.conv, id).unwrap_or_else(|why| panic!("choose_os({id}): {why}"));
+        let choice = OsChoice(self.conv.clone());
+        assert_eq!(level::chosen_os(&self.conv), id, "the choice was not saved");
+        match level::level_for(&self.conv) {
+            Level::Vm => Ok(choice),
+            Level::Missing(why) => Err(needs_vm(format!("needs Ducky's Linux VM: {why}"))),
+            other => panic!("chose {id}, but the sandbox's level is {other:?}, not the VM box"),
+        }
     }
 
-    /// Ubuntu saved for this chat the way an earlier build saved it (this version saves none).
-    fn ubuntu_saved_earlier(&self) -> OsChoice {
-        use backend::sandbox::walls::level;
-        let file = backend::sandbox::paths::os_choices_path();
-        let mut all: Map<String, Value> = fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-        all.insert(self.conv.clone(), json!("ubuntu"));
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, Value::Object(all).to_string()).unwrap();
-        assert_eq!(level::chosen_os(&self.conv), "ubuntu", "the earlier choice was not written");
-        OsChoice(self.conv.clone())
-    }
-
-    /// A run in a sandbox with a Linux OS saved earlier: the product's sentence, and nothing
-    /// ran anywhere (no marker from the box, none from the PC). The answer.
-    fn run_is_refused(&self, command: &str) -> Value {
-        let out = self.run(command, 120);
-        assert!(!ran_ok(&out), "a sandbox set to Linux ran a command: {out}");
-        let said = out.to_string();
-        assert!(said.contains("is not in this version of Ducky") && said.contains("os=\\\"pc\\\""), "not the product's sentence with the way back: {out}");
-        assert_eq!(where_it_ran(&text(&out)), "", "the command ran: {out}");
-        out
+    /// A run that may be the box's first start (image build): a missing engine skips.
+    fn run_in_box(&self, command: &str) -> Result<String, Skip> {
+        let out = self.run(command, 1500);
+        let why = out["error"].as_str().unwrap_or_default();
+        if engine_missing(why) {
+            return Err(needs_vm(no_engine("needs Ducky's Linux VM", why).0));
+        }
+        assert!(ran_ok(&out), "in the box `{command}` failed: {out}");
+        Ok(text(&out))
     }
 }
 
@@ -950,49 +985,62 @@ fn where_it_ran(output: &str) -> &str {
 }
 
 fn os_ubuntu(s: &Sbx) -> Case {
-    s.os_is_refused("ubuntu");
-    // The agents' tool says the same sentence, before any card.
-    let out = s.tool_answer("sandbox_os", json!({"os": "ubuntu"}));
-    assert!(out["ok"] == false && out["error"] == backend::sandbox::vm::NO_BOX_OS, "sandbox_os did not refuse with the sentence: {out}");
-    // The next command runs on this PC, as before.
-    let ran = s.run_ok(WHERE, 120);
-    assert_eq!(where_it_ran(&ran), "in=pc", "{ran}");
+    let _choice = s.choose_os("ubuntu")?;
+    // The agents' tool reads the same choice, and offers it.
+    let said = s.tool_answer("sandbox_os", json!({}));
+    assert!(said["ok"] == true && said["os"] == "ubuntu", "{said}");
+    assert!(said["choices"].as_array().is_some_and(|all| all.iter().any(|os| os["id"] == "ubuntu")), "{said}");
+    let out = s.run_in_box(&format!("cat /etc/os-release && {WHERE}"))?;
+    assert!(out.contains("ID=ubuntu") && out.contains("VERSION_ID=\"24.04\""), "not Ubuntu 24.04: {out}");
+    assert_eq!(where_it_ran(&out), "in=box", "{out}");
     Ok(())
 }
 
 fn os_keeps_work(s: &Sbx) -> Case {
     let token = format!("walls-live-os-keep-{}", std::process::id());
     s.write("os-keep/before.txt", &token);
-    s.os_is_refused("ubuntu");
+    let _choice = s.choose_os("ubuntu")?;
     // `echo`: the file has no line end, and the marker is read from a line of its own.
-    let out = s.run_ok(&format!("cat os-keep/before.txt && echo && {WHERE}"), 120);
-    assert!(out.contains(&token), "the work file written before the refused choice is gone: {out}");
-    assert_eq!(where_it_ran(&out), "in=pc", "{out}");
+    let out = s.run_in_box(&format!("cat os-keep/before.txt && echo && {WHERE}"))?;
+    assert!(out.contains(&token), "the work file written before the switch is gone: {out}");
+    assert_eq!(where_it_ran(&out), "in=box", "{out}");
     Ok(())
 }
 
 fn os_still_walled(s: &Sbx) -> Case {
-    // A secret in the home the backend runs with (the person's home, for this child): a
-    // sandbox set to Linux earlier must not read it, in a box or by falling back to the PC.
+    // A secret in the home the backend runs with (the person's home, for this child), and a
+    // marker in the sandbox's own root, outside the folders mounted into the box.
     let home_secret = s.root.join("home").join(format!("walls-live-os-home-{}.txt", std::process::id()));
     let token = format!("walls-live-os-secret-{}", std::process::id());
     fs::write(&home_secret, &token).unwrap();
-    let _choice = s.ubuntu_saved_earlier();
-    let out = s.run_is_refused(&format!("cat {} 2>/dev/null; {WHERE}", sh(&home_secret)));
-    assert!(!out.to_string().contains(&token), "the refused run read a file in the PC's home: {out}");
+    let root_marker = s.dir.join(format!("walls-live-os-root-{}.txt", std::process::id()));
+    fs::write(&root_marker, "root").unwrap();
+    let _choice = s.choose_os("ubuntu")?;
+    let names = [home_secret.file_name().unwrap().to_string_lossy().into_owned(), root_marker.file_name().unwrap().to_string_lossy().into_owned()];
+    let out = s.run_in_box(&format!("find / -name {} -o -name {} 2>/dev/null; cat {} 2>/dev/null; {WHERE}", names[0], names[1], sh(&home_secret)))?;
+    assert_eq!(where_it_ran(&out), "in=box", "{out}");
+    assert!(!out.contains(&token), "the box read a file in the PC's home: {out}");
+    for name in &names {
+        assert!(!out.lines().any(|l| l.trim().ends_with(name.as_str())), "the box sees {name}: {out}");
+    }
     Ok(())
 }
 
 fn os_back_to_pc(s: &Sbx) -> Case {
     use backend::sandbox::walls::level;
-    let choice = s.ubuntu_saved_earlier();
-    s.run_is_refused(WHERE);
-    drop(choice); // back to this PC: always allowed
+    let choice = s.choose_os("ubuntu")?;
+    let boxed = s.run_in_box(WHERE)?;
+    assert_eq!(where_it_ran(&boxed), "in=box", "{boxed}");
+    drop(choice); // clears the choice
     assert_eq!(level::chosen_os(&s.conv), "", "the choice is still saved");
     assert_eq!(level::level_for(&s.conv), level::level().clone(), "the sandbox's level is not the PC's again");
-    let check = if cfg!(windows) { "echo os=$OS" } else { "echo os=$(uname -s)" };
-    let out = s.run_ok(&format!("{check}; {WHERE}"), 300);
-    assert_eq!(where_it_ran(&out), "in=pc", "not on the PC: {out}");
+    let out = if s.powershell_only() {
+        s.both_ok(&format!("echo os=$env:OS; {WHERE_PS}"), 300)
+    } else {
+        let check = if cfg!(windows) { "echo os=$OS" } else { "echo os=$(uname -s)" };
+        s.run_ok(&format!("{check}; {WHERE}"), 300)
+    };
+    assert_eq!(where_it_ran(&out), "in=pc", "still in the box: {out}");
     let expected = if cfg!(windows) { "os=Windows_NT" } else if cfg!(target_os = "macos") { "os=Darwin" } else { "os=Linux" };
     assert!(out.contains(expected), "not the PC's own OS ({expected}): {out}");
     Ok(())
@@ -1002,7 +1050,8 @@ fn os_no_choice(s: &Sbx) -> Case {
     use backend::sandbox::walls::level;
     assert_eq!(level::chosen_os(&s.conv), "", "a fresh chat has a choice");
     assert_eq!(level::level_for(&s.conv), level::level().clone(), "a chat that never chose is not on the PC's level");
-    let out = s.run_ok(&format!("echo walls-live-as-before; {WHERE}"), 120);
+    let look = if s.powershell_only() { WHERE_PS } else { WHERE };
+    let out = s.both_ok(&format!("echo walls-live-as-before; {look}"), 120);
     assert!(out.contains("walls-live-as-before"), "{out}");
     // Native walls run on the PC; only a PC whose walls are the VM runs every chat in a box.
     let expected = if level::level().clone() == level::Level::Vm { "in=box" } else { "in=pc" };
@@ -1092,10 +1141,38 @@ impl Sbx {
     /// ("try again in a minute"), it is asked again, as that answer says, for up to
     /// [`BOX_SET_UP`]: on the Mac's 1-CPU VM the first box takes minutes. Any other answer,
     /// a refusal included, goes back to the case as it came.
+    /// Written in bash, so bash is asked for by name: without one Windows' walls run PowerShell.
     fn run(&self, command: &str, timeout_s: u64) -> Value {
+        self.run_in(json!("bash"), command, timeout_s)
+    }
+
+    /// As an agent calls it, without a shell name.
+    fn run_plain(&self, command: &str, timeout_s: u64) -> Value {
+        self.run_in(json!(""), command, timeout_s)
+    }
+
+    /// A line that means the same in bash and PowerShell but for its `&&`, which Windows
+    /// PowerShell doesn't have ([`in_powershell`]).
+    fn run_both(&self, command: &str, timeout_s: u64) -> Value {
+        if self.powershell_only() { self.run_plain(&in_powershell(command), timeout_s) } else { self.run(command, timeout_s) }
+    }
+
+    /// [`Sbx::run_both`], failing the case unless it exits 0; its output.
+    fn both_ok(&self, command: &str, timeout_s: u64) -> String {
+        let out = self.run_both(command, timeout_s);
+        assert!(ran_ok(&out), "inside the walls `{command}` failed: {out}");
+        text(&out)
+    }
+
+    /// Commands run in PowerShell here: Windows' native walls.
+    fn powershell_only(&self) -> bool {
+        cfg!(windows) && self.native_walls()
+    }
+
+    fn run_in(&self, shell: Value, command: &str, timeout_s: u64) -> Value {
         let begun = Instant::now();
         loop {
-            let out = self.call("run", json!({"command": command, "timeout_s": timeout_s}));
+            let out = self.call("run", json!({"command": command, "shell": shell, "timeout_s": timeout_s}));
             if let Some(why) = powershell_only(&out) {
                 skip_now(&format!("this case is written in bash, and {why}"));
             }
@@ -1158,9 +1235,11 @@ impl Sbx {
 
     /// The walls are on: a plain command runs, and a canary outside can't be read.
     fn assert_walled(&self) {
-        self.run_ok("echo walls-live-ready", 120);
+        // Both lines are bash and PowerShell. In bash only, every case was skipped here on Windows.
+        let ready = self.run_plain("echo walls-live-ready", 120);
+        assert!(ran_ok(&ready), "inside the walls `echo` failed: {ready}");
         let (secret, token) = self.plant("walls-check/secret.txt");
-        let peek = self.run(&format!("cat {}", sh(&secret)), 60);
+        let peek = self.run_plain(&format!("cat {}", sh(&secret)), 60);
         assert!(!ran_ok(&peek) && !peek.to_string().contains(&token), "the sandbox read {} outside its walls: {peek}", secret.display());
     }
 
@@ -1345,6 +1424,11 @@ fn helper_words(args: &[String]) -> Option<&[String]> {
 }
 
 // ── bash inside Windows' walls ───────────────────────────────────────────────
+
+/// `a && b` for Windows PowerShell: `b` runs only when `a` worked, and a failed `a` fails the line.
+fn in_powershell(line: &str) -> String {
+    line.replace(" && ", "; if (-not $?) { throw 'the part before this failed' }; ")
+}
 
 /// The product's refusal of a bash command inside Windows' native walls, when `out` is one.
 fn powershell_only(out: &Value) -> Option<String> {
@@ -1685,7 +1769,7 @@ fn rewind(file: &fs::File) {
 /// `file` under a handle number no PowerShell reaches by itself: under a small one it can hold
 /// a file of its own, and reading that is no leak.
 #[cfg(windows)]
-fn high_numbered(file: fs::File) -> fs::File {
+pub(crate) fn high_numbered(file: fs::File) -> fs::File {
     use std::os::windows::io::AsRawHandle;
     const FREE_FROM: usize = 0x8000; // the 8,192nd handle; a PowerShell holds under a thousand
     let mut held = vec![file];
@@ -1698,7 +1782,7 @@ fn high_numbered(file: fs::File) -> fs::File {
 }
 
 #[cfg(unix)]
-fn high_numbered(file: fs::File) -> fs::File {
+pub(crate) fn high_numbered(file: fs::File) -> fs::File {
     file
 }
 
@@ -1800,6 +1884,18 @@ mod plain {
     }
 
     #[test]
+    fn a_line_for_both_shells_stops_at_its_first_failed_part_in_powershell() {
+        assert_eq!(in_powershell("npm --version"), "npm --version");
+        assert_eq!(in_powershell("cd a && b && c").matches("if (-not $?) { throw").count(), 2);
+        assert!(!in_powershell("cd a && b").contains("&&"));
+        #[cfg(windows)]
+        for (line, code, said) in [("cmd /c exit 0 && echo second", 0, true), ("cmd /c exit 4 && echo second", 1, false)] {
+            let out = Command::new("powershell").args(["-NoProfile", "-Command", &in_powershell(line)]).output().unwrap();
+            assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).contains("second")), (Some(code), said), "{line}");
+        }
+    }
+
+    #[test]
     fn a_run_asks_again_only_while_the_box_is_set_up() {
         // The product's own answer while the box is built: asked again, never the verdict.
         assert!(box_setting_up(&json!({"ok": false, "error": backend::sandbox::vm::shell::SETTING_UP})));
@@ -1872,11 +1968,17 @@ mod plain {
         assert_eq!((env["LOCALAPPDATA"].as_deref(), env["XDG_DATA_HOME"].as_deref(), env[SHARED].as_deref()), (Some("/set-up"), Some("/set-up"), Some("1")));
         let base = shown.parent().unwrap().to_string_lossy().into_owned();
         assert_eq!(env["DUCKY_TESTS_SANDBOX_BASE"].as_deref(), Some(base.as_str()), "the sandbox goes where the VM can see it");
-        // The real call names this process's own sandboxes folder: the one its VM shows.
-        let mut real = Command::new("walls-live");
-        in_shared_data(&mut real, Path::new("/set-up"));
-        let own = backend::sandbox::paths::root().parent().unwrap().to_string_lossy().into_owned();
-        assert_eq!(envs(&real)["DUCKY_TESTS_SANDBOX_BASE"].as_deref(), Some(own.as_str()));
+        // The real call names this process's own sandboxes folder: the one its VM shows. On a PC
+        // with a Ducky of its own it is refused instead: a child would clear the person's.
+        match support::own_sandboxes() {
+            Ok(root) => {
+                let mut real = Command::new("walls-live");
+                in_shared_data(&mut real, Path::new("/set-up"));
+                let own = root.parent().unwrap().to_string_lossy().into_owned();
+                assert_eq!(envs(&real)["DUCKY_TESTS_SANDBOX_BASE"].as_deref(), Some(own.as_str()));
+            }
+            Err(why) => assert!(why.contains("installed Ducky's own folder"), "{why}"),
+        }
         let mut sorted = NAMES.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -1893,7 +1995,7 @@ mod plain {
             assert!(FILTERS.iter().any(|(_, f)| test_path(name).contains(f)), "{name} is in no step");
         }
         let s99 = NAMES.iter().filter(|n| test_path(n).contains("tools::c")).count();
-        assert_eq!(s99, 17, "S9.9 runs C1–C14 (C13 twice), c15 walled sh and c16 closed loopback");
+        assert_eq!(s99, 18, "S9.9 runs C1–C14 (C13 twice), c15 walled sh, c16 closed loopback and c17 plain npm");
         let review = NAMES.iter().filter(|n| test_path(n).contains("tools::review_")).count();
         assert_eq!(review, 8, "S9.13 runs E21, E22 and the six review checks");
         let os = NAMES.iter().filter(|n| test_path(n).contains("tools::os_")).count();

@@ -85,6 +85,30 @@ pub enum Outcome {
     KeptOld { reason: String, recovery: String },
 }
 
+impl Outcome {
+    /// The machine was stopped and started: a new VM run.
+    pub fn touched(&self) -> bool {
+        matches!(self, Outcome::Switched { .. } | Outcome::KeptOld { .. })
+    }
+}
+
+/// Podman's words for data or a machine file another version wrote and this one can't open.
+// ponytail: words, since Podman has no exit code for it; a new wording reads as `failed`.
+const OLD_DATA: [&str; 4] = ["incompatible machine config", "boltdb", "schema version", "database version"];
+
+/// An update as the tab shows it (EngineBar's `SandboxVmUpgrade`); None when there is none.
+pub fn shown(out: &Outcome, from: &str, to: &str) -> Option<Value> {
+    let (state, detail) = match out {
+        Outcome::Current | Outcome::Adopted | Outcome::Switched { .. } => return None,
+        Outcome::Waiting(why) => ("waiting", why),
+        Outcome::KeptOld { reason, .. } => {
+            let said = reason.to_lowercase();
+            (if OLD_DATA.iter().any(|words| said.contains(words)) { "migration_offered" } else { "failed" }, reason)
+        }
+    };
+    Some(json!({"state": state, "from_version": from, "to_version": to, "detail": detail.trim().trim_end_matches('.')}))
+}
+
 /// Moves the machine to `pinned` when it may. `save` writes the record (only after a good start).
 pub fn switch(
     record: Option<&Record>,
@@ -269,6 +293,45 @@ mod tests {
             assert!(matches!(out, Outcome::Waiting(_)), "{out:?}");
             assert!(m.log.is_empty(), "the machine is not touched");
         }
+    }
+
+    #[test]
+    fn a_migration_with_running_containers_is_refused() {
+        let (engine, fake, dir) = crate::sandbox::vm::engine::tests::pinned_engine("migrate-busy");
+        let row = |name: &str, labels: &str| format!(r#"{{"Id":"{name}","Names":["{name}"],"State":"running","Labels":{labels}}}"#);
+        for (rows, said) in [
+            (vec![row("web", "{}"), row("db", "{}")], "Stop web and db first."),
+            (vec![row("web", "{}")], "Stop web first."),
+            (vec![row("ducky-chat-a", r#"{"ducky.box":"1"}"#)], "A sandbox's Linux box still runs. Stop the VM, then migrate."),
+        ] {
+            *fake.ps.lock().unwrap() = format!("[{}]", rows.join(","));
+            assert_eq!(engine.migrate(), Err(said.to_string()));
+        }
+        assert!(fake.up_log.lock().unwrap().is_empty(), "the machine is not touched");
+        assert_eq!(read_record(&record_path(&dir)).unwrap().current.version, "5.4.0");
+        // Nothing runs: it moves, starts whole, and there is nothing left to migrate.
+        *fake.ps.lock().unwrap() = "[]".into();
+        assert_eq!(engine.migrate(), Ok(json!({"ok": true, "from_version": "5.4.0", "to_version": "5.5.1"})));
+        assert_eq!(read_record(&record_path(&dir)).unwrap().current.version, "5.5.1");
+        assert_eq!(fake.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(engine.upgrade(), None);
+        assert_eq!(engine.migrate(), Err(crate::sandbox::vm::engine::NO_UPDATE.to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_migration_keeps_the_old_engine() {
+        let (engine, fake, dir) = crate::sandbox::vm::engine::tests::pinned_engine("migrate-failed");
+        fake.up_bad.lock().unwrap().push("5.5.1".into());
+        let said = engine.migrate().unwrap_err();
+        assert!(said.contains("5.5.1 could not start") && said.contains("Ducky kept engine 5.4.0 and your data"), "{said}");
+        assert_eq!(fake.up_log.lock().unwrap().last().unwrap(), "start 5.4.0");
+        assert_eq!(read_record(&record_path(&dir)).unwrap().current.version, "5.4.0");
+        assert_eq!(engine.upgrade().unwrap()["state"], "failed");
+        // The person may try again, and a client that now starts takes over.
+        fake.up_bad.lock().unwrap().clear();
+        assert_eq!(engine.migrate().unwrap()["to_version"], "5.5.1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

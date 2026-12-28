@@ -210,7 +210,7 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     # backend.tools.core.web_lookup
     "_access_mode": ("backend.tools.core.web_lookup", "_access_mode"),
     "_asking_first": ("backend.tools.core.web_lookup", "_asking_first"),
-    "_conversation": ("backend.tools.core.web_lookup", "_conversation"),
+    "_conversation": ("backend.tools.core.web_lookup", "_conversation_settings"),
     "permission_block": ("backend.tools.core.web_lookup", "permission_block"),
     # backend.tools.core.web_video
     "clock": ("backend.tools.core.web_video", "clock"),

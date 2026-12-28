@@ -66,6 +66,8 @@ pub struct Envelope {
     pub fyi: bool,
     /// A report queued again because its lead did not act on it.
     pub redelivery: bool,
+    /// A lead's word to a member that works ([`super::urgent`]).
+    pub urgent: bool,
 }
 
 /// `UnansweredReport`: a report its lead took and has not acted on.
@@ -98,6 +100,7 @@ impl Envelope {
             "id": self.id, "sender_conv_id": self.sender_conv_id, "receiver_conv_id": self.receiver_conv_id,
             "body": self.body, "response_id": self.response_id, "is_notice": self.is_notice,
             "enqueued_at": self.enqueued_at, "is_report": self.is_report, "fyi": self.fyi, "redelivery": self.redelivery,
+            "urgent": self.urgent,
         })
     }
 
@@ -113,6 +116,7 @@ impl Envelope {
             is_report: v["is_report"] == true,
             fyi: v["fyi"] == true,
             redelivery: v["redelivery"] == true,
+            urgent: v["urgent"] == true,
         }
     }
 }
@@ -234,11 +238,28 @@ impl State {
                 self.closed.remove(&s(&event["rid"]));
             }
             "sent" => {
+                let at = event["at"].as_f64().unwrap_or_default();
+                // Compared for [`REPEAT_WINDOW_S`] only: every sender's older texts go.
+                self.sent.retain(|_, log| {
+                    log.retain(|(sent, _, _)| at - sent <= REPEAT_WINDOW_S);
+                    !log.is_empty()
+                });
                 let log = self.sent.entry(s(&event["sender"])).or_default();
-                log.push_back((event["at"].as_f64().unwrap_or_default(), s(&event["receiver"]), s(&event["key"])));
+                log.push_back((at, s(&event["receiver"]), s(&event["key"])));
                 if log.len() > SENT_LOG_MAX {
                     log.pop_front();
                 }
+            }
+            "forget" => {
+                let gone: Vec<String> = event["chats"].as_array().into_iter().flatten().map(s).collect();
+                for id in &gone {
+                    self.inbox.remove(id);
+                    self.ring.remove(id);
+                    self.sent.remove(id);
+                    self.reports.remove(id);
+                }
+                self.threads.retain(|t| !gone.contains(&t.sender_conv_id) && !gone.contains(&t.receiver_conv_id));
+                self.closed.retain(|_, (sender, receiver, _)| !gone.contains(sender) && !gone.contains(receiver));
             }
             _ => {} // a torn or unknown line: skipped
         }
@@ -255,6 +276,13 @@ impl State {
             Some(_) => {}
             None => kept.push(Report { envelope: e, redeliveries: 0, taken_at: at }),
         }
+    }
+
+    /// Anything kept for this chat, as `forget` would drop it.
+    fn holds(&self, id: &str) -> bool {
+        self.inbox.contains_key(id) || self.ring.contains_key(id) || self.sent.contains_key(id) || self.reports.contains_key(id)
+            || self.threads.iter().any(|t| t.sender_conv_id == id || t.receiver_conv_id == id)
+            || self.closed.values().any(|(sender, receiver, _)| sender == id || receiver == id)
     }
 
     fn has_report(&self, lead: &str, member: &str) -> bool {
@@ -400,6 +428,7 @@ pub struct Send<'a> {
     pub response_id: &'a str,
     /// The message's id: a retry passes the first try's; empty mints one.
     pub id: &'a str,
+    pub urgent: bool,
 }
 
 pub struct Broker {
@@ -463,7 +492,7 @@ impl Broker {
 
     /// `send`. Err is the refusal the sender reads.
     pub async fn send(&self, teams: &Teams, msg: Send<'_>, now: f64) -> Result<Value, String> {
-        let Send { sender, receiver, body, expect_reply, response_id, id } = msg;
+        let Send { sender, receiver, body, expect_reply, response_id, id, urgent } = msg;
         if expect_reply && !response_id.is_empty() {
             return Err("pass either expect_reply=true OR response_id (a reply), not both".into());
         }
@@ -531,6 +560,7 @@ impl Broker {
             is_report: closing && needs_action,
             fyi,
             redelivery: false,
+            urgent,
         };
         events.push(json!({"op": "enqueue", "e": e.to_json(), "out": out}));
         // Writing to the member acts on what it reported.
@@ -544,7 +574,7 @@ impl Broker {
 
     /// `send_notice`: a note from Ducky itself, never held back.
     pub async fn notice(&self, sender: &str, receiver: &str, body: &str, now: f64) -> Result<String, String> {
-        let e = Envelope { id: new_id(12), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: true, enqueued_at: now, is_report: false, fyi: false, redelivery: false };
+        let e = Envelope { id: new_id(12), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: true, enqueued_at: now, is_report: false, fyi: false, redelivery: false, urgent: false };
         let id = e.id.clone();
         let mut state = self.state.lock().await;
         self.commit(&mut state, vec![json!({"op": "enqueue", "e": e.to_json(), "out": null})]).await?;
@@ -602,6 +632,16 @@ impl Broker {
         }
         let event = json!({"op": "ack", "receiver": receiver, "ids": known, "at": now});
         self.commit(&mut state, vec![event]).await
+    }
+
+    /// Deleted chats' mail, read and unread, goes with them: up to [`RING_MAX`] whole letters a
+    /// chat stayed in memory and in the journal for good. What they wrote to others stays.
+    pub async fn forget(&self, chats: &[String]) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        if !chats.iter().any(|id| state.holds(id)) {
+            return Ok(());
+        }
+        self.commit(&mut state, vec![json!({"op": "forget", "chats": chats})]).await
     }
 
     /// `read_inbox`: the recent mail, delivered and waiting.
@@ -710,7 +750,7 @@ mod tests {
     }
 
     fn msg<'a>(sender: &'a str, receiver: &'a str, body: &'a str) -> Send<'a> {
-        Send { sender, receiver, body, expect_reply: false, response_id: "", id: "" }
+        Send { sender, receiver, body, expect_reply: false, response_id: "", id: "", urgent: false }
     }
 
     #[tokio::test]
@@ -776,6 +816,49 @@ mod tests {
         // The journal's replay keeps the same cap.
         let broker = Broker::open(dir).await.unwrap();
         check(broker.pending("b").await);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_chats_mail_goes_with_it_and_stays_gone_after_a_restart() {
+        let dir = temp();
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        let teams = Teams::default();
+        for k in 0..6 {
+            broker.send(&teams, msg("a", "gone", &format!("note {k}")), 1.0).await.unwrap();
+        }
+        let read: Vec<String> = broker.pending("gone").await.iter().take(4).map(|e| e.id.clone()).collect();
+        broker.ack("gone", &read).await.unwrap();
+        broker.send(&teams, msg("gone", "a", "my last words"), 2.0).await.unwrap();
+        broker.send(&teams, Send { expect_reply: true, ..msg("a", "gone", "question?") }, 3.0).await.unwrap();
+        broker.send(&teams, msg("a", "b", "for b"), 4.0).await.unwrap();
+        assert_eq!(broker.read_inbox("gone").await.len(), 7);
+
+        broker.forget(&["gone".to_string(), "never-wrote".to_string()]).await.unwrap();
+        drop(broker);
+        for broker in [Broker::open(dir.clone()).await.unwrap(), Broker::open(dir.clone()).await.unwrap()] {
+            assert!(!broker.state.lock().await.holds("gone"));
+            assert!(broker.read_inbox("gone").await.is_empty());
+            assert_eq!(broker.pending("a").await[0].body, "my last words");
+            assert_eq!(broker.pending("b").await[0].body, "for b");
+        }
+        // A chat with no mail writes nothing.
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        let size = || std::fs::metadata(dir.join("journal.jsonl")).unwrap().len();
+        let before = size();
+        broker.forget(&["gone".to_string()]).await.unwrap();
+        assert_eq!(size(), before);
+    }
+
+    #[tokio::test]
+    async fn sent_texts_are_kept_only_while_a_repeat_is_refused() {
+        let broker = Broker::open(temp()).await.unwrap();
+        let teams = Teams::default();
+        broker.send(&teams, msg("a", "b", "early"), 0.0).await.unwrap();
+        broker.send(&teams, msg("c", "b", "later"), REPEAT_WINDOW_S - 1.0).await.unwrap();
+        assert_eq!(broker.send(&teams, msg("a", "b", "early"), REPEAT_WINDOW_S).await.unwrap()["not_sent"], "repeat");
+        broker.send(&teams, msg("c", "b", "much later"), REPEAT_WINDOW_S + 1.0).await.unwrap();
+        let state = broker.state.lock().await;
+        assert_eq!((state.sent.contains_key("a"), state.sent["c"].len()), (false, 2));
     }
 
     #[tokio::test]
@@ -937,6 +1020,31 @@ mod tests {
         let broker = Broker::open(dir).await.unwrap();
         assert!(broker.retry_reports(at + 2000.0, idle).await.unwrap().is_empty());
         assert!(broker.pending("lead").await.is_empty() && broker.unanswered_reports("lead").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_outside_the_team_is_delivered_once() {
+        // A lead asked a chat outside its team; the answer came back three times as a report.
+        let broker = Broker::open(temp()).await.unwrap();
+        let team = Teams::from_chats(&[json!({"id": "g", "is_group": true, "leader_conv_id": "lead", "group_members": [{"member_conv_id": "m1"}]})]);
+        for (asker, answerer) in [("lead", "outsider"), ("outsider", "m1"), ("outsider", "outsider2")] {
+            let ask = broker.send(&team, Send { expect_reply: true, ..msg(asker, answerer, "which port is free?") }, 1.0).await.unwrap();
+            let rid = ask["response_id"].as_str().unwrap().to_string();
+            let answer = broker.send(&team, Send { response_id: &rid, ..msg(answerer, asker, "port 8080") }, 2.0).await.unwrap();
+            assert_eq!(answer["closed_thread"], true);
+            let mail: Vec<Envelope> = broker.pending(asker).await.into_iter().filter(|e| e.body == "port 8080").collect();
+            assert!(mail.len() == 1 && !mail[0].is_report, "{asker} asked {answerer}");
+            take(&broker, asker, 3.0).await;
+            assert!(broker.unanswered_reports(asker).await.is_empty());
+            assert!(broker.retry_reports(1000.0, |_| false).await.unwrap().is_empty());
+            assert!(broker.pending(asker).await.is_empty(), "{asker} asked {answerer}: the answer came again");
+        }
+        // A member's report to its lead still comes back until the lead acts.
+        let rid = reported(&broker, &team).await;
+        take(&broker, "lead", 1010.0).await;
+        broker.retry_reports(1050.0, |_| false).await.unwrap();
+        let again = broker.pending("lead").await;
+        assert!(again.len() == 1 && again[0].redelivery && again[0].response_id == rid);
     }
 
     #[tokio::test]

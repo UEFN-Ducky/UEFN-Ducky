@@ -94,7 +94,10 @@ fn said(chat: &str, detail: &Value) -> String {
         parts.push(format!("network {}", networks.join(", ")));
     }
     if let Some(restarts) = detail["restarts"].as_u64().filter(|n| *n > 0) {
-        parts.push(format!("restarted {restarts} times"));
+        parts.push(match detail["tries"].as_u64().filter(|of| *of > 0) {
+            Some(of) => format!("restarted {restarts} of {of} times"),
+            None => format!("restarted {restarts} times"),
+        });
     }
     parts.join("; ")
 }

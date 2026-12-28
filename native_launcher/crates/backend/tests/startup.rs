@@ -18,6 +18,22 @@ fn request(origin: &str, head: &str) -> String {
     out
 }
 
+/// What the app's own channel on `port` first says to a relay with `token`.
+fn first_frame(port: u64, token: &str) -> String {
+    let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let hello = serde_json::json!({"op": "hello", "token": token, "identity": {}}).to_string();
+    s.write_all(&(hello.len() as u32).to_be_bytes()).unwrap();
+    s.write_all(hello.as_bytes()).unwrap();
+    let mut head = [0u8; 4];
+    if s.read_exact(&mut head).is_err() {
+        return String::new();
+    }
+    let mut said = vec![0u8; u32::from_be_bytes(head) as usize];
+    s.read_exact(&mut said).unwrap();
+    String::from_utf8(said).unwrap()
+}
+
 #[test]
 fn startup_runs_the_scheduler_and_publishes_the_agents_mcp() {
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("startup-{}", std::process::id()));
@@ -45,6 +61,10 @@ fn startup_runs_the_scheduler_and_publishes_the_agents_mcp() {
     assert!(state["token"].as_str().is_some_and(|t| !t.is_empty()), "{state}");
     // Published: `/mcp` answers only a relay that shows the token.
     assert!(!request(&hello.origin, "POST /mcp HTTP/1.1").starts_with("HTTP/1.1 200"));
+    // And so does the app's own channel, the way a relay goes: length-prefixed JSON.
+    let own = state["frames"].as_u64().expect("the own channel's port");
+    assert_eq!(first_frame(own, state["token"].as_str().unwrap()), r#"{"op":"hello_ok"}"#);
+    assert_eq!(first_frame(own, "wrong"), "", "closed, nothing said");
     // Setup's "did the app open" check reads this run's boot record (Dec 2026: never written).
     let boot = ["UEFN-Ducky", "Library/Application Support/UEFN-Ducky", ".local/share/UEFN-Ducky"].iter().map(|d| tmp.join(d).join("crash").join("boot.json"));
     let boot: Vec<_> = boot.collect();

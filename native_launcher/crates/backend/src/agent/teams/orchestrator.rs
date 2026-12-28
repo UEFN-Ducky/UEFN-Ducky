@@ -81,16 +81,10 @@ impl Teams {
         !sender.is_empty() && !receiver.is_empty() && sender != receiver && !self.containing.is_empty() && self.leads(sender, receiver)
     }
 
-    /// `_answer_needs_action`: an answer to a leader is repeated until it acts; within a
-    /// team or down from a leader it is delivered once.
+    /// `_answer_needs_action`: a member's answer to its leader is repeated until the leader acts;
+    /// any other answer (a teammate's, a leader's, a chat's outside the team) is delivered once.
     pub fn answer_needs_action(&self, sender: &str, receiver: &str) -> bool {
-        if self.containing.is_empty() || self.leads(receiver, sender) {
-            return true;
-        }
-        if self.leads(sender, receiver) {
-            return false;
-        }
-        self.ids(sender).is_disjoint(&self.ids(receiver))
+        self.leads(receiver, sender)
     }
 }
 
@@ -119,10 +113,10 @@ mod tests {
         assert!(t.leads_receiver("boss", "a") && t.leads_receiver("lead", "a"));
         assert!(!t.leads_receiver("a", "lead") && !t.leads_receiver("a", "a"));
         assert!(t.teammates("a", "b") && t.teammates("a", "boss") && !t.teammates("a", "x"));
-        // To a leader: repeated; down or sideways: once; strangers: repeated.
-        assert!(t.answer_needs_action("a", "lead"));
+        // To a leader: repeated; down, sideways or from outside the team: once.
+        assert!(t.answer_needs_action("a", "lead") && t.answer_needs_action("a", "boss"));
         assert!(!t.answer_needs_action("lead", "a") && !t.answer_needs_action("a", "b"));
-        assert!(t.answer_needs_action("a", "x"));
-        assert!(Teams::default().answer_needs_action("a", "b") && !Teams::default().leads_receiver("a", "b"));
+        assert!(!t.answer_needs_action("a", "x") && !t.answer_needs_action("x", "lead"));
+        assert!(!Teams::default().answer_needs_action("a", "b") && !Teams::default().leads_receiver("a", "b"));
     }
 }

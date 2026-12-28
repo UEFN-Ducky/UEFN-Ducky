@@ -2,11 +2,17 @@
 // and retry it with or without cache. History is shared: builds started in chat, through
 // Compose or here all come back from sandbox_build_history. Walled code never talks to an
 // engine; every call goes through the app's `BuildsApi`.
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import type { SandboxLogLine, SandboxPage, SandboxRefusal, SandboxReply } from "../../types/panel";
+import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import type { SandboxAnswer, SandboxLogLine, SandboxPage, SandboxRefusal, SandboxReply } from "../../types/panel";
+import BuildCacheField, { cacheRepoError, type BuildCacheFieldApi } from "./BuildCacheField";
+import BuildInsight, { type BuildInsightApi } from "./BuildInsight";
+import BuildSecretsField, { type BuildSecretsFieldApi } from "./BuildSecretsField";
+import PlatformsField, { type PlatformsFieldApi } from "./PlatformsField";
+import { plainImage } from "./plainName";
 import styles from "./BuildsPage.module.css";
 
-export type BuildStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+/** `interrupted`: Ducky stopped before the build finished. */
+export type BuildStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
 export type BuildSource = "chat" | "compose" | "tab";
 export type CachePolicy = "normal" | "no_cache";
 
@@ -22,7 +28,37 @@ export interface BuildRequest {
   cache: CachePolicy;
   /** Job id this rebuilds, when it is a retry. */
   retry_of?: string;
+  // The Advanced part; a field left alone is not in the request.
+  /** Names of saved secrets, never a value. */
+  secrets?: string[];
+  /** The name of a saved SSH key. */
+  ssh?: string;
+  /** A bare registry repository. */
+  cache_repo?: string;
+  cache_write?: boolean;
+  platforms?: string[];
 }
+
+/** The SSH keys a build may use: Ducky keeps a picked file's name and path, never the key
+ * (`sandbox_build_ssh`). */
+export interface SshKeyFieldApi {
+  list(): Promise<SandboxAnswer<{ keys: string[] }>>;
+  /** Opens the PC's file picker; null when the person closed it. */
+  pick(): Promise<string | null>;
+  /** Checks and saves the picked file; answers the name a build uses it by. */
+  add(path: string): Promise<SandboxAnswer<{ keys: string[]; name?: string }>>;
+}
+
+/** The Advanced fields' own calls; a field without its calls is not shown. */
+export interface BuildFieldApis {
+  ssh?: SshKeyFieldApi;
+  secrets?: BuildSecretsFieldApi;
+  cache?: BuildCacheFieldApi;
+  platforms?: PlatformsFieldApi;
+}
+
+/** `sandbox_build_check`: what to look at in the Dockerfile, each with its line. */
+export type BuildCheckAnswer = SandboxAnswer<{ notes: { line: number; text: string }[]; stops_note?: string | null }>;
 
 export interface BuildStage {
   id: string;
@@ -74,9 +110,9 @@ export interface BuildsApi {
 /** name -> parameters, in api_contract.json's format (registered there once Rust serves them). */
 export const BUILDS_PANEL_METHODS = {
   sandbox_build_history: ["cursor=''", "limit=100"],
-  sandbox_build_start: ["request"],
+  sandbox_build_start: ["request", "chat_id=''"],
   sandbox_build_cancel: ["job_id"],
-  sandbox_build_watch: ["job_id"],
+  sandbox_build_watch: ["job_id", "cursor=''"],
 } as const satisfies Record<string, readonly string[]>;
 
 export const PLATFORMS = ["", "linux/amd64", "linux/arm64"] as const;
@@ -102,7 +138,34 @@ export function validateBuild(r: BuildRequest): Partial<Record<keyof BuildReques
   if (!TAG_RE.test(r.tag.trim())) e.tag = "Use a lowercase image tag like app:dev.";
   if (r.target && !/^[A-Za-z0-9_.-]+$/.test(r.target)) e.target = "A target is a stage name (letters, digits, . _ -).";
   if (r.platform && !(PLATFORMS as readonly string[]).includes(r.platform)) e.platform = "Unsupported platform.";
+  const repo = cacheRepoError(r.cache_repo ?? "");
+  if (repo) e.cache_repo = repo;
   return e;
+}
+
+/** The request without the Advanced fields nobody set. */
+export function buildRequest(draft: BuildRequest): BuildRequest {
+  const { secrets, ssh, cache_repo, cache_write, platforms, ...rest } = draft;
+  return {
+    ...rest,
+    ...(secrets?.length && { secrets }),
+    ...(ssh && { ssh }),
+    ...(cache_repo && { cache_repo, ...(cache_write && { cache_write }) }),
+    ...(platforms?.length && { platforms }),
+  };
+}
+
+/** What is chosen under Advanced, for its closed line. */
+export function advancedSummary(draft: BuildRequest): string {
+  const { secrets = [], ssh, cache_repo, cache_write, platforms = [] } = draft;
+  return [
+    ssh && `SSH key: ${ssh}`,
+    secrets.length > 0 && `secrets: ${secrets.join(", ")}`,
+    cache_repo && `cache: ${cache_repo}${cache_write ? ", read and write" : ""}`,
+    platforms.length > 0 && platforms.join(" + "),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /** The newest good image for this build's tag, from this build or one before it. */
@@ -122,7 +185,9 @@ export function formatElapsed(seconds: number | null | undefined): string {
 }
 
 const EMPTY_REQUEST: BuildRequest = { context: ".", dockerfile: "Dockerfile", target: "", platform: "", tag: "", cache: "normal" };
-const DONE: readonly BuildStatus[] = ["succeeded", "failed", "cancelled"];
+const DONE: readonly BuildStatus[] = ["succeeded", "failed", "cancelled", "interrupted"];
+/** The Dockerfile is checked again this long after the last key. */
+const CHECK_AFTER_MS = 400;
 
 function upsert(list: readonly BuildRecord[], b: BuildRecord): BuildRecord[] {
   const i = list.findIndex((x) => x.id === b.id);
@@ -149,8 +214,114 @@ function Refusal({ r }: { r: SandboxRefusal }) {
   );
 }
 
+const notAnswering = (e: unknown): SandboxRefusal => ({ ok: false, code: "disconnected", error: (e as Error)?.message || "Ducky-Backend is not answering." });
+
+/** One key file for this build's `RUN --mount=type=ssh` steps. */
+function SshKeyField({ api, value, onChange }: { api: SshKeyFieldApi; value: string; onChange(name: string): void }) {
+  const [keys, setKeys] = useState<readonly string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState<SandboxRefusal | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    api
+      .list()
+      .catch(notAnswering)
+      .then((r) => {
+        if (!live) return;
+        if (r.ok) setKeys(r.keys);
+        else setRefusal(r);
+      });
+    return () => {
+      live = false;
+    };
+  }, [api]);
+
+  const pick = async () => {
+    setBusy(true);
+    setRefusal(null);
+    try {
+      const path = await api.pick();
+      if (!path) return;
+      const r = await api.add(path);
+      if (!r.ok) {
+        setRefusal(r);
+        return;
+      }
+      setKeys(r.keys);
+      if (r.name) onChange(r.name);
+    } catch (e) {
+      setRefusal(notAnswering(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // A retry may name a key that was removed since: it stays visible, and the backend says why.
+  const names = value && !keys.includes(value) ? [value, ...keys] : keys;
+  return (
+    <div role="group" aria-label="SSH key">
+      <label>
+        SSH key
+        <select value={value} disabled={busy} onChange={(e) => onChange(e.target.value)}>
+          <option value="">None</option>
+          {names.map((k) => (
+            <option key={k} value={k}>
+              {k}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button type="button" className={styles.link} disabled={busy} onClick={() => void pick()}>
+        Pick a key file
+      </button>
+      {value && (
+        <p className={styles.muted} data-testid="ssh-summary">
+          SSH key: {value} · this build only. A step reads it with RUN --mount=type=ssh.
+        </p>
+      )}
+      {refusal && <Refusal r={refusal} />}
+    </div>
+  );
+}
+
+interface AdvancedContext {
+  apis: BuildFieldApis;
+  draft: BuildRequest;
+  set(patch: Partial<BuildRequest>): void;
+  /** Cache use of the last build of this tag. */
+  last: { hits: number; misses: number } | null;
+  onConnect?(): void;
+}
+
+/** The Advanced part, in order: each entry shows its field, or nothing without its calls. */
+const ADVANCED_FIELDS: readonly { id: string; field(c: AdvancedContext): ReactNode }[] = [
+  { id: "ssh", field: ({ apis, draft, set }) => apis.ssh && <SshKeyField api={apis.ssh} value={draft.ssh ?? ""} onChange={(ssh) => set({ ssh })} /> },
+  { id: "secrets", field: ({ apis, draft, set }) => apis.secrets && <BuildSecretsField api={apis.secrets} value={draft.secrets ?? []} onChange={(secrets) => set({ secrets })} /> },
+  {
+    id: "cache",
+    field: ({ apis, draft, set, last, onConnect }) =>
+      apis.cache && <BuildCacheField api={apis.cache} value={{ cache_repo: draft.cache_repo ?? "", cache_write: !!draft.cache_write }} onChange={set} onConnect={onConnect} last={last} />,
+  },
+  { id: "platforms", field: ({ apis, draft, set }) => apis.platforms && <PlatformsField api={apis.platforms} value={draft.platforms ?? []} onChange={(platforms) => set({ platforms })} /> },
+];
+
+const NO_FIELDS: BuildFieldApis = {};
+
 export interface BuildsPageProps {
   api: BuildsApi;
+  /** The Advanced fields' calls; keep the same object between renders. */
+  fields?: BuildFieldApis;
+  /** Checks the Dockerfile while the form is filled in (`sandbox_build_check`). */
+  check?(request: Pick<BuildRequest, "context" | "dockerfile" | "target">): Promise<BuildCheckAnswer>;
+  /** Explains the picked build; without it the page shows its plain stages and log. */
+  insight?: BuildInsightApi;
+  /** A build to do again (its job id): its form opens, filled in, once the history is there. */
+  retryJob?: string | null;
+  /** `retryJob` was taken: don't hand it over again. */
+  onRetryTaken?(): void;
+  /** Opens the Images page, where a registry login is connected. */
+  onConnect?(): void;
   /** Opens an image on the Images page; without it images show as text. */
   onOpenImage?(image: string): void;
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
@@ -159,9 +330,9 @@ export interface BuildsPageProps {
   now?: () => number;
 }
 
-type FormState = { retry: BuildRecord | null; draft: BuildRequest; tried: boolean; refusal: SandboxRefusal | null; busy: boolean };
+type FormState = { retry: BuildRecord | null; draft: BuildRequest; tried: boolean; refusal: SandboxRefusal | null; busy: boolean; advanced: boolean };
 
-export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), narrow = false, now = () => Date.now() / 1000 }: BuildsPageProps) {
+export default function BuildsPage({ api, fields = NO_FIELDS, check, insight, retryJob, onRetryTaken, onConnect, onOpenImage, storage = safeStorage(), narrow = false, now = () => Date.now() / 1000 }: BuildsPageProps) {
   const [builds, setBuilds] = useState<BuildRecord[]>([]);
   const [load, setLoad] = useState<"loading" | "ready" | "error">("loading");
   const [refusal, setRefusal] = useState<SandboxRefusal | null>(null);
@@ -175,6 +346,9 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
   const [streamLost, setStreamLost] = useState<Record<string, string>>({});
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   const [gen, setGen] = useState(0);
+  const [fileNotes, setFileNotes] = useState<readonly string[]>([]);
+  const [plain, setPlain] = useState(false);
+  const advancedId = useId();
 
   useEffect(() => {
     const ac = new AbortController();
@@ -214,11 +388,36 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
     return () => ac.abort();
   }, [api, runningKey, gen]);
 
+  // The Dockerfile's notes follow the form: read a moment after the last change.
+  const asked = form && JSON.stringify([form.draft.context.trim(), form.draft.dockerfile.trim(), (form.draft.target ?? "").trim()]);
+  useEffect(() => {
+    setFileNotes([]);
+    if (!check || !asked) return;
+    const [context, dockerfile, target] = JSON.parse(asked) as [string, string, string];
+    if (!context || !dockerfile) return;
+    let live = true;
+    const timer = setTimeout(() => {
+      check({ context, dockerfile, target }).then(
+        (r) => {
+          if (!live) return;
+          // Not found yet, or no check in this Ducky: the build itself says what is wrong.
+          setFileNotes(r.ok ? [...r.notes.map((n) => n.text), ...(r.stops_note ? [r.stops_note] : [])] : []);
+        },
+        () => {},
+      );
+    }, CHECK_AFTER_MS);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [check, asked]);
+
   const select = useCallback(
     (id: string) => {
       setSelectedId(id);
       setStageFilter(null);
       setLogQuery("");
+      setPlain(false);
       setActionError(null);
       storage?.setItem(SELECTED_KEY, id);
     },
@@ -246,13 +445,31 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
       tried: false,
       refusal: null,
       busy: false,
+      advanced: false,
     });
+
+  useEffect(() => {
+    if (!retryJob || load !== "ready") return;
+    onRetryTaken?.();
+    const again = builds.find((b) => b.id === retryJob);
+    if (!again) {
+      setRefusal({ ok: false, code: "not_found", error: "That build is no longer in the history.", fix: "Start a new build of the same folder." });
+      return;
+    }
+    select(again.id);
+    openForm(again);
+    // Taken once per job, when the first history arrived; later polls never reopen the form.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [retryJob, load]);
 
   const submit = async (cache: CachePolicy) => {
     if (!form) return;
-    const draft = { ...form.draft, cache, context: form.draft.context.trim(), dockerfile: form.draft.dockerfile.trim(), tag: form.draft.tag.trim() };
-    if (Object.keys(validateBuild(draft)).length) {
-      setForm({ ...form, tried: true });
+    const draft = buildRequest({ ...form.draft, cache, context: form.draft.context.trim(), dockerfile: form.draft.dockerfile.trim(), tag: form.draft.tag.trim() });
+    // The platform chips take the place of the one platform.
+    if (fields.platforms) draft.platform = "";
+    const wrong = validateBuild(draft);
+    if (Object.keys(wrong).length) {
+      setForm({ ...form, tried: true, advanced: form.advanced || !!wrong.cache_repo });
       return;
     }
     setForm({ ...form, tried: true, busy: true, refusal: null });
@@ -302,15 +519,18 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
 
   const image = (ref: string) =>
     onOpenImage ? (
-      <button type="button" className={styles.link} onClick={() => onOpenImage(ref)}>
-        {ref}
+      <button type="button" className={styles.link} title={ref} onClick={() => onOpenImage(ref)}>
+        {plainImage(ref)}
       </button>
     ) : (
-      <code>{ref}</code>
+      <code title={ref}>{plainImage(ref)}</code>
     );
 
   const errors = form?.tried ? validateBuild(form.draft) : {};
   const setDraft = (patch: Partial<BuildRequest>) => setForm((f) => f && { ...f, draft: { ...f.draft, ...patch } });
+  const hasAdvanced = !!(fields.ssh || fields.secrets || fields.cache || fields.platforms);
+  const chosen = form ? advancedSummary(form.draft) : "";
+  const last = form ? (builds.find((b) => b.request.tag === form.draft.tag.trim() && b.cache)?.cache ?? null) : null;
 
   let logLines: BuildLogLine[] = [];
   let logCut = false;
@@ -332,7 +552,7 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
         </button>
         <select aria-label="Status filter" value={status} onChange={(e) => setStatus(e.target.value as BuildStatus | "")}>
           <option value="">All</option>
-          {(["queued", "running", "succeeded", "failed", "cancelled"] as const).map((s) => (
+          {(["queued", "running", "succeeded", "failed", "cancelled", "interrupted"] as const).map((s) => (
             <option key={s} value={s}>
               {s}
             </option>
@@ -367,18 +587,29 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
               {label}
               <input value={form.draft[k] ?? ""} aria-invalid={errors[k] ? true : undefined} onChange={(e) => setDraft({ [k]: e.target.value })} />
               {errors[k] && <span className={styles.fieldError}>{errors[k]}</span>}
+              {k === "dockerfile" && fileNotes.length > 0 && (
+                <span role="status" className={styles.muted} data-testid="dockerfile-notes">
+                  {fileNotes.map((note) => (
+                    <span key={note} style={{ display: "block" }}>
+                      {note}
+                    </span>
+                  ))}
+                </span>
+              )}
             </label>
           ))}
-          <label>
-            Platform
-            <select value={form.draft.platform ?? ""} onChange={(e) => setDraft({ platform: e.target.value })}>
-              {PLATFORMS.map((p) => (
-                <option key={p} value={p}>
-                  {p || "Engine default"}
-                </option>
-              ))}
-            </select>
-          </label>
+          {!fields.platforms && (
+            <label>
+              Platform
+              <select value={form.draft.platform ?? ""} onChange={(e) => setDraft({ platform: e.target.value })}>
+                {PLATFORMS.map((p) => (
+                  <option key={p} value={p}>
+                    {p || "Engine default"}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             Cache
             <select value={form.draft.cache} onChange={(e) => setDraft({ cache: e.target.value as CachePolicy })}>
@@ -386,6 +617,27 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
               <option value="no_cache">No cache</option>
             </select>
           </label>
+          {hasAdvanced && (
+            <div className={styles.changed}>
+              <button type="button" className={styles.link} aria-expanded={form.advanced} aria-controls={advancedId} onClick={() => setForm({ ...form, advanced: !form.advanced })}>
+                Advanced
+              </button>
+              {!form.advanced && chosen && (
+                <span className={styles.muted} data-testid="advanced-summary">
+                  {" "}
+                  {chosen}
+                </span>
+              )}
+              {form.advanced && (
+                <div id={advancedId} role="group" aria-label="Advanced">
+                  {ADVANCED_FIELDS.map(({ id, field }) => {
+                    const shown = field({ apis: fields, draft: form.draft, set: setDraft, last, onConnect });
+                    return shown && <div key={id}>{shown}</div>;
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           {form.retry && (
             <div className={styles.changed} aria-label="Changed inputs">
               {form.retry.changed_inputs == null
@@ -420,11 +672,12 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
 
       <div className={styles.layout}>
         <ul className={styles.list} aria-label="Build history" aria-busy={load === "loading"}>
+          {load === "loading" && builds.length === 0 && <li className={styles.empty}><span role="status">Loading builds…</span></li>}
           {load === "ready" && shown.length === 0 && <li className={styles.empty}>No builds yet.</li>}
           {shown.map((b) => (
             <li key={b.id}>
               <button type="button" aria-pressed={b.id === selectedId} className={styles.row} data-status={b.status} onClick={() => select(b.id)}>
-                <span className={styles.tag}>{b.request.tag}</span>
+                <span className={styles.tag} title={b.request.tag}>{plainImage(b.request.tag)}</span>
                 <span className={styles.badge}>{b.status}</span>
                 <span className={styles.muted}>{b.source}</span>
               </button>
@@ -434,7 +687,7 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
 
         {selected && (
           <section className={styles.detail} aria-label="Build details">
-            <h3>{selected.request.tag}</h3>
+            <h3 title={selected.request.tag}>{plainImage(selected.request.tag)}</h3>
             <dl className={styles.facts}>
               <dt>Status</dt>
               <dd data-testid="build-status">{selected.status}</dd>
@@ -472,7 +725,7 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
             )}
             {actionError && <Refusal r={actionError} />}
 
-            {failedStage && (
+            {(!insight || plain) && failedStage && (
               <div role="alert" className={styles.error} data-testid="failed-stage">
                 Failed at <strong>{failedStage.name}</strong>
                 {failedStage.error ? `: ${failedStage.error}` : ""}{" "}
@@ -492,39 +745,50 @@ export default function BuildsPage({ api, onOpenImage, storage = safeStorage(), 
                   Retry
                 </button>
               )}
+              {insight && (
+                <button type="button" onClick={() => setPlain((p) => !p)}>
+                  {plain ? "Steps and timing" : "Stages and log search"}
+                </button>
+              )}
             </div>
 
-            <ol className={styles.stages} aria-label="Stages">
-              {selected.stages.map((s) => (
-                <li key={s.id}>
-                  <button
-                    type="button"
-                    aria-pressed={activeStage === s.id}
-                    data-status={s.status}
-                    onClick={() => setStageFilter(activeStage === s.id ? "" : s.id)}
-                  >
-                    <span>{s.name}</span>
-                    <span className={styles.badge}>{s.status}</span>
-                    <span className={styles.muted}>{s.cached == null ? "cache unavailable" : s.cached ? "cached" : "built"}</span>
-                    <span className={styles.muted}>{formatElapsed(s.elapsed_s)}</span>
-                  </button>
-                </li>
-              ))}
-            </ol>
+            {insight && !plain ? (
+              <BuildInsight api={insight} jobId={selected.id} />
+            ) : (
+              <>
+                <ol className={styles.stages} aria-label="Stages">
+                  {selected.stages.map((s) => (
+                    <li key={s.id}>
+                      <button
+                        type="button"
+                        aria-pressed={activeStage === s.id}
+                        data-status={s.status}
+                        onClick={() => setStageFilter(activeStage === s.id ? "" : s.id)}
+                      >
+                        <span>{s.name}</span>
+                        <span className={styles.badge}>{s.status}</span>
+                        <span className={styles.muted}>{s.cached == null ? "cache unavailable" : s.cached ? "cached" : "built"}</span>
+                        <span className={styles.muted}>{formatElapsed(s.elapsed_s)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
 
-            <input aria-label="Search log" placeholder="Search log" value={logQuery} onChange={(e) => setLogQuery(e.target.value)} />
-            {(selected.log_truncated || logCut) && (
-              <p className={styles.muted} data-testid="log-truncated">
-                Showing the last {logCut ? MAX_LOG_LINES : selected.log.length} lines; older lines were dropped.
-              </p>
+                <input aria-label="Search log" placeholder="Search log" value={logQuery} onChange={(e) => setLogQuery(e.target.value)} />
+                {(selected.log_truncated || logCut) && (
+                  <p className={styles.muted} data-testid="log-truncated">
+                    Showing the last {logCut ? MAX_LOG_LINES : selected.log.length} lines; older lines were dropped.
+                  </p>
+                )}
+                <pre className={styles.log} aria-label="Build log" tabIndex={0}>
+                  {logLines.map((l, i) => (
+                    <div key={i} data-stream={l.stream}>
+                      {l.text}
+                    </div>
+                  ))}
+                </pre>
+              </>
             )}
-            <pre className={styles.log} aria-label="Build log" tabIndex={0}>
-              {logLines.map((l, i) => (
-                <div key={i} data-stream={l.stream}>
-                  {l.text}
-                </div>
-              ))}
-            </pre>
           </section>
         )}
       </div>

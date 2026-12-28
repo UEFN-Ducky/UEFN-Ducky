@@ -293,9 +293,9 @@ fn echo(cwd: &Path) -> CommandSpec {
     CommandSpec { program, args: args.into_iter().map(String::from).collect(), cwd: cwd.to_path_buf(), env: vec![] }
 }
 
-/// The backend this test binary was built with.
+/// The backend this test binary was built with, or the one `WALLS_LIVE_BACKEND` names.
 fn backend_exe() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_Ducky-Backend"))
+    std::env::var_os("WALLS_LIVE_BACKEND").map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_Ducky-Backend")), PathBuf::from)
 }
 
 /// `wrap`'s launch as a command in `root`. An adapter that names the running program
@@ -637,6 +637,16 @@ pub fn leftovers(base: &BTreeSet<i64>, now: &BTreeSet<i64>) -> Vec<i64> {
     now.difference(base).copied().collect()
 }
 
+/// The leftovers still there at a second look (`again`): the backend's own short look at the
+/// system (a `ps`, a `sysctl`) is gone by then, a leak is not.
+pub fn lasting(left: Vec<i64>, again: impl FnOnce() -> BTreeSet<i64>) -> Vec<i64> {
+    if left.is_empty() {
+        return left;
+    }
+    let again = again();
+    left.into_iter().filter(|pid| again.contains(pid)).collect()
+}
+
 /// Why the memory number can't be trusted: the spin control slowed down a lot.
 pub fn host_busy(spins: &[Duration]) -> Option<String> {
     if spins.len() < LEAK_WINDOW {
@@ -849,7 +859,10 @@ fn leak_terminals_leave_nothing() {
         assert!(ran.answer == Answer::Ok && ran.text.contains("hi"), "{case}: terminal {i}: {}", ran.text);
         sb.call("ducky_terminal_close", json!({"session_id": id}), LEAK_CALL).ok();
         std::thread::sleep(SETTLE);
-        let left = leftovers(&base, &tree_of(pid));
+        let left = lasting(leftovers(&base, &tree_of(pid)), || {
+            std::thread::sleep(Duration::from_secs(2));
+            tree_of(pid)
+        });
         assert!(left.is_empty(), "{case}: terminal {i} left processes: {}", describe(&left));
         let pids = pid_files(&sb.folder);
         assert!(pids.is_empty(), "{case}: terminal {i} left pid files: {pids:?}");
@@ -1091,6 +1104,8 @@ mod math {
         let base: BTreeSet<i64> = [10, 11].into();
         assert!(leftovers(&base, &[10, 11].into()).is_empty());
         assert_eq!(leftovers(&base, &[10, 11, 4242].into()), vec![4242], "a leftover pid is flagged");
+        assert_eq!(lasting(vec![4242, 77], || [10, 11, 4242].into()), vec![4242], "one that ended by itself is not");
+        assert!(lasting(Vec::new(), || panic!("nothing left, no second look")).is_empty());
         let warm = Sample { private: 0, threads: 20, files: 300 };
         assert!(judge_back(warm, Sample { threads: 21, files: 310, ..warm }).is_ok());
         assert!(judge_back(warm, Sample { threads: 40, ..warm }).unwrap_err().contains("threads"));

@@ -82,6 +82,13 @@ function handOffWaits(rows: OutlineRow[]): Map<string, string[]> {
   return waits;
 }
 
+/** Pending steps that wait on a hand-off, their own or one of a title above them. */
+function waitingSteps(rows: OutlineRow[], waits: Map<string, string[]>): number {
+  const held = new Set(rows.filter((row) => waits.has(row.node.id)).map((row) => row.label));
+  return rows.filter(({ node, label }) => !node.children?.length && node.status === "pending"
+    && label.split(".").some((_, i, parts) => held.has(parts.slice(0, i + 1).join(".")))).length;
+}
+
 export type PlanStatusPart = { text: string; title?: string };
 
 /** One plain line: paused, who is working, waiting on hand-offs or blocked, or done. */
@@ -107,10 +114,11 @@ export function planStatusLine(plan: ChatPlan, progress?: PlanProgress | null): 
   const working = active.filter((row) => !row.node.children?.length).length - blocked.length;
   const waits = handOffWaits(rows);
   const parts: PlanStatusPart[] = [{ text: `${Math.max(0, working)} working` }];
-  if (waits.size) {
+  const waiting = waitingSteps(rows, waits);
+  if (waiting) {
     const title = rows.filter((row) => waits.has(row.node.id))
       .map((row) => `${row.label} ${row.node.content} waits for ${waits.get(row.node.id)!.join(", ")}`).join("\n");
-    parts.push({ text: `${waits.size} waiting on hand-offs`, title });
+    parts.push({ text: `${waiting} waiting on hand-offs`, title });
   }
   if (blocked.length) parts.push({ text: `${blocked.length} blocked: ${blocked.join("; ")}` });
   parts.push(count);

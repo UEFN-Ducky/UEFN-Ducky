@@ -13,7 +13,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::super::runtimes::{self, Arch, Kind, Manifest, Os};
-use super::super::paths;
+use super::super::{paths, slow_vm};
+use super::engine::MachineOptions;
 
 pub const LIMA_VERSION: &str = "2.3.1";
 
@@ -167,7 +168,7 @@ pub fn longest_socket(lima_home: &Path, instance: &str) -> PathBuf {
     lima_home.join(instance).join(LONGEST_SOCKET)
 }
 
-fn socket_fits(lima_home: &Path, instance: &str) -> bool {
+pub fn socket_fits(lima_home: &Path, instance: &str) -> bool {
     longest_socket(lima_home, instance).as_os_str().len() < SOCKET_LIMIT
 }
 
@@ -186,8 +187,8 @@ pub fn vm_type() -> &'static str {
 }
 
 /// The instance's `lima.yaml` for this computer ([`vm_type`]).
-pub fn render(sandboxes: &Path, cpu_override: Option<&str>) -> String {
-    render_as(vm_type(), sandboxes, cpu_override)
+pub fn render(sandboxes: &Path, cpu_override: Option<&str>, options: &MachineOptions) -> String {
+    render_as(vm_type(), sandboxes, cpu_override, options)
 }
 
 /// The template's `networkOpts` block: Lima takes `hostLoopback` for `vz` only ("not supported
@@ -195,10 +196,10 @@ pub fn render(sandboxes: &Path, cpu_override: Option<&str>) -> String {
 const HOST_LOOPBACK: &str = "networkOpts:\n  # The guest cannot reach the PC's loopback services through host.lima.internal.\n  hostLoopback: false\n";
 
 /// [`TEMPLATE`] for `vm_type`, with the sandboxes folder as its one mount.
-pub fn render_as(vm_type: &str, sandboxes: &Path, cpu_override: Option<&str>) -> String {
+pub fn render_as(vm_type: &str, sandboxes: &Path, cpu_override: Option<&str>, options: &MachineOptions) -> String {
     // A JSON string is a valid YAML double-quoted scalar: spaces and quotes stay safe.
     let location = Value::String(sandboxes.to_string_lossy().into_owned()).to_string();
-    let text = TEMPLATE.replace("@SANDBOXES@", &location).replace("@CPUS@", &cpus(cpu_override).to_string()).replace("@VMTYPE@", vm_type);
+    let text = TEMPLATE.replace("@SANDBOXES@", &location).replace("@CPUS@", &cpus(cpu_override).to_string()).replace("@DISK@", &options.disk_gb.to_string()).replace("@VMTYPE@", vm_type);
     if vm_type == VZ { text } else { text.replace(HOST_LOOPBACK, "") }
 }
 
@@ -219,7 +220,7 @@ pub async fn setup_lima(name: &str) -> Value {
     };
     let folder = lima_folder_in(&tools);
     let (yaml, existing) = (home.join(format!("{name}.yaml")), home.join(name).join("lima.yaml"));
-    let text = render(&paths::root(), std::env::var(CPU_OVERRIDE_ENV).ok().as_deref());
+    let text = slow_vm::tune(render(&paths::root(), std::env::var(CPU_OVERRIDE_ENV).ok().as_deref(), &MachineOptions::this_ducky()));
     let (at, quarantined, sandboxes) = (yaml.clone(), folder.clone(), paths::root());
     #[allow(clippy::disallowed_methods)] // a blocking thread
     let prepared = tokio::task::spawn_blocking(move || {
@@ -258,17 +259,25 @@ pub async fn setup_lima(name: &str) -> Value {
     }
 }
 
+/// `limactl start`'s arguments. `yaml`: the template of a machine that does not exist yet; one
+/// that does is started by its name with the settings it was made with, whatever was chosen since.
+pub fn start_args(name: &str, yaml: Option<&Path>) -> Vec<String> {
+    let mut args: Vec<String> = ["start", "--tty=false"].map(String::from).into();
+    args.extend(slow_vm::start_args());
+    match yaml {
+        Some(yaml) => args.extend([format!("--name={name}"), yaml.to_string_lossy().into_owned()]),
+        None => args.push(name.into()),
+    }
+    args
+}
+
 /// One `limactl start` of `name` (from `yaml` the first time): Ok, or the error to show.
 async fn start_once(limactl: &Path, home: &Path, name: &str, yaml: &Path, exists: bool) -> Result<(), String> {
     let mut command = tokio::process::Command::new(limactl);
-    command.env("LIMA_HOME", home).arg("start").arg("--tty=false");
-    if exists {
-        command.arg(name);
-    } else {
-        command.arg(format!("--name={name}")).arg(yaml);
-    }
+    command.env("LIMA_HOME", home).args(start_args(name, (!exists).then_some(yaml)));
+    let limit = slow_vm::patience(Duration::from_secs(1800));
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(1800), command.output()).await {
+    match tokio::time::timeout(limit, command.output()).await {
         Ok(Ok(out)) if out.status.success() => Ok(()),
         Ok(Ok(out)) => {
             let said = String::from_utf8_lossy(&out.stderr);
@@ -276,7 +285,7 @@ async fn start_once(limactl: &Path, home: &Path, name: &str, yaml: &Path, exists
             Err(format!("limactl start failed: {}", said.chars().skip(said.chars().count().saturating_sub(800)).collect::<String>()))
         }
         Ok(Err(error)) => Err(format!("limactl: {error}")),
-        Err(_) => Err("limactl start took longer than 1800 s".into()),
+        Err(_) => Err(format!("limactl start took longer than {} s", limit.as_secs())),
     }
 }
 
@@ -314,6 +323,8 @@ pub const DNS_PORT: u16 = 53;
 pub const HOST_CHAIN: &str = "DUCKY-HOST";
 /// The host block's first step: iptables and ip6tables (Fedora's `iptables-nft`) are there.
 pub const INSTALL_IPTABLES: &str = "command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 || dnf -y install --best iptables-nft";
+/// `nft` for the home-network block (`windows::lan_script`), and the kernel parts its rules need.
+pub const INSTALL_NFT: &str = "command -v nft >/dev/null 2>&1 || dnf -y install --best nftables";
 /// One apply at a time in the guest: every process that finds the VM ready re-applies the
 /// block, and two at once flushed each other's chain between a refill and its read-back
 /// (`ip6tables: Bad rule (does a matching rule exist in that chain?)`).
@@ -344,7 +355,7 @@ pub fn host_block_rules(addresses: &[std::net::IpAddr]) -> String {
 pub fn host_block_rules_for(vm_type: &str, addresses: &[std::net::IpAddr]) -> String {
     // The guest image's provisioning installs iptables-nft; a VM made before that (or whose
     // install failed) gets it here. No iptables after this, no rules: the apply fails.
-    let mut lines = vec!["set -e".to_string(), INSTALL_IPTABLES.to_string(), ONE_APPLY.to_string()];
+    let mut lines = vec!["set -e".to_string(), INSTALL_IPTABLES.to_string(), ONE_APPLY.to_string(), INSTALL_NFT.to_string(), super::windows::LAN_MODULES_SCRIPT.to_string(), super::windows::bridge_default_script()];
     for table in ["iptables", "ip6tables"] {
         lines.push(format!("{table} -N {HOST_CHAIN} 2>/dev/null || true"));
         lines.push(format!("{table} -F {HOST_CHAIN}"));
@@ -404,12 +415,25 @@ pub fn host_status(applied: Result<usize, String>) -> Value {
 /// Apply [`host_block_rules_for`] this computer's VM type for `addresses` as root in the guest
 /// through `limactl shell`.
 pub async fn apply_host_block(limactl: &Path, lima_home: &Path, name: &str, addresses: &[std::net::IpAddr]) -> Value {
-    use tokio::io::AsyncWriteExt;
     let script = host_block_rules_for(vm_type(), addresses);
+    let applied = guest_sh(limactl, lima_home, name, true, &script).await.map(|_| blockable(addresses).len());
+    let host = host_status(applied.map_err(|error| format!("the guest firewall refused the rules: {error}")));
+    // The cluster's VM runs its containers as root: no rootless namespace to close there.
+    if host["host_blocked"] != true || name == super::cluster::LIMA_INSTANCE {
+        return host;
+    }
+    let lan = guest_sh(limactl, lima_home, name, false, &super::windows::lan_script()).await;
+    super::windows::with_lan(host, lan.and_then(|said| super::windows::lan_closed(&said)))
+}
+
+/// `script` over stdin in the guest's shell, as root or as Lima's user (who runs Podman).
+async fn guest_sh(limactl: &Path, lima_home: &Path, name: &str, root: bool, script: &str) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
     let mut command = tokio::process::Command::new(limactl);
     command
         .env("LIMA_HOME", lima_home)
-        .args(["shell", "--workdir", "/", name, "sudo", "sh", "-s"])
+        .args(["shell", "--workdir", "/", name])
+        .args(if root { &["sudo", "sh", "-s"][..] } else { &["sh", "-s"][..] })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -421,12 +445,12 @@ pub async fn apply_host_block(limactl: &Path, lima_home: &Path, name: &str, addr
         }
         let out = child.wait_with_output().await.map_err(|error| error.to_string())?;
         if !out.status.success() {
-            return Err(format!("the guest firewall refused the rules: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
-        Ok(blockable(addresses).len())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let applied = tokio::time::timeout(Duration::from_secs(60), run).await.unwrap_or_else(|_| Err("limactl shell took longer than 60 s".into()));
-    host_status(applied)
+    let limit = slow_vm::patience(Duration::from_secs(60));
+    tokio::time::timeout(limit, run).await.unwrap_or_else(|_| Err(format!("limactl shell took longer than {} s", limit.as_secs())))
 }
 
 /// Read this computer's current addresses (macOS `ifconfig`, Linux `ip -o addr`) and block
@@ -524,7 +548,7 @@ mod tests {
 
     #[test]
     fn lima_yaml_is_vz_and_mounts_only_the_sandboxes_folder() {
-        let text = render_as(VZ, Path::new("/Users/a b/Library/Application Support/UEFN-Ducky/sandboxes"), None);
+        let text = render_as(VZ, Path::new("/Users/a b/Library/Application Support/UEFN-Ducky/sandboxes"), None, &MachineOptions::default());
         assert!(text.contains("\nvmType: vz\n") && text.contains("\ncpus: 2\n") && text.contains("\nmemory: 2GiB\n") && text.contains("\ndisk: 20GiB\n"));
         assert!(!text.contains('@'), "an unfilled value: {text}");
         let mounts: Vec<&str> = text.lines().filter(|line| line.trim_start().starts_with("- location:")).collect();
@@ -536,31 +560,39 @@ mod tests {
         assert!(text.contains(r#"unqualified-search-registries = ["docker.io"]"#));
         assert!(text.contains("  hostLoopback: false\n"));
         // The test-only CPU override only ever shrinks the VM.
-        assert!(render(Path::new("/s"), Some("1")).contains("\ncpus: 1\n"));
+        assert!(render(Path::new("/s"), Some("1"), &MachineOptions::default()).contains("\ncpus: 1\n"));
         for bad in ["0", "64", "two"] {
-            assert!(render(Path::new("/s"), Some(bad)).contains("\ncpus: 2\n"), "{bad}");
+            assert!(render(Path::new("/s"), Some(bad), &MachineOptions::default()).contains("\ncpus: 2\n"), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_chosen_disk_size_goes_into_the_template() {
+        let default = render_as(QEMU, Path::new("/s"), None, &MachineOptions::default());
+        let chosen = render_as(QEMU, Path::new("/s"), None, &MachineOptions { disk_gb: 60, ..Default::default() });
+        assert!(chosen.contains("\ndisk: 60GiB\n"), "{chosen}");
+        assert_eq!(chosen.replace("disk: 60GiB", "disk: 20GiB"), default, "nothing else changes");
     }
 
     #[test]
     fn linux_gets_a_qemu_vm_with_the_same_one_mount() {
         assert_eq!(vm_type(), if cfg!(target_os = "linux") { QEMU } else { VZ });
-        let text = render_as(QEMU, Path::new("/home/a b/.local/share/UEFN-Ducky/sandboxes"), None);
+        let text = render_as(QEMU, Path::new("/home/a b/.local/share/UEFN-Ducky/sandboxes"), None, &MachineOptions::default());
         assert!(text.contains("\nvmType: qemu\n") && !text.contains("vmType: vz") && !text.contains('@'), "{text}");
         let mounts: Vec<&str> = text.lines().filter(|line| line.trim_start().starts_with("- location:")).collect();
         assert_eq!(mounts, ["- location: \"/home/a b/.local/share/UEFN-Ducky/sandboxes\""]);
         // Lima refuses `hostLoopback` on QEMU: the block is the vz guest's only.
         assert!(!text.contains("networkOpts:") && !text.contains("hostLoopback: false"), "{text}");
         // The rest of the template is shared: one file for both.
-        let vz = render_as(VZ, Path::new("/s"), None);
+        let vz = render_as(VZ, Path::new("/s"), None, &MachineOptions::default());
         assert!(vz.contains(HOST_LOOPBACK));
-        let as_vz = render_as(QEMU, Path::new("/s"), None).replace("vmType: qemu", "vmType: vz").replace("[ \"qemu\" = vz ]", "[ \"vz\" = vz ]").replace("[ \"qemu\" = qemu ]", "[ \"vz\" = qemu ]");
+        let as_vz = render_as(QEMU, Path::new("/s"), None, &MachineOptions::default()).replace("vmType: qemu", "vmType: vz").replace("[ \"qemu\" = vz ]", "[ \"vz\" = vz ]").replace("[ \"qemu\" = qemu ]", "[ \"vz\" = qemu ]");
         assert_eq!(as_vz, vz.replace(HOST_LOOPBACK, ""));
     }
 
     #[test]
     fn lima_yaml_forwards_ports_to_loopback_only() {
-        let text = render_as(VZ, Path::new("/s"), None);
+        let text = render_as(VZ, Path::new("/s"), None, &MachineOptions::default());
         let hosts: Vec<&str> = text.lines().map(str::trim).filter(|line| line.starts_with("hostIP:")).collect();
         assert_eq!(hosts, ["hostIP: 127.0.0.1"]);
         assert!(text.contains("hostSocket: \"{{.Dir}}/sock/podman.sock\""));
@@ -568,7 +600,7 @@ mod tests {
 
     #[test]
     fn lima_yaml_rejects_the_host_gateway() {
-        let text = render_as(VZ, Path::new("/s"), None);
+        let text = render_as(VZ, Path::new("/s"), None, &MachineOptions::default());
         // Containers too (FORWARD), and on every boot: Lima reruns system provision scripts.
         assert!(text.contains("iptables -I $chain 1 -d 192.168.5.2 -j REJECT"));
         assert!(!text.contains("192.168.5.3 -j"), "DNS must stay open");
@@ -581,7 +613,7 @@ mod tests {
         assert!(text.contains("  hostLoopback: false\n"));
         // The port-53 hole is vz's; replies to Lima's SSH and its rewritten DNS are QEMU's.
         assert!(text.contains("if [ \"vz\" = vz ]; then") && text.contains("if [ \"vz\" = qemu ]; then"));
-        let qemu = render_as(QEMU, Path::new("/s"), None);
+        let qemu = render_as(QEMU, Path::new("/s"), None, &MachineOptions::default());
         assert!(qemu.contains("if [ \"qemu\" = vz ]; then") && qemu.contains("--ctorigdst 192.168.5.3 --ctorigdstport 53 -j ACCEPT"));
     }
 
@@ -595,7 +627,7 @@ mod tests {
         let replies = "iptables -A DUCKY-HOST -d 192.168.5.2 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN";
         assert!(script.find(replies).is_some_and(|at| at < script.find("iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT").unwrap()), "{script}");
         assert!(!host_block_rules(&[]).contains("conntrack"));
-        assert!(render_as(QEMU, Path::new("/s"), None).contains("if [ \"qemu\" = qemu ]; then"));
+        assert!(render_as(QEMU, Path::new("/s"), None, &MachineOptions::default()).contains("if [ \"qemu\" = qemu ]; then"));
         for rule in ["iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT", "iptables -A DUCKY-HOST -d 192.168.1.20 -j REJECT", "ip6tables -A DUCKY-HOST -d 2001:db8::20 -j REJECT"] {
             assert!(script.contains(rule), "{rule}\n{script}");
             // Each rule is checked after every add: a missing one fails the script (set -e).
@@ -615,7 +647,7 @@ mod tests {
 
     #[test]
     fn the_guest_always_has_iptables_before_any_rule() {
-        let text = render(Path::new("/s"), None);
+        let text = render(Path::new("/s"), None, &MachineOptions::default());
         // Provisioning retries its installs (Lima reports the VM up even when they failed) and
         // the readiness probe waits for both programs, so a VM without them never starts.
         assert!(text.contains("for try in 1 2 3; do") && text.contains("dnf -y install --best iptables-nft") && text.contains("[ \"$try\" = 3 ] && exit 1"));
@@ -626,6 +658,22 @@ mod tests {
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines[..2], ["set -e", INSTALL_IPTABLES]);
         assert!(!INSTALL_IPTABLES.contains("|| true"));
+    }
+
+    #[test]
+    fn the_guests_containers_get_the_home_block_too() {
+        for vm in [VZ, QEMU] {
+            let script = host_block_rules_for(vm, &[]);
+            assert!(script.contains(INSTALL_NFT) && script.contains(super::super::windows::LAN_MODULES_SCRIPT), "{script}");
+            // A container that names no network passes the rules too.
+            assert!(script.contains(&super::super::windows::bridge_default_script()), "{script}");
+        }
+        let me = include_str!("macos.rs").replace("\r\n", "\n");
+        let apply = &me[me.find("pub async fn apply_host_block").unwrap()..];
+        let apply = &apply[..apply.find("\n}\n").unwrap()];
+        // After the PC's own addresses, as the user, on every apply; never in the cluster's VM.
+        assert!(apply.find("host_status(applied").unwrap() < apply.find("windows::lan_script()").unwrap());
+        assert!(apply.contains("name, false, &super::windows::lan_script()") && apply.contains("cluster::LIMA_INSTANCE"));
     }
 
     #[test]

@@ -27,10 +27,15 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
+from collections.abc import Iterator
 from typing import Any, Callable
 
 from backend.store import account_rows, db
-from backend.store.repos import chat_seal
+from backend.store.repos import chat_seal, live_reply
+from backend.store.repos.chat_folders import (  # noqa: F401
+    DELETED_FOLDER_KEY as _DELETED_FOLDER_KEY, folder_project_id, folders_get, folders_list_all_projects, folders_replace, move_to_project,
+)
+from backend.store.repos.chat_search_text import fts_query as _fts_query, preview as _preview
 from backend.store.repos.chat_seal import prepare_run_message, prepare_save, seal_stored_messages  # noqa: F401
 
 _log = logging.getLogger("uefn_ducky.store")
@@ -78,118 +83,28 @@ def message_search_text(message: dict[str, Any]) -> str:
     if role == "user":
         return str(message.get("text") or message.get("content") or "")
     if role == "assistant":
-        parts = [str(message.get("content") or "")]
-        for block in message.get("blocks") or []:
-            if not isinstance(block, dict):
-                continue
-            name = block.get("name", "")
-            args = block.get("arguments") or {}
-            parts.append(f"{name} {args}")
-            result = block.get("result")
-            if isinstance(result, dict):
-                parts.append(str(result.get("text") or result.get("hint") or ""))
-        return " ".join(p for p in parts if p)
+        return " ".join(p for p in _search_pieces(message) if p)
     return str(message.get("text") or message.get("content") or "")
+
+
+def _search_pieces(message: dict[str, Any]) -> Iterator[str]:
+    """An assistant message's :func:`message_search_text`, a piece at a time."""
+    yield str(message.get("content") or "")
+    for block in message.get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        name = block.get("name", "")
+        args = block.get("arguments") or {}
+        yield f"{name} {args}"
+        result = block.get("result")
+        if isinstance(result, dict):
+            yield str(result.get("text") or result.get("hint") or "")
 
 
 def _owned(conn, conv_id: str, account: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM conversations WHERE id=? AND account_id=?", (conv_id, account)
     ).fetchone() is not None
-
-
-# --------------------------------------------------------------------------- folders
-
-
-def _folder(row, account: str) -> dict[str, Any]:
-    out = dict(row)
-    out["name"] = account_rows.open_cached(str(out.get("name") or ""), account)
-    return out
-
-
-def folders_get(project_id: str) -> list[dict[str, Any]]:
-    account = account_rows.current()
-    rows = db.connect().execute(
-        "SELECT id, name, parent_id, sort_order, group_hub_id FROM folders WHERE account_id=? AND project_id=? "
-        "ORDER BY parent_id, sort_order, id",
-        (account, project_id),
-    ).fetchall()
-    return [_folder(r, account) for r in rows]
-
-
-def folders_list_all_projects() -> list[tuple[str, list[dict[str, Any]]]]:
-    account = account_rows.current()
-    rows = db.connect().execute(
-        "SELECT project_id, id, name, parent_id, sort_order, group_hub_id FROM folders WHERE account_id=? "
-        "ORDER BY project_id, parent_id, sort_order, id",
-        (account,),
-    ).fetchall()
-    by: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        by.setdefault(str(r["project_id"]), []).append(_folder(r, account))
-    return list(by.items())
-
-
-def folder_project_id(folder_id: str) -> str | None:
-    """The project a folder is stored under (the Archive folder is in every project: None)."""
-    if not folder_id or folder_id == "archive":
-        return None
-    row = db.connect().execute(
-        "SELECT project_id FROM folders WHERE account_id=? AND id=? LIMIT 1", (account_rows.current(), folder_id)
-    ).fetchone()
-    return str(row[0]) if row else None
-
-
-def folders_replace(project_id: str, folders: list[dict[str, Any]]) -> None:
-    account = account_rows.current()
-    account_rows.ready(account)
-    rows = [
-        (
-            account,
-            project_id,
-            str(f.get("id", "")),
-            account_rows.seal(str(f.get("name", "")), account),
-            str(f.get("parent_id", "") or ""),
-            float(f.get("sort_order", 0.0) or 0.0),
-            str(f.get("group_hub_id", "") or ""),
-        )
-        for f in folders
-        if f.get("id")
-    ]
-    conn = db.connect()
-    with db.write_txn(conn):
-        # A writer holding a folder list read before a delete must not put the folder back.
-        gone = {
-            str(r[0])[len(_DELETED_FOLDER_KEY):]
-            for r in conn.execute(
-                "SELECT key FROM workspace_state WHERE key >= ? AND key < ?",
-                (_DELETED_FOLDER_KEY, _DELETED_FOLDER_KEY[:-1] + ";"),
-            )
-        }
-        conn.execute("DELETE FROM folders WHERE account_id=? AND project_id=?", (account, project_id))
-        conn.executemany(
-            "INSERT INTO folders(account_id, project_id, id, name, parent_id, sort_order, group_hub_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [row for row in rows if row[2] not in gone],
-        )
-
-
-def move_to_project(target: str, folders: list[tuple[str, str, str]], convs: list[tuple[str, str]]) -> None:
-    """Move folders ``(source project, folder id, new parent)`` and chats ``(chat id, folder)``
-    of the signed-in account onto the ``target`` project, in one transaction."""
-    account = account_rows.current()
-    conn = db.connect()
-    with db.write_txn(conn):
-        for source, folder_id, parent_id in folders:
-            conn.execute(
-                "UPDATE folders SET project_id=?, parent_id=? WHERE account_id=? AND project_id=? AND id=?",
-                (target, parent_id, account, source, folder_id),
-            )
-        for conv_id, folder_id in convs:
-            conn.execute(
-                "UPDATE conversations SET project_id=?, folder_id=? WHERE account_id=? AND id=?",
-                (target, folder_id, account, conv_id),
-            )
 
 
 # --------------------------------------------------------------------------- snapshots
@@ -366,16 +281,18 @@ def _seal_new_parts(conn, parts: dict[str, str], account: str) -> dict[str, tupl
 
 
 def _write_parts(
-    conn, message_id: int, parts: dict[str, str], account: str, sealed: dict[str, tuple[bytes, int]] | None = None
+    conn, message_id: int, parts: dict[str, Any], account: str, sealed: dict[str, tuple[bytes, int]] | None = None,
+    old: Any = None,
 ) -> None:
     """Point the row at exactly *parts*: store new ones (sealed, from *sealed* when it has
-    them), drop refs it no longer uses."""
-    old = {str(r[0]) for r in conn.execute("SELECT hash FROM message_part_refs WHERE message_id=?", (message_id,))}
-    for digest, text in parts.items():
-        if digest in old:
-            continue
+    them), drop refs it no longer uses. A part is its text, or what makes it (a running
+    reply's, see :mod:`live_reply`). *old*: the row's refs when the caller knows them."""
+    if old is None:
+        old = {str(r[0]) for r in conn.execute("SELECT hash FROM message_part_refs WHERE message_id=?", (message_id,))}
+    for digest in parts.keys() - old:
+        text = parts[digest]
         if conn.execute("SELECT 1 FROM message_parts WHERE hash=?", (digest,)).fetchone() is None:
-            blob = (sealed or {}).get(digest) or _seal_part(text, account)
+            blob = (sealed or {}).get(digest) or _seal_part(text() if callable(text) else text, account)
             conn.execute(
                 "INSERT INTO message_parts(hash, data, size, created) VALUES (?, ?, ?, ?)",
                 (digest, *blob, time.time()),
@@ -404,6 +321,7 @@ _PART_KEEP_MAX_BYTES = 1024 * 1024
 _parts_lock = threading.Lock()
 _parts_open: OrderedDict[tuple[str, str], str] = OrderedDict()
 _parts_bytes = 0
+_parts_used: set[tuple[str, str]] = set()  # read or kept since the last forget_unused
 
 
 def _part_cached(account: str, digest: str) -> str | None:
@@ -411,6 +329,7 @@ def _part_cached(account: str, digest: str) -> str | None:
         text = _parts_open.get((account, digest))
         if text is not None:
             _parts_open.move_to_end((account, digest))
+            _parts_used.add((account, digest))
         return text
 
 
@@ -424,9 +343,11 @@ def _part_keep(account: str, digest: str, text: str) -> None:
         if key in _parts_open:
             return
         _parts_open[key] = text
+        _parts_used.add(key)
         _parts_bytes += size
         while _parts_bytes > _PARTS_MAX_BYTES:
-            _, dropped = _parts_open.popitem(last=False)
+            gone, dropped = _parts_open.popitem(last=False)
+            _parts_used.discard(gone)
             _parts_bytes -= sys.getsizeof(dropped)
 
 
@@ -435,7 +356,22 @@ def forget_parts() -> None:
     global _parts_bytes
     with _parts_lock:
         _parts_open.clear()
+        _parts_used.clear()
         _parts_bytes = 0
+
+
+def forget_unused() -> None:
+    """Drop the opened parts and rows nobody read or saved since the last call. The plugin
+    host calls it every few minutes: without it 64 MB of chats that ended hours ago stay."""
+    global _parts_bytes
+    with _parts_lock:
+        for key in [k for k in _parts_open if k not in _parts_used]:
+            _parts_bytes -= sys.getsizeof(_parts_open.pop(key))
+        _parts_used.clear()
+    with _opened_lock:
+        for conv_id in [c for c in _opened if c not in _opened_used]:
+            _opened_drop_chat(conv_id)
+        _opened_used.clear()
 
 
 def _part_reader(packed: Callable[[], dict[str, bytes]], account: str) -> Callable[[str], str | None]:
@@ -546,6 +482,7 @@ _opened_lock = threading.Lock()
 # conv_id -> {seq: (row hash, shell, size)}, least recently loaded chat first.
 _opened: OrderedDict[str, dict[int, tuple[str, Any, int]]] = OrderedDict()
 _opened_size = 0
+_opened_used: set[str] = set()  # chats loaded or saved since the last forget_unused
 
 
 def _copy_containers(value: Any) -> Any:
@@ -598,6 +535,7 @@ def _opened_touch(conv_id: str) -> None:
     with _opened_lock:
         if conv_id in _opened:
             _opened.move_to_end(conv_id)
+            _opened_used.add(conv_id)
 
 
 def _opened_get(conv_id: str, seq: int, h: str) -> Any | None:
@@ -631,6 +569,7 @@ def _opened_store(conv_id: str, seq: int, h: str, shell: tuple[Any, int] | None,
             if not add:
                 return
             rows = _opened[conv_id] = {}
+            _opened_used.add(conv_id)
             while len(_opened) > _OPENED_MAX_CHATS:
                 _opened_drop_chat(next(iter(_opened)))
         elif not add and seq not in rows:
@@ -1005,6 +944,11 @@ def _dirty_span(messages: list[Any], dirty_from: int | None, dirty_rows: list[in
     return sorted({int(s) for s in dirty_rows or () if 0 <= int(s) < tail}), tail
 
 
+def _untouched(known: str | None, h: str, message: Any, key: bytes) -> bool:
+    """*message* (normal hash *h*) is still what its copy read when the row's hash was *known*."""
+    return bool(known) and (known == h or (live_reply.is_live(known) and live_reply.live_hash(message, key) == known))
+
+
 def _encode_rows(
     conn, conv_id: str, messages: list[Any], rows: list[int], tail: int, account: str, key: bytes,
     base: list[str] | None,
@@ -1022,7 +966,8 @@ def _encode_rows(
     prepped: dict[int, tuple] = {}
     for seq, (body, h) in pre.items():
         row = stored.get(seq)
-        if row is not None and (row[0] == h or (base is not None and seq < len(base) and base[seq] == h)):
+        known = base[seq] if base is not None and seq < len(base) else None
+        if row is not None and (row[0] == h or _untouched(known, h, messages[seq], key)):
             continue  # unchanged, or another writer's (theirs): not written
         prepped[seq] = _prep_row(messages[seq], body, h, account, key, digest_of)
     parts = {d: t for prep in prepped.values() for d, t in prep[3].items()}
@@ -1058,7 +1003,7 @@ def _sync_messages(
         row = existing.get(seq)
         known = base[seq] if base is not None and seq < len(base) else None
         got = h
-        if row is not None and row[0] != h and known and h == known:
+        if row is not None and row[0] != h and _untouched(known, h, messages[seq], key):
             # Unchanged here, changed by another writer since this copy read it: theirs is newer.
             got = row[0]
             theirs.append(seq)
@@ -1110,7 +1055,13 @@ def _write_row(
     # Refresh only (loads add); a stale entry after a rollback only misses: the hash differs.
     if refresh:
         _opened_put(conv_id, seq, params[0], source, add=False)
-    if row is not None:
+    if row is not None and params[4] is None:  # a running reply: its search words come at the end
+        message_id = row[1]
+        conn.execute(
+            "UPDATE messages SET hash=?, role=?, ts=?, run_id=?, body=?, fmt=? WHERE id=?",
+            (*params[:4], *params[5:], message_id),
+        )
+    elif row is not None:
         message_id = row[1]
         conn.execute(
             "UPDATE messages SET hash=?, role=?, ts=?, run_id=?, text=?, body=?, fmt=? WHERE id=?",
@@ -1120,11 +1071,14 @@ def _write_row(
         cur = conn.execute(
             "INSERT INTO messages(conv_id, seq, hash, role, ts, run_id, text, body, fmt, account_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (conv_id, seq, *params, account),
+            (conv_id, seq, *params[:4], params[4] or "", *params[5:], account),
         )
         message_id = int(cur.lastrowid)
     if parts or row is not None:
-        _write_parts(conn, message_id, parts, account, sealed)
+        # Refs change only with their row: still the hash this turn wrote last, still its refs.
+        before = getattr(parts, "before", None)
+        known = {"old": before[1]} if row is not None and before and before[0] == row[0] else {}
+        _write_parts(conn, message_id, parts, account, sealed, **known)
 
 
 def upsert_run_message(
@@ -1179,7 +1133,9 @@ def upsert_run_message(
                 "UPDATE conversations SET tool_call_count=?, file_count=? WHERE id=?",
                 (int(stats.get("tool_call_count") or 0), int(stats.get("file_count") or 0), conv_id),
             )
-    if wrote:
+    if wrote and live_reply.is_live(h):
+        _opened_store(conv_id, seq, h, None, add=False)  # copying the reply each save grows with it
+    elif wrote:
         _opened_put(conv_id, seq, h, message, add=False)
     return {"seq": seq, "count": count}
 
@@ -1362,7 +1318,6 @@ def message_hashes_since(conv_id: str, seq: int) -> tuple[int | None, int, list[
 # Deleted chat and folder ids, kept in workspace_state (no new table: an older app must
 # still open this database) so a late save from any process can't re-create them.
 _DELETED_KEY = "deleted_chat:"
-_DELETED_FOLDER_KEY = "deleted_folder:"
 _DELETED_KEEP_S = 30 * 86400
 
 
@@ -1427,30 +1382,6 @@ def conv_max_sort_order(project_id: str, folder_id: str) -> float:
 
 
 # --------------------------------------------------------------------------- search
-
-
-def _fts_query(query: str) -> str:
-    terms = [t.replace('"', '""') for t in query.split() if t.strip()]
-    if not terms:
-        return ""
-    and_q = " ".join(f'"{t}"' for t in terms)
-    if len(terms) > 1:
-        joined = "_".join(terms)
-        return f'({and_q}) OR "{joined}"'
-    return and_q
-
-
-_PREVIEW_WORDS = 12
-
-
-def _preview(text: str, query: str) -> str:
-    """About a dozen words around the first one the query matched."""
-    wanted = set(account_rows.words(query))
-    chunks = text.split()
-    at = next((i for i, chunk in enumerate(chunks) if wanted & set(account_rows.words(chunk))), 0)
-    start = max(0, at - _PREVIEW_WORDS // 2 + 1)
-    shown = chunks[start:start + _PREVIEW_WORDS]
-    return ("…" if start else "") + " ".join(shown) + ("…" if start + _PREVIEW_WORDS < len(chunks) else "")
 
 
 def search_messages(project_id: str, query: str, *, limit: int = 200) -> list[dict[str, Any]]:

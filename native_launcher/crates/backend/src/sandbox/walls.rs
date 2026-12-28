@@ -405,7 +405,16 @@ fn rules_at(os: Os, owner: &str, sandbox: &Path, letters: Option<windows::Letter
     };
     // The person's Allow is the only switch (the same read as the badge, `sandbox::native_walls`).
     let local_servers = super::local_servers::allowed(owner);
-    let rules = rules_in(os, sandbox, &profile.home, &tools, owner, local_servers, git::git_paths(sandbox), letters)?;
+    let mut more = git::git_paths(sandbox);
+    // The one more folder the person let this project read, checked again now. One that fails the
+    // check stays closed; the Extra folder card says why.
+    match super::extra_folders::for_start(owner) {
+        Ok(folder) => more.ro.extend(folder.map(|folder| PathBuf::from(folder.source))),
+        Err(why) => tracing::warn!("{why}"),
+    }
+    let mut rules = rules_in(os, sandbox, &profile.home, &tools, owner, local_servers, more, letters)?;
+    // The project's network rule 'None' closes programs outside a container too.
+    rules.egress &= super::net_rules::native_internet(owner);
     Ok(match os {
         // On its letters Windows makes its own folders (`drives`).
         Os::Windows => rules,
@@ -498,6 +507,8 @@ pub fn hold(os: Os, sandbox: &Path) -> Result<Held, String> {
     if os != Os::Windows {
         linux::make_own(sandbox)?;
     }
+    // All of this start's letters first, or none: then the ones below are there already.
+    let _all = if os == Os::Windows { Some(drives::for_run(sandbox)?) } else { None };
     hold_with(os, sandbox, |path, shared| {
         if !shared {
             drives::lease(path)
@@ -1009,6 +1020,13 @@ mod tests {
     }
 
     #[test]
+    fn the_extra_folder_is_read_only_and_asked_for_at_each_start() {
+        let source = include_str!("walls.rs");
+        let body = &source[source.find("fn rules_at(").unwrap()..source.find("pub fn rules_in(").unwrap()];
+        assert!(body.contains("extra_folders::for_start(owner)") && body.contains("more.ro.extend(") && !body.contains("more.rw"));
+    }
+
+    #[test]
     fn the_rules_are_connected_at_startup() {
         // `connect` hands `rules` to the wrapper; `rules_in` is all of it but the machine reads.
         let sandbox = super::super::paths::root().join("walls-link-chat");
@@ -1160,6 +1178,8 @@ mod tests {
         assert!(body.find("drives::made(&super::paths::tools_root(), \"tools\")?").unwrap() < body.find("hold_with(os, sandbox").unwrap());
         // macOS and Linux: the sandbox's own folders too, before the rules name them to bwrap.
         assert!(body.find("linux::make_own(sandbox)?").unwrap() < body.find("hold_with(os, sandbox").unwrap());
+        // Every letter of the start is taken in one go before they are taken one by one.
+        assert!(body.find("drives::for_run(sandbox)?").unwrap() < body.find("hold_with(os, sandbox").unwrap());
         let base = std::env::temp_dir().join(format!("ducky-tools-folder-{}", std::process::id()));
         let tools = base.join("fresh").join("tools").join("sandbox");
         drives::made(&tools, "tools").unwrap();

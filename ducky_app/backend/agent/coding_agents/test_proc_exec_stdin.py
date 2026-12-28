@@ -45,6 +45,28 @@ def test_default_closes_stdin_after_initial_input(tmp_path):
     assert proc_exec.get_stdin_writer("stdin-default") is None
 
 
+def test_the_running_cli_is_noted_with_its_chat_and_the_note_goes_with_it(tmp_path, monkeypatch):
+    import json
+
+    from backend.skills import discovery
+
+    monkeypatch.setattr(discovery, "appdata_dir", lambda: tmp_path)
+    note = tmp_path / "agent_pids" / "chat-1.json"
+    seen: list[tuple[int, int]] = []
+
+    def _drive(writer: proc_exec.StdinWriter) -> None:
+        seen.append((json.loads(note.read_text(encoding="utf-8"))["pid"], proc_exec.get_process("chat-1").pid))
+        writer.close()
+
+    result, _lines = _run(tmp_path, "chat-1", keep_stdin_open=True, on_stdin_writer=_drive)
+    assert result.returncode == 0
+    assert seen and seen[0][0] == seen[0][1] > 0
+    assert not note.exists()
+    # A chat id is a file name here: one that could leave the folder is not noted.
+    proc_exec._note_pid("../out", 5)
+    assert not (tmp_path / "out.json").exists()
+
+
 def test_keep_open_takes_two_writes_then_eof_on_close(tmp_path):
     def _drive(writer: proc_exec.StdinWriter) -> None:
         def _go() -> None:

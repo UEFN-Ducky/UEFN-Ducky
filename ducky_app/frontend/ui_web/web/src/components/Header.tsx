@@ -1,5 +1,5 @@
 import type { JSX } from "react";
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icons } from "../icons/Icons";
 import { ProjectSelector } from "./ProjectSelector";
 import { ConnectionStatusDropdown } from "./ConnectionStatusDropdown";
@@ -20,7 +20,7 @@ import { QuickOpenBar } from "./quick-open/QuickOpenBar";
 import { useQuickOpenBridge } from "../contexts/QuickOpenBridge";
 import type { ChatLayoutMode, ListenerStatus, ProjectInfo } from "../types/panel";
 import { getApi, isRemote } from "../hooks/usePanelApi";
-import { isMacWindow, isNativeWindowChrome } from "../utils/nativeWindowChrome";
+import { isMacWindow } from "../utils/nativeWindowChrome";
 import { requestOpenSettings } from "../navigation/openSettingsTab";
 import { requestOpenChangesTab } from "../navigation/openChangesTab";
 import { requestOpenWorkflowsTab } from "../navigation/openWorkflowsTab";
@@ -45,6 +45,7 @@ import { ContextMenu, useContextMenuState, type ContextMenuItem } from "./Contex
 import { targetRef, useUiTarget } from "../ui-targets/registry";
 import { ChoiceTriggerFace } from "./ChoiceDropdown";
 import { DropdownPanel } from "./DropdownPanel";
+import { WindowControls } from "./WindowControls";
 import { REMOTE_TRACKPAD_ID } from "./remoteTrackpadMath";
 import type { PluginHeaderButton } from "../hooks/usePluginContributions";
 
@@ -53,7 +54,6 @@ const RemoteTypeToggle = lazy(() => import("./RemoteWindowView").then((m) => ({ 
 const RemoteWindowSelect = lazy(() => import("./RemoteWindowView").then((m) => ({ default: m.RemoteWindowSelect })));
 
 interface HeaderProps {
-  variant?: "main" | "focus";
   isOnline: boolean;
   isWedged?: boolean;
   statusText?: string;
@@ -65,8 +65,6 @@ interface HeaderProps {
   cycleLayoutMode: () => void;
   hasProject: boolean;
   onProjectChanged?: () => void;
-  onCloseWindow?: () => void;
-  onProblemsOpenChange?: (open: boolean) => void;
   showQuickOpen?: boolean;
   watchWindowId?: string;
   onWatchWindowId?: (id: string) => void;
@@ -271,7 +269,6 @@ function PluginHeaderMenu({ buttons }: { buttons: PluginHeaderButton[] }) {
 }
 
 export function Header({
-  variant = "main",
   isOnline,
   isWedged = false,
   statusText,
@@ -282,87 +279,18 @@ export function Header({
   layoutMode,
   cycleLayoutMode,
   onProjectChanged,
-  onCloseWindow,
-  onProblemsOpenChange,
   showQuickOpen = false,
   watchWindowId = "",
   onWatchWindowId,
 }: HeaderProps) {
-  const [isMaximized, setIsMaximized] = useState(false);
-  const isFocus = variant === "focus";
-
   const handleSettingsToggle = () => {
     requestOpenSettings();
   };
 
   const handleClose = () => {
-    if (onCloseWindow) {
-      onCloseWindow();
-      return;
-    }
     const api = getApi();
     if (api) void api.hide_window();
   };
-
-  const handleMinimize = () => {
-    const api = getApi();
-    if (api) void api.minimize_window();
-  };
-
-  const handleMaximize = async () => {
-    const api = getApi();
-    if (!api) return;
-    const next = await api.toggle_maximize();
-    setIsMaximized(next);
-  };
-
-  // Native chrome publishes this window's OS state. Observe it locally instead of
-  // spawning API workers and JS replies throughout every resize gesture.
-  // Other platforms retain the resize-based fallback.
-  useEffect(() => {
-    let cancelled = false;
-    let throttle: ReturnType<typeof setTimeout> | null = null;
-
-    const sync = () => {
-      if (isRemote()) return;
-      if (isNativeWindowChrome()) {
-        setIsMaximized(document.documentElement.classList.contains("window-maximized"));
-        return;
-      }
-      const api = getApi();
-      if (!api?.is_window_maximized) return;
-      void api.is_window_maximized()
-        .then((max) => {
-          if (!cancelled && !isNativeWindowChrome()) setIsMaximized(!!max);
-        })
-        .catch(() => {});
-    };
-
-    const onResize = () => {
-      if (isNativeWindowChrome()) return;
-      if (throttle) return; // coalesce a resize-drag burst
-      sync(); // leading edge → instant flip on double-click maximise/restore
-      throttle = setTimeout(() => {
-        throttle = null;
-        sync(); // trailing edge → settle to the final state
-      }, 150);
-    };
-
-    const observer = new MutationObserver(() => {
-      if (isNativeWindowChrome()) sync();
-    });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-    sync(); // initial: window may already be maximised (e.g. restored session)
-    window.addEventListener("pywebviewready", sync);
-    window.addEventListener("resize", onResize);
-    return () => {
-      cancelled = true;
-      if (throttle) clearTimeout(throttle);
-      observer.disconnect();
-      window.removeEventListener("pywebviewready", sync);
-      window.removeEventListener("resize", onResize);
-    };
-  }, []);
 
   const connectionStatus: ListenerStatus = listenerStatus ?? {
     online: isOnline,
@@ -373,7 +301,7 @@ export function Header({
     uefn_project_name: uefnProjectName,
   };
   const nav = useNavigationHistoryOptional();
-  const showNav = !isFocus && !!nav;
+  const showNav = !!nav;
   const headerActions = useAppHeaderActions();
   const { leftRailOpen, rightRailOpen, hasRightPanels, toggleRightRail, leftRailEnabled, rightRailEnabled } =
     useRightRailOpen();
@@ -386,8 +314,8 @@ export function Header({
   // Plugin buttons show as soon as a plugin is installed, project or not: they were hidden
   // until a project opened, so a fresh install showed none (Ducky Account included).
   const listedHeaderButtons = useMemo(
-    () => (isFocus ? [] : listedPluginHeaderButtons(pluginContrib.header_buttons)),
-    [isFocus, pluginContrib.header_buttons],
+    () => listedPluginHeaderButtons(pluginContrib.header_buttons),
+    [pluginContrib.header_buttons],
   );
   const pluginHeaderButtons = useMemo(
     () =>
@@ -397,8 +325,8 @@ export function Header({
     [headerBtnVisible, listedHeaderButtons],
   );
   const allPluginHeaderMenus = useMemo(
-    () => (isFocus ? [] : sortPluginHeaderButtons(pluginContrib.header_menus ?? [])),
-    [isFocus, pluginContrib.header_menus],
+    () => sortPluginHeaderButtons(pluginContrib.header_menus ?? []),
+    [pluginContrib.header_menus],
   );
   const pluginHeaderMenus = useMemo(
     () =>
@@ -542,7 +470,7 @@ export function Header({
     });
   }
   const handleHeaderContextMenu = (e: React.MouseEvent) => {
-    if (isFocus || headerMenuItems.length === 0) return;
+    if (headerMenuItems.length === 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest(".window-controls, input, textarea, [contenteditable='true']")) return;
     headerMenu.open(e, null);
@@ -595,7 +523,7 @@ export function Header({
 
   // Phones: these tools sit in the Ducky menu, not the header.
   const phoneTools =
-    compactHeader && !isFocus
+    compactHeader
       ? (close: () => void) => (
           <HeaderToolIcons
             onDone={close}
@@ -661,7 +589,7 @@ export function Header({
       ref={headerTargetRef}
       data-platform={mac ? "mac" : undefined}
       onContextMenu={handleHeaderContextMenu}
-      className={`glass-panel app-header${isFocus ? " app-header--focus" : ""} drag-region app-drag-surface${compactHeader ? " app-header--compact" : ""}${isRemote() ? " app-header--remote" : ""}${streaming ? " app-header--streaming" : ""}${mac ? " app-header--mac" : ""}`}
+      className={`glass-panel app-header drag-region app-drag-surface${compactHeader ? " app-header--compact" : ""}${isRemote() ? " app-header--remote" : ""}${streaming ? " app-header--streaming" : ""}${mac ? " app-header--mac" : ""}`}
     >
       <div id="ducky-skin-header" className="ducky-skin-slot ducky-skin-slot--header" aria-hidden="true" />
       <div className="app-header-left">
@@ -677,11 +605,11 @@ export function Header({
                   if (streaming) onWatchWindowId?.("");
                   handleSettingsToggle();
                 }}
-                tabsTab={compactHeader && !isFocus}
+                tabsTab={compactHeader}
                 tools={phoneTools}
                 onMenuAction={streaming ? () => onWatchWindowId?.("") : undefined}
                 extra={
-                  !isFocus && isRemote() ? (
+                  isRemote() ? (
                     <ProjectSelector
                       embedded
                       project={project}
@@ -694,13 +622,7 @@ export function Header({
                 }
               />
             </span>
-            {isFocus ? (
-              project.path?.trim() ? (
-                <span className="app-header-project-label" title={project.path}>
-                  {project.name}
-                </span>
-              ) : null
-            ) : isRemote() ? null : (
+            {isRemote() ? null : (
               <ProjectSelector
                 project={project}
                 onProjectChanged={onProjectChanged}
@@ -712,49 +634,39 @@ export function Header({
           </div>
       </div>
 
-      {isFocus ? (
-        <div className="app-header-drag-fill drag-region app-drag-surface" aria-hidden="true" />
-      ) : null}
-
-      {!isFocus ? (
-        <div
-          ref={centerRef}
-          className="app-header-center drag-region app-drag-surface"
-          data-header-menu
-        >
-          {compactHeader ? null : (
-            <>
-              {navButtons}
-              {showSearch ? <QuickOpenBar /> : null}
-              {showLeftSidebarToggle ? (
-                <button
-                  type="button"
-                  onClick={onCycleLayout}
-                  className={`icon-btn no-drag sidebar-toggle-btn sidebar-toggle-btn--${layoutMode}`}
-                  title={layoutToggle.title}
-                >
-                  <LayoutToggleIcon />
-                </button>
-              ) : null}
-              {showRightSidebarToggle ? (
-                <button
-                  type="button"
-                  onClick={onToggleRight}
-                  className={`icon-btn no-drag sidebar-toggle-btn sidebar-toggle-btn--right sidebar-toggle-btn--${rightRailOpen ? "full" : "sidebarHidden"} ${rightSidebarEnabled ? "" : "is-disabled"}`}
-                  title={rightRailToggle.title}
-                >
-                  <RightRailToggleIcon />
-                </button>
-              ) : null}
-            </>
-          )}
-          {pluginHeader}
-        </div>
-      ) : showSearch ? (
-        <div className="app-header-center drag-region app-drag-surface">
-          <QuickOpenBar />
-        </div>
-      ) : null}
+      <div
+        ref={centerRef}
+        className="app-header-center drag-region app-drag-surface"
+        data-header-menu
+      >
+        {compactHeader ? null : (
+          <>
+            {navButtons}
+            {showSearch ? <QuickOpenBar /> : null}
+            {showLeftSidebarToggle ? (
+              <button
+                type="button"
+                onClick={onCycleLayout}
+                className={`icon-btn no-drag sidebar-toggle-btn sidebar-toggle-btn--${layoutMode}`}
+                title={layoutToggle.title}
+              >
+                <LayoutToggleIcon />
+              </button>
+            ) : null}
+            {showRightSidebarToggle ? (
+              <button
+                type="button"
+                onClick={onToggleRight}
+                className={`icon-btn no-drag sidebar-toggle-btn sidebar-toggle-btn--right sidebar-toggle-btn--${rightRailOpen ? "full" : "sidebarHidden"} ${rightSidebarEnabled ? "" : "is-disabled"}`}
+                title={rightRailToggle.title}
+              >
+                <RightRailToggleIcon />
+              </button>
+            ) : null}
+          </>
+        )}
+        {pluginHeader}
+      </div>
 
       <div className="app-header-trailing" data-header-menu>
         {/* Watching a PC window: team and notifications are Ducky's, so they wait until you're back. */}
@@ -792,7 +704,6 @@ export function Header({
             <span className="app-header-problems">
               <VerseProblemsDropdown
                 {...problemsAction}
-                onOpenChange={onProblemsOpenChange}
                 workflow={showWorkflow ? workflowAction : null}
               />
             </span>
@@ -862,29 +773,7 @@ export function Header({
           ) : null}
         </Suspense>
 
-        {isRemote() || mac ? null : (
-        <div className="window-controls">
-          <button type="button" onClick={handleMinimize} className="window-control-btn no-drag" title="Minimize">
-            <Icons.Minimize />
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleMaximize()}
-            className="window-control-btn no-drag"
-            title={isMaximized ? "Restore" : "Maximize"}
-          >
-            {isMaximized ? <Icons.WindowRestore /> : <Icons.Maximize />}
-          </button>
-          <button
-            type="button"
-            onClick={handleClose}
-            className="window-control-btn is-close no-drag"
-            title={isFocus ? "Close" : "Hide to tray"}
-          >
-            <Icons.Close />
-          </button>
-        </div>
-        )}
+        <WindowControls onClose={handleClose} closeTitle="Hide to tray" />
       </div>
       {headerMenu.menu ? (
         <ContextMenu

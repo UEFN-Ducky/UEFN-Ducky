@@ -271,7 +271,12 @@ fn live_forgetting_deletes_locked_logins_too() {
     let pc = Pc::new();
     let dir = locked_after_restart(&pc, "keep");
     person_presses(true);
-    assert_eq!(ask("browser_pane_logins", &[json!("forget")]), json!({"ok": true}));
+    let answer = ask("browser_pane_logins", &[json!("forget")]);
+    // A file in use can't take a new name, not even its own.
+    let mut left = Vec::new();
+    every_file(&dir, &mut left);
+    left.retain(|file| std::fs::rename(file, file).is_err());
+    assert_eq!(answer, json!({"ok": true}), "in use: {left:?}");
     assert_eq!(questions().len(), 1, "Ducky's own box asked");
     assert_eq!(pc.answer(TAB), LOST);
     assert_eq!(stand_in::asked(), 0);

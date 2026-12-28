@@ -1,7 +1,8 @@
 //! What ends when a chat's turn is cancelled, its sandbox is cleared, or Ducky shuts down.
 //!
 //! Only the chat's own things go: its terminals (by their folder inside its sandbox), its
-//! programs, its relay forwards, its worktrees, its VM box and its seats on shared networks. Another chat's terminal or
+//! programs, its relay forwards, its worktrees, its clusters, its VM box, its seats on shared networks
+//! and what was saved for it (variables, kit answers, its template, its history). Another chat's terminal or
 //! program is never touched, nor any program Ducky didn't start. The sandbox folder itself
 //! is the caller's to remove (after this, so nothing still holds it).
 
@@ -87,6 +88,13 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
         answer["worktrees_removed"] = json!(gitops::remove_worktrees(conv_id).await);
     }
     if todo.vm_box {
+        // While the sandbox folder is still there: a cluster's claims are checked against it.
+        let (removed, kept) = super::tools::clear_chat_clusters(conv_id).await;
+        for (key, rows) in [("clusters_removed", removed), ("clusters_kept", kept)] {
+            if !rows.is_empty() {
+                answer[key] = json!(rows);
+            }
+        }
         match remove_box(conv_id).await {
             Ok(removed) => answer["box_removed"] = json!(removed),
             Err(error) => {
@@ -96,6 +104,8 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
         }
         // Other chats on a shared network stop listing a cleared one.
         answer["networks_left"] = leave_networks(conv_id).await;
+        // After the box: until it is gone it still runs from its template's image.
+        forget_choices(conv_id).await;
     }
     // After every stop (nothing walled still uses the folders), before the caller deletes
     // the sandbox. A sweep that fails is recorded; the teardown goes on.
@@ -111,6 +121,22 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
         }
     }
     answer
+}
+
+/// What Ducky saved for a chat's sandbox outside its folder: the template it started from, how
+/// far its kit is, its variables and its meters' history.
+pub async fn forget_choices(conv_id: &str) {
+    let cid = conv_id.to_string();
+    let done = tokio::task::spawn_blocking(move || {
+        super::templates::forget(&cid);
+        super::kit::forget(&cid);
+        super::stats_tool::forget_sandbox(&cid);
+        super::env_store::forget(&cid)
+    })
+    .await;
+    if let Ok(Err(why)) = done {
+        eprintln!("[sandbox] the saved variables of {conv_id} stay: {why}");
+    }
 }
 
 /// Ducky quitting: every chat's programs and forwards; how many programs there were. Its VM and
@@ -338,6 +364,8 @@ mod tests {
         let chat = &chat[..chat.find("\n}\n").unwrap()];
         let (boxed, left) = (chat.find("if todo.vm_box {").unwrap(), chat.find("leave_networks(conv_id).await").unwrap());
         assert!(boxed < left && left < chat.find("if todo.sweep {").unwrap());
+        let (clusters, gone, choices) = (chat.find("clear_chat_clusters(conv_id)").unwrap(), chat.find("remove_box(conv_id)").unwrap(), chat.find("forget_choices(conv_id)").unwrap());
+        assert!(boxed < clusters && clusters < gone && gone < choices, "a clear and a chat's delete both take the clusters and what was saved");
         assert!(!steps(Why::Cancel).vm_box && !steps(Why::Shutdown).vm_box, "a cancel or a quit keeps the seats");
     }
 

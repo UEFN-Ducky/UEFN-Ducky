@@ -18,7 +18,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev xvfb
+      # The backend's startup test runs the real plugin host, which needs the app's Python packages.
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13.17" }
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libportaudio2 xvfb
+      - run: python -m pip install -r requirements.txt
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher }

@@ -297,6 +297,64 @@ FIELD_META: dict[str, FieldMeta] = {
         "Sandbox VM idle stop (minutes)", "Agent", settable=True, value_range=(1, 240),
         description="Minutes an idle sandbox VM stays up before Ducky stops it (1–240).",
     ),
+    # Never settable: these open the sandbox further, delete or move data. Only the person's
+    # own click in the Sandbox tab writes them, never ducky_settings_set.
+    "sandbox_data_dir": FieldMeta(
+        "Sandbox data folder", "Agent",
+        description="Folder the sandbox's Linux VM keeps its data in. Empty = Ducky's own.",
+    ),
+    "sandbox_vm_disk_gb": FieldMeta(
+        "Sandbox VM disk (GB)", "Agent", value_range=(0, 2048),
+        description="Largest size of the sandbox VM's disk (0–2048 GB). 0 = as it was made.",
+    ),
+    "sandbox_cleanup_days": FieldMeta(
+        "Sandbox cleanup after (days)", "Agent", value_range=(0, 365),
+        description="Clean up sandbox data unused for this many days (0–365). 0 = never.",
+    ),
+    "sandbox_cleanup_gb": FieldMeta(
+        "Sandbox cleanup past (GB)", "Agent", value_range=(0, 2048),
+        description="Clean up sandbox data past this many GB (0–2048). 0 = never.",
+    ),
+    "sandbox_autostart": FieldMeta(
+        "Sandbox projects that start with Ducky", "Agent",
+        description="Sandbox projects Ducky starts when it opens.",
+    ),
+    "sandbox_slow_vm": FieldMeta(
+        "Sandbox slow VM", "Agent",
+        description="Run sandboxes in a slow, emulated VM on a PC without hardware virtualization.",
+    ),
+    "sandbox_project_budgets": FieldMeta(
+        "Sandbox budgets per project", "Agent",
+        description="Memory (GB) and cores per sandbox project, inside the containers budget. 0 = no limit of its own.",
+    ),
+    "sandbox_proxy": FieldMeta(
+        "Sandbox proxy", "Agent",
+        description="Proxy the sandbox uses. Never a password: the saved secrets hold it.",
+    ),
+    "sandbox_certs": FieldMeta(
+        "Sandbox certificates", "Agent",
+        description="Certificates the sandbox trusts besides the usual ones.",
+    ),
+    "sandbox_mirrors": FieldMeta(
+        "Sandbox registry mirrors", "Agent",
+        description="Registry mirrors the sandbox pulls images from.",
+    ),
+    "sandbox_home_ports": FieldMeta(
+        "Sandbox ports on the home network", "Agent",
+        description="Let a sandbox port be opened to the home network. User-only setting.",
+    ),
+    "sandbox_own_kubectl": FieldMeta(
+        "Own kubectl on the sandbox cluster", "Agent",
+        description="Let your own kubectl reach the sandbox cluster. User-only setting.",
+    ),
+    "sandbox_engine_door": FieldMeta(
+        "Own tools on the sandbox engine", "Agent",
+        description="Let your own tools reach the sandbox engine. User-only setting.",
+    ),
+    "sandbox_notices": FieldMeta(
+        "Sandbox notifications", "Agent",
+        description="Which sandbox events send a notification.",
+    ),
     "prompt_caching_enabled": FieldMeta(
         "Legacy provider cache markers fallback", "LLMs", settable=True
     ),

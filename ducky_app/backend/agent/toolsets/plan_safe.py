@@ -17,6 +17,7 @@ ASK_READ_TOOLS = frozenset({
     "workspace_list_verse_errors", "workspace_editor_get_state",
     "web_search", "web_fetch", "web_video", "web_github", "sandbox_open", "sandbox_look", "sandbox_output", "sandbox_stack_logs",
     "sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats",
+    "sandbox_image_search", "sandbox_image_report", "sandbox_revisions", "sandbox_connections",
     "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find",
     "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template",
     "ducky_list_plan_templates",

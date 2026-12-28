@@ -675,7 +675,7 @@ def announce_private_member_talk(member_conv_id: str, *, push: PushFn | None = N
 
 
 _SENDER_LINE = re.compile(r"^\[ducky:agent-message\] from (?:(.*?) \(chat [^)\s]+\)|chat (\S+))")
-_FENCE_LINE = re.compile(r"^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?untrusted:[\w-]+>>>)$")
+_FENCE_LINE = re.compile(r"^(?:\[ducky:untrusted-content [^\]]*\].*|<<<(?:end )?(?:untrusted:[\w-]+|agent-text)>>>)$")
 
 
 def _turn_origin(plain: str) -> tuple[str, str]:
@@ -695,8 +695,7 @@ def _turn_origin(plain: str) -> tuple[str, str]:
                  if ln.startswith("[ducky:agent-notice]")]
         return "Team notice", " ".join(lines[:1])
     if plain.startswith("[ducky:agent-message]"):
-        sender = "Another ducky"
-        kind = "Message from"
+        sender, kind = "Another ducky", "Message from"
         body: list[str] = []
         for line in plain.splitlines():
             match = _SENDER_LINE.match(line.strip())
@@ -706,12 +705,13 @@ def _turn_origin(plain: str) -> tuple[str, str]:
             if line.startswith("[ducky:agent-message]"):
                 if "assignment from your group leader" in line:
                     kind = "Assignment from"
+                elif "Urgent, from your group leader" in line:
+                    kind = "Urgent from"
                 elif "This answers your request" in line and kind != "Assignment from":
                     kind = "Answer from"
                 continue
-            if _FENCE_LINE.match(line.strip()):
-                continue
-            body.append(line)
+            if not _FENCE_LINE.match(line.strip()):
+                body.append(line)
         return f"{kind} {sender}", "\n".join(body).strip()
     return "The user asked me privately", plain
 

@@ -12,13 +12,11 @@ describe("web completion details", () => {
 
   it.each(["", "{}", "Codex MCP"])("does not mistake missing native result details for empty search: %s", (result) => {
     const { container } = card(result, { query: "Codex MCP" });
-    expect(container.textContent).toContain("Result details unavailable");
-    expect(container.textContent).not.toContain("No results.");
-    expect(container.textContent).not.toContain("Searching the web");
+    expect(container.textContent).toBe('Searched for "Codex MCP"');
   });
 
-  it("reserves No results for an explicit empty search", () => {
-    expect(card('{"ok":true,"results":[]}').container.textContent).toContain("No results.");
+  it("reserves No result for an explicit empty search", () => {
+    expect(card('{"ok":true,"results":[]}').container.textContent).toBe("No result");
   });
 
   it.each(["web_fetch", "web_search"])("preserves returned page text and its safe link for %s", (name) => {
@@ -63,7 +61,7 @@ describe("web completion details", () => {
   it("preserves successful plain text without calling it empty", () => {
     const { container } = card("MCP server configuration reference", { url: "https://example.com" }, "web_fetch");
     expect(container.textContent).toContain("MCP server configuration reference");
-    expect(container.textContent).not.toContain("No results.");
+    expect(container.textContent).not.toContain("No result");
   });
 });
 
@@ -94,7 +92,7 @@ describe("WebSearchBody", () => {
     expect(container.textContent).toContain("A red disc on a white field.");
     const link = container.querySelector("a");
     expect(link?.getAttribute("href")).toBe("https://example.com/japan");
-    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("img:not(.web-site-icon)")).toBeNull();
   });
 
   it("shows https pictures from the search card and skips other srcs", () => {
@@ -163,7 +161,7 @@ describe("WebSearchBody", () => {
       />,
     );
     expect(container.textContent).toContain("UEFN listener offline on port 4200");
-    expect(container.textContent).not.toContain("Web lookup failed");
+    expect(container.textContent).not.toContain("The search did not work");
   });
 });
 

@@ -245,18 +245,48 @@ fn played(copy: &Path) -> Result<String, String> {
     client_path(&copy.to_string_lossy()).ok_or_else(|| format!("Podman can't be given the checked copy: {}", copy.display()))
 }
 
-/// `sandbox_kube_apply(file)`. `probe` tries a host port once (`port_answers` in the app).
+/// Gets an image into the VM's store under the project's rules and answers the name it has there;
+/// None leaves the image to Podman.
+pub type Ready<'a> = &'a dyn Fn(&str) -> Result<Option<String>, String>;
+
+/// `checked` with each container's image made ready and named as it is in the store. `kube play`
+/// would fetch it itself, asking no list and no registry rule, so it is told never to.
+fn with_images(checked: &str, ready: Ready) -> Result<String, String> {
+    let mut docs: Vec<Value> = serde_json::from_str(checked).map_err(|e| e.to_string())?;
+    for doc in &mut docs {
+        let at = match doc["kind"].as_str() {
+            Some("Pod") => "/spec",
+            Some("Deployment") => "/spec/template/spec",
+            _ => continue,
+        };
+        let Some(spec) = doc.pointer_mut(at) else { continue };
+        for key in ["initContainers", "containers"] {
+            for container in spec.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+                let Some(image) = container.get("image").and_then(Value::as_str).map(String::from) else { continue };
+                if let Some(name) = ready(&image)? {
+                    container["image"] = json!(name);
+                    container["imagePullPolicy"] = json!("Never");
+                }
+            }
+        }
+    }
+    Ok(Value::Array(docs).to_string())
+}
+
+/// `sandbox_kube_apply(file)`. `ready` fetches its images before anything is made; `probe` tries
+/// a host port once (`port_answers` in the app).
 pub fn sandbox_kube_apply<E: Commands + ?Sized>(
     engine: &E,
     owner: &OwnerKey,
     sandbox: &Path,
     runtime: &Path,
     file: &str,
+    ready: Ready,
     probe: &dyn Fn(u16) -> bool,
 ) -> Result<Value, String> {
     let source = in_sandbox(sandbox, file)?;
     let text = std::fs::read_to_string(&source).map_err(|e| format!("Could not read {file}: {e}"))?;
-    let checked = check_kube(&text, sandbox, owner)?;
+    let checked = with_images(&check_kube(&text, sandbox, owner)?, ready)?;
     let copy = runtime_file(runtime, owner, &source);
     write_private(&copy, &play_text(&checked)?)?;
     write_private(&owner_file(&copy), &owner.chat)?;
@@ -391,6 +421,25 @@ mod tests {
     const WEB: &str = "kind: Secret\nmetadata:\n  name: key\nstringData:\n  token: s3cret\n---\n\
 kind: PersistentVolumeClaim\nmetadata:\n  name: orders\nspec: {}\n---\n\
 kind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n      - name: web\n        image: nginx\n        ports:\n        - containerPort: 80\n          hostPort: 8080\n        - containerPort: 81\n          hostPort: 8081\n";
+
+    /// An apply whose images are Podman's own matter: these tests are about the rest of it.
+    fn sandbox_kube_apply(vm: &Vm, owner: &OwnerKey, sandbox: &Path, runtime: &Path, file: &str, probe: &dyn Fn(u16) -> bool) -> Result<Value, String> {
+        super::sandbox_kube_apply(vm, owner, sandbox, runtime, file, &|_| Ok(None), probe)
+    }
+
+    #[test]
+    fn a_files_images_are_fetched_by_the_projects_rules_never_by_the_play() {
+        let s = setup(WEB);
+        let apply = |vm: &Vm, ready: Ready| super::sandbox_kube_apply(vm, &s.owner, &s.sandbox, &s.runtime, "work/kube/web.yaml", ready, &|_| true);
+        let refused = Vm::default();
+        let why = apply(&refused, &|image| Err(format!("{image} is not on the list."))).unwrap_err();
+        assert_eq!(why, "nginx is not on the list.");
+        assert!(refused.jobs().is_empty() && !s.runtime.exists(), "nothing was made and nothing downloaded");
+        let vm = Vm::default();
+        apply(&vm, &|image| Ok(Some(format!("docker.io/library/{image}")))).unwrap();
+        let played = std::fs::read_to_string(&vm.jobs()[2][5]).unwrap();
+        assert!(played.contains(r#""image":"docker.io/library/nginx""#) && played.contains(r#""imagePullPolicy":"Never""#), "{played}");
+    }
 
     #[test]
     fn apply_plays_the_checked_copy_on_the_chats_network() {

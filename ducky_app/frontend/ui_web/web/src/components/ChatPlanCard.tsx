@@ -68,7 +68,8 @@ export function usePlanAllDone(chatPlan: ChatPlan | null, chatPlanProgress: Plan
     if (!chatPlan) return true;
     if (chatPlanProgress) {
       const { done, total } = countProgress(chatPlan, chatPlanProgress);
-      return total > 0 && done >= total;
+      // Nothing left either when every step was cancelled.
+      return done >= total && (total > 0 || (chatPlanProgress.cancelled || 0) > 0);
     }
     const todos = chatPlan.todos || [];
     return todos.length > 0 && todos.every((t) => t.status === "completed" || t.status === "cancelled");

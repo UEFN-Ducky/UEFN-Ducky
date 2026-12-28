@@ -1,5 +1,5 @@
 //! The extensions the person added to the Browser: which, in which profile, on or off, and their
-//! updates. Only the person adds or removes one, in Ducky's own box; agents and plugins can't.
+//! updates. Only the person adds or removes one, in Ducky's own dialog; agents and plugins can't.
 //!
 //! Each Ducky account has a folder of its own: the files in `<id>/<version>/`, and `list.bin`,
 //! sealed for this Windows user, which says what they must be. Files that aren't word for word the
@@ -24,7 +24,8 @@ use sha2::{Digest, Sha256};
 use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
 use windows::core::PCWSTR;
 
-use super::{crx, guard, lock, profiles, read_pwstr, shield, with};
+use super::ask::Ask;
+use super::{crx, guard, lock, profiles, read_pwstr, shield, store_page, with};
 
 /// Under the app data folder, one folder per Ducky account.
 const FOLDER: &str = "browser_extensions";
@@ -42,7 +43,7 @@ const RETRY: Duration = Duration::from_secs(3600);
 /// An icon's file, so that its data URL stays under 200 KB.
 const ICON_MAX: u64 = 150_000;
 const ICON_SIZE: u32 = 48;
-/// More rights than this don't fit in the box that asks.
+/// More rights than this don't fit in the Windows box that asks when the dialog can't.
 const RIGHTS_SHOWN: usize = 14;
 
 const STILL_LOCKED: &str = "Your logins are locked. Unlock them first.";
@@ -338,8 +339,7 @@ impl List {
     }
 
     fn manifest(&self, e: &Entry) -> Option<Value> {
-        let text = std::fs::read_to_string(self.folder(&e.id, &e.now.version).join("manifest.json")).ok()?;
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+        manifest_in(&self.folder(&e.id, &e.now.version))
     }
 
     /// The `extensions` answer for `profile`.
@@ -476,9 +476,19 @@ fn icon(folder: &Path, manifest: &Value) -> String {
     png.map(|png| format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))).unwrap_or_default()
 }
 
-/// A maker's words for Ducky's own box: on one line, not longer than `most`, and nothing that turns
-/// the text around.
-fn clean(text: &str, most: usize) -> String {
+/// [`icon`] of the extension in `folder`, for a question about it.
+fn icon_in(folder: &Path) -> String {
+    manifest_in(folder).map(|manifest| icon(folder, &manifest)).unwrap_or_default()
+}
+
+fn manifest_in(folder: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(folder.join("manifest.json")).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// Somebody else's words for Ducky's own question: on one line, not longer than `most`, and nothing
+/// that turns the text around.
+pub(super) fn clean(text: &str, most: usize) -> String {
     let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
     let plain: String = text.chars().map(|c| if odd(c) { ' ' } else { c }).collect();
     let line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -488,25 +498,50 @@ fn clean(text: &str, most: usize) -> String {
     format!("{}…", line.chars().take(most).collect::<String>())
 }
 
+/// Each right for the dialog's list.
+fn each(rights: &[String]) -> Vec<String> {
+    rights.iter().map(|right| clean(right, 160)).collect()
+}
+
+/// The same as text.
 fn bullets(rights: &[String]) -> String {
-    let mut lines: Vec<String> = rights.iter().take(RIGHTS_SHOWN).map(|right| format!("•  {}", clean(right, 160))).collect();
+    let mut lines: Vec<String> = each(rights).into_iter().take(RIGHTS_SHOWN).map(|right| format!("•  {right}")).collect();
     if rights.len() > RIGHTS_SHOWN {
         lines.push(format!("•  and {} more", rights.len() - RIGHTS_SHOWN));
     }
     lines.join("\n")
 }
 
-fn ask_add(version: &Version) -> String {
+fn ask_add(pane: &str, version: &Version, icon: String) -> Ask {
+    let name = clean(&version.name, 80);
     let can = if version.rights.is_empty() { "It asks for no special rights.".into() } else { format!("It can:\n{}", bullets(&version.rights)) };
-    format!("Add the extension “{}” to this Browser profile?\n\n{can}\n\nOnly add an extension whose maker you trust.", clean(&version.name, 80))
+    Ask {
+        kind: "extension_add",
+        pane: pane.into(),
+        plain: format!("Add the extension “{name}” to the Browser?\n\n{can}\n\nOnly add an extension whose maker you trust."),
+        fields: json!({"icon": icon, "name": name, "rights": each(&version.rights)}),
+    }
 }
 
-fn ask_remove(name: &str) -> String {
-    format!("Remove the extension “{}” from this Browser profile? What it saved there is deleted too.", clean(name, 80))
+fn ask_remove(pane: &str, name: &str, icon: String) -> Ask {
+    let name = clean(name, 80);
+    Ask {
+        kind: "extension_remove",
+        pane: pane.into(),
+        plain: format!("Remove the extension “{name}” from the Browser? What it saved there is deleted too."),
+        fields: json!({"icon": icon, "name": name}),
+    }
 }
 
-fn ask_update(name: &str, version: &str, wants: &[String]) -> String {
-    format!("Update the extension “{}” to version {version}?\n\nIt can then also:\n{}", clean(name, 80), bullets(wants))
+/// `wants`: only what it may not do yet.
+fn ask_update(pane: &str, name: &str, version: &str, wants: &[String], icon: String) -> Ask {
+    let name = clean(name, 80);
+    Ask {
+        kind: "extension_update",
+        pane: pane.into(),
+        plain: format!("Update the extension “{name}” to version {version}?\n\nIt can then also:\n{}", bullets(wants)),
+        fields: json!({"icon": icon, "name": name, "version": version, "rights": each(wants)}),
+    }
 }
 
 // --- The list of the signed-in account ----------------------------------------------------------
@@ -740,86 +775,103 @@ fn no(error: &str) -> Value {
     json!({"ok": false, "error": error})
 }
 
+/// Who waits for the outcome of an action: `{ok}` or `{ok: false, error}`, once. "cancelled" is the
+/// person's no.
+pub(super) type Then = Box<dyn FnOnce(Value) + Send>;
+
 /// `browser_pane_logins(action, arg)` for `extension…`; `arg` is JSON. None: answered later.
 pub(super) fn call(call_id: &str, action: &str, arg: &str) -> Option<Value> {
     let arg: Value = serde_json::from_str(arg).unwrap_or_default();
     let text = |name: &str| arg[name].as_str().unwrap_or_default().trim().to_string();
     let Some(profile) = profiles::from_arg(&text("profile")) else { return Some(no(NO_PROFILE)) };
-    let id = text("id");
-    let done = match action {
+    let (id, key) = (text("id"), call_id.to_string());
+    let then: Then = Box::new(move |outcome| super::super::answer(&key, Ok(outcome)));
+    match action {
         "extensions" => return Some(list(|l| l.rows(&profile)).map_or_else(|| no(STARTING), |rows| json!({"ok": true, "extensions": rows}))),
-        "extension_add" | "extension_set" | "extension_remove" | "extension_update" if lock::locked() => Err(STILL_LOCKED.to_string()),
-        "extension_add" => add(call_id, &profile, &text("link")),
+        "extension_add" | "extension_set" | "extension_remove" | "extension_update" if lock::locked() => return Some(no(STILL_LOCKED)),
+        "extension_add" => add("", &profile, &text("link"), then),
         "extension_set" => match arg["on"].as_bool() {
-            Some(on) => set(call_id, &profile, &id, on),
-            None => Err("on or off?".to_string()),
+            Some(on) => set(&profile, &id, on, then),
+            None => return Some(no("on or off?")),
         },
-        "extension_remove" => remove(call_id, &profile, &id),
-        "extension_update" => update(call_id, &profile, &id),
-        _ => Err(format!("unknown action: '{action}'")),
-    };
-    done.err().map(|why| no(&why))
+        "extension_remove" => remove("", &profile, &id, then),
+        "extension_update" => update("", &profile, &id, then),
+        _ => return Some(no(&format!("unknown action: '{action}'"))),
+    }
+    None
 }
 
-/// Ask the person, then make sure that what they said yes to is still theirs to say.
-fn yes_to(question: &str, account: &str) -> Result<(), String> {
-    if !guard::confirmed(question) {
+/// Is the extension on in `profile`? None: it isn't there.
+pub(super) fn is_on(profile: &str, id: &str) -> Option<bool> {
+    list(|l| l.get(id).and_then(|e| e.there(profile)).map(|t| t.on)).flatten()
+}
+
+/// The person answered: is what they said yes to still theirs to say? The question may have been up
+/// for long.
+fn still(yes: bool, account: &str) -> Result<(), String> {
+    if !yes || list(|l| l.account == account) != Some(true) {
         return Err("cancelled".into());
     }
-    if lock::locked() {
-        return Err(STILL_LOCKED.into());
-    }
-    // The box may be open for long.
-    if list(|l| l.account == account) == Some(true) { Ok(()) } else { Err("cancelled".into()) }
+    if lock::locked() { Err(STILL_LOCKED.into()) } else { Ok(()) }
 }
 
-/// The answer to `call_id`: what the browser of `profile` said to `id`.
-fn answer(call_id: &str, profile: &str, id: &str) {
+/// What the browser of `profile` said to `id`.
+fn outcome(profile: &str, id: &str) -> Value {
     let why = list(|l| l.get(id).and_then(|e| e.there(profile)).map(|t| t.error.clone())).flatten().unwrap_or_default();
-    super::super::answer(call_id, Ok(if why.is_empty() { json!({"ok": true}) } else { no(&why) }));
+    if why.is_empty() { json!({"ok": true}) } else { no(&why) }
 }
 
-fn add(call_id: &str, profile: &str, link: &str) -> Result<(), String> {
-    let id = crx::id_of(link).ok_or(NO_LINK)?;
-    let (account, dir) = list(|l| (l.account.clone(), l.dir.clone())).ok_or(STARTING)?;
+/// Fetch the extension of a store's `link`, then ask over the page `pane` ("": Ducky's own window)
+/// whether `profile` gets it.
+pub(super) fn add(pane: &str, profile: &str, link: &str, then: Then) {
+    let Some(id) = crx::id_of(link) else { return then(no(NO_LINK)) };
+    let Some((account, dir)) = list(|l| (l.account.clone(), l.dir.clone())) else { return then(no(STARTING)) };
     let (engine, wake) = (engine(), super::super::wake_hwnd());
-    let (call_id, profile) = (call_id.to_string(), profile.to_string());
+    let (pane, profile) = (pane.to_string(), profile.to_string());
     std::thread::spawn(move || {
         let got = download(&dir, &id, &engine);
-        super::super::capture::on_ui_from(wake, move || {
-            if let Err(why) = got.and_then(|got| put_in(&call_id, &account, &profile, got)) {
-                super::super::answer(&call_id, Ok(no(&why)));
+        super::super::capture::on_ui_from(wake, move || match got {
+            Ok(got) => {
+                let question = ask_add(&pane, &got.version, icon_in(&got.part.0));
+                guard::ask(question, move |yes| added(yes, &account, &profile, got, then));
             }
+            Err(why) => then(no(&why)),
         });
     });
-    Ok(())
 }
 
 /// The extension is here and proven: only the person's Yes puts it on the list.
-fn put_in(call_id: &str, account: &str, profile: &str, got: Got) -> Result<(), String> {
-    yes_to(&ask_add(&got.version), account)?;
+fn added(yes: bool, account: &str, profile: &str, got: Got, then: Then) {
     let id = got.id.clone();
-    let had = list(|l| l.get(&id).is_some_and(|e| e.there(profile).is_some())) == Some(true);
-    commit(got, |l, got| l.add(&got.id, got.version.clone(), profile))?;
+    let had = is_on(profile, &id).is_some();
+    if let Err(why) = still(yes, account).and_then(|()| commit(got, |l, got| l.add(&got.id, got.version.clone(), profile))) {
+        return then(no(&why));
+    }
     let all = list(|l| l.get(&id).map(Entry::live)).flatten().unwrap_or_default();
-    let (call_id, profile) = (call_id.to_string(), profile.to_string());
+    let profile = profile.to_string();
     settle_all(all, move || {
-        answer(&call_id, &profile, &id);
-        if had {
-            return;
+        let outcome = outcome(&profile, &id);
+        if !had {
+            // One the browser refused was never there.
+            list(|l| {
+                let Some(e) = l.get_mut(&id).filter(|e| e.there(&profile).is_some_and(|t| !t.error.is_empty())) else { return };
+                e.profiles.remove(&profile);
+                l.sweep();
+                l.keep();
+            });
         }
-        // One the browser refused was never there.
-        list(|l| {
-            let Some(e) = l.get_mut(&id).filter(|e| e.there(&profile).is_some_and(|t| !t.error.is_empty())) else { return };
-            e.profiles.remove(&profile);
-            l.sweep();
-            l.keep();
-        });
+        changed(&profile);
+        then(outcome);
     });
-    Ok(())
 }
 
-fn set(call_id: &str, profile: &str, id: &str, on: bool) -> Result<(), String> {
+/// The list of `profile` is another one now: the store's open pages and Ducky's own show it.
+fn changed(profile: &str) {
+    store_page::changed(profile);
+    super::tell_windows("browser_extensions");
+}
+
+pub(super) fn set(profile: &str, id: &str, on: bool, then: Then) {
     let there = list(|l| {
         let there = l.get_mut(id)?.there_mut(profile)?;
         there.on = on;
@@ -827,37 +879,53 @@ fn set(call_id: &str, profile: &str, id: &str, on: bool) -> Result<(), String> {
         l.keep();
         Some(())
     });
-    there.flatten().ok_or(NOT_THERE)?;
-    settle_and_answer(call_id, vec![profile.to_string()], profile, id);
-    Ok(())
+    if there.flatten().is_none() {
+        return then(no(NOT_THERE));
+    }
+    settle_and_tell(vec![profile.to_string()], profile, id, then);
 }
 
-fn settle_and_answer(call_id: &str, all: Vec<String>, profile: &str, id: &str) {
-    let (call_id, profile, id) = (call_id.to_string(), profile.to_string(), id.to_string());
-    settle_all(all, move || answer(&call_id, &profile, &id));
-}
-
-fn remove(call_id: &str, profile: &str, id: &str) -> Result<(), String> {
-    let found = list(|l| l.get(id).filter(|e| e.there(profile).is_some()).map(|e| (l.account.clone(), e.now.name.clone()))).flatten();
-    let (account, name) = found.ok_or(NOT_THERE)?;
-    yes_to(&ask_remove(&name), &account)?;
-    list(|l| {
-        if let Some(there) = l.get_mut(id).and_then(|e| e.there_mut(profile)) {
-            *there = There { gone: true, ..There::default() };
-            l.keep();
-        }
+fn settle_and_tell(all: Vec<String>, profile: &str, id: &str, then: Then) {
+    let (profile, id) = (profile.to_string(), id.to_string());
+    settle_all(all, move || {
+        changed(&profile);
+        then(outcome(&profile, &id));
     });
-    settle_and_answer(call_id, vec![profile.to_string()], profile, id);
-    Ok(())
 }
 
-fn update(call_id: &str, profile: &str, id: &str) -> Result<(), String> {
+/// Ask over the page `pane` whether the extension goes.
+pub(super) fn remove(pane: &str, profile: &str, id: &str, then: Then) {
+    let found = list(|l| {
+        let e = l.get(id).filter(|e| e.there(profile).is_some())?;
+        Some((l.account.clone(), e.now.name.clone(), l.folder(id, &e.now.version)))
+    });
+    let Some((account, name, folder)) = found.flatten() else { return then(no(NOT_THERE)) };
+    let (profile, id) = (profile.to_string(), id.to_string());
+    guard::ask(ask_remove(pane, &name, icon_in(&folder)), move |yes| removed(yes, &account, &profile, &id, then));
+}
+
+fn removed(yes: bool, account: &str, profile: &str, id: &str, then: Then) {
+    if let Err(why) = still(yes, account) {
+        return then(no(&why));
+    }
+    let gone = list(|l| {
+        *l.get_mut(id)?.there_mut(profile)? = There { gone: true, ..There::default() };
+        l.keep();
+        Some(())
+    });
+    if gone.flatten().is_none() {
+        return then(no(NOT_THERE));
+    }
+    settle_and_tell(vec![profile.to_string()], profile, id, then);
+}
+
+fn update(pane: &str, profile: &str, id: &str, then: Then) {
     let found = list(|l| {
         let e = l.get(id).filter(|e| e.there(profile).is_some())?;
         Some((l.account.clone(), e.now.name.clone(), e.next.clone(), e.wants()))
     });
-    let (account, name, next, wants) = found.flatten().ok_or(NOT_THERE)?;
-    let next = next.ok_or(NO_UPDATE)?;
+    let Some((account, name, next, wants)) = found.flatten() else { return then(no(NOT_THERE)) };
+    let Some(next) = next else { return then(no(NO_UPDATE)) };
     if list(|l| l.has_files(id, &next.version)) != Some(true) {
         list(|l| {
             if let Some(e) = l.get_mut(id) {
@@ -867,9 +935,17 @@ fn update(call_id: &str, profile: &str, id: &str) -> Result<(), String> {
             l.keep();
         });
         page_up();
-        return Err(UPDATE_GONE.into());
+        return then(no(UPDATE_GONE));
     }
-    yes_to(&ask_update(&name, &next.version, &wants), &account)?;
+    let icon = list(|l| icon_in(&l.folder(id, &next.version))).unwrap_or_default();
+    let (profile, id) = (profile.to_string(), id.to_string());
+    guard::ask(ask_update(pane, &name, &next.version, &wants, icon), move |yes| updated(yes, &account, &profile, &id, next, then));
+}
+
+fn updated(yes: bool, account: &str, profile: &str, id: &str, next: Version, then: Then) {
+    if let Err(why) = still(yes, account) {
+        return then(no(&why));
+    }
     let all = list(|l| {
         // Exactly the one the person was asked about.
         let e = l.get_mut(id).filter(|e| e.next.as_ref() == Some(&next))?;
@@ -878,8 +954,10 @@ fn update(call_id: &str, profile: &str, id: &str) -> Result<(), String> {
         l.keep();
         Some(all)
     });
-    settle_and_answer(call_id, all.flatten().ok_or(NO_UPDATE)?, profile, id);
-    Ok(())
+    match all.flatten() {
+        Some(all) => settle_and_tell(all, profile, id, then),
+        None => then(no(NO_UPDATE)),
+    }
 }
 
 // --- Tests --------------------------------------------------------------------------------------
@@ -1195,11 +1273,117 @@ mod tests {
 
     #[test]
     fn a_name_cant_dress_up_the_question() {
-        let version = Version { name: "Good\n\nPress Yes\u{202e}".into(), rights: (0..20).map(|n| format!("Right {n}")).collect(), ..Version::default() };
-        let question = ask_add(&version);
-        assert!(question.starts_with("Add the extension “Good Press Yes” to"), "{question}");
-        assert!(question.contains("•  Right 13\n•  and 6 more\n"), "{question}");
+        let version = Version { name: "Good\n\nPress Yes\u{202e}".into(), rights: (0..20).map(|n| format!("Right\n{n}")).collect(), ..Version::default() };
+        let question = ask_add("t1", &version, "data:image/png;base64,AA".into());
+        assert!(question.plain.starts_with("Add the extension “Good Press Yes” to"), "{}", question.plain);
+        assert!(question.plain.contains("•  Right 13\n•  and 6 more\n"), "{}", question.plain);
+        assert_eq!((question.kind, question.pane.as_str()), ("extension_add", "t1"));
+        assert_eq!((&question.fields["name"], &question.fields["icon"]), (&json!("Good Press Yes"), &json!("data:image/png;base64,AA")));
+        assert_eq!((question.fields["rights"].as_array().unwrap().len(), &question.fields["rights"][13]), (20, &json!("Right 13")));
         assert_eq!(clean(&"x".repeat(200), 80).chars().count(), 81);
-        assert!(ask_add(&Version::default()).contains("no special rights"));
+        assert!(ask_add("", &Version::default(), String::new()).plain.contains("no special rights"));
+    }
+
+    #[test]
+    fn an_update_asks_only_for_what_is_new() {
+        let question = ask_update("", "Test", "2.0", &["Read your history".to_string()], String::new());
+        assert_eq!((question.kind, &question.fields["version"], &question.fields["rights"]), ("extension_update", &json!("2.0"), &json!(["Read your history"])));
+    }
+
+    /// A Ducky of this test's own, with `who` signed in, and its data in a folder that goes with it.
+    struct Ducky(Dir);
+
+    impl Ducky {
+        fn new(name: &str, who: &str) -> Ducky {
+            let dir = Dir::new(name);
+            drop(crate::ui::UiHost::new(Vec::new()));
+            crate::ui::with(|u| u.app_data = dir.0.clone());
+            LIST.set(None);
+            with(|p| p.account = Some(who.into()));
+            Ducky(dir)
+        }
+
+        /// The test's extension as it came from the store: proven, and not on the list.
+        fn got(&self) -> Got {
+            let (id, version) = copy_for_test(&self.0 .0.join("store"), &self.0.made("1.0"));
+            let of_id = list(|l| l.dir.join(&id)).unwrap();
+            std::fs::create_dir_all(&of_id).unwrap();
+            let part = Part(of_id.join(format!("1.0{}test", part_mark())));
+            std::fs::rename(self.0 .0.join("store").join(&id).join("1.0"), &part.0).unwrap();
+            Got { id, version, part }
+        }
+    }
+
+    impl Drop for Ducky {
+        fn drop(&mut self) {
+            LIST.set(None);
+            with(|p| p.account = None);
+            crate::ui::with(|u| u.app_data = PathBuf::new());
+        }
+    }
+
+    /// Somebody who waits for an outcome, and what they heard.
+    fn waiting() -> (Then, impl Fn() -> Value) {
+        let (tell, heard) = std::sync::mpsc::channel();
+        let then: Then = Box::new(move |value| tell.send(value).unwrap());
+        (then, move || heard.try_recv().expect("no answer"))
+    }
+
+    fn cancelled() -> Value {
+        no("cancelled")
+    }
+
+    #[test]
+    fn only_a_yes_of_the_same_account_adds() {
+        let ducky = Ducky::new("ask-add", "a_1");
+        let (then, heard) = waiting();
+        added(false, "a_1", "", ducky.got(), then);
+        assert_eq!(heard(), cancelled());
+        let (then, heard) = waiting();
+        let got = ducky.got();
+        let id = got.id.clone();
+        added(true, "a_2", "", got, then);
+        assert_eq!(heard(), cancelled(), "someone else signed in while the question was up");
+        assert_eq!(list(|l| (l.all.len(), l.dir.join(&id).exists())), Some((0, false)), "its files are gone too");
+
+        let (then, heard) = waiting();
+        added(true, "a_1", "", ducky.got(), then);
+        assert_eq!(heard(), json!({"ok": true}));
+        assert_eq!((is_on("", &id), is_on(WORK, &id)), (Some(true), None));
+        assert_eq!(list(|l| l.has_files(&id, "1.0")), Some(true));
+    }
+
+    #[test]
+    fn only_a_yes_of_the_same_account_removes() {
+        let ducky = Ducky::new("ask-remove", "a_1");
+        let id = add_for_test(&ducky.0.made("1.0"), "");
+        for (yes, account) in [(false, "a_1"), (true, "a_2")] {
+            let (then, heard) = waiting();
+            removed(yes, account, "", &id, then);
+            assert_eq!((heard(), is_on("", &id)), (cancelled(), Some(true)), "{yes} {account}");
+        }
+        let (then, heard) = waiting();
+        removed(true, "a_1", "", &id, then);
+        assert_eq!((heard(), is_on("", &id)), (json!({"ok": true}), None));
+        let (then, heard) = waiting();
+        removed(true, "a_1", "", &id, then);
+        assert_eq!(heard(), no(NOT_THERE), "gone while the question was up");
+    }
+
+    #[test]
+    fn a_yes_to_an_update_is_for_that_version_only() {
+        let ducky = Ducky::new("ask-update", "a_1");
+        let id = add_for_test(&ducky.0.made("1.0"), "");
+        let version = |version: &str| Version { version: version.into(), name: "Test".into(), ..Version::default() };
+        let now = |id: &str| list(|l| l.get(id).unwrap().now.version.clone()).unwrap();
+        list(|l| l.get_mut(&id).unwrap().next = Some(version("3.0")));
+        for (yes, asked, says) in [(false, "3.0", "cancelled"), (true, "2.0", NO_UPDATE)] {
+            let (then, heard) = waiting();
+            updated(yes, "a_1", "", &id, version(asked), then);
+            assert_eq!((heard(), now(&id)), (no(says), "1.0".to_string()));
+        }
+        let (then, heard) = waiting();
+        updated(true, "a_1", "", &id, version("3.0"), then);
+        assert_eq!((heard(), now(&id)), (json!({"ok": true}), "3.0".to_string()));
     }
 }

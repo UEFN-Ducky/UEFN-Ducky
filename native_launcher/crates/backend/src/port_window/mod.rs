@@ -62,6 +62,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
         focus::open_focus_window_group => Window,
         focus::adopt_tab_into_this_focus_window => Window,
         focus::raise_focus_window => Window,
+        focus::prepare_focus_window => Window,
+        focus::focus_window_ready => Anyone,
         focus::dock_focus_window_beside_main => Anyone,
         focus::list_focus_tab_ids => Anyone,
         focus::notify_focus_tab_active => Anyone,

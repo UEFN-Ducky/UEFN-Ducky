@@ -157,19 +157,20 @@ impl Sidecar {
             let _child = child; // kill_on_drop: the process ends with this task
             let mut rows = BufReader::new(reader).lines();
             while let Ok(Some(line)) = rows.next_line().await {
-                let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(mut row) = serde_json::from_str::<Value>(&line) else { continue };
+                // Moved out, never copied: a live-view picture or a big list is megabytes.
                 match row.get("id").and_then(Value::as_u64) {
                     Some(id) => {
-                        let answer = if row["ok"] == Value::Bool(true) { Ok(row["result"].clone()) } else { Err(row["error"].as_str().unwrap_or("the plugin host refused").to_string()) };
+                        let answer = if row["ok"] == Value::Bool(true) { Ok(row["result"].take()) } else { Err(row["error"].as_str().unwrap_or("the plugin host refused").to_string()) };
                         if let Some(waiter) = held(&reads).remove(&id) {
                             let _ = waiter.answer.send(answer);
                         }
                     }
-                    None if row["t"] == "event" => on_event(row["event"].clone()),
+                    None if row["t"] == "event" => on_event(row["event"].take()),
                     None if row["t"] == "stream" => {
                         let id = row["stream"].as_u64().unwrap_or(0);
                         if let Some(items) = held(&reads).get(&id).and_then(|w| w.items.as_ref()) {
-                            let _ = items.send(row["event"].clone());
+                            let _ = items.send(row["event"].take());
                         }
                     }
                     None => {}

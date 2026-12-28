@@ -52,7 +52,7 @@ pub const ASK_READ_TOOLS: &[&str] = &[
     "workspace_find", "workspace_file_outline", "view_image", "workspace_list_verse_errors",
     "workspace_editor_get_state", "web_search", "web_fetch", "web_video", "web_github", "sandbox_open",
     "sandbox_look", "sandbox_output", "sandbox_stack_logs", "sandbox_inventory", "sandbox_inspect_service",
-    "sandbox_job_status", "sandbox_events", "sandbox_stats", "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find",
+    "sandbox_job_status", "sandbox_events", "sandbox_stats", "sandbox_image_search", "sandbox_image_report", "sandbox_revisions", "sandbox_connections", "ducky_health", "ducky_get_tools", "ducky_find_tools", "ducky_find",
     "ducky_get_plan", "ducky_list_plans", "ducky_get_plan_template", "ducky_list_plan_templates",
     "code_list_errors", "ducky_get_errors", "ducky_read_tool_spill", "ducky_get_status",
     "ducky_get_local_project", "ducky_list_projects", "ducky_list_chats", "ducky_list_archive",
@@ -404,10 +404,10 @@ mod tests {
         assert!(!is_plan_safe_tool("meshy_rig", &none, &none));
         assert!(!is_plan_safe_tool("blender__set_material", &none, &none));
         assert!(is_plan_safe_tool("discord_read_messages", &none, &none));
-        for read in ["sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats", "sandbox_stack_logs"] {
+        for read in ["sandbox_inventory", "sandbox_inspect_service", "sandbox_job_status", "sandbox_events", "sandbox_stats", "sandbox_stack_logs", "sandbox_image_search", "sandbox_image_report", "sandbox_revisions", "sandbox_connections"] {
             assert!(is_plan_safe_tool(read, &none, &none), "{read}");
         }
-        for change in ["sandbox_project_preview", "sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel", "sandbox_limits", "sandbox_stack_up"] {
+        for change in ["sandbox_project_preview", "sandbox_container_create", "sandbox_service_action", "sandbox_job_cancel", "sandbox_limits", "sandbox_stack_up", "sandbox_copy_in", "sandbox_publish", "sandbox_debug", "sandbox_stack_watch", "sandbox_models", "sandbox_stack_job", "sandbox_k8s_port", "sandbox_template", "sandbox_image_save"] {
             assert!(!is_plan_safe_tool(change, &none, &none), "{change}");
         }
     }

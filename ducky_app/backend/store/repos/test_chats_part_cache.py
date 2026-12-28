@@ -203,6 +203,38 @@ def test_last_reply_opens_only_the_tail(monkeypatch) -> None:
     assert repo.last_reply("no-such-chat") == ("", 0)
 
 
+def test_parts_nobody_used_between_two_calls_go_and_the_read_one_stays(monkeypatch) -> None:
+    calls = _fake_open(monkeypatch)
+    packed = {f"d{i}": zlib.compress(f"part {i}".encode()) for i in range(3)}
+    read = repo._part_reader(lambda: packed, "acct")
+    for name in packed:
+        read(name)
+    repo.forget_unused()  # all three were just opened
+    assert len(repo._parts_open) == 3
+    assert read("d1") == "part 1"
+    repo.forget_unused()
+    assert list(repo._parts_open) == [("acct", "d1")]
+    assert repo._parts_bytes == sys.getsizeof("part 1")
+    repo.forget_unused()
+    assert not repo._parts_open and repo._parts_bytes == 0
+    assert read("d1") == "part 1" and len(calls) == 4  # opened again, the same text
+
+
+def test_a_chat_nobody_used_leaves_the_row_cache_and_reads_back_the_same() -> None:
+    _drop_row_cache()
+    for name in ("quiet", "busy"):
+        repo.conv_save(PROJECT, {"id": name, "title": name, "created": 1.0, "updated": 1.0},
+                       messages=[{"role": "user", "content": "go", "ts": 1.0}, _assistant(_result(name))])
+    before = repo.messages_get("quiet")
+    repo.forget_unused()
+    assert set(repo._opened) == {"quiet", "busy"}
+    repo.messages_get("busy")
+    repo.forget_unused()
+    assert set(repo._opened) == {"busy"}
+    assert repo._opened_size == sum(entry[2] for entry in repo._opened["busy"].values())
+    assert repo.messages_get("quiet") == before
+
+
 def test_a_missing_part_reads_as_none(monkeypatch) -> None:
     _fake_open(monkeypatch)
     assert repo._part_reader(lambda: {}, "acct")("nope") is None

@@ -24,6 +24,7 @@ use super::swarm_create::swarm_create;
 use super::{broker, edit_agent, groups, orchestrator, seat_accounts, seats, send, Fields};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::{chat, team_plan_for};
+use crate::agent::providers::models::Catalog;
 use crate::agent::turn::agents;
 use crate::agent::turn::state::{Runs, RUNS};
 use crate::api::Api;
@@ -40,7 +41,8 @@ with one line: BLOCKED: <what you need>.";
 
 pub const LEAD_USES_PLAN: &str = "Not sent: your members get their work from the plan, not from messages. Add or change their \
 points (ducky_plan_add_node / ducky_plan_update_node); Ducky hands the change to the member \
-when its current turn ends. To stop one, use ducky_agent_stop. Then end your turn and wait.";
+when its current turn ends. If it must change course now, send it with ducky_agent_send(urgent=true): it reads \
+that at its next step. To stop one, use ducky_agent_stop. Then end your turn and wait.";
 
 const MAX_MESSAGE_CHARS: usize = 8000;
 /// How long the person's send waits for the turn it replaces to end (a coding agent gets 15 s).
@@ -268,6 +270,12 @@ async fn agent_send(args: &Value, who: &Value) -> Out {
         reply_to = owed_reply(&api, &me, &target).await;
     }
     let teams = orchestrator::load(&api).await;
+    if arg_bool(args, "urgent") {
+        if truthy(&target_conv["is_group"]) {
+            return Err("urgent goes to one member: pass that member's chat id, not the group's.".into());
+        }
+        return super::urgent::send(&api, &teams, &me, &target, &text, who, &root).await;
+    }
     if reply_to.is_empty() && works_alone(&api, &teams, &me, &target, &root).await {
         return Ok(json!({"status": "not_sent", "sender": me, "reason": WORK_ALONE}));
     }
@@ -640,6 +648,7 @@ async fn group_invite(args: &Value, who: &Value) -> Out {
         ("group_id", json!(gid)),
         ("profile_id", json!(pid)),
         ("model", json!(trimmed(args, "model"))),
+        ("thinking", json!(trimmed(args, "thinking"))),
         ("account", json!(trimmed(args, "account"))),
         ("write_allowed", lane.unwrap_or(Value::Null)),
         ("name", json!(name)),
@@ -1015,6 +1024,25 @@ fn seat_model(model: &str, coding_agent: &str) -> String {
     provider.map_or_else(|| wanted.to_string(), |p| format!("{p}:{wanted}"))
 }
 
+/// A seat asked for by its coding agent alone runs on that agent's own default model ("" for
+/// "ducky" = the profile's). With no default known it is refused with the names: the first of
+/// a list may be the dearest or an old one.
+fn agents_default(catalog: &Catalog, coding_agent: &str) -> Result<String, String> {
+    let agent = coding_agent.trim().to_lowercase().replace('-', "_");
+    if agent.is_empty() || agent == "ducky" {
+        return Ok(String::new());
+    }
+    let Some(offers) = catalog.agents.get(&agent) else {
+        let known: Vec<&str> = catalog.agents.keys().map(String::as_str).collect();
+        return Err(format!("No coding agent {} is ready. There are: {}.", repr(&json!(agent)), if known.is_empty() { "none".into() } else { known.join(", ") }));
+    };
+    let named = catalog.aliases.get(&agent).and_then(|names| names.get("default")).map(|model| model.trim()).filter(|model| !model.is_empty());
+    match named.or_else(|| offers.models.contains("auto").then_some("auto")) {
+        Some(model) => Ok(format!("{agent}:{model}")),
+        None => Err(format!("{agent} has no default model: pass model too. It has: {}.", offers.models.iter().map(String::as_str).collect::<Vec<_>>().join(", "))),
+    }
+}
+
 /// `group_find_or_create` for a spawn; its refusal raises.
 async fn find_or_make_group(api: &Arc<Api>, name: &str, folder_id: &str) -> Result<String, String> {
     let sent = fields([("name", json!(name)), ("folder_id", json!(folder_id)), ("open_tab", json!(false))]);
@@ -1037,8 +1065,9 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         return Err("message must not be empty".into());
     }
     let api = app()?;
-    // With no model the profile's own model seats it.
-    let model = seat_model(&arg_str(args, "model"), &arg_str(args, "coding_agent"));
+    // With neither a model nor a coding agent the profile's own model seats it.
+    let (model, agent) = (arg_str(args, "model"), trimmed(args, "coding_agent"));
+    let model = if model.trim().is_empty() && !agent.is_empty() { agents_default(&seats::catalog().await, &agent)? } else { seat_model(&model, &agent) };
     let me = sender(&arg_str(args, "sender"), who);
     let ducky = arg_str(args, "ducky");
     if ducky.trim().is_empty() {
@@ -1105,6 +1134,7 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         ("for_agent", json!(true)),
         ("exclude_conv_id", json!(me)),
         ("model", json!(model)),
+        ("thinking", json!(trimmed(args, "thinking"))),
         ("account", json!(trimmed(args, "account"))),
     ]);
     if !name.is_empty() {
@@ -1129,8 +1159,8 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         "coding_agent": or(pystr_or(&member["coding_agent"]), "ducky"), "model": pystr_or(&member["model"]), "provider": "",
         "write_allowed": member.get("write_allowed").cloned().unwrap_or(Value::Null),
     });
-    if truthy(&seated["account"]) {
-        base["account"] = seated["account"].clone();
+    for name in ["thinking", "account"].into_iter().filter(|name| truthy(&seated[*name])) {
+        base[name] = seated[name].clone();
     }
     if let Some(fresh) = chat(&api, &conv_id).await {
         base["folder_id"] = json!(pystr_or(&fresh["folder_id"]));
@@ -1398,6 +1428,21 @@ mod tests {
         assert_eq!(seat_model("claude-opus-5", "ducky"), "anthropic:claude-opus-5");
         assert_eq!(seat_model("cursor:a", "ducky"), "cursor:a");
         assert_eq!(seat_model("local-thing", "ducky"), "local-thing");
+    }
+
+    #[test]
+    fn a_coding_agent_alone_takes_its_own_default_never_the_first_of_its_list() {
+        let catalog: Catalog = serde_json::from_value(json!({
+            "coding_agents": ["claude_code", "codex", "cursor"],
+            "agents": {"claude_code": {"models": ["opus", "sonnet"]}, "codex": {"models": ["gpt-5.4", "gpt-4"]}, "cursor": {"models": ["auto", "a"]}},
+            "aliases": {"claude_code": {"default": "sonnet"}},
+        }))
+        .unwrap();
+        assert_eq!(agents_default(&catalog, "Claude-Code").unwrap(), "claude_code:sonnet");
+        assert_eq!(agents_default(&catalog, "cursor").unwrap(), "cursor:auto");
+        assert_eq!(agents_default(&catalog, "codex").unwrap_err(), "codex has no default model: pass model too. It has: gpt-4, gpt-5.4.");
+        assert_eq!(agents_default(&catalog, "gemini").unwrap_err(), "No coding agent 'gemini' is ready. There are: claude_code, codex, cursor.");
+        assert_eq!(agents_default(&catalog, "ducky").unwrap(), "");
     }
 
     #[test]

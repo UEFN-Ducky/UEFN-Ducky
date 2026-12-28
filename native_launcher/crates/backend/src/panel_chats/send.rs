@@ -240,9 +240,9 @@ async fn queue_person_send(api: &Api, conv_id: &str, text: &str, mode: &str, att
     "queued".into()
 }
 
-/// A chat's agent that waits for its quick helpers makes no tool call to take the person's
-/// message at: it gets it now, and the helpers go on in the background.
-async fn past_the_helpers(conv_id: &str) {
+/// A chat's agent that waits for its quick helpers makes no tool call to take the person's (or
+/// its lead's) message at: it gets it now, and the helpers go on in the background.
+pub(crate) async fn past_the_helpers(conv_id: &str) {
     if super::helpers::working(conv_id) > 0 {
         super::steer::offer(conv_id).await;
     }

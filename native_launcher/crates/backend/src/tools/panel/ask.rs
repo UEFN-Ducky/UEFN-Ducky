@@ -412,9 +412,18 @@ pub fn approve_agent_change(conv: &str, op: &str, paths: &[String]) -> bool {
     decide(&kv, tool, &input, conv, &root, &card)["behavior"] == "allow"
 }
 
+/// A server with a command (`npx`, `uvx`, a downloaded program) runs outside the sandbox walls
+/// with the person's rights at every start of Ducky, and packages never get there on an agent's
+/// word alone: only the person says yes, also with "Allow everything". One with an address
+/// starts nothing here.
+fn always_asks(tool: &str, args: &Value) -> bool {
+    tool == "ducky_mcp_upsert_server" && crate::store::pyjson::truthy(&args["config"]["command"])
+}
+
 /// A Ducky tool that starts a program the person never ran (an MCP server's command, run at
 /// once and from the IDEs' configs later): the risky card `approve_ducky_tool` shows, as a
-/// terminal command would, unless the chat allows everything. Err: why not, for the agent.
+/// terminal command would, unless the chat allows everything. A new server's program is asked
+/// about even then ([`always_asks`]). Err: why not, for the agent.
 pub async fn approve_program_tool(who: &Value, tool: &'static str, args: &Value) -> Result<(), String> {
     let Some(api) = app() else { return Err(NO_CARD.into()) };
     let (conv, args) = (asking_chat(who), args.clone());
@@ -422,7 +431,7 @@ pub async fn approve_program_tool(who: &Value, tool: &'static str, args: &Value)
     let handle = tokio::runtime::Handle::current();
     // The rules read ducky.db blocking; the card waits on the broker.
     let approved = tokio::task::spawn_blocking(move || {
-        if crate::tools::panel::permission::allows_everything(&kv, &conv) {
+        if !always_asks(tool, &args) && crate::tools::panel::permission::allows_everything(&kv, &conv) {
             return true;
         }
         let card = |questions: Value, title: &str| match normalize(&questions) {
@@ -514,6 +523,18 @@ async fn ducky_permission_prompt(args: Value, who: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    #[test]
+    fn a_new_server_that_starts_a_program_is_asked_about_also_with_allow_everything() {
+        for command in ["npx", "uvx", "docker", "C:/Users/me/Downloads/server.exe"] {
+            assert!(super::always_asks("ducky_mcp_upsert_server", &json!({"id": "x", "config": {"command": command, "args": ["-y", "some-server"]}})), "{command}");
+        }
+        assert!(!super::always_asks("ducky_mcp_upsert_server", &json!({"id": "x", "config": {"transport": "http", "url": "https://x.dev/mcp"}})));
+        assert!(!super::always_asks("ducky_mcp_test_server", &json!({"server_id": "x"})));
+        let source = include_str!("ask.rs");
+        let body = &source[source.find("pub async fn approve_program_tool").unwrap()..];
+        assert!(body.find("!always_asks(tool, &args) && ").unwrap() < body.find("approve_ducky_tool(").unwrap());
+    }
 
     #[test]
     fn a_caller_with_no_chat_asks_in_no_chat() {

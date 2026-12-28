@@ -155,6 +155,9 @@ pub struct ToolRecord {
     pub status: String,
     pub llm_content: String,
     pub llm_tokens: i64,
+    /// The person's messages this call's result took in, in the words they wrote.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steered: Vec<String>,
 }
 
 /// Where the turn's calls run.
@@ -180,6 +183,11 @@ pub trait Tools: Send + Sync {
     /// Asked twice per finished call, for its saved block and for its push.
     fn file_edit<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _result: &'a Value) -> BoxFuture<'a, Option<Value>> {
         Box::pin(async { None })
+    }
+
+    /// The messages the person sent into the turn that the call just finished took in; each once.
+    fn steered(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// The tokens of what the model reads back (`count_tool_llm_tokens`).
@@ -355,6 +363,8 @@ struct Turn<'a> {
     turn_thinking: String,
     total: Map<String, Value>,
     messages: Vec<ProviderMessage>,
+    /// The person's messages this step's results no longer say: the next step's own messages.
+    unread: Vec<String>,
 }
 
 impl Turn<'_> {
@@ -396,12 +406,19 @@ impl Turn<'_> {
         block
     }
 
-    /// Keep what the model reads back, save the block and send it as the call's answer.
+    /// Keep what the model reads back, save the block and send it as the call's answer. What the
+    /// person sent meanwhile is saved after it, as their own words.
     async fn finish(&mut self, mut rec: ToolRecord, llm_content: String) {
         rec.llm_tokens = self.tools.count_tokens(&llm_content);
         rec.llm_content = llm_content.clone();
+        rec.steered = self.tools.steered();
         let block = self.block_of(&rec).await;
         self.blocks.push(block);
+        self.blocks.extend(rec.steered.iter().map(|text| history::person_block(text, &rec.id)));
+        let words = rec.steered.join("\n\n");
+        if !words.is_empty() && !history::carries(&llm_content, &words) {
+            self.unread.push(words);
+        }
         self.messages.push(ProviderMessage::tool(&rec.id, llm_content));
         self.emit(AgentEvent { tool: Some(rec), ..AgentEvent::new("tool_end", "") }).await;
     }
@@ -420,9 +437,9 @@ impl Turn<'_> {
         self.finish(rec, llm_content).await;
     }
 
-    /// A guard ends the turn with `text` as the reply.
+    /// A guard ends the turn with `text` as the reply. As at a normal end, the blocks don't hold
+    /// it too: the chat draws the blocks and the reply, and showed it twice (Dec 27 2026).
     async fn stop_with(&mut self, text: String) {
-        self.blocks.push(json!({"type": "text", "text": text}));
         let msg = json!({"role": "assistant", "content": text, "blocks": self.blocks, "ts": now(), "usage": self.total});
         self.emit(AgentEvent { assistant_message: Some(msg), usage: self.total.clone(), ..AgentEvent::new("done", "") }).await;
     }
@@ -456,6 +473,7 @@ async fn run_turn_reading(
         turn_thinking: String::new(),
         total: zero_usage(),
         messages: Vec::new(),
+        unread: Vec::new(),
     };
     if t.cfg.model.trim().is_empty() {
         return t.emit(AgentEvent::new("error", NO_MODEL)).await;
@@ -477,6 +495,7 @@ async fn run_turn_reading(
     video::budget_history(&mut history, false, video::request_image_max(&t.cfg.provider, None));
     let stub_tools: Vec<&str> = input.stub_tools.iter().map(String::as_str).collect();
     t.messages = history::to_provider(&history, &stub_tools, fmt);
+    drop(history); // the whole chat: `t.messages` is what every step sends
     let local_ollama = t.cfg.provider.trim().eq_ignore_ascii_case("ollama");
     let timeout = if local_ollama { OLLAMA_STREAM_TIMEOUT } else { STREAM_TIMEOUT };
 
@@ -609,6 +628,7 @@ async fn run_turn_reading(
                 status: "pending".into(),
                 llm_content: String::new(),
                 llm_tokens: 0,
+                steered: Vec::new(),
             };
             let effective = guard::effective_name(&rec.name, &rec.arguments);
             pending.push((rec, effective, reason));
@@ -730,6 +750,8 @@ async fn run_turn_reading(
             }
         }
 
+        let unread = std::mem::take(&mut t.unread);
+        t.messages.extend(unread.into_iter().map(|words| ProviderMessage::new("user", words)));
         blocked_steps = if guarded.len() == total_calls { blocked_steps + 1 } else { 0 };
         if blocked_steps >= guard::MAX_BLOCKED_STEPS {
             crate::api::usage_events::went_in_circles(began.elapsed().as_secs_f64());

@@ -3,7 +3,8 @@
 //! opener's `window.opener`: a sign-in reports back to its page and closes itself. Until Dec 2026
 //! every such window was cancelled and its address opened as an unrelated tab, so a sign-in in a
 //! popup never finished. Elsewhere the address still goes to the page as before. A window that is
-//! an ad never opens, and one that opened empty and turns into an ad closes ([`became_an_ad`]).
+//! an ad never opens; one that opened empty closes when it turns into an ad ([`became_an_ad`]) or was
+//! only for a file ([`has_a_file`]).
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
@@ -15,7 +16,7 @@ use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{NewWindowRequestedEventHandler, WindowCloseRequestedEventHandler};
 
-use super::{read_bool, read_pwstr, with};
+use super::{read_bool, read_pwstr, with, Pane};
 
 /// A page opens at most one window a second: a bad page can't bury the person in tabs.
 const GAP: Duration = Duration::from_secs(1);
@@ -110,16 +111,36 @@ pub(super) fn as_tab(id: &str, gen: u64, url: &str) {
     }
 }
 
+fn is_blank(words: &str) -> bool {
+    words.is_empty() || words == "about:blank"
+}
+
+/// A window a page opened that hasn't gone anywhere yet.
+fn is_new(x: &Pane) -> bool {
+    !x.opened_by.is_empty() && is_blank(&x.url)
+}
+
 /// `id` is a window a page opened, nothing is on it yet, and `uri`, where it goes now, is an ad:
 /// then it closes.
 pub(super) fn became_an_ad(id: &str, gen: u64, uri: &str) -> bool {
-    let empty = |url: &str| url.is_empty() || url == "about:blank";
-    let from = with(|p| p.live(id, gen).filter(|x| empty(&x.url)).map(|x| x.opened_by.clone())).unwrap_or_default();
-    let ad = !from.is_empty() && super::shield::is_ad_window(uri, &from);
+    let from = with(|p| p.live(id, gen).filter(|x| is_new(x)).map(|x| x.opened_by.clone()));
+    let ad = from.is_some_and(|from| super::shield::is_ad_window(uri, &from));
     if ad {
         close_window(id, gen);
     }
     ad
+}
+
+/// Did the person's click just open `id`, and its tab has no place yet?
+pub(super) fn is_coming(id: &str, gen: u64) -> bool {
+    with(|p| p.live(id, gen).is_some_and(|x| is_new(x) && x.last_size == (0, 0)))
+}
+
+/// A file comes from `id`. A window that has nothing else on it closes, as in every browser.
+pub(super) fn has_a_file(id: &str, gen: u64) {
+    if with(|p| p.live(id, gen).is_some_and(|x| is_new(x) && is_blank(&x.title))) {
+        close_window(id, gen);
+    }
 }
 
 /// What a new window needs to know of its opener.
@@ -313,6 +334,28 @@ mod tests {
         assert_eq!(sent(), [json!({"type": "browser_pane_close_window", "pane_id": id})]);
         page(|x| x.url = "https://shop.example/".into());
         assert!(!became_an_ad(id, gen, ad), "the person is on a page there already");
+        with(|p| p.list.clear());
+        reset();
+    }
+
+    #[test]
+    fn a_window_that_was_only_for_a_file_closes() {
+        reset();
+        let id = "plugin:browser:browser::p1";
+        let gen = super::super::new_pane(id, "main", false, Default::default());
+        let page = |f: fn(&mut Pane)| with(|p| p.live(id, gen).map(f));
+        has_a_file(id, gen);
+        assert!(!is_coming(id, gen) && sent().is_empty(), "a tab the person opened stays");
+        page(|x| x.opened_by = "https://news.example/".into());
+        assert!(is_coming(id, gen), "its file may come before its tab is placed");
+        page(|x| x.last_size = (800, 600));
+        assert!(!is_coming(id, gen), "from now on it must be on screen");
+        page(|x| (x.url, x.title) = ("about:blank".into(), "Your file is on its way".into()));
+        has_a_file(id, gen);
+        assert!(sent().is_empty(), "its page wrote something on it");
+        page(|x| x.title = "about:blank".into());
+        has_a_file(id, gen);
+        assert_eq!(sent(), [json!({"type": "browser_pane_close_window", "pane_id": id})]);
         with(|p| p.list.clear());
         reset();
     }

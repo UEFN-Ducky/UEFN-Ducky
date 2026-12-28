@@ -116,3 +116,33 @@ def test_a_launch_that_seats_nobody_answers_as_python(isle, python, rust_store, 
         seen[backend.name] = [_seen(backend.call("plan_launch", " lead ")), _seen(backend.call("plan_launch", "nobody")), _groups()]
     assert seen["rust"] == seen["python"], f"{case}: rust {seen['rust']} != python {seen['python']}"
     assert seen["rust"][-1] == 0, f"{case}: a refused launch made a group"
+
+
+def test_a_seat_whose_steps_all_wait_gets_its_chat_and_its_part_but_no_turn(isle, rust_store) -> None:
+    """Rust only: a team is built there. The chats that must wait are there with their parts and
+    run nothing; saving the plan again and again, or launching twice, makes no second chat."""
+    docs = {"id": "g", "content": "Docs", "status": "pending", "kind": "subplan", "body_markdown": "Start after: `b1`",
+            "children": [_sec("d", "`docs/**`", planned="developer")]}
+    isle(_plan(_sec("b", "`src/**`", assignee="m1"), {**_sec("t", "`tests/**`", planned="developer"), "after": ["b"]}, docs))
+
+    first = plain(rust_store.call("plan_launch", "lead"))[1]["result"]
+    assert first["ok"] is True and first["seated"] == ["t", "d"], first
+    assert first["waiting"] == ["b", "b1"] and [s["status"] for s in _seats(first["tree"])] == ["waiting", "waiting"], first
+    nodes = (repo.plan_get(_LIST, "lead") or {})["nodes"]
+    tests, docs = nodes[1], nodes[2]["children"][0]
+    assert docs["after"] == ["b1"] and tests["after"] == ["b"], nodes
+    assert "Outputs: .ducky/swarms/" in tests["body_markdown"] and tests["body_markdown"].startswith("Files: "), tests
+
+    made = {tests["assignee"], docs["assignee"]}
+    chats_now = {c["id"] for c in chats.conv_list(_LIST)}
+    assert len(made) == 2 and made <= chats_now, (made, chats_now)
+    assert plain(rust_store.call("plan_launch", "lead"))[1]["result"]["seated"] == [], "a second launch seats nobody"
+    for n in range(20):
+        assert plain(rust_store.call("plan_update_node", "lead", "b1", f"b step {n}", "", ""))[1]["result"]["ok"] is True
+    assert {c["id"] for c in chats.conv_list(_LIST)} == chats_now
+    for cid in made:
+        assert not (chats.conv_get(cid, project_id=_LIST, with_messages=True) or {}).get("messages"), f"{cid} was started"
+
+
+def _seats(nodes: list[dict]) -> list[dict]:
+    return [s for n in nodes for s in (_seats(n["seats"] + n["groups"]) if "group" in n else [n])]

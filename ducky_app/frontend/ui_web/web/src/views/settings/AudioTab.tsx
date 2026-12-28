@@ -7,7 +7,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChoiceDropdown, type ChoiceOption } from "../../components/ChoiceDropdown";
 import { Icons } from "../../icons/Icons";
 import { previewSound } from "../../sfx/SoundFxBridge";
-import { syncBuiltinOutputDevice } from "../../sfx/builtinSounds";
 import { useAppearance } from "../../theme/AppearanceContext";
 import {
   getAudioSettings,
@@ -73,7 +72,6 @@ export function AudioTab({ sectionTab = "input" }: AudioTabProps) {
       setOutputDeviceId(s.outputDeviceId);
       setTtsVolume(s.ttsVolume);
       setAudioMuted(s.audioMuted);
-      void syncBuiltinOutputDevice();
     });
     return subscribeAudioSettings(() => {
       const s = getAudioSettings();
@@ -220,7 +218,7 @@ export function AudioTab({ sectionTab = "input" }: AudioTabProps) {
                 minWidth={280}
                 onChange={(next) => {
                   setOutputDeviceId(next);
-                  void saveAudioSettings({ outputDeviceId: next }).then(() => syncBuiltinOutputDevice());
+                  void saveAudioSettings({ outputDeviceId: next });
                 }}
               />
             </div>

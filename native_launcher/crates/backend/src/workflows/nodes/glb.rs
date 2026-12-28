@@ -35,23 +35,28 @@ fn u32_at(data: &[u8], at: usize) -> u32 {
 #[allow(clippy::disallowed_methods)] // the run's blocking thread
 pub fn read(path: &Path) -> Result<(Value, Vec<u8>), String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let name = file_name(path);
-    if data.len() < 20 || u32_at(&data, 0) != MAGIC {
+    let (gltf, binary) = parse(&data, &file_name(path))?;
+    Ok((gltf, binary.to_vec()))
+}
+
+/// [`read`] of a file already in memory; `name` is for the errors.
+pub fn parse<'a>(data: &'a [u8], name: &str) -> Result<(Value, &'a [u8]), String> {
+    if data.len() < 20 || u32_at(data, 0) != MAGIC {
         return Err(format!("{name} isn't a GLB file."));
     }
-    let version = u32_at(&data, 4);
+    let version = u32_at(data, 4);
     if version != 2 {
         return Err(format!("{name} is glTF {version}; only glTF 2 is supported."));
     }
-    let (mut gltf, mut binary) = (None, Vec::new());
+    let (mut gltf, mut binary): (_, &[u8]) = (None, &[]);
     let mut at = 12;
     while at + 8 <= data.len() {
-        let (size, kind) = (u32_at(&data, at) as usize, u32_at(&data, at + 4));
+        let (size, kind) = (u32_at(data, at) as usize, u32_at(data, at + 4));
         let chunk = &data[at + 8..(at + 8 + size).min(data.len())];
         if kind == JSON_CHUNK {
-            gltf = Some(serde_json::from_slice::<Value>(chunk).map_err(|e| e.to_string())?);
+            gltf = Some(serde_json::from_slice::<Value>(chunk).map_err(|e| format!("{name} is broken: its glTF data can't be read ({e})."))?);
         } else if kind == BIN_CHUNK && binary.is_empty() {
-            binary = chunk.to_vec();
+            binary = chunk;
         }
         at += 8 + size;
     }
@@ -259,6 +264,10 @@ pub fn bounds(gltf: &Value, binary: &[u8], points: bool) -> Result<([f64; 3], [f
         return Err("That model has no geometry to measure.".into());
     }
     let mass = if points && count > 0 { total.map(|t| t / count as f64) } else { [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0) };
+    // UEFN can crash on a model moved or scaled by a NaN.
+    if ![lo, hi, mass].iter().flatten().all(|v| v.is_finite()) {
+        return Err("That model has points that are not numbers. Export it again.".into());
+    }
     Ok((lo, hi, mass))
 }
 
@@ -303,7 +312,7 @@ pub fn num(inputs: &Fields, cfg: &Fields, key: &str) -> Result<Option<f64>, Stri
             Value::String(s) if s.is_empty() => continue,
             Value::Number(n) => return Ok(n.as_f64()),
             Value::Bool(b) => return Ok(Some(*b as i64 as f64)),
-            Value::String(s) => return s.trim().parse::<f64>().map(Some).map_err(|_| format!("{} must be a number, not {}.", title(key), repr(raw))),
+            Value::String(s) => return s.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(Some).ok_or_else(|| format!("{} must be a number, not {}.", title(key), repr(raw))),
             other => return Err(format!("{} must be a number, not {}.", title(key), repr(other))),
         }
     }
@@ -360,12 +369,11 @@ pub fn fit_box(cfg: &Fields, inputs: &Fields, folder: &Path, data_dir: &Path) ->
     let scale = if cfg.get("stretch") == Some(&Value::Bool(true)) {
         [0, 1, 2].map(|i| ratios[i].unwrap_or(1.0))
     } else {
-        let factor = ratios.iter().flatten().cloned().fold(f64::INFINITY, f64::min);
-        if !factor.is_finite() {
-            return Err("min() arg is an empty sequence".into());
-        }
-        [factor; 3]
+        [ratios.iter().flatten().cloned().fold(f64::INFINITY, f64::min); 3]
     };
+    if !scale.iter().all(|s| s.is_finite() && *s > 0.0) {
+        return Err("That model is flat on the side you set. Set another side.".into());
+    }
     wrap(&mut gltf, None, None, Some(scale));
     let new = [0, 1, 2].map(|i| size[i] * scale[i]);
     let mesh = save(&mut gltf, &binary, folder, &source, data_dir)?;
@@ -640,6 +648,10 @@ mod tests {
         let cfg: Fields = [("height".to_string(), json!(2))].into_iter().collect();
         let fit = run("mesh.fit_box", &cfg, &inputs, &dir.join("fit"), &dir).unwrap().unwrap();
         assert_eq!(fit["result"]["scale"], json!([0.5, 0.5, 0.5]));
+        for bad in ["nan", "inf"] {
+            let cfg: Fields = [("height".to_string(), json!(bad))].into_iter().collect();
+            assert_eq!(run("mesh.fit_box", &cfg, &inputs, &dir.join("fit"), &dir).unwrap(), Err(format!("Height must be a number, not '{bad}'.")));
+        }
         let moved = run("mesh.set_origin", &Fields::new(), &inputs, &dir.join("o"), &dir).unwrap().unwrap();
         assert_eq!(moved["result"]["moved_by"], json!([-1.0, -0.0, -3.0]));
         let (gltf, _) = read(Path::new(moved["outputs"]["mesh"]["path"].as_str().unwrap())).unwrap();

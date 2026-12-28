@@ -154,6 +154,11 @@ impl Embedder {
 }
 
 /// float32 little-endian bytes, as numpy's `tobytes()` stores a vector.
+/// The loaded model's weights in bytes, for the memory report (its tokenizer is not counted).
+pub fn held() -> usize {
+    LOADED.get().and_then(|loaded| loaded.as_ref().ok()).map_or(0, |model| model.halves.capacity() * 2)
+}
+
 pub fn to_bytes(vec: &[f32]) -> Vec<u8> {
     vec.iter().flat_map(|x| x.to_le_bytes()).collect()
 }

@@ -16,6 +16,8 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
+    # A test without an end would hold the Mac for GitHub's six hours.
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: native_launcher
@@ -25,6 +27,10 @@ jobs:
         with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: native_launcher }
+      # The backend's startup test runs the real plugin host, which needs the app's Python packages.
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13.17" }
+      - run: python -m pip install -r ../requirements.txt
       # The backend's no-freeze rules (crates/backend/clippy.toml) are errors, not advice.
       - run: cargo clippy -p backend --all-targets --target ${{ matrix.target }} -- -D warnings
       - run: cargo test --workspace --target ${{ matrix.target }}

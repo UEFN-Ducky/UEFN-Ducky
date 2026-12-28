@@ -1,0 +1,167 @@
+/* A focus (pop-out) window: its row of tabs and window buttons, and zen mode. */
+.focus-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+.focus-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.focus-editor-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.focus-editor-area > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+body.focus-window .focus-shell,
+body.focus-window .focus-content {
+  cursor: default;
+}
+
+/* ── The row: tabs, free space to drag the window, window buttons ── */
+.focus-row-slot {
+  flex-shrink: 0;
+}
+.focus-row {
+  display: flex;
+  align-items: stretch;
+  box-sizing: border-box;
+  height: calc(36px * var(--tab-scale, 1));
+  padding: 0 6px 0 8px;
+  background: var(--panel-header);
+}
+/* macOS: the traffic lights sit in the row's left corner. */
+.focus-row--mac {
+  padding-left: 78px;
+}
+.focus-row-tabs {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.focus-row-group {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.focus-row-group + .focus-row-group {
+  margin-left: 6px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border-light);
+}
+/* Only this part is a title bar (.app-header: dragging, double-click), and it keeps 48 px. */
+.focus-row-free {
+  flex: 1 0 48px;
+  min-width: 48px;
+  height: auto;
+  padding: 0;
+}
+.focus-row-divider {
+  flex-shrink: 0;
+  align-self: center;
+  width: 1px;
+  height: 16px;
+  margin: 0 6px;
+  background: var(--border);
+}
+.focus-row .window-control-btn {
+  height: min(28px, 100%);
+}
+
+/* Tabs start at their full width, shrink together, then each group scrolls. */
+.focus-row .editor-tabs-shell,
+.focus-row .editor-tabs-scroll-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.focus-row .editor-tabs-bar--focus {
+  align-items: flex-end;
+  padding-top: calc(4px * var(--tab-scale, 1));
+  border-bottom: none;
+  height: calc(36px * var(--tab-scale, 1));
+  min-height: calc(36px * var(--tab-scale, 1));
+  max-height: calc(36px * var(--tab-scale, 1));
+}
+.editor-tabs-bar--focus .editor-tab {
+  height: calc(32px * var(--tab-scale, 1));
+}
+.editor-tabs-bar--focus.editor-tabs-bar--chrome .editor-tab {
+  flex: 0 1 auto;
+  width: calc(200px * var(--tab-scale, 1));
+  min-width: calc(40px * var(--tab-scale, 1));
+  max-width: calc(200px * var(--tab-scale, 1));
+}
+.editor-tabs-bar--focus.editor-tabs-bar--scrollbar .editor-tab {
+  min-width: calc(100px * var(--tab-scale, 1));
+  max-width: calc(180px * var(--tab-scale, 1));
+}
+.editor-tabs-bar--focus .editor-tab.is-active {
+  border-radius: calc(6px * var(--tab-scale, 1)) calc(6px * var(--tab-scale, 1)) 0 0;
+}
+.editor-tabs-bar--focus .editor-tab:not(.is-active):not(.is-drop-before):hover::before {
+  top: calc(3px * var(--tab-scale, 1));
+  bottom: calc(3px * var(--tab-scale, 1));
+  border-radius: calc(6px * var(--tab-scale, 1));
+}
+.editor-tabs-bar--focus .editor-tab.is-active:not(.is-drop-before)::before {
+  left: calc(-6px * var(--tab-scale, 1));
+  width: calc(6px * var(--tab-scale, 1));
+  height: calc(6px * var(--tab-scale, 1));
+  border-bottom-right-radius: calc(6px * var(--tab-scale, 1));
+  box-shadow: calc(2px * var(--tab-scale, 1)) calc(2px * var(--tab-scale, 1)) 0 var(--bg);
+}
+.editor-tabs-bar--focus .editor-tab.is-active:not(.is-drop-after)::after {
+  right: calc(-6px * var(--tab-scale, 1));
+  width: calc(6px * var(--tab-scale, 1));
+  height: calc(6px * var(--tab-scale, 1));
+  border-bottom-left-radius: calc(6px * var(--tab-scale, 1));
+  box-shadow: calc(-2px * var(--tab-scale, 1)) calc(2px * var(--tab-scale, 1)) 0 var(--bg);
+}
+
+/* ── Zen: the page has the whole monitor; the row waits above the edge and slides over it ── */
+.focus-row-slot.is-zen {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 100001;
+  transform: translateY(-100%);
+  visibility: hidden;
+  transition: transform 0.16s ease, visibility 0s linear 0.16s;
+}
+.focus-row-slot.is-zen.is-shown {
+  transform: none;
+  visibility: visible;
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--bg) 40%, transparent);
+  transition: transform 0.16s ease;
+}
+/* Only this strip listens: a taller one would lie over a panel's own tabs. */
+.focus-zen-edge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  z-index: 100000;
+}
+@media (prefers-reduced-motion: reduce) {
+  .focus-row-slot.is-zen,
+  .focus-row-slot.is-zen.is-shown {
+    transition: none;
+  }
+}

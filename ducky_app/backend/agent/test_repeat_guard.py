@@ -113,5 +113,6 @@ def test_a_model_that_only_repeats_blocked_calls_is_stopped(monkeypatch):
     asyncio.run(drive())
     done = [e for e in events if e.kind == "done"]
     assert done and "I stopped here" in done[-1].assistant_message["content"]
+    assert not any("I stopped here" in str(b.get("text")) for b in done[-1].assistant_message["blocks"])  # drawn once
     assert len(ran) == _MAX_IDENTICAL_RESULT_CALLS  # the guard blocked every later call
     assert len(asked) == _MAX_IDENTICAL_RESULT_CALLS + _MAX_BLOCKED_STEPS

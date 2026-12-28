@@ -1039,6 +1039,7 @@ fn send_to_uefn(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
     }
     let folder = Some(first_text(inputs.get("folder"), cfg.get("folder"))).filter(|f| !f.is_empty()).unwrap_or_else(|| "Ducky".into());
     let mut assets: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for item in items.iter().take(50) {
         let path = path_of(item);
         if is_remote(&path) {
@@ -1057,6 +1058,7 @@ fn send_to_uefn(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
             return failed(format!("UEFN didn't take {}: {why}", file_name(&path)), false);
         }
         let body = data.get("result").and_then(Value::as_object).cloned().unwrap_or(data);
+        warnings.extend(body.get("warnings").and_then(Value::as_array).into_iter().flatten().map(|said| format!("{}: {}", file_name(&path), pystr(said))));
         let imported: Vec<String> = body.get("imported").and_then(Value::as_array).into_iter().flatten().filter(|e| truthy(e)).map(pystr).collect();
         if body.contains_key("imported") && imported.is_empty() {
             return failed(format!("UEFN imported nothing from {}; check its format.", file_name(&path)), false);
@@ -1072,7 +1074,11 @@ fn send_to_uefn(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
     let mut out = Fields::new();
     out.insert("ok".into(), json!(true));
     out.insert("outputs".into(), json!({"asset": assets[0], "assets": assets}));
-    out.insert("result".into(), json!({"imported": assets, "folder": folder}));
+    let mut result = json!({"imported": assets, "folder": folder});
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    out.insert("result".into(), result);
     out
 }
 

@@ -7,6 +7,8 @@ import type { SandboxRow, SandboxWall } from "../../types/panel";
 import { sandboxMeterMissing } from "../../types/sandboxFixtures";
 import styles from "./DetailsPane.module.css";
 import InspectPane, { type InspectApi } from "./InspectPane";
+import { DetailCards, type DetailCard } from "./detailCards";
+import { plainImage } from "./plainName";
 
 /** One entry of the newest `logs/denials-*.json` (S3.9), as `sandbox_rules` returns it. */
 export interface SandboxDenial {
@@ -67,8 +69,10 @@ export interface DetailsPaneProps {
   fetchRules?: (convId: string, signal: AbortSignal) => Promise<SandboxRules>;
   /** Files and processes for containers (S8.43); absent = no Inspect section. */
   inspect?: InspectApi;
-  /** The pane is off screen: Inspect loads nothing. */
+  /** The pane is off screen: Inspect and the cards load nothing. */
   hidden?: boolean;
+  /** The cards under the facts (default: every card for the row's kind). */
+  cards?: readonly DetailCard[];
 }
 
 const WALL_LABEL: Record<SandboxWall, string> = {
@@ -219,7 +223,7 @@ function WallsSection({ rules, convId, onChanged }: { rules: SandboxRules; convI
   );
 }
 
-export default function DetailsPane({ row, details, sandbox, rules: given, fetchRules, inspect, hidden }: DetailsPaneProps) {
+export default function DetailsPane({ row, details, sandbox, rules: given, fetchRules, inspect, hidden, cards }: DetailsPaneProps) {
   const { rules, error, loading, reload } = useRules(row, given, fetchRules);
   if (!row) {
     return (
@@ -245,7 +249,7 @@ export default function DetailsPane({ row, details, sandbox, rules: given, fetch
         {d.env_names?.length ? <Field label="Env names">{d.env_names.join(", ")}</Field> : null}
         {d.pid ? <Field label="Process">pid {d.pid}</Field> : null}
         {d.container && <Field label="Container">{d.container}</Field>}
-        {image && <Field label="Image">{image}</Field>}
+        {image && <Field label="Image"><span title={image}>{plainImage(image)}</span></Field>}
         {ports && <Field label="Ports">{ports}</Field>}
         {d.started ? <Field label="Started">{when(d.started)}</Field> : null}
         {/* A row that never had a meter (a stack's: the backend measures it on the Stats page only) shows none. */}
@@ -277,6 +281,7 @@ export default function DetailsPane({ row, details, sandbox, rules: given, fetch
           Couldn't read the walls: {error}
         </p>
       ) : null}
+      {hidden ? null : <DetailCards row={row} cards={cards} />}
       {inspect && row.kind === "container" ? <InspectPane row={row} api={inspect} hidden={hidden} /> : null}
     </aside>
   );

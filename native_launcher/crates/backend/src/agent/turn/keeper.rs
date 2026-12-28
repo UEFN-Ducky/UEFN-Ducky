@@ -15,7 +15,7 @@ use std::sync::{LazyLock, Mutex};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::agent::plans::tree::waiting_on;
+use crate::agent::plans::tree::can_start;
 use crate::store::pyjson::{pystr, truthy};
 
 pub const MEMBER_IDLE_S: f64 = 90.0;
@@ -196,27 +196,15 @@ fn section_text(work: &Work) -> String {
 
 /// `_open_leaves`: open steps that can start now, in plan order, with their owner and sub plan.
 pub fn open_leaves(plan: &Value) -> Vec<(Value, String, Option<Value>)> {
-    let mut out = Vec::new();
-    let mut stack: Vec<(&Value, bool, String, Option<&Value>)> =
-        plan["nodes"].as_array().into_iter().flatten().map(|n| (n, false, String::new(), None)).collect();
-    stack.reverse();
-    while let Some((node, held, above, section)) = stack.pop() {
-        if !node.is_object() {
-            continue;
-        }
-        let held = held || !waiting_on(plan, node).is_empty();
-        let own = text_of(&node["assignee"]).trim().to_string();
-        let owner = if own.is_empty() { above } else { own.clone() };
-        let section = if own.is_empty() { section } else { Some(node) };
-        let children = kids(node);
-        for kid in children.iter().rev() {
-            stack.push((kid, held, owner.clone(), section));
-        }
-        if children.is_empty() && !held && status_is(node, &["pending", "in_progress"]) {
-            out.push((node.clone(), owner, section.cloned()));
-        }
-    }
-    out
+    let owner = |node: &Value| text_of(&node["assignee"]).trim().to_string();
+    can_start(plan)
+        .into_iter()
+        .map(|open| {
+            // The nearest assigned node, the step itself included, is its sub plan.
+            let section = open.above.iter().copied().chain([open.step]).rev().find(|n| !owner(n).is_empty());
+            (open.step.clone(), section.map(owner).unwrap_or_default(), section.cloned())
+        })
+        .collect()
 }
 
 /// `_work_by_member`: each owner's open work, owners in plan order.
@@ -253,9 +241,12 @@ fn section_title(work: &Work) -> String {
     if title.is_empty() { "your steps".into() } else { title }
 }
 
+/// What `store::cap_notes` writes before the notes file's path.
+pub const FULL_NOTES: &str = "…full notes: ";
+
 /// `_full_body`: a step's whole notes, read from the notes file the plan links to.
 #[allow(clippy::disallowed_methods)] // a small notes file, read on the keeper's blocking thread
-fn full_body(node: &Value, project_root: &str) -> String {
+pub fn full_body(node: &Value, project_root: &str) -> String {
     let body = text_of(&node["body_markdown"]).trim().to_string();
     let Some(caps) = FULL_NOTES_RE.captures(&body) else { return body };
     if project_root.is_empty() {

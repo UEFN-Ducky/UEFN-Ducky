@@ -9,13 +9,16 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 use shim::{Chrome, NativeOp};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{take_pwstr, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler,
+};
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetLastInputInfo, LASTINPUTINFO, VK_CONTROL, VK_F11, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::start::shows_other_ducky;
@@ -33,6 +36,42 @@ pub(super) struct Extra {
     /// This window's own reloads after its page died or hung: another window's crashes
     /// never use them up.
     pub(super) reloads: window::recover::ReloadBudget,
+    pub(super) seen: Seen,
+}
+
+/// Left, top, width, height on the desktop.
+type Place = (i32, i32, i32, i32);
+
+/// How much of a pop-out the person sees. `window_open` asks for less than all of it with
+/// `hidden` (loaded ahead, for a tab still to come) or `unseen` (its tab is being drawn).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Seen {
+    /// Not shown at all: no taskbar button, no focus, and its page draws nothing.
+    Hidden,
+    /// Shown beside the monitors, because a page draws only in a window that is shown. It
+    /// goes to this place at `window_raise`.
+    Drawing(Place),
+    Shown,
+}
+
+impl Seen {
+    /// After `window_open`: only a hidden window is placed, any other keeps its own place.
+    fn opened(self, hidden: bool, unseen: bool, place: Place) -> Seen {
+        match self {
+            Seen::Hidden if hidden => Seen::Hidden,
+            Seen::Hidden if unseen => Seen::Drawing(place),
+            Seen::Hidden => Seen::Shown,
+            seen => seen,
+        }
+    }
+
+    /// After `window_raise`: a window with no tab yet stays hidden.
+    fn raised(self) -> Seen {
+        match self {
+            Seen::Hidden => Seen::Hidden,
+            _ => Seen::Shown,
+        }
+    }
 }
 
 /// The pop-out windows by the backend's window id.
@@ -72,6 +111,30 @@ impl Registry {
     }
 }
 
+/// The pop-out whose window is `hwnd`.
+pub(super) fn wid_of(hwnd: HWND) -> Option<String> {
+    with(|u| u.extras.by_wid.iter().find(|(_, e)| e.hwnd == hwnd).map(|(wid, _)| wid.clone())).flatten()
+}
+
+/// The backend started again and knows nothing of its windows: one loaded ahead goes, one that
+/// was about to show does.
+pub(super) fn settle_unseen() {
+    let all: Vec<(String, HWND, Seen)> =
+        with(|u| u.extras.by_wid.iter().map(|(wid, e)| (wid.clone(), e.hwnd, e.seen)).collect()).unwrap_or_default();
+    for (wid, hwnd, seen) in all {
+        match seen {
+            Seen::Hidden => {
+                with(|u| u.extras.remove(&wid));
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            Seen::Drawing(_) => raise_extra(&wid),
+            Seen::Shown => {}
+        }
+    }
+}
+
 /// May pop-out `wid`'s page reload now (its own `ReloadBudget`)? No for a window gone.
 pub(super) fn extra_reload_due(wid: &str) -> bool {
     let now = std::time::Instant::now();
@@ -105,12 +168,16 @@ pub(super) fn rebuild_extra(wid: &str) -> bool {
 const LINK_CALL: &str = "/__panel_api/ducky_link_rtc_connect";
 
 /// A pop-out's control finished about:blank: the secret, the shim and page calls (with the
-/// crash handler), file drops, then its page.
+/// crash handler), file drops, F11, then its page.
 fn hook_extra(wid: &str, url: String, hwnd: HWND) {
     if let Some(wv) = window::win::webview(hwnd) {
         let _ = send_local_secret(&wv, shows_other_ducky(wid).then_some(LINK_CALL));
         let _ = hook_page(&wv, Some(wid.to_string()));
         let _ = hook_drops(&wv, Some(wid.to_string()));
+        if let Some(control) = window::win::control(hwnd) {
+            let own = wid.to_string();
+            let _ = hook_f11(&control, move || Some(own.clone()));
+        }
         with(|u| u.extras.by_wid.get_mut(wid).map(|e| e.webview = Some(wv.clone())));
         unsafe {
             let _ = wv.Navigate(&HSTRING::from(url));
@@ -118,8 +185,46 @@ fn hook_extra(wid: &str, url: String, hwnd: HWND) {
     }
 }
 
-/// `window_open` / `window_close` / `window_raise` / `window_js` (a script for that page,
-/// "main": the main one) from the backend.
+/// F11 as if it was pressed in the window's own page (`utils/zen.ts`).
+const PRESS_F11: &str = "window.dispatchEvent(new KeyboardEvent('keydown', {key: 'F11', bubbles: true, cancelable: true}))";
+
+/// F11 switches a focus window's zen mode wherever the keyboard is in it: a website and a plugin's
+/// panel keep their keys to themselves, so its page would not hear of this one. `whose`: the window
+/// `control` is in now, None while its page needs the key itself.
+pub(super) fn hook_f11(control: &ICoreWebView2Controller, whose: impl Fn() -> Option<String> + 'static) -> windows::core::Result<()> {
+    let pressed = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| unsafe {
+        let Some(a) = args else { return Ok(()) };
+        let mut key = 0;
+        a.VirtualKey(&mut key)?;
+        if key != u32::from(VK_F11.0) || [VK_CONTROL, VK_SHIFT, VK_MENU].iter().any(|held| GetKeyState(i32::from(held.0)) < 0) {
+            return Ok(());
+        }
+        let Some(wid) = whose().filter(|wid| wid.starts_with("focus-")) else { return Ok(()) };
+        a.SetHandled(true)?;
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        a.KeyEventKind(&mut kind)?;
+        let mut keys = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        a.PhysicalKeyStatus(&mut keys)?;
+        if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && !keys.WasKeyDown.as_bool() {
+            // WebView2 waits for this event to end and takes no call meanwhile.
+            super::capture::on_ui_from(super::wake_hwnd(), move || run_js(&wid, PRESS_F11));
+        }
+        Ok(())
+    }));
+    unsafe { control.add_AcceleratorKeyPressed(&pressed, &mut Default::default()) }
+}
+
+/// A script for the page of window `wid` ("main": the main one).
+fn run_js(wid: &str, js: &str) {
+    if let Some((_, Some(page))) = super::window_of(wid).filter(|_| !js.is_empty()) {
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            let _ = page.ExecuteScript(&HSTRING::from(js), &done);
+        }
+    }
+}
+
+/// `window_open` / `window_close` / `window_raise` / `window_js` from the backend.
 pub(super) fn on_window_event(name: &str, data: &Value) {
     let Some(wid) = data.get("wid").and_then(Value::as_str).filter(|w| !w.is_empty()) else {
         return;
@@ -127,29 +232,140 @@ pub(super) fn on_window_event(name: &str, data: &Value) {
     match name {
         "window_open" => open_extra(wid, data),
         "window_close" => {
+            super::panes::window_closing(wid);
             if let Some(e) = with(|u| u.extras.remove(wid)).flatten() {
                 unsafe {
                     let _ = DestroyWindow(e.hwnd);
                 }
             }
         }
-        "window_js" => {
-            let js = data.get("js").and_then(Value::as_str).unwrap_or_default();
-            if let Some((_, Some(page))) = super::window_of(wid).filter(|_| !js.is_empty()) {
-                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-                unsafe {
-                    let _ = page.ExecuteScript(&HSTRING::from(js), &done);
-                }
-            }
-        }
+        "window_js" => run_js(wid, data.get("js").and_then(Value::as_str).unwrap_or_default()),
         _ => raise_extra(wid),
     }
 }
 
+thread_local! {
+    /// The window being made by [`create_hidden`] and the window procedure it came with.
+    static HELD: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+}
+
+/// The window class of `window::win`.
+const WINDOW_CLASS: &str = "DuckyLauncherWindow";
+
+/// `window::win::create` shows its window and gives it the focus. This one makes it and shows
+/// nothing: a tab is being dragged, and the window that has the focus keeps it. Without the
+/// hook it shows for a moment, as any other.
+fn create_hidden(opts: window::win::WindowOptions) -> windows::core::Result<HWND> {
+    unsafe {
+        let thread = with(|u| GetWindowThreadProcessId(u.msg_hwnd, None)).unwrap_or(0);
+        // Thread 0 would mean every program's windows.
+        let hook = if thread == 0 { None } else { SetWindowsHookExW(WH_CBT, Some(hold_window), None, thread).ok() };
+        let made = window::win::create(opts);
+        if let Some(hook) = hook {
+            let _ = UnhookWindowsHookEx(hook);
+        } else if let Ok(hwnd) = &made {
+            let _ = ShowWindow(*hwnd, SW_HIDE);
+        }
+        if let Some((hwnd, before)) = HELD.take() {
+            SetWindowLongPtrW(HWND(hwnd as _), GWLP_WNDPROC, before);
+        }
+        made
+    }
+}
+
+/// Hears of the new window before it is there: its messages go through [`held_proc`], and it
+/// is not activated.
+unsafe extern "system" fn hold_window(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let hwnd = HWND(wp.0 as _);
+    if code == HCBT_CREATEWND as i32 && HELD.get().is_none() {
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        if String::from_utf16_lossy(&class[..len]) == WINDOW_CLASS {
+            let before = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            HELD.set(Some((wp.0 as isize, before)));
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, held_proc as *const () as isize);
+        }
+    }
+    if code == HCBT_ACTIVATE as i32 && HELD.get().is_some_and(|(held, _)| held == wp.0 as isize) {
+        return LRESULT(1);
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+/// The window's own procedure, but a show only changes nothing.
+unsafe extern "system" fn held_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING && lp.0 != 0 {
+        let pos = &mut *(lp.0 as *mut WINDOWPOS);
+        if pos.flags.0 & SWP_SHOWWINDOW.0 != 0 {
+            pos.flags = SET_WINDOW_POS_FLAGS((pos.flags.0 & !SWP_SHOWWINDOW.0) | SWP_NOACTIVATE.0 | SWP_NOZORDER.0);
+        }
+    }
+    let before = HELD.get().map_or(0, |(_, before)| before);
+    // SAFETY: `before` is the window crate's WNDPROC the class came with (0: none, and Windows'
+    // own procedure takes it).
+    match std::mem::transmute::<isize, WNDPROC>(before) {
+        None => DefWindowProcW(hwnd, msg, wp, lp),
+        before => CallWindowProcW(before, hwnd, msg, wp, lp),
+    }
+}
+
+/// So much of a window's width and height stays on the monitor it opens on.
+const KEPT_ON: (i32, i32) = (120, 40);
+
+/// `place`, moved so that its tab row can be reached on the monitor with this work area.
+fn kept_on(work: RECT, (x, y, w, h): Place) -> Place {
+    let x = x.min(work.right - KEPT_ON.0).max(work.left - w + KEPT_ON.0);
+    let y = y.min(work.bottom - KEPT_ON.1).max(work.top);
+    (x, y, w, h)
+}
+
+fn work_area_at(x: i32, y: i32) -> Option<RECT> {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() }.then_some(mi.rcWork)
+}
+
+/// Where `window_open` wants `hwnd`; what it doesn't say stays as it is.
+fn place_for(hwnd: HWND, data: &Value) -> Place {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    let num = |k: &str, as_is: i32| data.get(k).and_then(Value::as_f64).map_or(as_is, |f| f.round() as i32);
+    let place = (num("x", r.left), num("y", r.top), num("w", r.right - r.left), num("h", r.bottom - r.top));
+    match work_area_at(place.0 + KEPT_ON.0, place.1 + KEPT_ON.1) {
+        Some(work) => kept_on(work, place),
+        None => place,
+    }
+}
+
+fn put(hwnd: HWND, (x, y, w, h): Place) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// `window_open`: a new window, or the one loaded ahead as `wid` gets its title and place. A
+/// window the person sees already comes to the front.
 fn open_extra(wid: &str, data: &Value) {
+    let (hidden, unseen) = (data["hidden"] == true, data["unseen"] == true);
     let alive = |e: &Extra| unsafe { IsWindow(Some(e.hwnd)).as_bool() };
     if !with(|u| u.extras.wants_new(wid, alive)).unwrap_or(false) {
-        return raise_extra(wid);
+        let ahead = with(|u| u.extras.get(wid).filter(|e| e.seen == Seen::Hidden).map(|e| e.hwnd)).flatten();
+        let Some(hwnd) = ahead else {
+            return raise_extra(wid);
+        };
+        if hidden {
+            return;
+        }
+        if let Some(url) = data.get("url").and_then(Value::as_str) {
+            // Its page is there and stays. A rebuilt one loads the tab's own address.
+            let url = crate::start::own_page(url, super::ui_port());
+            with(|u| u.extras.by_wid.get_mut(wid).map(|e| e.url = url));
+        }
+        unsafe {
+            let _ = SetWindowTextW(hwnd, &HSTRING::from(data.get("title").and_then(Value::as_str).unwrap_or(TITLE)));
+        }
+        return show_opened(wid, unseen, place_for(hwnd, data));
     }
     let Some(url) = data.get("url").and_then(Value::as_str).map(|url| crate::start::own_page(url, super::ui_port())) else {
         return;
@@ -170,17 +386,12 @@ fn open_extra(wid: &str, data: &Value) {
         on_webview_error: None,
         quit_on_close: false,
     };
-    let Ok(hwnd) = window::win::create(opts) else {
+    let later = hidden || unseen;
+    let Ok(hwnd) = (if later { create_hidden(opts) } else { window::win::create(opts) }) else {
         return;
     };
-    let num = |k: &str| data.get(k).and_then(Value::as_f64).map(|f| f.round() as i32);
-    if let (Some(w), Some(h)) = (num("w"), num("h")) {
-        let (x, y) = (num("x"), num("y"));
-        let flags = if x.is_some() && y.is_some() { SWP_NOZORDER } else { SWP_NOZORDER | SWP_NOMOVE };
-        unsafe {
-            let _ = SetWindowPos(hwnd, None, x.unwrap_or(0), y.unwrap_or(0), w, h, flags);
-        }
-    }
+    let place = place_for(hwnd, data);
+    put(hwnd, place);
     wear_link_icon(hwnd);
     // The backend finds this window by this number (pane_host.wid_mark) to put browser panes in it.
     let mark = wid.rsplit('-').next().filter(|_| !shows_other_ducky(wid));
@@ -189,15 +400,63 @@ fn open_extra(wid: &str, data: &Value) {
             let _ = SetPropW(hwnd, w!("DuckyPopoutWid"), Some(HANDLE(mark as *mut _)));
         }
     }
-    with(|u| u.extras.insert(wid, Extra { hwnd, webview: None, url, reloads: Default::default() }));
+    let seen = if later { Seen::Hidden } else { Seen::Shown };
+    with(|u| u.extras.insert(wid, Extra { hwnd, webview: None, url, reloads: Default::default(), seen }));
+    if unseen && !hidden {
+        show_opened(wid, true, place);
+    }
+}
+
+/// A hidden window gets its tab: drawn beside the monitors first (`unseen`), or shown at once.
+fn show_opened(wid: &str, unseen: bool, place: Place) {
+    let Some((hwnd, seen)) = with(|u| {
+        u.extras.by_wid.get_mut(wid).map(|e| {
+            e.seen = e.seen.opened(false, unseen, place);
+            (e.hwnd, e.seen)
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    if seen == Seen::Shown {
+        put(hwnd, place);
+        return raise_extra(wid);
+    }
+    unsafe {
+        // At its own size already, so nothing in it moves when it comes over.
+        let beside = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + KEPT_ON.0;
+        put(hwnd, (beside, place.1, place.2, place.3));
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
 }
 
 fn raise_extra(wid: &str) {
-    if let Some(h) = with(|u| u.extras.get(wid).map(|e| e.hwnd)).flatten() {
-        unsafe {
-            let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
-            let _ = SetForegroundWindow(h);
+    let Some((h, before, seen)) = with(|u| {
+        u.extras.by_wid.get_mut(wid).map(|e| {
+            let before = e.seen;
+            e.seen = before.raised();
+            (e.hwnd, before, e.seen)
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    if seen == Seen::Hidden {
+        return;
+    }
+    unsafe {
+        if let Seen::Drawing(place) = before {
+            put(h, place);
+            // A monitor with another scale answered that move with a size of its own.
+            put(h, place);
+            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         }
+        let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(h);
+    }
+    // Typing goes on in the tab that came with the window: into its website, else into Ducky's page.
+    if !super::panes::takes_keyboard(wid) {
+        window::win::focus_page(h);
     }
 }
 
@@ -893,7 +1152,38 @@ mod tests {
     use super::*;
 
     fn extra(n: usize) -> Extra {
-        Extra { hwnd: HWND(n as _), webview: None, url: String::new(), reloads: Default::default() }
+        Extra { hwnd: HWND(n as _), webview: None, url: String::new(), reloads: Default::default(), seen: Seen::Shown }
+    }
+
+    #[test]
+    fn a_window_loaded_ahead_is_drawn_unseen_and_shown_once_at_its_place() {
+        let place = (100, 80, 720, 520);
+        let ahead = Seen::Hidden;
+        assert_eq!(ahead.raised(), Seen::Hidden, "no tab in it yet: nothing shows it");
+        assert_eq!(ahead.opened(true, false, place), Seen::Hidden);
+        let drawing = ahead.opened(false, true, place);
+        assert_eq!(drawing, Seen::Drawing(place));
+        assert_eq!(drawing.raised(), Seen::Shown);
+        assert_eq!(ahead.opened(false, false, place), Seen::Shown, "a backend that waits for no word");
+        // The person moved it since: opened again it stays there.
+        assert_eq!(Seen::Shown.opened(false, true, place), Seen::Shown);
+        assert_eq!(Seen::Shown.raised(), Seen::Shown);
+    }
+
+    #[test]
+    fn a_window_opens_where_its_tab_row_can_be_reached() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert_eq!(kept_on(work, (300, 200, 720, 520)), (300, 200, 720, 520));
+        assert_eq!(kept_on(work, (1900, -12, 720, 520)), (1800, 0, 720, 520), "let go in the top right corner");
+        assert_eq!(kept_on(work, (-900, 1300, 720, 520)), (-600, 1000, 720, 520), "its monitor is gone");
+        // A monitor left of the main one.
+        let left = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        assert_eq!(kept_on(left, (-1500, 50, 720, 520)), (-1500, 50, 720, 520));
+    }
+
+    #[test]
+    fn a_window_made_hidden_knows_the_window_crates_class() {
+        assert!(include_str!("../../crates/window/src/win.rs").contains(&format!("w!(\"{WINDOW_CLASS}\")")));
     }
 
     #[test]

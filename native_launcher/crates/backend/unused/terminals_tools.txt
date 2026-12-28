@@ -21,14 +21,15 @@
 terminals/commit_guard.rs::check | test: only its tests; an agent's command goes through manager.rs::foreign_files, which looks each file's writer up in the change journal and calls guarded_files and refuse_theirs
 terminals/commit_guard.rs::scratch_refusal | test: only its tests; ducky_terminal_run calls scratch_refusal_on (terminals/manager.rs), which refuses a commit of scratch files
 terminals/focus_guard.rs::holders | test: only its tests count the holders; the guard itself is held around every command
+terminals/manager.rs::sandbox_shell | test: only manager.rs's tests open a shell without options; the tab calls sandbox_shell_with
 terminals/manager.rs::is_held | test: only the workflow runner's tests read it; close_idle_with reads the holds directly
 terminals/mod.rs::probe | test: parity test routes
 terminals/mod.rs::routes | test: parity test routes
 terminals/path_env.rs::merge_posix | os: macOS and Linux build a login shell's PATH with it (path_env.rs); on Windows only the parity probe reaches it
 terminals/resource_guard.rs::is_idle | test: only tests read the job's priority back
 terminals/resource_guard.rs::priority | test: as is_idle
-terminals/session.rs::agent | old: Session::guard marks an agent's terminal now; only an agent's terminal has one
 terminals/session.rs::spawn | old: Session::spawn_with_owner does the job; every caller passes an owner
+terminals/session.rs::wrap | test: only its tests; a typed command goes through wrap_to with the output place that sink picks
 terminals/shells.rs::available_shells | test: only its tests, as in the Python it came from (frontend/ui_web/terminal/shells.py)
 terminals/tools.rs::RELEASE_SCRIPT | old: tools/panel/release.rs has the same pattern and runs the release-lock check in Rust
 terminals/tools.rs::runs_here | old: tools/mod.rs::table puts tools/panel/release.rs::ducky_terminal_run in place of the terminal's own run, so nothing goes to Python's release lock

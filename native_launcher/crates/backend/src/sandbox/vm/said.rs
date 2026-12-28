@@ -45,14 +45,33 @@ fn weight(line: &str) -> u8 {
     }
 }
 
-/// The message lines of `text` (no stack trace), trimmed, with each one's [`weight`], and
-/// how many trace lines were left out.
+/// WSL's warning that a folder of the PC's PATH has no name in Linux: `wsl: Failed to translate
+/// 'C:\Program Files\X'`. It comes with any `wsl.exe` call, is never why one failed, and shows a
+/// folder of the PC. In another language only its shape is known: `wsl:`, words, one quoted
+/// folder, at most words after it. A line with more to tell (a disk file, a drive, a code) stays.
+fn is_path_warning(line: &str) -> bool {
+    const QUOTES: [char; 14] = ['\'', '"', '„', '“', '”', '‚', '‘', '’', '«', '»', '‹', '›', '「', '」'];
+    const FILES: [&str; 9] = [".vhdx", ".vhd", ".img", ".tar", ".gz", ".wslconfig", ".conf", ".ini", ".exe"];
+    let Some(said) = line.get(..4).filter(|start| start.eq_ignore_ascii_case("wsl:")).map(|_| line[4..].trim()) else { return false };
+    if said.to_ascii_lowercase().starts_with("failed to translate") {
+        return true;
+    }
+    let Some((_, quoted)) = said.split_once(QUOTES) else { return false };
+    let quoted = quoted.trim_start_matches(|c: char| c.is_whitespace() || QUOTES.contains(&c));
+    let Some((path, after)) = quoted.split_once(QUOTES) else { return false };
+    let path = path.trim_end().to_ascii_lowercase();
+    let folder = path.len() > 3 && path.starts_with(|c: char| c.is_ascii_alphabetic()) && path[1..].starts_with(":\\") && !FILES.iter().any(|end| path.ends_with(end));
+    folder && !after.contains(|c: char| c == ':' || c.is_ascii_digit())
+}
+
+/// The message lines of `text` (no stack trace, no [`is_path_warning`]), trimmed, with each one's
+/// [`weight`], and how many trace lines were left out.
 fn message(text: &str) -> (Vec<(u8, &str)>, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let (mut kept, mut trace) = (Vec::new(), 0);
     for (i, line) in lines.iter().enumerate() {
         let shown = line.trim();
-        if shown.is_empty() {
+        if shown.is_empty() || is_path_warning(shown) {
             continue;
         }
         if is_trace(&lines, i) {
@@ -78,6 +97,23 @@ pub fn telling(text: &str, cap: usize) -> String {
         out.push_str(&format!("\n(and a Go stack trace of {trace} lines)"));
     }
     out.chars().take(cap).collect()
+}
+
+/// The last `cap` characters of what `text` says, in its own order.
+pub fn in_order(text: &str, cap: usize) -> String {
+    let said = message(text).0.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+    said.chars().skip(said.chars().count().saturating_sub(cap)).collect()
+}
+
+/// `said`, or how `command` ended when it said nothing: a failure is never an empty message.
+pub fn or_exit_code(said: String, command: &str, code: Option<i32>) -> String {
+    if !said.trim().is_empty() {
+        return said;
+    }
+    match code {
+        Some(code) => format!("{command} ended with exit code {code}"),
+        None => format!("{command} was ended"),
+    }
 }
 
 /// The one line that says what failed: the last error line, else the last message line (a
@@ -130,6 +166,43 @@ mod tests {
         // With room to spare, the rest of what it said follows, and the trace is counted.
         let all = telling(&said, 100_000);
         assert!(all.contains("The kubelet is not healthy after 4m0.000474925s") && all.ends_with("(and a Go stack trace of 86 lines)"), "{all}");
+    }
+
+    #[test]
+    fn wsls_warning_about_a_path_is_never_the_reason() {
+        let warning = r"wsl: Failed to translate 'C:\Program Files\X'";
+        let real = "The disk is still in use by another Linux system.";
+        let both = format!("{warning}\r\n{warning}\r\n{real}\r\n");
+        assert_eq!((telling(&both, 600).as_str(), in_order(&both, 600).as_str(), telling_line(&both)), (real, real, Some(real)));
+        // Nothing else said: how it ended, never the warning and never nothing.
+        assert_eq!((telling(warning, 600).as_str(), telling_line(warning)), ("", None));
+        assert_eq!(or_exit_code(in_order(warning, 600), "wsl --export", Some(1)), "wsl --export ended with exit code 1");
+        assert_eq!(or_exit_code(String::new(), "wsl --export", None), "wsl --export was ended");
+        assert_eq!(or_exit_code(real.into(), "wsl --export", Some(1)), real);
+        // Windows in another language.
+        for line in [
+            r"wsl: Fehler beim Übersetzen von „C:\Program Files\X“",
+            r#"wsl: Fehler beim Übersetzen von "C:\Program Files (x86)\X\"."#,
+            r"wsl: „C:\Program Files\X“ konnte nicht übersetzt werden.",
+            "wsl: Échec de la traduction de « C:\\Program Files\\X »",
+            r"wsl: 'C:\Program Files\X' を変換できませんでした",
+        ] {
+            assert_eq!(telling(line, 600), "", "{line}");
+        }
+        // What WSL really complains about stays.
+        for line in [
+            r"wsl: Failed to mount 'C:\', see dmesg for more details.",
+            r"wsl: Failed to attach disk 'C:\Users\me\ext4.vhdx' to WSL2: 0x80070020",
+            r"wsl: Der Datenträger „C:\vm\ext4.vhdx“ wird verwendet.",
+            r"wsl: 'C:\Users\me' : Access is denied",
+            "wsl: Failed to start the systemd user session for 'root'. See journalctl for more details.",
+            "wsl: A localhost proxy configuration was detected but not mirrored into WSL.",
+            r"Failed to open 'C:\Program Files\X'",
+        ] {
+            assert_eq!(telling(line, 600), line);
+        }
+        assert_eq!(in_order("one\ntwo\nerror: three", 600), "one\ntwo\nerror: three");
+        assert_eq!(in_order("one\ntwo", 3), "two");
     }
 
     #[test]

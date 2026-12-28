@@ -12,12 +12,13 @@ import { basename, isVerseFile, projectRelativePath } from "../verse-editor/util
 
 import { onShownChatsChange, shownChatIds } from "./shownChats";
 import { getLiveVoiceChatIds, subscribeLiveVoiceIds } from "../voice/liveVoiceIds";
-import { WINDOW_ID, installFileDeleteListener, installFileRenameListener, installTabRegistryListener, openOrFocusTab, releaseAllTabs, reportOpenTabs, reportOpenTabsNow } from "../tabs/tabRegistryClient";
+import { WINDOW_ID, installFileDeleteListener, installFileRenameListener, installTabRegistryListener, letTabGo, openOrFocusTab, releaseAllTabs, reportOpenTabs, reportOpenTabsNow } from "../tabs/tabRegistryClient";
 import { registerUsageTabFocusIfOpen } from "../navigation/openUsageTab";
 import { clearBrowserPaneBounds, orphanedPluginTabs } from "../plugin-ui";
 import { usePluginContributions } from "./usePluginContributions";
 
-import { setExternalTabDropHandler } from "../utils/editorTabDrag";
+import { openDroppedTab, setExternalTabDropHandler, setTabHandOver } from "../utils/editorTabDrag";
+import { onTabMoved } from "../utils/tabDragChannel";
 
 import { useEditorLayout } from "./useEditorLayout";
 
@@ -27,6 +28,7 @@ import { useTerminalTabs } from "../terminal/useTerminalTabs";
 
 import { useConfirmModal } from "../contexts/ConfirmModalContext";
 import { useAppearance } from "../theme/AppearanceContext";
+import { useSpareWindow } from "../utils/spareWindow";
 
 
 
@@ -404,6 +406,9 @@ export function useFocusWindowTabs(initialFocusId: string, initialTitle: string)
 
   }, [activateTab, addTab, removeTab]);
 
+  // After the hooks above: from here on this window takes tabs.
+  useSpareWindow(editor.openTabs);
+
 
 
   const closeTab = useCallback(
@@ -522,6 +527,53 @@ export function useFocusWindowTabs(initialFocusId: string, initialTitle: string)
     reportOpenTabs(openTabIdsKey ? openTabIdsKey.split("\0") : []);
   }, [openTabIdsKey]);
 
+  /** Another window has this tab: our copy goes, and with the last one the window. */
+  const tabLeft = useCallback(async (tabId: string, reason: string) => {
+    const left = letTabGo(tabId, openTabsRef, (id) => editorRef.current.closeTabInLayout(id));
+    if (!left) return;
+    if (left.length === 0) {
+      releaseAllTabs();
+      await getApi()?.close_this_window(reason, WINDOW_ID);
+      return;
+    }
+    // Keep the host's group in sync — otherwise the next Focus short-circuits to
+    // Activate on a ghost id and the window stays empty ("No tabs open.").
+    await getApi()?.close_focus_window(tabId, reason, WINDOW_ID);
+  }, []);
+
+  // A tab let go outside this page, or sent to a window of its own from its menu (EditorTabs).
+  useEffect(() => {
+    return setTabHandOver({
+      alone: () => openTabsRef.current.length < 2,
+      move: (tab, at) => {
+        void (async () => {
+          const api = getApi();
+          if (!api) return;
+          if (at) {
+            // The launcher looks where that is; false: over this window, the tab stays.
+            const went = await api
+              .open_focus_window_at_point(tab.id, tab.name, at.screenX, at.screenY, WINDOW_ID)
+              .catch(() => false);
+            if (went === true) await tabLeft(tab.id, "tab moved to another window");
+            return;
+          }
+          if (openTabsRef.current.length < 2) return;
+          // Out of this group first: a tab some group holds is only brought to the front.
+          await tabLeft(tab.id, "tab moved to a new window");
+          try {
+            await api.open_focus_window(tab.id, tab.name, true);
+          } catch {
+            editorRef.current.openTab(tab, { activate: true });
+            void api.adopt_tab_into_this_focus_window(tab.id, tab.name, WINDOW_ID);
+          }
+        })();
+      },
+    });
+  }, [tabLeft]);
+
+  // Dropped on another window's page. No grace for a young window here: that window has it.
+  useEffect(() => onTabMoved((tabId) => void tabLeft(tabId, "tab moved to another window")), [tabLeft]);
+
   // Ignore cross-window claims briefly after birth — workspace restore / main
   // re-claim races were destroying the OS window the moment it opened.
   const mountedAtRef = useRef(Date.now());
@@ -533,22 +585,14 @@ export function useFocusWindowTabs(initialFocusId: string, initialTitle: string)
         if (Date.now() - mountedAtRef.current < 2500) {
           return;
         }
-        const remaining = openTabsRef.current.filter((t) => t.id !== tabId);
-        editorRef.current.closeTabInLayout(tabId);
-        // Keep Python group.tabs in sync — otherwise the next Focus short-circuits to
-        // Activate on a ghost id and the window stays empty ("No tabs open.").
-        // close_focus_window destroys the OS window when this was the last tab.
-        void getApi()?.close_focus_window(tabId, `tab claimed by ${by}`, WINDOW_ID);
-        if (remaining.length === 0) {
-          releaseAllTabs();
-        }
+        void tabLeft(tabId, `tab claimed by ${by}`);
       },
       (tabId) => {
         const tab = openTabsRef.current.find((t) => t.id === tabId);
         if (tab) editorRef.current.openTab(tab, { activate: true });
       },
     );
-  }, []);
+  }, [tabLeft]);
 
   useEffect(() => {
     return registerUsageTabFocusIfOpen((tabId) => {
@@ -559,12 +603,12 @@ export function useFocusWindowTabs(initialFocusId: string, initialTitle: string)
     });
   }, []);
 
-  // Tab dropped here from ANOTHER window: open + activate it (the registry claim
-  // closes the source copy). Tell the host too, or its group never learns the tab
-  // moved — closing it would not hand it back to main, and a restart would lose it.
+  // Tab dropped here from ANOTHER window: open it where it was let go. Tell the host too,
+  // or its group never learns the tab moved — closing it would not hand it back to main,
+  // and a restart would lose it.
   useEffect(() => {
-    return setExternalTabDropHandler((tab) => {
-      editorRef.current.openTab(tab, { activate: true });
+    return setExternalTabDropHandler((tab, place) => {
+      openDroppedTab(editorRef.current, tab, place);
       void getApi()?.adopt_tab_into_this_focus_window(tab.id, tab.name, WINDOW_ID);
     });
   }, []);

@@ -1,10 +1,14 @@
-import { useCallback, useRef, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, type ReactNode } from "react";
 
 import { SplitResizeHandle } from "./SplitResizeHandle";
 
 import { SplitCornerHandles, type CornerResizeOp } from "./SplitCornerHandles";
 
 import { EditorGroupPane } from "./EditorGroupPane";
+
+import { EditorTabContent } from "./EditorTabArea";
+
+import { EditorTabHosts } from "./EditorTabHosts";
 
 import { ScopedCss, useScopedClass } from "../utils/scopedCss";
 
@@ -324,6 +328,44 @@ export function SplitEditorLayout({
 
 
 
+  const groups = useMemo(() => Object.values(layout.groups), [layout.groups]);
+
+
+
+  const renderTab = (tab: EditorTab, visible: boolean): ReactNode => (
+
+    <EditorTabContent
+
+      tab={tab}
+
+      visible={visible}
+
+      variant={variant}
+
+      allChats={allChats}
+
+      folders={folders}
+
+      contextFilePath={contextFilePath}
+
+      runningChatIds={runningChatIds}
+
+      onOpenChat={onOpenChat}
+
+      onOpenFile={onOpenFile}
+
+      onOpenPlan={onOpenPlan}
+
+      onDismissChatAlert={onDismissChatAlert}
+
+      onCloseTab={onCloseTab}
+
+    />
+
+  );
+
+
+
   const renderNode = (node: EditorLayoutNode): ReactNode => {
 
     if (node.type === "group") {
@@ -470,20 +512,35 @@ export function SplitEditorLayout({
 
   return (
 
-    <>
+    <div ref={containerRef} className="split-layout-root">
 
-      <div ref={containerRef} className="split-layout-root">
+      {/* The tabs are drawn here, beside the groups: a split or a move to another group then
+          moves a tab and never builds it anew. A tab nobody opened yet stays unmounted, and so
+          does a file or a view that isn't its group's active tab: session memory stays bounded. */}
+
+      <EditorTabHosts
+
+        groups={groups}
+
+        tabs={openTabs}
+
+        renderTab={renderTab}
+
+        apart
+
+        onFocusGroup={onFocusGroup}
+
+        onPromoteTab={onPromoteTab}
+
+      >
 
         {renderNode(layout.root)}
 
-        <SplitCornerHandles containerRef={containerRef} layout={layout} onResizeMany={resizeCorner} />
+      </EditorTabHosts>
 
-      </div>
+      <SplitCornerHandles containerRef={containerRef} layout={layout} onResizeMany={resizeCorner} />
 
-      {/* Hidden chat/file tabs stay unmounted — ChatPane restores from chatMessagesCache
-          and FileEditorPane remounts Monaco/LSP on activate. Keeps session memory bounded. */}
-
-    </>
+    </div>
 
   );
 

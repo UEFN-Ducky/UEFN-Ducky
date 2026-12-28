@@ -1,30 +1,53 @@
 // Sandbox tab memory and CPU (S8.27): a meter line per row, header sums, a sort,
-// one totals line, and the detail pane's Stats page (10 min, 1 hour or 24 hours of
-// history, S8.33c; a cluster also lists its pods).
+// one totals line, and the detail pane's Stats page (memory, CPU, network and disk over
+// 10 minutes to 7 days, S8.33c; a cluster also lists its pods).
 // No timer of its own: the shell's 5 s setVisibleInterval bumps `tick`, so a
 // hidden tab asks nothing. History is asked only while the Stats page is open.
 import { useEffect, useMemo, useState } from "react";
 import type { SandboxMetricPoint, SandboxReply, SandboxRow } from "../../types/panel";
 import { sandboxMeterMissing } from "../../types/sandboxFixtures";
+import { plainName } from "./plainName";
 import styles from "./StatsPane.module.css";
 
 export type StatsSort = "name" | "memory" | "cpu";
 export type MeterTone = "ok" | "warn" | "high";
-export type StatsRange = "10m" | "1h" | "24h";
-export const RANGE_LABELS: Record<StatsRange, string> = { "10m": "10 minutes", "1h": "1 hour", "24h": "24 hours" };
-export const RANGE_SECONDS: Record<StatsRange, number> = { "10m": 600, "1h": 3600, "24h": 86400 };
+export type StatsRange = "10m" | "1h" | "24h" | "7d";
+export const RANGE_LABELS: Record<StatsRange, string> = { "10m": "10 minutes", "1h": "1 hour", "24h": "24 hours", "7d": "7 days" };
+export const RANGE_SECONDS: Record<StatsRange, number> = { "10m": 600, "1h": 3600, "24h": 86400, "7d": 604800 };
+
+/** Network and disk, bytes a second; null or absent = not known (a walled program has none). */
+export interface IoFigures {
+  net_in?: number | null;
+  net_out?: number | null;
+  disk_read?: number | null;
+  disk_write?: number | null;
+}
+export type MetricPoint = SandboxMetricPoint & IoFigures;
+/** Something that happened to a row's container; `at` in seconds. */
+export interface StatsMark {
+  at: number;
+  name: string;
+  what: "start" | "restart" | "stop" | "killed";
+}
 /** `range` is the backend's `range`; `history_note` says how long history is kept. */
 export type MetricsFetch = (
   rowIds: string[],
   since?: number,
   range?: StatsRange,
-) => Promise<SandboxReply<{ series: Record<string, SandboxMetricPoint[]>; history_note?: string }>>;
+) => Promise<SandboxReply<{ series: Record<string, MetricPoint[]>; history_note?: string; marks?: Record<string, StatsMark[]> }>>;
 
 export const HISTORY_SECONDS = RANGE_SECONDS["10m"];
 const DASH = "—";
 
 export function formatMb(mb: number): string {
   return mb >= 1024 ? `${(mb / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`;
+}
+
+/** "2.1 MB/s"; a dash for a figure nobody measured, never 0. */
+export function formatRate(bytes: number | null | undefined): string {
+  if (bytes == null) return DASH;
+  if (bytes >= 0.1 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} MB/s`;
+  return bytes >= 1024 ? `${Math.round(bytes / 1024)} KB/s` : `${Math.round(bytes)} B/s`;
 }
 
 /** Amber from 80% of the cap, red from 90%. */
@@ -152,6 +175,9 @@ export function peakOf(lines: readonly SandboxMetricPoint[][], key: keyof Use): 
 }
 
 const clock = (at: number) => new Date(at * 1000).toTimeString().slice(0, 5);
+const weekday = (at: number) => new Date(at * 1000).toLocaleDateString(undefined, { weekday: "short" });
+/** A moment as its range needs it: over 7 days the time alone names no day. */
+const moment = (at: number, range: StatsRange) => (range === "7d" ? `${weekday(at)} ${clock(at)}` : clock(at));
 
 /** A round top for an axis, a little above `most`, and its lines. */
 export function axis(most: number, least: number): number[] {
@@ -164,7 +190,28 @@ export function axis(most: number, least: number): number[] {
 export interface UseLine {
   id: string;
   name: string;
-  points: SandboxMetricPoint[];
+  points: MetricPoint[];
+}
+interface ChartLine {
+  id: string;
+  name: string;
+  points: { at: number; value: number }[];
+}
+
+/** One figure of all lines together, oldest first. A moment nobody knows it at is left out. */
+export function ioLine(lines: readonly MetricPoint[][], key: keyof IoFigures): { at: number; value: number }[] {
+  const out: { at: number; value: number }[] = [];
+  const longest = Math.max(0, ...lines.map((l) => l.length));
+  for (let back = longest; back >= 1; back--) {
+    const known = lines.map((l) => l[l.length - back]).filter((p) => p?.[key] != null);
+    if (known.length) out.push({ at: known[0].at, value: known.reduce((n, p) => n + p[key]!, 0) });
+  }
+  return out;
+}
+
+const MARK_TEXT: Record<StatsMark["what"], string> = { start: "started", restart: "restarted", stop: "stopped", killed: "killed by its memory cap" };
+export function markText(m: StatsMark, range: StatsRange): string {
+  return `${m.name} ${MARK_TEXT[m.what]} at ${moment(m.at, range)}`;
 }
 const W = 620;
 const LEFT = 34;
@@ -172,25 +219,26 @@ const RIGHT = 6;
 const FOOT = 16;
 const COLORS = 5;
 
-/** Memory or CPU over a range: one line per service, and the cap one of them is near. */
-function UseChart({ title, lines, field, height, least, from, to, cap }: {
+/** One figure over a range: its lines, what happened, and the cap one of them is near. */
+function UseChart({ title, lines, height, least, from, to, range, cap, marks = [] }: {
   title: string;
-  lines: readonly UseLine[];
-  field: keyof Use;
+  lines: readonly ChartLine[];
   height: number;
   /** The axis reaches at least this far. */
   least: number;
   from: number;
   to: number;
+  range: StatsRange;
   cap?: { label: string; value: number };
+  marks?: readonly StatsMark[];
 }) {
-  const most = Math.max(cap?.value ?? 0, ...lines.flatMap((l) => l.points.map((p) => p[field])));
+  const most = Math.max(cap?.value ?? 0, ...lines.flatMap((l) => l.points.map((p) => p.value)));
   const ticks = axis(most, least);
   const top = ticks[ticks.length - 1];
   const plot = height - FOOT - 4;
   const x = (at: number) => LEFT + ((Math.min(to, Math.max(from, at)) - from) / (to - from)) * (W - LEFT - RIGHT);
   const y = (v: number) => 4 + plot - (Math.min(v, top) / top) * plot;
-  const marks = [0, 1, 2, 3, 4, 5, 6].map((i) => from + ((to - from) * i) / 6);
+  const times = [0, 1, 2, 3, 4, 5, 6].map((i) => from + ((to - from) * i) / 6);
   return (
     <figure className={styles.chart}>
       <figcaption>
@@ -206,12 +254,17 @@ function UseChart({ title, lines, field, height, least, from, to, cap }: {
             <text x={LEFT - 6} y={y(t) + 3} textAnchor="end">{t}</text>
           </g>
         ))}
-        {marks.map((at, i) => (
-          <text key={i} x={x(at)} y={height - 3} textAnchor={i === 0 ? "start" : i === 6 ? "end" : "middle"}>{i === 6 ? "now" : clock(at)}</text>
+        {times.map((at, i) => (
+          <text key={i} x={x(at)} y={height - 3} textAnchor={i === 0 ? "start" : i === 6 ? "end" : "middle"}>{i === 6 ? "now" : range === "7d" ? weekday(at) : clock(at)}</text>
+        ))}
+        {marks.filter((m) => m.at >= from).map((m, i) => (
+          <line key={`${m.at}-${m.name}-${i}`} data-mark={m.what} className={m.what === "killed" ? styles.capLine : styles.grid} x1={x(m.at)} x2={x(m.at)} y1={4} y2={4 + plot}>
+            <title>{markText(m, range)}</title>
+          </line>
         ))}
         {lines.map((l, i) => (
           <polyline key={l.id} className={`${styles.line} ${styles[`c${(lines.length > 1 ? i : 1) % COLORS}`]}`}
-            points={l.points.filter((p) => p.at >= from).map((p) => `${x(p.at).toFixed(1)},${y(p[field]).toFixed(1)}`).join(" ")} />
+            points={l.points.filter((p) => p.at >= from).map((p) => `${x(p.at).toFixed(1)},${y(p.value).toFixed(1)}`).join(" ")} />
         ))}
         {cap ? (<>
           <line className={styles.capLine} x1={LEFT} x2={W - RIGHT} y1={y(cap.value)} y2={y(cap.value)} />
@@ -232,6 +285,63 @@ function nearCap(lines: readonly UseLine[], capOf: (id: string) => number | unde
     if (share >= 0.5 && share > (near?.share ?? 0)) near = { label: `${lines.length > 1 ? `${l.name} ` : ""}cap ${formatMb(value)}`, value, share };
   }
   return near;
+}
+
+/** Bytes a second in the unit its highest needs. */
+function rateUnit(lines: readonly ChartLine[]): { unit: string; lines: ChartLine[] } {
+  const most = Math.max(0, ...lines.flatMap((l) => l.points.map((p) => p.value)));
+  const [unit, by] = most >= 1024 * 1024 ? (["MB/s", 1024 * 1024] as const) : (["KB/s", 1024] as const);
+  return { unit, lines: lines.map((l) => ({ ...l, points: l.points.map((p) => ({ at: p.at, value: p.value / by })) })) };
+}
+
+const IO_CHARTS = [
+  { title: "Network", parts: [["net_in", "in"], ["net_out", "out"]] },
+  { title: "Disk", parts: [["disk_read", "read"], ["disk_write", "written"]] },
+] as const;
+
+/** Memory, CPU, network and disk under each other. Network and disk are all lines together;
+ *  where nobody measures them a sentence stands instead of a line at 0. */
+export function UseCharts({ lines, range, to, cap, marks = [] }: {
+  lines: readonly UseLine[];
+  range: StatsRange;
+  to: number;
+  cap?: { label: string; value: number };
+  marks?: readonly StatsMark[];
+}) {
+  const at = { range, to, from: to - RANGE_SECONDS[range] };
+  const of = (field: keyof Use): ChartLine[] => lines.map((l) => ({ id: l.id, name: l.name, points: l.points.map((p) => ({ at: p.at, value: p[field] })) }));
+  const all = lines.map((l) => l.points);
+  const io = IO_CHARTS.map(({ title, parts }) => ({ title, lines: parts.map(([key, name]) => ({ id: key, name, points: ioLine(all, key) })) }));
+  const unknown = io.filter((c) => c.lines.every((l) => !l.points.length)).map((c) => c.title);
+  const shown = marks.filter((m) => m.at >= at.from).map((m) => ({ ...m, name: plainName(m.name) }));
+  return (
+    <>
+      <UseChart {...at} lines={of("memory_mb")} title="Memory (MB)" height={150} least={100} cap={cap} marks={shown} />
+      <UseChart {...at} lines={of("cpu_percent")} title="CPU (%)" height={110} least={100} marks={shown} />
+      {io.filter((c) => !unknown.includes(c.title)).map((c) => {
+        const r = rateUnit(c.lines);
+        return <UseChart key={c.title} {...at} lines={r.lines} title={`${c.title} (${r.unit})`} height={110} least={1} marks={shown} />;
+      })}
+      {unknown.length ? <p className={styles.note} data-testid="io-unknown">{`${unknown.join(" and ")}: not known here.`}</p> : null}
+      {shown.length ? (
+        <p className={styles.note} data-testid="marks">{shown.slice(-5).map((m) => markText(m, range)).join(" · ")}</p>
+      ) : null}
+    </>
+  );
+}
+
+/** 10 minutes to 7 days. `name` keeps two switches on one page apart. */
+export function RangeSwitch({ name, range, onRange }: { name: string; range: StatsRange; onRange(r: StatsRange): void }) {
+  return (
+    <fieldset className={styles.range} role="radiogroup" aria-label="Range">
+      {(Object.keys(RANGE_LABELS) as StatsRange[]).map((r) => (
+        <label key={r} className={range === r ? styles.on : undefined}>
+          <input type="radio" name={`stats-range-${name}`} value={r} checked={range === r} onChange={() => onRange(r)} />
+          {RANGE_LABELS[r]}
+        </label>
+      ))}
+    </fieldset>
+  );
 }
 
 /** A cluster's pods; a failed read offers Retry. Asked on open and on each tick. */
@@ -284,7 +394,7 @@ function PodTable({ rowId, pods, tick }: { rowId: string; pods: PodsFetch; tick:
   );
 }
 
-/** The detail pane's Stats page: CPU % and memory MB over 10 minutes, an hour or a day. */
+/** The detail pane's Stats page: memory, CPU, network and disk over 10 minutes to 7 days. */
 export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => Date.now() / 1000 }: StatsPageProps) {
   const ids = useMemo(
     () => (row.kind === "stack" && services?.length ? services.map((s) => s.id) : [row.id]),
@@ -293,7 +403,7 @@ export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => 
   const [range, setRange] = useState<StatsRange>("10m");
   // Each answer carries the rows and range it was for; any other is late and not drawn.
   const key = `${ids.join(",")}|${range}`;
-  const [answer, setAnswer] = useState<{ key: string; series: Record<string, SandboxMetricPoint[]>; note?: string } | null>(null);
+  const [answer, setAnswer] = useState<{ key: string; series: Record<string, MetricPoint[]>; marks?: Record<string, StatsMark[]>; note?: string } | null>(null);
   const [error, setError] = useState<string>();
 
   useEffect(() => {
@@ -303,7 +413,7 @@ export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => 
       (r) => {
         if (!live) return;
         if (r.ok) {
-          setAnswer({ key, series: r.series, note: r.history_note });
+          setAnswer({ key, series: r.series, marks: r.marks, note: r.history_note });
           setError(undefined);
         } else setError(r.error);
       },
@@ -316,16 +426,7 @@ export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [metrics, ids, range, tick]);
 
-  const switcher = (
-    <fieldset className={styles.range} role="radiogroup" aria-label="Range">
-      {(Object.keys(RANGE_LABELS) as StatsRange[]).map((r) => (
-        <label key={r} className={range === r ? styles.on : undefined}>
-          <input type="radio" name={`stats-range-${row.id}`} value={r} checked={range === r} onChange={() => setRange(r)} />
-          {RANGE_LABELS[r]}
-        </label>
-      ))}
-    </fieldset>
-  );
+  const switcher = <RangeSwitch name={row.id} range={range} onRange={setRange} />;
   const podTable = row.kind === "cluster" && pods ? <PodTable rowId={row.id} pods={pods} tick={tick} /> : null;
 
   if (error || !answer || answer.key !== key) {
@@ -342,25 +443,23 @@ export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => 
   const names = new Map((services ?? []).map((s) => [s.id, s.name]));
   const lines = ids.map((id) => ({ id, name: names.get(id) ?? row.name, points: series[id] ?? [] }));
   const to = Math.max(now(), ...lines.map((l) => l.points[l.points.length - 1]?.at ?? 0));
-  const from = to - RANGE_SECONDS[range];
+  const marks = ids.flatMap((id) => answer.marks?.[id] ?? []).sort((a, b) => a.at - b.at);
   const limitsOf = new Map([row, ...(services ?? [])].map((r) => [r.id, r.limits]));
   const caps = lines.map((l) => ({ name: l.name, cap: limitsOf.get(l.id) })).filter((c) => c.cap);
   const pm = peakOf(lines.map((l) => l.points), "memory_mb");
   const pc = peakOf(lines.map((l) => l.points), "cpu_percent");
-  const chart = { lines, from, to };
   return (
     <div className={styles.stats} data-testid="stats-page">
       <div className={styles.head}>
         {switcher}
         <span className={styles.note}>
-          {pm ? <>peak <b>{formatMb(pm.value)}</b> at {clock(pm.at)}</> : "nothing measured yet"}
+          {pm ? <>peak <b>{formatMb(pm.value)}</b> at {moment(pm.at, range)}</> : "nothing measured yet"}
           {pc ? ` · ${Math.round(pc.value)}% CPU` : ""}
           {caps.length ? ` · ${lines.length > 1 ? `caps: ${caps.map((c) => `${c.name} ${formatMb(c.cap!.memory_mb)}`).join(", ")}`
             : `cap ${formatMb(caps[0].cap!.memory_mb)}, ${caps[0].cap!.cpus} core${caps[0].cap!.cpus === 1 ? "" : "s"}`}` : ""}
         </span>
       </div>
-      <UseChart {...chart} title="Memory (MB)" field="memory_mb" height={150} least={100} cap={nearCap(lines, (id) => limitsOf.get(id)?.memory_mb)} />
-      <UseChart {...chart} title="CPU (%)" field="cpu_percent" height={110} least={100} />
+      <UseCharts lines={lines} range={range} to={to} marks={marks} cap={nearCap(lines, (id) => limitsOf.get(id)?.memory_mb)} />
       {answer.note ? <p className={styles.note} data-testid="history-note">{answer.note}</p> : null}
       {podTable}
     </div>
@@ -396,6 +495,7 @@ export default function StatsPane({ rows, os, vmMemoryMb, pcFreeMb, selectedId, 
           <option value="cpu">CPU</option>
         </select>
       </label>
+      {tops.length ? null : <p className={styles.note} role="status">Nothing to measure now. An app, a container or a project shows its memory and CPU here.</p>}
       <ul className={styles.list}>
         {sortRows(tops, sort, useOf).map((top) => {
           const children = kids.get(top.id) ?? [];

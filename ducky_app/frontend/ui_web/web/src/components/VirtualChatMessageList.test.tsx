@@ -483,6 +483,34 @@ it("a message waiting for the agent's next step shows faded and says so", () => 
   view.unmount();
 });
 
+it("a message the agent took in without answering says so in one line, not faded", () => {
+  const rows: ChatRow[] = [
+    { kind: "bubble", id: "1", role: "user", text: "build it" },
+    { kind: "bubble", id: "2", role: "user", text: "eta?", steered: true, unanswered: true },
+  ];
+  const view = render(<VirtualChatMessageList {...listProps(rows)} editableRowId="2" />);
+  const asked = view.container.querySelector('[data-chat-row-id="2"]');
+  expect(asked?.classList.contains("is-waiting")).toBe(false);
+  expect(asked?.querySelector('[role="status"]')?.textContent).toBe("The agent has your message. No answer yet");
+  expect(view.container.querySelector('[data-chat-row-id="1"] [role="status"]')).toBeNull();
+  view.unmount();
+});
+
+it("the answer to a message sent into the turn is one marked block, the notes around it are not", () => {
+  const rows = coalesceActivityRows([
+    { kind: "bubble", id: "1", role: "user", text: "build it" },
+    { kind: "bubble", id: "2", role: "assistant", text: "on it" },
+    { kind: "bubble", id: "3", role: "user", text: "eta?", steered: true },
+    { kind: "bubble", id: "4", role: "assistant", text: "**About 10 minutes.**\n\n## Left\n\n1. Tests\n\n| File | State |\n| --- | --- |\n| a.ts | read |" },
+    { kind: "tool", id: "5", intent: toolMsg(5, "workspace_read_file"), result: null },
+    { kind: "bubble", id: "6", role: "assistant", text: "The cache is written twice." },
+  ]);
+  const view = render(<VirtualChatMessageList {...listProps(rows)} />);
+  const marked = [...view.container.querySelectorAll(".is-answer")].map((el) => el.getAttribute("data-chat-row-id"));
+  expect(marked).toEqual(["4"]);
+  view.unmount();
+});
+
 it("prompts and finished replies show when they were sent", () => {
   const at = new Date(2026, 11, 14, 15, 42).getTime() / 1000;
   const rows: ChatRow[] = [

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { EditorDropZone } from "../types/panel";
-import { dropZoneFromPointer } from "../utils/editorLayoutOps";
 import {
   getEditorTabDragData,
   getEditorTabGroupDragData,
@@ -103,8 +102,7 @@ export function EditorTabDropSurface({
       if (!isEditorTabDrag(e)) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
-      const rect = e.currentTarget.getBoundingClientRect();
-      setDropZone(dropZoneFromPointer(rect, e.clientX, e.clientY));
+      setDropZone("center"); // no tab here to split with
       dropOverlayIdle.bump();
     },
     [armExternalDrop, dropOverlayIdle],
@@ -133,20 +131,15 @@ export function EditorTabDropSurface({
       if (!isEditorTabDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (handleExternalTabDrop(e)) {
-        setDropZone(null);
-        return;
-      }
+      setDropZone(null);
+      if (handleExternalTabDrop(e, { groupId: targetGroupId, zone: "center" })) return;
       markEditorTabDropped();
       const tabId = getEditorTabDragData(e.dataTransfer);
       const sourceGroupId = getEditorTabGroupDragData(e.dataTransfer);
-      const rect = e.currentTarget.getBoundingClientRect();
-      const zone = dropZone ?? dropZoneFromPointer(rect, e.clientX, e.clientY);
-      setDropZone(null);
       if (!tabId || !sourceGroupId) return;
-      onDropTab(targetGroupId, tabId, sourceGroupId, zone);
+      onDropTab(targetGroupId, tabId, sourceGroupId, "center");
     },
-    [dropZone, onDropTab, targetGroupId, disarmExternalDrop, dropOverlayIdle],
+    [onDropTab, targetGroupId, disarmExternalDrop, dropOverlayIdle],
   );
 
   return (

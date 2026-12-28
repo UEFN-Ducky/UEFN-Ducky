@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use super::level::{level_for, Level};
 use super::wrapper::{self, Walled};
+use crate::sandbox::vm::engine::EngineCmd;
 use crate::sandbox::vm::guest::BoxReady;
 use crate::sandbox::vm::mounts::git_env;
 use crate::sandbox::vm::shell::{box_env, box_path, NOT_MOUNTED, SETTING_UP};
@@ -93,21 +94,25 @@ fn unleased(cmd: std::process::Command) -> Walled<std::process::Command> {
     wrapper::command_from(Path::new(""), &[], Path::new(""), None).map(|_| cmd)
 }
 
+/// `argv` ([`vm_argv`], which names `podman`) by Ducky's own client: its path, machine and profile.
+/// No PC has a `podman` on its PATH for the box, so every clone in a Linux sandbox answered
+/// "program not found" (seen live).
+fn by_own_podman(podman: &EngineCmd, argv: &[String]) -> std::process::Command {
+    podman.command(&argv[1..])
+}
+
 /// The choice behind [`command`]: `walled` (the wrapper's guard, passed through with its letters)
 /// unless `vm`, then the box's `podman exec` from `boxed`. A refusal from either (`NO_LETTER`,
 /// the box setting up) reaches the caller unchanged and nothing starts.
 fn route(
     vm: bool,
     walled: impl FnOnce() -> Result<Walled<std::process::Command>, String>,
-    boxed: impl FnOnce() -> Result<Vec<String>, String>,
+    boxed: impl FnOnce() -> Result<std::process::Command, String>,
 ) -> Result<Walled<std::process::Command>, String> {
     if !vm {
         return walled();
     }
-    let argv = boxed()?;
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    Ok(unleased(cmd))
+    boxed().map(unleased)
 }
 
 /// `program args…` for `cwd`: as is outside every sandbox, walled natively, a `podman exec` in
@@ -121,7 +126,8 @@ pub fn command(program: impl AsRef<Path>, args: &[String], cwd: &Path, host_path
     let program = program.as_ref();
     route(vm, || wrapper::command(program, args, cwd), || {
         let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false)?;
-        box_argv(&owner, &sandbox, cwd, &program.to_string_lossy(), args, host_paths, VM_BOX.get())
+        let argv = box_argv(&owner, &sandbox, cwd, &program.to_string_lossy(), args, host_paths, VM_BOX.get())?;
+        Ok(by_own_podman(&crate::sandbox::vm::box_podman()?, &argv))
     })
 }
 
@@ -202,7 +208,22 @@ mod tests {
         Ok(wrapper::command_from(Path::new("git"), &words(&["status"]), &cwd, Some(wrap)))
     }
 
-    fn no_box() -> Result<Vec<String>, String> {
+    fn own_podman() -> EngineCmd {
+        EngineCmd { program: "/d/tools/podman.exe".into(), first_args: words(&["--connection", "ducky-root"]), env: vec![("XDG_CONFIG_HOME".into(), "/d/vm".into())] }
+    }
+
+    #[test]
+    fn the_box_is_reached_by_duckys_own_podman_never_one_on_the_path() {
+        let argv = box_argv("b2e65e88", &sandbox(), &sandbox().join("work"), "git", &words(&["clone"]), &[], Some(&(ready as VmBox))).unwrap();
+        let cmd = by_own_podman(&own_podman(), &argv);
+        assert_eq!(cmd.get_program(), "/d/tools/podman.exe");
+        let said: Vec<_> = cmd.get_args().collect();
+        assert_eq!(said[..4], ["--connection", "ducky-root", "exec", "-w"]);
+        assert_eq!(said[said.len() - 3..], ["ducky-b2e65e88", "git", "clone"]);
+        assert!(cmd.get_envs().any(|(key, _)| key == "XDG_CONFIG_HOME"), "and its profile");
+    }
+
+    fn no_box() -> Result<std::process::Command, String> {
         panic!("a natively walled start never builds a box launch")
     }
 
@@ -228,8 +249,8 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), Some(outside.as_path()));
         assert!(cmd.letters().is_none(), "no letter outside a sandbox");
         // A VM box launch holds no letter either.
-        let boxed = route(true, || panic!("a VM sandbox never starts the PC's git"), || Ok(words(&["podman", "exec", "ducky-x", "git", "status"]))).unwrap();
-        assert_eq!(boxed.get_program(), "podman");
+        let boxed = route(true, || panic!("a VM sandbox never starts the PC's git"), || Ok(by_own_podman(&own_podman(), &words(&["podman", "exec", "ducky-x", "git", "status"])))).unwrap();
+        assert_eq!(boxed.get_program(), "/d/tools/podman.exe");
         assert!(boxed.letters().is_none());
     }
 
@@ -253,8 +274,8 @@ mod tests {
         assert_eq!(in_box("c1", &Level::Vm), Ok(true));
         let fix = "This sandbox is set to run Linux in Ducky's Linux VM, which this PC can't start: install Ducky's Linux VM.";
         assert_eq!(in_box("c1", &Level::Missing(fix.into())), Err(fix.to_string()), "refused, never the PC's walls");
-        let boxed = route(in_box("c1", &Level::Vm).unwrap(), || panic!("a Linux sandbox never starts the PC's git"), || Ok(words(&["podman", "exec", "ducky-c1", "git", "status"]))).unwrap();
-        assert_eq!(boxed.get_program(), "podman");
+        let boxed = route(in_box("c1", &Level::Vm).unwrap(), || panic!("a Linux sandbox never starts the PC's git"), || Ok(by_own_podman(&own_podman(), &words(&["podman", "exec", "ducky-c1", "git", "status"])))).unwrap();
+        assert_eq!(boxed.get_program(), "/d/tools/podman.exe");
     }
 
     #[test]

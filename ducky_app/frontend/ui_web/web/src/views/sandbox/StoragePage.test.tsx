@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  MEASURE_POLL_MS,
   StoragePage,
   reclaimable,
   recoveryStatus,
@@ -10,6 +11,7 @@ import {
   type CleanupResult,
   type StorageApi,
   type StorageUsage,
+  type VmDiskState,
 } from "./StoragePage";
 import type { VolumeInfo } from "./VolumesPage";
 
@@ -91,6 +93,17 @@ it("shows host free space, VM disk and each store part, explaining shared layers
   expect(u.getByText(/not added to it/)).toBeTruthy();
 });
 
+it("says what the installed languages take, once that is measured", async () => {
+  const api = fakeApi(preview([]));
+  vi.mocked(api.storage_usage).mockResolvedValue({ ok: true, generation: 1, usage: usage({ runtimes_mb: 700 }) });
+  show(api);
+  expect(await screen.findByText("Installed languages take 700 MB on this PC, outside the VM disk.")).toBeTruthy();
+  cleanup();
+  show(fakeApi(preview([])));
+  await within(screen.getByRole("region", { name: "Disk usage" })).findByText("50 GB");
+  expect(screen.queryByText(/Installed languages/)).toBeNull();
+});
+
 it("a figure the backend never measured shows —, and a preview not measured yet says so", async () => {
   const api = fakeApi(preview([item({ size_mb: 0, unique_mb: 0, last_used: 0 })], { measured_at: null, stale: true }));
   // As `storage_usage_answer` sends it: unmeasured figures are 0 and named in `unknown`.
@@ -104,6 +117,98 @@ it("a figure the backend never measured shows —, and a preview not measured ye
   expect(c.queryByText(/days ago/)).toBeNull();
   expect(c.getByText(/size not measured/)).toBeTruthy();
   expect(screen.queryByText(/of 0 MB|frees 0 MB/)).toBeNull();
+});
+
+it("asks again until the engine has measured, not while something is ticked or the window is hidden", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    const api = fakeApi(preview([item({})]));
+    // As `stale(storage_usage_answer(..))` sends it while a measurement runs.
+    const running = { ok: true as const, generation: 1, live: false, measured_at: null, stale: true, measuring: true };
+    vi.mocked(api.storage_usage).mockResolvedValue({ ...running, usage: usage({ cache_mb: 0, backups_mb: 0 }), unknown: ["cache_mb", "backups_mb"] });
+    show(api);
+    const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    await wait(0);
+    const cache = () => within(screen.getByRole("region", { name: "Disk usage" })).getByText("Cache").nextElementSibling?.textContent;
+    expect(cache()).toBe("—");
+    // Nobody has looked at the backups yet: that is no "0 MB".
+    expect(within(screen.getByRole("region", { name: "Disk usage" })).getByText("Backups").nextElementSibling?.textContent).toBe("—");
+
+    const box = screen.getByLabelText(/Package downloads/) as HTMLInputElement;
+    fireEvent.click(box);
+    await wait(MEASURE_POLL_MS * 2);
+    expect(api.storage_usage).toHaveBeenCalledTimes(1);
+    expect(box.checked).toBe(true);
+    fireEvent.click(box);
+
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await wait(MEASURE_POLL_MS * 2);
+    expect(api.storage_usage).toHaveBeenCalledTimes(1);
+
+    vi.mocked(api.storage_usage).mockResolvedValue({ ok: true, generation: 1, usage: usage() });
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await wait(0);
+    expect(cache()).toBe("2 GB");
+    await wait(MEASURE_POLL_MS * 3);
+    expect(api.storage_usage).toHaveBeenCalledTimes(2);
+  } finally {
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("old figures are asked for again while a newer measurement runs, unknown ones without one are not", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    // Every figure is there, only older: the page still waits for the new ones.
+    const old = fakeApi(preview([]));
+    vi.mocked(old.storage_usage).mockResolvedValueOnce({ ok: true, generation: 1, usage: usage(), unknown: [], measuring: true });
+    show(old);
+    await wait(0);
+    await wait(MEASURE_POLL_MS);
+    expect(old.storage_usage).toHaveBeenCalledTimes(2);
+    await wait(MEASURE_POLL_MS * 2);
+    expect(old.storage_usage).toHaveBeenCalledTimes(2);
+    cleanup();
+    // `last_preview` before the first measurement; it is asked for again too.
+    const first = fakeApi(preview([]));
+    vi.mocked(first.storage_preview).mockResolvedValueOnce({ ok: true, generation: 1, preview: preview([], { preview_id: "", measured_at: null, stale: true }), measuring: true });
+    show(first);
+    await wait(0);
+    await wait(MEASURE_POLL_MS);
+    expect(first.storage_preview).toHaveBeenCalledTimes(2);
+    cleanup();
+    // The VM is asleep: no measurement runs, so there is nothing to wait for.
+    const asleep = fakeApi(preview([]));
+    vi.mocked(asleep.storage_usage).mockResolvedValue({ ok: true, generation: 1, usage: usage({ cache_mb: 0 }), unknown: ["cache_mb"] });
+    show(asleep);
+    await wait(0);
+    await wait(MEASURE_POLL_MS * 3);
+    expect(asleep.storage_usage).toHaveBeenCalledTimes(1);
+  } finally {
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("a failed read is said once with Retry, and nothing is claimed about what wasn't read", async () => {
+  const api = fakeApi(preview([]));
+  const down = { ok: false as const, code: "disconnected" as const, error: "Ducky did not answer." };
+  for (const call of ["storage_usage", "storage_preview", "inventory"] as const) vi.mocked(api[call]).mockResolvedValueOnce(down as never);
+  show(api);
+  const sizes = within(screen.getByRole("region", { name: "Disk usage" }));
+  expect(await sizes.findByText("The sizes could not be read.")).toBeTruthy();
+  await waitFor(() => expect(screen.getByText(/The volumes could not be read\./)).toBeTruthy());
+  expect(screen.getAllByText(/Ducky did not answer\./)).toHaveLength(1);
+  expect(screen.queryByText("No kept data left behind.")).toBeNull();
+  expect(sizes.queryByText("Loading…")).toBeNull();
+  fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }));
+  expect(await sizes.findByText("50 GB")).toBeTruthy();
 });
 
 it("overlapping layers: the total counts only what each image frees on its own", async () => {
@@ -131,6 +236,14 @@ it("a running project's items are kept with the reason and can't be picked", asy
   expect(await c.findByText("Shop is running")).toBeTruthy();
   expect(c.queryByLabelText(/shop-web/)).toBeNull();
   expect(c.getByLabelText(/Package downloads/)).toBeTruthy();
+});
+
+it("a kept image and what holds it are named as the person knows them", async () => {
+  const mark = "ducky-image-1a2b3c4d-2c9f514c7ec806026b06b800a09c40b9";
+  show(fakeApi(preview([item({ id: "img", kind: "image", label: mark, protected: "in use by ducky-1a2b3c4d-shop-web-1" })])));
+  const c = await cleanupRegion();
+  expect(await c.findByText("in use by shop-web-1")).toBeTruthy();
+  expect(c.getByText("built image (2c9f514c7ec8)").title).toBe(mark);
 });
 
 it("groups items by project with size and age", async () => {
@@ -226,6 +339,138 @@ it("before migrating, links each kept volume with its recovery status", async ()
   expect(sec.getByRole("link", { name: "shop-db" }).getAttribute("href")).toBe("#volume-v1");
   expect(sec.getByText("No backup")).toBeTruthy();
   expect(sec.queryByText("live")).toBeNull();
+});
+
+const GB = 1024;
+
+/** As `vm_disk.rs`'s `read_answer` sends it. */
+const vmDisk = (over: Partial<VmDiskState> = {}, disk: Partial<VmDiskState["disk"]> = {}): VmDiskState => ({
+  disk: { size_mb: 60 * GB, used_mb: 12 * GB, file_mb: 34 * GB, slack_mb: 22 * GB, measured_at: NOW, live: true, ...disk },
+  containers: ["shop-db", "shop-web"],
+  shrink_stops: true,
+  setting_gb: 60,
+  min_gb: 13,
+  max_gb: 2048,
+  job: null,
+  ...over,
+});
+
+function diskApi(state: VmDiskState) {
+  const vm_disk = {
+    read: vi.fn(async () => ({ ok: true as const, ...state })),
+    resize: vi.fn(async () => ({ ok: true as const, started: true })),
+    shrink: vi.fn(async () => ({ ok: true as const, started: true })),
+  };
+  return { api: { ...fakeApi(preview([])), vm_disk } as StorageApi, vm_disk };
+}
+
+const diskCard = async () => within(await screen.findByRole("region", { name: "Linux VM disk" }));
+const off = (el: HTMLElement) => (el as HTMLButtonElement).disabled;
+
+it("the VM disk shows used, size and file, and the file is what the PC gave", async () => {
+  show(diskApi(vmDisk()).api);
+  const d = await diskCard();
+  expect(d.getByText("12 of 60 GB used · file 34 GB")).toBeTruthy();
+  // The usage answer's 20 GB is not the file's size: the disk's own reading wins.
+  await waitFor(() => expect(screen.getByRole("region", { name: "Disk usage" }).textContent).toContain("Linux VM disk 34 GB taken on this PC"));
+});
+
+it("no VM disk to change: no card and no error", async () => {
+  const { api, vm_disk } = diskApi(vmDisk());
+  vm_disk.read.mockResolvedValue({ ok: false, code: "unsupported", error: "later" } as never);
+  show(api);
+  await waitFor(() => expect(vm_disk.read).toHaveBeenCalled());
+  expect(screen.queryByRole("region", { name: "Linux VM disk" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("a size under use is marked and can't be sent", async () => {
+  const { api, vm_disk } = diskApi(vmDisk());
+  show(api);
+  const d = await diskCard();
+  fireEvent.click(d.getByRole("button", { name: "Change size…" }));
+  const size = d.getByLabelText("Size in GB");
+  fireEvent.change(size, { target: { value: "10" } });
+  expect(size.getAttribute("aria-invalid")).toBe("true");
+  expect(d.getByText("12 GB are used: choose 13 GB or more.")).toBeTruthy();
+  expect(off(d.getByRole("button", { name: "Change to 10 GB" }))).toBe(true);
+  fireEvent.change(size, { target: { value: "100" } });
+  expect(size.getAttribute("aria-invalid")).toBe("false");
+  expect(d.getByText(/with it shop-db, shop-web\. Ducky starts them again/)).toBeTruthy();
+  fireEvent.click(d.getByRole("button", { name: "Change to 100 GB" }));
+  await waitFor(() => expect(vm_disk.resize).toHaveBeenCalledWith(100));
+});
+
+it("the slack button shows its number and names what stops before anything happens", async () => {
+  const { api, vm_disk } = diskApi(vmDisk());
+  show(api);
+  const d = await diskCard();
+  fireEvent.click(d.getByRole("button", { name: "Give 22 GB back" }));
+  expect(vm_disk.shrink).not.toHaveBeenCalled();
+  expect(d.getByText(/shop-db, shop-web/)).toBeTruthy();
+  fireEvent.click(d.getByRole("button", { name: "Stop and give back" }));
+  await waitFor(() => expect(vm_disk.shrink).toHaveBeenCalledTimes(1));
+});
+
+it("under 1 GB or unknown there is nothing to give back", async () => {
+  for (const slack_mb of [1023, null]) {
+    show(diskApi(vmDisk({}, { slack_mb })).api);
+    const d = await diskCard();
+    expect(off(d.getByRole("button", { name: "Give space back" }))).toBe(true);
+    cleanup();
+  }
+});
+
+it("where nothing stops, giving back needs no question", async () => {
+  const { api, vm_disk } = diskApi(vmDisk({ shrink_stops: false }));
+  show(api);
+  const d = await diskCard();
+  fireEvent.click(d.getByRole("button", { name: "Give 22 GB back" }));
+  await waitFor(() => expect(vm_disk.shrink).toHaveBeenCalledTimes(1));
+});
+
+it("a refusal shows why and what to do", async () => {
+  const { api, vm_disk } = diskApi(vmDisk({ shrink_stops: false }));
+  vm_disk.shrink.mockResolvedValue({ ok: false, code: "no_room", error: "This needs 25.0 GB free.", fix: "Free some space." } as never);
+  show(api);
+  const d = await diskCard();
+  fireEvent.click(d.getByRole("button", { name: "Give 22 GB back" }));
+  expect((await d.findByRole("alert")).textContent).toBe("This needs 25.0 GB free. Free some space.");
+});
+
+it("a running change shows its step, is followed to its end and then measured again", async () => {
+  vi.useFakeTimers();
+  try {
+    const job = { what: "shrink" as const, step: "Writing a fresh disk", running: true, error: null, note: null };
+    const { api, vm_disk } = diskApi(vmDisk({ job }));
+    show(api);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const d = within(screen.getByRole("region", { name: "Linux VM disk" }));
+    expect(d.getByRole("status").textContent).toBe("Writing a fresh disk…");
+    expect(d.queryByRole("button")).toBeNull();
+    const done = vmDisk({ job: { ...job, running: false, note: "21.0 GB came back." } }, { file_mb: 13 * GB, slack_mb: GB });
+    vm_disk.read.mockResolvedValue({ ok: true, ...done });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(d.getByRole("status").textContent).toBe("21.0 GB came back.");
+    expect(api.storage_usage).toHaveBeenCalledTimes(2);
+    const reads = vm_disk.read.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(vm_disk.read).toHaveBeenCalledTimes(reads);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("a sleeping VM says when its disk was measured", async () => {
+  show(diskApi(vmDisk({ containers: [] }, { live: false, measured_at: NOW - 2 * DAY })).api);
+  const d = await diskCard();
+  expect(d.getByText("The Linux VM is asleep; measured 2 days ago.")).toBeTruthy();
 });
 
 it("recoveryStatus: safe only with a verified backup", () => {

@@ -35,6 +35,13 @@ static ROWS: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Mutex::defa
 static FILES: LazyLock<Mutex<HashMap<String, (i64, Value)>>> = LazyLock::new(Mutex::default);
 const KEPT_CHATS: usize = 64;
 
+/// What [`ROWS`] and [`FILES`] hold, for the memory report.
+pub fn held() -> usize {
+    use crate::api::reports::heap::held;
+    let rows: usize = ROWS.lock().unwrap_or_else(|e| e.into_inner()).values().map(held).sum();
+    rows + FILES.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(_, files)| held(files)).sum::<usize>()
+}
+
 fn keep<T>(map: &Mutex<HashMap<String, T>>, conv_id: &str, value: T) {
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
     if map.len() >= KEPT_CHATS && !map.contains_key(conv_id) {

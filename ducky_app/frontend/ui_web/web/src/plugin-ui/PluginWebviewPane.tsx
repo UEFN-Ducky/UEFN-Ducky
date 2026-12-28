@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import "./plugin-ui.css";
 import {
   PLUGIN_UI_SANDBOX,
   BRIDGE_CHANNEL,
 } from "./constants";
 import {
+  BROWSER_PLUGIN_ID,
   beginBrowserPaneMount,
+  forgetBrowserPaneWindows,
   handleBridgeRequest,
   hasOwnBrowserPane,
   hideBrowserPaneOnUnmount,
+  noteBrowserPaneWindow,
   ownsBrowserPane,
+  panelWindow,
   pushOwnBrowserPanes,
   shouldForwardPluginPush,
   subscribeBrowserPaneUse,
@@ -32,6 +36,14 @@ import { WINDOW_ID } from "../tabs/tabRegistryClient";
 import { PluginChatDock, useDock } from "./PluginChatDock";
 import { dockSnapshot, dropDock, registerChatLookup } from "./pluginChatDockStore";
 import { panelItemKey, subscribePanelItems, takePanelItem } from "./panelOpenItem";
+import { noteAgentsTab } from "./openPluginUiTab";
+import { subscribeZen } from "../utils/zen";
+import { isPanelRestorable, panelGone, panelLoaded } from "./panelMemory";
+
+/** A tab hidden this long is told so (`panel.sleep`): it frees what it can draw again. */
+export const PANEL_SLEEP_MS = 5 * 60_000;
+/** What a restorable page gets to save its state before it is unloaded. */
+export const PANEL_UNLOAD_MS = 3_000;
 
 export type PluginChatOverlayProps = {
   allChats: ChatTab[];
@@ -56,6 +68,18 @@ type Props = {
 /** Bridge event `panel.visibility`: the panel's tab was shown or hidden. */
 function postVisibility(iframe: HTMLIFrameElement | null, visible: boolean): void {
   iframe?.contentWindow?.postMessage({ channel: BRIDGE_CHANNEL, event: { type: "panel.visibility", visible } }, "*");
+}
+
+/** Bridge event `panel.sleep`: hidden for PANEL_SLEEP_MS. `unload`: the page goes in
+ * PANEL_UNLOAD_MS and loads again when its tab is shown. */
+function postSleep(iframe: HTMLIFrameElement | null, unload: boolean): void {
+  iframe?.contentWindow?.postMessage({ channel: BRIDGE_CHANNEL, event: { type: "panel.sleep", unload } }, "*");
+}
+
+/** Bridge event `panel.window`: whether the panel sits in a focus window, and whether that is
+ * in zen. A tab that moved to another window hears it from there, with its new page. */
+function postWindow(iframe: HTMLIFrameElement | null): void {
+  iframe?.contentWindow?.postMessage({ channel: BRIDGE_CHANNEL, event: { type: "panel.window", ...panelWindow() } }, "*");
 }
 
 /** Bridge event `live.state`: the plugin went live on its team copy or left (the host's
@@ -109,7 +133,11 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
   }, [contrib.ui_panels, parsed]);
 
   const page = usePluginPage(parsed?.pluginId ?? "", panel?.entry, panel?.version);
-  const src = page.src;
+  // Hidden long enough, a page that can open again where it was is unloaded: no iframe, so
+  // its shapes and pictures are freed. Shown again, the same page loads.
+  const [asleep, setAsleep] = useState(false);
+  const unloaded = asleep && !visible;
+  const src = unloaded ? null : page.src;
 
   // Ducky's own chat docked in this pane (bridge `chat.open`); the pane needs the window's chats to show it.
   const dock = useDock(tabId);
@@ -158,6 +186,7 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
   const syncRef = useRef<SyncState>({ shared: false, incoming: 0 });
   const followRef = useRef<Follow>({ device: "", leading: false, older: [] });
   const itemKey = parsed ? panelItemKey(parsed.pluginId, parsed.panelId) : "";
+  const panelName = parsed ? `${parsed.pluginId}:${parsed.panelId}` : "";
   const loadedRef = useRef(false);
   useEffect(() => {
     const iframe = iframeRef.current;
@@ -165,15 +194,21 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
     loadedRef.current = false;
     const post = () => {
       loadedRef.current = true;
+      panelLoaded(tabId, panelName);
       postVisibility(iframe, visibleRef.current);
+      postWindow(iframe);
       postLive(iframe, liveRef.current);
       postSync(iframe, syncRef.current);
       postFollow(iframe, followRef.current);
       postOpenItem(iframe, takePanelItem(itemKey));
     };
     iframe.addEventListener("load", post);
-    return () => iframe.removeEventListener("load", post);
-  }, [src, itemKey]);
+    return () => {
+      iframe.removeEventListener("load", post);
+      loadedRef.current = false;
+      panelGone(tabId);
+    };
+  }, [src, itemKey, tabId, panelName]);
   // A reference to an item (a Kanban board) while this panel is already open.
   useEffect(() => subscribePanelItems((key) => {
     if (key === itemKey && loadedRef.current) postOpenItem(iframeRef.current, takePanelItem(itemKey));
@@ -181,6 +216,7 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
   useEffect(() => {
     postVisibility(iframeRef.current, visible);
   }, [visible]);
+  useEffect(() => subscribeZen(() => postWindow(iframeRef.current)), []);
   // Ducky knows which plugin panels are on screen, so an agent testing one is told
   // when its panel code is paused (a hidden tab) instead of reading stale results.
   useEffect(() => {
@@ -234,7 +270,18 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
           || event.type === "browser_tab_command")
         && typeof event.pane_id === "string" && ownsBrowserPane(tabId, event.pane_id)
       ) {
+        if (event.type === "browser_pane_state") {
+          noteBrowserPaneWindow(event.pane_id, (event as { wid?: unknown }).wid);
+        } else if (event.type === "browser_tab_command") {
+          noteAgentsTab(tabId);
+        }
         win.postMessage({ channel: BRIDGE_CHANNEL, event }, "*");
+        return;
+      }
+      // The Browser asks again who is signed in to Google. (`browser_extensions`, which comes the
+      // same way, its helper script in this window hears by itself.)
+      if (event.type === "browser_account" && parsed?.pluginId === BROWSER_PLUGIN_ID) {
+        win.postMessage({ channel: BRIDGE_CHANNEL, event: { type: event.type } }, "*");
         return;
       }
       // Live editing: a teammate's message, who is live, what teammates hold, a groupmate's
@@ -289,6 +336,26 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
     return () => cancelAnimationFrame(raf);
   }, [tabId, visible, hasPane]);
 
+  // A page with a native browser pane or a live group on it stays loaded.
+  useEffect(() => {
+    if (visible) {
+      setAsleep(false);
+      return;
+    }
+    const mayUnload = () => isPanelRestorable(tabId) && !hasPane && !liveRef.current;
+    let unload = 0;
+    const sleep = window.setTimeout(() => {
+      postSleep(iframeRef.current, mayUnload());
+      unload = window.setTimeout(() => {
+        if (mayUnload()) setAsleep(true);
+      }, PANEL_UNLOAD_MS);
+    }, PANEL_SLEEP_MS);
+    return () => {
+      window.clearTimeout(sleep);
+      window.clearTimeout(unload);
+    };
+  }, [visible, tabId, hasPane]);
+
   useEffect(() => {
     if (!visible) return;
     beginBrowserPaneMount(tabId);
@@ -300,18 +367,20 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
       hideBrowserPaneOnUnmount(tabId);
     };
   }, [tabId, visible]);
+  // After the hide above, which asks whether the tab's pages are in another window by now.
+  useEffect(() => () => forgetBrowserPaneWindows(tabId), [tabId]);
 
   if (!parsed) {
     return <div className="plugin-ui-pane plugin-ui-pane--empty">Invalid plugin tab.</div>;
   }
-  if (panel && page.linked && !src) {
+  if (panel && page.linked && !page.src) {
     return (
       <div className="plugin-ui-pane plugin-ui-pane--empty">
         {page.error ? `Couldn't open this page from your PC: ${page.error}` : "Opening from your PC…"}
       </div>
     );
   }
-  if (!panel || !src) {
+  if (!panel || !page.src) {
     return (
       <div className="plugin-ui-pane plugin-ui-pane--empty">
         Plugin UI unavailable. Is the plugin still installed and enabled?
@@ -355,13 +424,15 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
           }
         />}
         <div className={`plugin-ui-body${dockShown && dock ? ` plugin-ui-body--dock-${dock.place}` : ""}`}>
-          <iframe
-            ref={iframeRef}
-            className="plugin-ui-iframe"
-            title={panel.title || panel.id}
-            src={src}
-            sandbox={PLUGIN_UI_SANDBOX}
-          />
+          {src ? (
+            <iframe
+              ref={iframeRef}
+              className="plugin-ui-iframe"
+              title={panel.title || panel.id}
+              src={src}
+              sandbox={PLUGIN_UI_SANDBOX}
+            />
+          ) : null}
           {dockShown && dock && chatOverlay ? (
             <PluginChatDock tabId={tabId} dock={dock} overlay={chatOverlay} visible={visible} />
           ) : null}

@@ -96,6 +96,22 @@ describe("a step reads like talk", () => {
     expect(label()).toBe("Reading b.ts");
   });
 
+  it("a thought before the answer to the person's message never speaks, live or done; it opens like any other", () => {
+    const quiet: ActivityItem = { kind: "thinking", id: "th", text: "The user asks for an ETA, so I count.", quiet: true };
+    const draw = (scope: string, items: ActivityItem[]) =>
+      render(<ChatCollapseScopeProvider scope={scope}><AgentActivityGroup items={items} /></ChatCollapseScopeProvider>);
+    draw("quiet-done", [quiet, tool("a", "Read", {})]);
+    expect(said()).toBe("");
+    expect(document.body.textContent).not.toContain("The user asks");
+    expect(document.querySelector(".agent-activity-group--quiet")).not.toBeNull();
+    fireEvent.click(document.querySelector(".agent-activity-group-header")!);
+    expect(document.querySelector(".agent-activity-step-thought")?.textContent).toBe("The user asks for an ETA, so I count.");
+    cleanup();
+    draw("quiet-live", [{ ...quiet, id: "live", isStreaming: true, startedAt: Date.now() } as ActivityItem]);
+    expect(label()).toBe("Thinking…");
+    expect(document.body.textContent).not.toContain("The user asks");
+  });
+
   it("a thought still streaming shows as its line while the row reads Thinking…", () => {
     render(<AgentActivityGroup items={[{ kind: "thinking", id: "stream", text: "Pondering the cache", isStreaming: true, startedAt: Date.now() }]} />);
     expect(said()).toBe("Pondering the cache");

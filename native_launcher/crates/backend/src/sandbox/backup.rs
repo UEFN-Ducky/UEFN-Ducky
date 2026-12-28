@@ -8,22 +8,29 @@
 //!
 //! Flow: [`preflight`] (writers, space needed, destination) → [`export_volume`] →
 //! [`verify`] → [`restore_copy`] → [`cut_over`] (keeps the prior mapping for [`undo`]).
+//! [`restore_in_place`] is the one path that writes a volume that is in use: it keeps the
+//! present data as a backup first, and puts it back when anything after that fails.
 //! An engine removal waits for a verified, protected backup of each volume (`cli::vm_removal`).
 //! Archive contents never leave this module: [`Backup::summary`] carries counts only, for
 //! telemetry, chats and MCP.
 
-#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+#![allow(clippy::disallowed_methods)] // sync code: async callers wrap it in spawn_blocking, as [`tab`] does
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+
+use super::panel::{refusal, unsupported};
+use super::volumes::{self, User};
+use crate::api::Api;
 
 pub const FORMAT_VERSION: u32 = 1;
 const BLOCK: usize = 512;
@@ -39,6 +46,10 @@ pub trait VolumeIo {
     fn create(&self, engine: &str) -> Result<(), String>;
     fn import(&self, engine: &str, input: &mut dyn Read) -> Result<(), String>;
     fn remove(&self, engine: &str) -> Result<(), String>;
+    /// Delete everything in the volume; the volume itself stays, with the containers that name it.
+    fn empty(&self, engine: &str) -> Result<(), String> {
+        Err(format!("{engine} can't be emptied here"))
+    }
 }
 
 /// Which volume a backup came from.
@@ -370,6 +381,16 @@ pub fn verify(manifest_path: &Path, limits: &Limits) -> Result<Backup, String> {
     Ok(Backup { archive, manifest_path: manifest_path.to_path_buf(), manifest })
 }
 
+/// For an engine update (`engine::connect_recovery_check`): does each of these engine volumes
+/// have a verified, protected backup outside the VM? The uninstall's own rule. Reads archives.
+pub fn recovery_copies(volumes: &[String]) -> bool {
+    recovery_copies_in(&crate::app_data_dir().join(crate::cli::BACKUPS_DIR), volumes)
+}
+
+fn recovery_copies_in(root: &Path, volumes: &[String]) -> bool {
+    crate::cli::uncovered(volumes, &crate::cli::read_backups(root, volumes), root, &[]).is_empty()
+}
+
 fn hash_file(file: &mut File, limit: u64) -> Result<(u64, String), String> {
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
@@ -476,6 +497,261 @@ fn differ(want: &[Entry], got: &[Entry], strict: bool) -> Option<String> {
         }
     }
     b.keys().find(|p| !a.contains_key(*p)).map(|p| format!("{p} is not in the backup"))
+}
+
+// ---------------------------------------------------------------------------------------
+// Restore in place
+
+/// The containers around an in-place restore. Production is [`LiveCrew`]; tests use a fake.
+pub trait Crew {
+    /// Who uses the volume, writers first ([`volumes::users`]); a stranger is an error.
+    fn users(&self, engine: &str) -> Result<Vec<User>, String>;
+    fn stop(&self, user: &User) -> Result<(), String>;
+    /// Already running is fine.
+    fn start(&self, user: &User) -> Result<(), String>;
+}
+
+/// Where [`restore_in_place`] keeps the present data: a backup like any other.
+pub struct Keep<'a> {
+    pub id: &'a str,
+    pub created: u64,
+    /// The volume's recorded size (0: not measured).
+    pub size_bytes: u64,
+    pub free_bytes: u64,
+    pub destination: &'a Path,
+    pub forbidden: &'a [PathBuf],
+}
+
+/// A volume put back to a backup.
+#[derive(Debug)]
+pub struct InPlace {
+    /// The data from before: restoring it is the undo.
+    pub kept: Backup,
+    pub entries: usize,
+    /// The users that were stopped and run again.
+    pub restarted: Vec<User>,
+}
+
+/// `shop/db`, or a lone container's name.
+fn user_name(u: &User) -> String {
+    if u.stack.is_empty() { u.service.clone() } else { format!("{}/{}", u.stack, u.service) }
+}
+
+fn start_all(crew: &dyn Crew, users: &[&User]) -> Result<(), String> {
+    let failed: Vec<String> = users.iter().filter_map(|u| crew.start(u).err().map(|e| format!("{} did not start: {e}", user_name(u)))).collect();
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
+
+/// `why`, with the users started again; one that stays down is named.
+fn after_start(crew: &dyn Crew, users: &[&User], why: String) -> String {
+    match start_all(crew, users) {
+        Ok(()) => why,
+        Err(e) => format!("{why}; {e}"),
+    }
+}
+
+/// Put a verified backup back into the volume it came from. Checked before anything stops: the
+/// backup itself, its owner, who uses the volume (a writer of another stack is refused by name)
+/// and `fresh` (the volume is still the one the person saw). Then its running users stop, the
+/// present data is kept as a backup (`keep`; only a stopped volume gives a sound one), the
+/// volume is emptied, filled and read back against the manifest, and the users start again.
+/// Any failure after that puts the kept data back; if even that fails the users stay stopped
+/// and the error names the kept backup.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_in_place(io: &dyn VolumeIo, crew: &dyn Crew, manifest_path: &Path, volume: &Source, keep: &Keep, fresh: &dyn Fn() -> Result<(), String>, limits: &Limits, cancel: &AtomicBool) -> Result<InPlace, String> {
+    let engine = volume.engine.as_str();
+    let backup = verify(manifest_path, limits)?;
+    let src = &backup.manifest.source;
+    if src.engine != engine || src.chat != volume.chat {
+        return Err(format!("this backup is of another volume ({}/{}); nothing was changed", src.project, src.name));
+    }
+    let users = crew.users(engine)?;
+    let foreign: Vec<String> = users.iter().filter(|u| u.writes && !u.stack.is_empty() && u.stack != volume.project).map(user_name).collect();
+    if !foreign.is_empty() {
+        return Err(format!("{} of another stack writes to {}/{}; detach it first. Nothing was changed", foreign.join(", "), volume.project, volume.name));
+    }
+    fresh()?;
+    let running: Vec<&User> = users.iter().filter(|u| u.running).collect();
+    for (i, user) in running.iter().enumerate() {
+        if let Err(e) = crew.stop(user) {
+            return Err(after_start(crew, &running[..=i], format!("{} did not stop ({e}); nothing was changed", user_name(user))));
+        }
+    }
+    // The way back. Until it is on disk and verified the volume is only read.
+    let kept = preflight(io, volume, keep.size_bytes, keep.free_bytes, keep.destination, keep.forbidden, Consistency::WritersStopped)
+        .and_then(|pf| export_volume(io, &pf, keep.id, keep.created, limits, &mut |_| {}, cancel))
+        .and_then(|made| verify(&made.manifest_path, limits))
+        .and_then(|made| match io.writers(engine)? {
+            started if started.is_empty() => Ok(made),
+            started => Err(format!("{} started meanwhile", started.join(", "))),
+        });
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(e) => return Err(after_start(crew, &running, format!("the present data could not be kept first ({e}); nothing was changed"))),
+    };
+    let done = io
+        .empty(engine)
+        .map_err(|e| explain("emptying the volume failed", e))
+        .and_then(|()| fill_and_check(io, &backup, engine, limits, cancel))
+        .and_then(|entries| start_all(crew, &running).map(|()| entries));
+    let why = match done {
+        Ok(entries) => return Ok(InPlace { kept, entries, restarted: running.into_iter().cloned().collect() }),
+        Err(why) => why,
+    };
+    for user in &running {
+        let _ = crew.stop(user);
+    }
+    // A failed emptying is no reason to give up: the kept data goes over what is left, and the
+    // read-back decides. A cancel ended the restore, never the way back.
+    let _ = io.empty(engine);
+    match fill_and_check(io, &kept, engine, limits, &AtomicBool::new(false)) {
+        Ok(_) => Err(after_start(crew, &running, format!("{why}; the data from before is back"))),
+        Err(e) => Err(format!("{why}; putting the data from before back failed too ({e}). What used it stays stopped. That data is safe in the backup {}: restore it", keep.id)),
+    }
+}
+
+/// [`Crew`] on Ducky's engine: exactly the containers that hold the volume, by their own names.
+struct LiveCrew;
+
+impl Crew for LiveCrew {
+    fn users(&self, engine: &str) -> Result<Vec<User>, String> {
+        volumes::users(engine)
+    }
+    fn stop(&self, user: &User) -> Result<(), String> {
+        let grace = super::containers::STOP_GRACE_S.to_string();
+        volumes::podman_text(&["stop", "--time", &grace, &user.container], 60).map(|_| ())
+    }
+    fn start(&self, user: &User) -> Result<(), String> {
+        volumes::podman_text(&["start", &user.container], 60).map(|_| ())
+    }
+}
+
+/// The volumes a restore is running on: a second click waits for no one, it is refused.
+static RESTORING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+struct Restoring(String);
+
+impl Restoring {
+    fn begin(engine: &str) -> Option<Restoring> {
+        RESTORING.lock().unwrap_or_else(|p| p.into_inner()).insert(engine.to_string()).then(|| Restoring(engine.to_string()))
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        RESTORING.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+    }
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The id of the backup [`restore_in_place`] keeps: `<volume>-<seconds>-<tag>-before`, the tag
+/// from the engine name, so two chats' volumes of one name never share one.
+fn kept_id(volume: &Source, now: u64) -> String {
+    let name: String = volume.name.chars().take(60).map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("{name}-{now}-{}-before", &hex(&Sha256::digest(volume.engine.as_bytes()))[..8])
+}
+
+/// The backup `id` in the folders of `chats` under `root` (each chat's own backups only).
+fn find_backup(root: &Path, chats: &[String], id: &str) -> Result<(PathBuf, Manifest), Value> {
+    let none = || refusal("not_found", format!("No backup '{id}' in the Sandbox tab."), None);
+    if !valid_id(id) {
+        return Err(none());
+    }
+    let mut found: Vec<(PathBuf, Manifest)> = chats
+        .iter()
+        .filter_map(|chat| {
+            let path = root.join(chat).join(format!("{id}.manifest.json"));
+            let manifest: Manifest = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            (manifest.source.chat == *chat).then_some((path, manifest))
+        })
+        .collect();
+    match found.len() {
+        0 => Err(none()),
+        1 => Ok(found.remove(0)),
+        _ => Err(refusal("conflict", format!("Two chats have a backup named '{id}', so nothing was restored."), Some("Open the Sandbox tab from the chat that made it."))),
+    }
+}
+
+/// The tab's calls; `name` is the panel method. `sandbox_restore(backup_id, generation)`: the
+/// backup goes back into its own volume; the job's `kept_id` is the backup that undoes it.
+pub async fn tab(api: Arc<Api>, name: &'static str, args: Map<String, Value>) -> Value {
+    if name != "sandbox_restore" {
+        return unsupported(name);
+    }
+    if let Some(later) = super::platform_notice::later_here("restore") {
+        return later;
+    }
+    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    let (id, chat) = (text("backup_id"), text("chat_id"));
+    let seen = args.get("generation").and_then(Value::as_u64);
+    let wanted = id.clone();
+    let asking = chat.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let chats = if asking.is_empty() { super::containers::volume_owners() } else { vec![asking] };
+        let (path, manifest) = find_backup(&crate::app_data_dir().join("sandbox-backups"), &chats, &wanted)?;
+        let store = super::containers::live_volumes().map_err(|e| refusal("unknown", e, None))?;
+        let v = store.by_engine(&manifest.source.engine).ok_or_else(|| refusal("not_found", format!("The volume of this backup, {}/{}, is gone; nothing was restored.", manifest.source.project, manifest.source.name), Some("Restore it as a copy.")))?;
+        Ok::<_, Value>((path, v))
+    })
+    .await;
+    let (path, v) = match found {
+        Ok(Ok(found)) => found,
+        Ok(Err(refused)) => return refused,
+        Err(error) => return refusal("unknown", error.to_string(), None),
+    };
+    // The very number the page got, from the call that gave it; the volume was read before it,
+    // so a change after this shows in `fresh`.
+    let mut ask = Map::new();
+    if !chat.is_empty() {
+        ask.insert("chat_id".into(), chat.into());
+    }
+    let page = super::panel::call(api, "sandbox_volumes", ask, super::panel::Caller::Local).await;
+    if page["ok"] != true {
+        return page;
+    }
+    if seen.is_none() || page["generation"].as_u64() != seen {
+        return refusal("stale_generation", "The volumes changed since the page loaded; nothing was restored.".into(), Some("Look at the Volumes page again, then restore."));
+    }
+    tokio::task::spawn_blocking(move || restore_live(&id, &path, &v)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+}
+
+fn restore_live(id: &str, manifest_path: &Path, v: &volumes::Volume) -> Value {
+    let store = match super::containers::live_volumes() {
+        Ok(store) => store,
+        Err(error) => return refusal("unknown", error, None),
+    };
+    let Some(io) = super::panel::podman_io() else {
+        return refusal("disconnected", "The container engine is not running; nothing was restored.".into(), Some("Start it in the Sandbox tab, then try again."));
+    };
+    let Some(_restoring) = Restoring::begin(&v.engine) else {
+        return refusal("conflict", format!("{} is being restored already.", v.key.name), None);
+    };
+    let started = now_s();
+    let volume = Source { chat: v.key.chat.clone(), project: v.key.project.clone(), name: v.key.name.clone(), engine: v.engine.clone() };
+    let dir = crate::app_data_dir().join("sandbox-backups").join(&v.key.chat);
+    let kept = kept_id(&volume, started);
+    let keep = Keep { id: &kept, created: started, size_bytes: v.size.unwrap_or(0), free_bytes: super::image_archive::disk_free(&dir), destination: &dir, forbidden: &[super::paths::root()] };
+    let fresh = || match store.by_engine(&v.engine) {
+        Some(now) if (now.generation, now.revision) == (v.generation, v.revision) => Ok(()),
+        _ => Err(format!("{} changed meanwhile; nothing was changed", v.key.name)),
+    };
+    let done = restore_in_place(&io, &LiveCrew, manifest_path, &volume, &keep, &fresh, &Limits::default(), &AtomicBool::new(false));
+    // Failed too: the data may have been written and put back.
+    let _ = store.data_replaced(&v.engine, now_s());
+    super::inventory::services_changed();
+    let mut job = json!({"id": format!("restore-{id}"), "action": "restore", "row_id": v.engine, "started": started, "ended": now_s()});
+    super::notices::long_job(&v.key.chat, "backup", &format!("Restore of {}", v.key.name), now_s().saturating_sub(started) as f64, done.as_ref().err().map(String::as_str));
+    let more = match done {
+        Ok(done) => json!({"state": "done", "integrity": "pass", "kept_id": kept, "kept": done.kept.summary(), "entries": done.entries, "restarted": done.restarted.iter().map(user_name).collect::<Vec<_>>()}),
+        Err(error) => json!({"state": "failed", "error": error}),
+    };
+    if let (Some(job), Some(more)) = (job.as_object_mut(), more.as_object()) {
+        job.extend(more.clone());
+    }
+    json!({"ok": true, "job": job})
 }
 
 // ---------------------------------------------------------------------------------------
@@ -589,6 +865,38 @@ impl VolumeIo for PodmanIo {
             Err(format!("podman volume rm failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
         }
     }
+
+    /// Inside the VM: a stopped container still names the volume, so `volume rm` refuses, and an
+    /// import only writes over what is there.
+    fn empty(&self, engine: &str) -> Result<(), String> {
+        use super::vm::engine::{self as vm_engine, Os, Paths};
+        let script = empty_script(engine)?;
+        let e = vm_engine::started().ok_or("the container engine is not running")?;
+        let mut cmd = vm_engine::podman(e.os(), &Paths::this_ducky(), e.machine());
+        let args: Vec<String> = if matches!(e.os(), Os::Windows) {
+            // `podman machine` calls name the machine themselves; ssh joins its arguments into one
+            // command line, so the script travels quoted.
+            cmd.env.retain(|(key, _)| key != "CONTAINER_CONNECTION");
+            vec!["machine".into(), "ssh".into(), e.machine().into(), "sh".into(), "-c".into(), format!("'{}'", script.replace('\'', r"'\''"))]
+        } else {
+            cmd.first_args.pop(); // "podman": the script calls it
+            vec!["sh".into(), "-c".into(), script]
+        };
+        let ran = vm_engine::run_limited(cmd.command(&args), std::time::Duration::from_secs(600)).map_err(|error| error.to_string())?;
+        if ran.ok { Ok(()) } else { Err(ran.stderr.trim().to_string()) }
+    }
+}
+
+/// Deletes what is in the volume, never the volume: only below the folder Podman itself names
+/// for it, and only when that is a volume's data folder. Rootless Podman's files belong to its
+/// user namespace, hence `unshare`.
+fn empty_script(engine: &str) -> Result<String, String> {
+    if engine.is_empty() || engine.starts_with(['-', '.']) || !engine.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err(format!("{engine:?} is not a volume name"));
+    }
+    Ok(format!(
+        "d=$(podman volume inspect --format '{{{{.Mountpoint}}}}' {engine}) || exit 1; case \"$d\" in /*/volumes/{engine}/_data) ;; *) echo \"unexpected folder $d\" >&2; exit 1;; esac; podman unshare find \"$d\" -mindepth 1 -delete"
+    ))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -959,11 +1267,13 @@ mod tests {
         writers: RefCell<Vec<String>>,
         export_fails_after: Cell<Option<usize>>,
         import: Cell<Import>,
+        /// What the import after the next one does.
+        then: Cell<Option<Import>>,
     }
 
     impl Fake {
         fn with(engine: &str, data: Vec<u8>) -> Fake {
-            Fake { vols: RefCell::new(BTreeMap::from([(engine.to_string(), data)])), writers: RefCell::new(Vec::new()), export_fails_after: Cell::new(None), import: Cell::new(Import::Ok) }
+            Fake { vols: RefCell::new(BTreeMap::from([(engine.to_string(), data)])), writers: RefCell::new(Vec::new()), export_fails_after: Cell::new(None), import: Cell::new(Import::Ok), then: Cell::new(None) }
         }
         fn has(&self, engine: &str) -> bool {
             self.vols.borrow().contains_key(engine)
@@ -1006,7 +1316,14 @@ mod tests {
                 Import::Full => (half, Err("exit status 125: write data/orders.db: no space left on device".to_string())),
             };
             self.vols.borrow_mut().insert(engine.into(), kept);
+            if let Some(next) = self.then.take() {
+                self.import.set(next);
+            }
             result
+        }
+        fn empty(&self, engine: &str) -> Result<(), String> {
+            self.vols.borrow_mut().insert(engine.into(), Vec::new());
+            Ok(())
         }
         fn remove(&self, engine: &str) -> Result<(), String> {
             self.vols.borrow_mut().remove(engine);
@@ -1056,7 +1373,198 @@ mod tests {
         restore_copy(io, &b.manifest_path, "chat1", "shop", COPY, &Limits::default(), &AtomicBool::new(false))
     }
 
+    /// The containers around a volume: what was asked of them, in order.
+    #[derive(Default)]
+    struct FakeCrew {
+        users: Vec<User>,
+        said: RefCell<Vec<String>>,
+        /// This container refuses its first start.
+        bad_start: RefCell<Option<String>>,
+        bad_stop: Option<String>,
+    }
+
+    impl Crew for FakeCrew {
+        fn users(&self, _: &str) -> Result<Vec<User>, String> {
+            Ok(self.users.clone())
+        }
+        fn stop(&self, user: &User) -> Result<(), String> {
+            self.said.borrow_mut().push(format!("stop {}", user.container));
+            if self.bad_stop.as_ref() == Some(&user.container) { Err("timed out".into()) } else { Ok(()) }
+        }
+        fn start(&self, user: &User) -> Result<(), String> {
+            self.said.borrow_mut().push(format!("start {}", user.container));
+            if self.bad_start.borrow().as_ref() == Some(&user.container) {
+                self.bad_start.take();
+                return Err("exited at once".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn user(stack: &str, service: &str, writes: bool, running: bool) -> User {
+        User { stack: stack.into(), service: service.into(), container: format!("{stack}-{service}-1"), writes, running }
+    }
+
+    fn shop_crew() -> FakeCrew {
+        FakeCrew { users: vec![user("shop", "db", true, true), user("blog", "report", false, true), user("shop", "nightly", false, false)], ..FakeCrew::default() }
+    }
+
+    /// The shop's data a day later: order 41, and no order 42.
+    fn later_db() -> Vec<u8> {
+        Tar::default().dir("./", 0o755).file("orders.db", b"order 41", 0o640, 999).finish()
+    }
+
+    fn put_back(io: &Fake, crew: &FakeCrew, dir: &Path, b: &Backup, fresh: &dyn Fn() -> Result<(), String>) -> Result<InPlace, String> {
+        let keep = Keep { id: "kept", created: 9, size_bytes: 10_000, free_bytes: 1 << 30, destination: dir, forbidden: &[] };
+        restore_in_place(io, crew, &b.manifest_path, &source(), &keep, fresh, &Limits::default(), &AtomicBool::new(false))
+    }
+
     // --- tests -------------------------------------------------------------------------
+
+    #[test]
+    fn only_users_of_the_volume_stop() {
+        let dir = TempDir::new("inplace");
+        let io = Fake::with(SRC, shop_db());
+        let b = back_up(&io, &dir.0, "b1").unwrap();
+        io.vols.borrow_mut().insert(SRC.into(), later_db());
+        let crew = shop_crew();
+        let done = put_back(&io, &crew, &dir.0, &b, &|| Ok(())).unwrap();
+        assert_eq!(io.vols.borrow()[SRC], shop_db(), "order 42 is back");
+        assert_eq!(done.entries, 6);
+        // Writers first, and the one that was stopped before stays stopped.
+        assert_eq!(*crew.said.borrow(), ["stop shop-db-1", "stop blog-report-1", "start shop-db-1", "start blog-report-1"]);
+        // The kept backup undoes it.
+        assert_eq!(done.kept.manifest_path, dir.0.join("kept.manifest.json"));
+        let undo = Keep { id: "kept2", created: 10, size_bytes: 0, free_bytes: 1 << 30, destination: &dir.0, forbidden: &[] };
+        restore_in_place(&io, &crew, &done.kept.manifest_path, &source(), &undo, &|| Ok(()), &Limits::default(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(io.vols.borrow()[SRC], later_db());
+    }
+
+    #[test]
+    fn a_broken_backup_touches_nothing() {
+        let dir = TempDir::new("inplace-broken");
+        let io = Fake::with(SRC, shop_db());
+        let b = back_up(&io, &dir.0, "b1").unwrap();
+        io.vols.borrow_mut().insert(SRC.into(), later_db());
+        let untouched = |crew: &FakeCrew, error: String, word: &str| {
+            assert!(error.contains(word), "{error}");
+            assert!(crew.said.borrow().is_empty(), "nothing stopped: {:?}", crew.said.borrow());
+            assert_eq!(io.vols.borrow()[SRC], later_db());
+            assert!(!dir.names().iter().any(|n| n.starts_with("kept")), "no backup was made");
+        };
+        // The volume changed since the page was read.
+        let crew = shop_crew();
+        untouched(&crew, put_back(&io, &crew, &dir.0, &b, &|| Err("db changed".into())).unwrap_err(), "db changed");
+        // Another stack writes to it.
+        let mut crew = shop_crew();
+        crew.users.insert(1, user("blog", "api", true, true));
+        untouched(&crew, put_back(&io, &crew, &dir.0, &b, &|| Ok(())).unwrap_err(), "blog/api");
+        // Another volume's backup.
+        let crew = shop_crew();
+        let keep = Keep { id: "kept", created: 9, size_bytes: 0, free_bytes: 1 << 30, destination: &dir.0, forbidden: &[] };
+        let other = Source { engine: COPY.into(), ..source() };
+        let error = restore_in_place(&io, &crew, &b.manifest_path, &other, &keep, &|| Ok(()), &Limits::default(), &AtomicBool::new(false)).unwrap_err();
+        untouched(&crew, error, "another volume");
+        // A damaged archive.
+        let full = fs::read(&b.archive).unwrap();
+        fs::write(&b.archive, &full[..full.len() / 2]).unwrap();
+        untouched(&crew, put_back(&io, &crew, &dir.0, &b, &|| Ok(())).unwrap_err(), "does not match");
+    }
+
+    #[test]
+    fn a_failure_half_way_puts_the_data_back() {
+        for broken in [Import::Truncated125, Import::PartialOk, Import::Full] {
+            let dir = TempDir::new("inplace-half");
+            let io = Fake::with(SRC, shop_db());
+            let b = back_up(&io, &dir.0, "b1").unwrap();
+            io.vols.borrow_mut().insert(SRC.into(), later_db());
+            io.import.set(broken);
+            io.then.set(Some(Import::Ok));
+            let crew = shop_crew();
+            let error = put_back(&io, &crew, &dir.0, &b, &|| Ok(())).unwrap_err();
+            assert!(error.contains("data from before is back"), "{broken:?}: {error}");
+            assert_eq!(io.vols.borrow()[SRC], later_db(), "{broken:?}");
+            assert!(crew.said.borrow().ends_with(&["start shop-db-1".to_string(), "start blog-report-1".to_string()]), "{broken:?}");
+        }
+
+        // The restored data is in, but its database won't start on it: back too.
+        let dir = TempDir::new("inplace-start");
+        let io = Fake::with(SRC, shop_db());
+        let b = back_up(&io, &dir.0, "b1").unwrap();
+        io.vols.borrow_mut().insert(SRC.into(), later_db());
+        let crew = FakeCrew { bad_start: RefCell::new(Some("shop-db-1".into())), ..shop_crew() };
+        let error = put_back(&io, &crew, &dir.0, &b, &|| Ok(())).unwrap_err();
+        assert!(error.contains("shop/db did not start") && error.contains("is back"), "{error}");
+        assert_eq!(io.vols.borrow()[SRC], later_db());
+
+        // Even the way back fails: nothing starts on half the data, and the backup is named.
+        let dir = TempDir::new("inplace-lost");
+        let io = Fake::with(SRC, shop_db());
+        let b = back_up(&io, &dir.0, "b1").unwrap();
+        io.vols.borrow_mut().insert(SRC.into(), later_db());
+        io.import.set(Import::Full);
+        let crew = shop_crew();
+        let error = put_back(&io, &crew, &dir.0, &b, &|| Ok(())).unwrap_err();
+        assert!(error.contains("backup kept") && error.contains("stays stopped"), "{error}");
+        assert!(!crew.said.borrow().iter().any(|s| s.starts_with("start")));
+        let kept = verify(&dir.0.join("kept.manifest.json"), &Limits::default()).unwrap();
+        assert_eq!(fs::read(kept.archive).unwrap(), later_db());
+    }
+
+    #[test]
+    fn a_user_that_will_not_stop_or_no_room_for_the_way_back_changes_nothing() {
+        let dir = TempDir::new("inplace-stop");
+        let io = Fake::with(SRC, shop_db());
+        let b = back_up(&io, &dir.0, "b1").unwrap();
+        io.vols.borrow_mut().insert(SRC.into(), later_db());
+        let crew = FakeCrew { bad_stop: Some("blog-report-1".into()), ..shop_crew() };
+        let error = put_back(&io, &crew, &dir.0, &b, &|| Ok(())).unwrap_err();
+        assert!(error.contains("blog/report did not stop") && error.contains("nothing was changed"), "{error}");
+        assert_eq!(*crew.said.borrow(), ["stop shop-db-1", "stop blog-report-1", "start shop-db-1", "start blog-report-1"]);
+        let crew = shop_crew();
+        let keep = Keep { id: "kept", created: 9, size_bytes: 1 << 30, free_bytes: 1 << 20, destination: &dir.0, forbidden: &[] };
+        let error = restore_in_place(&io, &crew, &b.manifest_path, &source(), &keep, &|| Ok(()), &Limits::default(), &AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("not enough space") && error.contains("nothing was changed"), "{error}");
+        assert!(crew.said.borrow().contains(&"start shop-db-1".to_string()));
+        assert_eq!(io.vols.borrow()[SRC], later_db());
+    }
+
+    #[test]
+    fn a_backup_is_found_by_its_id_in_its_own_chat_only() {
+        let dir = TempDir::new("inplace-find");
+        let io = Fake::with(SRC, shop_db());
+        back_up(&io, &dir.0.join("chat1"), "b1").unwrap();
+        // The same file in another chat's folder is not that chat's backup.
+        fs::create_dir_all(dir.0.join("chat2")).unwrap();
+        fs::copy(dir.0.join("chat1/b1.manifest.json"), dir.0.join("chat2/b1.manifest.json")).unwrap();
+        let chats = ["chat1".to_string(), "chat2".to_string()];
+        assert_eq!(find_backup(&dir.0, &chats, "b1").unwrap().1.source, source());
+        assert_eq!(find_backup(&dir.0, &chats[1..], "b1").unwrap_err()["code"], "not_found");
+        for bad in ["", "b2", "../chat1/b1"] {
+            assert_eq!(find_backup(&dir.0, &chats, bad).unwrap_err()["code"], "not_found", "{bad}");
+        }
+        let long = Source { name: "a.b".repeat(80), ..source() };
+        assert!(valid_id(&kept_id(&long, 1_797_000_000)), "a kept backup's id is one that restores");
+    }
+
+    #[test]
+    fn one_restore_of_a_volume_at_a_time() {
+        let first = Restoring::begin("vol-one-at-a-time").unwrap();
+        assert!(Restoring::begin("vol-one-at-a-time").is_none());
+        assert!(Restoring::begin("vol-another").is_some());
+        drop(first);
+        assert!(Restoring::begin("vol-one-at-a-time").is_some());
+    }
+
+    #[test]
+    fn emptying_stays_inside_the_volumes_own_folder() {
+        let script = empty_script(SRC).unwrap();
+        assert!(script.contains(&format!("--format '{{{{.Mountpoint}}}}' {SRC})")), "{script}");
+        assert!(script.contains(&format!("/*/volumes/{SRC}/_data)")) && script.ends_with("podman unshare find \"$d\" -mindepth 1 -delete"), "{script}");
+        for bad in ["", "-a", "..", "a b", "a;rm", "$(x)", "a/b", "a'b"] {
+            assert!(empty_script(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_protected_backup_says_so_and_an_old_manifest_reads_unprotected() {
@@ -1073,6 +1581,26 @@ mod tests {
         let text: Value = serde_json::from_slice(&fs::read(&plain.manifest_path).unwrap()).unwrap();
         assert!(text.get("protected").is_none(), "{text}");
         assert!(!verify(&plain.manifest_path, &Limits::default()).unwrap().manifest.protected);
+    }
+
+    #[test]
+    fn an_engine_update_waits_for_a_protected_copy_of_each_volume() {
+        let dir = TempDir::new("recovery");
+        let (io, chat) = (Fake::with(SRC, shop_db()), dir.0.join("chat-1"));
+        fs::create_dir_all(&chat).unwrap();
+        let mut pf = plan(&io, &chat, Consistency::WritersStopped);
+        let mine = [pf.source.engine.clone()];
+        assert!(recovery_copies_in(&dir.0, &[]), "no volume, nothing to risk");
+        assert!(!recovery_copies_in(&dir.0, &mine), "no backup");
+        let save = |pf: &Preflight, id: &str| export_volume(&io, pf, id, 1, &Limits::default(), &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        save(&pf, "plain");
+        assert!(!recovery_copies_in(&dir.0, &mine), "a plain backup is no recovery copy");
+        pf.protected = true;
+        let kept = save(&pf, "kept");
+        assert!(recovery_copies_in(&dir.0, &mine));
+        assert!(!recovery_copies_in(&dir.0, &[mine[0].clone(), "ducky-vol-chat-1.shop.other".into()]), "each one needs its own");
+        fs::write(&kept.archive, "damaged").unwrap();
+        assert!(!recovery_copies_in(&dir.0, &mine), "a damaged copy recovers nothing");
     }
 
     #[test]

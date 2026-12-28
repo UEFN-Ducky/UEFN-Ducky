@@ -19,7 +19,6 @@ from typing import Any
 
 import pytest
 
-from .sandbox_compat import NOT_IN_THIS_VERSION, NOW_DESCRIBED
 
 
 def contract() -> dict:
@@ -96,10 +95,7 @@ def test_rust_lists_its_tools_with_the_contract_schemas(rust_store) -> None:
     rows = {row["name"]: row for row in reply["tools"]}
     assert set(RUST_TOOLS) <= set(rows)
     for name, row in rows.items():
-        if name in NOW_DESCRIBED:
-            assert NOT_IN_THIS_VERSION in row["description"], (name, row["description"])
-        else:
-            assert row["description"] == contract()[name]["description"], name
+        assert row["description"] == contract()[name]["description"], name
         assert row["inputSchema"] == contract()[name]["input"]
 
 

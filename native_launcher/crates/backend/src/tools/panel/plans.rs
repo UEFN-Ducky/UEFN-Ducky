@@ -497,6 +497,11 @@ fn whole_plan_reply(plan: &Value, full: bool) -> Value {
     json!({"ok": true, "plan": plan_head(plan, full), "progress": tree::progress(plan), "outline": numbered(plan, true)})
 }
 
+/// The plan has no step at all; one whose steps are all cancelled has some.
+fn has_no_steps(progress: &Value) -> bool {
+    ["total", "cancelled"].iter().all(|key| progress[key].as_i64().unwrap_or(0) == 0)
+}
+
 const NO_CHAT: &str = "chat_id required (no active conversation)";
 
 async fn ducky_create_plan(args: Value, who: Value) -> Value {
@@ -538,7 +543,7 @@ async fn ducky_create_plan(args: Value, who: Value) -> Value {
     store::push_plan_updated(api, &plan);
     let plan = Value::Object(plan);
     let mut out = whole_plan_reply(&plan, arg_bool(&args, "full"));
-    if out["progress"]["total"].as_i64().unwrap_or(0) == 0 {
+    if has_no_steps(&out["progress"]) {
         out["warning"] = json!("plan has 0 steps, so nothing keeps this job going when your turn ends. Add them now: ducky_update_plan(nodes=[{id, content, children}]), a JSON array argument (not inside overview).");
     }
     if let Some(suggestion) = crate::agent::teams::swarm_create::suggest_swarm(&plan) {
@@ -579,7 +584,7 @@ async fn ducky_update_plan(args: Value, who: Value) -> Value {
     store::push_plan_updated(api, &plan);
     let plan = Value::Object(plan);
     let mut out = whole_plan_reply(&plan, arg_bool(&args, "full"));
-    if out["progress"]["total"].as_i64().unwrap_or(0) == 0 && (nodes.is_some() || !arg_str(&args, "overview").is_empty()) {
+    if has_no_steps(&out["progress"]) && (nodes.is_some() || !arg_str(&args, "overview").is_empty()) {
         out["warning"] = json!("plan still has 0 steps — pass nodes as a JSON array argument, not pasted into overview text.");
     }
     let mut out = with_tick(api, out, &plan, &cid).await;
@@ -631,7 +636,7 @@ fn plan_line(plan: &Value) -> String {
 }
 
 /// `2026-12-23 14:05`, UTC.
-fn utc_minute(seconds: f64) -> String {
+pub(crate) fn utc_minute(seconds: f64) -> String {
     let minute = (seconds as i64).rem_euclid(86_400) / 60;
     format!("{} {:02}:{:02}", crate::api::update::network::utc_day(seconds), minute / 60, minute % 60)
 }

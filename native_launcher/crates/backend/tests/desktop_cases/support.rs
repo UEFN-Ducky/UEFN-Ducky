@@ -129,9 +129,10 @@ pub fn unsupported(case: &str, why: &str) {
 }
 
 /// A prepared data folder (`WALLS_LIVE_DATA`, shared with `walls_live`, whose
-/// `setup_vm_on_a_fresh_machine` sets its VM up once): an absolute folder that exists.
+/// `setup_vm_on_a_fresh_machine` sets its VM up once): an absolute folder that exists. A
+/// person's own data folder stops the run.
 pub fn shared_data() -> Option<PathBuf> {
-    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+    crate::vm_teardown::live_data()
 }
 
 /// A test backend's LOCALAPPDATA: the prepared folder when there is one, else the case's `own`.

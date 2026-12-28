@@ -9,9 +9,10 @@ import logging
 import os
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from frontend.settings import default_app_data_dir
 
@@ -20,6 +21,7 @@ _VERSION = 1
 _ENTROPY = b"UEFN-Ducky-v1-credentials"
 
 _memory_cache: dict[str, str] | None = None
+_T = TypeVar("_T")
 
 
 def credentials_path() -> Path:
@@ -44,7 +46,12 @@ def _dpapi_available() -> bool:
 _LINUX_SEAL_VERSION = 1
 _KEYRING_SERVICE = "UEFN-Ducky"
 _KEYRING_USER = "master-key"
+_KEYRING_NOTE = b"Ducky's master key is in this computer's keyring, not in a file here.\n"
 _master_key: bytes | None = None
+_master_lock = threading.Lock()  # two threads never ask for the keyring's password at once
+# (monotonic time, why): each try asks for that password again, so not for every sealed row.
+_refused: tuple[float, str] | None = None
+_REFUSED_S = 60.0
 _log = logging.getLogger(__name__)
 
 
@@ -53,25 +60,68 @@ def master_key_path() -> Path:
     return default_app_data_dir() / "master.key"
 
 
+def _keyring_note_path(path: Path) -> Path:
+    """Beside the key file: says the key is in the keyring, for a start where none answers."""
+    return path.with_name(path.name + ".in-keyring")
+
+
+def _no_keyring(exc: Exception) -> bool:
+    """No keyring can be reached, or it has no collection and takes no new one: no key of ours
+    is in it. Anything else comes from a keyring that is there and may hold the key."""
+    if isinstance(exc, (ImportError, AttributeError, RuntimeError)):  # NoKeyringError is a RuntimeError
+        return True
+    try:
+        from keyring.errors import InitError
+        from secretstorage.exceptions import ItemNotFoundException
+    except ImportError:
+        return False
+    return isinstance(exc, InitError) and isinstance(exc.__cause__, ItemNotFoundException)
+
+
 def _keyring_master_key() -> bytes | None:
+    """The key in the keyring, made there when it has none. None when there is no keyring or it
+    takes no new entry; on Linux ``OSError`` when it is there and doesn't give the key out
+    (locked), since a key may be in it (``seal.rs`` ``keyring_master_key``)."""
     import base64
 
     try:
         import keyring
 
         stored = keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER)
+    except Exception as exc:
+        # The Keychain also fails here when a Mac has none: a key file.
+        if _is_linux() and not _no_keyring(exc):
+            raise OSError(
+                f"this computer's keyring didn't give out Ducky's key ({exc}). Unlock the keyring, then try again."
+            ) from exc
+        _log.debug("keyring unavailable: %s", exc)
+        return None
+    try:
         if stored:
             key = base64.b64decode(stored)
             if len(key) == 32:
                 return key
         key = os.urandom(32)
-        keyring.set_password(_KEYRING_SERVICE, _KEYRING_USER, base64.b64encode(key).decode("ascii"))
+        text = base64.b64encode(key).decode("ascii")
+        keyring.set_password(_KEYRING_SERVICE, _KEYRING_USER, text)
         # Read back: some backends accept a write and keep nothing.
-        if keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER) == base64.b64encode(key).decode("ascii"):
+        if keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER) == text:
             return key
-    except Exception as exc:  # no backend, locked collection, D-Bus down: all mean "no keyring"
-        _log.debug("keyring unavailable: %s", exc)
+    except Exception as exc:
+        _log.debug("keyring takes no key: %s", exc)
     return None
+
+
+def _look_for_keyrings_again() -> None:
+    """``keyring`` looks for a keyring once per process: without this, one that starts later
+    is only found after a restart."""
+    try:
+        from keyring import backend, core
+
+        core._keyring_backend = None
+        backend.get_all_keyring.reset()
+    except (ImportError, AttributeError, KeyError):  # KeyError: it never looked, so nothing is kept
+        pass
 
 
 def _read_master_key(path: Path) -> bytes:
@@ -92,19 +142,17 @@ def _read_master_key(path: Path) -> bytes:
     return key
 
 
-def _file_master_key(path: Path) -> bytes:
-    if path.exists():
-        return _read_master_key(path)
+def _write_private(path: Path, data: bytes) -> None:
+    """A new 0600 file, linked in and never renamed over: what another process just wrote
+    there stays, and both use it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    key = os.urandom(32)
-    tmp = path.with_name(path.name + f".{os.getpid()}.{key[:4].hex()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(key)
-        fh.flush()
-        os.fsync(fh.fileno())
+    tmp = path.with_name(path.name + f".{os.getpid()}.{os.urandom(4).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
-        # Linked in, never renamed over: a key another process just wrote stays, and both use it.
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.link(tmp, path)
     except FileExistsError:
         pass
@@ -113,22 +161,57 @@ def _file_master_key(path: Path) -> bytes:
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def _file_master_key(path: Path) -> bytes:
+    if not path.exists():
+        _write_private(path, os.urandom(32))
     return _read_master_key(path)
 
 
+def _find_master_key(path: Path) -> bytes:
+    """A key file that already exists wins (sticky, so blobs sealed while the keyring was down
+    stay readable); else the keyring; else a new file. On Linux a note is left when the key is
+    in the keyring: at a start where none answers, a new file would win from then on, and
+    nothing sealed before would open again."""
+    if path.is_file():
+        return _file_master_key(path)
+    key = _keyring_master_key()
+    note = _keyring_note_path(path)
+    if key is not None:
+        if _is_linux() and not note.exists():
+            try:
+                _write_private(note, _KEYRING_NOTE)
+            except OSError as exc:
+                _log.warning("could not note that the key is in the keyring: %s", exc)
+        return key
+    if _is_linux() and note.exists():
+        _look_for_keyrings_again()
+        raise OSError(
+            f"Ducky's key is in this computer's keyring, which doesn't answer. Start the keyring, then try again. "
+            f"To start over with a new key, delete {note} (what was saved before then stays closed)."
+        )
+    _log.warning("No keyring (Secret Service / Keychain) available: secrets sealed with key file %s", path)
+    return _file_master_key(path)
+
+
 def _linux_master_key() -> bytes:
-    """The process's master key. A key file that already exists wins (sticky, so blobs
-    sealed while the keyring was down stay readable); else the keyring; else a new file."""
-    global _master_key
+    """The process's master key, found once; a refusal is kept for a minute."""
+    global _master_key, _refused
     if _master_key is not None:
         return _master_key
-    path = master_key_path()
-    key = _file_master_key(path) if path.is_file() else _keyring_master_key()
-    if key is None:
-        _log.warning("No keyring (Secret Service / Keychain) available: secrets sealed with key file %s", path)
-        key = _file_master_key(path)
-    _master_key = key
-    return key
+    with _master_lock:
+        if _master_key is not None:
+            return _master_key
+        if _refused is not None and time.monotonic() - _refused[0] < _REFUSED_S:
+            raise OSError(_refused[1])
+        try:
+            _master_key = _find_master_key(master_key_path())
+        except OSError as exc:
+            _refused = (time.monotonic(), str(exc))
+            raise
+        _refused = None
+        return _master_key
 
 
 def _linux_seal(data: bytes, entropy: bytes | None, *, protect: bool) -> bytes:
@@ -246,6 +329,28 @@ def unprotect_plain(blob: bytes) -> bytes:
     return _dpapi(blob, None, protect=False)
 
 
+def open_or_never(work: Callable[[], _T]) -> _T | None:
+    """What ``work`` opens. When it fails: ``OSError`` in words for the person if the seal opens
+    nothing at all now (a locked keyring), None if only this doesn't open and never will here
+    (another user's, a copied profile, damaged). A keyring's refusal is kept for a minute, so
+    the probe asks for no password again."""
+    try:
+        return work()
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
+        unseal(seal(b"probe"))
+    except (OSError, RuntimeError) as exc:
+        why = str(exc)
+        if sys.platform == "win32" and not _uses_keyring_seal():
+            why = "Windows doesn't open what Ducky saved right now. Restart the computer, then try again."
+        raise OSError(why) from exc
+    try:
+        return work()  # the keyring may have been unlocked in between
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def _use_db() -> bool:
     from backend.store.switch import use_db
 
@@ -270,6 +375,25 @@ def _deserialize_keys(data: bytes) -> dict[str, str]:
     return {str(k): str(v) for k, v in parsed.items() if v}
 
 
+def _open_row(blob: bytes) -> str | None:
+    """A row's value; None when it doesn't open now (locked keyring, another user's, damaged)."""
+    try:
+        return unprotect_text(blob)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _import_old_file() -> None:
+    """``credentials.dat`` into the rows, once. One that can't come in now is tried again
+    later; until then the rows count, and nothing goes to the file."""
+    from backend.store.importers import phase1
+
+    try:
+        phase1.ensure("secrets")
+    except OSError as exc:
+        _log.debug("credentials.dat waits: %s", exc)
+
+
 def load_keys(*, use_cache: bool = True) -> dict[str, str]:
     global _memory_cache
     if use_cache and _memory_cache is not None:
@@ -280,35 +404,48 @@ def load_keys(*, use_cache: bool = True) -> dict[str, str]:
         return dict(_memory_cache)
     if _use_db():
         try:
-            from backend.store.importers import phase1
             from backend.store.repos import secrets as repo
 
-            phase1.ensure("secrets")
+            _import_old_file()
             keys = {}
             for name, blob in repo.all_blobs().items():
-                try:
-                    value = unprotect_text(blob)
-                except (OSError, ValueError):
-                    continue
+                value = _open_row(blob)
                 if value:
                     keys[name] = value
             _memory_cache = keys
             return dict(keys)
         except (OSError, RuntimeError):
             pass
+    _memory_cache = _load_file()
+    return dict(_memory_cache)
+
+
+def _load_file() -> dict[str, str]:
     path = credentials_path()
     if not path.is_file():
-        _memory_cache = {}
         return {}
     try:
-        keys = _deserialize_keys(path.read_bytes())
-    except (OSError, ValueError, json.JSONDecodeError):
-        keys = {}
-    _memory_cache = keys
-    return dict(keys)
+        return _deserialize_keys(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_file(keys: dict[str, str]) -> None:
+    path = credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_bytes(_serialize_keys(keys))
+    if path.is_file():
+        try:
+            _deserialize_keys(path.read_bytes())
+        except (OSError, ValueError):  # the keys in it couldn't be carried over: keep it
+            os.replace(path, path.with_name(path.name + ".bad"))
+    os.replace(tmp, path)
 
 
 def save_keys(keys: dict[str, str]) -> None:
+    """Make ``keys`` what is saved. A row that doesn't open stays unless ``keys`` names it: the
+    caller can't have seen it, so leaving it out is no wish to delete it."""
     global _memory_cache
     cleaned = {k: v.strip() for k, v in keys.items() if v and v.strip()}
     _memory_cache = dict(cleaned)
@@ -316,46 +453,57 @@ def save_keys(keys: dict[str, str]) -> None:
         return
     if _use_db():
         try:
-            from backend.store.importers import phase1
             from backend.store.repos import secrets as repo
 
-            phase1.ensure("secrets")
+            _import_old_file()
             current = repo.all_blobs()
             for name in set(current) - set(cleaned):
-                repo.delete(name)
+                if name in keys or _open_row(current[name]) is not None:
+                    repo.delete(name)
             for name, value in cleaned.items():
                 blob = current.get(name)
-                if blob is not None:
-                    try:
-                        if unprotect_text(blob) == value:
-                            continue
-                    except (OSError, ValueError):
-                        pass
-                repo.set_blob(name, protect_text(value))
+                if blob is None or _open_row(blob) != value:
+                    repo.set_blob(name, protect_text(value))
             return
         except (OSError, RuntimeError):
             pass
-    path = credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_bytes(_serialize_keys(cleaned))
-    os.replace(tmp, path)
+    _save_file(cleaned)
 
 
 def set_key(provider: str, value: str) -> None:
-    keys = load_keys(use_cache=False)
+    """Save one key; an empty value clears it. Only its own row is touched: the others may not
+    open now, and another process may be writing them."""
+    global _memory_cache
     v = value.strip()
+    if _dpapi_available() and _use_db():
+        sealed = protect_text(v) if v else b""
+        try:
+            from backend.store.repos import secrets as repo
+
+            _import_old_file()
+            blob = repo.get_blob(provider)
+            if not v:
+                if blob is not None:
+                    repo.delete(provider)
+            elif blob is None or _open_row(blob) != v:
+                repo.set_blob(provider, sealed)
+            _memory_cache = None
+            return
+        except (OSError, RuntimeError):
+            pass
+        keys = _load_file()
+    else:
+        keys = load_keys(use_cache=False)
+    keys.pop(provider, None)
     if v:
         keys[provider] = v
-    else:
-        keys.pop(provider, None)
-    save_keys(keys)
+    _memory_cache = dict(keys)
+    if _dpapi_available():
+        _save_file(keys)
 
 
 def clear_key(provider: str) -> None:
-    keys = load_keys(use_cache=False)
-    keys.pop(provider, None)
-    save_keys(keys)
+    set_key(provider, "")
 
 
 def get_key(provider: str) -> str | None:
@@ -383,10 +531,9 @@ def get_key_fresh(provider: str) -> str | None:
     if not (_dpapi_available() and _use_db()):
         return _cached_key(provider)
     try:
-        from backend.store.importers import phase1
         from backend.store.repos import secrets as repo
 
-        phase1.ensure("secrets")
+        _import_old_file()
         blob = repo.get_blob(provider)
     except (OSError, RuntimeError):
         return _cached_key(provider)
@@ -402,6 +549,27 @@ def get_key_fresh(provider: str) -> str | None:
         return None
     _FRESH[provider] = (blob, value)
     return value
+
+
+def stored_key(name: str) -> str | None:
+    """One key for who writes a new value when there is none: an entry that doesn't open now, or
+    an old key file that can't be imported yet, is an ``OSError`` in words for the person."""
+    if not _dpapi_available():
+        return _cached_key(name)
+    if _use_db():
+        from backend.store.importers import phase1
+        from backend.store.repos import secrets as repo
+
+        blob = repo.get_blob(name)
+        if blob is None:
+            phase1.ensure("secrets")
+            blob = repo.get_blob(name)
+        return None if blob is None else open_or_never(lambda: unprotect_text(blob)) or None
+    path = credentials_path()
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    return (open_or_never(lambda: _deserialize_keys(data)) or {}).get(name)
 
 
 # ((db path, db generation, login writes in this process), stamp, monotonic read time).
@@ -420,10 +588,9 @@ def login_stamp() -> tuple[str, str] | None:
         return None
     try:
         from backend.store import db
-        from backend.store.importers import phase1
         from backend.store.repos import secrets as repo
 
-        phase1.ensure("secrets")
+        _import_old_file()
         memo = (str(db.db_path()), db.generation(), repo.login_writes())
         now = time.monotonic()
         hit = _STAMP

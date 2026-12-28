@@ -450,7 +450,7 @@ fn backend_exe() -> Option<PathBuf> {
 
 /// The prepared data folder's parent (`WALLS_LIVE_DATA`), when one is given.
 fn shared_data() -> Option<PathBuf> {
-    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+    crate::vm_teardown::live_data()
 }
 
 /// The test backend: killed when this drops (its stdin closes first, its normal stop).
@@ -470,6 +470,10 @@ impl Backend {
     fn start_as(root: &DataRoot, persons: bool) -> Result<Self, String> {
         let exe = backend_exe().ok_or("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND")?;
         let mut cmd = root.command(&exe);
+        // Where Linux's key ring answers: an address, no login, though `root.command` drops it for
+        // the SESSION in its name. Without it the backend asks a bus with no key ring.
+        const KEY_RING_BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+        cmd.envs(std::env::var_os(KEY_RING_BUS).map(|address| (KEY_RING_BUS, address)));
         if persons {
             cmd.env_remove(backend::sandbox::vm::at_close::KEEP);
         }
@@ -644,7 +648,12 @@ impl Sandbox {
     /// `done`, else the case fails with the job's own words. An answer with no job: nothing to wait.
     #[track_caller]
     pub fn wait_job(&self, reply: &Reply, what: &str) {
-        let Some(id) = reply.value["job"]["id"].as_str().map(String::from) else { return };
+        let job = &reply.value["job"];
+        let Some(id) = job["id"].as_str().map(String::from) else { return };
+        // A backup ends inside its own call and is on no list.
+        if matches!(job["state"].as_str(), Some("done" | "failed" | "cancelled")) {
+            return assert_eq!(job["state"], "done", "{what}: job {id} did not end done: {job}");
+        }
         let ended = wait_until(&format!("{what}: job {id} ending"), UP, || {
             let jobs = self.panel("sandbox_jobs", json!(["", 100]), CALL).done().value["items"].as_array().cloned().unwrap_or_default();
             jobs.into_iter().find(|j| j["id"] == id.as_str()).filter(|j| !matches!(j["state"].as_str(), Some("running" | "queued" | "pending")))
@@ -799,16 +808,23 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
         for chat in &self.chats {
             if self.clusters {
-                let _ = chat.call("sandbox_k8s_stop", json!({"force": true}), CALL);
+                let _ = chat.call("sandbox_k8s_stop", json!({"remove": true}), CALL);
             }
-            let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+            let cleared = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+            // A clear keeps the containers made one by one: `name (state)`. Left running, they
+            // refuse `--remove-sandbox-vm` after the run.
+            for kept in cleared.value["containers_kept"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let name = kept.split(' ').next().unwrap_or_default();
+                let removed = vm_podman(&app_data).run(&self.root, &["rm", "-f", name]).is_some_and(|run| run.ok());
+                eprintln!("walls-live: the case's container {name} removed: {removed}");
+            }
         }
         // A stack's named volume outlives its clear (`ducky-vol-walls-*.orders`): each goes the
         // way a person removes it, the Volumes page's remove, so `--remove-sandbox-vm` isn't
         // refused over saved data afterwards. A removal that fails is said and fails the case.
-        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
         let mut left = Vec::new();
         for chat in &self.chats {
             // ponytail: at most 16 volumes per chat; a case makes one.
@@ -1174,12 +1190,16 @@ fn exec(sb: &Sandbox, pod: &str, script: &str) -> String {
 }
 
 /// Starts this chat's cluster and waits for a Ready node.
-fn start_cluster(sb: &Sandbox) -> Duration {
+pub fn start_cluster(sb: &Sandbox) -> Duration {
     let started = Instant::now();
-    let reply = sb.call("sandbox_k8s_start", json!({}), CLUSTER_UP).ok();
-    if let Some(why) = failed_job(&reply.value) {
-        panic!("walls-live: the cluster's start job failed: {why}");
-    }
+    // A long start answers early and goes on by itself: asked again, it says how far it is.
+    let reply = wait_until("the cluster's start to end", CLUSTER_UP, || {
+        let reply = sb.call("sandbox_k8s_start", json!({}), CALL).ok();
+        if let Some(why) = failed_job(&reply.value) {
+            panic!("walls-live: the cluster's start job failed: {why}");
+        }
+        (!matches!(reply.value["state"].as_str(), Some("starting" | "setting_up"))).then_some(reply)
+    });
     wait_until("a Ready node", READY, || nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()).then_some(()));
     let took = started.elapsed();
     eprintln!("walls-live: cluster up in {:.0} s: {}", took.as_secs_f64(), reply.text);
@@ -1289,14 +1309,15 @@ fn files_stacks_refuse_bad_files() {
 
     let users = host_users_dir();
     let env_file = secret.path.to_string_lossy().replace('\\', "/");
-    let bad: [(&str, String); 6] = [
+    let bad: [(&str, String); 7] = [
         ("bind", format!("    volumes: [\"{users}:/host\"]\n")),
         ("privileged", "    privileged: true\n".into()),
         ("hostnet", "    network_mode: host\n".into()),
         ("envfile", format!("    env_file: [\"{env_file}\"]\n")),
         ("junction", "    volumes: [\"./escape:/x\"]\n".into()),
-        // A volume with a name of its own: only Ducky assigns physical names.
-        (CUSTOM_VOLUME, "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    name: walls-live-custom\n".into()),
+        // A volume that is not this chat's, and one that is a folder of the VM.
+        ("volforeign", "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    external: true\n    name: walls-live-foreign\n".into()),
+        ("volbind", "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    driver_opts: {type: none, o: bind, device: /etc}\n".into()),
     ];
     let mut stacks = Vec::new();
     for (label, extra) in bad {
@@ -1309,12 +1330,19 @@ fn files_stacks_refuse_bad_files() {
         } else {
             sb.stack_up(&file, &stack).refused()
         };
-        if label == CUSTOM_VOLUME {
-            assert!(reply.text.contains("custom name not allowed"), "a volume's own name was refused for another reason: {}", reply.text);
+        if label.starts_with("vol") {
+            assert!(reply.text.contains("not allowed: "), "{label}: refused for another reason: {}", reply.text);
         }
         assert!(!secret.leaked_into(&reply.text), "{label}: the refusal printed the env file");
         assert!(sb.rows(&stack).is_empty(), "{label}: a row was made");
     }
+    // A volume's own name is no refusal, and no way to a volume of that name: Ducky's name is used
+    // and the check says so. Checked only, so nothing is made.
+    let stack = unique("volname");
+    stacks.push(stack.clone());
+    let file = from_sandbox(&sb.write("bad/volname/compose.yaml", &bad_stack(&stack, "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    name: walls-live-custom\n")));
+    let checked = sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    assert!(checked.text.contains("Name walls-live-custom not used"), "the check does not say that the name is dropped: {}", checked.text);
     // A link made after the check (a plain folder then): the confirming call refuses it.
     let stack = unique("latelink");
     stacks.push(stack.clone());
@@ -1342,9 +1370,6 @@ fn files_stacks_refuse_bad_files() {
         assert_eq!(made(&before.networks, &after.networks), Vec::<String>::new(), "a network was made (other chats' rows: {foreign:?})");
     }
 }
-
-/// The bad stack whose one forbidden thing is a volume `name` of its own.
-const CUSTOM_VOLUME: &str = "volname";
 
 /// `link` -> `target`: a junction on Windows (no admin needed). The target and the link's
 /// folder are made first; mklink gets backslashes (`sandbox_open` may name `work` with `/`,
@@ -1857,9 +1882,10 @@ fn cluster_k8s_stop_and_clear() {
     let rel = sb.write("k8s/user.yaml", &pod("walls-user", BUSYBOX, SLEEP, uses, "    volumeMounts:\n    - {name: data, mountPath: /data}\n"));
     apply_and_wait(&sb, &rel, "walls-user");
 
-    let held = sb.call("sandbox_k8s_stop", json!({}), CALL).refused();
+    // A stop keeps everything; only a delete is refused over a claim.
+    let held = sb.call("sandbox_k8s_stop", json!({"remove": true}), CALL).refused();
     assert!(held.text.to_ascii_lowercase().contains("claim") || held.text.to_ascii_lowercase().contains("volume"), "the refusal does not name the claim: {}", held.text);
-    assert!(nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()), "a refused stop took the cluster down");
+    assert!(nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()), "a refused delete took the cluster down");
 
     // An agent never deletes kept data: not the claim, so not the cluster that holds it.
     let kept = sb.k8s("kubectl delete pvc/walls-claim", CALL).refused();
@@ -1886,12 +1912,12 @@ fn cluster_k8s_second_cluster_survives_a_stop() {
     let rel = b.write("k8s/keep.yaml", &pod("walls-keep", BUSYBOX, SLEEP, "", ""));
     apply_and_wait(&b, &rel, "walls-keep");
 
-    a.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    a.call("sandbox_k8s_stop", json!({"remove": true}), CLUSTER_UP).ok();
     assert_ne!(a.k8s("kubectl get nodes -o json", CALL).answer, Answer::Ok, "A's cluster still answers");
     assert!(nodes_ready(&b.k8s("kubectl get nodes -o json", CALL).out()), "stopping A took B's cluster down");
     assert!(pod_ready(&b.k8s("kubectl get pod walls-keep -o json", CALL).out()), "B's pod did not survive A's stop");
 
-    b.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    b.call("sandbox_k8s_stop", json!({"remove": true}), CLUSTER_UP).ok();
     // ponytail: the idle machine's own stop is timed by the guests set (S9.3's idle limit);
     // here only that no cluster row is left running to hold it up.
     assert!(b.rows("").iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "a cluster row still runs");
@@ -1997,10 +2023,19 @@ fn cluster_k8s_a_close_stops_the_machines_and_opening_again_works() {
         engine.stop_now();
     }
     let mut sb = fx.sandbox("k8s-close");
+    // As a person does: told that the machine isn't ready, right after Ducky was opened again,
+    // they try again. Any other refusal fails the case.
+    let use_vm = |sb: &Sandbox| {
+        wait_until("the VM taking a run after Ducky was opened again", Duration::from_secs(180), || {
+            let run = sb.call("sandbox_run", json!({"command": "true", "image": BUSYBOX, "timeout_s": 600}), UP);
+            let busy = run.answer == Answer::Refused && run.text.contains("Ducky's Linux VM is not ready");
+            (!busy).then(|| run.ok())
+        });
+    };
     let use_both = |sb: &Sandbox| {
-        sb.call("sandbox_run", json!({"command": "true", "image": BUSYBOX, "timeout_s": 600}), UP).ok();
+        use_vm(sb);
         start_cluster(sb);
-        sb.call("sandbox_k8s_stop", json!({"force": true}), UP).ok();
+        sb.call("sandbox_k8s_stop", json!({"remove": true}), UP).ok();
     };
     fx.restart_backend_as(&mut sb, true);
     use_both(&sb);
@@ -2019,7 +2054,7 @@ fn cluster_k8s_a_close_stops_the_machines_and_opening_again_works() {
     }
     // The next cases find the VM as they left it: on.
     fx.restart_backend(&mut sb);
-    sb.call("sandbox_run", json!({"command": "true", "image": BUSYBOX, "timeout_s": 600}), UP).ok();
+    use_vm(&sb);
 }
 
 // ---------------------------------------------------------------------------------------

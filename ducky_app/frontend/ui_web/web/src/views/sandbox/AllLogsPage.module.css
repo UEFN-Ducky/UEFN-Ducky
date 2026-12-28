@@ -1,0 +1,151 @@
+.page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 240px;
+}
+
+.sources,
+.filters {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sources {
+  max-height: 140px;
+  overflow: auto;
+}
+
+.stack {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+}
+
+.sources button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--tab-active);
+  color: var(--fg);
+}
+
+.sources button[data-running]::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  content: "";
+}
+
+.saved {
+  display: inline-flex;
+  align-items: center;
+}
+
+.forget,
+.link {
+  padding: 2px 6px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.link {
+  color: var(--blue);
+}
+
+.name {
+  width: 14em;
+  padding: 5px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.list {
+  flex: 1;
+  min-height: 160px;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--tab-hover);
+  color: var(--fg);
+  font: 12px/1.6 var(--font-mono);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 16px minmax(70px, 150px) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.list[data-times] .row {
+  grid-template-columns: 16px max-content minmax(70px, 150px) minmax(0, 1fr);
+}
+
+.row[data-tone="warn"] .message {
+  color: var(--amber);
+}
+
+.row[data-tone="error"] .message {
+  color: var(--red);
+}
+
+.expand {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.row[data-open] .expand {
+  transform: rotate(90deg);
+}
+
+.source,
+.message {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.source {
+  color: var(--purple);
+}
+
+.row[data-open] .message {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.message a {
+  color: var(--blue);
+}
+
+.message mark {
+  border-radius: 2px;
+  background: var(--yellow-dim, var(--tab-active));
+  color: inherit;
+  box-shadow: 0 0 0 1px var(--yellow);
+}
+
+.message mark[data-current] {
+  background: var(--yellow);
+  color: var(--bg);
+}

@@ -10,12 +10,14 @@ import { subscribeAgentEvents } from "../hooks/useAgentEventBus";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 
 export type PairRequest = { id: string; label: string; code: string };
+/** A request with why Allow failed for it: the words go when the request goes. */
+type Waiting = PairRequest & { error?: string };
 
 export function RemotePairModal() {
-  const [queue, setQueue] = useState<PairRequest[]>([]);
-  const [error, setError] = useState("");
+  const [queue, setQueue] = useState<Waiting[]>([]);
   const denyRef = useRef<HTMLButtonElement>(null);
   const current = queue[0];
+  const currentId = current?.id;
 
   const add = useCallback((rows: PairRequest[]) => {
     setQueue((q) => [...q, ...rows.filter((r) => r?.id && !q.some((x) => x.id === r.id))]);
@@ -41,18 +43,21 @@ export function RemotePairModal() {
 
   // Deny holds focus, so a stray Enter or Space never approves.
   useEffect(() => {
-    if (current) denyRef.current?.focus();
-  }, [current]);
+    if (currentId) denyRef.current?.focus();
+  }, [currentId]);
 
+  // Allow can wait for minutes (a locked keyring) while Deny is pressed: an answer only
+  // touches the request it was asked for, never the one on screen by then.
   const decide = async (allow: boolean) => {
-    if (!current) return;
-    const r = await getApi()?.remote_pair_decide?.(current.id, allow).catch(() => null);
+    const asked = current;
+    if (!asked) return;
+    const r = await getApi()?.remote_pair_decide?.(asked.id, allow).catch(() => null);
     if (allow && !r?.ok) {
-      setError(r?.error || "Couldn't approve that device.");
+      const error = r?.error || "Couldn't approve that device.";
+      setQueue((q) => q.map((x) => (x === asked ? { ...x, error } : x)));
       return;
     }
-    setError("");
-    setQueue((q) => q.slice(1));
+    setQueue((q) => q.filter((x) => x.id !== asked.id));
   };
 
   if (isRemote()) return null;
@@ -89,7 +94,7 @@ export function RemotePairModal() {
             {current.code}
           </p>
           <p>Allow it only if the device shows this same code. If you didn't start this, choose Deny.</p>
-          {error ? <p className="remote-pair-error" role="alert">{error}</p> : null}
+          {current.error ? <p className="remote-pair-error" role="alert">{current.error}</p> : null}
         </div>
       ) : null}
     </Modal>

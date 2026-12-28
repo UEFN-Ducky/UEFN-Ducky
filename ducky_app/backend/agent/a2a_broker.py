@@ -642,18 +642,13 @@ def leads_receiver(sender_conv_id: str, receiver_conv_id: str) -> bool:
 def _answer_needs_action(sender_conv_id: str, receiver_conv_id: str) -> bool:
     """Whether an answer is repeated until its receiver acts on it.
 
-    Repeats are for a leader whose turn ended without acting on a member's report. Between
-    two members of one team, or from a leader down to its member, the answer is delivered
-    once: there the only thing that stops a repeat is an acknowledgement turn."""
+    Repeats are for a leader whose turn ended without acting on a member's report. Any other
+    answer (a teammate's, a leader's to its member, a chat's outside the team) is one the
+    receiver asked for itself and is delivered once: there the only thing that stops a repeat
+    is an acknowledgement turn. Teams that can't be read count as a report: a repeat is better
+    than a lost one."""
     containing = _groups_by_member()
-    if not containing:
-        return True
-    if _leads(containing, receiver_conv_id, sender_conv_id):
-        return True
-    if _leads(containing, sender_conv_id, receiver_conv_id):
-        return False
-    sender_teams = {g.id for g in _enclosing_groups(containing, sender_conv_id)}
-    return not sender_teams.intersection(g.id for g in _enclosing_groups(containing, receiver_conv_id))
+    return containing is None or _leads(containing, receiver_conv_id, sender_conv_id)
 
 
 def _format_envelope(envelope: Envelope) -> str:

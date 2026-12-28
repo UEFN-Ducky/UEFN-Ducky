@@ -105,7 +105,14 @@ jobs:
           - { runner: macos-26, arch: arm64 }
           - { runner: macos-15-intel, arch: x64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90  # a cold Ducky-Backend build on macos-15-intel takes ~30 min
+    # Built as shipped on a cold cache, Ducky-Backend alone took 58 minutes on macos-26 (Dec 2026).
+    timeout-minutes: 150
+    env:
+      # A quick test backend, as in linux-tests.yml: no link-time optimization and opt-level 1.
+      # For the whole job, so rust-cache keys on it.
+      CARGO_PROFILE_BACKEND_LTO: "off"
+      CARGO_PROFILE_BACKEND_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_BACKEND_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -121,8 +128,10 @@ jobs:
           cache: npm
           cache-dependency-path: ducky_app/frontend/ui_web/web/package-lock.json
 
+      # fish on Apple silicon only: Homebrew has no Intel bottles, and its source build (LLVM and
+      # Rust) outran the job's limit before one test ran. The shell tests take the shells they find.
       - name: System packages
-        run: brew install portaudio fish
+        run: brew install portaudio ${{ matrix.arch == 'arm64' && 'fish' || '' }}
 
       - name: Install
         run: |
@@ -133,7 +142,8 @@ jobs:
       # ducky.db's schema upgrades run in Ducky-Backend (`migrate`): the store tests need it.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: native_launcher, cache-on-failure: true }
+        # Only main saves: all of the repo's caches share GitHub's 10 GB.
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: macos-tests, save-if: "${{ github.ref == 'refs/heads/main' }}" }
       # db.migrate reads DUCKY_BACKEND_EXE; a failed build stops the job here, before pytest.
       # The parity tests' stand-ins (examples) too: built inside a test, they outran its timeout.
       - name: Build Ducky-Backend for the Python tests
@@ -154,6 +164,17 @@ jobs:
           --ignore=ducky_app/tests/parity
           --timeout=120 --timeout-method=thread -o faulthandler_timeout=110
           --max-worker-restart=50 --junitxml=junit-${{ matrix.arch }}.xml
+
+      # test_routes.py talks to the Rust UI port through this example, as in linux-tests.yml;
+      # without it 20 tests end as errors (DUCKY_PARITY_REQUIRED).
+      - name: Build ui_port for the parity suite
+        if: ${{ !cancelled() }}
+        env:
+          EXE: ${{ github.workspace }}/native_launcher/target/debug/examples/ui_port
+        run: |
+          cargo build -p server --example ui_port --manifest-path native_launcher/Cargo.toml
+          test -f "$EXE" || { echo "::error::ui_port was not built at $EXE"; exit 1; }
+          echo "DUCKY_UI_PORT_EXE=$EXE" >> "$GITHUB_ENV"
 
       # The parity suite runs Python and Rust side by side in one process: on its own, so no
       # cache another test left in that process (prompts, lanes, link keys) changes Python's side.
@@ -241,11 +262,11 @@ jobs:
           # timeout = the job's minutes (GitHub allows a hosted job 360).
           SHORT = [
               {"id": "native-x64", "group": "native", "runner": "macos-15-intel", "arch": "x64",
-               "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
+               "mode": "native", "sets": "report_level escape tools speed::leak_ native::local_servers:: native::review::", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True, "timeout": 150},
               {"id": "native-arm64", "group": "native", "runner": "macos-26", "arch": "arm64",
-               "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
+               "mode": "native", "sets": "report_level escape tools speed::leak_ native::local_servers:: native::review::", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True, "timeout": 150},
               # The macOS-only unit tests run nowhere else in a release: in every selection.
@@ -263,31 +284,33 @@ jobs:
           # (warm from the shared cache, about 50 min cold) and sets its own VM up (15 to 18 min)
           # before its cases. Each filter is in exactly one job, as it was in the single vm-x64 row.
           # Order matters: the account runs 5 Mac jobs at once and the matrix starts in this order,
-          # so the longest rows take the first slots (the idle soak must never queue).
+          # so it is longest first by the green medians of December 2026 (projects and data-b 160
+          # minutes, data-c 117, data-a 109, files 98, guests 90, soak-cycles 88, soak-idle 70,
+          # images 62). With a long row started last, the other slots stood empty while it ran.
           VM = [
-              # Idle for a 30-minute window (DUCKY_SOAK_MINUTES=30, set in Test sets; the full 120 is
-              # not run each round). Its evidence says partial: true. 180 minutes: a cold build (50 on
-              # a quick runner, 90 on a slow one), VM set-up (15 to 18), the window and its warm-up.
-              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 180),
-              # k8s: the real cluster in the Mac's cluster VM (ducky-k8s, 4 GB and 2 cores), the same
-              # cases as Windows' cluster-x64, in a row of its own: inside vm-x64-guests it ran after
-              # the guest sets with the sandbox VM still up, and the runner stopped answering.
-              ("vm-x64-cluster", "k8s", "", False, 180),
-              # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-              ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 300),
-              ("vm-x64-files", "images stacks kube", "", False, 300),
+              ("vm-x64-projects", "", "project_", False, 300),
               # The 18 live data cases, one at a time (see Test sets), over three rows: in one row
               # they ran past 300 minutes (run 50707081723). Each filter is a name prefix, and the
               # workflow's test checks that every live data case starts with exactly one of them.
               # 350 minutes: on a slow runner the build alone took 90 and two rows ended at 180
               # with every case so far passing (run 51093156316); another took 233 with its cases cut
               # short by their own limits (run 51404556368), which are longer on a Mac since.
-              ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 350),
               ("vm-x64-data-b", "", "data::live::data_co data::live::data_e data::live::data_f data::live::data_i data::live::data_o", False, 350),
               ("vm-x64-data-c", "", "data::live::data_p data::live::data_s data::live::data_u", False, 350),
-              ("vm-x64-images", "", "images_", False, 300),
-              ("vm-x64-projects", "", "project_", False, 300),
+              ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 350),
+              ("vm-x64-files", "images stacks kube", "", False, 300),
+              # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
+              ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 300),
               ("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 300),
+              # Idle for a 30-minute window (DUCKY_SOAK_MINUTES=30, set in Test sets; the full 120 is
+              # not run each round). Its evidence says partial: true. 180 minutes: a cold build (50 on
+              # a quick runner, 90 on a slow one), VM set-up (15 to 18), the window and its warm-up.
+              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 180),
+              ("vm-x64-images", "", "images_", False, 300),
+              # k8s: the real cluster in the Mac's cluster VM (ducky-k8s, 4 GB and 2 cores), the same
+              # cases as Windows' cluster-x64, in a row of its own: inside vm-x64-guests it ran after
+              # the guest sets with the sandbox VM still up, and the runner stopped answering.
+              ("vm-x64-cluster", "k8s", "", False, 180),
           ]
           ALL = [{"id": i, "group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm",
                   "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,
@@ -468,8 +491,8 @@ jobs:
         with: { toolchain: "${{ inputs.rust_toolchain }}" }
       - uses: Swatinem/rust-cache@v2
         if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
-        # The VM jobs build the same thing: one cache for all of them.
-        with: { workspaces: native_launcher, cache-on-failure: true, key: "walls-${{ matrix.mode == 'vm' && 'vm-x64' || matrix.id }}" }
+        # The VM, native and unit jobs all build the backend's tests: one cache per chip.
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: walls, save-if: "${{ github.ref == 'refs/heads/main' }}" }
 
       # No Lima is installed here: the product's set-up downloads its own pinned build into its
       # tools folder and never starts a limactl from PATH.
@@ -622,10 +645,15 @@ jobs:
             printf '{"target":"%s","name":"%s","outcome":"%s","tests_matched":%s,"passed":%s,"failed":%s,"skipped":%s,"cause":"%s"}\n' \
               "$1" "$2" "$outcome" "$matched" "$passed" "$failed" "$skipped" "$cause" >> "$RESULTS/sets.jsonl"
           }
-          for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f" --nocapture; done
+          # The newer sets (next_* and round_two) test features that come later on a Mac. A filter picks
+          # by part of a name (`vm` is in next_vm::, `project_` in a next_data case), so no row runs
+          # them; only `cases`, which names its tests itself, still can.
+          newer="--skip next_ --skip round_two::"
+          [ "$CASES_MODE" != true ] || newer=
+          for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f" $newer --nocapture; done
           # The data cases each bring a stack up in the one-CPU VM: side by side its calls time out
           # (run 50686611381: 15 of 18 on "HTTP 504: timed out after 30000 ms"), so they run one at a time.
-          for f in $DESKTOP; do one=; case "$f" in data*) one=--test-threads=1;; esac; run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" $one --nocapture; done
+          for f in $DESKTOP; do one=; case "$f" in data*) one=--test-threads=1;; esac; run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" $newer $one --nocapture; done
           # crate=filter; an empty filter runs the crate's whole lib suite.
           for p in $LIB; do
             c="${p%%=*}"; f="${p#*=}"

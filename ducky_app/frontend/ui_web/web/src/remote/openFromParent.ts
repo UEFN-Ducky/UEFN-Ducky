@@ -8,6 +8,7 @@ import { subscribePanelPush } from "../hooks/usePanelPushBus";
 import { requestFocusGraph } from "../hooks/graphActivity";
 import { requestOpenChatTab } from "../navigation/openChatReference";
 import { requestOpenWorkflowsTab } from "../navigation/openWorkflowsTab";
+import { canOpenSandboxTab, requestOpenSandboxTab } from "../navigation/openSandboxTab";
 import { requestOpenSettings } from "../navigation/openSettingsTab";
 import { getFocusedChatForAsk, onFocusedChatChange } from "../ask-user/focusedChatForAsk";
 
@@ -39,14 +40,27 @@ export function openTarget(target: OpenTarget): boolean {
   return requestOpenChatTab(target.id);
 }
 
-/** Open it now, or keep trying for 15 s while the chat list comes up. Returns a cancel. */
-export function openTargetSoon(target: OpenTarget): () => void {
-  if (openTarget(target)) return () => {};
+/** Calls `open` now, or keeps trying for 15 s while the chat list comes up. Returns a cancel. */
+function soon(open: () => boolean): () => void {
+  if (open()) return () => {};
   let tries = 0;
   const timer = window.setInterval(() => {
-    if (openTarget(target) || ++tries >= 60) window.clearInterval(timer);
+    if (open() || ++tries >= 60) window.clearInterval(timer);
   }, 250);
   return () => window.clearInterval(timer);
+}
+
+/** Open it now, or as soon as the chat list is up. Returns a cancel. */
+export function openTargetSoon(target: OpenTarget): () => void {
+  return soon(() => openTarget(target));
+}
+
+/** A sandbox notice's id: `row:<chat>/<row>` shows that row's logs, `job:<id>` the tab. */
+function openSandboxNotice(id: string): boolean {
+  if (!canOpenSandboxTab()) return false;
+  const [, chat, name] = /^row:([^/]+)\/(.*)$/.exec(id) ?? [];
+  requestOpenSandboxTab(chat ? { conv_id: chat, ...(name ? { name, pane: "logs" } : {}) } : undefined);
+  return true;
 }
 
 export function installOpenFromParent(): () => void {
@@ -103,6 +117,12 @@ export function installOpenFromNotification(): () => void {
     if (event.kind === "settings") {
       const tab = SETTINGS_TABS.find((name) => name === event.id);
       if (tab) requestOpenSettings(tab);
+      return;
+    }
+    if (event.kind === "sandbox") {
+      const id = String(event.id ?? "");
+      cancel();
+      cancel = soon(() => openSandboxNotice(id));
       return;
     }
     const target = parseOpenTarget({ type: UD_OPEN_TARGET, kind: event.kind, id: event.id });

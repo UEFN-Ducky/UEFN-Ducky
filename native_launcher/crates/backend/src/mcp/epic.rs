@@ -59,6 +59,44 @@ pub const EPIC_PRUNED_DUCKY_TOOLS: [&str; 23] = [
 /// (`list_toolsets`, `GetActors`, `ExportGraph`). From the live name's words, never a list of names.
 const EPIC_READ_PREFIXES: [&str; 10] = ["list", "get", "describe", "find", "search", "query", "is", "has", "does", "export"];
 
+/// The four tools the editor's MCP itself has, as its `tools/list` gives them; every toolset's
+/// tool is called through them. They stand in until the editor has listed its own: while it
+/// loads or is closed the names are found all the same, and a call says what to do. Without
+/// them agents read "Unknown tool: unreal__list_toolsets" (Dec 22 2026, UEFN open) and stopped.
+pub fn entry_tools() -> Vec<Value> {
+    let names = |what: &str| json!({"type": "array", "items": {"type": "string"}, "description": what});
+    vec![
+        json!({
+            "name": "list_toolsets", "description": "List all available toolsets with names and descriptions.",
+            "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "describe_toolsets",
+            "description": "Get detailed information about one or more toolsets, including tool names and descriptions. Schemas are omitted by default.",
+            "inputSchema": {"type": "object", "required": ["toolset_names"], "properties": {
+                "toolset_names": names("Names of the toolsets to describe. Use list_toolsets to see available names."),
+                "include_schemas": {"type": "boolean", "description": "Include input and output schemas. Defaults to false."},
+            }},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "describe_tools",
+            "description": "Get complete schemas for the listed tools. Use ToolsetName.ToolName for toolset tools, or a bare name for a top-level MCP tool.",
+            "inputSchema": {"type": "object", "required": ["tool_names"], "properties": {"tool_names": names("The tools to describe.")}},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "call_tool",
+            "description": "Call a tool by name. Use list_toolsets, describe_toolsets, and describe_tools to discover available tools and their input schemas.",
+            "inputSchema": {"type": "object", "required": ["tool_name"], "properties": {
+                "toolset_name": {"type": "string", "description": "Optional. Name of the toolset containing the tool."},
+                "tool_name": {"type": "string", "description": "The tool's name, as describe_toolsets gives it."},
+                "arguments": {"type": "object", "description": "Arguments to pass to the tool. Must match the tool's input schema. Defaults to an empty object."},
+            }},
+        }),
+    ]
+}
+
 /// A URL's parts as `urlparse` splits them: (scheme, netloc, the rest).
 fn split_url(url: &str) -> (&str, &str, &str) {
     let (scheme, after) = match url.find("://") {

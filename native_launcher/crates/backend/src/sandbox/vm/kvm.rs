@@ -23,7 +23,10 @@ pub enum Kvm {
 pub const KVM_DEVICE: &str = "/dev/kvm";
 
 pub const KVM_MISSING: &str = "KVM is not available on this PC (/dev/kvm is missing: virtualization is off, or not passed to this Linux), so Ducky's Linux VM can't run and no container starts";
-pub const KVM_MISSING_FIX: &str = "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS/UEFI settings and restart. If this Linux runs in a VM, turn on nested virtualization for it. Then check that /dev/kvm exists.";
+/// How to get KVM: the better way, and the only one once the slow VM is on.
+pub const VIRTUALIZATION_FIX: &str = "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS/UEFI settings and restart. If this Linux runs in a VM, turn on nested virtualization for it. Then check that /dev/kvm exists.";
+/// [`VIRTUALIZATION_FIX`] and the offer of the slow VM (`sandbox::slow_vm`), which only the person turns on.
+pub const KVM_MISSING_FIX: &str = "Turn on virtualization (Intel VT-x or AMD-V/SVM) in the PC's BIOS/UEFI settings and restart. If this Linux runs in a VM, turn on nested virtualization for it. Then check that /dev/kvm exists. Or use the slow VM: turn it on in the Sandbox tab; containers then run without virtualization, many times slower.";
 pub const KVM_NO_ACCESS: &str = "This account can't use KVM (/dev/kvm is not readable and writable for it), so Ducky's Linux VM can't run and no container starts";
 pub const KVM_NO_ACCESS_FIX: &str = "Add your account to the kvm group: run `sudo usermod -aG kvm $USER`, then log out and back in.";
 /// No `ip` program: the PC's addresses can't be listed, so they can't be blocked.
@@ -43,6 +46,12 @@ pub fn kvm_at(device: &Path, can_open: impl FnOnce(&Path) -> bool) -> Kvm {
 /// This PC's `/dev/kvm`.
 pub fn kvm() -> Kvm {
     kvm_at(Path::new(KVM_DEVICE), read_write)
+}
+
+/// `kvm` as the VM's checks count it: a missing KVM is no obstacle once the person turned the
+/// slow VM on. A closed `/dev/kvm` stays one: its fix is the group, not a slow VM.
+pub fn allowed(kvm: Kvm, slow_vm_on: bool) -> Kvm {
+    if kvm == Kvm::Missing && slow_vm_on { Kvm::Ready } else { kvm }
 }
 
 #[cfg(unix)]
@@ -116,13 +125,18 @@ pub fn distro() -> Option<String> {
 }
 
 /// Why this PC can't run Ducky's Linux VM at all, with the fix: `(reason, fix)` for a Linux
-/// without a usable KVM or QEMU, None otherwise (and off Linux). Files only: runs nothing.
+/// without a usable KVM (or the slow VM instead of it) or QEMU, None otherwise (and off Linux).
+/// Files only: runs nothing.
 pub fn host_refusal() -> Option<(String, String)> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     let arm = arm();
-    let probes = super::engine::Probes { kvm: Some(kvm()), qemu_missing: qemu_missing(arm, std::env::var_os("PATH").as_deref()), distro: distro(), arm, ..Default::default() };
+    refusal_from(kvm(), crate::sandbox::slow_vm::on(), qemu_missing(arm, std::env::var_os("PATH").as_deref()), distro(), arm)
+}
+
+fn refusal_from(kvm: Kvm, slow_vm_on: bool, qemu_missing: Vec<String>, distro: Option<String>, arm: bool) -> Option<(String, String)> {
+    let probes = super::engine::Probes { kvm: Some(allowed(kvm, slow_vm_on)), qemu_missing, distro, arm, ..Default::default() };
     match super::engine::state_from(super::engine::Os::Linux, "", &probes) {
         super::engine::MachineState::Cannot { reason, fix } => Some((reason, fix)),
         _ => None,
@@ -169,6 +183,31 @@ mod tests {
         // "virtualiz" in the missing reason: the walls level reads it as virtualization off
         // (`vm::req_from`); the group refusal is not about the firmware.
         assert!(KVM_MISSING.contains("virtualization") && !KVM_NO_ACCESS.to_lowercase().contains("virtualiz"));
+    }
+
+    #[test]
+    fn off_refuses_as_before() {
+        let (reason, fix) = refusal_from(Kvm::Missing, false, Vec::new(), None, false).unwrap();
+        assert_eq!(reason, KVM_MISSING);
+        // Virtualization first, then the offer.
+        assert!(fix.starts_with(VIRTUALIZATION_FIX) && fix.contains("Or use the slow VM"), "{fix}");
+        assert_eq!(refusal_from(Kvm::Ready, false, Vec::new(), None, false), None);
+    }
+
+    #[test]
+    fn no_access_offers_the_group_not_the_slow_vm() {
+        for on in [false, true] {
+            let (reason, fix) = refusal_from(Kvm::NoAccess, on, Vec::new(), None, false).unwrap();
+            assert_eq!((reason.as_str(), fix.as_str()), (KVM_NO_ACCESS, KVM_NO_ACCESS_FIX));
+            assert!(!fix.contains("slow VM"));
+        }
+    }
+
+    #[test]
+    fn the_slow_vm_still_needs_qemu() {
+        assert_eq!(refusal_from(Kvm::Missing, true, Vec::new(), None, false), None);
+        let (reason, fix) = refusal_from(Kvm::Missing, true, vec!["qemu-img".into()], Some("debian".into()), false).unwrap();
+        assert!(reason.contains("QEMU is not installed") && fix.contains("sudo apt install"), "{reason} {fix}");
     }
 
     #[test]

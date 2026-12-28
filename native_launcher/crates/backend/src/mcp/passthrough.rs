@@ -56,10 +56,15 @@ pub fn state_name() -> String {
 }
 
 pub async fn read_frame(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Value> {
+    read_frame_within(r, MAX_FRAME).await
+}
+
+/// [`read_frame`] on a channel whose frames may hold `max` bytes (the app's own: [`super::frames`]).
+pub async fn read_frame_within(r: &mut (impl AsyncRead + Unpin), max: usize) -> io::Result<Value> {
     let mut head = [0u8; 4];
     r.read_exact(&mut head).await?;
     let n = u32::from_be_bytes(head) as usize;
-    if n > MAX_FRAME {
+    if n > max {
         return Err(io::Error::other("frame too large"));
     }
     let mut raw = vec![0u8; n];
@@ -71,19 +76,39 @@ pub async fn read_frame(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Value> {
     Ok(value)
 }
 
-pub async fn write_frame(w: &mut (impl AsyncWrite + Unpin), payload: &Value) -> io::Result<()> {
-    let raw = serde_json::to_vec(payload).map_err(io::Error::other)?;
+/// `payload` with its length in front; its size when that is more than `max`, which the other
+/// side would answer by closing the link for every call on it.
+pub fn frame_bytes(payload: &Value, max: usize) -> Result<Vec<u8>, usize> {
+    let raw = payload.to_string().into_bytes();
+    let Some(head) = u32::try_from(raw.len()).ok().filter(|_| raw.len() <= max) else { return Err(raw.len()) };
     let mut out = Vec::with_capacity(raw.len() + 4);
-    out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    out.extend_from_slice(&head.to_be_bytes());
     out.extend_from_slice(&raw);
-    w.write_all(&out).await
+    Ok(out)
 }
 
-/// The link went away before the call answered (Python restarted or closed).
-#[derive(Debug)]
-pub struct Gone;
+pub async fn write_frame(w: &mut (impl AsyncWrite + Unpin), payload: &Value) -> io::Result<()> {
+    let raw = frame_bytes(payload, u32::MAX as usize).map_err(|_| io::Error::other("frame too large"))?;
+    w.write_all(&raw).await
+}
+
+/// `bytes` as an agent reads it.
+pub fn megabytes(bytes: usize) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// The link went away before the call answered (the other side restarted or closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// The request never got there whole: sending it again runs it once.
+    Unsent,
+    /// It was sent and no answer came: it may have run.
+    Cut,
+}
 
 pub struct Upstream {
+    /// The biggest frame the other side takes.
+    max: usize,
     /// The tool server's token: a new one is a restarted server, whose kept answers are stale.
     pub token: String,
     writer: tokio::sync::Mutex<OwnedWriteHalf>,
@@ -104,10 +129,15 @@ impl Upstream {
         let state: Value = serde_json::from_str(&raw).map_err(io::Error::other)?;
         let host = state["host"].as_str().unwrap_or("127.0.0.1").to_string();
         let port = state["port"].as_u64().filter(|p| *p > 0 && *p <= 65535).ok_or_else(|| io::Error::other("no tool server port"))?;
-        let stream = TcpStream::connect((host.as_str(), port as u16)).await?;
+        let hello = json!({"op": "hello", "token": state["token"], "key": state.get("key").cloned().unwrap_or(json!({})), "identity": identity});
+        Self::join(&host, port as u16, hello, MAX_FRAME).await
+    }
+
+    /// Join whoever takes `hello` (with its `token`) on `host:port`, over frames of up to `max`.
+    pub async fn join(host: &str, port: u16, hello: Value, max: usize) -> io::Result<Arc<Upstream>> {
+        let stream = TcpStream::connect((host, port)).await?;
         stream.set_nodelay(true)?;
         let (mut read, mut write) = stream.into_split();
-        let hello = json!({"op": "hello", "token": state["token"], "key": state.get("key").cloned().unwrap_or(json!({})), "identity": identity});
         write_frame(&mut write, &hello).await?;
         let reply = tokio::time::timeout(std::time::Duration::from_secs(HELLO_TIMEOUT_S), read_frame(&mut read))
             .await
@@ -116,11 +146,11 @@ impl Upstream {
             return Err(io::Error::other(format!("the tool server refused this agent ({})", reply["reason"].as_str().unwrap_or("no reason"))));
         }
         let (notes, _) = broadcast::channel(64);
-        let token = state["token"].as_str().unwrap_or_default().to_string();
-        let up = Arc::new(Upstream { token, writer: tokio::sync::Mutex::new(write), pending: Mutex::new(HashMap::new()), notes, closed: AtomicBool::new(false) });
+        let token = hello["token"].as_str().unwrap_or_default().to_string();
+        let up = Arc::new(Upstream { max, token, writer: tokio::sync::Mutex::new(write), pending: Mutex::new(HashMap::new()), notes, closed: AtomicBool::new(false) });
         let pump = Arc::clone(&up);
         tokio::spawn(async move {
-            while let Ok(frame) = read_frame(&mut read).await {
+            while let Ok(frame) = read_frame_within(&mut read, max).await {
                 if frame["op"] != "mcp" {
                     continue;
                 }
@@ -140,16 +170,26 @@ impl Upstream {
         Ok(up)
     }
 
-    /// One JSON-RPC request; the answer frame (`result` or `error`) once Python sends it.
+    /// One JSON-RPC request; the answer frame (`result` or `error`) once the other side sends
+    /// it. A request bigger than its frames answers with an error here, and never goes out.
     pub async fn request(&self, id: &Value, method: &str, params: &Value) -> Result<Value, Gone> {
+        let frame = json!({"op": "mcp", "id": id, "method": method, "params": if params.is_object() { params.clone() } else { json!({}) }});
+        let raw = match frame_bytes(&frame, self.max) {
+            Ok(raw) => raw,
+            Err(size) => {
+                let why = format!("This request is {}, more than the {} Ducky takes at once, so it did not run. Send less.", megabytes(size), megabytes(self.max));
+                return Ok(json!({"op": "mcp", "jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": why}}));
+            }
+        };
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id_key(id), tx);
-        let frame = json!({"op": "mcp", "id": id, "method": method, "params": if params.is_object() { params.clone() } else { json!({}) }});
-        if write_frame(&mut *self.writer.lock().await, &frame).await.is_err() {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id_key(id));
-            return Err(Gone);
+        // Closed already: the pump cleared its waiters before this one came, and would never
+        // clear it (the first write to a closed socket still succeeds).
+        if self.is_closed() || self.writer.lock().await.write_all(&raw).await.is_err() {
+            self.forget(id);
+            return Err(Gone::Unsent);
         }
-        rx.await.map_err(|_| Gone)
+        rx.await.map_err(|_| Gone::Cut)
     }
 
     /// The agent gave up on a call (`notifications/cancelled`): Python cancels it.

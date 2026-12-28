@@ -19,7 +19,7 @@ vi.mock("../hooks/useAgentEventBus", () => ({
 }));
 vi.mock("../utils/visibleInterval", () => ({ setVisibleInterval: () => () => {} }));
 
-const { openInBackground, openOrFocusTab, reportOpenTabs, reportOpenTabsNow, installTabRegistryListener } = await import("./tabRegistryClient");
+const { letTabGo, openInBackground, openOrFocusTab, reportOpenTabs, reportOpenTabsNow, installTabRegistryListener } = await import("./tabRegistryClient");
 
 beforeEach(() => {
   focusTab.mockReset();
@@ -36,6 +36,20 @@ it("ignores delayed claims from a closed focus window and honors current transfe
   expect(close).not.toHaveBeenCalled();
   onEvent({ type: "tab_claimed", tab_id: "chat:reopened", window_id: "focus-new" });
   await vi.waitFor(() => expect(close).toHaveBeenCalledWith("chat:reopened", "focus-new"));
+});
+
+it("a tab another window took goes at once, and is free for others", () => {
+  const chat = (id: string) => ({ id: `chat:${id}`, kind: "chat" as const, name: id, chatId: id });
+  const open = { current: [chat("a"), chat("b")] };
+  reportOpenTabsNow(["chat:a", "chat:b"]);
+  reportOpen.mockClear();
+  const close = vi.fn();
+  expect(letTabGo("chat:b", open, close)?.map((t) => t.id)).toEqual(["chat:a"]);
+  expect(close).toHaveBeenCalledWith("chat:b");
+  expect(reportOpen).toHaveBeenCalledWith("main", ["chat:a"]);
+  // Said twice (the launcher's answer and the other window's word): once is enough.
+  expect(letTabGo("chat:b", open, close)).toBeNull();
+  expect(close).toHaveBeenCalledTimes(1);
 });
 
 it("activates a tab that is already open here synchronously, without asking the registry", () => {

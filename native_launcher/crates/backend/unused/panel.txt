@@ -58,6 +58,7 @@ panel_rest/panel.rs::probe | test
 panel_rest/presence.rs::is_online | test: only its own test reads it; the site decides who is online (Python's remote_link/presence.py::is_online was tests-only too)
 panel_rest/presence.rs::poke | later: to beat at once when what the beat reports changes (remote access, island, UEFN); the beat still runs on its interval, and Python's PresenceBeat.poke had no caller either
 panel_rest/remote.rs::probe | test
+panel_rest/remote_trust.rs::approve | test: only tests (its own and mailbox.rs's) approve a device without a request; the person's Allow goes through decide and allow_waiting
 panel_rest/remote_trust.rs::reset | test: only the remote probe (panel_rest/remote.rs) clears it
 panel_rest/ui_rpc.rs::reset | test: only the panel probe (panel_rest/panel.rs) clears it
 panel_rest/ui_rpc.rs::wait_for_answers | old: mcp/gates.rs::wait_for_answers and agent/turn/questions.rs::wait_for_answers hold a tool until the person answers; to be deleted

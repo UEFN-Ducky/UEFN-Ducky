@@ -984,7 +984,7 @@ def _reload_in_app_process(pid: str) -> None:
         # The app's port as this process knows it first, then the others it can be on: a stale
         # panel_port.json once sent every reload to a port nothing listened on (Nov 11 2026)
         for port in app_listener_ports():
-            from backend.uefn_plugins.plugin_host.events import local_secret_headers
+            from backend.uefn_plugins.plugin_host.events import UNREADABLE, UNREADABLE_ANSWER, local_secret_headers
 
             url = f"http://127.0.0.1:{port - 1}/__panel_api/reload_uefn_plugin"
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **local_secret_headers()})
@@ -992,6 +992,9 @@ def _reload_in_app_process(pid: str) -> None:
                 reply = json.loads(urllib.request.urlopen(req, timeout=30).read() or b"{}")
             except (OSError, ValueError) as exc:  # nothing there (refused), or not the app
                 tried.append(f"{port - 1}: {getattr(exc, 'reason', exc)}")
+                continue
+            except UNREADABLE_ANSWER:
+                tried.append(f"{port - 1}: it got this, but {UNREADABLE}")
                 continue
             result = reply.get("result") if isinstance(reply.get("result"), dict) else reply
             if reply.get("ok") is False or result.get("ok") is False:

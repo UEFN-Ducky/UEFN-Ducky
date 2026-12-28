@@ -7,12 +7,26 @@ import InspectPane, {
   breadcrumbs,
   parentPath,
   sizeText,
+  writable,
   type CopyResult,
   type InspectApi,
   type InspectDir,
   type InspectFile,
   type InspectSummary,
+  type InspectWriteApi,
 } from "./InspectPane";
+
+// The editor has its own tests; here only what it is opened with matters.
+vi.mock("./FileEditor", () => ({
+  default: ({ path, onClose }: { path: string; onClose: () => void }) => (
+    <div data-testid="editor">
+      {path}
+      <button type="button" onClick={onClose}>
+        Close editor
+      </button>
+    </div>
+  ),
+}));
 
 afterEach(cleanup);
 
@@ -253,7 +267,195 @@ describe("InspectPane", () => {
   });
 });
 
+function fakeWrite(over: Partial<InspectWriteApi> = {}): InspectWriteApi {
+  return {
+    pickFiles: vi.fn(async () => [{ path: "C:/me/logo.png", name: "logo.png" }]),
+    droppedPaths: vi.fn(async (names: string[]) => names.map((name) => ({ path: `C:/me/${name}`, name }))),
+    holdDrop: vi.fn(),
+    copyIn: vi.fn(async () => ({ ok: true as const, bytes: 9 })),
+    copyFolder: vi.fn(async (_r: string, _h: string, _g: string, confirm: string) =>
+      confirm ? { ok: true as const, text: "Copying" } : { ok: true as const, text: "Copy site to /out/site: 3 files, 2 KB", confirm: "t1" },
+    ),
+    remove: vi.fn(async (_r: string, _p: string, confirm: string) =>
+      confirm ? { ok: true as const, text: "Deleted 4 files in /out" } : { ok: true as const, text: "Delete 4 files in /out", confirm: "c1" },
+    ),
+    mkdir: vi.fn(async () => ({ ok: true as const })),
+    changes: vi.fn(async () => ({ files: [{ path: "/out/result.log", change: "changed" as const }] })),
+    editor: { open: vi.fn(), save: vi.fn() },
+    ...over,
+  };
+}
+
+describe("InspectPane changes in the container", () => {
+  /** The Files list of `/out`, ready to write. */
+  async function openOut(write: InspectWriteApi, over: Partial<InspectApi> = {}) {
+    const api = fakeApi({ write, ...over });
+    await openFiles(api);
+    fireEvent.click(screen.getByText("out"));
+    await screen.findByText("result.log");
+    return api;
+  }
+
+  const drop = (names: string[], folders: string[] = []) => {
+    const dataTransfer = {
+      types: ["Files"],
+      files: names.map((name) => ({ name })),
+      items: names.map((name) => ({ webkitGetAsEntry: () => ({ name, isDirectory: folders.includes(name) }) })),
+    };
+    const area = screen.getByTestId("files-drop");
+    fireEvent.dragOver(area, { dataTransfer });
+    fireEvent.drop(area, { dataTransfer });
+  };
+
+  const menuOn = (name: string) => {
+    fireEvent.contextMenu(screen.getByText(name));
+    return screen.getAllByRole("menuitem").map((i) => i.textContent);
+  };
+
+  it("copies a dropped file into the folder shown and lists it again", async () => {
+    const write = fakeWrite();
+    const api = await openOut(write);
+    await screen.findByRole("button", { name: "Copy here…" });
+    drop(["logo.png"]);
+    expect(await screen.findByText("Copied logo.png to /out")).toBeTruthy();
+    expect(write.holdDrop).toHaveBeenCalledWith(true);
+    expect(write.copyIn).toHaveBeenCalledTimes(1);
+    expect(write.copyIn).toHaveBeenCalledWith("row-srv", "C:/me/logo.png", "/out/logo.png", false);
+    await waitFor(() => expect(api.listDir).toHaveBeenCalledTimes(3));
+    expect(api.listDir).toHaveBeenLastCalledWith("row-srv", "/out", expect.any(AbortSignal));
+  });
+
+  it("asks before it replaces a file that is there", async () => {
+    const copyIn = vi.fn(async (_r: string, _h: string, _g: string, replace: boolean) =>
+      replace ? { ok: true as const, bytes: 9 } : { ok: false as const, code: "exists", error: "there already" },
+    );
+    await openOut(fakeWrite({ copyIn }));
+    const button = await screen.findByRole("button", { name: "Copy here…" });
+    fireEvent.click(button);
+    expect((await screen.findByTestId("write-ask")).textContent).toContain("/out/logo.png is already there. Replace it?");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByTestId("write-ask")).toBeNull());
+    expect(copyIn).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Copy here…" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace" }));
+    expect(await screen.findByText("Copied logo.png to /out")).toBeTruthy();
+    expect(copyIn).toHaveBeenLastCalledWith("row-srv", "C:/me/logo.png", "/out/logo.png", true);
+  });
+
+  it("shows a dropped folder's size before it copies it", async () => {
+    const write = fakeWrite();
+    await openOut(write);
+    await screen.findByRole("button", { name: "Copy here…" });
+    drop(["site"], ["site"]);
+    expect((await screen.findByTestId("write-ask")).textContent).toContain("3 files, 2 KB");
+    expect(write.copyFolder).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(await screen.findByText("Copied site to /out")).toBeTruthy();
+    expect(write.copyFolder).toHaveBeenLastCalledWith("row-srv", "C:/me/site", "/out", "t1");
+    expect(write.copyIn).not.toHaveBeenCalled();
+  });
+
+  it("says why a copy failed, with the fix", async () => {
+    await openOut(fakeWrite({ copyIn: vi.fn(async () => ({ ok: false as const, code: "too_large", error: "Larger than 2 GB.", fix: "Mount it." })) }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy here…" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Larger than 2 GB. Mount it.");
+  });
+
+  it("has no Copy here in a browser on another PC, and takes no drop there", async () => {
+    const write = fakeWrite({ pickFiles: undefined, droppedPaths: undefined });
+    await openOut(write);
+    await screen.findByRole("button", { name: "New folder…" });
+    expect(screen.queryByRole("button", { name: "Copy here…" })).toBeNull();
+    drop(["logo.png"]);
+    expect(write.copyIn).not.toHaveBeenCalled();
+  });
+
+  it("shows the count before it deletes", async () => {
+    const write = fakeWrite();
+    await openFiles(fakeApi({ write }));
+    await screen.findByRole("button", { name: "New folder…" });
+    expect(menuOn("out")).toEqual(["Delete…", "New folder…"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete…" }));
+    expect((await screen.findByTestId("write-ask")).textContent).toContain("Delete 4 files in /out?");
+    expect(write.remove).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(await screen.findByText("Deleted 4 files in /out")).toBeTruthy();
+    expect(write.remove).toHaveBeenLastCalledWith("row-srv", "/out", "c1");
+  });
+
+  it("offers nothing that writes on a read-only mount", async () => {
+    const mounts = [{ host: "volume:v", guest: "/out", read_only: true }];
+    const write = fakeWrite();
+    await openOut(write, { summary: vi.fn(async () => summary({ mounts })) });
+    await screen.findByRole("switch", { name: "Changed only" });
+    expect(menuOn("result.log")).toEqual(["Edit", "Download"]);
+    expect(screen.queryByRole("button", { name: /Copy here|New folder/ })).toBeNull();
+    drop(["logo.png"]);
+    expect(write.copyIn).not.toHaveBeenCalled();
+  });
+
+  it("opens the editor from the menu and downloads through the work folder's preview", async () => {
+    const api = await openOut(fakeWrite());
+    await screen.findByRole("button", { name: "New folder…" });
+    menuOn("result.log");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    expect((await screen.findByTestId("editor")).textContent).toContain("/out/result.log");
+    expect(menuOn("result.log")).not.toContain("Download");
+    fireEvent.click(screen.getByRole("button", { name: "Close editor" }));
+    menuOn("result.log");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Download" }));
+    expect((await screen.findByTestId("copy-preview")).textContent).toContain("result.log");
+    expect(api.copyPreview).toHaveBeenCalledWith("row-srv", "/out/result.log", expect.any(AbortSignal));
+  });
+
+  it("marks changed files and hides the others on demand", async () => {
+    await openFiles(fakeApi({ write: fakeWrite() }));
+    const toggle = await screen.findByRole("switch", { name: "Changed only" });
+    expect(screen.getByRole("img", { name: "holds changes since the start" })).toBeTruthy();
+    expect(screen.getByText("report.txt")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.queryByText("report.txt")).toBeNull();
+    fireEvent.click(screen.getByText("out"));
+    expect(await screen.findByText("result.log")).toBeTruthy();
+    expect(screen.getByRole("img", { name: "changed since the start" })).toBeTruthy();
+  });
+
+  it("makes a folder in the one shown", async () => {
+    const write = fakeWrite();
+    await openOut(write);
+    fireEvent.click(await screen.findByRole("button", { name: "New folder…" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New folder's name" }), { target: { value: "img" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(await screen.findByText("Made /out/img")).toBeTruthy();
+    expect(write.mkdir).toHaveBeenCalledWith("row-srv", "/out/img");
+  });
+
+  it("keeps the editor when the row gets a newer version", async () => {
+    const api = fakeApi({ write: fakeWrite() });
+    const { rerender } = render(<InspectPane row={row} api={api} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    await screen.findByText("report.txt");
+    await screen.findByRole("button", { name: "New folder…" });
+    menuOn("report.txt");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    await screen.findByTestId("editor");
+    rerender(<InspectPane row={{ ...row, updated: row.updated + 5 }} api={api} />);
+    expect(screen.getByTestId("editor")).toBeTruthy();
+  });
+});
+
 describe("InspectPane helpers", () => {
+  it("lets the innermost mount say whether a path can be written", () => {
+    const mounts = [
+      { host: "<work>", guest: "/app", read_only: false },
+      { host: "volume:v", guest: "/app/data", read_only: true },
+      { host: "<host>", guest: "/host", read_only: false, denied: true },
+    ];
+    expect(["/etc/a", "/app/a", "/app/data2"].map((p) => writable(p, mounts))).toEqual([true, true, true]);
+    expect(["/app/data", "/app/data/x", "/host/a"].map((p) => writable(p, mounts))).toEqual([false, false, false]);
+    expect(writable("/etc/a", null)).toBe(false);
+  });
+
   it("builds breadcrumbs, parents and sizes", () => {
     expect(breadcrumbs("/var/log").map((c) => c.path)).toEqual(["/", "/var", "/var/log"]);
     expect(parentPath("/var/log")).toBe("/var");

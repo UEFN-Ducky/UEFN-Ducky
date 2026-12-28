@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
 use super::session::{hex_id, now, Session, BG_START_GRACE_S};
-use super::{approval, commit_guard, install_guard, path_env, run_durations, shells};
+use super::{approval, commit_guard, install_guard, package_guard, path_env, run_durations, shells};
 use crate::api::Api;
 use crate::panel_misc::ws::Bridge;
 use crate::sandbox::walls;
@@ -251,9 +251,100 @@ pub fn shell_target(
     }
 }
 
-/// `podman exec -it <container> <shell>` (`podman` = its program and first arguments).
-pub fn container_argv(podman: &[String], container: &str, shell: &str) -> Vec<String> {
-    podman.iter().map(String::as_str).chain(["exec", "-it", container, shell]).map(str::to_string).collect()
+/// `podman exec -it [options] <container> <shell>` (`podman` = its program and first arguments).
+/// The options are checked ones ([`ShellOptions::read`]); none of them adds a right.
+pub fn container_argv(podman: &[String], container: &str, shell: &str, options: &ShellOptions) -> Vec<String> {
+    let mut argv = podman.to_vec();
+    argv.extend(["exec", "-it"].map(str::to_string));
+    // `--name=value` in one word: a value is never read as another option.
+    if !options.user.is_empty() {
+        argv.push(format!("--user={}", options.user));
+    }
+    if !options.workdir.is_empty() {
+        argv.push(format!("--workdir={}", options.workdir));
+    }
+    argv.extend(options.env.iter().map(|(name, value)| format!("--env={name}={value}")));
+    argv.extend([container, shell].map(str::to_string));
+    argv
+}
+
+pub const ONLY_IN_A_CONTAINER: &str = "A user, folder or variables can be chosen only for a shell in a container.";
+
+/// What the person chose for one shell, as `docker exec` takes it. The default is the row's
+/// usual shell. No `Debug`: the variables' values must not reach a log.
+#[derive(Clone, Default)]
+pub struct ShellOptions {
+    /// Open one more shell even when the row has one.
+    pub another: bool,
+    pub user: String,
+    pub workdir: String,
+    pub env: Vec<(String, String)>,
+}
+
+impl ShellOptions {
+    /// The tab's `{another, user, workdir, env: {NAME: value}}`, each optional; `null` = none.
+    /// A refusal never repeats a variable's value.
+    pub fn read(options: &Value) -> Result<ShellOptions, String> {
+        let text = |key: &str| options[key].as_str().unwrap_or_default().trim().to_string();
+        let (user, workdir) = (text("user"), text("workdir"));
+        let word = |part: &str| {
+            !part.starts_with('-') && !part.is_empty() && part.len() <= 64 && part.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        };
+        if !user.is_empty() && (user.matches(':').count() > 1 || !user.split(':').all(word)) {
+            return Err("Not a user: give a name or number, or user:group.".into());
+        }
+        if !workdir.is_empty() && (!workdir.starts_with('/') || workdir.chars().any(char::is_control)) {
+            return Err("Not a folder in the container: it starts with /.".into());
+        }
+        let mut env = Vec::new();
+        for (name, value) in options["env"].as_object().into_iter().flatten() {
+            let named = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && name.chars().next().is_some_and(|c| !c.is_ascii_digit());
+            if !named {
+                return Err("Not a variable name: letters, digits and _, not starting with a digit.".into());
+            }
+            match value.as_str() {
+                Some(value) if !value.contains('\0') => env.push((name.clone(), value.to_string())),
+                _ => return Err(format!("The value of {name} is not text.")),
+            }
+        }
+        Ok(ShellOptions { another: options["another"] == true, user, workdir, env })
+    }
+
+    /// Nothing about the shell itself was chosen: any plain shell of the row is the same one.
+    fn plain(&self) -> bool {
+        self.user.is_empty() && self.workdir.is_empty() && self.env.is_empty()
+    }
+}
+
+/// The row a shell belongs to, kept with its session.
+struct Target {
+    chat: String,
+    name: String,
+    service: String,
+    user: String,
+    /// Opened with no options: a plain ask may answer it again.
+    plain: bool,
+    /// A shell from Ducky's image beside the container (`sandbox::debug_shell`).
+    debug: bool,
+    started: f64,
+}
+
+impl Target {
+    fn is(&self, chat: &str, name: &str, service: &str) -> bool {
+        self.chat == chat && self.name == name && self.service == service
+    }
+}
+
+/// `base`, `base 2`, `base 3 (root)`: the first title none of the row's `taken` ones has. Only
+/// the user is named, never a variable. Cut like a session's title, its end kept.
+fn next_title(base: &str, user: &str, taken: &[String]) -> String {
+    let who = if user.is_empty() { String::new() } else { format!(" ({user})") };
+    let titled = |n: usize| {
+        let end: String = if n == 1 { who.clone() } else { format!(" {n}{who}") }.chars().take(40).collect();
+        let start: String = base.chars().take(80 - end.chars().count()).collect();
+        format!("{start}{end}")
+    };
+    (1..).map(titled).find(|title| !taken.contains(title)).unwrap_or_default()
 }
 
 /// Said once when a walled `bash` on Windows starts as PowerShell.
@@ -280,6 +371,13 @@ pub fn walled_shell_extra() -> Value {
 fn walls_hold(workdir: &Path) -> bool {
     let owner = crate::sandbox::paths::owner_of(workdir);
     !owner.is_empty() && WALLS.get().is_some_and(|link| level_of(*link, &owner) == walls::Level::Native)
+}
+
+/// Whether a program started in `workdir` runs inside walls, the PC's or the Linux VM's. For
+/// one not started yet; a terminal keeps how it really started ([`Entry::walled`]).
+fn starts_walled(workdir: &Path) -> bool {
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    !owner.is_empty() && WALLS.get().is_some_and(|link| matches!(level_of(*link, &owner), walls::Level::Native | walls::Level::Vm))
 }
 
 /// A walled shell that ended at once with the helper's [`WALLS_EXIT`]: the walls failed,
@@ -313,7 +411,10 @@ const DONE_IDLE_CLOSE_S: f64 = 10.0;
 const AGENT_IDLE_CLOSE_S: f64 = 60.0;
 /// A running chat's terminal with nothing running in it closes after this much quiet (600 s
 /// until Dec 24 2026: a working team left dozens of empty shells open).
-const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
+pub(crate) const AGENT_EMPTY_CLOSE_S: f64 = 120.0;
+/// The same for a sandbox's shell: every `sandbox_run` starts in `work` again, and a new shell
+/// opens in under a second. A normal terminal may hold variables, so it keeps its two minutes.
+const SANDBOX_EMPTY_CLOSE_S: f64 = 20.0;
 /// Quiet this long, even a hung-child terminal closes.
 const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
@@ -376,9 +477,9 @@ const STEER_EVERY: Duration = Duration::from_secs(2);
 const SO_FAR_CHARS: usize = 4096;
 /// Right after: an agent that takes user messages mid-turn gets it as one (`steer::hand_over`).
 const STEER_NOTE: &str =
-    "The person sent a message: it is in this result or comes right after it. Read it, then check the command later with ducky_terminal_read_output.";
+    "A message for you came in, from the person or your lead: it is in this result or comes right after it. Read it, then check the command later with ducky_terminal_read_output.";
 const STEER_NOTE_APPROVAL: &str =
-    "The person sent a message: it is in this result or comes right after it. The command runs once its Allow/Deny card is answered; check it later with ducky_terminal_read_output.";
+    "A message for you came in, from the person or your lead: it is in this result or comes right after it. The command runs once its Allow/Deny card is answered; check it later with ducky_terminal_read_output.";
 
 /// Whether the person wrote, asked first after `first`, then every `every`.
 #[derive(Clone)]
@@ -401,7 +502,7 @@ impl Steer {
 }
 
 /// `done`'s value, or None once `steer` says the person wrote first (`done` is dropped).
-async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Option<&Steer>) -> Option<T> {
+pub(crate) async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Option<&Steer>) -> Option<T> {
     let Some(steer) = steer else { return Some(done.await) };
     let mut done = std::pin::pin!(done);
     let mut step = steer.first;
@@ -414,6 +515,27 @@ async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Option<&Steer>) 
         }
         step = steer.every;
     }
+}
+
+/// Why `command` may not run in a terminal whose shell shows `cwd` and that was opened in
+/// `opened_in`: it would change the installed app, or a chat's agent (a command the person typed
+/// into a workflow may clone anywhere) makes scratch outside its sandbox, or it brings a package
+/// or a program from the web onto the PC (`walled`: the terminal is inside the sandbox walls).
+async fn guard_refusal(source: &str, command: &str, shell: &str, walled: bool, cwd: &Path, opened_in: &Path, conv_id: &str) -> Option<Value> {
+    // Every agent and workflow; not Ducky's own start of a coding agent, whose arguments it wrote.
+    if source != "coding_agent" {
+        let folders = tokio::task::spawn_blocking(install_guard::folders).await.unwrap_or_default();
+        let installed = install_guard::refusal(command, cwd, &folders);
+        if !installed.is_empty() {
+            return Some(json!({"ok": false, "fail": "installed_app", "error": installed}));
+        }
+        let package = package_guard::refusal(command, shell, walled);
+        if !package.is_empty() {
+            return Some(json!({"ok": false, "fail": "packages_outside_sandbox", "error": package}));
+        }
+    }
+    let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal_on(command, cwd, opened_in, &crate::files::paths::sandboxes_root()) };
+    (!scratch.is_empty()).then(|| json!({"ok": false, "fail": "outside_sandbox", "error": scratch}))
 }
 
 /// The card's answer within `secs`; None when none came.
@@ -581,9 +703,35 @@ impl Pending {
 
 /// The caller's PATH, part of what makes an idle terminal reusable: a sandbox terminal opened
 /// before a runtime was set up still has the old PATH, so the next run opens a new one.
-// ponytail: PATH only; another variable the caller changes later starts no new terminal.
+// ponytail: outside a sandbox PATH only; in one [`vars_stamp`] counts the others too.
 fn path_of(env: &[(String, String)]) -> String {
     env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map(|(_, value)| value.clone()).unwrap_or_default()
+}
+
+/// The caller's other variables, part of what makes a sandbox's idle terminal reusable: a key or
+/// variable the person saved or took back since counts from the next run.
+fn vars_stamp(env: &[(String, String)]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hash = std::hash::DefaultHasher::new();
+    env.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("PATH")).for_each(|pair| pair.hash(&mut hash));
+    hash.finish()
+}
+
+/// What the person saved for the sandbox `workdir` is in, for their own terminal there: never
+/// over a variable of the caller. Empty outside every sandbox.
+async fn saved_vars(workdir: &Path, caller: &[(String, String)]) -> Vec<(String, String)> {
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    if owner.is_empty() {
+        return Vec::new();
+    }
+    let git = crate::sandbox::git_vars(&owner).await;
+    let caller = caller.to_vec();
+    let added = tokio::task::spawn_blocking(move || {
+        let mut all: Map<String, Value> = caller.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+        crate::sandbox::add_saved(&owner, &mut all, git);
+        all.into_iter().filter(|(name, _)| !caller.iter().any(|(own, _)| own == name)).filter_map(|(name, value)| Some((name, value.as_str()?.to_string()))).collect()
+    });
+    added.await.unwrap_or_default()
 }
 
 /// A sandbox's grants as its walls have them now, part of what makes an idle terminal reusable:
@@ -619,6 +767,8 @@ struct Entry {
     chat: String,
     /// (chat, shell, folder, the caller's PATH, the sandbox's grants: [`grants_of`]).
     reuse_key: Option<(String, String, String, String, String)>,
+    /// It started inside the sandbox walls. False in a sandbox folder whose walls are off.
+    walled: bool,
     /// A workflow run holds it: closed like an agent's once let go.
     run_owned: bool,
     /// The chat that started that workflow run ('' when none): listed as its `conv_id` only.
@@ -627,6 +777,8 @@ struct Entry {
     bridge: Option<Arc<Bridge>>,
     /// Kept for the session's life (a container shell's machine hold, S8.16).
     guard: Option<Box<dyn std::any::Any + Send>>,
+    /// The sandbox or container row it was opened for ([`Manager::for_target`]).
+    target: Option<Target>,
 }
 
 struct BusyPush {
@@ -715,6 +867,14 @@ pub(crate) fn should_close_idle(asked: bool, held: bool, done: bool, quiet: f64,
     true
 }
 
+/// Whether a sandbox's shell closes: with nothing running in it after [`SANDBOX_EMPTY_CLOSE_S`],
+/// else by [`should_close_idle`].
+#[allow(clippy::too_many_arguments)]
+fn closes_in_sandbox(asked: bool, held: bool, done: bool, quiet: f64, busy: bool, background: Option<bool>, children: bool) -> bool {
+    let empty = !asked && !held && !busy && !children && background == Some(false);
+    (empty && quiet >= SANDBOX_EMPTY_CLOSE_S) || should_close_idle(asked, held, done, quiet, busy, background, children)
+}
+
 /// Whether `close_chat_terminals` closes a terminal (Python's rule): one waiting on an Allow
 /// card stays; `force` closes the rest; otherwise one whose background command still runs
 /// stays (`background`, `Session::background_alive`; `None`, it could not be told, stays
@@ -737,6 +897,16 @@ impl Manager {
         locked(&self.sessions).iter().filter(|entry| !entry.session.hidden).map(Self::listed).collect()
     }
 
+    /// Every live terminal's processes ([`Session::roots`]), hidden ones too, with the chat it
+    /// works for ('' for none) and whether an agent or a workflow opened it.
+    pub fn roots(&self) -> Vec<(String, bool, Vec<i64>)> {
+        locked(&self.sessions)
+            .iter()
+            .filter(|entry| entry.session.is_alive())
+            .map(|entry| (if entry.chat.is_empty() { &entry.run_chat } else { &entry.chat }.clone(), entry.session.agent || entry.run_owned, entry.session.roots()))
+            .collect()
+    }
+
     fn listed(entry: &Entry) -> Value {
         let mut row = entry.session.to_dict();
         row["conv_id"] = json!(if entry.chat.is_empty() { &entry.run_chat } else { &entry.chat });
@@ -748,6 +918,36 @@ impl Manager {
         if let Some(entry) = locked(&self.sessions).iter_mut().find(|entry| entry.session.id == session_id && entry.chat.is_empty()) {
             entry.run_chat = chat.to_string();
         }
+    }
+
+    /// Say which row an open shell belongs to. `options` = what was chosen for it.
+    pub fn set_target(&self, session_id: &str, chat: &str, name: &str, service: &str, options: &ShellOptions) {
+        if let Some(entry) = locked(&self.sessions).iter_mut().find(|entry| entry.session.id == session_id) {
+            entry.target = Some(Target { chat: chat.into(), name: name.into(), service: service.into(), user: options.user.clone(), plain: options.plain(), debug: false, started: now() });
+        }
+    }
+
+    /// The same for a debug shell beside the container `name`; the row's plain shell is never it.
+    pub fn set_debug_target(&self, session_id: &str, chat: &str, name: &str) {
+        if let Some(entry) = locked(&self.sessions).iter_mut().find(|entry| entry.session.id == session_id) {
+            entry.target = Some(Target { chat: chat.into(), name: name.into(), service: String::new(), user: String::new(), plain: false, debug: true, started: now() });
+        }
+    }
+
+    /// The open shells of one row, oldest first; ended ones are left out. `id` is also given as
+    /// `session_id`, the name every other terminal answer uses.
+    pub fn for_target(&self, chat: &str, name: &str, service: &str) -> Vec<Value> {
+        locked(&self.sessions)
+            .iter()
+            .filter(|entry| entry.session.is_alive())
+            .filter_map(|entry| entry.target.as_ref().filter(|target| target.is(chat, name, service)).map(|target| (&entry.session, target)))
+            .map(|(session, target)| {
+                json!({
+                    "id": session.id, "session_id": session.id, "title": session.title, "started": target.started,
+                    "busy": session.is_busy(), "alive": true, "user": target.user, "debug": target.debug, "ws_url": session.ws_url(),
+                })
+            })
+            .collect()
     }
 
     /// `(open, agent_owned)` across non-hidden sessions: agent-owned means opened by a chat
@@ -881,7 +1081,18 @@ impl Manager {
         })
         .await;
         let Ok((mut shell_norm, mut fallback, workdir, grants)) = picked else { return json!({"ok": false, "error": "could not pick a shell"}) };
-        let reuse_key = (!conv_id.is_empty()).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env), grants));
+        // An agent's run brings the sandbox's saved variables itself (`sandbox::run_command`).
+        let mut own = env.to_vec();
+        if !from_agent {
+            own.extend(saved_vars(Path::new(&workdir), env).await);
+        }
+        let env: &[(String, String)] = &own;
+        let grants = if grants.is_empty() { grants } else { format!("{grants}|{}", vars_stamp(env)) };
+        // An agent's terminal outside the walls keeps its package managers offline, and one that
+        // may not is never handed out again.
+        let online = env.contains(&(package_guard::ONLINE.0.to_string(), package_guard::ONLINE.1.to_string()));
+        let offline = from_agent && !online;
+        let reuse_key = (!conv_id.is_empty() && !online).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env), grants));
         if reuse_idle {
             if let Some(idle) = self.idle(reuse_key.as_ref()).await {
                 if push_open {
@@ -918,7 +1129,11 @@ impl Manager {
                     let argv = shells::resolve_shell(&label, agent).map_err(|error| (false, error))?;
                     let mut env = path_env::env_with_fresh_path(None);
                     env.extend(extra.iter().cloned());
-                    walled_launch(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))
+                    let mut launch = walled_launch(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))?;
+                    if offline && !launch.walled {
+                        package_guard::keep_offline(&mut launch.env);
+                    }
+                    Ok(launch)
                 });
                 started.await.map_err(|error| (false, error.to_string()))?
             }
@@ -953,10 +1168,10 @@ impl Manager {
                         }
                     }
                 }
-                Ok::<_, (bool, String)>((session, held))
+                Ok::<_, (bool, String)>((session, held, walled))
             }
         };
-        let (session, held) = match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
+        let (session, held, walled) = match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
             Ok(started) => started,
             Err((true, why)) => return json!({"ok": false, "error": why, "walls": false}),
             Err((false, first)) if shell_norm == "bash" => {
@@ -972,7 +1187,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>) });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, walled, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
@@ -1000,15 +1215,28 @@ impl Manager {
 
     /// `sandbox_shell(conv_id, name="", service="")` (S8.16): the person's own terminal in the
     /// sandbox's `work` (or an app's folder), or a `podman exec` into one of its containers.
-    /// Answers what `terminal_spawn` answers plus `reused`; the same title is answered again.
+    /// Answers what `terminal_spawn` answers plus `reused`; the row's live shell is answered again.
     pub async fn sandbox_shell(&'static self, api: &Arc<Api>, conv_id: &str, name: &str, service: &str) -> Value {
-        let title = shell_title(conv_id, name, service);
-        let shown: String = title.chars().take(80).collect();
-        let live = locked(&self.sessions).iter().find(|e| e.session.title == shown && e.session.is_alive()).map(|e| Arc::clone(&e.session));
-        if let Some(session) = live {
-            Self::emit_open(api, &session, "", false);
-            return self.opened(&session, false, json!({"reused": true}));
+        self.sandbox_shell_with(api, conv_id, name, service, &ShellOptions::default()).await
+    }
+
+    /// [`Self::sandbox_shell`] with what the person chose for this one shell: one more beside
+    /// the open ones, or another user, folder or variables (always a new shell).
+    pub async fn sandbox_shell_with(&'static self, api: &Arc<Api>, conv_id: &str, name: &str, service: &str, options: &ShellOptions) -> Value {
+        // The row's live shells, and whether each was opened with no options.
+        let live: Vec<(Arc<Session>, bool)> = locked(&self.sessions)
+            .iter()
+            .filter(|e| e.session.is_alive())
+            .filter_map(|e| e.target.as_ref().filter(|t| t.is(conv_id, name, service)).map(|t| (Arc::clone(&e.session), t.plain)))
+            .collect();
+        if !options.another && options.plain() {
+            if let Some((session, _)) = live.iter().find(|(_, plain)| *plain) {
+                Self::emit_open(api, session, "", false);
+                return self.opened(session, false, json!({"reused": true}));
+            }
         }
+        let taken: Vec<String> = live.iter().map(|(session, _)| session.title.clone()).collect();
+        let title = next_title(&shell_title(conv_id, name, service), &options.user, &taken);
         let (cid, wanted, svc) = (conv_id.to_string(), name.to_string(), service.to_string());
         let link = CONTAINERS.get().copied();
         let target = tokio::task::spawn_blocking(move || {
@@ -1021,17 +1249,25 @@ impl Manager {
         .unwrap_or_else(|error| Err(error.to_string()));
         let opened = match target {
             Err(why) => return json!({"ok": false, "error": why}),
+            Ok(ShellTarget::Folder(_)) if !options.plain() => return json!({"ok": false, "error": ONLY_IN_A_CONTAINER}),
             Ok(ShellTarget::Folder(cwd)) => self.spawn(api, "", &cwd, &title, true, "", false, false, false, &[]).await,
             Ok(ShellTarget::Container(container)) => {
                 let Some(link) = link else { return json!({"ok": false, "error": NO_VM}) };
+                // A frozen container starts no shell: the engine's own error says less.
+                if let Some(paused) = crate::sandbox::container_life::refuse_paused_now(&container) {
+                    return paused;
+                }
+                let chosen = options.clone();
                 let probe = tokio::task::spawn_blocking(move || {
                     let (podman, env) = (link.podman)()?;
                     let shell = (link.shell_of)(&container)?.ok_or_else(|| NO_SHELL.to_string())?;
-                    Ok::<_, String>((container_argv(&podman, &container, shell), env))
+                    Ok::<_, String>((container_argv(&podman, &container, shell, &chosen), env))
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
                 match probe {
+                    // `reason`: the tab offers a debug shell for it.
+                    Err(why) if why == NO_SHELL => return json!({"ok": false, "error": why, "reason": "no_shell"}),
                     Err(why) => return json!({"ok": false, "error": why}),
                     // Ducky's tools folder, never a sandbox folder: S3.3 would wall podman off its pipe.
                     Ok((argv, env)) => self.spawn_argv(api, &argv, &crate::sandbox::paths::tools_root().to_string_lossy(), &title, &env, (link.hold)()).await,
@@ -1040,6 +1276,7 @@ impl Manager {
         };
         let mut opened = opened;
         if opened["ok"] == true {
+            self.set_target(opened["session_id"].as_str().unwrap_or_default(), conv_id, name, service, options);
             opened["reused"] = json!(false);
         }
         opened
@@ -1082,7 +1319,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id); // the lock is let go before the await
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge, guard });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, walled: false, run_owned: false, run_chat: String::new(), bridge, guard, target: None });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
@@ -1092,6 +1329,57 @@ impl Manager {
         }));
         Self::emit_open(api, &session, "", false);
         self.opened(&session, false, json!({}))
+    }
+
+    /// An agent's terminal for one command without a shell around it: `argv` ([`super::simple`])
+    /// is its process, inside the same walls and budget as a shell in `cwd`, listed and closed
+    /// like one. `run_agent_command` then waits for it. `command`: what the agent asked, for the
+    /// guards a typed one passes; refused here, nothing started.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_program(&'static self, api: &Arc<Api>, argv: Vec<String>, command: &str, cwd: &str, title: &str, conv_id: &str, env: &[(String, String)]) -> Value {
+        let folder = PathBuf::from(cwd);
+        let walled = tokio::task::spawn_blocking(move || starts_walled(&folder)).await.unwrap_or(false);
+        let shell = if cfg!(windows) { "powershell" } else { "bash" };
+        if let Some(refused) = guard_refusal("sandbox_run", command, shell, walled, Path::new(cwd), Path::new(cwd), conv_id).await {
+            return refused;
+        }
+        let closed = self.make_room(api, conv_id).await;
+        let owner = Self::resolve_owner(api, conv_id, "").await;
+        let (mut extra, folder) = (env.to_vec(), PathBuf::from(cwd));
+        extra.extend(super::session::AGENT_ENV.iter().map(|(key, value)| (key.to_string(), value.to_string())));
+        let started = tokio::task::spawn_blocking(move || {
+            let mut env = path_env::env_with_fresh_path(None);
+            env.extend(extra.iter().cloned());
+            let mut launch = walled_launch(argv, env, &extra, &folder, WALLS.get().copied())?;
+            if !launch.walled {
+                package_guard::keep_offline(&mut launch.env);
+            }
+            Ok::<_, String>(launch)
+        });
+        let Launch { argv, env, held, cwd: on_letter, walled } = match started.await {
+            Ok(Ok(launch)) => launch,
+            Ok(Err(why)) => return json!({"ok": false, "error": why, "walls": false}),
+            Err(error) => return json!({"ok": false, "error": error.to_string()}),
+        };
+        let at = on_letter.map_or_else(|| cwd.to_string(), |on_letter| on_letter.to_string_lossy().into_owned());
+        let session = match Session::spawn_own(&argv, &at, title, &owner, &env) {
+            Ok(session) => session,
+            Err(error) => return json!({"ok": false, "error": error}),
+        };
+        let shown = is_shown(&locked(&self.visible), &session.id);
+        let bridge = bridged(&session, shown).await;
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key: None, walled, run_owned: conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
+        self.let_go_on_exit(&session);
+        let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
+        session.set_on_busy(Arc::new(move |busy| {
+            if let Some(api) = api_weak.upgrade() {
+                self.busy_changed(&api, &sid, busy);
+            }
+        }));
+        Self::emit_open(api, &session, conv_id, false);
+        self.ensure_reaper(api);
+        ensure_budget_ticker();
+        self.opened(&session, false, if closed.is_empty() { json!({}) } else { json!({"closed": closed}) })
     }
 
     fn opened(&self, session: &Session, fallback: bool, extra: Value) -> Value {
@@ -1251,6 +1539,20 @@ impl Manager {
             }
         }
         json!({"ok": true, "states": states})
+    }
+
+    /// The real folder a terminal was opened in, and the one its shell shows: a walled one on
+    /// Windows starts on its sandbox's drive letter.
+    pub fn folders(&self, session_id: &str) -> Option<(PathBuf, PathBuf)> {
+        let sessions = locked(&self.sessions);
+        let entry = sessions.iter().find(|entry| entry.session.id == session_id)?;
+        let real = entry.reuse_key.as_ref().map_or_else(|| entry.session.cwd.clone(), |key| key.2.clone());
+        Some((real.into(), entry.session.cwd.clone().into()))
+    }
+
+    /// Whether the terminal started inside the sandbox walls.
+    pub fn is_walled(&self, session_id: &str) -> bool {
+        locked(&self.sessions).iter().any(|entry| entry.session.id == session_id && entry.walled)
     }
 
     pub fn read_output(&self, session_id: &str, max_chars: i64) -> Value {
@@ -1424,21 +1726,18 @@ impl Manager {
         let runs_here = wait && !background;
         let known = self.get(session_id);
         let cwd = known.as_ref().map(|session| session.cwd.clone()).unwrap_or_default();
-        // Every agent and workflow; not Ducky's own start of a coding agent, whose arguments it wrote.
-        if source != "coding_agent" {
-            let folders = tokio::task::spawn_blocking(install_guard::folders).await.unwrap_or_default();
-            let installed = install_guard::refusal(command, Path::new(&cwd), &folders);
-            if !installed.is_empty() {
-                return json!({"ok": false, "fail": "installed_app", "error": installed});
+        // A command without a shell passed them before it started ([`Self::spawn_program`]).
+        let started = known.as_ref().is_some_and(|session| session.own);
+        // A closed terminal answers "session not found" below: `sandbox_run` tries again on it.
+        let walled = known.is_none() || self.is_walled(session_id);
+        if !started {
+            // The folder the terminal was opened in: a walled one on Windows starts on its sandbox's
+            // drive letter, which names no folder under the sandboxes root.
+            let opened_in = self.folders(session_id).map_or_else(|| PathBuf::from(&cwd), |(real, _)| real);
+            let shell = known.as_ref().map(|session| session.shell.clone()).unwrap_or_default();
+            if let Some(refused) = guard_refusal(source, command, &shell, walled, Path::new(&cwd), &opened_in, conv_id).await {
+                return refused;
             }
-        }
-        // A chat's agent only: a command the person typed into a workflow may clone anywhere.
-        // The folder the terminal was opened in: a walled one on Windows starts on its sandbox's
-        // drive letter, which names no folder under the sandboxes root.
-        let opened_in = locked(&self.sessions).iter().find(|e| e.session.id == session_id).and_then(|e| e.reuse_key.as_ref().map(|key| key.2.clone())).unwrap_or_else(|| cwd.clone());
-        let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal_on(command, Path::new(&cwd), Path::new(&opened_in), &crate::files::paths::sandboxes_root()) };
-        if !scratch.is_empty() {
-            return json!({"ok": false, "fail": "outside_sandbox", "error": scratch});
         }
         // ponytail: reads the terminal's opening folder; a `cd` typed in an earlier command
         // isn't followed (one in this command is).
@@ -1452,6 +1751,10 @@ impl Manager {
         let mut out = self.approve_and_run(api, session_id, command, source, conv_id, background, runs_here, auto_approve, approval_timeout_s, command_timeout_s, expect_minutes, steer).await;
         if !warning.is_empty() {
             out["commit_warning"] = json!(warning);
+        }
+        if !walled && source != "coding_agent" && out["output_tail"].as_str().is_some_and(package_guard::stopped_offline) {
+            let hint = out["hint"].as_str().map_or_else(String::new, |own| format!("{own} "));
+            out["hint"] = json!(format!("{hint}{}", package_guard::SAID));
         }
         out
     }
@@ -1646,7 +1949,10 @@ impl Manager {
             }
             jobs.remove(session_id)?
         };
-        let body = background_done_text(&job, session_id, at, ended, tail);
+        let mut body = background_done_text(&job, session_id, at, ended, tail);
+        if package_guard::stopped_offline(tail) && !self.is_walled(session_id) {
+            body = format!("{body}\n{}", package_guard::SAID);
+        }
         Some((session_id.to_string(), job.chat, body))
     }
 
@@ -1665,19 +1971,23 @@ impl Manager {
     }
 
     pub(crate) fn close_idle_with(&self, api: &Api, at: f64, running: &HashSet<String>, procs: &crate::proc::Table) -> Vec<String> {
-        let agents: Vec<(Arc<Session>, String)> = locked(&self.sessions)
+        let root = crate::files::paths::sandboxes_root();
+        let agents: Vec<(Arc<Session>, String, Option<String>)> = locked(&self.sessions)
             .iter()
             .filter(|e| !e.chat.is_empty() || e.run_owned)
-            .map(|e| (Arc::clone(&e.session), e.chat.clone()))
+            .map(|e| (Arc::clone(&e.session), e.chat.clone(), e.reuse_key.as_ref().map(|key| key.2.clone())))
             .collect();
         let (asked, held) = (self.asked_sessions(), locked(&self.held).clone());
         let mut closed = Vec::new();
-        for (session, chat) in agents {
+        for (session, chat, folder) in agents {
             let quiet = at - session.last_activity();
             let done = chat.is_empty() || !running.contains(&chat);
             let background = session.background_alive(procs);
             let children = session.is_alive() && running_under(procs, session.pid);
-            let closes = should_close_idle(asked.contains(&session.id), held.contains(&session.id), done, quiet, session.is_busy(), background, children);
+            // Asked only past the 20 s: it resolves the folder on the disk.
+            let boxed = || session.own || folder.as_ref().is_some_and(|folder| crate::sandbox::paths::is_inside(Path::new(folder), &root));
+            let rule = if quiet >= SANDBOX_EMPTY_CLOSE_S && boxed() { closes_in_sandbox } else { should_close_idle };
+            let closes = rule(asked.contains(&session.id), held.contains(&session.id), done, quiet, session.is_busy(), background, children);
             if closes && self.kill(api, &session.id, true)["ok"] == true {
                 closed.push(session.id.clone());
             }
@@ -1982,14 +2292,15 @@ mod tests {
     #[test]
     fn a_container_shell_is_a_podman_exec_with_a_tty() {
         use super::{container_argv, shell_target, ShellTarget, START_IT_FIRST};
+        let none = super::ShellOptions::default();
         assert_eq!(shell_target("chat-1", "shop", "api", &rows(), None, "/w"), Ok(ShellTarget::Container("shop-api-1".into())));
         assert_eq!(shell_target("chat-1", "cache", "", &rows(), None, "/w"), Ok(ShellTarget::Container("ducky-redis".into())));
         assert_eq!(shell_target("chat-1", "shop", "db", &rows(), None, "/w").unwrap_err(), START_IT_FIRST);
-        assert_eq!(container_argv(&words(&["podman"]), "shop-api-1", "bash"), words(&["podman", "exec", "-it", "shop-api-1", "bash"]));
-        assert_eq!(container_argv(&words(&["/opt/podman"]), "ducky-redis", "sh")[4], "sh");
+        assert_eq!(container_argv(&words(&["podman"]), "shop-api-1", "bash", &none), words(&["podman", "exec", "-it", "shop-api-1", "bash"]));
+        assert_eq!(container_argv(&words(&["/opt/podman"]), "ducky-redis", "sh", &none)[4], "sh");
         // macOS: Podman runs inside the VM, through limactl.
         let mac = words(&["limactl", "shell", "ducky-1", "podman"]);
-        assert_eq!(container_argv(&mac, "web", "sh"), words(&["limactl", "shell", "ducky-1", "podman", "exec", "-it", "web", "sh"]));
+        assert_eq!(container_argv(&mac, "web", "sh", &none), words(&["limactl", "shell", "ducky-1", "podman", "exec", "-it", "web", "sh"]));
     }
 
     #[test]
@@ -1998,6 +2309,117 @@ mod tests {
         assert_eq!(shell_target("chat-1", "theirs", "", &rows(), None, "/w").unwrap_err(), OTHER_CHAT);
         // The caller's text never names a container directly.
         assert!(shell_target("chat-1", "their-box", "", &rows(), None, "/w").is_err());
+    }
+
+    fn options(value: serde_json::Value) -> Result<super::ShellOptions, String> {
+        super::ShellOptions::read(&value)
+    }
+
+    /// A shell that waits for input (`stays`) or ends at once, opened for a row.
+    async fn row_shell(mgr: &'static super::Manager, api: &std::sync::Arc<crate::api::Api>, chat: &str, name: &str, stays: bool) -> String {
+        let argv = match (cfg!(windows), stays) {
+            (true, true) => words(&["cmd"]),
+            (true, false) => words(&["cmd", "/c", "exit"]),
+            (false, true) => words(&["sh"]),
+            (false, false) => words(&["sh", "-c", "exit 0"]),
+        };
+        let opened = mgr.spawn_argv(api, &argv, &std::env::temp_dir().to_string_lossy(), &super::shell_title(chat, name, ""), &[], None).await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let id = opened["session_id"].as_str().unwrap().to_string();
+        mgr.set_target(&id, chat, name, "", &super::ShellOptions::default());
+        id
+    }
+
+    #[tokio::test]
+    async fn a_rows_shells_are_its_own() {
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let web = [row_shell(mgr, &api, "chat-1", "web", true).await, row_shell(mgr, &api, "chat-1", "web", true).await];
+        let db = row_shell(mgr, &api, "chat-1", "db", true).await;
+        row_shell(mgr, &api, "chat-2", "web", true).await;
+        let ids = |name: &str| mgr.for_target("chat-1", name, "").iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids("web"), web);
+        assert_eq!(ids("db"), [db]);
+        assert!(mgr.for_target("chat-1", "web", "api").is_empty(), "another service");
+        let first = &mgr.for_target("chat-1", "web", "")[0];
+        assert_eq!((first["title"].as_str(), first["busy"].as_bool()), (Some("sandbox:chat-1:web"), Some(false)));
+        assert!(first["started"].as_f64().unwrap() > 0.0);
+        assert_eq!(first["debug"], false);
+        mgr.set_debug_target(&web[1], "chat-1", "web");
+        assert_eq!(mgr.for_target("chat-1", "web", "")[1]["debug"], true, "listed with its row, marked");
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_ended_shell_is_not_listed() {
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let ended = row_shell(mgr, &api, "chat-1", "web", false).await;
+        let open = row_shell(mgr, &api, "chat-1", "web", true).await;
+        for _ in 0..100 {
+            if !mgr.get(&ended).unwrap().is_alive() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let listed = mgr.for_target("chat-1", "web", "");
+        assert_eq!(listed.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [open.as_str()]);
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shell_as_another_user_has_no_added_rights() {
+        use serde_json::json;
+        let chosen = options(json!({"user": "root", "workdir": "/srv/my app", "env": {"MODE": "--privileged"}})).unwrap_or_else(|why| panic!("{why}"));
+        let argv = super::container_argv(&words(&["podman"]), "web", "sh", &chosen);
+        assert_eq!(argv, words(&["podman", "exec", "-it", "--user=root", "--workdir=/srv/my app", "--env=MODE=--privileged", "web", "sh"]));
+        // Nothing the person types becomes an option of its own.
+        for bad in [json!({"user": "--privileged"}), json!({"user": "root --privileged"}), json!({"user": "a:b:c"}), json!({"user": "root:"}), json!({"workdir": "--privileged"}), json!({"workdir": "srv"}), json!({"env": {"--privileged": ""}}), json!({"env": {"1A": ""}})] {
+            assert!(options(bad.clone()).is_err(), "{bad}");
+        }
+        // A refusal doesn't repeat the value; the title names the user only.
+        assert!(!options(json!({"env": {"KEY": "s3cret\u{0}"}})).err().unwrap().contains("s3cret"));
+        assert_eq!(super::next_title("sandbox:chat-1:web", "root", &["sandbox:chat-1:web".into()]), "sandbox:chat-1:web (root)");
+    }
+
+    #[test]
+    fn no_options_change_no_argument() {
+        use serde_json::json;
+        for none in [json!(null), json!({}), json!({"another": true}), json!({"user": " ", "workdir": "", "env": {}})] {
+            let none = options(none).unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(super::container_argv(&words(&["podman"]), "web", "bash", &none), words(&["podman", "exec", "-it", "web", "bash"]));
+        }
+        assert_eq!(super::next_title("sandbox:chat-1:web", "", &[]), "sandbox:chat-1:web");
+        // A long name keeps the number, so two shells never share a title.
+        let long = "x".repeat(100);
+        let first = super::next_title(&long, "", &[]);
+        let second = super::next_title(&long, "", std::slice::from_ref(&first));
+        assert!(first.len() == 80 && second.len() == 80 && second.ends_with(" 2"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn one_more_shell_opens_beside_the_first() {
+        use serde_json::json;
+        let sbx = SandboxWork::new();
+        let conv = crate::sandbox::paths::owner_of(&sbx.1);
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        super::connect_walls_off();
+        let first = mgr.sandbox_shell(&api, &conv, "", "").await;
+        assert_eq!(first["ok"], true, "{first}");
+        let another = options(json!({"another": true})).unwrap_or_else(|why| panic!("{why}"));
+        let second = mgr.sandbox_shell_with(&api, &conv, "", "", &another).await;
+        assert_eq!((second["ok"].as_bool(), second["reused"].as_bool()), (Some(true), Some(false)), "{second}");
+        assert_ne!(second["session_id"], first["session_id"]);
+        assert_eq!(second["title"], format!("sandbox:{conv}: 2"));
+        assert_eq!(mgr.for_target(&conv, "", "").len(), 2);
+        // The sandbox's own shell runs behind the walls as the person: no other user there.
+        let root = options(json!({"user": "root"})).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(mgr.sandbox_shell_with(&api, &conv, "", "", &root).await["error"], super::ONLY_IN_A_CONTAINER);
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2206,6 +2628,15 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_opened_before_a_key_was_saved_is_not_reused() {
+        use crate::terminals::manager::vars_stamp;
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect::<Vec<_>>();
+        let before = vars_stamp(&env(&[("HOME", "h"), ("PATH", "a")]));
+        assert_eq!(before, vars_stamp(&env(&[("HOME", "h"), ("PATH", "b")])), "PATH has its own place in the key");
+        assert_ne!(before, vars_stamp(&env(&[("HOME", "h"), ("PATH", "a"), ("API_KEY", "x")])));
+    }
+
+    #[test]
     fn a_terminal_opened_before_a_worktree_is_not_reused() {
         use crate::terminals::manager::{grants_of, grants_stamp};
         let dirs = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -2301,7 +2732,7 @@ mod tests {
         let mgr = super::Manager::default();
         let (argv, label) = if cfg!(windows) { (super::shells::resolve_shell("powershell", true).expect("PowerShell"), "powershell") } else { (words(&["sh"]), "bash") };
         let session = super::Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
-        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-a".into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None });
+        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-a".into(), reuse_key: None, walled: false, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
         assert_eq!(mgr.running_note("chat-a").await, "", "nothing runs");
         let command = if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" };
         assert_eq!(session.run_command(command, true, 60.0).await["ok"], true);
@@ -2339,7 +2770,7 @@ mod tests {
         let mut sessions = Vec::new();
         for chat in ["chat-1", "", ""] {
             let session = super::Session::spawn(&argv, "probe", &cwd, chat, false, false, &[]).unwrap();
-            super::locked(&manager.sessions).push(super::Entry { session: session.clone(), chat: chat.into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None });
+            super::locked(&manager.sessions).push(super::Entry { session: session.clone(), chat: chat.into(), reuse_key: None, walled: false, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
             sessions.push(session);
         }
         manager.set_run_chat(&sessions[2].id, "chat-2");
@@ -2435,6 +2866,26 @@ mod tests {
         for ((asked, held, done, quiet, busy, bg, kids), want) in rows {
             assert_eq!(should_close_idle(asked, held, done, quiet, busy, bg, kids), want, "{asked} {held} {done} {quiet} {busy} {bg:?} {kids}");
         }
+    }
+
+    #[test]
+    fn a_sandbox_shell_with_nothing_in_it_closes_after_20_seconds() {
+        use super::closes_in_sandbox;
+        let empty = |quiet| closes_in_sandbox(false, false, false, quiet, false, Some(false), false);
+        assert!(!empty(19.0) && empty(20.5));
+        assert!(!super::should_close_idle(false, false, false, 20.5, false, Some(false), false), "a normal terminal may hold variables");
+        // Whatever still runs, a card or a workflow keeps it, as everywhere.
+        for (asked, held, busy, background, children) in [
+            (true, false, false, Some(false), false),
+            (false, true, false, Some(false), false),
+            (false, false, true, Some(false), false),
+            (false, false, false, Some(true), false),
+            (false, false, false, None, false),
+            (false, false, false, Some(false), true),
+        ] {
+            assert!(!closes_in_sandbox(asked, held, false, 60.0, busy, background, children), "{asked} {held} {busy} {background:?} {children}");
+        }
+        assert!(closes_in_sandbox(false, false, true, 10.5, false, Some(false), false), "a finished chat's still after 10 s");
     }
 
     #[tokio::test]
@@ -2703,6 +3154,75 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         until_idle(&session).await;
         assert!(session.tail(8000).contains("card-ran"));
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_package_is_refused_in_a_terminal_without_walls_also_with_allow_everything() {
+        super::connect_walls_off();
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let (project, sbx) = (std::env::temp_dir(), SandboxWork::new());
+        // A project folder, and a sandbox folder whose walls are off: its name alone is no wall.
+        for folder in [&project, &sbx.1] {
+            let opened = mgr.spawn(&api, "bash", &folder.to_string_lossy(), "packages", false, "chat-packages", false, false, true, &[]).await;
+            let sid = opened["session_id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
+            assert!(!mgr.is_walled(&sid), "{opened}");
+            let line = "echo started > started.txt; npm ci";
+            let out = mgr.run_agent_command(&api, &sid, line, "ducky_terminal_run", "chat-packages", false, true, 30.0, 60.0, true, 0.0).await;
+            assert_eq!((out["fail"].as_str(), out["error"].as_str()), (Some("packages_outside_sandbox"), Some(super::package_guard::SAID)), "{out}");
+            assert!(!folder.join("started.txt").exists(), "nothing of the line ran");
+        }
+        // A workflow's step (no chat) too; not Ducky's own start of a coding agent.
+        let ask = |source: &'static str, walled: bool| {
+            let project = project.clone();
+            async move { super::guard_refusal(source, "npm ci", "bash", walled, &project, &project, "").await }
+        };
+        assert!(ask("ducky_terminal_run", false).await.is_some());
+        assert!(ask("ducky_terminal_run", true).await.is_none() && ask("coding_agent", false).await.is_none());
+        // `sandbox_run` tries again on a terminal that closed meanwhile: it must hear that.
+        let gone = mgr.run_agent_command(&api, "gone", "npm ci", "sandbox_run", "chat-packages", false, true, 30.0, 60.0, true, 0.0).await;
+        assert_eq!(gone["error"], "session not found", "{gone}");
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn only_an_agents_terminal_without_walls_keeps_its_package_managers_offline() {
+        super::connect_walls_off();
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let online = [(super::package_guard::ONLINE.0.to_string(), super::package_guard::ONLINE.1.to_string())];
+        // An agent's, the person's own, and the one Ducky starts a coding agent in.
+        for (agent, env, want) in [(true, &[][..], "is:true:1"), (false, &[][..], "is::"), (true, &online[..], "is::")] {
+            let opened = mgr.spawn(&api, "bash", &cwd, "offline", false, "chat-offline", false, false, agent, env).await;
+            let sid = opened["session_id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
+            let ask = if opened["shell"] == "powershell" { "\"is:$($env:npm_config_offline):$($env:UV_OFFLINE)\"" } else { "echo \"is:$npm_config_offline:$UV_OFFLINE\"" };
+            let ran = mgr.get(&sid).unwrap().run_command(ask, false, 60.0).await;
+            assert_eq!(ran["output_tail"], want, "agent {agent}: {ran}");
+            // The coding agent's own terminal is never handed to the chat's next command.
+            let again = mgr.spawn(&api, "bash", &cwd, "again", false, "chat-offline", true, false, true, &[]).await;
+            assert!(env.is_empty() || again["session_id"] != sid.as_str(), "{again}");
+        }
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_install_a_script_hid_ends_with_the_rule_said_once() {
+        super::connect_walls_off();
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let opened = mgr.spawn(&api, "bash", &cwd, "hidden", false, "chat-hidden", false, false, true, &[]).await;
+        let sid = opened["session_id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
+        for (line, said) in [("echo 'npm error code ENOTCACHED npm error request failed: only-if-cached'", 1), ("echo 'built in 3 s'", 0)] {
+            let out = mgr.run_agent_command(&api, &sid, line, "ducky_terminal_run", "chat-hidden", false, true, 30.0, 60.0, true, 0.0).await;
+            assert_eq!(out["exit_code"], 0, "{out}");
+            assert_eq!(out.to_string().matches("never run on the person's PC").count(), said, "{out}");
+        }
         mgr.shutdown_all(&api);
         let _ = std::fs::remove_dir_all(dir);
     }

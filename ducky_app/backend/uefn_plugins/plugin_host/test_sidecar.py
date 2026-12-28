@@ -420,9 +420,44 @@ def test_the_persons_messages_go_to_the_running_agent_until_it_refuses_one() -> 
     try:
         assert steer({"conv_id": "steer-c", "messages": messages}) == {"sent": ["s1"]}
         assert got == [("steer-c", "s1", "how long?"), ("steer-c", "s2", "refuse")]
+        # Ducky's word beside a message is for the agent; the chat shows only what the person wrote.
+        note = "[Ducky: answer it in the chat now.]"
+        assert steer({"conv_id": "steer-c", "messages": [{"steer_id": "s4", "text": "eta?", "note": note}]}) == {"sent": ["s4"]}
+        sent = got[-1][2]
+        assert sent == f"eta?\n\n{note}"
+        event = {"type": "user_steered", "steer_id": "s4", "text": sent}
+        assert proc_exec.own_words("steer-c", event) == {**event, "text": "eta?"}
+        assert proc_exec.own_words("steer-c", {"type": "user", "text": sent, "after": "t1"}) == {"type": "user", "text": "eta?", "after": "t1"}
+        for other in ({"type": "text", "text": sent}, {"type": "user_steered", "text": "how long?"}):
+            assert proc_exec.own_words("steer-c", other) is other
+        assert proc_exec.own_words("another chat", event) is event
+        # What Ducky says next goes out once the agent read the message, and shows nowhere.
+        ask = {"steer_id": "s5", "text": "eta?", "note": note, "then": "[Ducky: go on.]"}
+        assert steer({"conv_id": "steer-c", "messages": [ask]}) == {"sent": ["s5"]} and got[-1][1] == "s5"
+        assert proc_exec.own_words("steer-c", event) == {**event, "text": "eta?"}
+        assert got[-1] == ("steer-c", "", "[Ducky: go on.]")
+        proc_exec.own_words("steer-c", {"type": "user", "text": sent})
+        assert got[-2][1] == "s5", "said once, and not again for the saved block"
+        for kind in ("user_steered", "user"):
+            assert proc_exec.own_words("steer-c", {"type": kind, "text": "[Ducky: go on.]"}) is None
     finally:
         proc_exec.set_message_sender("steer-c", None)
     assert steer({"conv_id": "steer-c", "messages": messages}) == {"sent": []}
+
+
+def test_a_message_a_tool_result_took_is_shown_by_the_running_turn() -> None:
+    from frontend.ui_web import steer
+
+    steered = sidecar.handlers(set(), set())["steered"]
+    request = {"conv_id": "steered-c", "messages": [{"type": "user_steered", "steer_id": "s1", "text": "eta?"}]}
+    assert steered(request) == {"shown": False}, "no turn here: the app shows it"
+    got: list[dict] = []
+    steer.bind_run("steered-c", got.append)
+    try:
+        assert steered(request) == {"shown": True}
+    finally:
+        steer.end_run("steered-c")
+    assert got == [{"type": "user_steered", "conv_id": "steered-c", "steer_id": "s1", "text": "eta?"}]
 
 
 def test_the_person_ends_one_quick_helper_of_the_running_agent() -> None:

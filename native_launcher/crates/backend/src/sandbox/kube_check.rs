@@ -12,6 +12,7 @@
 //! - Every name gets the chat's prefix `ducky-<short>-`, references to ConfigMaps, Secrets and
 //!   claims too: a file can't reach another chat's secret or claim.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -65,6 +66,175 @@ pub fn documents(yaml: &str) -> Result<Vec<Value>, String> {
         }
     }
     Ok(docs)
+}
+
+/// Every image `node` makes the cluster fetch: of containers, the ones before them included, and
+/// of image volumes, at any depth (a Deployment's or CronJob's template, a List's items).
+fn add_images(node: &Value, out: &mut BTreeSet<String>) {
+    match node {
+        Value::Array(items) => items.iter().for_each(|item| add_images(item, out)),
+        Value::Object(map) => {
+            for list in ["containers", "initContainers", "ephemeralContainers"] {
+                out.extend(map.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(|container| container["image"].as_str()).map(String::from));
+            }
+            out.extend(map.get("volumes").and_then(Value::as_array).into_iter().flatten().filter_map(|volume| volume["image"]["reference"].as_str()).map(String::from));
+            map.values().for_each(|child| add_images(child, out));
+        }
+        _ => {}
+    }
+}
+
+/// The images in what `kubectl … -o json` printed: one JSON object after the other.
+pub fn images_of_objects(printed: &str) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for object in serde_json::Deserializer::from_str(printed).into_iter::<Value>() {
+        add_images(&object.map_err(|error| format!("kubectl's answer could not be read: {error}"))?, &mut out);
+    }
+    Ok(out)
+}
+
+/// Kinds whose deletion destroys kept data; a namespace takes the claims in it along.
+const KEPT_KINDS: [&str; 3] = ["PersistentVolumeClaim", "PersistentVolume", "Namespace"];
+
+/// What `kubectl … -o json` printed: one JSON object after the other.
+pub fn objects(printed: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for object in serde_json::Deserializer::from_str(printed).into_iter::<Value>() {
+        out.push(object.map_err(|error| format!("kubectl's answer could not be read: {error}"))?);
+    }
+    Ok(out)
+}
+
+/// What in `objects` would make Kubernetes itself delete kept data later, each with its line: a
+/// StatefulSet that takes its claims along, and kept data that goes with the object it belongs to.
+pub fn deletes_later(mut objects: Vec<Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    objects.reverse();
+    while let Some(mut object) = objects.pop() {
+        let kind = object["kind"].as_str().unwrap_or_default().to_string();
+        if let (true, Some(Value::Array(items))) = (kind.ends_with("List"), object.get_mut("items")) {
+            objects.extend(std::mem::take(items).into_iter().rev());
+            continue;
+        }
+        let name = object["metadata"]["name"].as_str().unwrap_or_default();
+        if kind == "StatefulSet" {
+            for when in ["whenDeleted", "whenScaled"] {
+                if object["spec"]["persistentVolumeClaimRetentionPolicy"][when] == "Delete" {
+                    out.push(format!("{kind} {name}: persistentVolumeClaimRetentionPolicy.{when}: Delete"));
+                }
+            }
+        } else if KEPT_KINDS.contains(&kind.as_str()) && object["metadata"]["ownerReferences"].as_array().is_some_and(|owners| !owners.is_empty()) {
+            out.push(format!("{kind} {name}: metadata.ownerReferences"));
+        }
+    }
+    out
+}
+
+/// The objects `kubectl … -o json` printed that a delete may take, and the names of those it has
+/// to leave (`PersistentVolumeClaim shop/data`).
+pub fn without_kept(printed: &str) -> Result<(Vec<Value>, Vec<String>), String> {
+    let (mut goes, mut kept) = (Vec::new(), Vec::new());
+    let mut waiting = objects(printed)?;
+    waiting.reverse();
+    while let Some(mut object) = waiting.pop() {
+        let kind = object["kind"].as_str().unwrap_or_default().to_string();
+        if let (true, Some(Value::Array(items))) = (kind.ends_with("List"), object.get_mut("items")) {
+            waiting.extend(std::mem::take(items).into_iter().rev());
+        } else if KEPT_KINDS.contains(&kind.as_str()) {
+            let name = object["metadata"]["name"].as_str().unwrap_or_default();
+            kept.push(object["metadata"]["namespace"].as_str().map_or_else(|| format!("{kind} {name}"), |space| format!("{kind} {space}/{name}")));
+        } else {
+            goes.push(object);
+        }
+    }
+    Ok((goes, kept))
+}
+
+/// The kept data a chart's manifest names (`PersistentVolumeClaim shop/data`); an object without a
+/// namespace is in the release's own, `space`. `spare` leaves out what the chart tells helm to
+/// keep on an uninstall.
+pub fn kept_in_manifest(text: &str, space: &str, spare: bool) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    let mut waiting = documents(text)?;
+    while let Some(mut object) = waiting.pop() {
+        let kind = object["kind"].as_str().unwrap_or_default().to_string();
+        if let (true, Some(Value::Array(items))) = (kind.ends_with("List"), object.get_mut("items")) {
+            waiting.append(items);
+        } else if KEPT_KINDS.contains(&kind.as_str()) && !(spare && object["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep") {
+            let name = object["metadata"]["name"].as_str().unwrap_or_default();
+            out.insert(if kind == "PersistentVolumeClaim" { format!("{kind} {}/{name}", object["metadata"]["namespace"].as_str().unwrap_or(space)) } else { format!("{kind} {name}") });
+        }
+    }
+    Ok(out)
+}
+
+/// The kept data among a chart's hooks that run on one of `events`: helm deletes a hook's object
+/// before it makes it again.
+pub fn kept_in_hooks(text: &str, space: &str, events: &[&str]) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for doc in documents(text)? {
+        let on = doc["metadata"]["annotations"]["helm.sh/hook"].as_str().unwrap_or_default();
+        if on.split(',').any(|event| events.contains(&event.trim())) {
+            out.extend(kept_in_manifest(&doc.to_string(), space, false)?);
+        }
+    }
+    Ok(out)
+}
+
+/// What `helm install|upgrade -o json` of a dry run says would be there afterwards.
+pub struct NextRelease {
+    pub name: String,
+    pub space: String,
+    /// The kept data it still holds.
+    pub kept: BTreeSet<String>,
+    /// The kept data its upgrade hooks would delete and make again.
+    pub remade: BTreeSet<String>,
+    /// The same of its install hooks: what has such a name already is deleted first.
+    pub made: BTreeSet<String>,
+    /// [`deletes_later`] of the manifest and the hooks.
+    pub later: Vec<String>,
+}
+
+/// `printed` without the two lines helm writes before the JSON when it pulls an `oci://` chart:
+/// `Pulled: <ref>` and `Digest: sha256:<64 hex digits>`. Only both together, once, at the very
+/// start; anything else stays and is refused as unreadable.
+fn after_oci_notice(printed: &str) -> &str {
+    let past = || {
+        let (pulled, rest) = printed.strip_prefix("Pulled: ")?.split_once('\n')?;
+        let (digest, rest) = rest.strip_prefix("Digest: sha256:")?.split_once('\n')?;
+        let known = !pulled.is_empty() && !pulled.contains(char::is_whitespace) && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        known.then_some(rest)
+    };
+    past().unwrap_or(printed)
+}
+
+pub fn next_release(printed: &str) -> Result<NextRelease, String> {
+    let release: Value = serde_json::from_str(after_oci_notice(printed)).map_err(|error| format!("helm's answer could not be read: {error}"))?;
+    let text = |key: &str| release[key].as_str().map(String::from).ok_or_else(|| format!("helm's answer holds no {key}"));
+    let (name, space) = (text("name")?, text("namespace")?);
+    let manifest = text("manifest")?;
+    let (mut remade, mut made, mut later) = (BTreeSet::new(), BTreeSet::new(), deletes_later(documents(&manifest)?));
+    for hook in release["hooks"].as_array().into_iter().flatten() {
+        let hook = hook["manifest"].as_str().unwrap_or_default();
+        remade.extend(kept_in_hooks(hook, &space, &["pre-upgrade", "post-upgrade"])?);
+        made.extend(kept_in_hooks(hook, &space, &["pre-install", "post-install"])?);
+        later.extend(deletes_later(documents(hook)?));
+    }
+    Ok(NextRelease { kept: kept_in_manifest(&manifest, &space, false)?, remade, made, later, name, space })
+}
+
+/// The images in what `helm install|upgrade -o json` printed: the release's manifest and its
+/// hooks, without those that only run for `helm test`.
+pub fn images_of_release(printed: &str) -> Result<BTreeSet<String>, String> {
+    let release: Value = serde_json::from_str(after_oci_notice(printed)).map_err(|error| format!("helm's answer could not be read: {error}"))?;
+    let manifest = release["manifest"].as_str().ok_or("helm's answer holds no manifest")?;
+    let only_tests = |hook: &Value| hook["events"].as_array().is_some_and(|events| !events.is_empty() && events.iter().all(|event| event.as_str().is_some_and(|event| event.starts_with("test"))));
+    let hooks = release["hooks"].as_array().into_iter().flatten().filter(|hook| !only_tests(hook)).filter_map(|hook| hook["manifest"].as_str());
+    let mut out = BTreeSet::new();
+    for text in std::iter::once(manifest).chain(hooks) {
+        documents(text)?.iter().for_each(|doc| add_images(doc, &mut out));
+    }
+    Ok(out)
 }
 
 fn unconfined(value: Option<&Value>) -> bool {
@@ -335,6 +505,60 @@ kind: Deployment\nmetadata:\n  name: api\nspec:\n  selector:\n    matchLabels:\n
     }
 
     #[test]
+    fn every_image_a_cluster_would_fetch_is_found() {
+        let found = |printed: &str| images_of_objects(printed).unwrap().into_iter().collect::<Vec<_>>();
+        let deployment = r#"{"kind": "Deployment", "spec": {"template": {"spec": {"initContainers": [{"image": "busybox"}], "containers": [{"image": "nginx:1.27"}, {"image": "nginx:1.27"}], "volumes": [{"image": {"reference": "ghcr.io/org/model:1"}}, {"emptyDir": {}}]}}}}"#;
+        let cron = r#"{"kind": "CronJob", "spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{"image": "alpine"}]}}}}}}"#;
+        // kubectl prints one object after the other, without a comma or a list around them.
+        assert_eq!(found(&format!("{deployment}\n{cron}\n")), ["alpine", "busybox", "ghcr.io/org/model:1", "nginx:1.27"]);
+        assert_eq!(found(&format!(r#"{{"kind": "List", "items": [{cron}]}}"#)), ["alpine"]);
+        assert!(found(r#"{"kind": "ConfigMap", "data": {"image": "nginx"}}"#).is_empty() && found("").is_empty());
+        assert!(images_of_objects("deployment.apps/web created").is_err(), "unread is never none");
+        assert!(images_of_release("{}").is_err() && images_of_release("NAME: web").is_err());
+    }
+
+    #[test]
+    fn kept_data_is_told_from_what_may_go() {
+        let claim = r#"{"kind": "PersistentVolumeClaim", "metadata": {"name": "data", "namespace": "shop"}}"#;
+        let (goes, kept) = without_kept(&format!(r#"{{"kind": "Deployment", "metadata": {{"name": "web"}}}} {{"kind": "List", "items": [{claim}, {{"kind": "Service"}}]}} {{"kind": "Namespace", "metadata": {{"name": "shop"}}}}"#)).unwrap();
+        assert_eq!(goes.iter().map(|object| object["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["Deployment", "Service"]);
+        assert_eq!(kept, ["PersistentVolumeClaim shop/data", "Namespace shop"]);
+        assert!(without_kept("service/web created").is_err());
+    }
+
+    #[test]
+    fn what_kubernetes_would_delete_later_is_named_with_its_line() {
+        let set = |policy: &str| format!(r#"{{"kind": "StatefulSet", "metadata": {{"name": "db"}}, "spec": {{"replicas": 1{policy}}}}}"#);
+        let policy = |deleted: &str, scaled: &str| set(&format!(r#", "persistentVolumeClaimRetentionPolicy": {{"whenDeleted": "{deleted}", "whenScaled": "{scaled}"}}"#));
+        let claim = |owners: &str| format!(r#"{{"kind": "PersistentVolumeClaim", "metadata": {{"name": "data", "ownerReferences": {owners}}}}}"#);
+        let owner = r#"[{"kind": "ConfigMap", "name": "boss"}]"#;
+        let found = |printed: &str| deletes_later(objects(printed).unwrap());
+        assert_eq!(found(&policy("Delete", "Retain")), ["StatefulSet db: persistentVolumeClaimRetentionPolicy.whenDeleted: Delete"]);
+        assert_eq!(found(&policy("Retain", "Delete")), ["StatefulSet db: persistentVolumeClaimRetentionPolicy.whenScaled: Delete"]);
+        assert_eq!(found(&format!(r#"{{"kind": "List", "items": [{}, {}]}}"#, claim(owner), policy("Delete", "Delete"))).len(), 3);
+        assert_eq!(found(&claim(owner)), ["PersistentVolumeClaim data: metadata.ownerReferences"]);
+        for fine in [set(""), policy("Retain", "Retain"), claim("[]"), claim("null"), format!(r#"{{"kind": "Pod", "metadata": {{"name": "web", "ownerReferences": {owner}}}}}"#), String::new()] {
+            assert!(found(&fine).is_empty(), "{fine}");
+        }
+        assert!(objects("statefulset.apps/db created").is_err(), "unread is never none");
+    }
+
+    #[test]
+    fn a_charts_kept_data_is_found() {
+        let claim = "kind: PersistentVolumeClaim\nmetadata:\n  name: data\n";
+        let text = format!("# Source: web\nkind: Deployment\nmetadata:\n  name: web\n---\n{claim}---\nkind: List\nitems:\n- kind: Namespace\n  metadata:\n    name: shop\n");
+        let found = |text: &str, spare| kept_in_manifest(text, "web", spare).unwrap().into_iter().collect::<Vec<_>>();
+        assert_eq!(found(&text, false), ["Namespace shop", "PersistentVolumeClaim web/data"]);
+        assert_eq!(found(&format!("{claim}  namespace: web\n"), false), ["PersistentVolumeClaim web/data"], "written out or not, it is the same one");
+        let spared = format!("{claim}  annotations:\n    helm.sh/resource-policy: keep\n");
+        assert!(found(&spared, true).is_empty() && found(&spared, false).len() == 1);
+        let hook = format!("{claim}  annotations:\n    helm.sh/hook: pre-install, pre-upgrade\n");
+        assert_eq!(kept_in_hooks(&hook, "web", &["pre-upgrade"]).unwrap().len(), 1);
+        assert!(kept_in_hooks(&hook, "web", &["pre-delete"]).unwrap().is_empty());
+        assert!(next_release("{}").is_err() && next_release("NAME: web").is_err(), "unread is never none");
+    }
+
+    #[test]
     fn an_unknown_kind_is_refused() {
         let root = sandbox("kind");
         for kind in ["Service", "Ingress", "DaemonSet", "List", "pod"] {
@@ -346,5 +570,46 @@ kind: Deployment\nmetadata:\n  name: api\nspec:\n  selector:\n    matchLabels:\n
         let many = "kind: ConfigMap\nmetadata:\n  name: c\n---\n".repeat(21);
         assert!(checked(&many, &root).unwrap_err().starts_with("too many documents"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Helm 4.3.3's real stdout prefix for an `oci://` pull, captured live from
+    /// `helm install x oci://ghcr.io/stefanprodan/charts/podinfo --dry-run=client -o json`.
+    const OCI_NOTICE: &str = "Pulled: ghcr.io/stefanprodan/charts/podinfo:7.1.0\nDigest: sha256:e8484a4d948b3136f3fdc51dedb2de76cd8dfa6d76b72d24d8bb13fa2722317c\n";
+
+    #[test]
+    fn helms_oci_pull_notice_is_read_past_for_install_and_upgrade() {
+        // install and upgrade both pull the chart first, so both carry the notice before the JSON.
+        let release = r#"{"name": "pi6", "namespace": "default", "manifest": "kind: Deployment\nmetadata:\n  name: pi6\n", "hooks": []}"#;
+        let printed = format!("{OCI_NOTICE}{release}");
+        let next = next_release(&printed).expect("the oci notice is read past");
+        assert_eq!((next.name.as_str(), next.space.as_str()), ("pi6", "default"));
+        assert!(images_of_release(&printed).is_ok(), "the image check reads past it too");
+        // A clean release (no oci pull, no notice) is untouched.
+        assert_eq!(next_release(release).unwrap().name, "pi6");
+    }
+
+    #[test]
+    fn only_the_known_oci_notice_lines_are_skipped() {
+        let release = r#"{"name": "web", "namespace": "default", "manifest": ""}"#;
+        // Any other leading text stays unreadable.
+        assert!(next_release(&format!("Saving 1 charts\n{release}")).is_err());
+        // The notice without its newline is not a whole line to skip: refused.
+        assert!(next_release("Pulled: ghcr.io/x").is_err());
+        // A second release after the first is not one JSON value: refused.
+        assert!(next_release(&format!("{OCI_NOTICE}{release}{release}")).is_err());
+        // One line alone, the wrong order, a digest that is none, or the notice twice: refused.
+        let (pulled, digest) = OCI_NOTICE.split_once('\n').unwrap();
+        for start in [format!("{pulled}\n"), digest.to_string(), format!("{digest}{pulled}\n"), format!("{pulled}\nDigest: sha256:abc\n"), format!("{OCI_NOTICE}{OCI_NOTICE}"), format!("{OCI_NOTICE}hello\n"), format!("hello\n{OCI_NOTICE}")] {
+            assert!(next_release(&format!("{start}{release}")).is_err(), "{start}");
+            assert!(images_of_release(&format!("{start}{release}")).is_err(), "{start}");
+        }
+        // Text after the JSON too, also when it is the notice again.
+        assert!(next_release(&format!("{OCI_NOTICE}{release}\nhello")).is_err());
+        assert!(next_release(&format!("{OCI_NOTICE}{release}{OCI_NOTICE}{release}")).is_err());
+        // A cut-off JSON: refused.
+        assert!(next_release(&format!("{OCI_NOTICE}{}", &release[..release.len() - 5])).is_err());
+        // A chart whose own manifest text imitates the two lines does not throw the parser off.
+        let sneaky = r#"{"name": "web", "namespace": "default", "manifest": "Pulled: x\nDigest: sha256:y\nkind: Service\n"}"#;
+        assert_eq!(next_release(&format!("{OCI_NOTICE}{sneaky}")).unwrap().name, "web");
     }
 }

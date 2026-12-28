@@ -15,6 +15,10 @@
 //! (a connect-and-close loop leaves those, S1.14), is stopped on that look. Containers are
 //! not counted (S9.29); off Windows the table is empty, as in main's guard.
 //!
+//! Projects: a project with a budget of its own is watched at every caps level (no OS holds
+//! that sum). Over it on two container looks, its newest container is stopped
+//! ([`Watchdog::decide_projects`]); the containers budget stays the total above them all.
+//!
 //! A floor, not a wall: memory may pass a cap for two ticks before it is stopped. What the
 //! OS already holds is never stopped, nor are Ducky's own processes. A lowered priority
 //! stays until the program restarts on macOS and Linux (an unprivileged Ducky can't raise it
@@ -45,6 +49,8 @@ pub const SOCKET_EVERY: Duration = Duration::from_secs(3);
 const CONTAINER_EVERY: u32 = 3;
 /// Ticks in a row over a memory cap or budget before something is stopped.
 const STRIKES: u32 = 2;
+/// Ticks after its last growth in which a row still counts as growing (30 s).
+const LATELY: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -86,12 +92,45 @@ pub enum Action {
     LowPriority(String),
 }
 
+/// A project with a budget of its own, and its running containers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub name: String,
+    /// 0 MB: no memory limit of its own.
+    pub memory_mb: u64,
+    pub members: Vec<Member>,
+}
+
+/// One running container of a [`Project`]: a row of its own, so it alone can be stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub row: Watched,
+    /// Seconds since it last started.
+    pub up_secs: u64,
+}
+
+/// When a row came, and when it last grew.
+struct Age {
+    /// The tick it was first seen, then its place in that look's list (launch order).
+    order: (u64, usize),
+    grew: u64,
+    /// Its memory then.
+    mb: u64,
+}
+
 /// What the watchdog remembers between ticks: strikes, and what it already acted on.
 #[derive(Default)]
 pub struct Watchdog {
+    tick: u64,
+    ages: HashMap<String, Age>,
     strikes: HashMap<String, u32>,
     stopped: HashSet<String>,
     lowered: HashSet<String>,
+    /// Looks in a row each project was over its budget.
+    project_strikes: HashMap<String, u32>,
+    /// Containers stopped for their project, with how long each had run: one that ran for
+    /// less since is a new run and counts again.
+    project_stopped: HashMap<String, u64>,
 }
 
 impl Watchdog {
@@ -110,6 +149,31 @@ impl Watchdog {
         true
     }
 
+    /// Each measured row's [`Age`]: a tenth more (100 MB at least) is growth.
+    fn note_ages(&mut self, rows: &[Watched], used: &HashMap<&str, &Row>) {
+        self.tick += 1;
+        let tick = self.tick;
+        for (at, w) in rows.iter().enumerate() {
+            let Some(mb) = used.get(w.target.name.as_str()).map(|r| r.memory_mb) else { continue };
+            let age = self.ages.entry(w.target.name.clone()).or_insert(Age { order: (tick, at), grew: tick, mb });
+            if mb > age.mb + (age.mb / 10).max(100) {
+                (age.grew, age.mb) = (tick, mb);
+            }
+            age.mb = age.mb.min(mb);
+        }
+    }
+
+    /// Which of `members` ends when they are `over` MB above their budget: the one that started
+    /// or grew last among those whose end is enough, so the one furthest along goes on. The
+    /// largest only when no single one is enough. Of several that grew lately, the newest.
+    fn to_stop<'a>(&self, members: &[(&'a Watched, &'a Row)], over: u64) -> Option<&'a Watched> {
+        let last = |w: &Watched| {
+            self.ages.get(&w.target.name).map(|age| (if self.tick - age.grew <= LATELY { self.tick } else { age.grew }, age.order))
+        };
+        let enough = members.iter().filter(|(_, r)| r.memory_mb >= over).max_by_key(|(w, _)| last(w));
+        enough.or_else(|| members.iter().max_by_key(|(_, r)| r.memory_mb)).map(|(w, _)| *w)
+    }
+
     /// The socket look: rows over `cap`, each stopped once (a second look, or main's guard
     /// having stopped it already, does nothing).
     pub fn socket_stops(&mut self, rows: &[(String, Vec<i64>)], tcp: &[TcpRow], cap: usize) -> Vec<(String, usize)> {
@@ -125,7 +189,10 @@ impl Watchdog {
         self.lowered.retain(|n| names.contains(n.as_str()));
         self.strikes.retain(|n, _| n.starts_with("budget:") || names.contains(n.as_str()));
 
+        self.ages.retain(|n, _| names.contains(n.as_str()));
+
         let used: HashMap<&str, &Row> = snap.rows.iter().map(|r| (r.name.as_str(), r)).collect();
+        self.note_ages(rows, &used);
         let mut out = Vec::new();
 
         for w in rows {
@@ -170,7 +237,7 @@ impl Watchdog {
                 .collect();
             let memory: u64 = members.iter().map(|(_, r)| r.memory_mb).sum();
             if self.strike(key, budget.memory_mb > 0 && memory > budget.memory_mb) {
-                if let Some((w, _)) = members.iter().max_by_key(|(_, r)| r.memory_mb) {
+                if let Some(w) = self.to_stop(&members, memory - budget.memory_mb) {
                     self.stopped.insert(w.target.name.clone());
                     out.push(Action::Stop { name: w.target.name.clone(), why: Ended::Budget { mb: budget.memory_mb } });
                 }
@@ -192,6 +259,55 @@ impl Watchdog {
         }
         out
     }
+
+    /// The newest container of each project that is over its own memory budget for the second
+    /// container look in a row, with the sentence its row says. Other projects are left alone.
+    // ponytail: memory only. A container's CPU can't be lowered from here, so a project's cores
+    // are held where its caps are set (`resource_control::project_refusal`).
+    pub fn decide_projects(&mut self, snap: &Snapshot, projects: &[Project]) -> Vec<(Watched, String)> {
+        let running: HashMap<&str, u64> = projects.iter().flat_map(|p| &p.members).map(|m| (m.row.target.name.as_str(), m.up_secs)).collect();
+        self.project_stopped.retain(|name, ran| running.get(name.as_str()).is_some_and(|up| *up >= *ran));
+        self.project_strikes.retain(|name, _| projects.iter().any(|p| p.name == *name));
+        if !snap.containers {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for p in projects {
+            let left: Vec<(&Member, u64)> = p
+                .members
+                .iter()
+                .filter(|m| !self.project_stopped.contains_key(&m.row.target.name))
+                .filter_map(|m| snap.parts.get(&m.row.target.name).map(|(_, mb)| (m, *mb)))
+                .collect();
+            let used: u64 = left.iter().map(|(_, mb)| mb).sum();
+            if p.memory_mb == 0 || used <= p.memory_mb {
+                self.project_strikes.remove(&p.name);
+                continue;
+            }
+            let strikes = self.project_strikes.entry(p.name.clone()).or_default();
+            *strikes += 1;
+            if *strikes < STRIKES {
+                continue;
+            }
+            self.project_strikes.remove(&p.name);
+            if let Some((m, _)) = left.iter().min_by_key(|(m, _)| m.up_secs) {
+                self.project_stopped.insert(m.row.target.name.clone(), m.up_secs);
+                out.push((m.row.clone(), project_sentence(&p.name, &m.row.target.name, used, p.memory_mb)));
+            }
+        }
+        out
+    }
+}
+
+/// Why a project's newest container was stopped, for its row and its chat's tools.
+fn project_sentence(project: &str, container: &str, used_mb: u64, budget_mb: u64) -> String {
+    let gb = |mb: u64| (mb as f64 / 1024.0 * 10.0).round() / 10.0;
+    format!(
+        "{project} used {} GB, over its memory budget of {} GB, so its newest container ({container}) was stopped. \
+         Stop something else in {project}, or ask the person to raise its budget in the Sandbox tab. Held by Ducky.",
+        gb(used_mb),
+        gb(budget_mb)
+    )
 }
 
 /// The sockets `pids` hold: their own rows, plus the pid-0 TIME_WAIT rows whose local or
@@ -227,6 +343,26 @@ pub fn socket_notice(name: &str, held: usize) -> String {
     )
 }
 
+/// What the rows of the same budget as `row` use, without it: (name, MB).
+fn others_use(row: &Watched, rows: &[Watched], snap: &Snapshot) -> Vec<(String, u64)> {
+    let budget = |kind: Kind| if kind == Kind::Terminal { Kind::App } else { kind };
+    rows.iter()
+        .filter(|w| budget(w.kind) == budget(row.kind) && w.target.name != row.target.name)
+        .filter_map(|w| snap.rows.iter().find(|r| r.name == w.target.name).map(|r| (shown(w).to_string(), r.memory_mb)))
+        .collect()
+}
+
+/// Each app's and terminal's memory at the last look, by row name.
+static USE: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
+
+/// What the programs outside the VM use: the running rows with their last measured MB. One
+/// started since the last look is not in it yet.
+pub fn apps_use() -> Vec<(String, u64)> {
+    let rows = rows_now();
+    let used = USE.lock().unwrap_or_else(|p| p.into_inner());
+    rows.iter().filter(|w| !w.kind.is_container()).filter_map(|w| used.get(&w.target.name).map(|mb| (shown(w).to_string(), *mb))).collect()
+}
+
 /// S7.13's sentence for a stop Ducky made, as the tools show it.
 pub fn sentence(why: &Ended) -> String {
     format!("{} Held by Ducky.", why.sentence())
@@ -238,6 +374,10 @@ pub trait Host: Send + Sync {
     fn rows(&self) -> Vec<Watched>;
     fn budgets(&self) -> Budgets;
     fn held(&self) -> HeldByOs;
+    /// The projects with a budget of their own and their running containers.
+    fn projects(&self) -> Vec<Project> {
+        Vec::new()
+    }
     /// Caps level below `total` (S6.14): the OS doesn't hold every container's numbers.
     fn watch_containers(&self) -> bool;
     /// The numbers for `targets` (blocks; the loop calls it in `spawn_blocking`), with the
@@ -326,20 +466,34 @@ async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched],
     let budget = Some(host.budgets().containers).filter(|b| b.memory_mb > 0);
     let h = Arc::clone(host);
     let Ok(snap) = tokio::task::spawn_blocking(move || h.snapshot(&targets, with_containers, budget)).await else { return };
+    *USE.lock().unwrap_or_else(|p| p.into_inner()) = snap.rows.iter().map(|r| (r.name.clone(), r.memory_mb)).collect();
     for action in dog.decide(&snap, rows, &host.budgets(), host.held()) {
         let (Action::Stop { name, .. } | Action::LowPriority(name)) = &action;
         let Some(row) = rows.iter().find(|w| &w.target.name == name) else { continue };
         match &action {
             Action::Stop { why, .. } => {
-                let said = sentence(why);
+                let said = format!("{} Held by Ducky.", why.sentence_with(&others_use(row, rows, &snap)));
+                if matches!(why, Ended::Budget { .. }) && !row.kind.is_container() {
+                    super::waiting::stopped(name);
+                }
                 tracing::warn!(row = %name, "watchdog: {said}");
-                remember(name, &said);
+                remember_stop(row, &snap, &said);
                 super::events::store().append(&row.target.sandbox, &row.target.sandbox, memory_stop(row, &said));
                 STOPS.fetch_add(1, Ordering::Relaxed);
                 host.stop(row, &said);
             }
             Action::LowPriority(_) => host.lower(row),
         }
+    }
+    if !snap.containers {
+        return;
+    }
+    for (row, said) in dog.decide_projects(&snap, &host.projects()) {
+        tracing::warn!(row = %row.target.name, "watchdog: {said}");
+        remember_stop(&row, &snap, &said);
+        super::events::store().append(&row.target.sandbox, &row.target.sandbox, memory_stop(&row, &said));
+        STOPS.fetch_add(1, Ordering::Relaxed);
+        host.stop(&row, &said);
     }
 }
 
@@ -402,6 +556,33 @@ fn remember(name: &str, sentence: &str) {
 /// Why Ducky stopped the row `name`, once (a tool's answer carries it).
 pub fn reason(name: &str) -> Option<String> {
     REASONS.lock().unwrap_or_else(|p| p.into_inner()).remove(name)
+}
+
+/// Why Ducky stopped a container, by its name, with when (Unix seconds). Its row is read again
+/// and again, so this is kept, unlike [`REASONS`].
+static CONTAINER_STOPS: LazyLock<Mutex<HashMap<String, (u64, String)>>> = LazyLock::new(Mutex::default);
+
+/// Keeps `said` where the row's reader looks: a container's own row, else [`reason`]. Of a stack,
+/// only the containers `snap` measured: one that had ended before was not stopped by this.
+fn remember_stop(row: &Watched, snap: &Snapshot, said: &str) {
+    let Measure::Containers(names) = &row.target.measure else { return remember(&row.target.name, said) };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut stops = CONTAINER_STOPS.lock().unwrap_or_else(|p| p.into_inner());
+    for name in names.iter().filter(|name| snap.parts.contains_key(*name)) {
+        // ponytail: a removed container's sentence stays until 200 newer ones came.
+        if stops.len() >= 200 {
+            if let Some(oldest) = stops.iter().min_by_key(|(_, (at, _))| *at).map(|(name, _)| name.clone()) {
+                stops.remove(&oldest);
+            }
+        }
+        stops.insert(name.clone(), (now, said.to_string()));
+    }
+}
+
+/// Why Ducky stopped the container `name`, as often as it is asked; None once it `started`
+/// (Unix seconds) after that stop: whatever ended it then was something else.
+pub fn container_reason(name: &str, started: u64) -> Option<String> {
+    CONTAINER_STOPS.lock().unwrap_or_else(|p| p.into_inner()).get(name).filter(|(at, _)| *at >= started).map(|(_, said)| said.clone())
 }
 
 /// This backend and the launcher above it: never stopped or lowered.
@@ -738,16 +919,127 @@ mod tests {
     }
 
     #[test]
-    fn a_full_budget_stops_its_largest_row() {
+    fn a_full_budget_stops_its_newest_row_that_is_enough() {
         let mut dog = Watchdog::default();
         let rows = [app("a", None, None), app("b", None, None), app("c", None, None)];
         let b = budgets(Budget { memory_mb: 2048, cpus: 0 }, NONE);
         let now = snap(&[("a", 800, 0.0), ("b", 1200, 0.0), ("c", 300, 0.0)]);
         assert!(dog.decide(&now, &rows, &b, HeldByOs::default()).is_empty());
-        assert_eq!(dog.decide(&now, &rows, &b, HeldByOs::default()), vec![stop("b", Ended::Budget { mb: 2048 })]);
-        // `b` is on its way out and no longer counts: 1100 MB fits.
+        assert_eq!(dog.decide(&now, &rows, &b, HeldByOs::default()), vec![stop("c", Ended::Budget { mb: 2048 })], "300 MB are enough: the big one goes on");
+        // `c` is on its way out and no longer counts: 2000 MB fits.
         assert!(dog.decide(&now, &rows, &b, HeldByOs::default()).is_empty());
         assert!(dog.decide(&now, &rows, &b, HeldByOs::default()).is_empty());
+    }
+
+    #[test]
+    fn the_old_big_row_is_stopped_only_when_no_newer_one_is_enough() {
+        let (rows, b, h) = ([app("old", None, None), app("new", None, None)], budgets(Budget { memory_mb: 8192, cpus: 0 }, NONE), HeldByOs::default());
+        let run = |old: u64, new: u64| {
+            let mut dog = Watchdog::default();
+            for _ in 0..10 {
+                assert!(dog.decide(&snap(&[("old", 6000, 0.0)]), &rows[..1], &b, h).is_empty());
+            }
+            let over = snap(&[("old", old, 0.0), ("new", new, 0.0)]);
+            assert!(dog.decide(&over, &rows, &b, h).is_empty(), "one look is not enough");
+            let out = dog.decide(&over, &rows, &b, h);
+            assert!((0..4).all(|_| dog.decide(&over, &rows, &b, h).is_empty()), "never two for one overrun");
+            out
+        };
+        assert_eq!(run(6000, 2500), vec![stop("new", Ended::Budget { mb: 8192 })]);
+        // 400 MB less would not help: only the old one is big enough.
+        assert_eq!(run(8900, 400), vec![stop("old", Ended::Budget { mb: 8192 })]);
+    }
+
+    #[test]
+    fn the_row_that_grew_last_is_stopped_before_a_newer_steady_one() {
+        let mut dog = Watchdog::default();
+        let rows = [app("grows", None, None), app("steady", None, None)];
+        let (b, h) = (budgets(Budget { memory_mb: 8192, cpus: 0 }, NONE), HeldByOs::default());
+        for _ in 0..10 {
+            assert!(dog.decide(&snap(&[("grows", 2000, 0.0), ("steady", 3500, 0.0)]), &rows, &b, h).is_empty());
+        }
+        let over = snap(&[("grows", 5500, 0.0), ("steady", 3520, 0.0)]);
+        assert!(dog.decide(&over, &rows, &b, h).is_empty());
+        assert_eq!(dog.decide(&over, &rows, &b, h), vec![stop("grows", Ended::Budget { mb: 8192 })]);
+    }
+
+    #[test]
+    fn a_budget_stop_names_the_others_of_its_budget() {
+        let mut db = app("db", None, None);
+        db.kind = Kind::Container;
+        let mut run = app("s1/run", None, None);
+        run.kind = Kind::Terminal;
+        let rows = [app("s1/Garage", None, None), run, app("s1/Doors", None, None), db];
+        let look = snap(&[("s1/Garage", 2048, 0.0), ("s1/run", 1024, 0.0), ("s1/Doors", 3000, 0.0), ("db", 900, 0.0)]);
+        assert_eq!(others_use(&rows[2], &rows, &look), [("Garage".to_string(), 2048), ("run".to_string(), 1024)]);
+    }
+
+    /// `(name, up_secs)` containers of `name`, with `memory_mb` for all of them.
+    fn project(name: &str, memory_mb: u64, members: &[(&str, u64)]) -> Project {
+        let members = members
+            .iter()
+            .map(|(c, up_secs)| {
+                let mut row = app(c, None, None);
+                row.kind = Kind::Container;
+                row.target.measure = Measure::Containers(vec![(*c).into()]);
+                Member { row, up_secs: *up_secs }
+            })
+            .collect();
+        Project { name: name.into(), memory_mb, members }
+    }
+
+    fn parts(used: &[(&str, u64)]) -> Snapshot {
+        Snapshot { containers: true, parts: used.iter().map(|(n, mb)| ((*n).to_string(), (0.0, *mb))).collect(), ..Snapshot::default() }
+    }
+
+    #[test]
+    fn a_project_over_its_budget_loses_its_newest_container() {
+        let mut dog = Watchdog::default();
+        let shop = |up: u64| [project("shop", 2048, &[("shop-db", 900 + up), ("shop-web", 800 + up), ("shop-jobs", 20 + up)])];
+        let over = parts(&[("shop-db", 1200), ("shop-web", 800), ("shop-jobs", 458)]);
+        assert!(dog.decide_projects(&over, &shop(0)).is_empty(), "one look over is not enough");
+        // A look without containers says nothing: the strike stays.
+        assert!(dog.decide_projects(&Snapshot::default(), &shop(5)).is_empty());
+        let out = dog.decide_projects(&over, &shop(15));
+        assert_eq!(out.iter().map(|(row, _)| row.target.name.as_str()).collect::<Vec<_>>(), ["shop-jobs"], "the newest, not the largest");
+        assert!(out[0].1.starts_with("shop used 2.4 GB, over its memory budget of 2 GB, so its newest container (shop-jobs) was stopped."), "{}", out[0].1);
+        assert!(out[0].1.ends_with("Held by Ducky."));
+        // Still ending: it no longer counts, and what is left fits.
+        for up in [30, 45, 60] {
+            assert!(dog.decide_projects(&over, &shop(up)).is_empty());
+        }
+        // Started again (it ran for less than when it was stopped): it counts again.
+        let again = [project("shop", 2048, &[("shop-db", 990), ("shop-web", 890), ("shop-jobs", 3)])];
+        assert!(dog.decide_projects(&over, &again).is_empty());
+        assert_eq!(dog.decide_projects(&over, &again).len(), 1);
+    }
+
+    #[test]
+    fn a_stopped_containers_row_keeps_the_reason_until_it_starts_again() {
+        let mut row = app("wd-why-shop", None, None);
+        row.kind = Kind::Container;
+        row.target.measure = Measure::Containers(vec!["wd-why-web".into(), "wd-why-done".into()]);
+        remember_stop(&row, &parts(&[("wd-why-web", 900)]), "It was over. Held by Ducky.");
+        for _ in 0..3 {
+            assert_eq!(container_reason("wd-why-web", 1000).as_deref(), Some("It was over. Held by Ducky."), "a row is read again and again");
+        }
+        assert_eq!(container_reason("wd-why-web", u64::MAX), None, "started again since: its next end is its own");
+        assert_eq!(container_reason("wd-why-done", 1000), None, "it had ended before the stop");
+    }
+
+    #[test]
+    fn another_project_is_left_alone() {
+        let mut dog = Watchdog::default();
+        let projects = [project("shop", 1024, &[("shop-web", 50)]), project("api", 4096, &[("api-web", 5)]), project("free", 0, &[("free-web", 1)])];
+        let look = parts(&[("shop-web", 1500), ("api-web", 3000), ("free-web", 9000)]);
+        let stopped: Vec<String> = (0..4).flat_map(|_| dog.decide_projects(&look, &projects)).map(|(row, _)| row.target.name).collect();
+        assert_eq!(stopped, ["shop-web"], "only the project over its own budget");
+        // Over once, then under: the count starts over.
+        let mut dog = Watchdog::default();
+        let (over, under) = (parts(&[("shop-web", 1500)]), parts(&[("shop-web", 500)]));
+        for look in [&over, &under, &over, &under] {
+            assert!(dog.decide_projects(look, &projects).is_empty());
+        }
     }
 
     #[test]

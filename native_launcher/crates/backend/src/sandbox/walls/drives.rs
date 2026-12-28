@@ -6,6 +6,9 @@
 //! the sandbox, so the next run asks for the same one. Out of letters, the sandbox idle the
 //! longest gives its letter up; none idle, the call waits for a busy sandbox of this process
 //! (none busy: no wait), then answers [`NO_LETTER`] with what holds the letters.
+//! One start needs several letters (its sandbox, the tools, sometimes the build folder): they
+//! are taken all or none ([`for_run`]). Taken one by one, a start that got the PC's last letter
+//! waited the whole time for the only busy sandbox: itself.
 //! Every OS call goes through [`Dos`], so the tests run on any OS.
 //!
 //! Other Ducky processes (a test copy, `sandbox-check`) pick letters at the same moment, and
@@ -29,6 +32,11 @@ pub const NO_LETTER: &str = "No drive letter is free";
 /// The letter a sandbox had last time, in its own folder.
 const SAVED: &str = ".drive-letter";
 const WAIT: Duration = Duration::from_secs(60);
+/// Idle sandboxes never hold the last letters of the PC: this many stay free always, alone or
+/// not, so another Ducky gets one even though this one is quiet (a second Ducky that never got a
+/// letter records none, so it can't be counted: the reserve can't depend on seeing it). S1.18b.
+/// Three: what one start needs at most (its sandbox, the tools, the build folder).
+const RESERVE_FOR_OTHERS: usize = 3;
 
 /// One recorded mapping.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +110,9 @@ struct State {
     /// `release_stale` ran this run.
     stale_checked: bool,
 }
+
+/// A folder that asks for a letter, the letter it had last time, and whether it is shared.
+type Wanted<'a> = (&'a Path, Option<char>, bool);
 
 pub(crate) struct Drives {
     state: Mutex<State>,
@@ -208,8 +219,11 @@ impl Drives {
 
     /// [`NO_LETTER`] with what holds the letters: this Ducky's running sandboxes, other live
     /// Ducky processes, and drives and mappings Ducky did not make.
-    fn refusal(&self, state: &State, busy: usize) -> String {
+    fn refusal(&self, state: &State, busy: usize, needed: usize) -> String {
         let used = state.dos.used();
+        let free = self.letters.iter().filter(|letter| !used.contains(letter)).count();
+        // Some are free, only too few: said, or the sentence is wrong for whoever looks.
+        let few = if free > 0 { format!(" for this start (it needs {needed}, {free} free)") } else { String::new() };
         let others: Vec<char> = self.others_letters().into_iter().filter(|letter| self.letters.contains(letter)).collect();
         let ours = |letter: &char| state.slots.iter().any(|slot| slot.letter == *letter);
         let foreign = self.letters.iter().filter(|letter| used.contains(letter) && !ours(letter) && !others.contains(letter)).count();
@@ -221,7 +235,7 @@ impl Drives {
             "Free a drive letter (`subst X: /D` removes a mapping), then try again."
         };
         format!(
-            "{NO_LETTER}: {busy} sandboxes are running walled programs right now, {} letters are held by other running Ducky processes and {foreign} by drives and mappings Ducky did not make. {advice}",
+            "{NO_LETTER}{few}: {busy} sandboxes are running walled programs right now, {} letters are held by other running Ducky processes and {foreign} by drives and mappings Ducky did not make. {advice}",
             others.len()
         )
     }
@@ -231,6 +245,12 @@ impl Drives {
     }
 
     pub(crate) fn lease(self: &Arc<Self>, path: &Path, saved: Option<char>, shared: bool) -> Result<Lease, String> {
+        Ok(self.lease_all(&[(path, saved, shared)])?.remove(0))
+    }
+
+    /// A letter for each of `wanted`, or none of them: a start that waits holds no letter, so
+    /// starts never wait for themselves or for each other.
+    pub(crate) fn lease_all(self: &Arc<Self>, wanted: &[Wanted]) -> Result<Vec<Lease>, String> {
         let deadline = Instant::now() + self.wait;
         let mut state = self.lock();
         if !state.stale_checked {
@@ -238,9 +258,11 @@ impl Drives {
         }
         let mut rechecked = false;
         loop {
-            if let Some(letter) = self.take(&mut state, path, saved, shared)? {
+            if let Some(letters) = self.take_all(&mut state, wanted)? {
+                self.yield_idle(&mut state);
                 self.save(&state);
-                return Ok(Lease { letter: Some(letter), path: path.to_path_buf(), drives: Some(Arc::clone(self)) });
+                let lease = |(letter, (path, ..)): (char, &Wanted)| Lease { letter: Some(letter), path: path.to_path_buf(), drives: Some(Arc::clone(self)) };
+                return Ok(letters.into_iter().zip(wanted).map(lease).collect());
             }
             // No letter: a Ducky process may have died since this one's first lease.
             if !rechecked {
@@ -252,10 +274,35 @@ impl Drives {
             let busy = state.slots.iter().filter(|slot| !slot.shared && slot.users > 0).count();
             let left = deadline.saturating_duration_since(Instant::now());
             if busy == 0 || left.is_zero() {
-                return Err(self.refusal(&state, busy));
+                return Err(self.refusal(&state, busy, wanted.len()));
             }
             state = self.freed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
+    }
+
+    /// A letter for each of `wanted` now. One missing (or failing): what this call took goes
+    /// back, and the letters it mapped are unmapped.
+    fn take_all(&self, state: &mut State, wanted: &[Wanted]) -> Result<Option<Vec<char>>, String> {
+        let mut letters = Vec::new();
+        let mut mapped = Vec::new();
+        for (path, saved, shared) in wanted {
+            let had = state.slots.iter().any(|slot| same(&slot.path, path));
+            let took = self.take(state, path, *saved, *shared);
+            if let Ok(Some(letter)) = took {
+                letters.push(letter);
+                mapped.push(!had);
+                continue;
+            }
+            for (letter, new) in letters.into_iter().zip(mapped) {
+                let Some(at) = state.slots.iter().position(|slot| slot.letter == letter) else { continue };
+                state.slots[at].users -= 1;
+                if new {
+                    self.unmap_slot(state, at);
+                }
+            }
+            return took.map(|_| None);
+        }
+        Ok(Some(letters))
     }
 
     /// A letter for `path` now, or `None` when every letter is busy.
@@ -333,8 +380,34 @@ impl Drives {
                 }
             }
         }
+        self.yield_idle(&mut state);
         drop(state);
         self.freed.notify_all();
+    }
+
+    /// Idle sandboxes give letters back, the one idle the longest first, until
+    /// [`RESERVE_FOR_OTHERS`] of the pool are free. A running sandbox (a user) and a shared
+    /// tools/build folder always keep theirs. The reserve holds whether or not another Ducky is
+    /// seen; with a tiny pool it shrinks so one sandbox can still keep a letter (the tests).
+    fn yield_idle(&self, state: &mut State) {
+        let reserve = RESERVE_FOR_OTHERS.min(self.letters.len().saturating_sub(1));
+        loop {
+            let used = state.dos.used();
+            if self.letters.iter().filter(|letter| !used.contains(letter)).count() >= reserve {
+                break;
+            }
+            let Some(at) = state
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.users == 0 && !slot.shared)
+                .min_by_key(|(_, slot)| slot.idle_since)
+                .map(|(at, _)| at)
+            else {
+                break; // nothing idle to give back: every letter is busy or shared
+            };
+            self.unmap_slot(state, at);
+        }
     }
 
     /// `path`'s sandbox is going away: its letter is unmapped now when idle, else when its
@@ -495,12 +568,23 @@ impl Dos for Subst {
     }
 
     fn target(&self, letter: char) -> Option<PathBuf> {
-        // Lines read `X:\: => C:\folder`.
-        let listing = subst(&[]).ok()?;
-        listing.lines().find_map(|line| {
-            let (drive, target) = line.split_once("=>")?;
-            drive.trim().chars().next().filter(|first| first.eq_ignore_ascii_case(&letter)).map(|_| PathBuf::from(target.trim()))
-        })
+        // Asked of Windows, not of `subst`: a lease looks at every letter, and a program started
+        // for each took seconds on a PC with few letters free.
+        #[cfg(windows)]
+        {
+            let name: Vec<u16> = format!("{letter}:").encode_utf16().chain([0]).collect();
+            let mut found = vec![0u16; 32 * 1024];
+            // SAFETY: `name` is NUL-terminated; the buffer is ours, passed with its length.
+            let len = unsafe { windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW(name.as_ptr(), found.as_mut_ptr(), found.len() as u32) } as usize;
+            // The current mapping comes first, each ended by a NUL; a real drive is `\Device\…`.
+            let current = found[..len].split(|unit| *unit == 0).next()?;
+            String::from_utf16_lossy(current).strip_prefix(r"\??\").map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = letter;
+            None
+        }
     }
 
     fn map(&mut self, letter: char, path: &Path) -> Result<(), String> {
@@ -512,13 +596,19 @@ impl Dos for Subst {
     }
 }
 
+/// The letters a sandbox may get, in this order. B and A come last: free on a PC without a
+/// floppy drive, and better than refusing a start when D to Z are taken.
+fn pool() -> Vec<char> {
+    ('D'..='Z').chain(['B', 'A']).collect()
+}
+
 static DRIVES: LazyLock<Arc<Drives>> = LazyLock::new(|| {
     // Windows only: macOS and Linux never map a letter, so there is nothing to record.
     #[cfg(windows)]
     let record = Some(Record { ledger: Box::new(Registry(LEDGER_KEY)), pid: std::process::id(), alive: pid_alive });
     #[cfg(not(windows))]
     let record = None;
-    Drives::recorded(Box::new(Subst), ('D'..='Z').collect(), WAIT, record)
+    Drives::recorded(Box::new(Subst), pool(), WAIT, record)
 });
 
 /// Unmap what Ducky processes that are gone left (see [`Drives`]); the first `lease` / `tools`
@@ -531,12 +621,34 @@ pub fn release_stale() {
     }
 }
 
+/// The sandbox's letter from its last run.
+fn saved_letter(sandbox: &Path) -> Option<char> {
+    std::fs::read_to_string(sandbox.join(SAVED)).ok().and_then(|text| text.trim().chars().next()).map(|c| c.to_ascii_uppercase())
+}
+
+/// `sandbox` on its own drive letter, the same as last time when it is free, with every other
+/// letter a start in it needs mapped too (all or none). The lease is the sandbox's own; the
+/// tools and build letters are shared ones, which stay mapped once they are.
+pub fn for_run(sandbox: &Path) -> Result<Lease, String> {
+    if !cfg!(windows) {
+        return Ok(Lease::plain(sandbox));
+    }
+    let (tools, target) = (crate::sandbox::paths::tools_root(), crate::sandbox::paths::cargo_target_root());
+    made(&tools, "tools")?;
+    let mut wanted: Vec<Wanted> = vec![(sandbox, saved_letter(sandbox), false), (&tools, None, true)];
+    if crate::sandbox::paths::build_folder(sandbox) == target {
+        made(&target, "build")?;
+        wanted.push((&target, None, true));
+    }
+    Ok(DRIVES.lease_all(&wanted)?.remove(0))
+}
+
 /// `sandbox` on its own drive letter: the same letter as last time when it is free.
 pub fn lease(sandbox: &Path) -> Result<Lease, String> {
     if !cfg!(windows) {
         return Ok(Lease::plain(sandbox));
     }
-    let saved = std::fs::read_to_string(sandbox.join(SAVED)).ok().and_then(|text| text.trim().chars().next()).map(|c| c.to_ascii_uppercase());
+    let saved = saved_letter(sandbox);
     let lease = DRIVES.lease(sandbox, saved, false)?;
     if lease.letter != saved {
         if let Some(letter) = lease.letter {
@@ -708,6 +820,17 @@ mod tests {
     }
 
     #[test]
+    fn with_d_to_z_taken_a_start_still_gets_b_and_a() {
+        let pc = Arc::new(Mutex::new(Pc { own: ('C'..='Z').collect(), ..Pc::default() }));
+        let drives = Drives::new(Box::new(Fake(Arc::clone(&pc))), pool(), Duration::from_millis(10));
+        let (a, tools) = (sbx("a"), own_root().join("tools"));
+        let held = drives.lease_all(&[(&a, None, false), (&tools, None, true)]).unwrap();
+        assert_eq!(held.iter().map(Lease::letter).collect::<Vec<_>>(), [Some('B'), Some('A')]);
+        assert_eq!(pool()[0], 'D', "the usual letters first");
+        assert!(!pool().contains(&'C'));
+    }
+
+    #[test]
     fn a_letter_the_pc_uses_is_never_taken() {
         let (drives, _) = setup("XY", "X", 10);
         assert_eq!(drives.lease(&sbx("a"), Some('X'), false).unwrap().letter(), Some('Y'));
@@ -741,6 +864,34 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_gets_only_some_of_its_letters_answers_at_once_and_keeps_none() {
+        // One letter free, the start needs two. The wait is 30 s and is not taken: the only
+        // busy sandbox would be this start itself.
+        let (drives, pc) = setup("XY", "X", 30_000);
+        let (a, tools) = (sbx("a"), own_root().join("tools"));
+        let started = Instant::now();
+        let said = drives.lease_all(&[(&a, None, false), (&tools, None, true)]).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "answered at once");
+        assert!(said.starts_with(NO_LETTER) && said.contains("it needs 2, 1 free") && said.contains("0 sandboxes are running"), "{said}");
+        assert!(pc.lock().unwrap().maps.is_empty() && drives.lock().slots.is_empty(), "the last letter is free again");
+        // The second letter comes free: both are leased.
+        pc.lock().unwrap().own.clear();
+        let held = drives.lease_all(&[(&a, None, false), (&tools, None, true)]).unwrap();
+        assert_eq!(held.iter().map(Lease::letter).collect::<Vec<_>>(), [Some('X'), Some('Y')]);
+    }
+
+    #[test]
+    fn a_failed_start_leaves_a_running_one_its_letter() {
+        let (drives, pc) = setup("XY", "Y", 10);
+        let (a, tools) = (sbx("a"), own_root().join("tools"));
+        let running = drives.lease(&a, None, false).unwrap();
+        assert!(drives.lease_all(&[(&a, None, false), (&tools, None, true)]).is_err());
+        assert_eq!(pc.lock().unwrap().maps.get(&'X'), Some(&a), "the program in it still runs on X");
+        assert_eq!(drives.lock().slots[0].users, 1);
+        drop(running);
+    }
+
+    #[test]
     fn a_letter_freed_during_the_wait_is_taken() {
         let (drives, _) = setup("X", "", 5_000);
         let held = drives.lease(&sbx("a"), None, false).unwrap();
@@ -753,7 +904,8 @@ mod tests {
 
     #[test]
     fn a_cleared_sandbox_gives_its_idle_letter_back_at_once() {
-        let (drives, pc, ledger) = recorded_setup("ST", |_| false, &[], &[]);
+        // Five letters: with S and T taken three stay free, so the reserve takes none back.
+        let (drives, pc, ledger) = recorded_setup("STUVW", |_| false, &[], &[]);
         drop(drives.lease(&sbx("a"), None, false).unwrap());
         let tools = drives.lease(&own_root().join("tools"), None, true).unwrap();
         assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")), "idle: it stays mapped");
@@ -801,8 +953,8 @@ mod tests {
 
     #[test]
     fn a_letter_another_process_took_in_between_is_skipped() {
-        // A and B both see H free; A maps H, B's `subst H:` fails, B leases I.
-        let (drives, pc) = setup("HIJ", "", 10);
+        // A and B both see H free; A maps H, B's `subst H:` fails, B leases I (J, K and L stay free).
+        let (drives, pc) = setup("HIJKL", "", 10);
         pc.lock().unwrap().race.insert('H', sbx("theirs"));
         assert_eq!(drives.lease(&sbx("b"), None, false).unwrap().letter(), Some('I'));
         let maps = pc.lock().unwrap().maps.clone();
@@ -958,6 +1110,47 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_sandbox_yields_its_letter_to_another_live_ducky_but_a_busy_one_keeps_it() {
+        // Another Ducky runs on this PC (it records a letter of its own, off our pool), so this
+        // one leaves letters free for it: an idle sandbox hands its letter back, a running one
+        // keeps it. One Ducky holding every letter for idle sandboxes was the S1.18b bug.
+        let other = row('Z', sbx("other"), LIVE);
+        let (drives, pc, _ledger) = recorded_setup("ST", |pid| pid == LIVE, &[], std::slice::from_ref(&other));
+        let busy = drives.lease(&sbx("a"), None, false).unwrap(); // S: stays running
+        let idle = drives.lease(&sbx("b"), None, false).unwrap(); // T
+        drop(idle); // T goes idle: with another Ducky present, its letter is handed back
+        let maps = pc.lock().unwrap().maps.clone();
+        assert_eq!(maps.get(&busy.letter().unwrap()), Some(&sbx("a")), "a running sandbox keeps its letter");
+        assert!(!maps.values().any(|path| path == &sbx("b")), "the idle sandbox's letter was handed back");
+        drop(busy);
+    }
+
+    #[test]
+    fn a_ducky_that_starts_later_finds_letters_beside_a_quiet_one() {
+        let letters = "EFGHIJKLMNOPQRSTUVWXYZ";
+        let (first, pc, ledger) = recorded_setup(letters, |_| true, &[], &[]);
+        let running = first.lease(&sbx("running"), None, false).unwrap();
+        for n in 0..30 {
+            drop(first.lease(&sbx(&format!("idle-{n}")), None, false).unwrap());
+        }
+        assert_eq!(pc.lock().unwrap().maps.len(), letters.len() - RESERVE_FOR_OTHERS);
+        // The first one does nothing from here on.
+        let record = Record { ledger: Box::new(ledger.clone()), pid: LIVE, alive: |_| true };
+        let second = Drives::recorded(Box::new(Fake(Arc::clone(&pc))), letters.chars().collect(), Duration::from_millis(10), Some(record));
+        let held: Vec<Lease> = (0..RESERVE_FOR_OTHERS).map(|n| second.lease(&test_sbx(1, &n.to_string()), None, false).unwrap()).collect();
+        assert_eq!(held.len(), RESERVE_FOR_OTHERS);
+        assert_eq!(pc.lock().unwrap().maps.get(&running.letter().unwrap()), Some(&sbx("running")), "a running program keeps its letter");
+    }
+
+    #[test]
+    fn an_idle_letter_stays_mapped_when_this_ducky_is_alone() {
+        // No other live Ducky: idle letters stay mapped so the next run reuses the build cache.
+        let (drives, pc, _ledger) = recorded_setup("ST", |_| false, &[], &[]);
+        drop(drives.lease(&sbx("a"), None, false).unwrap());
+        assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")), "idle mapping stays when alone");
+    }
+
+    #[test]
     fn a_letter_a_live_ducky_took_over_is_not_unmapped_with_the_gone_ones_row() {
         // The gone process mapped T to the shared tools folder; a live one uses that same T now.
         let tools = own_root().join("tools");
@@ -989,8 +1182,8 @@ mod tests {
 
     #[test]
     fn a_normal_exit_unmaps_every_letter_and_clears_the_record() {
-        let (drives, pc, ledger) = recorded_setup("ST", |_| false, &[], &[]);
-        // Released and idle: it stays mapped for the sandbox's next run.
+        let (drives, pc, ledger) = recorded_setup("STUVW", |_| false, &[], &[]);
+        // Released and idle, with three letters free: it stays mapped for the sandbox's next run.
         drop(drives.lease(&sbx("a"), None, false).unwrap());
         assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")));
         // Still held when the backend stops.
@@ -1041,6 +1234,19 @@ mod tests {
         // No record at all: still leases.
         let (drives, _) = setup("S", "", 10);
         assert_eq!(drives.lease(&sbx("a"), None, false).unwrap().letter(), Some('S'));
+    }
+
+    /// Read only: every mapping `subst` lists is the one `target` answers, and C: is none.
+    #[cfg(windows)]
+    #[test]
+    fn a_letters_target_is_the_one_subst_lists() {
+        for line in subst(&[]).unwrap().lines() {
+            let (drive, folder) = line.split_once("=>").unwrap();
+            let target = Subst.target(drive.trim().chars().next().unwrap());
+            // One that went away meanwhile (another Ducky's) is no fault.
+            assert!(target.is_none() || target == Some(PathBuf::from(folder.trim())), "{line}: {target:?}");
+        }
+        assert_eq!(Subst.target('C'), None, "a real drive is no mapping");
     }
 
     /// The real per-user record, on a key of this test's own.

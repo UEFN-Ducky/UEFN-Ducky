@@ -334,6 +334,32 @@ def test_oct10_a_teammates_or_leaders_answer_is_delivered_once(reports, asker, a
     assert asker not in b._report_timers
 
 
+@pytest.mark.parametrize('asker, answerer', [('coord', 'outsider'), ('outsider', 'writerA'), ('outsider', 'outsider2')])
+def test_an_answer_from_outside_the_team_is_delivered_once(reports, asker, answerer):
+    # Dec 24 2026: a lead asked a chat outside its team; the answer, "No reply is required",
+    # came back three times as "Reports you have not acted on", a whole turn each time.
+    from types import SimpleNamespace
+    f, b = reports, reports.mod
+    _writers_team(f)
+    for cid in ('outsider', 'outsider2'):
+        f.chats.convs[cid] = SimpleNamespace(ducky_name=cid, title=cid, coding_agent='codex', messages=[],
+                                             parent_conv_id='', is_group=False)
+    rid = b.send(sender_conv_id=asker, receiver_conv_id=answerer, body='Which port is free?',
+                 expect_reply=True)['response_id']
+    _wait_sent(f.modes, 1)
+    _settle(b)
+    out = b.send(sender_conv_id=answerer, receiver_conv_id=asker, body='Port 8080', expect_reply=False,
+                 response_id=rid)
+    assert out['closed_thread'] is True
+    b.on_agent_stopped(answerer, 'done')
+    _wait_sent(f.modes, 2)
+    _settle(b)
+    assert [cid for cid, text in f.modes.sent if 'Port 8080' in text] == [asker]
+    b.on_agent_stopped(asker, 'done')
+    assert not b.unanswered_reports(asker)
+    assert asker not in b._report_timers
+
+
 def test_oct10_a_members_answer_to_its_leader_still_waits_for_action(reports):
     f, b = reports, reports.mod
     _writers_team(f)
@@ -347,6 +373,13 @@ def test_oct10_a_members_answer_to_its_leader_still_waits_for_action(reports):
     _wait_sent(f.modes, 2)
     _settle(b)
     assert [r['from'] for r in b.unanswered_reports('coord')] == ['writerA']
+    # The leader ended its turn without acting: the report comes back.
+    b.on_agent_stopped('coord', 'done')
+    f.timers[-1].fire()
+    _wait_sent(f.modes, 3)
+    _settle(b)
+    cid, text = f.modes.sent[-1]
+    assert cid == 'coord' and text.startswith('Reports you have not acted on') and 'a1 done' in text
 
 
 def test_deliveries_and_report_retries_read_no_whole_chat(reports):

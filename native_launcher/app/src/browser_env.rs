@@ -40,9 +40,10 @@ const PRIVATE_FOLDER: &str = "_private";
 const CDP_ENV: &str = "UEFN_DUCKY_BROWSER_CDP";
 /// WebRTC may use the public address only: a page can't read the PC's local network IPs. And a
 /// website that calls a program on this PC or its network has to ask, as in Chrome: WebView2
-/// leaves that check off by itself. `browser_guard.rs` answers no.
+/// leaves that check off by itself. `browser_guard.rs` answers no. Two names: the first lets
+/// WebView2 check at all, the second is Chromium's check, named so no PC goes without it.
 /// The cache is held to 250 MB: left alone it grows to a share of the disk.
-pub(super) const FLAGS: &str = "--force-webrtc-ip-handling-policy=default_public_interface_only --enable-features=msWebViewAllowLocalNetworkAccessChecks --disk-cache-size=262144000";
+pub(super) const FLAGS: &str = "--force-webrtc-ip-handling-policy=default_public_interface_only --enable-features=msWebViewAllowLocalNetworkAccessChecks,LocalNetworkAccessChecks --disk-cache-size=262144000";
 
 thread_local! {
     /// The account and folder the browser was last started on: it keeps that folder until it
@@ -338,6 +339,16 @@ mod tests {
         // Remote debugging never reaches an account's folder, locked or not.
         assert_eq!(choose(root, "a_1", true, false), root.join(REMOTE_FOLDER));
         assert_eq!(choose(root, "a_1", true, true), root.join(REMOTE_FOLDER));
+    }
+
+    #[test]
+    fn websites_that_call_this_pc_are_checked() {
+        // One list: of two the browser reads only the last.
+        let lists: Vec<&str> = FLAGS.split(' ').filter_map(|f| f.strip_prefix("--enable-features=")).collect();
+        assert_eq!(lists.len(), 1);
+        for name in ["msWebViewAllowLocalNetworkAccessChecks", "LocalNetworkAccessChecks"] {
+            assert!(lists[0].split(',').any(|on| on == name), "{name}");
+        }
     }
 
     #[test]

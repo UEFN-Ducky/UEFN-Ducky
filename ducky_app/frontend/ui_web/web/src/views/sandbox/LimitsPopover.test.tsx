@@ -132,6 +132,96 @@ describe("LimitsPopover", () => {
     expect(setBudget.mock.calls[0][0]).toMatchObject({ sandbox_memory_budget_gb: 4 });
   });
 
+  it("adds a project's budget and sends the full map", async () => {
+    const setBudget = okBudget();
+    const projects = { budgets: { api: { memory_gb: 1, cores: 1 }, old: { memory_gb: 1, cores: 0 } }, used_mb: { shop: 1126 } };
+    wrap(<LimitsPopover info={info({ projects })} setBudget={setBudget} onClose={() => {}} />);
+    const add = screen.getByRole("button", { name: "Add project" }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "api" } });
+    expect(add.disabled).toBe(true); // it has a budget already
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: " shop " } });
+    fireEvent.click(add);
+    expect(screen.getByTestId("project-shop").textContent).toContain("shop 1.1 of 2 GB");
+    expect(screen.getByLabelText("shop memory use").getAttribute("aria-valuenow")).toBe("55");
+    fireEvent.click(screen.getByLabelText("Remove old's budget"));
+    fireEvent.click(screen.getByText("Save"));
+    await flush();
+    expect(setBudget.mock.calls[0][0]).toMatchObject({ sandbox_idle_stop_minutes: 10 });
+    expect(setBudget.mock.calls[0][0].sandbox_project_budgets).toEqual({ api: { memory_gb: 1, cores: 1 }, shop: { memory_gb: 2, cores: 0 } });
+  });
+
+  it("a typed stack name saves the running stack's own name, unless two chats have one", async () => {
+    const setBudget = okBudget();
+    const used_mb = { "ducky-1a2b3c4d-shop": 512, "ducky-1a2b3c4d-api": 100, "ducky-5e6f7a8b-api": 100 };
+    wrap(<LimitsPopover info={info({ projects: { budgets: {}, used_mb } })} setBudget={setBudget} onClose={() => {}} />);
+    for (const typed of ["shop", "api"]) {
+      fireEvent.change(screen.getByLabelText("Project"), { target: { value: typed } });
+      fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+    }
+    fireEvent.click(screen.getByText("Save"));
+    await flush();
+    expect(Object.keys(setBudget.mock.calls[0][0].sandbox_project_budgets as object)).toEqual(["ducky-1a2b3c4d-shop", "api"]);
+  });
+
+  it("takes the focus, keeps Tab inside, and Escape closes it and gives the focus back", () => {
+    const onClose = vi.fn();
+    const page = (open: boolean) => (
+      <ConfirmModalProvider>
+        <button type="button">Limits…</button>
+        {open ? <LimitsPopover info={info()} setBudget={okBudget()} onClose={onClose} /> : null}
+      </ConfirmModalProvider>
+    );
+    const { rerender } = render(page(false));
+    const opener = screen.getByRole("button", { name: "Limits…" });
+    opener.focus();
+    rerender(page(true));
+    const dialog = screen.getByRole("dialog", { name: "Sandbox limits" });
+    expect(document.activeElement).toBe(dialog);
+    const stops = [...dialog.querySelectorAll<HTMLElement>("input:not([disabled]), select:not([disabled]), button:not([disabled])")];
+    const [first, last] = [stops[0], stops[stops.length - 1]];
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(last);
+    fireEvent.keyDown(last, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    rerender(page(false));
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("names a project plainly and shows a small use in MB", () => {
+    const own = "ducky-1a2b3c4d-shop";
+    const projects = { budgets: { [own]: { memory_gb: 2, cores: 0 } }, used_mb: { [own]: 17 } };
+    wrap(<LimitsPopover info={info({ projects })} setBudget={okBudget()} onClose={() => {}} />);
+    const line = screen.getByTestId(`project-${own}`);
+    expect(line.textContent).toContain("shop 17 MB of 2 GB");
+    expect(line.textContent).not.toContain(own);
+  });
+
+  it("marks a project over the containers budget before saving", () => {
+    const projects = { budgets: { shop: { memory_gb: 2, cores: 0 } }, used_mb: {} };
+    wrap(<LimitsPopover info={info({ projects })} setBudget={okBudget()} onClose={() => {}} />);
+    const memory = screen.getByLabelText("shop memory GB");
+    expect(memory.getAttribute("aria-invalid")).toBe("false");
+    fireEvent.change(memory, { target: { value: "7" } });
+    expect(memory.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByTestId("project-shop").textContent).toContain("More than the 6 GB containers budget: shop gets 6 GB.");
+    // Raising the total clears it.
+    fireEvent.change(screen.getByLabelText("Containers memory GB"), { target: { value: "8" } });
+    expect(memory.getAttribute("aria-invalid")).toBe("false");
+  });
+
+  it("without the saved project budgets the part is hidden and nothing is sent for them", async () => {
+    const setBudget = okBudget();
+    wrap(<LimitsPopover info={info()} setBudget={setBudget} onClose={() => {}} />);
+    expect(screen.queryByTestId("group-projects")).toBeNull();
+    fireEvent.click(screen.getByText("Save"));
+    await flush();
+    expect(setBudget.mock.calls[0][0]).not.toHaveProperty("sandbox_project_budgets");
+  });
+
   it("applies a cap from a row's Limits button", async () => {
     const setLimits = vi
       .fn<SetLimits>()

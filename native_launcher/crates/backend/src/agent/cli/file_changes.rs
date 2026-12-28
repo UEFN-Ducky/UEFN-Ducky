@@ -43,6 +43,11 @@ const BINARY_SUFFIXES: &[&str] = &[
 ];
 pub const FOLDER_MAX_FILES: usize = 20_000;
 pub const FOLDER_MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+/// A file written this close to a look is read again at the next one: a second write of the same
+/// size within one tick of the clock leaves its time and size as they were.
+const FOLDER_JUST_WRITTEN: Duration = Duration::from_secs(5);
+/// No file's time and size.
+const READ_AGAIN: (u128, u64) = (0, u64::MAX);
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 static PATCH_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$").expect("patch"));
@@ -510,6 +515,10 @@ fn suffix(path: &str) -> String {
     }
 }
 
+fn now_ns() -> u128 {
+    UNIX_EPOCH.elapsed().map_or(0, |since| since.as_nanos())
+}
+
 /// Text files of a folder outside git, as they were when the turn started.
 struct Folder {
     root: PathBuf,
@@ -521,16 +530,24 @@ impl Folder {
     fn new(root: PathBuf) -> Folder {
         let mut folder = Folder { root, stats: HashMap::new(), texts: HashMap::new() };
         let mut budget = FOLDER_MAX_TEXT_BYTES;
+        let looked = now_ns();
         for (rel, stat) in folder.walk() {
             folder.stats.insert(rel.clone(), stat);
             if stat.1 <= MAX_BYTES && stat.1 <= budget {
                 if let Some(snapshot) = read(&folder.root.join(&rel)) {
-                    folder.texts.insert(rel, snapshot);
+                    folder.keep(rel, stat, snapshot, looked);
                     budget -= stat.1;
                 }
             }
         }
         folder
+    }
+
+    fn keep(&mut self, rel: String, stat: (u128, u64), text: Snapshot, looked: u128) {
+        if looked.abs_diff(stat.0) < FOLDER_JUST_WRITTEN.as_nanos() {
+            self.stats.insert(rel.clone(), READ_AGAIN);
+        }
+        self.texts.insert(rel, text);
     }
 
     #[allow(clippy::disallowed_methods)] // blocking by design: see the module doc
@@ -565,6 +582,7 @@ impl Folder {
     }
 
     fn changes(&mut self) -> Edits {
+        let looked = now_ns();
         let now: HashMap<String, (u128, u64)> = self.walk().into_iter().collect();
         let names: BTreeSet<String> = now.keys().chain(self.stats.keys()).cloned().collect();
         let mut edits = Vec::new();
@@ -588,7 +606,7 @@ impl Folder {
                 Some(stat) => {
                     self.stats.insert(rel.clone(), stat);
                     if let Some(after) = &after {
-                        self.texts.insert(rel.clone(), after.clone());
+                        self.keep(rel.clone(), stat, after.clone(), looked);
                     }
                 }
             }
@@ -1183,6 +1201,34 @@ mod tests {
         run_git(&root, &["add", "."]);
         run_git(&root, &["commit", "-q", "-m", "initial"]);
         real_path(&root)
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_second_write_of_the_same_size_and_time_is_still_an_edit() {
+        let root = std::env::temp_dir().join(format!("ducky-file-changes-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.txt");
+        let put = |text: &str, at: std::time::SystemTime| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+        };
+        let tick = std::time::SystemTime::now();
+        put("one\n", tick);
+        let mut folder = Folder::new(root.clone());
+        for (before, after) in [("one\n", "two\n"), ("two\n", "six\n")] {
+            put(after, tick);
+            let edits = folder.changes();
+            assert_eq!(edits.len(), 1, "{after}");
+            assert_eq!((edits[0].1.text.as_str(), edits[0].2.text.as_str()), (before, after));
+            assert!(folder.changes().is_empty(), "told once");
+        }
+        // A file at rest is known by its time and size: nothing is read again.
+        put("old\n", tick - FOLDER_JUST_WRITTEN * 2);
+        assert_eq!(folder.changes().len(), 1);
+        assert_ne!(folder.stats["a.txt"], READ_AGAIN);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

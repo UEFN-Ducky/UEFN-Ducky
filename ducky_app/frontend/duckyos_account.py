@@ -1192,7 +1192,7 @@ REMOTE_DENY = frozenset(
         "open_focus_window_group",
         "open_focus_window_at_point",
         "adopt_tab_into_this_focus_window",
-        "raise_focus_window",
+        "raise_focus_window", "prepare_focus_window",
         "browser_pane_open", "browser_pane_logins", "browser_sites_list", "browser_site_ask", "browser_site_remove",
         "browser_pane_set_bounds",
         "browser_pane_navigate",

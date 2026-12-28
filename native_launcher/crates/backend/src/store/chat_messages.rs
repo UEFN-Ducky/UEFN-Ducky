@@ -377,6 +377,67 @@ impl Chats {
             .await
     }
 
+    /// The run's last assistant message, or None: the one row is opened, never the chat.
+    pub async fn run_reply(&self, who: Who, conv_id: String, run_id: String) -> Result<Option<Value>> {
+        self.store
+            .readers
+            .read(move |conn| {
+                let _snapshot = conn.unchecked_transaction()?;
+                if msg_rev(conn, &conv_id, &who.id)?.is_none() {
+                    return Ok(None);
+                }
+                let row: Option<(i64, String, i64)> = conn
+                    .query_row(
+                        "SELECT id, body, fmt FROM messages WHERE conv_id=?1 AND role='assistant' AND run_id=?2 ORDER BY seq DESC LIMIT 1",
+                        params![conv_id, run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((id, body, fmt)) = row else { return Ok(None) };
+                messages::message(&body, fmt, &who, &mut PartReader::of_message(conn, &who, id))
+            })
+            .await
+    }
+
+    /// How many messages the person wrote in the chat; no row is opened. 0 when the chat isn't
+    /// this account's.
+    pub async fn person_count(&self, who: Who, conv_id: String) -> Result<usize> {
+        self.store
+            .readers
+            .read(move |conn| {
+                let _snapshot = conn.unchecked_transaction()?;
+                if msg_rev(conn, &conv_id, &who.id)?.is_none() {
+                    return Ok(0);
+                }
+                let count: i64 = conn.query_row("SELECT count(*) FROM messages WHERE conv_id=?1 AND role='user'", [&conv_id], |r| r.get(0))?;
+                Ok(usize::try_from(count).unwrap_or(0))
+            })
+            .await
+    }
+
+    /// Whether `wanted` holds for a message of the person: newest first, one row open at a time,
+    /// and none after the first that fits.
+    pub async fn person_wrote(&self, who: Who, conv_id: String, wanted: impl Fn(&Value) -> bool + Send + 'static) -> Result<bool> {
+        self.store
+            .readers
+            .read(move |conn| {
+                let _snapshot = conn.unchecked_transaction()?;
+                if msg_rev(conn, &conv_id, &who.id)?.is_none() {
+                    return Ok(false);
+                }
+                let mut stmt = conn.prepare("SELECT id, body, fmt FROM messages WHERE conv_id=?1 AND role='user' ORDER BY seq DESC")?;
+                let mut rows = stmt.query([&conv_id])?;
+                while let Some(r) = rows.next()? {
+                    let (id, body, fmt): (i64, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                    if messages::message(&body, fmt, &who, &mut PartReader::of_message(conn, &who, id))?.is_some_and(|message| wanted(&message)) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+    }
+
     /// (the newest non-empty assistant `content`, stripped; how many assistant rows),
     /// opening only the rows from the end back to that reply, and only when the chat changed
     /// since the last ask (Dec 24 2026: the team keeper asks for every member each minute and
@@ -469,6 +530,27 @@ impl Chats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_runs_reply_is_its_last_row_and_another_accounts_is_none() {
+        let dir = std::env::temp_dir().join(format!("ducky-run-reply-{}", crate::api::uuid4()));
+        let repos = crate::store::http::Repos::new(dir.clone());
+        let (who, chats) = (repos.who().await.unwrap(), repos.chats().await.unwrap());
+        let said = |role: &str, run: &str, mode: &str| json!({"role": role, "content": mode, "run_id": run, "requested_mode": mode, "ts": 1.0});
+        let rows = vec![said("assistant", "r1", "ask"), said("user", "r2", "x"), said("assistant", "r1", "plan"), said("assistant", "r3", "agent")];
+        let doc = json!({"id": "c", "title": "c", "folder_id": "", "created": 1.0, "updated": 1.0});
+        let save = Save { project_id: "p".into(), doc: doc.as_object().cloned().unwrap(), messages: Some(rows), dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+        chats.conv_save(who.clone(), save).await.unwrap();
+        let mode = |run: &str, who: Who| {
+            let (chats, run) = (&chats, run.to_string());
+            async move { chats.run_reply(who, "c".into(), run).await.unwrap().map(|m| m["requested_mode"].clone()) }
+        };
+        assert_eq!(mode("r1", who.clone()).await, Some(json!("plan")), "the last of its rows");
+        assert_eq!(mode("r2", who.clone()).await, None, "only the person wrote in it");
+        assert_eq!(mode("r9", who.clone()).await, None);
+        assert_eq!(mode("r1", Who { id: "someone-else".into(), entropy: b"x".to_vec() }).await, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn the_newest_reply_is_opened_again_only_after_its_chat_changed() {

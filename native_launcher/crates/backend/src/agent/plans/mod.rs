@@ -269,19 +269,29 @@ pub async fn plan_delete_node(api: Arc<Api>, args: Fields) -> Result<Value, Stri
     answer(deleted.await.map(|plan| pushed(&api, plan)))
 }
 
+/// The pending steps that wait for an unfinished `after`, their own or one of a title above.
+fn waiting_steps(nodes: &[Value], finished: &[String], held: bool) -> usize {
+    nodes
+        .iter()
+        .map(|n| {
+            let pending = s(&n["status"]) == "pending";
+            let held = held || pending && n["after"].as_array().into_iter().flatten().any(|a| !finished.contains(&s(a)));
+            if tree::is_leaf(n) { usize::from(held && pending) } else { waiting_steps(tree::children(n), finished, held) }
+        })
+        .sum()
+}
+
 /// `plan_counts`: the team bar's step counts of one plan view.
 fn plan_counts(plan: &Value) -> Value {
     let counts = progress(plan);
-    let flat = tree::flatten(tree::nodes_of(plan));
-    let finished: Vec<String> = flat.iter().filter(|n| tree::is_done(&s(&n["status"]))).map(|n| tree::id(n)).collect();
-    let blocked = flat
-        .iter()
-        .filter(|n| s(&n["status"]) == "pending" && n["after"].as_array().into_iter().flatten().any(|a| !finished.contains(&s(a))))
-        .count();
+    let nodes = tree::nodes_of(plan);
+    let finished: Vec<String> = tree::flatten(nodes).into_iter().filter(|n| tree::is_done(&s(&n["status"]))).map(tree::id).collect();
+    let blocked = waiting_steps(nodes, &finished, false);
     let updated = if store_truthy(&plan["updated_at"]) { crate::store::pyjson::pystr(&plan["updated_at"]) } else { String::new() };
     json!({
         "done": counts["completed"],
         "total": counts["total"],
+        "cancelled": counts["cancelled"],
         "in_progress": counts["in_progress"],
         "blocked": blocked,
         "updated_at": updated,
@@ -354,4 +364,22 @@ pub async fn instantiate_plan_template(api: Arc<Api>, args: Fields) -> Result<Va
 pub async fn save_plan_as_template(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let root = root(&api, &args, "project_root").await?;
     answer(store::save_plan_as_template(&api, &text(&args, "chat_id"), &root).await.map(|doc| json!({"ok": true, "template": Value::Object(doc)})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_team_bar_counts_steps_not_titles() {
+        let plan = json!({"nodes": [
+            {"id": "t1", "status": "in_progress", "children": [{"id": "a", "status": "in_progress"}, {"id": "b", "status": "cancelled"}]},
+            {"id": "t2", "status": "pending", "after": ["t1"], "children": [{"id": "c", "status": "pending"}, {"id": "d", "status": "pending"}]},
+            {"id": "e", "status": "pending", "after": ["b"]},
+        ]});
+        let counts = plan_counts(&plan);
+        let got: Vec<i64> = ["done", "total", "cancelled", "in_progress", "blocked"].iter().map(|k| counts[*k].as_i64().unwrap()).collect();
+        // The two steps under the waiting title are blocked, the title itself is not one more.
+        assert_eq!(got, [0, 4, 1, 1, 2]);
+    }
 }

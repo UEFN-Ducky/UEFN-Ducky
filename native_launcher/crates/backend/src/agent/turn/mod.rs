@@ -574,6 +574,8 @@ mod tests {
         let done = events.last().cloned().unwrap_or_default();
         assert_eq!(done["kind"], "done");
         assert!(done["assistant_message"]["content"].as_str().unwrap_or_default().starts_with("I stopped here: I kept repeating `ducky_get_status`"));
+        // Drawn once: the reply is not a block of the message as well.
+        assert!(done["assistant_message"]["blocks"].as_array().is_some_and(|all| !all.is_empty() && all.iter().all(|b| b["text"] != done["assistant_message"]["content"])));
     }
 
     #[tokio::test]

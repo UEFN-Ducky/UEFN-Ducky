@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getApi } from "./usePanelApi";
 import { useVerseEditorOptional } from "../verse-editor/VerseEditorProvider";
+import { requestChatMatch } from "../navigation/chatMatch";
 import type {
   FolderItem,
+  WorkspaceChatMatch,
   WorkspaceSearchResult,
   WorkspaceSearchScope,
 } from "../types/panel";
@@ -175,10 +177,11 @@ export function useSidebarTextSearch({
   );
 
   const openChatMatch = useCallback(
-    (chat: { id: string; name: string }) => {
+    (chat: { id: string; name: string }, match?: WorkspaceChatMatch) => {
       onChatSelect(chat);
+      if (match) requestChatMatch(chat.id, match, debouncedQuery);
     },
-    [onChatSelect],
+    [onChatSelect, debouncedQuery],
   );
 
   const canReplace = Boolean(query.trim()) && !replacing && effectiveScope === "files";

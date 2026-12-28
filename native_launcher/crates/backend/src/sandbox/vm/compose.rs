@@ -112,7 +112,10 @@ pub fn binary_in(root: &Path, spec: &Manifest) -> PathBuf {
 /// The binary for `spec`, downloaded (hash-checked) on first use.
 pub async fn ensure_compose(spec: &'static Manifest) -> Result<PathBuf, String> {
     let _guard = LOCK.lock().await;
-    ensure_compose_in(&compose_root(), spec, |part| async move { fetch::download(spec.url, &part, MAX_BYTES, spec.sha256, 1800.0).await.map(|_| ()) }).await
+    let binary = ensure_compose_in(&compose_root(), spec, |part| async move { fetch::download(spec.url, &part, MAX_BYTES, spec.sha256, 1800.0).await.map(|_| ()) }).await?;
+    let folder = binary.parent().map(Path::to_path_buf).unwrap_or_default();
+    let _ = tokio::task::spawn_blocking(move || crate::sandbox::label::tools_in(&folder)).await;
+    Ok(binary)
 }
 
 /// `sandbox_stack_up`'s download, before the stack's runner is picked (`stacks::pick` only

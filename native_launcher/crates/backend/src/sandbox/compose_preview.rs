@@ -1,8 +1,9 @@
 //! Preview of a Compose project before any service changes (S7.22).
 //!
-//! The caller resolves the project once with `docker-compose config --format json`
-//! (vm::compose::config: files in the given order, the selected profiles, only the
-//! chosen env names) and passes the resolved model with the facts it gathered. The
+//! The caller asks [`before_compose`] first (it follows `include` and `extends`, so nothing
+//! outside the sandbox and no address is ever handed to Compose), resolves the project once
+//! with [`compose_args`] (all files in the given order, the env files, the selected profiles)
+//! and passes the resolved model with the facts it gathered. The
 //! preview checks every service through the S7.4 safe list (stack_check), reads the
 //! source files only to name the file and field of a problem, and plans creates,
 //! unchanged services, replacements and stops. Nothing runs, pulls or starts here.
@@ -14,16 +15,16 @@
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::paths::norm;
+use super::paths::{norm, resolved};
 use super::services::{self, Revision};
-use super::stack_check::check_compose;
+use super::stack_check::{check_with, files::secret_name, scale, service_keys::drop_dns, Ctx};
 
 /// How long a preview may be applied.
 pub const PREVIEW_SECONDS: u64 = 600;
@@ -69,6 +70,14 @@ pub struct Facts {
     pub free_disk_mb: u64,
     pub free_memory_mb: u64,
     pub free_cpus: f64,
+    /// Env files the person chose beside the project's own `.env`; a later one wins.
+    pub env_files: Vec<PathBuf>,
+    /// The names (never the values) of the secrets saved in Ducky for this project.
+    pub secrets: BTreeSet<String>,
+    /// The engine names of the volumes this chat owns: a file may use them as `external`.
+    pub own_volumes: Vec<String>,
+    /// The project has network rules: its own gate answers names, so a file's `dns` goes.
+    pub network_rules: bool,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -115,8 +124,25 @@ pub struct Preview {
     pub outage: Vec<String>,
     /// `create <name>` or `retain <name>`.
     pub volumes: Vec<String>,
-    /// `127.0.0.1:<port> -> <service>:<target>`.
+    /// `127.0.0.1:<port> -> <service>:<target>`, `/udp` after it for a udp port. Only ports
+    /// this PC reaches; [`Preview::notes`] names the others.
     pub ports: Vec<String>,
+    /// What Ducky runs differently from the file, or leaves out, one sentence each.
+    pub notes: Vec<String>,
+    /// `<service>.<field> from <file>`, for a project of more than one file.
+    pub origins: Vec<String>,
+    /// The active profiles: the chosen ones, else those the `.env` names.
+    pub profiles: Vec<String>,
+}
+
+impl Preview {
+    /// Files Compose is never asked about: their problems, nothing planned, nothing to apply.
+    pub fn refused(owner: &str, project: &str, problems: Vec<Problem>, now: u64) -> Preview {
+        Preview {
+            id: None, owner: owner.to_string(), project: project.to_string(), expires_at: now, ok: false, problems, pending: Vec::new(), services: Vec::new(),
+            outage: Vec::new(), volumes: Vec::new(), ports: Vec::new(), notes: Vec::new(), origins: Vec::new(), profiles: Vec::new(),
+        }
+    }
 }
 
 /// The one shape the UI and the tools both receive.
@@ -149,22 +175,19 @@ fn full(root: &Path, file: &Path) -> PathBuf {
     norm(&if file.is_absolute() { file.to_path_buf() } else { root.join(file) })
 }
 
-/// Files (with a `.env` beside the first one), profiles and env, hashed; values never leave the hash.
-fn fingerprint(req: &Request) -> Result<String, String> {
-    let mut hash = Sha256::new();
-    let mut files: Vec<PathBuf> = req.files.iter().map(|f| full(req.root, f)).collect();
-    if let Some(dir) = files.first().and_then(|f| f.parent()).map(Path::to_path_buf) {
-        files.push(dir.join(".env"));
+/// Every file that has a say (included and extended ones, each `.env`), profiles and env,
+/// hashed; values never leave the hash.
+fn fingerprint(req: &Request, facts: &Facts) -> Result<String, String> {
+    let mut problems = Vec::new();
+    let scan = scan(req, &facts.env_files, &mut problems);
+    if !problems.is_empty() {
+        return Err("the compose files changed: preview again".into());
     }
-    for (i, file) in files.iter().enumerate() {
-        let body = match std::fs::read(file) {
-            Ok(body) => body,
-            Err(_) if i == req.files.len() => Vec::new(),
-            Err(_) => return Err(format!("cannot read {}", file.display())),
-        };
+    let mut hash = Sha256::new();
+    for (file, body) in &scan.read {
         hash.update(file.to_string_lossy().as_bytes());
         hash.update([0]);
-        hash.update(&body);
+        hash.update(body);
         hash.update([0]);
     }
     hash.update(req.profiles.join("\0").as_bytes());
@@ -176,10 +199,334 @@ fn fingerprint(req: &Request) -> Result<String, String> {
     Ok(hex(hash.finalize()))
 }
 
+/// Variables a file may use, with their values. The values are never shown.
+type Env = BTreeMap<String, String>;
+
 struct Source {
     name: String,
     text: String,
     doc: Value,
+    known: Env,
+    /// Only these services of it count, since others extend them; `None`: the whole file.
+    extended: Option<BTreeSet<String>>,
+    /// Service -> the file and service it extends.
+    extends: BTreeMap<String, (String, String)>,
+    /// Where `!override` or `!reset` replaces what earlier files say.
+    replaces: BTreeSet<String>,
+}
+
+/// A project's files as Compose reads them.
+#[derive(Default)]
+struct Scan {
+    /// In merge order: an included file before the one that includes it.
+    sources: Vec<Source>,
+    /// Each file read, with its bytes; a `.env` that isn't there is empty.
+    read: Vec<(PathBuf, Vec<u8>)>,
+    /// What the project's own files may use.
+    known: Env,
+}
+
+/// Files one project may be made of.
+const MAX_FILES: usize = 64;
+
+/// Who names a file: the place a problem with it points at.
+struct Asked<'a> {
+    file: &'a str,
+    service: Option<&'a str>,
+    field: String,
+}
+
+struct Walk<'a> {
+    root: PathBuf,
+    scan: Scan,
+    seen: BTreeSet<String>,
+    whole: BTreeSet<String>,
+    extended: BTreeMap<String, BTreeSet<String>>,
+    problems: &'a mut Vec<Problem>,
+}
+
+impl Walk<'_> {
+    fn fail(&mut self, kind: &'static str, asked: Option<&Asked>, name: &str, message: String) {
+        let (service, file, field) = match asked {
+            Some(a) => (a.service, a.file, Some(a.field.as_str())),
+            None => (None, name, None),
+        };
+        self.problems.push(problem(kind, service, Some(file.to_string()), field, message));
+    }
+
+    /// A path written out, of a file on this PC. Compose would fetch an address, and a
+    /// variable could hold one.
+    fn local(&mut self, text: &str, asked: &Asked) -> bool {
+        let address = text.contains("://") || (text.contains('@') && text.contains(':')) || ["oci:", "git@", "github.com/"].iter().any(|p| text.starts_with(p));
+        if address {
+            self.fail("blocked", Some(asked), "", "a file from an address is not allowed: put it in the project".into());
+        } else if text.is_empty() || text.contains('$') {
+            self.fail("unsupported", Some(asked), "", "write this path out, without a variable".into());
+        } else {
+            return true;
+        }
+        false
+    }
+
+    /// The variables of one env file; a missing one is a problem only when it `must` be there.
+    fn env_file(&mut self, path: &Path, must: bool, asked: Option<&Asked>) -> Env {
+        let real = norm(path);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !real.starts_with(&self.root) {
+            self.fail("blocked", asked, &name, "env file outside the sandbox".into());
+            return Env::new();
+        }
+        let body = std::fs::read(&real);
+        if must && body.is_err() {
+            self.fail("invalid", asked, &name, "cannot read the env file".into());
+        }
+        let body = body.unwrap_or_default();
+        let env = env_pairs(&String::from_utf8_lossy(&body));
+        self.scan.read.push((real, body));
+        env
+    }
+
+    /// Reads `real` and every file it includes or extends. `dir` is where its relative paths
+    /// start, `service` the one service another file extends. Its name in the sandbox.
+    fn visit(&mut self, real: &Path, dir: &Path, known: &Env, service: Option<&str>, asked: Option<&Asked>) -> Option<String> {
+        let Some(name) = name_in(&self.root, real) else {
+            let shown = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            self.fail("blocked", asked, &shown, "compose file outside the sandbox".into());
+            return None;
+        };
+        match service {
+            Some(service) => {
+                self.extended.entry(name.clone()).or_default().insert(service.to_string());
+            }
+            None => {
+                self.whole.insert(name.clone());
+            }
+        }
+        if !self.seen.insert(name.clone()) {
+            return Some(name);
+        }
+        if self.seen.len() > MAX_FILES {
+            self.fail("unsupported", asked, &name, format!("a project of more than {MAX_FILES} files is not allowed"));
+            return None;
+        }
+        let Ok(text) = std::fs::read_to_string(real) else {
+            self.fail("invalid", asked, &name, "cannot read the compose file".into());
+            return None;
+        };
+        self.scan.read.push((real.to_path_buf(), text.clone().into_bytes()));
+        let mut replaces = BTreeSet::new();
+        let doc = match serde_norway::from_str::<serde_norway::Value>(&text) {
+            Ok(mut yaml) => {
+                let _ = yaml.apply_merge(); // a bad `<<` stays as it is; Compose says it
+                plain(yaml, "", &mut replaces)
+            }
+            Err(error) => {
+                let error = error.to_string();
+                let mut bad = problem("invalid", None, Some(name), None, format!("not valid YAML: {error}"));
+                bad.line = error_line(&error);
+                self.problems.push(bad);
+                return None;
+            }
+        };
+        for (i, entry) in doc.get("include").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            self.include(entry, dir, known, &Asked { file: &name, service: None, field: format!("include.{i}") });
+        }
+        let mut extends = BTreeMap::new();
+        // Every service, also of a file only one service is taken from: Compose loads it whole.
+        for (service, def) in doc.get("services").and_then(Value::as_object).into_iter().flatten() {
+            let Some(from) = def.get("extends").filter(|e| !e.is_null()) else { continue };
+            let target = from.as_str().or_else(|| from.get("service")?.as_str()).unwrap_or_default();
+            let asked = Asked { file: &name, service: Some(service.as_str()), field: "extends".into() };
+            let file = match from.get("file").and_then(Value::as_str) {
+                None => Some(name.clone()),
+                Some(path) if self.local(path, &asked) => {
+                    let path = norm(&dir.join(path));
+                    let home = path.parent().unwrap_or(dir).to_path_buf();
+                    self.visit(&path, &home, known, Some(target), Some(&asked))
+                }
+                Some(_) => None,
+            };
+            if let Some(file) = file {
+                extends.insert(service.clone(), (file, target.to_string()));
+            }
+        }
+        self.scan.sources.push(Source { name: name.clone(), text, doc, known: known.clone(), extended: None, extends, replaces });
+        Some(name)
+    }
+
+    /// One entry of `include`: its files count from their own folder and have their own
+    /// `.env`, whose values the project's own win over.
+    fn include(&mut self, entry: &Value, dir: &Path, known: &Env, asked: &Asked) {
+        let texts = |value: Option<&Value>| -> Vec<String> {
+            match value {
+                Some(Value::String(one)) => vec![one.clone()],
+                Some(Value::Array(all)) => all.iter().filter_map(Value::as_str).map(String::from).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let paths = texts(entry.get("path").or(Some(entry)));
+        let (envs, home) = (texts(entry.get("env_file")), texts(entry.get("project_directory")));
+        if paths.is_empty() {
+            return self.fail("invalid", Some(asked), "", "include names no file".into());
+        }
+        if !paths.iter().chain(&envs).chain(&home).all(|text| self.local(text, asked)) {
+            return;
+        }
+        let files: Vec<PathBuf> = paths.iter().map(|path| norm(&dir.join(path))).collect();
+        let home = match home.first() {
+            Some(home) => norm(&dir.join(home)),
+            None => files[0].parent().unwrap_or(dir).to_path_buf(),
+        };
+        if !home.starts_with(&self.root) {
+            return self.fail("blocked", Some(asked), "", "compose file outside the sandbox".into());
+        }
+        let mut own = Env::new();
+        if envs.is_empty() {
+            own = self.env_file(&home.join(".env"), false, Some(asked));
+        }
+        for file in &envs {
+            own.extend(self.env_file(&dir.join(file), true, Some(asked)));
+        }
+        own.extend(known.clone());
+        for file in &files {
+            self.visit(file, &home, &own, None, Some(asked));
+        }
+    }
+}
+
+/// `real` as a path in the sandbox, `/` between its parts; None outside it.
+fn name_in(root: &Path, real: &Path) -> Option<String> {
+    real.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+/// The folder the project's relative paths and its `.env` count from: the first file's.
+fn project_dir(req: &Request) -> PathBuf {
+    req.files.first().and_then(|file| full(req.root, file).parent().map(Path::to_path_buf)).unwrap_or_else(|| norm(req.root))
+}
+
+/// Reads the chosen files and all they include or extend, by path only: Compose isn't asked.
+fn scan(req: &Request, env_files: &[PathBuf], problems: &mut Vec<Problem>) -> Scan {
+    let mut walk = Walk { root: norm(req.root), scan: Scan::default(), seen: BTreeSet::new(), whole: BTreeSet::new(), extended: BTreeMap::new(), problems };
+    let dir = project_dir(req);
+    let mut known = walk.env_file(&dir.join(".env"), false, None);
+    for file in env_files {
+        known.extend(walk.env_file(&full(req.root, file), true, None));
+    }
+    known.extend(req.env.iter().cloned());
+    for file in req.files {
+        walk.visit(&full(req.root, file), &dir, &known, None, None);
+    }
+    let Walk { mut scan, whole, mut extended, .. } = walk;
+    for source in scan.sources.iter_mut().filter(|source| !whole.contains(&source.name)) {
+        source.extended = extended.remove(&source.name);
+    }
+    scan.known = known;
+    scan
+}
+
+/// What must be settled before Compose reads these files: every included and extended file
+/// is one in the sandbox, none comes from an address. Empty: Compose may run.
+pub fn before_compose(req: &Request, env_files: &[PathBuf]) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let scan = scan(req, env_files, &mut problems);
+    place(&mut problems, &scan.sources);
+    problems
+}
+
+/// Compose's arguments for exactly this project, run in the first file's folder. Every file
+/// is named, so Compose neither searches parent folders nor follows `COMPOSE_FILE`.
+pub fn compose_args(req: &Request, project: &str, env_files: &[PathBuf]) -> Vec<String> {
+    let real = |file: &Path| resolved(&if file.is_absolute() { file.to_path_buf() } else { req.root.join(file) });
+    let dir = req.files.first().and_then(|file| real(file).parent().map(Path::to_path_buf)).unwrap_or_else(|| resolved(req.root));
+    let mut args = vec!["-p".to_string(), project.to_string()];
+    for file in req.files {
+        args.extend(["-f".to_string(), relative(&real(file), &dir)]);
+    }
+    let own = dir.join(".env");
+    for file in own.is_file().then_some(own).into_iter().chain(env_files.iter().map(|file| real(file))) {
+        args.extend(["--env-file".to_string(), relative(&file, &dir)]);
+    }
+    for profile in req.profiles {
+        args.extend(["--profile".to_string(), profile.clone()]);
+    }
+    args.extend(["config", "--format", "json"].map(String::from));
+    args
+}
+
+/// `path` as seen from `dir`, with `/`.
+fn relative(path: &Path, dir: &Path) -> String {
+    let (path, dir): (Vec<_>, Vec<_>) = (path.components().collect(), dir.components().collect());
+    let same = path.iter().zip(&dir).take_while(|(a, b)| a == b).count();
+    let mut parts = vec!["..".to_string(); dir.len() - same];
+    parts.extend(path[same..].iter().map(|part| part.as_os_str().to_string_lossy().into_owned()));
+    parts.join("/")
+}
+
+/// `NAME=value` lines of an env file, as far as a preview needs them.
+fn env_pairs(text: &str) -> Env {
+    let line = |line: &str| {
+        let line = line.trim();
+        let (name, value) = line.strip_prefix("export ").unwrap_or(line).split_once('=')?;
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || name.starts_with('#') {
+            return None;
+        }
+        let value = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
+            Some('#') => "",
+            _ => value.split(" #").next().unwrap_or_default().trim_end(),
+        };
+        Some((name.to_string(), value.to_string()))
+    };
+    text.trim_start_matches('\u{feff}').lines().filter_map(line).collect()
+}
+
+/// The files `COMPOSE_FILE` names.
+fn compose_file(env: &Env) -> Vec<String> {
+    let list = env.get("COMPOSE_FILE").map(String::as_str).unwrap_or_default();
+    let own = env.get("COMPOSE_PATH_SEPARATOR").filter(|s| !s.is_empty());
+    let parts: Vec<&str> = match own {
+        Some(separator) => list.split(separator.as_str()).collect(),
+        // `;` on Windows, `:` elsewhere: a repo's file may come from either.
+        None => list.split([';', ':']).collect(),
+    };
+    parts.into_iter().map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect()
+}
+
+/// A YAML value without its tags; `replaces` learns where `!override` and `!reset` stood.
+fn plain(value: serde_norway::Value, at: &str, replaces: &mut BTreeSet<String>) -> Value {
+    use serde_norway::Value as Yaml;
+    match value {
+        Yaml::Null => Value::Null,
+        Yaml::Bool(yes) => yes.into(),
+        Yaml::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(n), ..) => n.into(),
+            (_, Some(n), _) => n.into(),
+            (.., n) => n.map_or(Value::Null, Value::from),
+        },
+        Yaml::String(text) => text.into(),
+        Yaml::Sequence(items) => Value::Array(items.into_iter().enumerate().map(|(i, item)| plain(item, &join(at, &i.to_string()), replaces)).collect()),
+        Yaml::Mapping(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                let key = match plain(key, at, replaces) {
+                    Value::String(key) => key,
+                    other => other.to_string(),
+                };
+                let item = plain(item, &join(at, &key), replaces);
+                out.insert(key, item);
+            }
+            Value::Object(out)
+        }
+        Yaml::Tagged(tagged) => {
+            let tag = tagged.tag.to_string();
+            let tag = tag.trim_start_matches('!');
+            if tag == "reset" || tag == "override" {
+                replaces.insert(at.to_string());
+            }
+            if tag == "reset" { Value::Null } else { plain(tagged.value, at, replaces) }
+        }
+    }
 }
 
 fn problem(kind: &'static str, service: Option<&str>, file: Option<String>, field: Option<&str>, message: String) -> Problem {
@@ -264,40 +611,11 @@ fn place(problems: &mut [Problem], sources: &[Source]) {
     }
 }
 
-fn read_sources(req: &Request, problems: &mut Vec<Problem>) -> Vec<Source> {
-    let root = norm(req.root);
-    let mut out = Vec::new();
-    for file in req.files {
-        let real = full(req.root, file);
-        let name = real.strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/"));
-        let Ok(name) = name else {
-            problems.push(problem("blocked", None, Some(file.to_string_lossy().into_owned()), None, "compose file outside the sandbox".into()));
-            continue;
-        };
-        let text = match std::fs::read_to_string(&real) {
-            Ok(text) => text,
-            Err(_) => {
-                problems.push(problem("invalid", None, Some(name), None, "cannot read the compose file".into()));
-                continue;
-            }
-        };
-        match serde_norway::from_str::<Value>(&text) {
-            Ok(doc) => out.push(Source { name, text, doc }),
-            Err(error) => {
-                let error = error.to_string();
-                let mut bad = problem("invalid", None, Some(name), None, format!("not valid YAML: {error}"));
-                bad.line = error_line(&error);
-                problems.push(bad);
-            }
-        }
-    }
-    out
-}
-
-/// Variables a string interpolates: (name, has a default).
-fn refs(text: &str) -> Vec<(String, bool)> {
+/// The variables a string needs and doesn't get, each way Compose writes them
+/// (`$A`, `${A}`, `${A:-b}`, `${A-b}`, `${A:+b}`, `${A:?why}`, one inside another):
+/// (name, set but empty).
+fn holes(text: &str, known: &Env, out: &mut Vec<(String, bool)>) {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'$' {
@@ -307,13 +625,40 @@ fn refs(text: &str) -> Vec<(String, bool)> {
         match bytes.get(i + 1) {
             Some(b'$') => i += 2,
             Some(b'{') => {
-                // ponytail: no nested ${a:-${b}}; the inner one is read as part of the default.
-                let end = text[i + 2..].find('}').map_or(bytes.len(), |e| i + 2 + e);
+                let (mut end, mut depth) = (i + 2, 1);
+                while end < bytes.len() {
+                    match bytes[end] {
+                        b'{' if bytes[end - 1] == b'$' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    end += 1;
+                }
                 let inner = &text[i + 2..end];
                 let cut = inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(inner.len());
-                let op = &inner[cut..];
-                let defaulted = [":-", "-", ":+", "+"].iter().any(|p| op.starts_with(p));
-                out.push((inner[..cut].to_string(), defaulted));
+                let (name, op) = inner.split_at(cut);
+                let value = known.get(name);
+                let empty = value.is_some_and(String::is_empty);
+                if let Some(rest) = op.strip_prefix(":-") {
+                    if value.is_none() || empty {
+                        holes(rest, known, out);
+                    }
+                } else if let Some(rest) = op.strip_prefix('-') {
+                    if value.is_none() {
+                        holes(rest, known, out);
+                    }
+                } else if let Some(rest) = op.strip_prefix(":+").or_else(|| op.strip_prefix('+')) {
+                    if value.is_some() {
+                        holes(rest, known, out);
+                    }
+                } else if value.is_none() || (empty && op.starts_with(":?")) {
+                    out.push((name.to_string(), false));
+                } else if empty {
+                    out.push((name.to_string(), true));
+                }
                 i = end + 1;
             }
             Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
@@ -321,50 +666,130 @@ fn refs(text: &str) -> Vec<(String, bool)> {
                 while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                     j += 1;
                 }
-                out.push((text[i + 1..j].to_string(), false));
+                match known.get(&text[i + 1..j]) {
+                    None => out.push((text[i + 1..j].to_string(), false)),
+                    Some(value) if value.is_empty() => out.push((text[i + 1..j].to_string(), true)),
+                    Some(_) => {}
+                }
                 i = j;
             }
             _ => i += 1,
         }
     }
-    out
 }
 
-fn missing_values(source: &Source, env: &[(String, String)], problems: &mut Vec<Problem>) {
-    fn walk(node: &Value, at: &str, file: &str, env: &[(String, String)], problems: &mut Vec<Problem>) {
+/// A variable without a value is a problem; one that is set but empty is a note.
+fn missing_values(source: &Source, problems: &mut Vec<Problem>, notes: &mut Vec<String>) {
+    fn walk(node: &Value, at: &str, source: &Source, problems: &mut Vec<Problem>, notes: &mut Vec<String>) {
         match node {
             Value::String(text) => {
-                for (name, defaulted) in refs(text) {
-                    if !defaulted && !env.iter().any(|(n, _)| *n == name) {
+                let mut found = Vec::new();
+                holes(text, &source.known, &mut found);
+                for (name, empty) in found {
+                    if empty {
+                        notes.push(format!("{name} is set but empty ({at} in {})", source.name));
+                    } else {
                         let service = at.strip_prefix("services.").and_then(|s| s.split('.').next());
-                        problems.push(problem("invalid", service, Some(file.into()), Some(at), format!("missing value for {name}")));
+                        problems.push(problem("invalid", service, Some(source.name.clone()), Some(at), format!("missing value for {name}")));
                     }
                 }
             }
-            Value::Object(map) => map.iter().for_each(|(k, v)| walk(v, &join(at, k), file, env, problems)),
-            Value::Array(items) => items.iter().enumerate().for_each(|(i, v)| walk(v, &join(at, &i.to_string()), file, env, problems)),
+            Value::Object(map) => map.iter().for_each(|(k, v)| walk(v, &join(at, k), source, problems, notes)),
+            Value::Array(items) => items.iter().enumerate().for_each(|(i, v)| walk(v, &join(at, &i.to_string()), source, problems, notes)),
             _ => {}
         }
     }
-    walk(&source.doc, "", &source.name, env, problems);
+    match &source.extended {
+        None => walk(&source.doc, "", source, problems, notes),
+        Some(only) => {
+            for service in only {
+                if let Some(def) = source.doc.get("services").and_then(|s| s.get(service)) {
+                    walk(def, &format!("services.{service}"), source, problems, notes);
+                }
+            }
+        }
+    }
 }
 
 fn join(at: &str, key: &str) -> String {
     if at.is_empty() { key.to_string() } else { format!("{at}.{key}") }
 }
 
+/// Adds the files that set `service`'s `key`, as far as `source` goes: what it extends first,
+/// then its own value. One value, a command, `!override` and `!reset` replace the earlier ones.
+fn set_by(sources: &[Source], source: &Source, service: &str, key: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > MAX_FILES {
+        return;
+    }
+    if let Some((file, target)) = source.extends.get(service) {
+        if let Some(from) = sources.iter().find(|s| s.name == *file) {
+            set_by(sources, from, target, key, depth + 1, out);
+        }
+    }
+    let Some(value) = source.doc.get("services").and_then(|s| s.get(service)?.get(key)) else { return };
+    let tagged = source.replaces.contains(&format!("services.{service}.{key}"));
+    let merges = (value.is_object() || value.is_array()) && !["command", "entrypoint"].contains(&key);
+    if tagged || (!merges && !value.is_null()) {
+        out.clear();
+    }
+    if !value.is_null() && !out.contains(&source.name) {
+        out.push(source.name.clone());
+    }
+}
+
+fn setters(sources: &[Source], service: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for source in sources.iter().filter(|s| s.extended.is_none()) {
+        set_by(sources, source, service, key, 0, &mut out);
+    }
+    out
+}
+
 /// The last file (merge order) that sets this field.
 fn locate(sources: &[Source], service: Option<&str>, field: &str) -> Option<String> {
-    let mut path: Vec<&str> = service.map_or(vec![], |s| vec!["services", s]);
-    path.push(field.split('.').next().unwrap_or(field));
-    sources.iter().rev().find(|s| path.iter().try_fold(&s.doc, |node, key| node.get(key)).is_some()).map(|s| s.name.clone())
+    let key = field.split('.').next().unwrap_or(field);
+    match service {
+        Some(service) => setters(sources, service, key).pop(),
+        None => sources.iter().rev().find(|s| s.extended.is_none() && s.doc.get(key).is_some()).map(|s| s.name.clone()),
+    }
 }
+
+/// `web.ports from compose.override.yaml` for each field a service has.
+fn origins(sources: &[Source], services: &serde_json::Map<String, Value>, home: &str) -> Vec<String> {
+    if sources.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (name, service) in services {
+        for (key, _) in service.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null()) {
+            let files: Vec<String> = setters(sources, name, key).iter().map(|file| file.strip_prefix(home).unwrap_or(file).to_string()).collect();
+            if !files.is_empty() {
+                out.push(format!("{name}.{key} from {}", files.join(" and ")));
+            }
+        }
+    }
+    out
+}
+
+/// A service as the others see it: its networks, nothing of its own to check.
+fn neighbour(service: &Value) -> Value {
+    let mut out = serde_json::json!({"image": "neighbour"});
+    if service.get("network_mode").and_then(Value::as_str).is_some_and(|mode| mode != "bridge") {
+        out["network_mode"] = "none".into();
+    } else if let Some(nets) = service.get("networks").and_then(Value::as_object) {
+        out["networks"] = nets.keys().map(|net| (net.clone(), Value::Null)).collect::<serde_json::Map<_, _>>().into();
+    }
+    out
+}
+
+/// Keys whose refusal names the bad part: a word of a known list, never a value.
+const NAMES_ITS_PART: &[&str] = &["cap_add", "security_opt", "shm_size", "ulimits", "pids_limit", "sysctls", "group_add", "dns", "annotations", "logging"];
 
 /// Turns an S7.4 refusal into a problem. Only key names are echoed: paths and other
 /// resolved values stay out of the message.
 fn policy_problem(error: &str, service: Option<&str>, sources: &[Source]) -> Problem {
     let (head, tail) = error.split_once(": ").unwrap_or((error, ""));
-    let blocked = ["outside the sandbox", "socket, pipe", "network not joined", "reserved label", "custom name", "external volume"];
+    let blocked = ["outside the sandbox", "socket, pipe", "network not joined", "reserved label", "custom name", "external volume", "external secret", "external config"];
     let kind = if blocked.iter().any(|b| head.contains(*b)) {
         "blocked"
     } else if head.starts_with("too many") {
@@ -374,19 +799,29 @@ fn policy_problem(error: &str, service: Option<&str>, sources: &[Source]) -> Pro
     } else {
         "invalid"
     };
-    let echo = ["compose key not allowed", "reserved label not allowed", "external volume not allowed", "too many services", "too many published ports"];
+    let own_key = head.strip_suffix(" not allowed").filter(|key| NAMES_ITS_PART.contains(key));
+    let echo = [
+        "compose key not allowed", "reserved label not allowed", "external volume not allowed", "too many services", "too many published ports",
+        "external secret not allowed", "external config not allowed", "secret not defined", "config not defined", "config text not allowed",
+        "link outside the stack not allowed", "link without a common network not allowed", "port protocol not allowed",
+    ];
     let fields = [
-        ("restart", "restart"), ("build context", "build.context"), ("dockerfile", "build.dockerfile"), ("build", "build"),
+        ("external secret", "secrets"), ("external config", "configs"), ("link", "links"), ("port protocol", "ports"), ("restart", "restart"), ("build context", "build.context"), ("dockerfile", "build.dockerfile"), ("build", "build"),
         ("healthcheck", "healthcheck"), ("ports", "ports"), ("too many published", "ports"), ("too many services", "services"),
         ("external volume", "volumes"), ("volume", "volumes"), ("secret", "secrets"), ("config", "configs"), ("network", "networks"),
     ];
     let field = if head == "compose key not allowed" || head == "reserved label not allowed" {
         Some(tail.trim_start_matches(&format!("services.{}.", service.unwrap_or_default())).to_string())
+    } else if let Some(key) = own_key {
+        Some(key.to_string())
     } else {
         fields.iter().find(|(p, _)| head.starts_with(*p)).map(|(_, f)| f.to_string())
     };
     let file = field.as_deref().and_then(|f| locate(sources, service, f));
-    let message = if echo.contains(&head) { error.to_string() } else { head.to_string() };
+    let mut message = if own_key.is_some() || echo.contains(&head) { error.to_string() } else { head.to_string() };
+    if head == "compose key not allowed" && [".ipam.", "ipv4_address", "ipv6_address", "link_local_ips"].iter().any(|key| tail.contains(key)) {
+        message.push_str(". Ducky's networks get their addresses from the engine: take it out and use the service's name");
+    }
     Problem { kind, service: service.map(str::to_string), file, field, message, line: None }
 }
 
@@ -406,17 +841,38 @@ fn mem_mb(value: &Value) -> u64 {
     num.trim().parse::<f64>().map(|n| (n * per_mb).ceil() as u64).unwrap_or(0)
 }
 
-fn port_free(port: u16) -> bool {
-    TcpListener::bind(("127.0.0.1", port)).is_ok()
+fn port_free(port: u16, udp: bool) -> bool {
+    if udp { UdpSocket::bind(("127.0.0.1", port)).is_ok() } else { TcpListener::bind(("127.0.0.1", port)).is_ok() }
+}
+
+/// Whether a published udp port answers at 127.0.0.1 (tried 2026-12-24): never on Windows,
+/// where WSL forwards tcp only; on Linux from 1024 on. `None`: any free port.
+fn udp_reaches_pc(windows: bool, port: Option<u16>) -> bool {
+    !windows && !port.is_some_and(|port| port < 1024)
 }
 
 /// Plans and checks one project; stores a revision only when nothing is wrong.
 pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
     let mut problems = Vec::new();
     let mut pending = Vec::new();
-    let sources = read_sources(req, &mut problems);
+    let mut notes = Vec::new();
+    let scan = scan(req, &facts.env_files, &mut problems);
+    let sources = scan.sources;
     for source in &sources {
-        missing_values(source, req.env, &mut problems);
+        missing_values(source, &mut problems, &mut notes);
+    }
+    let root = norm(req.root);
+    let chosen: Vec<String> = req.files.iter().filter_map(|file| name_in(&root, &full(req.root, file))).collect();
+    let home = chosen.first().and_then(|file| file.rsplit_once('/')).map(|(dir, _)| format!("{dir}/")).unwrap_or_default();
+    let folder = project_dir(req);
+    let unread: Vec<String> = compose_file(&scan.known).into_iter().filter(|file| !name_in(&root, &norm(&folder.join(file))).is_some_and(|name| chosen.contains(&name))).collect();
+    if !unread.is_empty() {
+        notes.push(format!("COMPOSE_FILE in .env also names {}: not read. Choose it to use it.", unread.join(", ")));
+    }
+    let mut profiles = req.profiles.to_vec();
+    if profiles.is_empty() {
+        let named = scan.known.get("COMPOSE_PROFILES").map(String::as_str).unwrap_or_default();
+        profiles = named.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
     }
     let model = req.resolved;
     let project = model.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -429,28 +885,43 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
         }
     };
 
-    // S7.4 safe list: the project's own definitions first, then each service on its own.
-    let mut top = model.clone();
-    if let Some(map) = top.as_object_mut() {
-        map.remove("services");
+    // S7.4 safe list: the project's own definitions first, then each service on its own. The
+    // others stand beside it by name: a link or `network_mode: service:db` needs them.
+    let ctx = Ctx { root: req.root, joined: req.joined, volumes: &facts.own_volumes };
+    let mut frame = model.clone();
+    if frame.is_object() {
+        frame["services"] = services.iter().map(|(name, service)| (name.clone(), neighbour(service))).collect::<serde_json::Map<_, _>>().into();
     }
-    match check_compose(&top, req.root, req.joined) {
+    // Each service as it will run: its limits and its number of copies stand there.
+    let mut sized: BTreeMap<&str, Value> = BTreeMap::new();
+    match check_with(&frame, &ctx) {
         Err(error) => problems.push(policy_problem(&error, None, &sources)),
         Ok(_) => {
             for (name, service) in services {
-                let mut one = top.clone();
-                let mut only = serde_json::Map::new();
-                only.insert(name.clone(), service.clone());
-                one["services"] = Value::Object(only);
-                if let Err(error) = check_compose(&one, req.root, req.joined) {
-                    problems.push(policy_problem(&error, Some(name.as_str()), &sources));
+                let mut one = frame.clone();
+                one["services"][name] = service.clone();
+                match check_with(&one, &ctx) {
+                    Err(error) => problems.push(policy_problem(&error, Some(name.as_str()), &sources)),
+                    Ok((mut checked, _)) => {
+                        sized.insert(name, checked["services"][name].take());
+                    }
                 }
+            }
+        }
+    }
+    for top in ["secrets", "configs"] {
+        for (key, def) in model.get(top).and_then(Value::as_object).into_iter().flatten() {
+            let Some(name) = def.get("environment").and_then(Value::as_str).map(secret_name) else { continue };
+            if !facts.secrets.contains(name) {
+                problems.push(problem("invalid", None, locate(&sources, None, top), Some(&format!("{top}.{key}.environment")),
+                    format!("save a secret named {name} in Ducky first: a variable of this PC is never used")));
             }
         }
     }
 
     let own_ports: BTreeSet<u16> = facts.current.values().flat_map(|r| r.ports.iter().copied()).collect();
-    let mut seen_ports: BTreeMap<u16, String> = BTreeMap::new();
+    // The same number as tcp and as udp is two ports.
+    let mut seen_ports: BTreeMap<(u16, bool), String> = BTreeMap::new();
     let (mut ports, mut plans, mut images) = (Vec::new(), Vec::new(), BTreeMap::new());
     let (mut need_mb, mut need_cpus, mut pull_mb) = (0u64, 0f64, 0u64);
     for (name, service) in services {
@@ -517,24 +988,33 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
                 Some(Value::Number(n)) => n.as_u64().and_then(|n| u16::try_from(n).ok()).or(Some(0)),
                 _ => None,
             };
+            let udp = port.get("protocol").and_then(Value::as_str) == Some("udp");
+            let kind = if udp { "/udp" } else { "" };
+            let reaches = !udp || udp_reaches_pc(cfg!(windows), published);
+            if !reaches && published != Some(0) {
+                notes.push(format!("{name}: port {target}/udp works between services, not from this PC"));
+            }
             match published {
-                None => ports.push(format!("127.0.0.1:auto -> {name}:{target}")),
+                None if reaches => ports.push(format!("127.0.0.1:auto -> {name}:{target}{kind}")),
+                None => {}
                 Some(0) => problems.push(problem("invalid", Some(name), at("ports"), Some("ports"), "published port is not a single port number".into())),
                 Some(p) => {
-                    ports.push(format!("127.0.0.1:{p} -> {name}:{target}"));
-                    let clash = if let Some(other) = seen_ports.get(&p) {
-                        Some(format!("port {p} is published by {name} and {other}"))
-                    } else if let Some(holder) = facts.ports_taken.get(&p) {
+                    if reaches {
+                        ports.push(format!("127.0.0.1:{p} -> {name}:{target}{kind}"));
+                    }
+                    let clash = if let Some(other) = seen_ports.get(&(p, udp)) {
+                        Some(format!("port {p}{kind} is published by {name} and {other}"))
+                    } else if let Some(holder) = facts.ports_taken.get(&p).filter(|_| !udp) {
                         Some(format!("port {p} is in use by {holder}"))
-                    } else if !own_ports.contains(&p) && !port_free(p) {
-                        Some(format!("port {p} is in use on this PC"))
+                    } else if reaches && !own_ports.contains(&p) && !port_free(p, udp) {
+                        Some(format!("port {p}{kind} is in use on this PC"))
                     } else {
                         None
                     };
                     if let Some(message) = clash {
                         problems.push(problem("port", Some(name), at("ports"), Some("ports"), message));
                     }
-                    seen_ports.insert(p, name.to_string());
+                    seen_ports.insert((p, udp), name.to_string());
                 }
             }
         }
@@ -546,8 +1026,9 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
                 kind => format!("{kind} -> {target}"),
             }
         }).collect();
-        let networks = match service.get("networks") {
-            Some(Value::Object(nets)) => nets.keys().cloned().collect(),
+        let networks = match (service.get("networks"), service.get("network_mode").and_then(Value::as_str)) {
+            (Some(Value::Object(nets)), _) => nets.keys().cloned().collect(),
+            (_, Some(mode)) if mode != "bridge" => vec![mode.to_string()],
             _ => vec!["default".to_string()],
         };
         let hash = service_hash(service, image_id.as_deref());
@@ -557,8 +1038,10 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
             Some(_) => "replace",
         };
         if action != "unchanged" {
-            need_mb += service.get("mem_limit").map(mem_mb).unwrap_or(0);
-            need_cpus += service.get("cpus").and_then(|c| c.as_f64().or_else(|| c.as_str()?.parse().ok())).unwrap_or(0.0);
+            let runs = sized.get(name).unwrap_or(service);
+            let copies = scale::copies(runs);
+            need_mb += runs.get("mem_limit").map(mem_mb).unwrap_or(0) * copies;
+            need_cpus += runs.get("cpus").and_then(|c| c.as_f64().or_else(|| c.as_str()?.parse().ok())).unwrap_or(0.0) * copies as f64;
         }
         plans.push(ServicePlan { name: name.to_string(), action, mounts, networks, depends_on, image: image.map(String::from), hash, image_id });
     }
@@ -590,22 +1073,26 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
     place(&mut problems, &sources);
     let mut preview = Preview {
         id: None, owner: req.owner.to_string(), project, expires_at: now + PREVIEW_SECONDS, ok: false,
-        problems, pending, services: plans, outage, volumes, ports,
+        problems, pending, services: plans, outage, volumes, ports, notes, origins: origins(&sources, services, &home), profiles,
     };
     if !preview.problems.is_empty() {
         return preview;
     }
     // The whole project once more: totals (services, ports) only show here.
-    let stored = check_compose(model, req.root, req.joined).and_then(|checked| {
+    let stored = check_with(model, &ctx).and_then(|(mut checked, mut said)| {
+        if facts.network_rules {
+            said.extend(drop_dns(&mut checked));
+        }
         let revision = Revision {
             id: crate::api::uuid4(), owner: req.owner.to_string(), project: preview.project.clone(), created: now,
-            expires: preview.expires_at, fingerprint: fingerprint(req)?, images, state: state_hash(facts), checked, applied: None,
+            expires: preview.expires_at, fingerprint: fingerprint(req, facts)?, images, state: state_hash(facts), checked, applied: None,
         };
         services::save(dir, &revision)?;
-        Ok(revision.id)
+        Ok((revision.id, said))
     });
     match stored {
-        Ok(id) => {
+        Ok((id, said)) => {
+            preview.notes.extend(said);
             preview.id = Some(id);
             preview.ok = true;
         }
@@ -630,7 +1117,7 @@ pub fn confirm(dir: &Path, id: &str, req: &Request, facts: &Facts, now: u64) -> 
     if now > revision.expires {
         return Err("the preview expired: preview again".into());
     }
-    if fingerprint(req)? != revision.fingerprint {
+    if fingerprint(req, facts)? != revision.fingerprint {
         return Err("the compose files, profiles or env changed: preview again".into());
     }
     if state_hash(facts) != revision.state {
@@ -792,6 +1279,19 @@ volumes:
     }
 
     #[test]
+    fn copies_count_for_the_memory_and_the_cores_a_project_needs() {
+        let mut shop = make("copies");
+        shop.resolved["services"]["api"]["scale"] = json!(3);
+        shop.resolved["services"]["api"]["mem_limit"] = json!("512m");
+        shop.resolved["services"]["api"]["cpus"] = json!(0.5);
+        let tight = Facts { free_memory_mb: 1024, free_cpus: 1.0, ..facts() };
+        let p = run(&shop, &tight, "chat-1");
+        let short: Vec<&str> = p.problems.iter().filter(|x| x.kind == "shortfall").map(|x| x.message.as_str()).collect();
+        assert_eq!(short, ["memory: 1536 MB needed, 1024 MB free", "cpus: 1.5 needed, 1 free"]);
+        assert!(run(&shop, &facts(), "chat-1").ok);
+    }
+
+    #[test]
     fn a_port_conflict_names_the_service_and_the_port() {
         let shop = make("port");
         let _held = TcpListener::bind(("127.0.0.1", shop.port)).unwrap();
@@ -941,12 +1441,274 @@ volumes:
         assert!(confirm(&shop.dir, &id, &req, &f, 1001).unwrap_err().contains("env changed"));
     }
 
+    /// The shop with these texts as its files, first one first, and `resolved` as given.
+    fn shop_of(tag: &str, files: &[(&str, &str)], resolved: Value) -> Shop {
+        let mut shop = make(tag);
+        let app = shop.files[0].parent().unwrap().to_path_buf();
+        shop.files = files.iter().map(|(name, _)| app.join(name)).collect();
+        for (name, text) in files {
+            put(&app, name, text);
+        }
+        shop.resolved = resolved;
+        shop.env.clear();
+        shop
+    }
+
+    fn put(app: &Path, name: &str, text: &str) {
+        let path = app.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn app(shop: &Shop) -> PathBuf {
+        shop.files[0].parent().unwrap().to_path_buf()
+    }
+
+    fn one_web(extra: Value) -> Value {
+        let mut web = json!({"image": "nginx:1", "networks": {"default": null}});
+        for (key, value) in extra.as_object().unwrap() {
+            web[key] = value.clone();
+        }
+        json!({"name": "shop", "services": {"web": web}, "networks": {"default": {"name": "shop_default", "ipam": {}}}})
+    }
+
+    const PLAIN: &str = "services:\n  web:\n    image: nginx:1\n";
+
     #[test]
-    fn interpolation_refs_read_defaults_and_escapes() {
-        assert_eq!(refs("a ${X} $Y_1 $$Z ${W:-d} ${V-d} ${U:?need} ü${T}"), [
-            ("X".to_string(), false), ("Y_1".to_string(), false), ("W".to_string(), true),
-            ("V".to_string(), true), ("U".to_string(), false), ("T".to_string(), false),
+    fn the_preview_says_what_runs_differently() {
+        let mut model = one_web(json!({"restart": "always", "container_name": "my-web", "dns": ["1.1.1.1"]}));
+        model["networks"]["default"]["name"] = json!("my-app-net");
+        let shop = shop_of("notes", &[("compose.yaml", PLAIN)], model);
+        let mut f = facts();
+        let p = run(&shop, &f, "chat-1");
+        assert!(p.ok, "{:?}", p.problems);
+        for part in ["web: restart always runs as 10 tries on failure", "web: container_name", "Name my-app-net not used: Ducky calls it shop_default"] {
+            assert!(p.notes.iter().any(|n| n.starts_with(part)), "{part}: {:?}", p.notes);
+        }
+        assert!(!p.notes.iter().any(|n| n.contains("dns")));
+        assert!(result(&p)["notes"].is_array());
+        f.network_rules = true;
+        let p = run(&shop, &f, "chat-1");
+        assert!(p.notes.iter().any(|n| n.starts_with("web: dns not used")), "{:?}", p.notes);
+        let stored = confirm(&shop.dir, &p.id.unwrap(), &request(&shop, "chat-1"), &f, 1001).unwrap();
+        assert!(stored["services"]["web"].get("dns").is_none());
+        assert_eq!(stored["services"]["web"]["restart"], "on-failure:10");
+    }
+
+    #[test]
+    fn a_refused_key_names_its_part_and_neighbours_count() {
+        let shop = shop_of("part", &[("compose.yaml", "services:\n  web:\n    image: nginx:1\n    cap_add: [NET_ADMIN]\n")], one_web(json!({"cap_add": ["NET_ADMIN"]})));
+        let p = run(&shop, &facts(), "chat-1");
+        let bad = &p.problems[0];
+        assert_eq!((bad.kind, bad.field.as_deref(), bad.line), ("unsupported", Some("cap_add"), Some(4)));
+        assert!(bad.message.starts_with("cap_add not allowed: NET_ADMIN"), "{}", bad.message);
+        // A link and `service:` name another service of the same project.
+        let mut model = one_web(json!({"links": ["db:database"]}));
+        model["services"]["db"] = json!({"image": "postgres:16", "networks": {"default": null}});
+        model["services"]["side"] = json!({"image": "nginx:1", "network_mode": "service:db"});
+        let shop = shop_of("neighbours", &[("compose.yaml", PLAIN)], model);
+        let p = run(&shop, &facts(), "chat-1");
+        assert!(p.ok, "{:?}", p.problems);
+        assert_eq!(p.services.iter().find(|s| s.name == "side").unwrap().networks, ["service:db"]);
+    }
+
+    fn published(port: u16, protocol: &str) -> Value {
+        json!({"mode": "ingress", "target": 53, "published": port.to_string(), "protocol": protocol})
+    }
+
+    #[test]
+    fn udp_and_tcp_on_one_number_are_two_ports() {
+        let port = free_port();
+        let shop = shop_of("udp-tcp", &[("compose.yaml", PLAIN)], one_web(json!({"ports": [published(port, "udp"), published(port, "tcp")]})));
+        let p = run(&shop, &facts(), "chat-1");
+        assert!(p.ok, "{:?}", p.problems);
+        assert!(p.ports.contains(&format!("127.0.0.1:{port} -> web:53")), "{:?}", p.ports);
+        assert_eq!(p.ports.contains(&format!("127.0.0.1:{port} -> web:53/udp")), !cfg!(windows), "{:?}", p.ports);
+        // Twice the same one is a clash.
+        let shop = shop_of("udp-twice", &[("compose.yaml", PLAIN)], one_web(json!({"ports": [published(port, "udp"), published(port, "udp")]})));
+        let p = run(&shop, &facts(), "chat-1");
+        assert!(p.problems.iter().any(|x| x.kind == "port" && x.message.contains(&format!("{port}/udp"))), "{:?}", p.problems);
+    }
+
+    #[test]
+    fn the_preview_names_an_unreachable_udp_port() {
+        assert!(!udp_reaches_pc(true, Some(5353)) && !udp_reaches_pc(true, None));
+        assert!(!udp_reaches_pc(false, Some(53)) && udp_reaches_pc(false, Some(5353)) && udp_reaches_pc(false, None));
+        // 53 is out of reach on each system, and the service starts all the same.
+        let shop = shop_of("udp-53", &[("compose.yaml", PLAIN)], one_web(json!({"ports": [published(53, "udp")]})));
+        let p = run(&shop, &facts(), "chat-1");
+        assert!(p.ok, "{:?}", p.problems);
+        assert!(p.notes.contains(&"web: port 53/udp works between services, not from this PC".to_string()), "{:?}", p.notes);
+        assert!(p.ports.is_empty(), "{:?}", p.ports);
+    }
+
+    #[test]
+    fn a_secret_that_is_not_saved_is_asked_for_by_name() {
+        let mut model = one_web(json!({"secrets": [{"source": "tok", "target": "/run/secrets/tok"}]}));
+        model["secrets"] = json!({"tok": {"name": "shop_tok", "environment": "MY_TOKEN"}});
+        let text = "services:\n  web:\n    image: nginx:1\n    secrets: [tok]\nsecrets:\n  tok:\n    environment: MY_TOKEN\n";
+        let shop = shop_of("secret", &[("compose.yaml", text)], model);
+        let p = run(&shop, &facts(), "chat-1");
+        assert_eq!(p.problems.len(), 1, "{:?}", p.problems);
+        assert!(p.problems[0].message.contains("MY_TOKEN"));
+        assert_eq!(p.problems[0].line, Some(7));
+        untouched(&shop, &p);
+        let f = Facts { secrets: ["MY_TOKEN".to_string()].into(), ..facts() };
+        assert!(run(&shop, &f, "chat-1").ok);
+    }
+
+    #[test]
+    fn the_override_wins_in_the_preview() {
+        let base = "services:\n  web:\n    image: nginx:1\n    command: [a]\n    ports: [\"8080:80\"]\n    environment: {A: x}\n";
+        let over = "services:\n  web:\n    command: !reset null\n    ports: !override [\"0:80\"]\n    environment: {B: y}\n";
+        // As Compose merged the two: the base's port is gone.
+        let model = one_web(json!({"command": null, "environment": {"A": "x", "B": "y"}, "ports": [{"mode": "ingress", "target": 80, "protocol": "tcp"}]}));
+        let shop = shop_of("override", &[("compose.yaml", base), ("compose.override.yaml", over)], model);
+        let p = run(&shop, &facts(), "chat-1");
+        assert!(p.ok, "{:?}", p.problems);
+        assert_eq!(p.ports, ["127.0.0.1:auto -> web:80"]);
+        for origin in ["web.ports from compose.override.yaml", "web.image from compose.yaml", "web.environment from compose.yaml and compose.override.yaml"] {
+            assert!(p.origins.iter().any(|o| o == origin), "{origin}: {:?}", p.origins);
+        }
+        assert!(!p.origins.iter().any(|o| o.starts_with("web.command")), "reset: {:?}", p.origins);
+
+        // Compose gets every file by name, in order, and the env files.
+        put(&app(&shop), ".env", "A=1\n");
+        put(&app(&shop), "env/more.env", "B=2\n");
+        let profiles = ["debug".to_string()];
+        let req = Request { profiles: &profiles, ..request(&shop, "chat-1") };
+        assert_eq!(compose_args(&req, "shop", &[app(&shop).join("env/more.env")]), [
+            "-p", "shop", "-f", "compose.yaml", "-f", "compose.override.yaml", "--env-file", ".env", "--env-file", "env/more.env", "--profile", "debug",
+            "config", "--format", "json",
         ]);
+    }
+
+    #[test]
+    fn a_changed_included_file_or_env_file_needs_a_new_preview() {
+        let shop = shop_of("inc-print", &[("compose.yaml", "include: [sub/more.yaml]\nservices:\n  web:\n    image: nginx:1\n")], one_web(json!({})));
+        put(&app(&shop), "sub/more.yaml", "services: {}\n");
+        for (name, text) in [("sub/more.yaml", "services: {}\n# more\n"), ("sub/.env", "X=1\n"), (".env", "Y=1\n")] {
+            let p = run(&shop, &facts(), "chat-1");
+            let id = p.id.unwrap_or_else(|| panic!("{:?}", p.problems));
+            put(&app(&shop), name, text);
+            assert!(confirm(&shop.dir, &id, &request(&shop, "chat-1"), &facts(), 1001).unwrap_err().contains("changed"), "{name}");
+        }
+    }
+
+    /// `before_compose`'s one problem for these files: (kind, field, file).
+    fn stopped(shop: &Shop) -> (String, String, String) {
+        let all = before_compose(&request(shop, "chat-1"), &[]);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(!run(shop, &facts(), "chat-1").ok, "the preview refuses it as well");
+        (all[0].kind.into(), all[0].field.clone().unwrap_or_default(), all[0].file.clone().unwrap_or_default())
+    }
+
+    #[test]
+    fn an_include_outside_is_refused() {
+        let outside = std::env::temp_dir().join(format!("ducky-other-{}.yaml", crate::api::uuid4()));
+        std::fs::write(&outside, "services: {}\n").unwrap();
+        let absolute = outside.to_string_lossy().replace('\\', "/");
+        for entry in [format!("'{absolute}'"), "../../../elsewhere.yaml".to_string(), format!("{{path: ok.yaml, env_file: '{absolute}'}}"), "{path: ok.yaml, project_directory: ../../..}".to_string()] {
+            let shop = shop_of("inc-out", &[("compose.yaml", format!("include:\n  - {entry}\nservices:\n  web:\n    image: nginx:1\n").as_str())], one_web(json!({})));
+            put(&app(&shop), "ok.yaml", "services: {}\n");
+            let (kind, field, file) = stopped(&shop);
+            assert_eq!((kind.as_str(), field.as_str()), ("blocked", "include.0"), "{entry}");
+            assert!(file.ends_with("compose.yaml"));
+        }
+        let _ = std::fs::remove_file(outside);
+    }
+
+    #[test]
+    fn an_include_inside_an_include_is_checked() {
+        let shop = shop_of("inc-deep", &[("compose.yaml", "include: [a/one.yaml]\nservices:\n  web:\n    image: nginx:1\n")], one_web(json!({})));
+        // Its paths count from its own folder: `two.yaml` is `a/two.yaml`.
+        put(&app(&shop), "a/one.yaml", "include: [two.yaml]\n");
+        put(&app(&shop), "a/two.yaml", "include: [one.yaml]\n");
+        assert!(before_compose(&request(&shop, "chat-1"), &[]).is_empty(), "a circle ends");
+        put(&app(&shop), "a/two.yaml", "include: [../../../../x.yaml]\n");
+        let (kind, field, file) = stopped(&shop);
+        assert_eq!((kind.as_str(), field.as_str()), ("blocked", "include.0"));
+        assert!(file.ends_with("a/two.yaml"), "{file}");
+    }
+
+    #[test]
+    fn an_extends_outside_is_refused() {
+        let text = |file: &str| format!("services:\n  web:\n    image: nginx:1\n    extends: {{file: '{file}', service: thing}}\n");
+        let shop = shop_of("ext-out", &[("compose.yaml", text("../../../x.yaml").as_str())], one_web(json!({})));
+        assert_eq!(stopped(&shop).1, "extends");
+        // Through a file that is fine itself, in a service nobody asked for.
+        let shop = shop_of("ext-deep", &[("compose.yaml", text("common.yaml").as_str())], one_web(json!({"read_only": true})));
+        put(&app(&shop), "common.yaml", "services:\n  thing:\n    read_only: true\n  other:\n    image: $NOT_NEEDED\n    extends: {file: 'https://example.org/x.git', service: y}\n");
+        let (kind, _, file) = stopped(&shop);
+        assert!(kind == "blocked" && file.ends_with("common.yaml"), "{kind} {file}");
+        put(&app(&shop), "common.yaml", "services:\n  thing:\n    read_only: true\n  other:\n    image: $NOT_NEEDED\n");
+        let p = run(&shop, &facts(), "chat-1");
+        assert!(p.ok, "{:?}", p.problems);
+        assert!(p.origins.contains(&"web.read_only from common.yaml".to_string()), "{:?}", p.origins);
+    }
+
+    #[test]
+    fn a_remote_include_is_refused_before_compose_runs() {
+        for address in ["oci://docker.io/x/y:latest", "https://github.com/x/y.git", "git@github.com:x/y.git", "github.com/x/y", "ssh://git@host/x.git", "${WHERE}"] {
+            let shop = shop_of("inc-remote", &[("compose.yaml", format!("include:\n  - path: '{address}'\nservices:\n  web:\n    image: nginx:1\n").as_str())], one_web(json!({})));
+            put(&app(&shop), ".env", "WHERE=oci://docker.io/x/y\n");
+            let all = before_compose(&request(&shop, "chat-1"), &[]);
+            assert_eq!(all.len(), 1, "{address}: {all:?}");
+            assert!(!all[0].message.contains("docker.io") && !all[0].message.contains("github"), "an address can hold a token");
+        }
+    }
+
+    #[test]
+    fn compose_file_in_env_is_shown_not_loaded_unseen() {
+        let shop = shop_of("compose-file", &[("compose.yaml", PLAIN)], one_web(json!({})));
+        put(&app(&shop), ".env", "COMPOSE_FILE=compose.yaml:prod.yaml\nCOMPOSE_PROFILES=a, b\n");
+        put(&app(&shop), "prod.yaml", "services:\n  web:\n    privileged: true\n");
+        let p = run(&shop, &facts(), "chat-1");
+        assert!(p.ok, "{:?}", p.problems);
+        assert!(p.notes.iter().any(|n| n.starts_with("COMPOSE_FILE in .env also names prod.yaml")), "{:?}", p.notes);
+        assert_eq!(p.profiles, ["a", "b"]);
+        assert!(!compose_args(&request(&shop, "chat-1"), "shop", &[]).iter().any(|arg| arg.contains("prod")));
+    }
+
+    #[test]
+    fn an_unset_variable_is_named() {
+        let text = "include: [sub/more.yaml]\nservices:\n  web:\n    image: nginx:${TAG}\n    hostname: ${NAME:-${OTHER}}\n    user: ${EMPTY}\n";
+        let shop = shop_of("unset", &[("compose.yaml", text)], one_web(json!({})));
+        put(&app(&shop), ".env", "TAG=s3cret-tag\nEMPTY=\n");
+        put(&app(&shop), "sub/more.yaml", "services:\n  extra:\n    image: nginx:$TAG\n    user: ${ONLY_HERE}\n");
+        put(&app(&shop), "sub/.env", "ONLY_HERE=1\n");
+        let p = run(&shop, &facts(), "chat-1");
+        assert_eq!(p.problems.iter().map(|x| x.message.as_str()).collect::<Vec<_>>(), ["missing value for OTHER"], "an included file has its own .env");
+        assert_eq!(p.problems[0].line, Some(5));
+        assert!(p.notes.iter().any(|n| n.starts_with("EMPTY is set but empty")), "{:?}", p.notes);
+        assert!(!result(&p).to_string().contains("s3cret-tag"));
+        // A second env file the person chose counts too.
+        put(&app(&shop), "local.env", "OTHER=web\n");
+        let f = Facts { env_files: vec![app(&shop).join("local.env")], ..facts() };
+        assert!(run(&shop, &f, "chat-1").ok);
+        let f = Facts { env_files: vec![app(&shop).join("gone.env")], ..facts() };
+        assert!(run(&shop, &f, "chat-1").problems.iter().any(|x| x.message == "cannot read the env file"));
+    }
+
+    #[test]
+    fn variables_read_defaults_escapes_and_each_other() {
+        let known: Env = [("SET".to_string(), "1".to_string()), ("NONE".to_string(), String::new())].into();
+        let of = |text: &str| {
+            let mut out = Vec::new();
+            holes(text, &known, &mut out);
+            out.into_iter().map(|(name, empty)| if empty { format!("{name} empty") } else { name }).collect::<Vec<_>>()
+        };
+        assert_eq!(of("a ${X} $Y_1 $$Z ${W:-d} ${V-d} ${U:?need} ü${T}"), ["X", "Y_1", "U", "T"]);
+        assert_eq!(of("${SET} $SET ${SET:-${A}} ${B:-${C}} ${B:+${D}} ${SET:+${E}}"), ["C", "E"]);
+        assert_eq!(of("$NONE ${NONE} ${NONE:-${F}} ${NONE-${G}} ${NONE:?need}"), ["NONE empty", "NONE empty", "F", "NONE"]);
+        assert_eq!(of("${OPEN ${SET"), ["OPEN"], "no closing brace");
+        let env = env_pairs("\u{feff}# c\nA=1 # one\nexport B = 'x # y'\nC=\"q\"\n#D=2\nE=\nword\n");
+        let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(pairs, [("A", "1"), ("B", "x # y"), ("C", "q"), ("E", "")]);
+    }
+
+    #[test]
+    fn sizes_are_read_in_megabytes() {
         assert_eq!(mem_mb(&json!("512m")), 512);
         assert_eq!(mem_mb(&json!("1g")), 1024);
         assert_eq!(mem_mb(&json!(1048576)), 1);

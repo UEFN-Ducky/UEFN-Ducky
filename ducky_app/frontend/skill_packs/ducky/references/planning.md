@@ -107,7 +107,11 @@ These are the mistakes that cost whole rounds. Plan for them at the start.
    one to answer. The harness's first case proves the start-up ran.
 7. **Budget the PC.** Compiling seats share one disk and one memory. Cap how many compile
    at once, give each a private target folder it deletes when done, and stop adding seats
-   when the disk is over 90% full.
+   when the disk is over 90% full. Heavy programs (Blender, a compiler, many browsers, a
+   local AI model: 2 GB and more each): at most two at once on a PC with 64 GB, one on
+   less. Seat only as many members as that feeds; ten that wait cost memory and do nothing.
+   Example: 12 parts to render means two or three seats with four to six parts each, and
+   the person hears "two Blenders at a time" before the start.
 8. **Budget the usage.** Many seats on the largest model hit the weekly limit together and
    the whole plan stops. Decide the model per section up front and stagger heavy steps.
 9. **A discovery round is named as one.** When a test round is expected to find defects,
@@ -266,7 +270,7 @@ many agents you can start.
 
 | Tool | Use it for |
 |---|---|
-| `ducky_swarm_create(from_plan=true)` | Seat the whole plan in one call: one seat per section. The profile comes from the section's `**Ducky:**` line, the model from its `Model:` line. The preview lists **Files** overlaps between sections; fix them, then `confirm=true`. Never hand-chain group and spawn tools. |
+| `ducky_swarm_create(from_plan=true)` | Seat the whole plan in one call: one seat per section. The profile comes from the section's `**Ducky:**` line, the model from its `Model:` line, its thinking level from `Thinking:` (none = off). The preview lists **Files** overlaps between sections; fix them, then `confirm=true`. Never hand-chain group and spawn tools. |
 | `ducky_group_invite(group_id, ducky, name, model)` then `ducky_plan_update_node(section, assignee=<member chat id>)` | One more seat later. Add the section and its steps first, WITHOUT an assignee; assigning it is what starts the member. |
 | `ducky_group_members(group_id)` | Who is seated, and their chat ids. |
 | `ducky_recycle_member(conv_id)` | A member whose context is bloated: same chat, fresh session. |
@@ -297,8 +301,9 @@ many agents you can start.
   plan with `ducky_get_plan(section=...)`, never the whole tree.
 - Results live in `.ducky/plans/<plan id>/notes/<step id>.md`. Read the result there; give
   seats the absolute path to another step's notes.
-- The lead plans and reviews; members build. The lead never messages members: every change
-  goes in the plan. End a waiting turn with one line: `WAITING: <what>`.
+- The lead plans and reviews; members build. Every change goes in the plan. Only a member
+  that must change course now gets a message: `ducky_agent_send(to=…, urgent=true)`
+  (skill `ducky/groups_and_lanes`). End a waiting turn with one line: `WAITING: <what>`.
 - When a member reports BLOCKED: decide once. A point for whoever can give it (with
   `after`), or `ducky_ask_user` when only the person can. Never ask the person the same
   thing twice.

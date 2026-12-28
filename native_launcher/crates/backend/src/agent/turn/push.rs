@@ -108,7 +108,7 @@ mod tests {
     fn rec(result: Value) -> ToolRecord {
         ToolRecord {
             id: "t1".into(), name: "ping".into(), arguments: json!({"a": 1}), started: 0.0, duration_ms: 12,
-            result, status: "success".into(), llm_content: String::new(), llm_tokens: 3,
+            result, status: "success".into(), llm_content: String::new(), llm_tokens: 3, steered: Vec::new(),
         }
     }
 

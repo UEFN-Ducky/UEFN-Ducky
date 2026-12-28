@@ -7,6 +7,7 @@ import { ModelSelector } from "./ModelSelector";
 import { InlineStopButton } from "./InlineStopButton";
 import { ChatRefText } from "./ChatRefText";
 import { PromptCopyButton } from "./PromptCopyButton";
+import { PreviewImage } from "./PreviewImage";
 
 // The editor opens at ~3 lines and auto-grows to fit its content up to a cap.
 const MIN_EDIT_HEIGHT = 66;
@@ -92,7 +93,7 @@ export function AttachmentStrip({
             }
             title={onPreview ? `Open ${att.name}` : att.name}
           >
-            <img src={src} alt={att.name} loading="lazy" className="message-bubble-attachment-image" />
+            <PreviewImage src={src} max={640} alt={att.name} loading="lazy" className="message-bubble-attachment-image" />
           </button>,
         );
       })}
@@ -124,7 +125,7 @@ export function AttachmentStrip({
             title={onPreview ? `Play ${att.name}` : att.name}
           >
             {poster ? (
-              <img src={poster} alt={att.name} className="message-bubble-attachment-image" />
+              <PreviewImage src={poster} max={640} alt={att.name} className="message-bubble-attachment-image" />
             ) : (
               <video src={att.media_url} muted preload="metadata" className="message-bubble-attachment-image" />
             )}

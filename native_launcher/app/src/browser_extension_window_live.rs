@@ -4,6 +4,7 @@
 //! `cargo test -p ducky-launcher --lib live_extension_window -- --ignored --test-threads=1`.
 
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 
 use super::live::*;
 use super::popup::{reset, sent};
@@ -111,10 +112,31 @@ fn live_extension_window_knows_the_page_and_has_its_size() {
 
 #[test]
 #[ignore = "starts a real WebView2"]
+fn live_extension_window_closes_when_the_keyboard_leaves_it_and_not_before() {
+    let pc = Pc::new();
+    let id = with_extension(&pc);
+    let (main, _) = window_of("main").unwrap();
+    fullscreen_live::shown(main);
+    let _ = unsafe { SetActiveWindow(main) }; // answers the one before it, here none
+    let closed = || sent().iter().any(|e| e["type"] == "browser_pane_close_window" && e["pane_id"] == POPUP).then_some(());
+    assert_eq!(open(POPUP, &format!("ducky-extension:{id}/popup"), "main", "keep")["ok"], json!(true));
+    set_bounds(POPUP, [700.0, 0.0, 320.0, 240.0], [1200.0, 800.0], true, "", Vec::new());
+    pc.answer(POPUP);
+    // It has the keyboard since before its page was there, and that one loads twice.
+    assert_eq!(wait_for(Duration::from_secs(2), closed), None);
+    let _ = unsafe { SetFocus(Some(main)) };
+    assert_eq!(wait_for(Duration::from_secs(5), closed), Some(()));
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
 fn live_extension_window_link_opens_as_a_page_tab() {
     let pc = Pc::new();
     let id = with_extension(&pc);
     open_popup(&pc, &id);
+    // Not on the first of its two loads: that one still has the browser's own `tabs.create`.
+    let here = pc.url("/here");
+    ends_with_title(POPUP, &format!("DONE {here} {here} 800x600 in no tab"));
     click(POPUP);
     let event = wait_for(Duration::from_secs(20), || opened(POPUP)).unwrap_or_else(|| panic!("nothing opened: {:?}", sent()));
     assert_eq!(event["url"], json!(pc.url("/linked")));

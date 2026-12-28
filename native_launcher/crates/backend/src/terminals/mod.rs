@@ -10,13 +10,16 @@ pub mod focus_guard;
 pub mod install_guard;
 pub mod manager;
 pub mod output;
+pub mod package_guard;
 pub mod path_env;
 pub mod plain_keys;
 pub mod resource_guard;
 pub mod run_durations;
 pub mod session;
 pub mod shells;
+pub mod simple; // a command that needs no shell
 pub mod tools;
+pub mod wait; // a wait that needs no shell
 
 use std::collections::HashMap;
 use std::path::Path;

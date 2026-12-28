@@ -1,5 +1,14 @@
-import type { EditorTab } from "../types/panel";
+import type { EditorDropZone, EditorTab } from "../types/panel";
 import { lowerDragShield, raiseDragShield } from "./dragShield";
+import {
+  connectTabDragChannel,
+  endRemoteTabDrag,
+  onTabMoved,
+  remoteDragTab,
+  sendTabDragEnd,
+  sendTabDragStart,
+  sendTabMoved,
+} from "./tabDragChannel";
 
 /** Custom MIME so tab drags never paste tab ids into editors as plain text. */
 export const EDITOR_TAB_DRAG_MIME = "application/x-ducky-editor-tab";
@@ -72,7 +81,16 @@ export function beginEditorTabDrag(tabId: string, groupId: string): void {
 export function endEditorTabDrag(): void {
   dragSession = null;
   lowerDragShield("tab");
+  sendTabDragEnd();
 }
+
+// Another window took the dragged tab: its `dragend` (if one still comes) has nothing to hand over.
+onTabMoved((tabId) => {
+  if (dragSession?.tabId !== tabId) return;
+  dragSession.dropped = true;
+  lowerDragShield("tab");
+  sendTabDragEnd();
+});
 
 export function markEditorTabDropped(): void {
   if (dragSession) dragSession.dropped = true;
@@ -103,29 +121,80 @@ export function setEditorTabDragData(dataTransfer: DataTransfer, tab: EditorTab,
   // so cross-window drops reconstruct the tab from this instead.
   dataTransfer.setData("text/plain", JSON.stringify({ [CROSS_WINDOW_KEY]: tab }));
   dataTransfer.effectAllowed = "copyMove";
+  sendTabDragStart(tab);
   dndLog("dragstart", { tabId: tab.id, groupId });
 }
 
-let externalDropHandler: ((tab: EditorTab) => void) | null = null;
+/** Where a tab from another window was let go: a square of a group, or beside a tab of its row. */
+export type ExternalDropPlace = {
+  groupId: string;
+  zone?: EditorDropZone;
+  beside?: { tabId: string; before: boolean };
+};
+type ExternalDropHandler = (tab: EditorTab, place?: ExternalDropPlace) => void;
+
+let externalDropHandler: ExternalDropHandler | null = null;
 
 /** Each window registers ONE handler that opens a tab dropped from another window. */
-export function setExternalTabDropHandler(fn: (tab: EditorTab) => void): () => void {
+export function setExternalTabDropHandler(fn: ExternalDropHandler): () => void {
+  connectTabDragChannel();
   externalDropHandler = fn;
   return () => {
     if (externalDropHandler === fn) externalDropHandler = null;
   };
 }
 
-/** True when the drop came from ANOTHER window and was handled (tab opened here;
- * the tab-registry claim then closes the source window's copy = move semantics). */
-export function handleExternalTabDrop(e: { dataTransfer: DataTransfer }): boolean {
-  if (dragSession) return false; // local drag — normal in-window path handles it
+type DropEditor = {
+  openTab: (tab: EditorTab, options?: { activate?: boolean }) => void;
+  openTabInZone: (tab: EditorTab, groupId: string, zone: EditorDropZone) => void;
+  reorderTabsInGroup: (groupId: string, draggedId: string, targetId: string, insertBefore: boolean) => void;
+};
+
+/** Open a tab from another window where it was let go. */
+export function openDroppedTab(editor: DropEditor, tab: EditorTab, place?: ExternalDropPlace): void {
+  if (!place) {
+    editor.openTab(tab, { activate: true });
+    return;
+  }
+  editor.openTabInZone(tab, place.groupId, place.zone ?? "center");
+  if (place.beside) editor.reorderTabsInGroup(place.groupId, tab.id, place.beside.tabId, place.beside.before);
+}
+
+/** How a focus window gives a tab away. `move` with the point it was let go at asks the launcher
+ * where that is; without one the tab gets a window of its own. */
+export type TabHandOver = {
+  move: (tab: EditorTab, at?: { screenX: number; screenY: number }) => void;
+  /** The window holds one tab: a window of its own is what it has. */
+  alone: () => boolean;
+};
+
+let tabHandOver: TabHandOver | null = null;
+
+export function setTabHandOver(next: TabHandOver): () => void {
+  tabHandOver = next;
+  return () => {
+    if (tabHandOver === next) tabHandOver = null;
+  };
+}
+
+export function getTabHandOver(): TabHandOver | null {
+  return tabHandOver;
+}
+
+/** True when the drop came from ANOTHER window and was handled: the tab opened here, at `place`,
+ * and the word `moved` closes the source window's copy (the tab-registry claim, if it is missed). */
+export function handleExternalTabDrop(e: { dataTransfer: DataTransfer }, place?: ExternalDropPlace): boolean {
+  const remote = remoteDragTab();
+  // Local drag: the normal in-window path handles it. A drag another window announced proves
+  // that a session still here lost its end.
+  if (dragSession && !remote) return false;
   let tab: EditorTab | null = null;
   try {
     tab = JSON.parse(e.dataTransfer.getData("text/plain") || "{}")[CROSS_WINDOW_KEY] ?? null;
   } catch {
     tab = null;
   }
+  tab ??= remote;
   if (!tab || typeof tab.id !== "string" || !tab.id) {
     dndLog("drop ignored — no cross-window tab payload", {
       types: Array.from(e.dataTransfer.types),
@@ -133,7 +202,11 @@ export function handleExternalTabDrop(e: { dataTransfer: DataTransfer }): boolea
     return false;
   }
   dndLog("cross-window drop", { tabId: tab.id, handler: !!externalDropHandler });
-  externalDropHandler?.(tab);
+  endRemoteTabDrag();
+  if (externalDropHandler) {
+    externalDropHandler(tab, place);
+    sendTabMoved(tab.id);
+  }
   return true;
 }
 
@@ -151,7 +224,7 @@ export function getEditorTabGroupDragData(dataTransfer: DataTransfer): string {
 
 export function isEditorTabDrag(e?: { dataTransfer?: DataTransfer }): boolean {
   if (workflowListDrag) return false;
-  if (dragSession) return true;
+  if (dragSession || remoteDragTab()) return true;
   if (!e?.dataTransfer) return false;
   const types = Array.from(e.dataTransfer.types);
   // Plan nest (and similar) also set text/plain — never treat those as tab splits.

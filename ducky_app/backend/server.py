@@ -11,9 +11,12 @@ import anyio
 def _with_steer(result, texts: list[str]):
     """Hand the person's mid-turn messages to the agent with this tool's result."""
     return _with_note(result, (
-        "[The person just sent this while you were working. It adds to your task; it replaces "
-        "or cancels earlier work only where it says so. Do what it asks, then finish everything "
-        "else they asked for earlier in this turn. Keep the turn going unless it asks you to stop.]\n"
+        "[The person just sent this while you were working and is waiting. Answer it in the chat now, "
+        "before any other tool call: every question in it, the answer in bold first, then what is done, left "
+        "or changed in short ## sections with lists; for an order alone, one bold sentence on what changes. "
+        "They never see your thoughts. It adds to your task; it replaces or cancels "
+        "earlier work only where it says so. Do what it asks, then finish everything else they asked for "
+        "earlier in this turn.]\n"
         + "\n\n".join(texts)
     ))
 

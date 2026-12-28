@@ -10,13 +10,16 @@ import time
 from collections import Counter, OrderedDict
 from concurrent.futures import Future
 from copy import copy as _shallow
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from frontend.atomic_json import write_json_atomic
 from frontend.chat_store import Conversation
 from frontend.ui_web.chats import conversations as _convs
 from frontend.ui_web.chats import lanes as _lanes
 from frontend.ui_web.chats import store as _store
+
+if TYPE_CHECKING:
+    from backend.store.repos.live_reply import LiveReply
 
 _writer_guard = threading.Lock()
 _host_refused: set[str] = set()  # chats whose refused message save was logged once
@@ -60,8 +63,11 @@ def _prepare_queued(key: Any, item: tuple[Any, ...]) -> tuple[Any, ...]:
     """Chat-writer thread, before the batch's write lock: the item with its rows encoded
     and sealed (``chats.prepare_save`` / ``prepare_run_message``) appended."""
     repo = _store._repo()
-    if isinstance(key, tuple):  # a checkpoint: (payload, msgs, idx, n, now, origin)
-        return (*item[:6], repo.prepare_run_message(item[0]))
+    if isinstance(key, tuple):  # a checkpoint: (payload, msgs, idx, n, now, origin, live)
+        started = time.perf_counter()
+        live = item[6]
+        prepared = repo.prepare_run_message(item[0]) if live is None else repo.prepare_run_message(item[0], live)
+        return (*item[:7], prepared, started)
     conv, project_root, origin = (*item, None)[:3]
     messages = list(getattr(conv, "messages", None) or []) or ([] if conv._cut else None)
     prepared = repo.prepare_save(
@@ -274,6 +280,13 @@ def save_conversation(
     ``full=True`` re-checks every message: the turn-end safety net for an old message
     edited in place without :meth:`Conversation.mark_dirty`."""
     with _store._conversation_lock(conv.id):
+        parked = conv._parked
+        if parked is not None:
+            flush_chat_saves(conv.id)
+            if full or not parked.stored(conv.id) or conv._cut or conv._dirty_from is not None or conv._dirty_rows:
+                parked.open(conv)
+                parked = None
+            # else every message is stored: what is left to save is the chat's own row
         if full:
             conv.mark_all_dirty()
         # A self-rename is made through the bridge while this runner owns an older
@@ -301,12 +314,12 @@ def save_conversation(
                 if held:
                     _convs._keep_newer_placement(conv, stored_doc)
                 _lanes._keep_stored_lanes(conv, stored_doc)
-            if queued is None:
+            if queued is None and parked is None:
                 _reload_if_stale(conv)
             snapshot = _shallow(conv)
             # ponytail: the whole list is copied (pointers only, ~20 us at 5,000) so loads
             # can read the queued copy; copy just the tail if that ever shows in a profile.
-            snapshot.swap_messages(list(conv.messages or []), None)
+            snapshot.swap_messages([] if parked is not None else list(conv.messages or []), None)
             snapshot._dirty_from = _delta_start(snapshot.messages, conv._dirty_from)
             rows = set(conv._dirty_rows)
             if queued is not None:
@@ -560,9 +573,11 @@ def upsert_in_flight_assistant(
     *,
     run_id: str,
     project_root: str | None = None,
+    live: LiveReply | None = None,
 ) -> None:
     """Replace the run's assistant after the last user message, or append if this run has
     none there (each turn of a run shares the run's id: an earlier turn's row stays).
+    *live*: the run's encoder, or its ``at_end()`` for the turn's last save.
 
     Mid-turn checkpoints and the final emit share one row so a hard kill cannot
     leave a stack of partial assistants, and a finished turn does not duplicate.
@@ -573,7 +588,7 @@ def upsert_in_flight_assistant(
         payload["run_id"] = rid
     if _store._use_db():
         with _store._conversation_lock(conv.id):
-            _upsert_run_row(conv, payload, rid, project_root)
+            _upsert_run_row(conv, payload, rid, project_root, live)
         return
     with _store._conversation_lock(conv.id):
         fresh = _convs.load_conversation(conv.id, project_root)
@@ -615,8 +630,11 @@ def _run_row_index(msgs: list[Any], rid: str) -> int:
 _PREFIX_STATS: OrderedDict[str, tuple[tuple[int, ...], int, frozenset[str]]] = OrderedDict()
 
 
-def _checkpoint_stats(conv_id: str, msgs: list[Any], idx: int) -> dict[str, int]:
-    """``_stats_for(msgs)``, with the rows before *idx* counted once per prefix.
+def _checkpoint_stats(
+    conv_id: str, msgs: list[Any], idx: int, count_one: Callable[[Any], tuple[int, frozenset[str]]] | None = None
+) -> dict[str, int]:
+    """``_stats_for(msgs)``, with the rows before *idx* counted once per prefix and the rest
+    by *count_one* (a running reply's counts each block once).
 
     ponytail: the prefix is matched by its rows' ids (one C-level pass), so a row edited in
     place below the in-flight row keeps its old counts until the next message save recounts
@@ -643,18 +661,112 @@ def _checkpoint_stats(conv_id: str, msgs: list[Any], idx: int) -> dict[str, int]
             _PREFIX_STATS.popitem(last=False)
     tail = set(paths)
     for message in msgs[idx:]:
-        c, p = message_stats(message)
+        c, p = (count_one or message_stats)(message)
         count += c
         tail |= p
     return {"tool_call_count": count, "file_count": len(tail)}
 
 
-def _upsert_run_row(conv: Conversation, payload: dict[str, Any], rid: str, project_root: str | None) -> None:
+class _OwnReply:
+    """What a running turn's copy holds instead of the whole chat: where its reply stands,
+    the counts of the rows before it, and the reply itself (the store has everything else)."""
+
+    def __init__(self, rid: str, idx: int, calls: int, paths: frozenset[str]) -> None:
+        self.rid = rid
+        self.idx = idx
+        self.calls = calls
+        self.paths = paths
+        self.reply: dict[str, Any] | None = None  # the newest one handed in
+        self.row_hash = ""  # its row's hash once written (the commit can still fail after)
+        self.moved = False  # someone else added or removed rows
+
+    def stored(self, conv_id: str) -> bool:
+        """The newest reply is what the store holds (nothing queued: the caller flushed)."""
+        if self.reply is None:
+            return True
+        return bool(self.row_hash) and self.row_hash in _store._repo().message_hashes_since(conv_id, self.idx)[2]
+
+    def open(self, conv: Conversation) -> None:
+        """Give *conv* its messages back: the stored ones, and its reply if that never landed.
+        Never on the chat-writer thread (it waits for the writer)."""
+        with _store._conversation_lock(conv.id):
+            if conv._parked is not self:
+                return
+            flush_chat_saves(conv.id)
+            msgs, rev, hashes = _store._repo().messages_get_rev(conv.id, with_hashes=True)
+            conv.swap_messages(msgs, None)
+            conv._dirty_from, conv._dirty_rows, conv._msg_rev, conv._base_hashes = None, set(), rev, hashes
+            if self.reply is not None and not (self.row_hash and self.row_hash in hashes):
+                idx = _run_row_index(msgs, self.rid)
+                idx = len(msgs) if idx < 0 else idx
+                conv.swap_messages([*msgs[:idx], self.reply, *msgs[idx + 1:]], idx)
+
+    def recount(self, conv_id: str) -> bool:
+        """Someone else's rows came or went: find the reply's place again from its old one on
+        (the store's rule, ``upsert_run_message``). False when rows before it are gone."""
+        from frontend.ui_web.session_files import message_stats
+
+        rows, rev, count = _store._repo().messages_since(conv_id, self.idx)
+        if rev is None or count < self.idx:
+            return False
+        at = _run_row_index(rows, self.rid)
+        before = rows if at < 0 else rows[:at]
+        for message in before:
+            calls, paths = message_stats(message)
+            self.calls += calls
+            self.paths |= paths
+        self.idx += len(before)
+        self.moved = False
+        return True
+
+
+def park_messages(conv: Conversation, run_id: str) -> None:
+    """A turn starts to run: *conv* lets go of the chat's messages, which are all stored, and
+    holds only the run's reply (Dec 25 2026: one running turn of a long chat held 56 MB).
+    Whoever asks for ``conv.messages`` gets them read again. A copy with changes not saved,
+    or older than the store, stays as it is."""
+    from frontend.ui_web.session_files import message_stats
+
+    rid = (run_id or "").strip()
+    if not rid or not isinstance(conv, Conversation) or not _store._use_db():
+        return
+    with _store._conversation_lock(conv.id):
+        flush_chat_saves(conv.id)
+        if conv._parked is not None or conv._cut or conv._dirty_from is not None or conv._dirty_rows or conv._msg_rev is None:
+            return
+        msgs = conv._messages
+        rev, count, _ = _store._repo().message_hashes_since(conv.id, len(msgs))
+        idx = _run_row_index(msgs, rid)
+        idx = len(msgs) if idx < 0 else idx
+        if rev != conv._msg_rev or count != len(msgs) or idx < len(msgs) - 1:
+            return
+        calls, paths = 0, set()
+        for message in msgs[:idx]:
+            c, p = message_stats(message)
+            calls += c
+            paths |= p
+        conv._messages, conv._base_hashes = [], None
+        conv._parked = _OwnReply(rid, idx, calls, frozenset(paths))
+
+
+def _upsert_run_row(
+    conv: Conversation, payload: dict[str, Any], rid: str, project_root: str | None, live: LiveReply | None = None
+) -> None:
     """Row store: queue only this turn's row on the chat writer (latest wins per run) and
     patch ``conv.messages`` the same way. The caller only enqueues: the write, its stats
     and the rev read run on the writer thread (_write_run_row). When the stored chat no
     longer matched this copy (someone else added a row) the next checkpoint reloads its
     tail first, so a later full save of this copy never writes over their rows."""
+    parked = conv._parked
+    if parked is not None and parked.rid == rid:
+        if parked.moved:
+            flush_chat_saves(conv.id)
+        if not parked.moved or parked.recount(conv.id):
+            parked.reply, parked.row_hash = payload, ""
+            conv.updated = time.time()
+            item = (payload, None, parked.idx, parked.idx + 1, conv.updated, conv, live)
+            _writer().submit_checkpoint(conv.id, rid, item)
+            return
     if getattr(conv, "_stale_tail", False):
         conv._stale_tail = False
         flush_chat_saves(conv.id)  # rare: a queued copy lands first, then read their tail
@@ -669,22 +781,44 @@ def _upsert_run_row(conv: Conversation, payload: dict[str, Any], rid: str, proje
     now = time.time()
     conv.updated = now
     conv.swap_messages(msgs, None)  # the queued row is this change; a later save is newer
-    _writer().submit_checkpoint(conv.id, rid, (payload, msgs, idx, len(msgs), now, conv))
+    _writer().submit_checkpoint(conv.id, rid, (payload, msgs, idx, len(msgs), now, conv, live))
 
 
 def _write_run_row(conv_id: str, item: tuple[Any, ...]) -> dict[str, Any]:
     """Chat-writer thread: write a queued checkpoint, then tell its chat object the new
     rev so the next save (the turn end's) goes by delta."""
-    payload, msgs, idx, n, now, origin = item[:6]
+    from frontend.ui_web.session_files import message_stats
+
+    payload, msgs, idx, n, now, origin, live = item[:7]
+    prepared, started = item[7:] if len(item) > 7 else (None, time.perf_counter())
+    parked = origin._parked
+    own = message_stats if live is None else lambda message: live.counts(message, message_stats)
+    if msgs is not None:
+        stats = _checkpoint_stats(conv_id, msgs, idx, own)
+    elif parked is not None:
+        calls, paths = own(payload)
+        stats = {"tool_call_count": parked.calls + calls, "file_count": len(parked.paths | paths)}
+    else:
+        stats = None  # the copy was opened meanwhile: its next save counts
     try:
         result = _store._repo().upsert_run_message(
-            conv_id, str(payload.get("run_id") or ""), payload, updated=now,
-            stats=_checkpoint_stats(conv_id, msgs, idx), prepared=item[6] if len(item) > 6 else None,
+            conv_id, str(payload.get("run_id") or ""), payload, updated=now, stats=stats, prepared=prepared,
         )
+        # The turn's next save waits by these two (_TurnCheckpoint._every).
+        origin._save_cost_s = time.perf_counter() - started
+        origin._save_row_bytes = len(prepared[3][2][5]) if prepared is not None else 0  # the sealed row
+        if msgs is None:
+            if parked is not None:
+                if parked.reply is payload and prepared is not None:
+                    parked.row_hash = prepared[2]
+                parked.moved = not result.get("skipped") and (result.get("seq"), result.get("count")) != (idx, n)
+            return result
     except Exception:
+        if msgs is None:
+            raise  # the parked copy still has the reply, marked as not stored
         origin.mark_all_dirty()  # the row never landed: the next save is whole
         raise
-    if result.get("skipped") or origin.messages is not msgs:
+    if result.get("skipped") or origin._messages is not msgs:
         return result  # gone, or a newer checkpoint or a reload replaced this copy
     if result.get("seq") == idx and result.get("count") == n == len(msgs):
         # The row is stored; only the rev moved. Rev and row count come from one

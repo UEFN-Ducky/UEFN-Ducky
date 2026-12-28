@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import unicodedata
@@ -78,12 +79,14 @@ _chat_keys: dict[tuple[str, str], bytes] = {}
 _sealing: set[tuple[str, str]] = set()
 
 # Opened titles, chat state and folder names: a sidebar lists every chat of a project on
-# each change, two DPAPI calls a chat without this.
+# each change, two DPAPI calls a chat without this. Kept under a digest of the sealed value:
+# the value itself is longer than its text, and no limit counted it (Dec 27 2026: 50 MB held).
 _OPENED_MAX = 4096
-_OPENED_MAX_CHARS = 16 * 1024 * 1024
+_OPENED_MAX_BYTES = 16 * 1024 * 1024  # as Python holds the texts (``sys.getsizeof``)
 _OPENED_ITEM_MAX = 256 * 1024
-_opened: OrderedDict[tuple[str, str], str] = OrderedDict()
-_opened_chars = 0
+_opened: OrderedDict[tuple[str, bytes], str] = OrderedDict()
+_opened_bytes = 0
+_opened_used: set[tuple[str, bytes]] = set()  # read or added since the last forget_unused
 
 
 def current() -> str:
@@ -179,24 +182,37 @@ def open_text(stored: str, account: str) -> str:
 
 def open_cached(stored: str, account: str) -> str:
     """:func:`open_text` for small values read over and over (titles, chat state, names)."""
-    global _opened_chars
+    global _opened_bytes
     if not is_sealed(stored) or len(stored) > _OPENED_ITEM_MAX:
         return open_text(stored, account)
-    memo = (account, stored)
+    memo = (account, hashlib.sha256(stored.encode("utf-8")).digest())
     with _lock:
         hit = _opened.get(memo)
         if hit is not None:
             _opened.move_to_end(memo)
+            _opened_used.add(memo)
             return hit
     text = open_text(stored, account)
     with _lock:
         if memo not in _opened:
             _opened[memo] = text
-            _opened_chars += len(text)
-        while _opened and (len(_opened) > _OPENED_MAX or _opened_chars > _OPENED_MAX_CHARS):
-            _, dropped = _opened.popitem(last=False)
-            _opened_chars -= len(dropped)
+            _opened_bytes += sys.getsizeof(text)
+        _opened_used.add(memo)
+        while _opened and (len(_opened) > _OPENED_MAX or _opened_bytes > _OPENED_MAX_BYTES):
+            gone, dropped = _opened.popitem(last=False)
+            _opened_used.discard(gone)
+            _opened_bytes -= sys.getsizeof(dropped)
     return text
+
+
+def forget_unused() -> None:
+    """Drop the opened values nobody read since the last call (the plugin host calls it every
+    few minutes). The sealed rows stay as they are: a dropped value is opened again."""
+    global _opened_bytes
+    with _lock:
+        for memo in [m for m in _opened if m not in _opened_used]:
+            _opened_bytes -= sys.getsizeof(_opened.pop(memo))
+        _opened_used.clear()
 
 
 def seal_blob(data: bytes, account: str) -> bytes:
@@ -214,13 +230,14 @@ def open_blob(raw: bytes, account: str) -> bytes:
 
 def forget() -> None:
     """Login funnel (``data_crypto.on_login_change``): opened values and keys go."""
-    global _opened_chars
+    global _opened_bytes
     from backend.store import sealed_files
 
     with _lock:
         _chat_keys.clear()
         _opened.clear()
-        _opened_chars = 0
+        _opened_used.clear()
+        _opened_bytes = 0
     _file_keys_done.clear()
     _file_keys_retry.clear()
     sealed_files.forget()

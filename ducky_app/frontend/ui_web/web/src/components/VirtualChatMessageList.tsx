@@ -1,4 +1,13 @@
-import { toolActivityId, useToolActivityTarget } from "../navigation/toolActivity";
+import { requestToolActivity, toolActivityId, useToolActivityTarget } from "../navigation/toolActivity";
+import {
+  chatMatchExpired,
+  clearChatMatch,
+  findChatMatch,
+  findMatchRange,
+  markChatMatch,
+  useChatMatchTarget,
+  type ChatMatchPlace,
+} from "../navigation/chatMatch";
 import {
   createContext,
   forwardRef,
@@ -30,6 +39,7 @@ import { ToolExecutionCard } from "./ToolExecutionCard";
 
 import { AgentActivityGroup } from "./AgentActivityGroup";
 import { ShowMeButtons } from "./ShowMeButtons";
+import { WebSources } from "./tool-cards/WebLookup";
 
 import type { ActivityLine } from "../utils/agentActivity";
 
@@ -123,6 +133,10 @@ const REACH_TOP_PX = 400;
 
 /** Fixed breathing room below the last turn. */
 const BOTTOM_SPACER_MIN_PX = 24;
+
+/** A jump to a search hit follows the layout this many frames at most, until it holds still. */
+const MATCH_JUMP_FRAMES = 120;
+const MATCH_STILL_FRAMES = 4;
 
 /** Distance from scroll bottom that still counts as "pinned to bottom". */
 const AT_BOTTOM_THRESHOLD_PX = 24;
@@ -309,6 +323,10 @@ const ChatRowView = memo(function ChatRowView({
             <div className="chat-waiting-note" role="status">
               Goes in at the agent's next step
             </div>
+          ) : row.unanswered ? (
+            <div className="chat-waiting-note" role="status">
+              The agent has your message. No answer yet
+            </div>
           ) : null}
         </div>
       </ChatCollapseScopeProvider>
@@ -385,7 +403,10 @@ const ChatRowView = memo(function ChatRowView({
 
   return (
     <ChatCollapseScopeProvider scope={scope}>
-      <div className="virtual-chat-message-list-item" data-chat-row-id={row.id}>
+      <div
+        className={`virtual-chat-message-list-item${row.kind === "bubble" && row.answer ? " is-answer" : ""}`}
+        data-chat-row-id={row.id}
+      >
         {body}
       </div>
     </ChatCollapseScopeProvider>
@@ -402,6 +423,8 @@ interface ChatTurnViewProps {
   continueRowId: string | null;
   /** Finished plan popup docks under this turn's query. */
   showPlan: boolean;
+  /** Row id inside this turn a search hit opened: mounted even above the shown tail. */
+  revealRowId: string | null;
 }
 
 /**
@@ -415,6 +438,7 @@ const ChatTurnView = memo(function ChatTurnView({
   speakRowId,
   continueRowId,
   showPlan,
+  revealRowId,
 }: ChatTurnViewProps) {
   const env = useChatRowEnv();
   const [planOpen, setPlanOpen] = useState(false);
@@ -422,10 +446,12 @@ const ChatTurnView = memo(function ChatTurnView({
   const [shownRows, setShownRows] = useState(TURN_ROW_PAGE);
   // A requested tool card above the mounted tail pulls the window up to it.
   const toolTarget = useToolActivityTarget(env.convId);
-  const targetIndex = toolTarget
-    ? turn.responses.findIndex((row) => rowHasTool(row, toolTarget.toolId))
-    : -1;
-  const need = targetIndex >= 0 ? turn.responses.length - targetIndex : 0;
+  const need = Math.max(
+    0,
+    ...turn.responses.map((row, i) =>
+      row.id === revealRowId || (toolTarget && rowHasTool(row, toolTarget.toolId)) ? turn.responses.length - i : 0,
+    ),
+  );
   const firstShown = Math.max(0, turn.responses.length - Math.max(shownRows, need));
   const showEarlier = useCallback(() => setShownRows((n) => n + TURN_ROW_PAGE), []);
   const lastRow = turn.responses[turn.responses.length - 1];
@@ -483,6 +509,7 @@ const ChatTurnView = memo(function ChatTurnView({
               />
             </div>
           ))}
+          {turnTools.length && lastRow?.kind === "bubble" ? <WebSources answer={lastRow.text} items={turnTools} /> : null}
           {turnTools.length ? <ShowMeButtons items={turnTools} className="virtual-chat-turn-showme" /> : null}
         </div>
       ) : null}
@@ -650,6 +677,12 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
     const inputHeightRef = useRef(0);
     const scrollPositionRef = useRef({ top: 0, height: 0, viewport: 0 });
     const followFrameRef = useRef(0);
+    const matchJumpRef = useRef(0);
+    const stopMatchJump = useCallback(() => {
+      if (matchJumpRef.current) cancelAnimationFrame(matchJumpRef.current);
+      matchJumpRef.current = 0;
+    }, []);
+    useEffect(() => stopMatchJump, [stopMatchJump]);
     const onReachTopRef = useRef(onReachTop);
     onReachTopRef.current = onReachTop;
 
@@ -673,6 +706,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
     }, []);
 
     const followLatest = useCallback(() => {
+      stopMatchJump();
       inputDirectionRef.current = 0;
       setFollowing(true);
       if (followFrameRef.current) cancelAnimationFrame(followFrameRef.current);
@@ -681,7 +715,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         scrollToBottom();
         applyWindowRef.current();
       });
-    }, [setFollowing, scrollToBottom]);
+    }, [setFollowing, scrollToBottom, stopMatchJump]);
 
     const setScrollerRef = useCallback((node: HTMLDivElement | null) => {
       if (scrollerElRef.current === node) return;
@@ -743,6 +777,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       let touchY: number | null = null;
       let draggingScrollbar = false;
       const intent = (direction: number) => {
+        stopMatchJump();
         inputDirectionRef.current = direction;
         inputHeightRef.current = scroller.scrollHeight;
         if (direction < 0) setFollowing(false);
@@ -770,6 +805,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         const bounds = scroller.getBoundingClientRect();
         if (event.clientX < bounds.right - Math.max(12, bounds.width - scroller.clientWidth)) return;
         draggingScrollbar = true;
+        stopMatchJump();
         setFollowing(false);
         inputDirectionRef.current = 0;
         inputHeightRef.current = scroller.scrollHeight;
@@ -821,7 +857,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         scroller.removeEventListener("scroll", onScroll);
         if (frame) window.cancelAnimationFrame(frame);
       };
-    }, [scrollerReady, setFollowing]);
+    }, [scrollerReady, setFollowing, stopMatchJump]);
 
     // Soft edge shadows while text is hidden above or below (chat.css, data-fade-*).
     useEffect(() => {
@@ -869,11 +905,12 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       (top: number) => {
         const scroller = scrollerElRef.current;
         if (!scroller) return;
+        stopMatchJump();
         inputDirectionRef.current = 0;
         setFollowing(false);
         scroller.scrollTo({ top, behavior: "auto" });
       },
-      [setFollowing],
+      [setFollowing, stopMatchJump],
     );
 
     // Turn objects keep their identity across frames unless a row inside them
@@ -1032,6 +1069,68 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       });
     }, [toolTarget, turns, chunks.length]);
 
+    // A search hit clicked in the sidebar: bring its words to the middle of the view.
+    const [revealRowId, setRevealRowId] = useState<string | null>(null);
+    const jumpToMatch = useCallback(
+      (place: ChatMatchPlace, query: string) => {
+        stopMatchJump();
+        inputDirectionRef.current = 0;
+        setFollowing(false);
+        setRevealRowId(place.rowId);
+        let frames = 0;
+        let still = 0;
+        const step = () => {
+          matchJumpRef.current = 0;
+          const scroller = scrollerElRef.current;
+          // The tab may still be coming on screen.
+          if (scroller && scroller.clientHeight > 0) {
+            if (place.tool) {
+              requestToolActivity(convId, toolActivityId(place.tool)); // opens the card too
+              return;
+            }
+            const el = Array.from(contentElRef.current?.querySelectorAll<HTMLElement>("[data-chat-row-id]") ?? [])
+              .find((node) => node.dataset.chatRowId === place.rowId);
+            const before = scroller.scrollTop;
+            if (el) {
+              const range = findMatchRange(el, query);
+              if (range) markChatMatch(range);
+              const box = range?.getBoundingClientRect?.() ?? el.getBoundingClientRect();
+              const view = scroller.getBoundingClientRect();
+              // Words not found on screen: the top of the message, which can be taller than the view.
+              const at = range ? box.top + box.height / 2 : box.top;
+              scroller.scrollTop = before + at - (view.top + scroller.clientHeight / 2);
+              still = Math.abs(scroller.scrollTop - before) < 1 ? still + 1 : 0;
+            } else {
+              const all = prevTurnsRef.current;
+              const index = all.findIndex((t) => t.query?.id === place.rowId || t.responses.some((r) => r.id === place.rowId));
+              if (index < 0) return;
+              const chunk = Math.floor(index / CHUNK_TURNS);
+              scroller.scrollTop = heightsRef.current.slice(0, chunk).reduce((a, b) => a + b, 0);
+              setWin({ start: Math.max(0, chunk - 1), end: Math.min(heightsRef.current.length - 1, chunk + 1) });
+            }
+          }
+          if (still < MATCH_STILL_FRAMES && ++frames < MATCH_JUMP_FRAMES) matchJumpRef.current = requestAnimationFrame(step);
+        };
+        matchJumpRef.current = requestAnimationFrame(step);
+      },
+      [convId, setFollowing, stopMatchJump],
+    );
+    const matchTarget = useChatMatchTarget(convId);
+    useEffect(() => {
+      if (!matchTarget) return;
+      if (chatMatchExpired(matchTarget)) {
+        clearChatMatch(convId, matchTarget);
+        return;
+      }
+      const place = findChatMatch(rows, matchTarget);
+      if (place === "older") onReachTopRef.current?.(); // one page; its rows run this again
+      else if (place) {
+        clearChatMatch(convId, matchTarget);
+        jumpToMatch(place, matchTarget.query);
+      }
+    }, [matchTarget, rows, convId, jumpToMatch]);
+    const revealTurnIdx = useMemo(() => turnIndexOfResponse(turns, revealRowId), [turns, revealRowId]);
+
     const { topPad, bottomPad } = useMemo(() => {
       void padTick;
       const h = heightsRef.current;
@@ -1149,6 +1248,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
                           speakRowId={i === speakTurnIdx ? lastSpeakRowId : null}
                           continueRowId={i === continueTurnIdx ? lastIncompleteRowId : null}
                           showPlan={planTurnIds?.has(turn.id) ?? false}
+                          revealRowId={i === revealTurnIdx ? revealRowId : null}
                         />
                       );
                     })}

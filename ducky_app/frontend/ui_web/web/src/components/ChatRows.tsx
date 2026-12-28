@@ -4,7 +4,7 @@ import { CtrlWheelZoomRoot } from "./CtrlWheelZoomRoot";
 import { DuckyParadeOverlay } from "./DuckyParade";
 import { VirtualChatMessageList, type VirtualChatMessageListHandle } from "./VirtualChatMessageList";
 import { buildActivityLines, splitTurnMessages } from "../utils/agentActivity";
-import { appendStreamRow, buildCommittedChatRows, coalesceActivityRows, type ChatRow } from "../utils/chatMessageGroups";
+import { appendStreamRow, buildCommittedChatRows, coalesceActivityRows, unansweredSteerIndex, type ChatRow } from "../utils/chatMessageGroups";
 
 type Messages = Parameters<typeof splitTurnMessages>[0];
 type Waiting = readonly { id: string; text: string }[];
@@ -68,6 +68,19 @@ export function useChatRowModel({
     return null;
   }, [liveRows]);
 
+  // Taken in but not answered yet: its bubble says so. Kept as one object while the agent
+  // thinks, so the bubble does not render again on every delta.
+  const unansweredAt = agentRunning ? unansweredSteerIndex(liveRows) : -1;
+  const unansweredRow = unansweredAt >= 0 ? liveRows[unansweredAt] : null;
+  const unanswered = useMemo(
+    (): ChatRow | null => (unansweredRow?.kind === "bubble" ? { ...unansweredRow, unanswered: true } : null),
+    [unansweredRow],
+  );
+  const shownRows = useMemo(
+    () => (unanswered ? liveRows.map((row, i) => (i === unansweredAt ? unanswered : row)) : liveRows),
+    [liveRows, unanswered, unansweredAt],
+  );
+
   // A message sent into the running turn shows at once, after everything said so far; the
   // turn's user_steered replaces it with the real bubble at its next step (Dec 11 2026: it
   // sat only in the Queued bar until then, minutes in a long step).
@@ -75,11 +88,11 @@ export function useChatRowModel({
     () =>
       agentRunning && waiting.length
         ? [
-            ...liveRows,
+            ...shownRows,
             ...waiting.map((w): ChatRow => ({ kind: "bubble", id: `waiting-${w.id}`, role: "user", text: w.text, waiting: true })),
           ]
-        : liveRows,
-    [liveRows, waiting, agentRunning],
+        : shownRows,
+    [shownRows, waiting, agentRunning],
   );
 
   const hasInlineTurnContent =

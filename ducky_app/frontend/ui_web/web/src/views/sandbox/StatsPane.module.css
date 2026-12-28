@@ -115,7 +115,9 @@
 
 .range {
   display: inline-flex;
+  flex-wrap: wrap;
   flex-shrink: 0;
+  max-width: 100%;
   align-self: flex-start;
   min-width: 0;
   margin: 0;
@@ -192,6 +194,7 @@
 .chart svg {
   display: block;
   width: 100%;
+  max-width: 760px; /* its text grows with it: wider, the numbers outgrow the page's */
   height: auto;
 }
 

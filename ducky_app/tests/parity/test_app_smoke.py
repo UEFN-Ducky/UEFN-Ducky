@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ APP = Path(__file__).resolve().parents[2]
 REPLY = "hello from the fake CLI"
 LISTEN = "wait for what I write next"  # the fake CLI works until the person writes again
 SEND = "look both up"  # the fake CLI sends two quick helpers, and waits for one until the person writes
+ANSWER_FIRST = "\n\n[Ducky: this message interrupts your job."  # steer.rs says it to an agent that takes user messages
 
 PLUGIN = {
     "id": "fake-cli",
@@ -159,10 +161,53 @@ def test_a_message_sent_while_the_agent_works_is_the_persons_own_and_no_tool_res
     assert "the file's own words" in read and asked not in read, read
     assert rust_store.call("wait_for_agent_idle", "mid", 60)[1]["result"] is True
     # Heard once: a message the agent never confirmed would run again as the next turn.
-    assert _replies("mid") == [f"heard: {asked}"]
+    # Ducky's word beside it is for the agent: the chat below keeps only what the person wrote.
+    [heard] = _replies("mid")
+    assert heard.startswith(f"heard: {asked}{ANSWER_FIRST}"), heard
     rows = chats.conv_get("mid", with_messages=True)["messages"]
     assert [m["role"] for m in rows] == ["user", "assistant"], rows
     assert [b["text"] for b in rows[-1]["blocks"] if b.get("type") == "user"] == [asked], rows[-1]
+
+
+def test_a_leads_urgent_message_reaches_its_working_member_and_stays_in_its_sub_plan(app_env, rust_store) -> None:
+    from backend.store.repos import plans
+
+    from .test_mcp_rust_tools import Agent, _text
+
+    _claude_chat("boss")
+    _claude_chat("seat")
+    roster = [{"member_conv_id": "boss"}, {"member_conv_id": "seat"}]
+    chats.conv_save("_no_project", {"id": "crew", "title": "Crew", "folder_id": "", "created": 1.0, "updated": 2.0, "sort_order": 1.0,
+                                     "is_group": True, "leader_conv_id": "boss", "group_members": roster}, messages=[])
+    chats.conv_save("_no_project", {**chats.conv_get("seat"), "parent_conv_id": "crew"}, messages=[])
+    assert rust_store.call("send_message", "seat", LISTEN, "agent", "claude-opus-5-5")[0] == 200
+    _wait((app_env / "listening").is_file, 90, "the member's turn")
+    step = {"id": "a", "content": "First", "status": "pending", "kind": "step", "body_markdown": "", "children": []}
+    section = {"id": "s", "content": "Build", "status": "pending", "kind": "subplan", "body_markdown": "Use folder A.", "assignee": "seat",
+               "children": [step]}
+    plans.plan_put("_no_project", "boss", "project", {
+        "id": "p1", "kind": "project", "chat_id": "boss", "title": "Ship", "overview": "", "body_markdown": "", "status": "open",
+        "created_at": time.time(), "updated_at": time.time(), "template_id": None, "nodes": [section]})
+    island = app_env / "island"
+    island.mkdir()
+    (island / "notes.txt").write_text("the file's own words", encoding="utf-8")
+    # The member's next tool call is where it gets it; the lead's call waits for that.
+    seat = Agent(rust_store, {"conv_id": "seat", "project_root": str(island)})
+    boss = Agent(rust_store, {"conv_id": "boss", "project_root": str(island)})
+    order = "Wrong folder: use B."
+    with ThreadPoolExecutor(1) as pool:
+        sending = pool.submit(boss.call, 1, "ducky_agent_send", {"to": "seat", "message": order, "urgent": True})
+        time.sleep(3)
+        read = _text(seat.call(1, "workspace_read_file", {"path": "notes.txt"}))
+        sent = json.loads(sending.result(timeout=60)["content"][0]["text"])  # the plan's tick line comes after it
+    assert "the file's own words" in read and order not in read, read
+    assert (sent["status"], sent["read"], sent["kept_in_plan"]) == ("sent", True, True), sent
+    _wait(lambda: any(_replies("seat")[:1]), 60, "the member's reply")  # its row can stand before its text
+    heard = _replies("seat")[0]
+    assert heard.startswith("heard: [ducky:agent-message] from boss (chat boss) [claude_code]"), heard
+    assert "Urgent, from your group leader" in heard and heard.endswith(order), heard
+    body = plans.plan_get("_no_project", "boss")["nodes"][0]["body_markdown"]
+    assert body.startswith("**From your lead, ") and order in body and body.endswith("Use folder A."), body
 
 
 def test_an_agents_quick_helpers_show_while_they_work_and_one_can_be_stopped(app_env, rust_store) -> None:
@@ -179,7 +224,8 @@ def test_an_agents_quick_helpers_show_while_they_work_and_one_can_be_stopped(app
     asked = "and where is the ship?"
     assert rust_store.call("send_message", "qh", asked, "agent", "claude-opus-5-5")[1]["result"].get("queued")
     assert rust_store.call("wait_for_agent_idle", "qh", 60)[1]["result"] is True
-    assert states() == [] and _replies("qh") == [f"heard: {asked}"]
+    [heard] = _replies("qh")
+    assert states() == [] and heard.startswith(f"heard: {asked}{ANSWER_FIRST}"), heard
     blocks = chats.conv_get("qh", with_messages=True)["messages"][-1]["blocks"]
     kept = [(b["helper"]["id"], b["helper"]["state"], b["helper"]["answer"]) for b in blocks if b["type"] == "tool_call"]
     assert kept == [("h1", "done", "by the harbour"), ("h2", "stopped", "")] and [b["text"] for b in blocks if b["type"] == "user"] == [asked], blocks
@@ -243,15 +289,22 @@ def test_the_first_screen_answers_fast(app_env, rust_store) -> None:
     assert not slow, slow
 
 
+def _read_json(path: Path) -> dict:
+    """{} while the file is missing or its writer still holds it (Windows then denies the read)."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 def test_the_tool_server_starts_with_the_app(app_env, rust_store) -> None:
     # Ducky-Backend's MCP passes every tool it doesn't run itself to this server
     # (mcp/passthrough.rs); without shared_mcp.json those tools have nowhere to go.
     rust_store.request("/__rs/health")
     shared = app_env / "UEFN-Ducky" / "shared_mcp.json"
-    _wait(shared.is_file, 90, f"{shared.name} from the tool server")
+    _wait(lambda: _read_json(shared).get("port"), 90, f"a port in {shared.name} from the tool server")
     from backend.bridge import shared_mcp
 
-    assert json.loads(shared.read_text(encoding="utf-8")).get("port"), shared.read_text(encoding="utf-8")
     _wait(shared_mcp._daemon_answers, 30, "the tool server to answer a hello")
 
 

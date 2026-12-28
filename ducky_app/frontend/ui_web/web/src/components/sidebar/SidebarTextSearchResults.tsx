@@ -184,7 +184,7 @@ export function SidebarTextSearchResults({
                       type="button"
                       className="sidebar-search-match-row selectable-text"
                       title={group.title}
-                      onClick={() => openChatMatch({ id: group.id, name: group.title })}
+                      onClick={() => openChatMatch({ id: group.id, name: group.title }, match)}
                     >
                       {highlightPreview(match.preview, debouncedQuery, caseSensitive)}
                     </button>

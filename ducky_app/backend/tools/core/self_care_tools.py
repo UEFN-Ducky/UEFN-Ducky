@@ -36,10 +36,11 @@ def _in_window(method: str, args: dict[str, Any], timeout_s: float = 90.0) -> di
 @mcp.tool()
 def ducky_health(detail: bool = False, pretty: bool = False) -> str:
     """Why is Ducky (or the PC) slow? One call: Ducky's window process (CPU over one second,
-    memory, threads, handles), its helper processes (WebView2, shells, servers), other Ducky
-    processes (leftover tool servers flagged), sandbox programs, terminals, disk use, UEFN's
-    memory, the PC's memory and top apps — and ``findings``: the likely causes in plain words,
-    each with its fix (a ducky_self_care action, or what the person should do). Tell the person
+    memory, threads, handles), ``memory``: who uses the memory in one line and a list that adds up
+    (Ducky itself, each chat by title with its agent, shells, programs and containers, the Linux
+    VM), and the chats' programs that ended in the last ten minutes; sandbox programs, terminals,
+    disk use, UEFN's memory, the PC's memory and top apps — and ``findings``: the likely causes in
+    plain words, each with its fix (a ducky_self_care action, or what the person should do). Tell the person
     what it found, in their words, before fixing. detail=true adds the latest UI-lag report."""
     return tool_json(_in_window("ducky_health_snapshot", {"detail": bool(detail)}), pretty=pretty)
 

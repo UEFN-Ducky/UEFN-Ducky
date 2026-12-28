@@ -31,6 +31,7 @@ NiagaraSystem asset yields a NiagaraActor.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -1080,6 +1081,18 @@ def finalize_niagara_system(system_path: str) -> dict:
 _MESH_SHAPES = ("sphere", "box", "cylinder", "cone", "torus", "capsule", "disc")
 
 
+def _sizes(name: str, *values: Any) -> List[float]:
+    """Sizes of a mesh to make, each more than 0 and no NaN or infinity: UEFN builds those
+    into a broken mesh and can crash on it."""
+    try:
+        out = [float(v) for v in values]
+    except (TypeError, ValueError):
+        out = [math.nan]
+    if not all(math.isfinite(v) and v > 0 for v in out):
+        raise ValueError(f"{name} must be more than 0 (got {', '.join(map(str, values))})")
+    return out
+
+
 def create_niagara_mesh(
     asset_name: str,
     shape: str = "sphere",
@@ -1099,6 +1112,10 @@ def create_niagara_mesh(
     look by passing ``material`` (a project material/MI) instead of using Niagara
     ``override_materials``.
     """
+    # Before an existing mesh is deleted for the new one.
+    [radius], [height] = _sizes("radius", radius), _sizes("height", height)
+    dims = _sizes("size", *list(size or [100.0, 100.0, 100.0])[:3])
+    scales = _sizes("scale", *list(scale)[:3]) if scale else []
     prims = getattr(unreal, "GeometryScript_Primitives", None)
     new_assets = getattr(unreal, "GeometryScript_NewAssetUtils", None)
     if prims is None or new_assets is None:
@@ -1122,7 +1139,6 @@ def create_niagara_mesh(
     opts = unreal.GeometryScriptPrimitiveOptions()
     xf = unreal.Transform()
     steps = max(4, min(int(steps), 64))
-    dims = [float(v) for v in (size or [100.0, 100.0, 100.0])][:3]
     while len(dims) < 3:
         dims.append(dims[-1])
     if kind == "sphere":
@@ -1145,13 +1161,12 @@ def create_niagara_mesh(
     else:
         prims.append_disc(mesh, opts, xf, float(radius), steps)
 
-    if scale:
+    if scales:
         transforms = getattr(unreal, "GeometryScript_MeshTransforms", None)
         if transforms is not None:
-            vals = [float(v) for v in list(scale)[:3]]
-            while len(vals) < 3:
-                vals.append(1.0)
-            transforms.scale_mesh(mesh, unreal.Vector(*vals), unreal.Vector(0.0, 0.0, 0.0))
+            while len(scales) < 3:
+                scales.append(1.0)
+            transforms.scale_mesh(mesh, unreal.Vector(*scales), unreal.Vector(0.0, 0.0, 0.0))
 
     create_opts = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
     result = new_assets.create_new_static_mesh_asset_from_mesh(mesh, path, create_opts)

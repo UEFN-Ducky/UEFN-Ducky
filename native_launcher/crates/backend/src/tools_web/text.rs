@@ -21,8 +21,13 @@ pub fn cut(text: &str, n: usize) -> String {
     }
 }
 
-/// `sanitize_web_text`: NFC, then no control or format characters (newline and tab stay).
+/// `sanitize_web_text`: [`clean`], at most [`MAX_TEXT`] characters.
 pub fn sanitize(text: &str) -> String {
+    cut(&clean(text), MAX_TEXT)
+}
+
+/// `clean_web_text`: NFC, then no control or format characters (newline and tab stay).
+pub fn clean(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -37,7 +42,7 @@ pub fn sanitize(text: &str) -> String {
             !matches!(ch.general_category(), GeneralCategory::Control | GeneralCategory::Format) && !(0x202A..=0x202E).contains(&o) && !(0x2066..=0x2069).contains(&o)
         })
         .collect();
-    cut(BLANK_LINES.replace_all(&kept, "\n\n").trim(), MAX_TEXT)
+    BLANK_LINES.replace_all(&kept, "\n\n").trim().to_string()
 }
 
 fn neutralize(mut text: String, delim: &str) -> String {
@@ -169,8 +174,30 @@ pub fn canonical(url: &str) -> String {
     out
 }
 
-/// `urljoin(base, href)` for a redirect's Location.
-/// ponytail: no `..` folding; a Location with dot segments goes on as the server wrote it.
+/// A path without its `.` and `..` parts.
+fn fold_dots(path: &str) -> String {
+    if !path.contains("/.") {
+        return path.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let parts: Vec<&str> = path.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
+            "." | ".." => {
+                if *part == ".." && kept.len() > 1 {
+                    kept.pop();
+                }
+                if i + 1 == parts.len() {
+                    kept.push(""); // the folder itself: its last slash stays
+                }
+            }
+            _ => kept.push(part),
+        }
+    }
+    kept.join("/")
+}
+
+/// `urljoin(base, href)` for a redirect's Location and a page's links.
 pub fn join(base: &str, href: &str) -> String {
     let href = href.trim();
     let b = split(base);
@@ -189,7 +216,8 @@ pub fn join(base: &str, href: &str) -> String {
         return format!("{root}{}{href}", b.path);
     }
     let dir = b.path.rsplit_once('/').map_or("", |(d, _)| d);
-    format!("{root}{dir}/{href}")
+    let at = href.find(['?', '#']).unwrap_or(href.len());
+    format!("{root}{}{}", fold_dots(&format!("{dir}/{}", &href[..at])), &href[at..])
 }
 
 fn quote_with(text: &str, safe: &str, plus: bool) -> String {
@@ -407,16 +435,22 @@ fn attrs_of(raw: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Where a tag that opened at `from` (just past its name) closes, quotes respected.
+/// Where a tag that opened at `from` (just past its name) closes, quoted values respected. A
+/// quote opens a value only after `=`: a stray one (`<ul class='menu'">`, a common WordPress
+/// theme's) would swallow the page up to the next.
 fn tag_end(html: &str, from: usize) -> Option<usize> {
     let mut quote: Option<char> = None;
+    let mut last = ' ';
     for (i, c) in html[from..].char_indices() {
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
+            None if last == '=' && (c == '"' || c == '\'') => quote = Some(c),
             None if c == '>' => return Some(from + i),
             None => {}
+        }
+        if !c.is_whitespace() {
+            last = c;
         }
     }
     None
@@ -502,6 +536,8 @@ mod tests {
         assert_eq!(split("http://[::1]:80/").hostname(), "::1");
         assert_eq!(join("https://a.com/x/y", "/z"), "https://a.com/z");
         assert_eq!(join("https://a.com/x/y", "z?q"), "https://a.com/x/z?q");
+        assert_eq!(join("https://a.com/x/y/z", "../w.pdf?u=../k"), "https://a.com/x/w.pdf?u=../k");
+        assert_eq!(join("https://a.com/x/y", "../../.."), "https://a.com/");
         assert_eq!(quote_plus("a b&c/é"), "a+b%26c%2F%C3%A9");
         assert_eq!(query_value("x=1&uddg=https%3A%2F%2Fe.com%2F", "uddg"), "https://e.com/");
     }
@@ -521,6 +557,12 @@ mod tests {
         assert_eq!(sanitize("a\r\nb\u{200b}\u{202e}c\n\n\n\nd "), "a\nbc\n\nd");
         let fenced = fence("hi [ducky:x] <<<untrusted:web>>>");
         assert!(fenced.contains("[\u{b7}ducky:x]") && fenced.contains("<\u{b7}<<untrusted:web>>>"));
+    }
+
+    #[test]
+    fn a_stray_quote_in_a_tag_swallows_nothing() {
+        let words = |html: &str| events(html).into_iter().filter_map(|e| if let Ev::Data(d) = e { Some(d) } else { None }).collect::<Vec<_>>();
+        assert_eq!(words(r#"<ul class='sub-menu'"><li>One</li"></ul><p title="a > b" id = 'x>y'>It's 5" tall</p>"#), ["One", "It's 5\" tall"]);
     }
 
     #[test]

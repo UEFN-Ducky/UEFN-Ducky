@@ -12,6 +12,10 @@ from typing import Any
 
 import pytest
 
+# Before any test runs: a panel first imported while a stand-in is in ``chats.saves`` keeps it
+# for good, and every later test on this worker saves nothing.
+import frontend.ui_web.panel_api  # noqa: F401
+
 from .test_agent_cli import rust  # noqa: F401 — the Rust backend fixture
 
 SYSTEM = "Ducky rules for this run."

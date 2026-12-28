@@ -1,0 +1,106 @@
+.pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.head,
+.line,
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.head {
+  font-size: 12.5px;
+}
+
+.again,
+.more {
+  margin-left: auto;
+}
+
+.muted {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.clean {
+  color: var(--green);
+}
+
+.warn {
+  color: var(--amber);
+  font-size: 12px;
+}
+
+.error {
+  color: var(--red);
+  font-size: 12px;
+}
+
+.chip,
+.badge {
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--tab-active);
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.chip[data-severity="critical"],
+.badge[data-severity="critical"] {
+  color: var(--red);
+}
+
+.chip[data-severity="high"],
+.badge[data-severity="high"] {
+  color: var(--amber);
+}
+
+.chip[data-severity="medium"],
+.badge[data-severity="medium"] {
+  color: var(--yellow);
+}
+
+.chip[aria-pressed="true"] {
+  border-color: currentcolor;
+}
+
+.list,
+.ids {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.list > li {
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.name {
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.fix {
+  color: var(--green);
+  font-size: 12px;
+}
+
+.ids {
+  padding: 6px 0 0 12px;
+  font-size: 12px;
+}

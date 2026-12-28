@@ -255,7 +255,9 @@ pub fn plan_create(ops: &Operations, feed: &dyn Feed, me: &Caller, held: &Previe
 pub fn plan_service_action(ops: &Operations, feed: &dyn Feed, me: &Caller, held: &Previews, name: &str, action: &str, revision: &str, now: u64) -> Planned {
     let (name, action) = (name.trim(), action.trim());
     if !SERVICE_ACTIONS.contains(&action) {
-        return Planned::Done(failed(&format!("action must be one of {}.", SERVICE_ACTIONS.join(", ")), "bad_action"));
+        // The tool's other actions (pause, rename, ...) are done before this: named here too.
+        let all = [SERVICE_ACTIONS, crate::mcp::catalog::CONTAINER_ACTIONS].concat().join(", ");
+        return Planned::Done(failed(&format!("action must be one of {all}."), "bad_action"));
     }
     if action == "rebuild" {
         if revision.trim().is_empty() {
@@ -685,7 +687,9 @@ mod tests {
         assert_eq!(answered(restart(&ops))["job_id"], job["job_id"], "a retry while it runs is the same job");
         engine.unblock();
         let id = job["job_id"].as_u64().unwrap();
+        let began = std::time::Instant::now();
         while status(&ops, &me("chat-a"), id)["phase"] != "succeeded" {
+            assert!(began.elapsed() < Duration::from_secs(30), "the job did not end well in 30 s");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(engine.runs().len(), 2);
@@ -786,7 +790,9 @@ mod tests {
         }
         assert_eq!(answered(plan_service_action(&ops, &shop, &a, &held, "ghost", "start", "", NOW))["code"], "not_found");
         assert_eq!(answered(plan_service_action(&ops, &shop, &a, &held, "api", "rebuild", "", NOW))["code"], "needs_preview");
-        assert_eq!(answered(plan_service_action(&ops, &shop, &a, &held, "api", "down -v", "", NOW))["code"], "bad_action");
+        let bad = answered(plan_service_action(&ops, &shop, &a, &held, "api", "down -v", "", NOW));
+        assert_eq!(bad["code"], "bad_action");
+        assert_eq!(bad["error"], "action must be one of start, stop, restart, rebuild, recover, pause, resume, kill, rename.");
         assert_eq!(answered(plan_create(&ops, &shop, &a, &held, "nope", NOW))["code"], "not_found");
         assert!(engine.runs().is_empty());
     }

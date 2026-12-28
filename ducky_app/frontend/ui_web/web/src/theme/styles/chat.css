@@ -2202,6 +2202,12 @@
   color: var(--fg);
 }
 
+/* The words of a clicked search hit (markChatMatch), the sidebar match's color. */
+::highlight(ducky-chat-match) {
+  background-color: color-mix(in srgb, var(--amber) 35%, transparent);
+  color: var(--fg);
+}
+
 .voice-settings-row {
   margin-top: 12px;
   display: flex;
@@ -2890,6 +2896,14 @@
   line-height: var(--chat-line-height, 1.8);
 }
 
+/* The answer to a message sent into the running turn: full text color and room above and below set
+   it apart from the grey working notes. Never a line, a box or a tint. */
+.virtual-chat-message-list-item.is-answer {
+  --chat-body-color: var(--chat-answer-color, var(--fg));
+  --chat-list-color: var(--chat-answer-color, var(--fg));
+  margin: 14px 0 16px;
+}
+
 /* MessageBubble */
 .message-bubble-user-wrap {
   width: 100%;
@@ -3124,7 +3138,8 @@
   align-items: flex-start;
   gap: 8px;
   margin: 8px 0 2px;
-  padding: 0 8px;
+  /* With the group's own 4px: the same left edge as a reply's text. */
+  padding: 0 8px 0 12px;
   color: var(--fg-dim);
   font-family: var(--chat-text-font);
   font-size: var(--chat-text-size, 14px);
@@ -3149,6 +3164,8 @@
   opacity: 1;
 }
 
+/* Its tools' row is small; so is the row of a thought beside the answer to the person. */
+.agent-activity-group.agent-activity-group--quiet .agent-activity-group-header,
 .agent-activity-group-said + .agent-activity-group-header-row .agent-activity-group-header {
   font-size: 11.5px;
 }
@@ -3576,8 +3593,7 @@
 
 .agent-activity-panel-body {
   margin-top: 4px;
-  padding: 8px 10px 8px 30px;
-  border-left: 1px solid var(--border);
+  padding: 8px 10px 8px 31px;
   max-height: calc(1.45em * 5);
   overflow: hidden;
 }
@@ -5576,6 +5592,244 @@
   opacity: 1;
 }
 
+/* ── Web lookups: one grey line for a round, a plain list when opened, chips under the answer.
+   No box, no tint and no line at the side: indent, weight and room do the work. ── */
+.web-site-icon {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+/* Sites draw their icons for a white page: a dark one is lost on a dark theme without this. */
+img.web-site-icon {
+  box-sizing: border-box;
+  padding: 1px;
+  background: #fff;
+}
+
+.web-site-icon--letter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  color: var(--fg-dim);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.web-site-icons {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 3px;
+}
+
+.agent-activity-group-label.web-round-label {
+  flex: 0 1 auto;
+}
+
+.web-round-facts {
+  flex: 0 100000 auto; /* in a narrow chat this gives way: a label 0.2px too short already loses two letters */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-round-facts::before {
+  content: "·";
+  margin-right: 6px;
+}
+
+.web-round-body {
+  padding: 4px 0 4px 18px;
+}
+
+.web-round-body .agent-activity-step-thought {
+  padding: 0 0 8px;
+}
+
+.web-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--fg-dim);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.web-step {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.web-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.web-step-say {
+  overflow-wrap: anywhere;
+}
+
+/* Under a page's line, text starts where its words do, past the icon. */
+.web-step--page > :not(.web-step-head) {
+  margin-left: 24px;
+}
+
+.web-hits {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.web-hit {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.web-hit > .web-site-icon {
+  margin-top: 1px;
+}
+
+.web-hit-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.web-hit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+}
+
+.web-link {
+  min-width: 0;
+  color: var(--fg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+
+a.web-link:hover,
+a.web-link:focus-visible {
+  text-decoration: underline;
+}
+
+.web-dim {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.web-lines {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.web-lines--failed {
+  color: var(--red);
+}
+
+.web-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--fg);
+}
+
+.web-asks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.web-ask-trouble {
+  flex-basis: 100%;
+  color: var(--muted);
+}
+
+.web-ask-open {
+  padding: 3px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.web-ask-open:hover,
+.web-ask-open:focus-visible {
+  border-color: var(--muted);
+}
+
+.web-more {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.web-more:hover,
+.web-more:focus-visible {
+  color: var(--fg);
+}
+
+.web-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 8px 14px;
+}
+
+.web-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 3px 10px 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.web-source > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-source:hover,
+.web-source:focus-visible {
+  color: var(--fg);
+  border-color: var(--muted);
+}
+
 /* Every web tool is web blue, each in a shade of its own. */
 .tool-execution-card-shell--web-search {
   --tool-cat-web: #38bdf8;
@@ -7159,8 +7413,7 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
-  border-left: 1px solid var(--border-light);
-  margin-left: 9px;
+  margin-left: 10px;
 }
 
 .context-usage-panel-breakdown-subrow {

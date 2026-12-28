@@ -92,9 +92,10 @@ import {
 } from "../plugin-ui";
 import { installPanelPushBus, subscribePanelPush } from "../hooks/usePanelPushBus";
 import { usePluginContributions } from "../hooks/usePluginContributions";
-import { installFileDeleteListener, installFileRenameListener, installTabRegistryListener, openInBackground, openOrFocusTab, reportOpenTabs, reportOpenTabsNow } from "../tabs/tabRegistryClient";
+import { installFileDeleteListener, installFileRenameListener, installTabRegistryListener, letTabGo, openInBackground, openOrFocusTab, reportOpenTabs, reportOpenTabsNow } from "../tabs/tabRegistryClient";
 import { useAppearance } from "../theme/AppearanceContext";
-import { setExternalTabDropHandler } from "../utils/editorTabDrag";
+import { openDroppedTab, setExternalTabDropHandler } from "../utils/editorTabDrag";
+import { onTabMoved } from "../utils/tabDragChannel";
 import { chatTabsKey, syncChatTabTitles } from "../utils/chatTabTitles";
 import { DEFAULT_TERMINAL_SHELL, type TerminalShell } from "../terminal/types";
 import { TerminalHeaderBridge } from "../components/TerminalHeaderBridge";
@@ -636,10 +637,18 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
     );
   }, [closeTabInLayout, openTab, openTabsRef]);
 
-  // Tab dropped here from ANOTHER window: open it (the registry claim closes the source).
+  // Tab dropped here from ANOTHER window: open it where it was let go.
   useEffect(() => {
-    return setExternalTabDropHandler((tab) => openTab(tab, { activate: true }));
-  }, [openTab]);
+    return setExternalTabDropHandler((tab, place) =>
+      openDroppedTab({ openTab, openTabInZone, reorderTabsInGroup }, tab, place),
+    );
+  }, [openTab, openTabInZone, reorderTabsInGroup]);
+
+  // A tab of ours was dropped on another window: our copy goes at once.
+  useEffect(
+    () => onTabMoved((tabId) => void letTabGo(tabId, openTabsRef, closeTabInLayout)),
+    [closeTabInLayout, openTabsRef],
+  );
 
   // File renamed: rename the tab in place (VS Code behavior), never orphan it.
   useEffect(() => {
@@ -722,7 +731,7 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
   // our copy immediately (move semantics) instead of waiting for the claim
   // broadcast, whose just-claimed race guard could leave a duplicate behind.
   // Drag tear-off passes screen coords (join/create at drop point). Right-click
-  // Focus has no point → solo window, same as sidebar Focus.
+  // "Move to a new window" has no point → solo window, same as sidebar Focus.
   const detachToFocus = useCallback(
     async (tab: EditorTab, at?: { screenX: number; screenY: number }) => {
       if (at) {
@@ -731,13 +740,13 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
       } else {
         await openFocus(tab.id, tab.name, { solo: true });
       }
-      closeTabInLayout(tab.id);
+      letTabGo(tab.id, openTabsRef, closeTabInLayout);
       if (isDiscordPluginTabId(tab.id)) {
         // Keep the dock panel hidden while Discord lives in the focus window.
         setDiscordTabOpen(true);
       }
     },
-    [openFocus, openFocusAtPoint, closeTabInLayout],
+    [openFocus, openFocusAtPoint, closeTabInLayout, openTabsRef],
   );
 
   const doCloseTab = useCallback(

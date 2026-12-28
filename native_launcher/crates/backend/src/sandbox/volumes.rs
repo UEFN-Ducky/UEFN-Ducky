@@ -14,7 +14,7 @@
 //! record on every recreate. One writer at a time; detach never deletes data, and a volume
 //! attached elsewhere is not deleted until it is detached.
 
-#![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+#![allow(clippy::disallowed_methods)] // sync code: async callers wrap it in spawn_blocking, as [`tab`] does
 
 // ponytail: hung off this file so `sandbox/mod.rs` stays untouched; move to mod.rs when it next changes.
 #[path = "volume_attach.rs"]
@@ -23,12 +23,15 @@ pub mod attach;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::ops::{Deref, DerefMut};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+use super::panel::{refusal, unsupported};
+use crate::api::Api;
 
 /// How long a delete confirmation stays good, in seconds.
 pub const CONFIRM_SECS: u64 = 120;
@@ -272,6 +275,141 @@ pub fn engine_volumes(json: &str) -> Result<Vec<EngineVolume>, String> {
         .collect())
 }
 
+/// One container that holds a volume.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct User {
+    /// Empty for a lone container.
+    pub stack: String,
+    /// The service, or the lone container's plain name.
+    pub service: String,
+    /// The engine's container name.
+    pub container: String,
+    pub writes: bool,
+    pub running: bool,
+}
+
+/// Who uses this engine volume, attached ones included, writers first. A container outside
+/// Ducky's record is a refusal.
+pub fn users(volume: &str) -> Result<Vec<User>, String> {
+    let v = super::containers::live_volumes()?.by_engine(volume).ok_or_else(|| format!("{volume} is not a volume Ducky knows"))?;
+    let filter = format!("volume={volume}");
+    let names = podman_text(&["ps", "--all", "--filter", &filter, "--format", "{{.Names}}"], 30)?;
+    let names: Vec<&str> = names.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inspect: Vec<&str> = ["container", "inspect"].into_iter().chain(names).collect();
+    users_of(&v, &podman_text(&inspect, 30)?)
+}
+
+/// [`users`] from a `podman container inspect` answer. A container is known when it carries the
+/// owner's chat and is of the volume's own stack or project, or is attached ([`attach`]).
+fn users_of(v: &Volume, inspected: &str) -> Result<Vec<User>, String> {
+    let list: Vec<Value> = serde_json::from_str(inspected.trim()).map_err(|e| format!("podman container inspect: {e}"))?;
+    let mut out = Vec::new();
+    for c in &list {
+        let mounts: Vec<&Value> = c["Mounts"].as_array().into_iter().flatten().filter(|m| m["Name"] == v.engine.as_str()).collect();
+        if mounts.is_empty() {
+            continue;
+        }
+        let container = c["Name"].as_str().unwrap_or_default().trim_start_matches('/').to_string();
+        let label = |key: &str| c["Config"]["Labels"][key].as_str().unwrap_or_default();
+        let known = (label("ducky.chat") == v.key.chat).then(|| {
+            let project = label("com.docker.compose.project");
+            if project.is_empty() {
+                let name = Some(label("ducky.container")).filter(|n| !n.is_empty()).unwrap_or(&container).to_string();
+                let ours = v.mounts.contains(&container) || label("ducky.project") == v.key.project || v.attached_to.contains_key(&format!("container:{name}"));
+                return ours.then(|| (String::new(), name));
+            }
+            let service = label("com.docker.compose.service").to_string();
+            let is = |stack: &str| super::vm::stacks::project_name(&v.key.chat, stack) == project;
+            if is(&v.key.project) {
+                return Some((v.key.project.clone(), service));
+            }
+            v.attached_to.keys().filter_map(|t| t.split_once('/')).find(|(stack, s)| *s == service && is(stack)).map(|(stack, _)| (stack.to_string(), service.clone()))
+        });
+        let Some((stack, service)) = known.flatten() else {
+            return Err(format!("{container} uses {}/{} and is not in Ducky's record; remove that container first", v.key.project, v.key.name));
+        };
+        // A paused or restarting container still holds the volume.
+        let running = c["State"]["Running"] == true || matches!(c["State"]["Status"].as_str(), Some("running" | "paused" | "restarting" | "stopping"));
+        out.push(User { stack, service, container, writes: mounts.iter().any(|m| m["RW"] != false), running });
+    }
+    out.sort_by(|a, b| (!a.writes, &a.stack, &a.service, &a.container).cmp(&(!b.writes, &b.stack, &b.service, &b.container)));
+    Ok(out)
+}
+
+/// Podman's answer in Ducky's VM, only while its engine runs (nothing is woken).
+pub(crate) fn podman_text(args: &[&str], seconds: u64) -> Result<String, String> {
+    use super::vm::engine::{self, Paths};
+    let e = engine::started().ok_or("the container engine is not running")?;
+    let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(args);
+    let ran = engine::run_limited(cmd, std::time::Duration::from_secs(seconds)).map_err(|error| error.to_string())?;
+    if ran.ok { Ok(ran.stdout) } else { Err(format!("podman {} failed: {}", args.first().unwrap_or(&""), ran.stderr.trim())) }
+}
+
+/// The tab's calls; `name` is the panel method.
+pub async fn tab(_api: Arc<Api>, name: &'static str, args: Map<String, Value>) -> Value {
+    if name != "sandbox_volume_create" {
+        return unsupported(name);
+    }
+    if let Some(later) = super::platform_notice::later_here("new_volume") {
+        return later;
+    }
+    tokio::task::spawn_blocking(move || {
+        let store = match super::containers::live_volumes() {
+            Ok(store) => store,
+            Err(error) => return refusal("unknown", error, None),
+        };
+        if super::vm::engine::started().is_none() {
+            return refusal("disconnected", "The container engine is not running; nothing was made.".into(), Some("Start it in the Sandbox tab, then try again."));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        create_answer(store, &args, &|podman| podman_text(podman, 60).map(|_| ()), now)
+    })
+    .await
+    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+}
+
+/// The most characters a hand-made volume's note keeps.
+const NOTE_MAX: usize = 200;
+
+/// `sandbox_volume_create(name, project, chat_id, note)`: an empty volume with the record a
+/// stack's own volume gets. With no chat named, the one chat that has volumes in that project
+/// owns it. Every other field (`driver`, …) is refused as in a stack file.
+fn create_answer(store: &Volumes, args: &Map<String, Value>, podman: &dyn Fn(&[&str]) -> Result<(), String>, now: u64) -> Value {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    let (name, project, note) = (text("name"), text("project"), text("note"));
+    let mut chat = text("chat_id");
+    if chat.is_empty() {
+        let mut owners: Vec<String> = store.chats().into_iter().filter(|c| store.list(c).iter().any(|v| v.key.project == project)).collect();
+        if owners.len() != 1 {
+            return refusal("invalid", "A volume belongs to a chat; nothing was made.".into(), Some("Open the Sandbox tab from the chat that will use it."));
+        }
+        chat = owners.remove(0);
+    }
+    if note.chars().count() > NOTE_MAX || note.chars().any(char::is_control) {
+        return refusal("invalid", format!("A note is one line of at most {NOTE_MAX} characters; nothing was made."), None);
+    }
+    let spec: Map<String, Value> = args.iter().filter(|(k, v)| !v.is_null() && !["name", "project", "note", "chat_id"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let v = match store.create(&chat, &project, &name, spec, now) {
+        Ok(v) => v,
+        Err(error) => return refusal("invalid", error, None),
+    };
+    let labels = [format!("ducky.chat={chat}"), format!("ducky.stack={project}"), format!("ducky.note={note}")];
+    let mut make = vec!["volume", "create"];
+    for label in labels.iter().take(if note.is_empty() { 2 } else { 3 }) {
+        make.extend(["--label", label.as_str()]);
+    }
+    // No `--ignore`: an engine volume of that name with no record holds data, so it is no empty one.
+    make.push(&v.engine);
+    if let Err(error) = podman(&make) {
+        let _ = store.forget(std::slice::from_ref(&v.engine));
+        return refusal("conflict", format!("{project}/{name} was not made: {error}"), None);
+    }
+    json!({"ok": true, "volume": format!("{project}/{name}"), "id": v.engine})
+}
+
 /// The owner of an engine volume with no record: its `ducky.chat` label when the label names
 /// it, else the chat part of its name. None for a name Ducky never makes ([`engine_name`]).
 fn found_key(v: &EngineVolume) -> Option<VolumeKey> {
@@ -425,6 +563,32 @@ impl Volumes {
     /// refused, Ducky names and places project volumes itself. All or none. Returns
     /// declared name -> engine name: the checked native mapping the stack runs with.
     pub fn declare(&self, chat: &str, project: &str, kind: Kind, decls: &Value, now: u64) -> Result<BTreeMap<String, String>, String> {
+        self.declare_as(chat, project, kind, decls, now, false)
+    }
+
+    /// One new volume made by hand, recorded as [`Self::declare`] records a stack's. A name
+    /// that is taken, kept data included, is refused.
+    pub fn create(&self, chat: &str, project: &str, name: &str, spec: Map<String, Value>, now: u64) -> Result<Volume, String> {
+        let made = self.declare_as(chat, project, Kind::Volume, &json!({ name: spec }), now, true)?;
+        made.get(name).and_then(|engine| self.by_engine(engine)).ok_or_else(|| format!("{project}/{name} was not recorded"))
+    }
+
+    /// The volume with this engine name.
+    pub fn by_engine(&self, engine: &str) -> Option<Volume> {
+        self.lock().volumes.get(engine).cloned()
+    }
+
+    /// The data of `engine` was replaced: a page or a delete confirmation from before is stale.
+    pub fn data_replaced(&self, engine: &str, now: u64) -> Result<(), String> {
+        let mut ix = self.lock();
+        let Some(v) = ix.volumes.get_mut(engine) else { return Ok(()) };
+        v.revision += 1;
+        v.last_used = now;
+        self.save(&ix)
+    }
+
+    /// [`Self::declare`]; with `new_only` a name that has a volume is refused.
+    fn declare_as(&self, chat: &str, project: &str, kind: Kind, decls: &Value, now: u64, new_only: bool) -> Result<BTreeMap<String, String>, String> {
         owner_ok(chat, project)?;
         let empty = serde_json::Map::new();
         let map = match decls {
@@ -451,6 +615,9 @@ impl Volumes {
         let mut ix = self.lock();
         for key in &keys {
             if let Some(v) = ix.volumes.get(&Self::current(&ix, key)) {
+                if new_only {
+                    return Err(format!("{}/{} is taken; pick another name", key.project, key.name));
+                }
                 if v.key != *key || v.kind != kind {
                     if ix.links.contains_key(&v.engine) && v.key.chat == key.chat && v.key.project == key.project {
                         return Err(format!("volume {}: {} holds kept data under that name; switch to it or delete it first", key.name, v.engine));
@@ -678,7 +845,7 @@ impl Volumes {
             return Err(format!("{} changed since you looked; nothing was switched", cur.key.name));
         }
         if !cur.mounts.is_empty() || !cur.dependents.is_empty() {
-            return Err(format!("{} is in use by {:?}; stop it first", cur.key.name, cur.mounts.iter().chain(&cur.dependents).collect::<Vec<_>>()));
+            return Err(format!("{} is in use by {:?}; stop it first", cur.key.name, cur.mounts.union(&cur.dependents).collect::<Vec<_>>()));
         }
         if !cur.attached_to.is_empty() {
             return Err(format!("{} is attached to {}; detach it first", cur.key.name, cur.attached_to.keys().cloned().collect::<Vec<_>>().join(", ")));
@@ -743,15 +910,25 @@ impl Volumes {
         Ok(engine)
     }
 
-    /// A container stopped or was removed. The data stays.
+    /// A container stopped or was removed. The data stays. A lone container is its own
+    /// dependent ([`Volumes::mount`]'s `stack`), so that goes with it; a stack's stays.
     pub fn unmount(&self, engine: &str, container: &str) -> Result<(), String> {
         let mut ix = self.lock();
         if let Some(v) = ix.volumes.get_mut(engine) {
-            if v.mounts.remove(container) {
+            let (mounted, leaned) = (v.mounts.remove(container), v.dependents.remove(container));
+            if mounted || leaned {
                 v.revision += 1;
             }
         }
         self.save(&ix)
+    }
+
+    /// `chat`'s container was deleted: every volume it held is free to be removed.
+    pub fn container_gone(&self, chat: &str, container: &str) -> Result<(), String> {
+        for v in self.list(chat).iter().filter(|v| v.mounts.contains(container) || v.dependents.contains(container)) {
+            self.unmount(&v.engine, container)?;
+        }
+        Ok(())
     }
 
     /// `down` / stop / before a rebuild: the project's containers and stacks are gone, the
@@ -851,7 +1028,7 @@ impl Volumes {
         ix.pending.retain(|_, p| p.expires >= now);
         let v = Self::find_any(&ix, chat, project, name)?;
         if !v.mounts.is_empty() || !v.dependents.is_empty() {
-            return Err(format!("{project}/{name} is in use by {:?}; stop it first", v.mounts.iter().chain(&v.dependents).collect::<Vec<_>>()));
+            return Err(format!("{project}/{name} is in use by {:?}; stop it first", v.mounts.union(&v.dependents).collect::<Vec<_>>()));
         }
         if !v.attached_to.is_empty() {
             return Err(format!("{project}/{name} is attached to {}; detach it first", v.attached_to.keys().cloned().collect::<Vec<_>>().join(", ")));
@@ -950,6 +1127,112 @@ mod tests {
         engine
     }
 
+    /// One container of `podman container inspect`, mounting `engine`.
+    fn seen(name: &str, engine: &str, rw: bool, status: &str, labels: Value) -> Value {
+        json!({"Name": name, "State": {"Status": status, "Running": status == "running"}, "Config": {"Labels": labels},
+               "Mounts": [{"Type": "volume", "Name": engine, "RW": rw}]})
+    }
+
+    fn of_stack(stack: &str, service: &str) -> Value {
+        json!({"ducky.chat": CHAT, "com.docker.compose.project": crate::sandbox::vm::stacks::project_name(CHAT, stack), "com.docker.compose.service": service})
+    }
+
+    #[test]
+    fn an_attached_reader_is_a_user() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop(&vols, &fake);
+        vols.attach(CHAT, "shop/db", "blog/report", how(Mode::Ro), &[], 2).unwrap();
+        vols.attach(CHAT, "shop/db", "container:tool", how(Mode::Ro), &[], 3).unwrap();
+        let v = vols.by_engine(&engine).unwrap();
+        let list = json!([
+            seen("blog-report-1", &engine, false, "exited", of_stack("blog", "report")),
+            seen("ducky-chat-1-tool-1", &engine, false, "paused", json!({"ducky.chat": CHAT, "ducky.container": "tool"})),
+            seen("shop-db-1", &engine, true, "running", of_stack("shop", "db")),
+            // The engine's filter may answer more than was asked: another volume's container is no user.
+            seen("other", "some-other-volume", true, "running", json!(null)),
+        ]);
+        let got = users_of(&v, &list.to_string()).unwrap();
+        let short: Vec<(&str, &str, bool, bool)> = got.iter().map(|u| (u.stack.as_str(), u.service.as_str(), u.writes, u.running)).collect();
+        assert_eq!(short, [("shop", "db", true, true), ("", "tool", false, true), ("blog", "report", false, false)], "writers first");
+        assert_eq!(got[0].container, "shop-db-1");
+    }
+
+    #[test]
+    fn a_stranger_refuses() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop(&vols, &fake);
+        let v = vols.by_engine(&engine).unwrap();
+        let mut other_chat = of_stack("shop", "db");
+        other_chat["ducky.chat"] = json!("chat-2");
+        for labels in [json!(null), other_chat, of_stack("blog", "report"), json!({"ducky.chat": CHAT, "ducky.container": "tool"})] {
+            let list = json!([seen("shop-db-1", &engine, true, "running", of_stack("shop", "db")), seen("stray", &engine, false, "exited", labels.clone())]);
+            let error = users_of(&v, &list.to_string()).unwrap_err();
+            assert!(error.contains("stray") && error.contains("shop/db"), "{labels}: {error}");
+        }
+        assert!(users_of(&v, "not json").is_err());
+    }
+
+    fn by_hand(vols: &Volumes, args: Value, ran: &Mutex<Vec<String>>, answer: Result<(), String>) -> Value {
+        create_answer(vols, args.as_object().unwrap(), &|a| { ran.lock().unwrap().push(a.join(" ")); answer.clone() }, 5)
+    }
+
+    #[test]
+    fn a_hand_made_volume_has_an_owner() {
+        let (vols, ran) = (Volumes::in_memory(), Mutex::new(Vec::new()));
+        let out = by_hand(&vols, json!({"name": "uploads", "project": "shop", "chat_id": CHAT, "note": "product photos"}), &ran, Ok(()));
+        assert_eq!((out["ok"].as_bool(), out["id"].as_str()), (Some(true), Some("ducky-vol-chat-1.shop.uploads")), "{out}");
+        let v = vols.own(CHAT, "shop/uploads").unwrap();
+        assert_eq!((v.state, v.generation, v.found), (State::Attached, 1, false));
+        let said = ran.lock().unwrap()[0].clone();
+        assert_eq!(said, format!("volume create --label ducky.chat={CHAT} --label ducky.stack=shop --label ducky.note=product photos {}", v.engine));
+        // A stack that declares it gets this very volume.
+        assert_eq!(vols.declare(CHAT, "shop", Kind::Volume, &json!({"uploads": null}), 6).unwrap()["uploads"], v.engine);
+        // No chat named: the project's one owner; with none, nothing is made.
+        assert_eq!(by_hand(&vols, json!({"name": "cache", "project": "shop"}), &ran, Ok(()))["ok"], true);
+        assert_eq!(vols.list(CHAT).len(), 2);
+        assert_eq!(by_hand(&vols, json!({"name": "cache", "project": "nobodys"}), &ran, Ok(()))["code"], "invalid");
+        // The engine refused: no record stays.
+        let failed = by_hand(&vols, json!({"name": "logs", "project": "shop", "chat_id": CHAT}), &ran, Err("volume already exists".into()));
+        assert!(failed["error"].as_str().unwrap().contains("already exists"), "{failed}");
+        assert!(vols.own(CHAT, "shop/logs").is_err());
+    }
+
+    #[test]
+    fn a_taken_name_is_refused() {
+        let (vols, fake, ran) = (Volumes::in_memory(), Fake::new(), Mutex::new(Vec::new()));
+        shop(&vols, &fake);
+        let ask = json!({"name": "db", "project": "shop", "chat_id": CHAT});
+        assert!(by_hand(&vols, ask.clone(), &ran, Ok(()))["error"].as_str().unwrap().contains("taken"));
+        vols.clear(CHAT, 3).unwrap(); // kept data still has its name
+        assert!(by_hand(&vols, ask, &ran, Ok(()))["error"].as_str().unwrap().contains("taken"));
+        assert!(ran.lock().unwrap().is_empty(), "the engine was never asked");
+        assert_eq!(vols.list(CHAT)[0].state, State::Retained, "a refusal changes nothing");
+    }
+
+    #[test]
+    fn a_driver_is_refused() {
+        let (vols, ran) = (Volumes::in_memory(), Mutex::new(Vec::new()));
+        for (field, value) in [("driver", json!("local")), ("driver_opts", json!({"type": "nfs"})), ("external", json!(true))] {
+            let mut ask = json!({"name": "share", "project": "shop", "chat_id": CHAT});
+            ask[field] = value;
+            let out = by_hand(&vols, ask, &ran, Ok(()));
+            assert!(out["error"].as_str().unwrap().contains(field), "{out}");
+        }
+        for name in ["", "../db", "Shop DB"] {
+            assert_eq!(by_hand(&vols, json!({"name": name, "project": "shop", "chat_id": CHAT}), &ran, Ok(()))["ok"], false, "{name}");
+        }
+        assert!(vols.list(CHAT).is_empty() && ran.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replaced_data_makes_an_older_confirmation_stale() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop(&vols, &fake);
+        let c = vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 10).unwrap();
+        vols.data_replaced(&engine, 11).unwrap();
+        assert!(vols.confirm_delete(Actor::LocalPerson, CHAT, &c.token, &fake, 12).unwrap_err().contains("changed"));
+    }
+
     #[test]
     fn stop_start_and_down_up_keep_name_and_data() {
         let (vols, fake) = (Volumes::in_memory(), Fake::new());
@@ -965,6 +1248,26 @@ mod tests {
         assert_eq!((v.generation, v.state), (1, State::Attached));
         assert!(v.mounts.is_empty() && v.dependents.is_empty());
         assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
+    }
+
+    /// A deleted container's volume said "in use by [that container]" until the whole
+    /// sandbox was cleared: nothing took the container out of the index.
+    #[test]
+    fn a_deleted_containers_volume_can_be_removed_and_another_users_can_not() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop(&vols, &fake);
+        for c in ["lone-1", "lone-2"] {
+            vols.mount(CHAT, "shop", "db", c, c, 2).unwrap();
+        }
+        let ask = || vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 3);
+        vols.container_gone(CHAT, "lone-1").unwrap();
+        let held = ask().unwrap_err();
+        assert!(held.contains("lone-2") && !held.contains("lone-1"), "{held}");
+        vols.container_gone("another-chat", "lone-2").unwrap();
+        assert!(ask().is_err(), "another chat's delete frees nothing here");
+        vols.container_gone(CHAT, "lone-2").unwrap();
+        vols.confirm_delete(Actor::LocalPerson, CHAT, &ask().unwrap().token, &fake, 3).unwrap();
+        assert_eq!(fake.get(&engine), None);
     }
 
     #[test]
@@ -1170,8 +1473,10 @@ mod tests {
         let c = vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 10).unwrap();
         vols.mount(CHAT, "shop", "db", "c1", "shop", 11).unwrap();
         assert!(vols.confirm_delete(Actor::LocalPerson, CHAT, &c.token, &fake, 12).unwrap_err().contains("changed"));
-        // Live mount: refused up front.
-        assert!(vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 13).unwrap_err().contains("in use"));
+        // Live mount: refused up front, naming a container that also depends on it once.
+        vols.lock().volumes.get_mut(&engine).unwrap().dependents.insert("c1".into());
+        let refused = vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 13).unwrap_err();
+        assert!(refused.contains("in use") && refused.matches("c1").count() == 1, "{refused}");
         vols.down(CHAT, "shop", 14).unwrap();
         // Expired.
         let c = vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 15).unwrap();

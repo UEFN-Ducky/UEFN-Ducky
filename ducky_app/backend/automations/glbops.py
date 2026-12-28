@@ -193,6 +193,9 @@ def bounds(gltf: dict[str, Any], binary: bytearray, *, points: bool = False):
     if lo[0] == math.inf:
         raise ValueError("That model has no geometry to measure.")
     mass = [t / count for t in total] if points and count else [(a + b) / 2 for a, b in zip(lo, hi)]
+    # UEFN can crash on a model moved or scaled by a NaN.
+    if not all(math.isfinite(v) for v in (*lo, *hi, *mass)):
+        raise ValueError("That model has points that are not numbers. Export it again.")
     return (lo, hi, mass) if points else (lo, hi)
 
 
@@ -221,9 +224,12 @@ def _num(inputs: dict[str, Any], cfg: dict[str, Any], key: str) -> float | None:
         if raw in (None, ""):
             continue
         try:
-            return float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{key.title()} must be a number, not {raw!r}.") from exc
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = math.nan
+        if not math.isfinite(value):
+            raise ValueError(f"{key.title()} must be a number, not {raw!r}.")
+        return value
     return None
 
 
@@ -265,8 +271,9 @@ def fit_box(cfg: dict[str, Any], inputs: dict[str, Any], folder: Path) -> dict[s
     if cfg.get("stretch") is True:
         scale = [r if r is not None else 1.0 for r in ratios]
     else:  # keep proportions: the tightest given side wins
-        factor = min(r for r in ratios if r is not None)
-        scale = [factor] * 3
+        scale = [min((r for r in ratios if r is not None), default=math.inf)] * 3
+    if not all(math.isfinite(s) and s > 0 for s in scale):
+        raise ValueError("That model is flat on the side you set. Set another side.")
     _wrap(gltf, scale=scale)
     new = [size[i] * scale[i] for i in range(3)]
     return {"ok": True, "outputs": {"mesh": _save(gltf, binary, folder, source)},

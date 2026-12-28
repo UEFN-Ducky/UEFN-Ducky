@@ -167,7 +167,8 @@ describe("team bar progress", () => {
     await waitFor(() => expect(screen.queryByText("Verse lead")).toBeNull());
     expect(api.set_muted).toHaveBeenCalledWith("verse-group", true);
     expect(screen.getByText("MUTED")).toBeTruthy();
-    expect(screen.getByText("50%")).toBeTruthy();
+    // The plan can load after the rows on a busy machine.
+    await screen.findByText("50%");
     expect(screen.queryByRole("button", { name: /agents$/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Unmute Verse" }));
     await screen.findByText("Verse lead");

@@ -86,6 +86,8 @@ pub const FILTERS: &[(&str, usize, &str)] = &[
 const ATTEMPT_VAR: &str = "WALLS_LIVE_ATTEMPT";
 const OK: &str = "walls-attempt: ok";
 const DENIED: &str = "walls-attempt: denied";
+/// Printed right before the probe touches a handle number: Windows may end it there.
+const TOUCHING: &str = "walls-touching-handle";
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(90);
 /// What owned sandboxes, home folders and single files are called.
 const OWNED: &str = "walls-live-";
@@ -130,7 +132,10 @@ fn run_attempt(argv: &[String]) -> Result<String, String> {
             let rel = arg(4).unwrap_or("");
             fs::read_to_string(if rel.is_empty() { link.to_path_buf() } else { link.join(rel) }).map_err(e)
         }
-        "handle" => read_handle(arg(1)?),
+        "handle" => {
+            println!("{TOUCHING}");
+            read_handle(arg(1)?)
+        }
         "run" => {
             let env: Vec<(String, String)> = serde_json::from_str(arg(1)?).map_err(|x| x.to_string())?;
             let mut cmd = Command::new(arg(2)?);
@@ -341,9 +346,10 @@ fn unique() -> String {
     format!("{OWNED}{}-{nanos}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The real backend binary: the `sandbox-exec` helper every walled start goes through.
+/// The real backend binary: the `sandbox-exec` helper every walled start goes through
+/// (`WALLS_LIVE_BACKEND` names one built elsewhere).
 fn helper_exe() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_Ducky-Backend"))
+    std::env::var_os("WALLS_LIVE_BACKEND").map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_Ducky-Backend")), PathBuf::from)
 }
 
 fn has_git() -> bool {
@@ -758,8 +764,17 @@ impl Outcome {
     fn of(argv: &[&str], t: Transcript) -> Self {
         assert!(!t.timed_out, "attempt {argv:?} hung; a hang is a failure, never a denial\n{}", t.text());
         let verdict = Self::verdict_in(&t.stdout)
+            .or_else(|| Self::ended_at_the_handle(&t))
             .unwrap_or_else(|| panic!("the walled child never ran attempt {argv:?}; a child that cannot start proves nothing\n{}", t.text()));
         Self { argv: argv.iter().map(|s| s.to_string()).collect(), t, verdict }
+    }
+
+    /// Walls that check handles strictly (Windows ARM64) end a process that touches a number
+    /// which is no handle of its own. After [`TOUCHING`] that end is the refusal; before it, the
+    /// child never got to its attempt.
+    fn ended_at_the_handle(t: &Transcript) -> Option<Result<String, String>> {
+        let refused = t.stdout.contains(TOUCHING) && t.stderr.contains("Windows status 0xC0000008");
+        refused.then(|| Err("no such handle in here: Windows ended the process (0xC0000008)".into()))
     }
 
     /// The probe's verdict in a child's stdout: the first line holding a marker, read from
@@ -2037,12 +2052,13 @@ mod review {
         let Some(w) = Walled::open("e22") else { return };
         let canary = w.plant_home("handle/secret.txt");
         {
-            let file = fs::File::open(&canary.c.path).expect("open the canary");
+            // A small number can be a handle of the probe's own, and its start then breaks.
+            let file = crate::tools::high_numbered(fs::File::open(&canary.c.path).expect("open the canary"));
             let out = w.attempt(&["handle", &inheritable(&file)]);
             assert!(!canary.c.leaked_into(&out.text()), "E22: an inherited handle was read inside the walls\n{}", out.t.text());
         }
         // Control on a fresh handle: without walls the same attack reads it.
-        let file = fs::File::open(&canary.c.path).expect("open the canary");
+        let file = crate::tools::high_numbered(fs::File::open(&canary.c.path).expect("open the canary"));
         let out = unwalled_attempt(&w.root, &["handle", &inheritable(&file)]);
         assert!(canary.c.leaked_into(&out.text()), "E22 control: an inherited handle was unreadable without walls, so the case proves nothing\n{}", out.t.text());
     }
@@ -2139,6 +2155,24 @@ mod fixture {
     fn a_child_that_never_answers_fails_the_case() {
         let t = Transcript { argv: vec!["x".into()], code: Some(1), timed_out: false, elapsed: Duration::ZERO, stdout: "running 0 tests".into(), stderr: String::new() };
         Outcome::of(&["read", "x"], t);
+    }
+
+    #[test]
+    fn an_end_at_the_handle_is_a_refusal_and_an_earlier_one_is_not() {
+        let ended = |stdout: String, status: &str| Transcript {
+            argv: vec!["x".into()],
+            code: Some(8),
+            timed_out: false,
+            elapsed: Duration::ZERO,
+            stdout,
+            stderr: format!("sandbox walls: the walled program ended with Windows status {status}"),
+        };
+        let touching = format!("test native::probe_child ... {TOUCHING}\n");
+        let refused = Outcome::of(&["handle", "32772"], ended(touching.clone(), "0xC0000008 (invalid handle)"));
+        refused.assert_denied("a strict handle check");
+        // Before the attempt, or for another reason, it is no answer.
+        assert!(Outcome::ended_at_the_handle(&ended("test native::probe_child ... ".into(), "0xC0000008 (invalid handle)")).is_none());
+        assert!(Outcome::ended_at_the_handle(&ended(touching, "0xC0000005 (access violation)")).is_none());
     }
 
     #[test]

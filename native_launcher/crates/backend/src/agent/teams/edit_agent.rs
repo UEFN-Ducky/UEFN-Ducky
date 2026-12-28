@@ -19,11 +19,12 @@ use crate::agent::providers::models::Choice;
 use crate::agent::turn::extras::{ensure_thinking_menu, normalize_thinking_effort};
 use crate::agent::turn::state::RUNS;
 use crate::api::Api;
-use crate::plugins::panel_methods::{forward, Route};
 use crate::store::pyjson::{float, pystr, repr};
 
 /// Below this a chat would start a fresh session on every turn: "200" was meant as "200k".
 const LEAST_LIMIT: i64 = 10_000;
+/// A plugin host that takes longer to list its models doesn't hold up a new agent.
+const LISTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 const NEXT_MESSAGE: &str = "Each chat uses this from its next message; a turn that runs now ends on what it started with.";
 
 fn rows(list: &Value) -> impl Iterator<Item = &Value> {
@@ -68,23 +69,31 @@ struct Menus {
 }
 
 impl Menus {
-    async fn read(api: &Arc<Api>) -> Self {
-        let ask = |method: &'static str| forward(Arc::clone(api), method, Route::Shared, Fields::new());
+    /// Every plugin host's lists: a plugin that runs in a host of its own is only in that one's.
+    async fn read() -> Self {
+        let Some(pool) = crate::plugins::pool() else { return Self::default() };
+        let ask = |method: &'static str| pool.broadcast("panel_method", json!({"method": method, "args": {}}), LISTS_LIMIT);
         let (agents, models) = tokio::join!(ask("list_coding_agents"), ask("get_models_catalog"));
-        let part = |answer: Result<Value, String>, name: &str| answer.ok().and_then(|a| a.get(name).cloned()).unwrap_or_default();
-        Self { agents: part(agents, "agents"), models: part(models, "models") }
+        Self::of(&agents, &models)
+    }
+
+    fn of(agents: &[Result<Value, String>], models: &[Result<Value, String>]) -> Self {
+        let every = |answers: &[Result<Value, String>], name: &str| answers.iter().flatten().flat_map(|answer| rows(&answer[name])).cloned().collect();
+        Self { agents: every(agents, "agents"), models: every(models, "models") }
     }
 
     /// The thinking levels the picker offers for a model, "off" first; None while neither list
     /// names it (still loading, or no plugin host), so nothing can be said against a level.
     fn levels(&self, on: &RunsOn) -> Option<Vec<String>> {
-        let listed = |models: &Value, gateway: &str| {
-            let mine = rows(models).find(|m| m["id"] == on.model.as_str() && (gateway.is_empty() || key(&m["provider_key"]) == key(&json!(gateway))));
-            mine.cloned()
+        // By its name, else by one of its other names ("opus").
+        let listed = |models: &Value, gateway: &str| -> Vec<Value> {
+            let mine = || rows(models).filter(|m| gateway.is_empty() || key(&m["provider_key"]) == key(&json!(gateway)));
+            let named: Vec<Value> = mine().filter(|m| m["id"] == on.model.as_str()).cloned().collect();
+            if named.is_empty() { mine().filter(|m| rows(&m["aliases"]).any(|name| *name == on.model.as_str())).cloned().collect() } else { named }
         };
-        let own = rows(&self.agents).find(|a| on.agent != "ducky" && key(&a["id"]) == key(&json!(on.agent))).and_then(|a| listed(&a["models"], ""));
+        let own = rows(&self.agents).filter(|a| on.agent != "ducky" && key(&a["id"]) == key(&json!(on.agent)));
         // An agent's model with no menu of its own shows the same model's gateway row.
-        let found: Vec<Value> = own.into_iter().chain(listed(&self.models, if on.agent == "ducky" { &on.gateway } else { "" })).collect();
+        let found: Vec<Value> = own.flat_map(|a| listed(&a["models"], "")).chain(listed(&self.models, if on.agent == "ducky" { &on.gateway } else { "" })).collect();
         if found.is_empty() {
             return None;
         }
@@ -105,6 +114,28 @@ fn level(known: Option<&[String]>, asked: &str, now: &str, new_model: bool) -> R
         return Ok(Some(wanted));
     }
     Err(format!("has no thinking level {}. It has: {}.", repr(&json!(asked)), known.unwrap_or_default().join(", ")))
+}
+
+/// The level an agent asked for a new seat on `choice` ("" = none asked), checked before its
+/// chat is made.
+pub(super) async fn level_for_seat(choice: &Choice, asked: &str) -> Result<Option<String>, String> {
+    asked_level(&RunsOn::picked(choice), asked).await
+}
+
+/// The same for a chat that is there and keeps its model.
+pub(super) async fn level_for_chat(conv: &Value, asked: &str) -> Result<Option<String>, String> {
+    asked_level(&RunsOn::chat(conv), asked).await
+}
+
+async fn asked_level(on: &RunsOn, asked: &str) -> Result<Option<String>, String> {
+    let asked = asked.trim();
+    if asked.is_empty() {
+        return Ok(None);
+    }
+    if on.model.is_empty() {
+        return Err("thinking needs a model: pass model too.".into());
+    }
+    level(Menus::read().await.levels(on).as_deref(), asked, "", false).map_err(|why| format!("{} {why}", on.name()))
 }
 
 /// "200k" as tokens; "default" (or "0") = 0, the usual limit again; None = not asked.
@@ -162,7 +193,7 @@ async fn edit(api: &Arc<Api>, args: &Value, who: &Value) -> Out {
         let lead = if me.is_empty() { None } else { chat(api, &me).await };
         Some(seats::model_for_agent(api, &model, lead.as_ref()).await?)
     };
-    let menus = if choice.is_some() || !thinking.is_empty() { Menus::read(api).await } else { Menus::default() };
+    let menus = if choice.is_some() || !thinking.is_empty() { Menus::read().await } else { Menus::default() };
     let (mut edits, mut backends) = (Vec::new(), BTreeSet::new());
     for conv in &chats {
         let on = choice.as_ref().map_or_else(|| RunsOn::chat(conv), RunsOn::picked);
@@ -276,6 +307,26 @@ mod tests {
         assert_eq!(menus.levels(&on("ducky", "other", "gpt")).unwrap(), ["off"], "listed, without thinking");
         assert_eq!(menus.levels(&on("codex", "", "nobody-lists-it")), None);
         assert_eq!(Menus::default().levels(&on("claude_code", "", "opus")), None);
+    }
+
+    #[test]
+    fn a_plugin_in_a_host_of_its_own_and_a_models_other_name_are_found() {
+        let menu = |level: &str| json!({"levels": [{"id": level}]});
+        let shared = json!({"agents": [{"id": "codex", "models": []}]});
+        let own = json!({"agents": [{"id": "codex", "models": [{"id": "gpt-5.4", "aliases": ["gpt-5"], "thinking_menu": menu("high")}, {"id": "gpt-5-old", "aliases": [], "thinking_menu": null}]}]});
+        let menus = Menus::of(&[Ok(shared), Err("stopped".into()), Ok(own)], &[Ok(json!({"models": [{"id": "gpt-5-old", "provider_key": "openai", "aliases": ["old"], "thinking_menu": menu("low")}]}))]);
+        assert_eq!(menus.levels(&on("codex", "", "gpt-5.4")).unwrap(), ["off", "high"]);
+        assert_eq!(menus.levels(&on("codex", "", "gpt-5")).unwrap(), ["off", "high"], "its other name");
+        assert_eq!(menus.levels(&on("ducky", "openai", "old")).unwrap(), ["off", "low"]);
+        assert_eq!(menus.levels(&on("codex", "", "gpt")), None, "part of a name is no name");
+    }
+
+    #[tokio::test]
+    async fn a_seats_level_needs_a_model_and_nothing_asked_changes_nothing() {
+        let none = Choice { coding_agent: "ducky".into(), model: String::new(), provider: String::new(), selection: String::new() };
+        assert_eq!(level_for_seat(&none, " ").await, Ok(None));
+        assert_eq!(level_for_seat(&none, "high").await.unwrap_err(), "thinking needs a model: pass model too.");
+        assert_eq!(level_for_chat(&json!({"coding_agent": "codex", "model": "gpt"}), " HIGH ").await, Ok(Some("high".into())), "no list to check it against");
     }
 
     #[test]

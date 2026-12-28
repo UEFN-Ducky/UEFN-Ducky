@@ -139,6 +139,8 @@ def _post_panel_run(payload: dict[str, Any], *, http_timeout: float | None) -> d
     """
     import socket
 
+    from backend.uefn_plugins.plugin_host.events import UNREADABLE_ANSWER
+
     url = f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_run"
     try:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -148,8 +150,8 @@ def _post_panel_run(payload: dict[str, Any], *, http_timeout: float | None) -> d
         with _urlreq.urlopen(req, timeout=http_timeout) as resp:
             body = resp.read().decode("utf-8")
         return json.loads(body) if body else {}
-    except (TimeoutError, socket.timeout):
-        return {"_delegation_timeout": True}
+    except (TimeoutError, socket.timeout, *UNREADABLE_ANSWER):
+        return {"_delegation_timeout": True}  # an answer that can't be read: it has the turn too
     except Exception as _exc:
         return None
 

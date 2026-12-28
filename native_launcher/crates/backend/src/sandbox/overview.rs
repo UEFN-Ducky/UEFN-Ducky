@@ -62,7 +62,7 @@ pub fn overview(inv: &Inventory) -> Value {
         ("engine".to_string(), json!(engine)),
         ("counts".to_string(), Value::Object(counts)),
         ("apps".to_string(), apps),
-        ("vm".to_string(), vm_info(&inv.engine(), running)),
+        ("vm".to_string(), vm_info(&inv.engine(), running, super::vm::engine::started().and_then(|engine| engine.upgrade()))),
         ("stale".to_string(), json!(snaps.iter().any(|s| s.stale))),
         ("last_seen_ms".to_string(), json!(snaps.iter().filter_map(|s| s.last_seen_ms).min())),
         ("live".to_string(), json!(!snaps.is_empty() && snaps.iter().all(|s| s.live))),
@@ -73,15 +73,20 @@ pub fn overview(inv: &Inventory) -> Value {
 /// The tab's `vm` (EngineBar's `SandboxVmInfo`) from the engine's health read, which never
 /// starts it; null ("not set up") only when it isn't installed. Without it a running VM read
 /// "not set up" (S9.23 rerun 5).
+/// `upgrade`: an engine update that waits or failed (`vm::upgrade::shown`), left out when none.
 // ponytail: no machine_mb here, reading the disk image's size is the VM owner's figure.
-fn vm_info(state: &EngineState, running: Vec<String>) -> Value {
-    match state {
+fn vm_info(state: &EngineState, running: Vec<String>, upgrade: Option<Value>) -> Value {
+    let mut info = match state {
         EngineState::Absent => Value::Null,
         EngineState::Ready => json!({"state": "running", "running": running}),
         EngineState::Starting => json!({"state": "starting", "running": running}),
         EngineState::Refused { reason, fix } => json!({"state": "unavailable", "reason": reason, "fix": fix}),
         _ => json!({"state": "stopped"}),
+    };
+    if let (true, Some(upgrade)) = (info.is_object(), upgrade) {
+        info["upgrade"] = upgrade;
     }
+    info
 }
 
 /// [`overview`]'s `apps` with this PC's running sandbox apps added: the `app` rows
@@ -228,18 +233,31 @@ impl Sizes {
 
 /// `podman image ls --format json` as inventory rows (kind `image`); `detail` holds
 /// `{size_mb, created, conv_id, own, names}`; `names` is every name the image has (a pull
-/// by tag and by digest gives one image two).
+/// by tag and by digest gives one image two). `platform` is there when Podman lists it.
+/// Podman prints an image once per tag, each time with all its names: one row here. Every
+/// image Ducky builds has two tags.
 pub fn parse_images(text: &str) -> Result<Vec<Row>, String> {
     let list: Vec<Value> = serde_json::from_str(text).map_err(|e| format!("podman image ls answered something unreadable: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
     Ok(list
         .iter()
+        .filter(|i| i["Id"].as_str().is_none_or(|id| seen.insert(id.to_string())))
         .map(|i| {
             let names: Vec<&str> = [&i["Names"], &i["RepoTags"]].into_iter().find_map(|v| v.as_array().filter(|a| !a.is_empty())).into_iter().flatten().filter_map(Value::as_str).collect();
             let name = names.first().copied().unwrap_or_default().to_string();
             let conv = i["Labels"]["ducky.chat"].as_str().unwrap_or_default().to_string();
+            // Ducky's own box image, by its exact repo. The label `ducky.box` decides only where no
+            // name is left (an old one a newer took the tag of): an image built on it has it too.
+            let labelled = i["Labels"]["ducky.box"].as_str().is_some_and(|v| !v.is_empty());
+            let own = names.iter().any(|n| super::vm::engine::is_box_repo(n)) || (labelled && names.is_empty() && conv.is_empty());
+            let platform = match (i["Os"].as_str(), i["Arch"].as_str()) {
+                (Some(os), Some(arch)) if !os.is_empty() && !arch.is_empty() => format!("{os}/{arch}"),
+                _ => String::new(),
+            };
             let detail = json!({
+                "platform": platform,
                 "size_mb": mb(i["Size"].as_u64().unwrap_or(0)), "created": i["Created"].as_f64().unwrap_or(0.0),
-                "conv_id": conv, "own": name.contains("ducky-box"), "names": names,
+                "conv_id": conv, "own": own, "names": names,
             });
             Row { id: i["Id"].as_str().unwrap_or_default().to_string(), kind: "image".into(), name, owner_chat: conv, state: String::new(), detail: detail.to_string() }
         })
@@ -319,7 +337,7 @@ pub fn sandbox_overview(inv: &Inventory, sizes: &Arc<Sizes>, input: Inputs) -> V
             (own || !r.owner_chat.is_empty()).then(|| {
                 let short = r.name.rsplit('/').next().unwrap_or(&r.name).trim_end_matches(":latest");
                 json!({
-                    "id": r.id, "name": r.name, "size_mb": d["size_mb"], "created": d["created"], "conv_id": r.owner_chat,
+                    "id": r.id, "name": r.name, "size_mb": d["size_mb"], "platform": d["platform"], "created": d["created"], "conv_id": r.owner_chat,
                     "in_use": in_use.iter().any(|u| *u == r.name || *u == r.id || u.trim_end_matches(":latest") == short), "own": own,
                 })
             })
@@ -561,6 +579,31 @@ mod tests {
     }
 
     #[test]
+    fn a_persons_image_named_my_ducky_box_is_not_duckys() {
+        let own = |names: &str, labels: &str| {
+            let rows = parse_images(&format!(r#"[{{"Id":"i","Names":{names},"Labels":{labels}}}]"#)).unwrap();
+            serde_json::from_str::<Value>(&rows[0].detail).unwrap()["own"] == true
+        };
+        for name in ["docker.io/me/my-ducky-box:1", "docker.io/me/ducky-box:1", "localhost/ducky-boxer:1", "localhost/tools:ducky-box"] {
+            assert!(!own(&format!(r#"["{name}"]"#), "null"), "{name}");
+        }
+        // Made before the label, and since.
+        assert!(own(r#"["localhost/ducky-box:d66450a12fa0"]"#, "null"));
+        assert!(own(r#"["localhost/ducky-box:d66450a12fa0"]"#, r#"{"ducky.box":"1"}"#));
+        // An old one that lost its name; and an image a person built on Ducky's.
+        assert!(own("null", r#"{"ducky.box":"1"}"#));
+        assert!(!own(r#"["localhost/tools:1"]"#, r#"{"ducky.box":"1"}"#));
+    }
+
+    #[test]
+    fn an_image_with_two_tags_is_one_row() {
+        let one = r#"{"Id":"a1","Names":["localhost/ducky-c1/plain:1","localhost/ducky-image-c1-t1:latest"],"Size":1,"Labels":{}}"#;
+        let rows = parse_images(&format!(r#"[{one},{one},{{"Id":"b2","Names":["docker.io/library/alpine:3.20"],"Size":1,"Labels":{{}}}}]"#)).unwrap();
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a1", "b2"]);
+        assert_eq!(super::super::inventory::image_names(&rows[0]).len(), 2, "both names stay");
+    }
+
+    #[test]
     fn running_sandbox_apps_count_with_the_services() {
         let (inv, _probe, _) = setup(EngineState::Ready, 5);
         inv.refresh("service");
@@ -609,6 +652,32 @@ mod tests {
         assert_eq!(out["engine"], "sleeping");
         assert_eq!(out["stale"], true);
         assert_eq!(out["vm"], json!({"state": "stopped"}));
-        assert!(vm_info(&EngineState::Absent, Vec::new()).is_null(), "only an absent VM is not set up");
+        assert!(vm_info(&EngineState::Absent, Vec::new(), None).is_null(), "only an absent VM is not set up");
+    }
+
+    #[test]
+    fn each_outcome_has_its_words() {
+        use crate::sandbox::vm::upgrade::{shown, Outcome};
+        let kept = |reason: &str| Outcome::KeptOld { reason: reason.into(), recovery: "kept".into() };
+        for (out, state, detail) in [
+            (Outcome::Waiting("2 containers run.".into()), "waiting", "2 containers run"),
+            (kept("podman info did not answer"), "failed", "podman info did not answer"),
+            (kept("exit 125: incompatible machine config for this version of Podman"), "migration_offered", "exit 125: incompatible machine config for this version of Podman"),
+        ] {
+            let info = vm_info(&EngineState::Ready, vec!["web".into()], shown(&out, "6.2.1", "6.3.0"));
+            assert_eq!(info["upgrade"], json!({"state": state, "from_version": "6.2.1", "to_version": "6.3.0", "detail": detail}));
+            assert_eq!(info["state"], "running", "the rest of the bar stays");
+        }
+    }
+
+    #[test]
+    fn a_current_engine_sends_no_upgrade() {
+        use crate::sandbox::vm::upgrade::{shown, Outcome};
+        for out in [Outcome::Current, Outcome::Adopted, Outcome::Switched { from: "6.2.1".into(), to: "6.3.0".into() }] {
+            let info = vm_info(&EngineState::Ready, Vec::new(), shown(&out, "6.2.1", "6.3.0"));
+            assert!(info.get("upgrade").is_none(), "{out:?}: {info}");
+        }
+        let waits = shown(&Outcome::Waiting("x".into()), "1", "2");
+        assert!(vm_info(&EngineState::Absent, Vec::new(), waits).is_null(), "no VM, nothing to update");
     }
 }

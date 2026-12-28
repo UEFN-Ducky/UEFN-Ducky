@@ -182,6 +182,11 @@ pub trait Commands {
     fn run(&self, _op: &OperationKey, _owner: &OwnerKey, _job: &JobSpec) -> VmResult<JobResult> {
         Err(VmError::Unavailable { op: "run" })
     }
+    /// `run` for a look that is no use of the engine (the inventory's listing): refused by one
+    /// that sleeps or is on its way there, never a reason to start it again.
+    fn run_awake(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        self.run(op, owner, job)
+    }
     fn cancel(&self, _op: &OperationKey, _reason: CancelReason) -> VmResult<()> {
         Err(VmError::Unavailable { op: "cancel" })
     }
@@ -254,6 +259,9 @@ pub trait Installer {
 impl<T: Commands + ?Sized> Commands for std::sync::Arc<T> {
     fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
         (**self).run(op, owner, job)
+    }
+    fn run_awake(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        (**self).run_awake(op, owner, job)
     }
     fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
         (**self).cancel(op, reason)

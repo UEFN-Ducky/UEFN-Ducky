@@ -164,6 +164,13 @@ pub fn validate(values: &mut Map<String, Value>) -> Result<(), String> {
             "sandbox_memory_budget_gb" | "sandbox_cluster_memory_gb" | "sandbox_apps_memory_gb" => *value = clamp(0.0, 64.0, 0.0),
             "sandbox_cpu_budget" | "sandbox_cluster_cpu_budget" | "sandbox_apps_cpu_budget" => *value = json!(number.map_or(0, |x| x.clamp(0.0, 64.0) as i64)),
             "sandbox_idle_stop_minutes" => *value = json!(number.map_or(10, |x| x.clamp(1.0, 240.0) as i64)),
+            "sandbox_vm_disk_gb" | "sandbox_cleanup_gb" => *value = json!(number.map_or(0, |x| x.clamp(0.0, 2048.0) as i64)),
+            "sandbox_cleanup_days" => *value = json!(number.map_or(0, |x| x.clamp(0.0, 365.0) as i64)),
+            "sandbox_data_dir" => *value = json!(if truthy(value) { pystr(value).trim().to_string() } else { String::new() }),
+            "sandbox_project_budgets" => *value = crate::sandbox::settings::checked_projects(value)?,
+            "sandbox_autostart" | "sandbox_certs" if !value.is_array() => return Err(format!("{key}: expected a list")),
+            "sandbox_proxy" | "sandbox_mirrors" | "sandbox_notices" if !value.is_object() => return Err(format!("{key}: expected an object")),
+            "sandbox_proxy" | "sandbox_mirrors" => crate::sandbox::settings::no_password(key, value)?,
             "voice_live_model" | "mic_device_id" | "output_device_id" => *value = json!(if truthy(value) { pystr(value).trim().to_string() } else { String::new() }),
             "voice_stt_provider" => {
                 let stt = if truthy(value) { pystr(value).trim().to_lowercase() } else { String::new() };
@@ -275,5 +282,34 @@ mod tests {
         assert_eq!(values["sandbox_cpu_budget"], json!(64));
         assert_eq!(values["sandbox_idle_stop_minutes"], json!(1));
         assert_eq!(values["sandbox_apps_memory_gb"], json!(64.0));
+    }
+
+    #[test]
+    fn what_opens_the_sandbox_is_never_settable_by_an_agent() {
+        let keys = settable_keys();
+        for name in [
+            "sandbox_data_dir", "sandbox_vm_disk_gb", "sandbox_cleanup_days", "sandbox_cleanup_gb", "sandbox_autostart",
+            "sandbox_slow_vm", "sandbox_project_budgets", "sandbox_proxy", "sandbox_certs", "sandbox_mirrors",
+            "sandbox_home_ports", "sandbox_own_kubectl", "sandbox_engine_door", "sandbox_notices",
+        ] {
+            assert!(fields().contains_key(name), "{name} is declared");
+            assert!(!keys.contains(&name.to_string()), "{name} is the person's own");
+        }
+    }
+
+    #[test]
+    fn the_sandbox_shapes_are_checked_and_no_password_is_kept() {
+        let check = |key: &str, value: Value| {
+            let mut values = Map::from_iter([(key.to_string(), value)]);
+            validate(&mut values).map(|()| values[key].clone())
+        };
+        assert_eq!(check("sandbox_vm_disk_gb", json!(9999)).unwrap(), json!(2048));
+        assert_eq!(check("sandbox_cleanup_days", json!(-3)).unwrap(), json!(0));
+        assert!(check("sandbox_certs", json!({})).is_err());
+        assert!(check("sandbox_notices", json!([])).is_err());
+        assert!(check("sandbox_proxy", json!({"http": "http://proxy.local:3128"})).is_ok());
+        assert!(check("sandbox_proxy", json!({"http": "http://me:pw@proxy.local:3128"})).is_err());
+        assert!(check("sandbox_proxy", json!({"password": "pw"})).is_err());
+        assert!(check("sandbox_mirrors", json!({"docker.io": ["https://me:pw@mirror.local"]})).is_err());
     }
 }

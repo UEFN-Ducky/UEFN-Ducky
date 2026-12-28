@@ -88,6 +88,10 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
                 crate::panel_chats::steer::STEER.lock().unwrap_or_else(|e| e.into_inner()).arrived(text("conv_id"), text("steer_id"));
             }
             match event["type"].as_str() {
+                Some("text_delta" | "text") => {
+                    let text = |key: &str| event[key].as_str().unwrap_or_default();
+                    crate::panel_chats::steer::said(text("conv_id"), text("text"));
+                }
                 Some("helper") => crate::panel_chats::helpers::note(&event),
                 Some("agent_stopped") => crate::panel_chats::helpers::end_run(event["conv_id"].as_str().unwrap_or_default()),
                 _ => {}

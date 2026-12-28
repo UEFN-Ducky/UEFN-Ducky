@@ -12,6 +12,9 @@ export type AppHookId =
   | "model.picker"
   | "store.opened"
   | "agent.selected"
+  | "file.selected"
+  | "items.selected"
+  | "message.sent"
   | "agent.done"
   | "agent.error"
   | "verse.errors"
@@ -30,6 +33,9 @@ export const APP_HOOKS: AppHookDef[] = [
   { id: "model.picker", label: "Model picker opened" },
   { id: "store.opened", label: "Plugin details opened" },
   { id: "agent.selected", label: "Agent selected" },
+  { id: "file.selected", label: "File selected" },
+  { id: "items.selected", label: "Several selected" },
+  { id: "message.sent", label: "Message sent" },
   { id: "agent.done", label: "Agent finished" },
   { id: "agent.error", label: "Agent error" },
   { id: "verse.errors", label: "Verse errors" },

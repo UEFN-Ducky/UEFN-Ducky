@@ -11,14 +11,16 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const nodes: PlanNode[] = [
   { id: "a", content: "Done", status: "completed", children: [
     { id: "b", content: "Cancelled", status: "cancelled" },
+    { id: "d", content: "Built", status: "completed" },
   ] },
   { id: "c", content: "Next", status: "pending" },
 ];
 const plan: ChatPlan = { id: "p", chat_id: "c", title: "Plan", nodes, todos: [] };
 
-describe("plan progress leaves X'd (cancelled) steps out of the count", () => {
+describe("plan progress leaves titles and X'd (cancelled) steps out of the count", () => {
   it.each(["nodes", "legacy", "server"])("uses the same header and popup counts for %s", source => {
-    const value = source === "legacy" ? { ...plan, nodes: [], todos: [nodes[0]!, nodes[0]!.children![0]!, nodes[1]!].map(({ id, content, status }) => ({ id, content, status })) } : plan;
+    // An old plan has no tree: each of its todos is a step.
+    const value = source === "legacy" ? { ...plan, nodes: [], todos: [...nodes[0]!.children!, nodes[1]!].map(({ id, content, status }) => ({ id, content, status })) } : plan;
     const progress = source === "server" ? progressForPlan(value) : undefined;
     render(<><PlanTodoCard plan={value} progress={progress} /><ChatPlanPopup plan={value} progress={progress} /></>);
     expect(screen.getByText("1 of 2 steps")).toBeTruthy();
@@ -26,7 +28,7 @@ describe("plan progress leaves X'd (cancelled) steps out of the count", () => {
     expect(screen.getByText("Cancelled")).toBeTruthy();
   });
   it("counts a focused subtree without its cancelled step", () => {
-    expect(progressForNodes(nodes[0]!.children)).toEqual({ total: 0, completed: 0, cancelled: 1, in_progress: 0, pending: 0 });
+    expect(progressForNodes(nodes[0]!.children)).toEqual({ total: 1, completed: 1, cancelled: 1, in_progress: 0, pending: 0 });
     expect(progressForNodes([]).total).toBe(0);
   });
   it.each(["local", "server"])("shows full progress when every step is completed or cancelled (%s)", (source) => {

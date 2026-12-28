@@ -177,7 +177,7 @@ type PreviewApi = {
     per_group: number,
     edits: unknown[],
   ) => Promise<Raw | null | undefined>;
-  plan_progress?: (chat_ids: string[]) => Promise<{ ok?: boolean; progress?: Record<string, { done?: number; total?: number; error?: string }> }>;
+  plan_progress?: (chat_ids: string[]) => Promise<{ ok?: boolean; progress?: Record<string, { done?: number; total?: number; cancelled?: number; error?: string }> }>;
 };
 
 export interface SwarmBuilderCardProps {
@@ -316,9 +316,10 @@ export function SwarmBuilderCard({ payload, jobs, seatChats, onBuild }: SwarmBui
       const finished: string[] = [];
       for (const [id, p] of Object.entries(res.progress ?? {})) {
         const seat = seatOf.get(id);
-        if (!seat || !p || p.error || !p.total) continue;
-        counts[seat] = `${p.done ?? 0}/${p.total}`;
-        if ((p.done ?? 0) >= p.total) finished.push(seat);
+        if (!seat || !p || p.error || !(p.total || p.cancelled)) continue;
+        const total = p.total ?? 0;
+        if (total) counts[seat] = `${p.done ?? 0}/${total}`;
+        if ((p.done ?? 0) >= total) finished.push(seat);
       }
       setProgress((prev) => ({ ...prev, ...counts }));
       if (finished.length) setStates((s) => ({ ...s, ...Object.fromEntries(finished.map((n) => [n, "done" as const])) }));

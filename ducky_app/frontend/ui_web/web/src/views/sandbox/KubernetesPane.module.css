@@ -23,6 +23,19 @@
   background: var(--card);
 }
 
+/* The cluster's own buttons stand beside its name, as wide as their words. */
+.buttons {
+  flex-flow: row wrap;
+  align-items: center;
+}
+
+/* Comes after `.block`, which stacks: here the field and its button stand in one line, from the left. */
+.block.typed {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+}
+
 .workload {
   display: flex;
   flex-direction: column;
@@ -95,6 +108,15 @@
 
 .link:hover {
   text-decoration: underline;
+}
+
+/* The open tab: its own ground was lost to .link's. */
+.link[aria-selected="true"] {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tab-active);
+  color: var(--fg);
+  font-weight: 500;
 }
 
 .logs {
