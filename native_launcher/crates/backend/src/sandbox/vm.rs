@@ -1654,19 +1654,19 @@ fn system_basics(env: &[(String, String)], lookup: impl Fn(&str) -> Option<Strin
         .collect()
 }
 
-/// [`box_for`] with everything passed in: a box only on VM walls (the sandbox's own level,
+/// [`box_or_why`] with everything passed in: a box only on VM walls (the sandbox's own level,
 /// `walls::level::level_for(chat)`: a sandbox set to Linux is on the VM even on a PC with
 /// native walls), once `started` is ready,
-/// through Ducky's podman client (macOS: `limactl shell <machine> podman`). Anything else is
-/// `None`, so the caller's wrapper refuses (`IN_THE_VM`) and nothing runs unwalled.
-pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Result<BoxReady, String>, podman: Option<engine::EngineCmd>) -> Option<apps::VmBox> {
+/// through Ducky's podman client (macOS: `limactl shell <machine> podman`). `Err`: there should
+/// be one, and this is why there is none now.
+pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Result<BoxReady, String>, podman: Option<engine::EngineCmd>) -> Result<Option<apps::VmBox>, String> {
     if *level != super::walls::level::Level::Vm {
-        return None;
+        return Ok(None);
     }
-    let BoxReady::Ready(container) = started.ok()? else {
-        return None;
+    let BoxReady::Ready(container) = started? else {
+        return Err(shell::SETTING_UP.into());
     };
-    let podman = podman?;
+    let podman = podman.ok_or(NO_ENGINE)?;
     let mut env = podman.env;
     if !podman.first_args.is_empty() {
         // `limactl shell …` runs with the box's cleared environment: it still needs `ssh` on
@@ -1677,7 +1677,7 @@ pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Res
         let basics = system_basics(&env, |name| std::env::var(name).ok());
         env.extend(basics);
     }
-    Some(apps::VmBox { podman: podman.program, podman_args: podman.first_args, podman_env: env, container, host_root: sandbox.to_path_buf(), box_root: BOX_ROOT.into() })
+    Ok(Some(apps::VmBox { podman: podman.program, podman_args: podman.first_args, podman_env: env, container, host_root: sandbox.to_path_buf(), box_root: BOX_ROOT.into() }))
 }
 
 /// What `limactl shell` needs beside `LIMA_HOME` when its environment was cleared: the
@@ -1689,18 +1689,24 @@ fn lima_basics(lima_home: &Path) -> Vec<(String, String)> {
 }
 
 /// `apps::VmFor`: the running box for a program about to start in `cwd`, or `None` when `cwd`
-/// is in no sandbox, that sandbox's walls are native, or the box isn't ready. Blocks (it may
+/// is in no sandbox, that sandbox's walls are native, or the box isn't ready: the caller's
+/// wrapper then refuses (`IN_THE_VM`) and nothing runs unwalled. Blocks (it may
 /// start the machine and the box): `walls.rs` connects it with `apps::connect_vm(box_for)`.
 pub fn box_for(cwd: &Path) -> Option<apps::VmBox> {
+    box_or_why(cwd).ok().flatten()
+}
+
+/// [`box_for`], with the reason when a sandbox on VM walls has no box to give now.
+pub fn box_or_why(cwd: &Path) -> Result<Option<apps::VmBox>, String> {
     let owner = super::paths::owner_of(cwd);
     if owner.is_empty() {
-        return None;
+        return Ok(None);
     }
     let level = super::walls::level::level_for(&owner);
     if level != super::walls::level::Level::Vm {
-        return None;
+        return Ok(None);
     }
-    let sandbox = super::paths::sandbox_dir(&owner, false).ok()?;
+    let sandbox = super::paths::sandbox_dir(&owner, false)?;
     let podman = connected().map(|vm| vm.podman());
     box_from(&level, &sandbox, start_box(&owner, &sandbox), podman)
 }
@@ -2525,14 +2531,14 @@ mod tests {
         // `level_for(chat)` answers Vm for a sandbox that chose Linux, whatever the PC's walls.
         let sandbox = Path::new("C:/ducky/sandboxes/c1");
         let found = box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-c1".into())), Some(windows_podman()));
-        assert_eq!(found.map(|b| b.container), Some("ducky-c1".to_string()));
+        assert_eq!(found.unwrap().map(|b| b.container), Some("ducky-c1".to_string()));
     }
 
     #[test]
     fn a_sandbox_with_no_choice_has_no_box_on_a_pc_with_native_walls() {
         // No choice: `level_for(chat)` is the PC's level, here native walls.
         let found = box_from(&Level::Native("bubblewrap"), Path::new("C:/ducky/sandboxes/c1"), Ok(BoxReady::Ready("ducky-c1".into())), Some(windows_podman()));
-        assert_eq!(found, None);
+        assert_eq!(found, Ok(None));
     }
 
     const SIX_GB_THREE_CORES: BudgetRow = BudgetRow { memory_gb: 6.0, cores: 3 };
@@ -2639,7 +2645,7 @@ mod tests {
     fn native_walls_have_no_box() {
         let ready = || Ok(BoxReady::Ready("ducky-chat-1".into()));
         for level in [Level::Native("bubblewrap"), Level::Missing("no walls".into()), Level::Off] {
-            assert_eq!(box_from(&level, Path::new("/sbx/chat-1"), ready(), Some(windows_podman())), None, "{level:?}");
+            assert_eq!(box_from(&level, Path::new("/sbx/chat-1"), ready(), Some(windows_podman())), Ok(None), "{level:?}");
         }
     }
 
@@ -2648,7 +2654,7 @@ mod tests {
         let sandbox = Path::new("C:/ducky/sandboxes/chat-1");
         let found = box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(windows_podman()));
         assert_eq!(
-            found,
+            found.unwrap(),
             Some(apps::VmBox {
                 podman: "C:/ducky/tools/podman/usr/bin/podman.exe".into(),
                 podman_args: Vec::new(),
@@ -2658,13 +2664,13 @@ mod tests {
                 box_root: "/sandbox".into(),
             })
         );
-        // Not ready, failed or no engine: no box, so the run is refused.
-        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::SettingUp), Some(windows_podman())), None);
-        assert_eq!(box_from(&Level::Vm, sandbox, Err("no space left".into()), Some(windows_podman())), None);
-        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), None), None);
+        // Not ready, failed or no engine: no box, so the run is refused, and each says why.
+        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::SettingUp), Some(windows_podman())), Err(shell::SETTING_UP.to_string()));
+        assert_eq!(box_from(&Level::Vm, sandbox, Err("no space left".into()), Some(windows_podman())), Err("no space left".to_string()));
+        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), None), Err(NO_ENGINE.to_string()));
         // macOS: the box's podman is `limactl shell <machine> podman`, with what limactl needs.
         let lima = engine::EngineCmd { program: "limactl".into(), first_args: vec!["shell".into(), "ducky".into(), "podman".into()], env: vec![("LIMA_HOME".into(), "/Users/r/.ducky-lima".into())] };
-        let mac = box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(lima)).expect("a Mac box");
+        let mac = box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(lima)).unwrap().expect("a Mac box");
         assert_eq!(mac.podman_args, ["shell", "ducky", "podman"]);
         assert!(mac.podman_env.iter().any(|(k, v)| k == "PATH" && v.split(':').any(|d| d == "/usr/bin")), "ssh is found: {:?}", mac.podman_env);
         assert!(mac.podman_env.contains(&("LIMA_HOME".to_string(), "/Users/r/.ducky-lima".to_string())));
@@ -2687,7 +2693,7 @@ mod tests {
         assert_eq!(system_basics(&[("SYSTEMROOT".into(), r"D:\Win".into())], pc), [("SystemDrive".to_string(), "C:".to_string())]);
         assert!(system_basics(&env, |_| None).is_empty());
         // The cleared box command carries them: podman.exe dials its machine's socket.
-        let found = box_from(&Level::Vm, Path::new("C:/ducky/sandboxes/chat-1"), Ok(BoxReady::Ready("ducky-chat-1".into())), Some(windows_podman())).unwrap();
+        let found = box_from(&Level::Vm, Path::new("C:/ducky/sandboxes/chat-1"), Ok(BoxReady::Ready("ducky-chat-1".into())), Some(windows_podman())).unwrap().unwrap();
         let run = apps::podman(&found, &["exec".to_string()]);
         let envs: Vec<(String, Option<String>)> = run.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
         if let Ok(root) = std::env::var("SystemRoot") {
