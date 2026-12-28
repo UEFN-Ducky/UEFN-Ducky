@@ -1377,6 +1377,7 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, download: b
         Ok(dir) => dir,
         Err(why) => return refused(&args, why),
     };
+    let changes = change.is_some();
     if let Some(what) = change {
         let why = approved(&who, &what, &arg_str(&args, "name")).await;
         if !why.is_empty() {
@@ -1385,11 +1386,16 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, download: b
     }
     let asked = args.clone();
     let out = tokio::task::spawn_blocking(move || {
-        // Only `sandbox_stack_up` wakes the VM and downloads: the one that can outlast a call.
-        if !download {
+        // A read (the logs) never waits for a change.
+        if !changes {
             return stack_call(&me, &sandbox, false, |ctx| f(ctx, &asked));
         }
         let chat = me.chat.clone();
+        if !download {
+            let name = arg_str(&asked, "name").trim().to_string();
+            let up_again = || stacks::production().is_ok_and(|all| all.get(&chat, &name).is_some());
+            return capped_stack_down(&chat, &name, up_again, STACK_UP_CAP, move || stack_call(&me, &sandbox, false, |ctx| f(ctx, &asked)));
+        }
         let key = stacks::asked_key(&sandbox, &arg_str(&asked, "file"), &arg_str(&asked, "name"), &arg_str(&asked, "revision"));
         capped_stack_call(&chat, &key, STACK_UP_CAP, move || stack_call(&me, &sandbox, true, |ctx| f(ctx, &asked)))
     })
@@ -1397,13 +1403,16 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, download: b
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The stack tool stopped unexpectedly.", "internal")))
 }
 
-/// How long `sandbox_stack_up` holds its call: under the agents' 120 s tool wait. A VM wake
+/// How long `sandbox_stack_up` and `sandbox_stack_down` hold their call: under the agents' 120 s tool wait. A VM wake
 /// on macOS (`stacks::wake_vm`) never came back in CI, so every call hung past 120 s and each
 /// retry stacked another waiting thread.
 const STACK_UP_CAP: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// What a stack call past its cap (or one asked while the chat's last is still going) answers.
 pub const STACK_STILL_RUNNING: &str = "The stack call is still running (Ducky's VM is waking or docker-compose is downloading); it goes on by itself. Call sandbox_stack_up again in a minute.";
+
+/// The same for `sandbox_stack_down`.
+const STACK_STILL_GOING_DOWN: &str = "The stack call is still running (docker-compose is still at work on this chat's stacks); it goes on by itself. Call sandbox_stack_down again in a minute.";
 
 /// The chats with a stack call running now.
 static STACKS_IN_FLIGHT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -1463,6 +1472,14 @@ enum Handed {
 /// as asked.
 fn capped_stack_call(chat: &str, key: &str, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
     capped_call(chat, key, cap, || agent_reads::failed(STACK_STILL_RUNNING, "busy"), |_| true, work)
+}
+
+/// [`capped_stack_call`] for taking `chat`'s stack `name` down. An earlier down's "done" that
+/// nobody heard is dropped when the stack is up again since (`up_again`): that one is taken down.
+fn capped_stack_down(chat: &str, name: &str, up_again: impl Fn() -> bool, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+    let key = format!("down {name}");
+    STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !(e.chat == chat && e.key == key && e.answer["ok"] == true && up_again()));
+    capped_call(chat, &key, cap, || agent_reads::failed(STACK_STILL_GOING_DOWN, "busy"), |_| true, work)
 }
 
 /// [`capped_stack_call`] for any work of `chat` (its own name for it): `still` is what a caller
@@ -2785,6 +2802,38 @@ mod tests {
         outlasting_apply(&chat, "rev-2", json!({"ok": true}));
         assert_eq!(super::capped_stack_call(&other, "rev-2", Duration::from_secs(5), stale_now)["code"], "preview_stale");
         assert_eq!(super::capped_stack_call(&chat, "rev-2", Duration::from_secs(5), stale_now)["ok"], true);
+    }
+
+    #[test]
+    fn a_down_past_its_cap_goes_on_and_the_next_call_hears_how_it_ended() {
+        use std::time::{Duration, Instant};
+        let chat = format!("chat-late-down-{}", std::process::id());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let out = super::capped_stack_down(&chat, "shop", || true, Duration::from_millis(100), move || {
+            let _ = held.recv();
+            json!({"ok": true, "stack": "shop", "kept_volumes": ["data"]})
+        });
+        assert_eq!(out["code"], "busy", "only slow, never failed: {out}");
+        assert!(out["error"].as_str().unwrap().contains("goes on by itself. Call sandbox_stack_down again"), "{out}");
+        // While it runs nothing of this chat's stacks starts beside it, a new up included.
+        assert_eq!(super::capped_stack_down(&chat, "shop", || true, Duration::from_secs(5), || panic!("a second down started"))["code"], "busy");
+        assert_eq!(super::capped_stack_call(&chat, "rev-9", Duration::from_secs(5), || panic!("an up beside the down"))["code"], "busy");
+        release.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while super::STACKS_IN_FLIGHT.lock().unwrap().iter().any(|c| *c == chat) {
+            assert!(Instant::now() < end, "the down never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ran = || json!({"ok": true, "ran": true});
+        let heard = super::capped_stack_down(&chat, "shop", || false, Duration::from_secs(5), || panic!("it is down already"));
+        assert_eq!(heard["kept_volumes"], json!(["data"]), "{heard}");
+        assert_eq!(super::capped_stack_down(&chat, "shop", || false, Duration::from_secs(5), ran)["ran"], true, "told once");
+        // Up again since: that one is taken down, the old answer is not about it.
+        outlasting_apply(&chat, "down shop", json!({"ok": true}));
+        assert_eq!(super::capped_stack_down(&chat, "shop", || true, Duration::from_secs(5), ran)["ran"], true);
+        // One that failed is still up: its reason is heard, not lost.
+        outlasting_apply(&chat, "down shop", super::agent_reads::failed("docker-compose down failed: no route", "down_failed"));
+        assert_eq!(super::capped_stack_down(&chat, "shop", || true, Duration::from_secs(5), ran)["code"], "down_failed");
     }
 
     #[test]

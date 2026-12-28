@@ -1316,10 +1316,10 @@ impl Sbx {
     }
 
     /// One agent tool's own answer, a refusal included. Agent tools answer in MCP's envelope
-    /// (`content[0].text`): the JSON inside is what the cases read. A `sandbox_stack_up`
+    /// (`content[0].text`): the JSON inside is what the cases read. A stack's up or down
     /// answered `busy` is called again, as an agent is told ([`crate::busy`]).
     fn tool_answer(&self, name: &str, args: Value) -> Value {
-        if name == "sandbox_stack_up" {
+        if crate::busy::goes_on(name) {
             return crate::busy::again_while_busy(|| self.tool_answer_once(name, args.clone()), |out| crate::busy::says_busy(&out.to_string()));
         }
         self.tool_answer_once(name, args)

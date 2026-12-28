@@ -556,9 +556,9 @@ pub fn generation_in(value: &Value) -> Option<u64> {
 }
 
 impl Sandbox {
-    /// A `sandbox_stack_up` answered `busy` is called again, as an agent is told ([`crate::busy`]).
+    /// A stack's up or down answered `busy` is called again, as an agent is told ([`crate::busy`]).
     pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
-        if tool != "sandbox_stack_up" {
+        if !crate::busy::goes_on(tool) {
             return self.chat.call(tool, args, limit);
         }
         crate::busy::again_while_busy(|| self.chat.call(tool, args.clone(), limit), |reply| crate::busy::says_busy(&reply.text))

@@ -1,6 +1,6 @@
 //! `sandbox_stack_up` answers `"code": "busy"` while Ducky's VM wakes or docker-compose
-//! downloads: the work goes on by itself and the agent is told to call again. The cases do
-//! the same: every stack-up call of `walls_live` and `desktop_cases` goes through
+//! downloads, `sandbox_stack_down` while a slow PC still stops the containers: the work goes
+//! on by itself and the agent is told to call again. The cases do the same: every such call of `walls_live` and `desktop_cases` goes through
 //! [`again_while_busy`], and a `busy` that never ends still fails its case at [`BOUND`].
 //! Mounted in both test crates (`#[path = "walls_live/busy.rs"] mod busy;`).
 
@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 /// The longest a case waits on `busy`: the product's own stack-up limit (15 min), plus slack.
 pub const BOUND: Duration = Duration::from_secs(17 * 60);
 const PAUSE: Duration = Duration::from_secs(10);
+
+/// The tools whose `busy` means: call again.
+pub fn goes_on(tool: &str) -> bool {
+    matches!(tool, "sandbox_stack_up" | "sandbox_stack_down")
+}
 
 /// Whether an answer (the tool's JSON, or a refusal that quotes it) is `busy`.
 pub fn says_busy(text: &str) -> bool {
@@ -30,7 +35,7 @@ fn again_within<R>(mut call: impl FnMut() -> R, busy: impl Fn(&R) -> bool, bound
         if !busy(&answer) || Instant::now() + pause > end {
             return answer;
         }
-        eprintln!("busy: sandbox_stack_up is still working; calling again in {} s", pause.as_secs());
+        eprintln!("busy: the call's work still goes on; calling again in {} s", pause.as_secs());
         std::thread::sleep(pause);
     }
 }
