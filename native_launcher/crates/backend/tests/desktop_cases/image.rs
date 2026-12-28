@@ -1593,7 +1593,8 @@ fn ducky_interrupt_and_restart(case: &str) {
     let good_ctx = d.context(&sb, "good", "good", None);
     let image = Ducky::image_of(&d.build(&sb, &good_ctx, "app:current", json!({})).ok());
     let good = d.content(&sb, &image);
-    let slow = d.context(&sb, "slow", "slow", Some(r#"RUN ["python3", "-c", "import time; time.sleep(300)"]"#));
+    // A length no other case has: one that ran to its end would be this one's cached layer.
+    let slow = d.context(&sb, "slow", "slow", Some(r#"RUN ["python3", "-c", "import time; time.sleep(302)"]"#));
     let (chat, args) = (d.chat(&sb), json!({"context": slow, "tag": "app:current", "timeout_s": 1800}));
     let waiting = std::thread::spawn(move || chat.call("sandbox_image_build", args, UP));
     let id = d.wait_running(&sb, "slow")["id"].clone();
@@ -1692,7 +1693,8 @@ fn ducky_tab_cancel(case: &str) {
     let good_ctx = d.context(&sb, "good", "good", None);
     let image = Ducky::image_of(&d.build(&sb, &good_ctx, "app:current", json!({})).ok());
     let good = d.content(&sb, &image);
-    let slow = d.context(&sb, "slow", "slow", Some(r#"RUN ["python3", "-c", "import time; time.sleep(300)"]"#));
+    // A length no other case has: one that ran to its end would be this one's cached layer.
+    let slow = d.context(&sb, "slow", "slow", Some(r#"RUN ["python3", "-c", "import time; time.sleep(301)"]"#));
     let (chat, args) = (d.chat(&sb), json!({"context": slow, "tag": "app:current", "timeout_s": 1800}));
     let waiting = std::thread::spawn(move || chat.call("sandbox_image_build", args, UP));
     let running = d.wait_running(&sb, "slow");

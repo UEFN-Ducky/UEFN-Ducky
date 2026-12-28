@@ -1056,6 +1056,9 @@ fn run_masked(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Opt
     }
     let args = staged.map_or_else(|| args.clone(), |staged| staged.fill(args.clone()));
     let client = |op: &OperationKey, args: Vec<String>, timeout: Duration| {
+        if !may_run(&spec.op, op) {
+            return Err(VmError::Cancelled(CancelReason::ByCaller));
+        }
         let job = JobSpec { program: "podman".into(), args: start(args), cwd: None, env: Vec::new(), timeout };
         let done = feeding(call.feed.clone(), || engine.run(op, owner, &job));
         if let Some(feed) = &call.feed {
@@ -1075,6 +1078,10 @@ fn run_masked(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Opt
         before = text + "\n";
         let left = spec.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
         done = client(&again(&spec.op), cache::without_write(&args), left);
+    }
+    // A cancel that came as the run ended was answered with ok: the tag doesn't move.
+    if cancelled_at_the_end(&spec.op) && done.is_ok() {
+        done = Err(VmError::Cancelled(CancelReason::ByCaller));
     }
     match done {
         Err(VmError::Cancelled(_)) => {
@@ -1129,11 +1136,86 @@ fn run_masked(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Opt
     run
 }
 
-/// Stops a running build by its job id, in its second run too.
+// ---------------------------------------------------------------- the cancel
+
+/// A build from its record until it has ended, as a cancel sees it.
+#[derive(Default)]
+struct Begun {
+    /// Its end was asked for: it starts no further run.
+    cancelled: bool,
+    /// The run it started last. The engine knows it a moment later.
+    run: Option<OperationKey>,
+}
+
+static BEGUN: Mutex<BTreeMap<OperationKey, Begun>> = Mutex::new(BTreeMap::new());
+
+/// How long a cancel waits for the engine to know a run that has just been started.
+const KNOWN_WITHIN: Duration = Duration::from_secs(5);
+/// A cancel once the last run has ended.
+const ALREADY_RAN: &str = "This build has already run; there is nothing left to cancel.";
+
+fn all_begun() -> std::sync::MutexGuard<'static, BTreeMap<OperationKey, Begun>> {
+    BEGUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Lets [`cancel`] reach a build until this is dropped, before the engine knows it too.
+pub struct Cancellable(OperationKey);
+
+impl Drop for Cancellable {
+    fn drop(&mut self) {
+        all_begun().remove(&self.0);
+    }
+}
+
+/// The build `op` can be cancelled from now on.
+pub fn cancellable(op: OperationKey) -> Cancellable {
+    all_begun().insert(op.clone(), Begun::default());
+    Cancellable(op)
+}
+
+/// Right before `build` starts `run`: false when it was cancelled.
+fn may_run(build: &OperationKey, run: &OperationKey) -> bool {
+    let mut all = all_begun();
+    let Some(begun) = all.get_mut(build) else { return true };
+    if !begun.cancelled {
+        begun.run = Some(run.clone());
+    }
+    !begun.cancelled
+}
+
+/// After `build`'s last run: whether it was cancelled. If not, it can't be any more.
+fn cancelled_at_the_end(build: &OperationKey) -> bool {
+    let mut all = all_begun();
+    let cancelled = all.get(build).is_some_and(|begun| begun.cancelled);
+    if !cancelled {
+        all.remove(build);
+    }
+    cancelled
+}
+
+/// Stops a build by its job id, in its second run too. One that has started no run yet is told
+/// to start none. Blocks for [`KNOWN_WITHIN`] at most.
+#[allow(clippy::disallowed_methods)] // sync: callers are on a blocking thread, no lock is held
 pub fn cancel(engine: &dyn Engine, op: &OperationKey) -> Result<(), String> {
-    let first = engine.cancel(op, CancelReason::ByCaller);
-    let second = engine.cancel(&again(op), CancelReason::ByCaller);
-    first.or(second).map_err(|error| error.to_string())
+    let until = Instant::now() + KNOWN_WITHIN;
+    let mut asked = false;
+    loop {
+        let run = match all_begun().get_mut(op) {
+            Some(begun) => {
+                begun.cancelled = true;
+                begun.run.clone()
+            }
+            // It ended while the engine was asked, and saw the cancel.
+            None if asked => return Ok(()),
+            None => return Err(ALREADY_RAN.into()),
+        };
+        asked = true;
+        let Some(run) = run else { return Ok(()) };
+        match engine.cancel(&run, CancelReason::ByCaller) {
+            Err(VmError::NotFound { .. }) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            answer => return answer.map_err(|error| error.to_string()),
+        }
+    }
 }
 
 /// A scripted Podman for tests: tags map to ids; `build` tags every `-t` with a new id and
@@ -1508,6 +1590,111 @@ mod tests {
         let expected = stop_args(super::super::engine::Os::current(), "m", "ducky-build-b2e65e88-1");
         assert_eq!((stop.first(), stop.last()), (expected.first(), expected.last()), "this build's marker, this OS's route");
         assert!(calls.contains(&vec!["untag".to_string(), "ducky-b2e65e88/staging-1".into(), "ducky-b2e65e88/staging-1".into()]));
+    }
+
+    #[test]
+    fn a_build_cancelled_before_its_run_never_starts() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let good = build(&podman, &owner(), &spec("app", 1));
+        let op = OperationKey("cancel-before-the-run".into());
+        let begun = cancellable(op.clone());
+        assert_eq!(cancel(&podman, &op), Ok(()), "the engine doesn't know it yet");
+        assert_eq!(cancel(&podman, &op), Ok(()), "asked twice");
+        let run = build(&podman, &owner(), &Spec { op: op.clone(), ..spec("app", 2) });
+        assert!(run.cancelled, "{:?}", run.error);
+        assert_eq!(podman.builds(), 1, "only the first build ran");
+        assert_eq!(podman.id("ducky-b2e65e88/app"), good.image_id, "the last good image keeps its tag");
+        // The next build of that name inherits nothing.
+        drop(begun);
+        assert_eq!(cancel(&podman, &op), Err(ALREADY_RAN.into()));
+        let _begun = cancellable(op.clone());
+        assert!(!build(&podman, &owner(), &Spec { op, ..spec("app", 3) }).cancelled);
+    }
+
+    /// An engine that knows a build only once it was asked to cancel it: the cancel comes
+    /// between the build's last look and its run.
+    struct Late {
+        podman: Podman,
+        entered: std::sync::mpsc::Sender<()>,
+        /// Asked to cancel, known, cancelled.
+        state: Mutex<(bool, bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Late {
+        fn wait(&self, until: impl Fn(&(bool, bool, bool)) -> bool) -> std::sync::MutexGuard<'_, (bool, bool, bool)> {
+            self.changed.wait_timeout_while(self.state.lock().unwrap(), Duration::from_secs(3), |state| !until(state)).unwrap().0
+        }
+    }
+
+    impl super::super::Commands for Late {
+        fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<super::super::JobResult> {
+            if op.0 != "cancel-as-it-starts" {
+                return self.podman.run(op, owner, job);
+            }
+            self.entered.send(()).unwrap();
+            self.wait(|state| state.0).1 = true;
+            if self.wait(|state| state.2).2 {
+                return Err(VmError::Cancelled(CancelReason::ByCaller));
+            }
+            self.podman.run(op, owner, job)
+        }
+        fn cancel(&self, op: &OperationKey, _: CancelReason) -> VmResult<()> {
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            state.2 = state.1;
+            self.changed.notify_all();
+            if state.1 { Ok(()) } else { Err(VmError::NotFound { name: op.0.clone() }) }
+        }
+    }
+    impl super::super::Health for Late {
+        fn state(&self) -> EngineState {
+            EngineState::Ready
+        }
+    }
+    impl super::super::Storage for Late {}
+    impl super::super::Capacity for Late {}
+    impl super::super::Services for Late {}
+    impl super::super::Recovery for Late {}
+    impl super::super::Installer for Late {}
+
+    #[test]
+    fn a_cancel_as_the_run_starts_stops_it() {
+        let (entered, started) = std::sync::mpsc::channel();
+        let late = Late { podman: Podman::with("STEP 1/1: FROM alpine\n", 0), entered, state: Mutex::default(), changed: Default::default() };
+        let op = OperationKey("cancel-as-it-starts".into());
+        let _begun = cancellable(op.clone());
+        let run = std::thread::scope(|s| {
+            let building = s.spawn(|| build(&late, &owner(), &Spec { op: op.clone(), ..spec("app", 1) }));
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(cancel(&late, &op), Ok(()));
+            building.join().unwrap()
+        });
+        assert!(run.cancelled, "{:?}", run.error);
+        assert_eq!(late.podman.builds(), 0);
+        assert_eq!(late.podman.id("ducky-b2e65e88/app"), None);
+    }
+
+    #[test]
+    fn a_cancelled_first_run_starts_no_second() {
+        let (entered, _started) = std::sync::mpsc::channel();
+        // The engine still knows the first run and answers ok, as for any run that has ended.
+        let ended = Late { podman: Podman::default(), entered, state: Mutex::new((false, true, false)), changed: Default::default() };
+        let op = OperationKey("cancel-between-two-runs".into());
+        let _begun = cancellable(op.clone());
+        assert!(may_run(&op, &op));
+        assert_eq!(cancel(&ended, &op), Ok(()));
+        assert!(!may_run(&op, &again(&op)));
+        assert!(cancelled_at_the_end(&op));
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_run_is_refused() {
+        let op = OperationKey("cancel-after-the-run".into());
+        let _begun = cancellable(op.clone());
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        assert!(!build(&podman, &owner(), &Spec { op: op.clone(), ..spec("app", 1) }).cancelled);
+        assert_eq!(cancel(&podman, &op), Err(ALREADY_RAN.into()));
     }
 
     #[test]
