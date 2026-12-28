@@ -477,8 +477,9 @@ jobs:
     needs: linux-version
     if: inputs.mode == 'release' && contains(inputs.platforms, 'windows') && inputs.tests_run == ''
     runs-on: windows-latest
-    # A cold Rust build is ~25 min before the first test; rust-cache keeps later runs warm.
-    timeout-minutes: 150
+    # On a cold cache pytest ends after ~70 min, then clippy and the Rust tests build their own
+    # ~60: 150 left too little on a slow day.
+    timeout-minutes: 240
     env:
       PYTHONUTF8: "1"  # the runner's console is cp1252: publish_app prints arrows and dashes
       DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
