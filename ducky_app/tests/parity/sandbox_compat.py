@@ -114,6 +114,7 @@ TOOL_DEFAULTS = {
     "sandbox_k8s_load": (600, 8_000),
     "sandbox_k8s_stop": (300, 8_000),
     "sandbox_os": (60, 4_000),
+    "sandbox_disk": (120, 16_000),
     "sandbox_copy_in": (300, 4_000),
     "sandbox_publish": (60, 4_000),
     "sandbox_debug": (300, 20_000),

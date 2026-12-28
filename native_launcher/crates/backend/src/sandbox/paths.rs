@@ -14,8 +14,10 @@ use serde_json::{json, Map, Value};
 
 static CONV_ID: LazyLock<Regex> = LazyLock::new(|| super::policy::small_regex(r"^[A-Za-z0-9._-]{1,80}$"));
 pub const SUBDIRS: [&str; 7] = ["work", "downloads", "logs", "home", "appdata/Local", "appdata/Roaming", "temp"];
-/// Unused this long (no file touched) and the sandbox is removed by a prune.
-pub const PRUNE_AFTER_S: f64 = 14.0 * 24.0 * 3600.0;
+/// Unused this long (no file touched) and the sandbox is removed by a prune, unless a keep note
+/// says why it stays (`keep::note`). Two weeks filled the person's disk with forgotten
+/// sandboxes (Dec 2026); less free space shortens it (`keep::rules`).
+pub const PRUNE_AFTER_S: f64 = 2.0 * 24.0 * 3600.0;
 /// A sandbox whose chat this store has no row for is removed by a prune only once it is also
 /// unused this long. Several Ducky processes can share one sandboxes folder with chat stores
 /// of their own (the live tests' backends, one per case): each one's first prune cleared the
@@ -686,8 +688,9 @@ pub fn remove_tree(path: &Path) -> Vec<String> {
     failed
 }
 
-/// Chats whose sandbox is unused for `PRUNE_AFTER_S`, or whose chat was deleted and whose
-/// sandbox is unused for [`ORPHAN_AFTER_S`]. Leftover old
+/// Chats whose sandbox is unused for `after_s` (`keep::Rules::remove_after_s`), or whose chat was
+/// deleted and whose sandbox is unused for [`ORPHAN_AFTER_S`]; never one with a live keep note.
+/// Leftover old
 /// folders (Windows, the chat has a new one) are deleted here, in place: clearing them by chat
 /// id would take the chat's live sandbox.
 ///
@@ -695,13 +698,14 @@ pub fn remove_tree(path: &Path) -> Vec<String> {
 /// (`stores_chats` false: new, unreadable or a test's) clears nothing. `Err` is why this prune
 /// is refused: a test on an installed Ducky's own base, or more than [`ORPHANS_AT_ONCE`]
 /// sandboxes of chats this store does not know.
-pub fn prunable(now_s: f64, stores_chats: bool, chat_exists: &dyn Fn(&str) -> bool, spared: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+pub fn prunable(now_s: f64, after_s: f64, stores_chats: bool, chat_exists: &dyn Fn(&str) -> bool, spared: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
     let tested = cfg!(windows) && (cfg!(test) || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some());
-    prunable_in(&roots_for(windows_layout()), tested.then(program_data).as_deref(), now_s, stores_chats, chat_exists, spared)
+    prunable_in(&roots_for(windows_layout()), tested.then(program_data).as_deref(), now_s, after_s, stores_chats, chat_exists, spared)
 }
 
 /// [`prunable`] over `roots`; `tested` is `%ProgramData%` in a process under test.
-fn prunable_in(roots: &[PathBuf], tested: Option<&Path>, now_s: f64, stores_chats: bool, chat_exists: &dyn Fn(&str) -> bool, spared: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+#[allow(clippy::too_many_arguments)]
+fn prunable_in(roots: &[PathBuf], tested: Option<&Path>, now_s: f64, after_s: f64, stores_chats: bool, chat_exists: &dyn Fn(&str) -> bool, spared: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
     if tested.is_some_and(|data| roots.iter().filter_map(|root| root.parent()).any(|base| persons_base_in(base, data))) {
         return Err("This is a test run, and these are an installed Ducky's own sandboxes: none was cleared.".into());
     }
@@ -709,7 +713,7 @@ fn prunable_in(roots: &[PathBuf], tested: Option<&Path>, now_s: f64, stores_chat
     if !stores_chats {
         return Ok(Vec::new());
     }
-    let found: Vec<String> = stale_in(roots, now_s, Some(chat_exists)).into_iter().filter(|id| !spared(id)).collect();
+    let found: Vec<String> = stale_in(roots, now_s, after_s, Some(chat_exists)).into_iter().filter(|id| !spared(id)).collect();
     let unknown = found.iter().filter(|id| !chat_exists(id)).count();
     if unknown > ORPHANS_AT_ONCE {
         return Err(format!("{unknown} sandboxes belong to chats this Ducky doesn't know. That is too many to clear by itself, so none was cleared."));
@@ -717,7 +721,7 @@ fn prunable_in(roots: &[PathBuf], tested: Option<&Path>, now_s: f64, stores_chat
     Ok(found)
 }
 
-fn stale_in(roots: &[PathBuf], now_s: f64, chat_exists: Option<&dyn Fn(&str) -> bool>) -> Vec<String> {
+fn stale_in(roots: &[PathBuf], now_s: f64, after_s: f64, chat_exists: Option<&dyn Fn(&str) -> bool>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for row in list_in(roots) {
         if row["leftover"] == true {
@@ -725,9 +729,12 @@ fn stale_in(roots: &[PathBuf], now_s: f64, chat_exists: Option<&dyn Fn(&str) -> 
             continue;
         }
         let id = row["conv_id"].as_str().unwrap_or_default().to_string();
+        if super::keep::note(Path::new(row["path"].as_str().unwrap_or_default()), now_s).is_some() {
+            continue;
+        }
         let idle = now_s - row["last_used"].as_f64().unwrap_or_default();
         let orphan = idle > ORPHAN_AFTER_S && chat_exists.is_some_and(|exists| !exists(&id));
-        if (orphan || idle > PRUNE_AFTER_S) && !out.contains(&id) {
+        if (orphan || idle > after_s) && !out.contains(&id) {
             out.push(id);
         }
     }
@@ -1354,12 +1361,26 @@ pub(super) mod tests {
         let base = temp_base("old-pruned");
         let roots = [base.join("new"), base.join("old")];
         sandbox_at(&roots[1].join("c7"), now() - PRUNE_AFTER_S - 60.0);
-        assert_eq!(stale_in(&roots, now(), None), ["c7"]);
+        assert_eq!(stale_in(&roots, now(), PRUNE_AFTER_S, None), ["c7"]);
         let here = in_place_in(&roots[0], &roots[1], "c7");
         assert_eq!(here, roots[1].join("c7"), "cleared where it is");
         assert!(remove_tree(&here).is_empty());
         assert!(!roots[1].join("c7").exists());
         assert!(!roots[0].join("c7").exists(), "nothing is made in the new root");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An agent's keep note holds an old sandbox (and a deleted chat's) until the note expires.
+    #[test]
+    fn a_keep_note_holds_a_sandbox_until_it_expires() {
+        let base = temp_base("kept");
+        let roots = [base.join("new")];
+        let dir = roots[0].join("c7");
+        sandbox_at(&dir, now() - PRUNE_AFTER_S - 60.0);
+        super::super::keep::write(&dir, "c7", "a release guard runs from here", 1.0, now()).unwrap();
+        assert!(stale_in(&roots, now(), PRUNE_AFTER_S, Some(&|_| false)).is_empty());
+        assert_eq!(stale_in(&roots, now() + 3700.0, PRUNE_AFTER_S, None), ["c7"], "expired: it goes");
+        assert_eq!(stale_in(&roots, now(), 12.0 * 3600.0, None), Vec::<String>::new(), "a shorter limit is no way round it");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1373,9 +1394,9 @@ pub(super) mod tests {
         sandbox_at(&roots[0].join("quiet"), now() - ORPHAN_AFTER_S - 60.0);
         sandbox_at(&roots[0].join("mine"), now() - ORPHAN_AFTER_S - 60.0);
         let known = |id: &str| id == "mine";
-        assert_eq!(stale_in(&roots, now(), Some(&known)), ["quiet"], "in use or known: kept");
+        assert_eq!(stale_in(&roots, now(), PRUNE_AFTER_S, Some(&known)), ["quiet"], "in use or known: kept");
         mark_gone(&roots[0].join("busy"));
-        let mut got = stale_in(&roots, now(), Some(&known));
+        let mut got = stale_in(&roots, now(), PRUNE_AFTER_S, Some(&known));
         got.sort();
         assert_eq!(got, ["busy", "quiet"], "a half-deleted one goes on the next round");
         let _ = std::fs::remove_dir_all(&base);
@@ -1389,7 +1410,7 @@ pub(super) mod tests {
         sandbox_at(&roots[0].join("old-one"), now() - PRUNE_AFTER_S - 60.0);
         sandbox_at(&roots[0].join("moved"), now());
         sandbox_at(&roots[1].join("moved"), now() - PRUNE_AFTER_S - 60.0);
-        assert_eq!(prunable_in(&roots, None, now(), false, &|_| false, &|_| false), Ok(Vec::new()));
+        assert_eq!(prunable_in(&roots, None, now(), PRUNE_AFTER_S, false, &|_| false, &|_| false), Ok(Vec::new()));
         assert!(roots[1].join("moved").is_dir(), "not even a leftover goes");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1400,7 +1421,7 @@ pub(super) mod tests {
         let own = data.join("UEFN-Ducky-S-1-5-21-1-2-3-1001");
         let roots = [own.join("sandboxes")];
         sandbox_at(&roots[0].join("c1"), now() - PRUNE_AFTER_S - 60.0);
-        let prune = |roots: &[PathBuf], tested: Option<&Path>| prunable_in(roots, tested, now(), true, &|_| false, &|_| false);
+        let prune = |roots: &[PathBuf], tested: Option<&Path>| prunable_in(roots, tested, now(), PRUNE_AFTER_S, true, &|_| false, &|_| false);
         assert!(prune(&roots, Some(&data)).unwrap_err().contains("test run"));
         assert_eq!(prune(&roots, None).unwrap(), ["c1"], "the installed app itself prunes there");
         // A test's own base inside it (a run in an agent's sandbox) is the test's to prune.
@@ -1420,9 +1441,9 @@ pub(super) mod tests {
         sandbox_at(&roots[0].join("app"), idle);
         sandbox_at(&roots[0].join("gone0"), idle);
         let known = |id: &str| id.starts_with("mine");
-        let prune = || prunable_in(&roots, None, now(), true, &known, &|id| id == "app");
+        let prune = || prunable_in(&roots, None, now(), PRUNE_AFTER_S, true, &known, &|id| id == "app");
         assert_eq!(prune().unwrap(), ["gone0"], "a known chat's and a spared one stay");
-        // Known chats' sandboxes idle for two weeks are this store's own: any number goes.
+        // Known chats' sandboxes idle past the limit are this store's own: any number goes.
         for n in 0..=ORPHANS_AT_ONCE {
             sandbox_at(&roots[0].join(format!("mine{n}")), now() - PRUNE_AFTER_S - 60.0);
         }
@@ -1447,7 +1468,7 @@ pub(super) mod tests {
         assert_eq!((&rows[1]["moved"], &rows[1]["leftover"]), (&json!(false), &json!(true)));
         assert_eq!(in_place_in(&roots[0], &roots[1], "c7"), roots[0].join("c7"));
         // The prune removes the leftover itself and never names the chat: its sandbox is in use.
-        assert!(stale_in(&roots, now(), None).is_empty());
+        assert!(stale_in(&roots, now(), PRUNE_AFTER_S, None).is_empty());
         assert!(!roots[1].join("c7").exists());
         assert!(roots[0].join("c7").join("work").is_dir());
         let _ = std::fs::remove_dir_all(&base);

@@ -19,9 +19,9 @@ const ACCOUNT: &str = "account";
 const GATEWAYS: [&str; 4] = ["anthropic", "openai", "google", "cursor"];
 const AI: [&str; 1] = ["ducky-auto"];
 const UEFN: [&str; 4] = ["uefn", "playtester", "typesafe", "uefn-asset-viewer"];
-const CREATE: [&str; 6] = ["blender", "forge", "meshy", "tripo", "adobe", "island-media-kit"];
+const CREATE: [&str; 5] = ["blender", "meshy", "tripo", "adobe", "island-media-kit"];
 /// `POPULAR_PLUGIN_SLUGS` with `STARTER_PLUGIN_LABELS`, in install order.
-const BUNDLE: [(&str, &str); 19] = [
+const BUNDLE: [(&str, &str); 18] = [
     ("account", "Ducky Account"),
     ("anthropic", "Anthropic"),
     ("openai", "OpenAI"),
@@ -33,7 +33,6 @@ const BUNDLE: [(&str, &str); 19] = [
     ("typesafe", "TypeSafe"),
     ("uefn-asset-viewer", "UEFN Asset Viewer"),
     ("blender", "Blender"),
-    ("forge", "Ducky Forge"),
     ("meshy", "Meshy"),
     ("tripo", "Tripo"),
     ("adobe", "Adobe"),

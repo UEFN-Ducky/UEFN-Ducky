@@ -65,7 +65,7 @@ CORE_RULES = (
     "- **Clean your own scratch (HARD):** probe `.verse` files, test assets and temp folders you "
     "made, you delete before you finish (`workspace_delete_file`; `.verse` while UEFN is open: "
     "Epic's Verse `Delete`). A refused delete is a Ducky bug to report, never "
-    "a chore for the person.\n"
+    'a chore for the person. Your sandbox: `sandbox_clear()`, or `sandbox_disk(keep="<why>")`.\n'
     "- **Commit as you go:** commit and push each repo as you finish its work.\n"
     "- **Never wait on another agent (HARD):** every agent works in its own "
     "`sandbox_worktree` of `main`, never in the person's checkout or a teammate's. "

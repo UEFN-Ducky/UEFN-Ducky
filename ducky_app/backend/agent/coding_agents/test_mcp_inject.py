@@ -199,7 +199,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # (bold answer, sections). Opus 5.6 gave its answer to an angry one in a thought, 3 of 3 times, and
 # the person saw nothing until the job's end; the answers that came were one plain line.
 # +141 (Dec 27 2026): packages and downloaded programs only in the sandbox, the person's hard rule.
-PROMPT_CEILING_CHARS = {"island": 36_854, "folder": 30_364}
+# +66 (Dec 28 2026): an agent clears its sandbox or leaves a keep note (sandbox_disk): agents left
+# 70 GB of sandboxes and build folders on the person's disk.
+PROMPT_CEILING_CHARS = {"island": 36_920, "folder": 30_430}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])
