@@ -546,12 +546,12 @@ mod tests {
     #[test]
     fn promises_running_out_are_high_while_ram_looks_free() {
         let found = |left: Value| {
-            let pc = json!({"memory_used_percent": 58.0, "memory_total_gb": 63.7, "memory_free_gb": 26.6, "promise_left_gb": left, "promise_limit_gb": 84.3});
+            let pc = json!({"memory_used_percent": 58.0, "memory_total_gb": 63.1, "memory_free_gb": 26.6, "promise_left_gb": left, "promise_limit_gb": 95.1});
             findings(&json!({"pc": pc}), 0.0).into_iter().find(|f| pystr(&f["what"]).starts_with("Programs have reserved"))
         };
         let short = found(json!(4.1)).expect("a finding");
-        assert_eq!((&short["severity"], &short["what"]), (&json!("high"), &json!("Programs have reserved almost all of this PC's memory: 4.1 GB of 84 GB left.")));
-        assert!(found(json!(20.0)).is_none() && found(Value::Null).is_none(), "room, or no limit: nothing said");
+        assert_eq!((&short["severity"], &short["what"]), (&json!("high"), &json!("Programs have reserved almost all of this PC's memory: 4.1 GB of 95 GB left.")));
+        assert!(found(json!(14.9)).is_none() && found(Value::Null).is_none(), "room, or no limit: nothing said");
     }
 
     #[test]
