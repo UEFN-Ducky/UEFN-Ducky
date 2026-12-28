@@ -438,16 +438,22 @@ impl Duck {
 
     #[track_caller]
     fn done_in(&self, limit: Duration, method: &str, args: Value) -> Value {
-        let answer = self.click(method, args).unwrap_or_else(|why| panic!("{why}"));
+        self.try_in(limit, method, args).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// [`Duck::done_in`], a refusal and a job that failed as `Err`.
+    fn try_in(&self, limit: Duration, method: &str, args: Value) -> R<Value> {
+        let answer = self.click(method, args)?;
         let word = |v: &Value| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string()));
-        let Some(id) = [&answer["job"]["id"], &answer["job"], &answer["job_id"]].into_iter().find_map(word) else { return json!({"answer": answer}) };
+        let Some(id) = [&answer["job"]["id"], &answer["job"], &answer["job_id"]].into_iter().find_map(word) else { return Ok(json!({"answer": answer})) };
         let job = wait_for(&format!("{method}'s job {id}"), limit, || {
             let job = self.click("sandbox_job", json!({"job_id": id}))?["job"].clone();
             if ["queued", "running"].contains(&job["state"].as_str().unwrap_or("running")) { Err(job.to_string()) } else { Ok(job) }
-        });
-        let job = job.unwrap_or_else(|why| panic!("{why}"));
-        assert!(["done", "succeeded", "completed"].contains(&job["state"].as_str().unwrap_or_default()), "{method}: {job}");
-        json!({"answer": answer, "job": job})
+        })?;
+        if !["done", "succeeded", "completed"].contains(&job["state"].as_str().unwrap_or_default()) {
+            return Err(format!("{method}: {job}"));
+        }
+        Ok(json!({"answer": answer, "job": job}))
     }
 
     /// A folder copy as the tab does it: counted, confirmed, followed to its end.
@@ -1274,13 +1280,25 @@ fn next_zz_a_template_starts_a_chat_and_a_vm_snapshot_comes_back() {
     sh(port, "echo after > /data/word && sync").unwrap();
     // A restore names the other WSL distros that hold the disk and asks the person to close them.
     // GitHub's own agent starts one: closed here as the person would, and only there.
-    if cfg!(windows) && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted") {
-        let wsl = |args: &[&str]| Command::new("wsl.exe").args(args).env("WSL_UTF8", "1").stdin(Stdio::null()).output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+    let on_github = cfg!(windows) && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+    let wsl = |args: &[&str]| Command::new("wsl.exe").args(args).env("WSL_UTF8", "1").stdin(Stdio::null()).output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+    if on_github {
         for other in wsl(&["--list", "--running", "--quiet"]).lines().map(str::trim).filter(|name| !name.is_empty() && !name.starts_with("podman-")) {
             eprintln!("closing the runner's own distro {other}: {}", wsl(&["--terminate", other]));
         }
     }
-    d.done_in(UP, "sandbox_snapshots", json!({"action": "restore", "id": id}));
+    let back = json!({"action": "restore", "id": id});
+    if let Err(why) = d.try_in(UP, "sandbox_snapshots", back.clone()) {
+        // WSL lets go of a stopped distro's disk a minute after the last one ended, and the agent
+        // starts its own every half minute: that minute never comes. The restore says who holds
+        // the disk and changes nothing. With Ducky's VM off all of WSL ends, then it goes through.
+        let held = ["your other Linux distros run", "being used by another process", "os error 32"].iter().any(|said| why.contains(said));
+        assert!(on_github && held, "{why}");
+        assert_eq!(word(), "after", "a refused restore changes nothing");
+        d.done_in(UP, "sandbox_vm_stop", json!({}));
+        eprintln!("closing WSL after the refusal: {}", wsl(&["--shutdown"]));
+        d.done_in(UP, "sandbox_snapshots", back);
+    }
     assert_eq!(word(), "before", "the VM is as it was when it was saved");
     d.finish();
 }
