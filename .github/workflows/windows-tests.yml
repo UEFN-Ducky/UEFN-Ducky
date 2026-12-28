@@ -814,9 +814,10 @@ jobs:
       # (soak-x64: `idle restart at 902.6280595s`). The soak rows get a small distro first, which
       # stays the default: the agent's calls go there. Without it the row fails, never "unsupported".
       # The mirrored row asks it for WSL's real networking mode, before anything is built.
-      # next-vm changes the disks of VMs of its own: the agent's calls must not start one of them.
+      # next-vm changes the disks of VMs of its own, and next-round saves and restores one: the
+      # agent's calls must not start it while its disk is copied (5 of 8 saves failed on it).
       - name: Default distro
-        if: ${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-mirrored-x64' || matrix.case == 'next-vm-x64') && steps.wsl_setup.outputs.limitation == '' }}
+        if: ${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-mirrored-x64' || matrix.case == 'next-vm-x64' || matrix.case == 'next-round-x64') && steps.wsl_setup.outputs.limitation == '' }}
         shell: pwsh
         env:
           ROOTFS: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
