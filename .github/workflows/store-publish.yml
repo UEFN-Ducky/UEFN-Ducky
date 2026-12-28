@@ -16,9 +16,10 @@
 # Six releases, one per system and chip: platforms=windows-x64, windows-arm64, linux-x64,
 # linux-arm64, macos-x64 or macos-arm64 tests, builds and publishes that one alone, at its own
 # version, and never touches the other five (release/github_builds.py RELEASE_JOBS).
-# Most tests can only run on Intel machines (GitHub's ARM ones start no VM). An ARM release
-# started beside the Intel one of the same commit (tests_run) runs only its own rows and waits
-# for that run's test results, never for its build or its upload; alone, it runs them all.
+# Most tests can only run on Intel machines (GitHub's ARM ones start no VM). A Windows or Linux ARM
+# release started beside the Intel one of the same commit (tests_run) runs only its own rows and
+# waits for that run's test results, never for its build or its upload; alone, it runs them all.
+# macos-arm64 always runs only its own rows and never waits for Intel, whose Macs need hours.
 #
 # Linux: linux-build (ubuntu-22.04, x86_64 or arm64) freezes the app at the release version,
 # packs AppImage/.deb/.rpm/Flatpak and minisigns them. publish only starts once every job of
@@ -76,7 +77,7 @@ on:
         default: "linux,macos,windows"
         type: string
       tests_run:
-        description: "An ARM release: the Intel release run of the same system and commit whose test results it takes; empty = it runs those tests itself"
+        description: "A Windows or Linux ARM release: the Intel release run of the same system and commit whose test results it takes; empty = it runs those tests itself"
         required: false
         default: ""
         type: string
@@ -605,7 +606,8 @@ jobs:
       walls: release
       candidate_sha: ${{ github.sha }}
       vm_runner: macos-15-intel
-      arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || inputs.tests_run != '' && 'arm64' || '' }}
+      # Only its own chip's row: the M chip version never runs Intel's or waits for it.
+      arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || 'arm64' }}
 
   walls-windows:
     name: walls windows
@@ -619,15 +621,15 @@ jobs:
       commit: ${{ github.sha }}
       arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || inputs.tests_run != '' && 'arm64' || '' }}
 
-  # The ARM release's half of the bargain above: the tests only Intel machines can run passed on
+  # A Windows or Linux ARM release's half of the bargain above: the tests only Intel machines can run passed on
   # this very commit, in the Intel release's run. It fails when that run ends without them.
   # It only waits, on a runner of the 20 the account has at once, so it starts once this run's own
   # build is done: until then the publish job could not start anyway.
   intel-tests:
     name: Intel test results
-    needs: [linux-build, windows-arm64, macos-build]
-    # The other systems' builds are skipped, which alone would skip this one too.
-    if: ${{ inputs.mode == 'release' && inputs.tests_run != '' && !failure() && !cancelled() }}
+    needs: [linux-build, windows-arm64]
+    # The other system's build is skipped, which alone would skip this one too.
+    if: ${{ inputs.mode == 'release' && inputs.tests_run != '' && !contains(inputs.platforms, 'macos') && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 355  # GitHub ends a hosted job at 360
     steps:

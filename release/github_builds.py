@@ -9,7 +9,7 @@ Linux and macOS on Intel and on ARM are six releases, each its own run and versi
 one of windows-x64, windows-arm64, linux-x64, linux-arm64, macos-x64, macos-arm64:
 
     py -3 release/github_builds.py release-start <version> <build>  # dispatch it for main's commit
-                            # (WITH_INTEL=yes: an ARM one started in the same moment as the Intel one)
+                            # (WITH_INTEL=yes: a Windows or Linux ARM one started in the same moment as the Intel one)
     py -3 release/github_builds.py release-wait <version> <build>   # wait until it published, or name what failed
     py -3 release/github_builds.py release-status <version> <build> # one look: a line per job, then RESULT=
 
@@ -256,6 +256,7 @@ RELEASE_RUN = STATE.with_name("release-github-run")
 ALL_PLATFORMS = "linux,macos,windows"  # store-publish.yml's own default, for the modes that build them all
 # The publish job's `needs` each build's release cannot go live without. An ARM run that takes
 # an Intel run's test results (tests_run) needs them in place of the x64 suite: `needed_jobs`.
+# macos-arm64 never takes them: Intel Macs need hours, so its own build and tests decide alone.
 RELEASE_JOBS = {
     "windows-x64": ("windows-tests", "windows-slow-tests", "walls-windows", "windows-build", "windows-installer-check"),
     "windows-arm64": ("windows-tests", "windows-slow-tests", "walls-windows", "windows-arm64", "windows-build"),
@@ -271,7 +272,7 @@ PUBLISH_JOB = "publish to the Store"
 # A Linux release is out once apt and dnf serve it too (linux-repo.yml, after the upload).
 REPO_JOB = "apt + dnf lists / publish"
 TESTS_JOB = "all tests passed"  # in every run: one job that says so
-INTEL_JOB = "Intel test results"  # in an ARM run: waits for that job of the Intel run
+INTEL_JOB = "Intel test results"  # in a Windows or Linux ARM run: waits for that job of the Intel run
 # These run after the Store has the release: one failing is a warning, never a failed release.
 AFTER_PUBLISH = ("Homebrew tap bump", "AUR + Flathub bumps")
 _FAILED = ("failure", "timed_out", "cancelled", "startup_failure")
@@ -315,11 +316,16 @@ def release_result(jobs: list[dict], run_ended: bool = False, platform: str = ""
     return ("failed", ["the run ended without publishing"]) if run_ended else ("running", [])
 
 
+def takes_intel_tests(platform: str) -> bool:
+    """Whether this release can wait for the Intel release's test results."""
+    return platform.endswith("-arm64") and platform != "macos-arm64"
+
+
 def one_build(platform: str, tests_run: str = "") -> None:
     if platform not in RELEASE_JOBS:
         raise SystemExit(f"a release is for one of {', '.join(RELEASE_JOBS)}, not {platform!r}")
-    if tests_run and not platform.endswith("-arm64"):
-        raise SystemExit(f"{platform} runs its own tests: tests_run is for an ARM release")
+    if tests_run and not takes_intel_tests(platform):
+        raise SystemExit(f"{platform} runs its own tests and waits for no other release: tests_run is for a Windows or Linux ARM release")
 
 
 def needed_jobs(platform: str, tests_run: str = "") -> tuple[str, ...]:
@@ -439,8 +445,8 @@ def notes_inputs(version: str) -> list[str]:
 
 def intel_run(platform: str, commit: str) -> str:
     """The Intel release run whose test results an ARM release of `commit` can take: this PC
-    started it, on that code, and nothing failed in it. Else ''."""
-    if not platform.endswith("-arm64"):
+    started it, on that code, and nothing failed in it. Else '', and always for macos-arm64."""
+    if not takes_intel_tests(platform):
         return ""
     run, sha, _version = last_release_run(intel_name(platform))
     if not run or not same_code(sha, commit):
@@ -480,9 +486,9 @@ def release_start(version: str, platform: str) -> None:
     after the old one is cancelled (both share one concurrency group). A run with nothing to fix
     (`no_fix_reason`) runs its failed jobs again on its own commit, wherever main is by now, and
     only once its other jobs have ended (GitHub reruns no job of a run still going, and a cancel
-    throws hours of tests away). An ARM release started while the Intel one of the same commit is
-    there takes its test results; when those failed it waits for Intel's fix, then starts over. No other build's
-    run is ever touched."""
+    throws hours of tests away). A Windows or Linux ARM release started while the Intel one of the
+    same commit is there takes its test results; when those failed it waits for Intel's fix, then
+    starts over. macos-arm64 never waits for Intel. No other build's run is ever touched."""
     record = release_run_file(platform)
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
     run, sha, was = last_release_run(platform)
@@ -497,12 +503,13 @@ def release_start(version: str, platform: str) -> None:
     if reason and going:
         print(f"release {was}: {reason}. Run {run} runs it again once these end: {', '.join(going)}")
         return
-    if platform.endswith("-arm64") and os.environ.get("WITH_INTEL") == "yes":
+    if takes_intel_tests(platform) and os.environ.get("WITH_INTEL") == "yes":
         wait_for_intel(platform, main_sha)
     tests = intel_run(platform, main_sha)
     took = record.with_name(f"{record.name}.tests")
-    new_tests = False
-    if reason == NO_INTEL_TESTS and intel_run(platform, sha) != (took.read_text(encoding="utf-8").strip() if took.is_file() else None):
+    # A Mac run of before, when the M chip version still waited for Intel: the next version leaves it behind.
+    new_tests = reason == NO_INTEL_TESTS and not takes_intel_tests(platform) and was != version
+    if reason == NO_INTEL_TESTS and takes_intel_tests(platform) and intel_run(platform, sha) != (took.read_text(encoding="utf-8").strip() if took.is_file() else None):
         theirs = last_release_run(intel_name(platform))[1]
         if not tests and (theirs == sha or not intel_run(platform, theirs)):
             print(f"release {was}: {reason}, waiting for its fix")

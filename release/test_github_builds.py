@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent))
 import github_builds as gb  # noqa: E402
 
@@ -234,11 +236,11 @@ def test_a_release_still_going_is_followed_never_replaced(monkeypatch, tmp_path)
     assert gb.last_release_run("macos-x64") == ("10", "new", "1.2.553")
 
 
-def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tmp_path, capsys) -> None:
+@pytest.mark.parametrize("arm", ["windows-arm64", "linux-arm64"])
+def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tmp_path, capsys, arm) -> None:
     """Most tests run on Intel machines alone: the ARM release never runs them a second time, and
     never sends a fixer after a failure the Intel release already fixes."""
-    arm = "macos-arm64"
-    running, tested = [job("walls · vm", "in_progress", "")], [job(gb.TESTS_JOB), job("macos build (x64)", "in_progress", "")]
+    running, tested = [job("walls · vm", "in_progress", "")], [job(gb.TESTS_JOB), job("linux build (x86_64)", "in_progress", "")]
     red = [job("walls · vm", conclusion="failure")]
     # The first run of a release: the Intel run of main's commit, as long as nothing failed in it.
     for intel, asked in ((("5", "new", running), "dispatch tests_run=5"), (("5", "new", tested), "dispatch tests_run=5"),
@@ -251,7 +253,7 @@ def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tm
 
     # The Intel tests failed: nothing to fix here. Wait, then follow what Intel does.
     waits = {**job(gb.INTEL_JOB, conclusion="failure"), "databaseId": 4, "steps": [{}]}
-    built = {**job("macos build (arm64)"), "databaseId": 1, "steps": [{}]}
+    built = {**job("linux build (aarch64)"), "databaseId": 1, "steps": [{}]}
     assert start_after(monkeypatch, tmp_path, [built, waits], build=arm, intel=("5", "old", red), took="5") == []
     assert "waiting for its fix" in capsys.readouterr().out
     # Intel ran its failed jobs again (no fix needed): the same results are asked for once more.
@@ -274,9 +276,28 @@ def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tm
     assert gb.no_fix_reason([built, waits, broken]) == "" and gb.no_fix_reason([built, waits]) == gb.NO_INTEL_TESTS
 
 
+def test_the_m_chip_mac_never_waits_for_intel(monkeypatch, tmp_path, capsys) -> None:
+    """Dec 28 2026: the M chip build was green and then waited 5 to 7 hours for the Intel Mac's rows."""
+    arm = "macos-arm64"
+    running, red = [job("walls · vm", "in_progress", "")], [job("walls · vm", conclusion="failure")]
+    for with_intel in ("", "yes"):
+        monkeypatch.setenv("WITH_INTEL", with_intel)
+        for intel in (("5", "new", running), ("5", "new", red), None):
+            for left in tmp_path.glob("release-github-run*"):
+                left.unlink()
+            assert start_after(monkeypatch, tmp_path, [], build=arm, intel=intel) == ["dispatch"], intel
+            assert gb.intel_run(arm, "new") == ""
+    assert "Intel" not in (said := capsys.readouterr().out) and "after 10 minutes" not in said
+    # A run from before still failed at that wait: its own version repeats it, the next one starts anew.
+    waits = {**job(gb.INTEL_JOB, conclusion="failure"), "databaseId": 4, "steps": [{}]}
+    for intel in (("5", "old", red), ("6", "new", running)):
+        assert start_after(monkeypatch, tmp_path, [waits], "1.2.553", build=arm, intel=intel, took="5") == ["dispatch"]
+        assert start_after(monkeypatch, tmp_path, [waits], "1.2.552", build=arm, intel=intel, took="5")[-1] == "rerun 9 --failed"
+
+
 def test_all_six_started_at_once_still_share_the_intel_tests(monkeypatch, tmp_path, capsys) -> None:
-    """"All six" starts every release in the same moment, so all six show above the chat: the ARM
-    ones wait for their Intel run to exist instead of being started later."""
+    """"All six" starts every release in the same moment, so all six show above the chat: the
+    Windows and Linux ARM ones wait for their Intel run to exist instead of being started later."""
     running = [job("walls · vm", "in_progress", "")]
 
     def fresh(build: str, **more) -> list[str]:
@@ -285,18 +306,18 @@ def test_all_six_started_at_once_still_share_the_intel_tests(monkeypatch, tmp_pa
         capsys.readouterr()
         return start_after(monkeypatch, tmp_path, [], build=build, **more)
 
-    assert fresh("macos-arm64", intel=("5", "new", running), intel_after=3) == ["dispatch"], "started alone: it waits for nobody"
-    monkeypatch.setenv("WITH_INTEL", "yes")
-    assert fresh("macos-arm64", intel=("5", "new", running), intel_after=3) == ["dispatch tests_run=5"]
-    assert fresh("macos-arm64") == ["dispatch"]
-    assert "no macos-x64 release of new after 10 minutes: this one runs its tests too" in capsys.readouterr().out
+    for arm in ("windows-arm64", "linux-arm64"):
+        monkeypatch.delenv("WITH_INTEL", raising=False)
+        assert fresh(arm, intel=("5", "new", running), intel_after=3) == ["dispatch"], "started alone: it waits for nobody"
+        monkeypatch.setenv("WITH_INTEL", "yes")
+        assert fresh(arm, intel=("5", "new", running), intel_after=3) == ["dispatch tests_run=5"]
+        assert fresh(arm) == ["dispatch"]
+        assert f"no {gb.intel_name(arm)} release of new after 10 minutes: this one runs its tests too" in capsys.readouterr().out
     assert fresh("macos-x64") == ["dispatch"] and "after 10 minutes" not in capsys.readouterr().out, "Intel never waits"
 
 
 def test_the_intel_tests_job_waits_for_that_commits_run(monkeypatch) -> None:
     import json
-
-    import pytest
 
     def run(*views: dict, title: str = "release linux-x64 1.2.553", sha: str = "abc") -> None:
         left = list(views)
