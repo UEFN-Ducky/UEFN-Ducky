@@ -79,8 +79,10 @@ def _record_runs(pa, monkeypatch, *, cargo: str | None = "cargo", cargo_exit: in
     monkeypatch.setattr(pa.shutil, "which", lambda name: cargo if name == "cargo" else name)
     monkeypatch.setattr(pa.subprocess, "run", fake_run)
     monkeypatch.setattr(pa.os, "cpu_count", lambda: 8)
+    import ran_tests
     import retry_scope
 
+    monkeypatch.setattr(ran_tests, "read", lambda path: ({"t"}, {"t"}))  # what a real pytest writes down
     monkeypatch.setattr(retry_scope, "retry_targets", lambda root: None)
     monkeypatch.setattr(retry_scope, "clear", lambda root: None)
     return calls

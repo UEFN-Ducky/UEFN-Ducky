@@ -1779,15 +1779,85 @@ def pe_subsystem(exe: Path) -> int:
     return int.from_bytes(data[header + 92 : header + 94], "little")
 
 
-def rerun_failed_argv(failed: list[str]) -> list[str]:
-    """The one re-run of a full run's failed tests. Their ids come from pytest's own cache
-    (``--lf``): on the command line they hit Windows' 32K limit ([WinError 206]) once enough
-    failed. More than FLAKY_RERUN_MAX is never one flaky test: a broken checkout (a second
-    release deleted this worktree mid-run, Nov 10 2026: 2178 import errors) or a real break,
-    so it stops with that instead of re-running them all."""
+def pytest_argv(record: Path, *options: str) -> list[str]:
+    """pytest with every collected test and each result written into ``record`` (ran_tests)."""
+    return [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "release.ran_tests", f"--ran-record={record}", *options]
+
+
+def in_parallel(workers: str) -> list[str]:
+    """Each test file on one worker (module state stays together). A test stuck for 5 minutes
+    fails with its stack instead of holding the release forever (a lock deadlock once hung it 45
+    minutes): its worker ends with it. --max-worker-restart 0: a replacement got no work and the
+    run never ended (Nov 24 2026: every test done, the controller waited on the new node for 30+
+    min). So the run stops there, and run_every_test takes what was still waiting."""
+    return ["-n", workers, "--dist", "loadfile", "--max-worker-restart", "0", "--timeout", "300", "--timeout-method", "thread"]
+
+
+def rerun_argv(folder: Path, failed: list[str], never_ran: set[str], workers: str) -> list[str]:
+    """The one second run: a full run's failed tests and those without a result, one at a time.
+    Their ids go into files in ``folder``: on the command line they hit Windows' 32K limit
+    ([WinError 206]) once enough failed. More than FLAKY_RERUN_MAX failed is never one flaky test:
+    a broken checkout (a second release deleted this worktree mid-run, Nov 10 2026: 2178 import
+    errors) or a real break, so it stops with that instead of re-running them all. That many that
+    never ran are only waiting: they run on every core, like the full run."""
     if len(failed) > FLAKY_RERUN_MAX:
         raise SystemExit(f"{len(failed)} tests failed: too many to be flaky, not re-run; see above")
-    return [sys.executable, "-m", "pytest", "-q", "--tb=short", "--lf", *NOT_SLOW, *PYTEST_PATHS]
+    tests, files = folder / "tests.txt", folder / "files.txt"
+    tests.write_text("\n".join(sorted({*failed, *never_ran})) + "\n", encoding="utf-8")
+    files.write_text("\n".join(sorted({t.split("::", 1)[0] for t in (*failed, *never_ran)})) + "\n", encoding="utf-8")
+    many = in_parallel(workers) if len(never_ran) > FLAKY_RERUN_MAX else []
+    return pytest_argv(folder / "second.jsonl", *many, f"--only-tests={tests}", *NOT_SLOW, f"@{files}")
+
+
+def named(tests: set[str]) -> str:
+    """How many never ran and the first ten of them."""
+    rest = f" and {len(tests) - 10} more" if len(tests) > 10 else ""
+    return f"{len(tests)} tests never ran: {', '.join(sorted(tests)[:10])}{rest}"
+
+
+def run_every_test(workers: str, env: dict[str, str]) -> str:
+    """The full pytest run, and once more what failed in it or never ran: a worker that ends
+    stops the run, and release run 52250187549 left tests out that way without a word. Returns
+    "N collected, N ran"; anything else than all of them stops the release."""
+    import tempfile
+
+    import ran_tests
+    import retry_scope
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        with timed("pytest"):
+            # --durations: the slowest tests are listed every run, so they can be made faster.
+            code = subprocess.run(
+                pytest_argv(folder / "first.jsonl", *in_parallel(workers), "--durations=25", *NOT_SLOW, *PYTEST_PATHS),
+                cwd=str(ROOT), env=env,
+            ).returncode
+        collected, ran = ran_tests.read(folder / "first.jsonl")
+        never_ran = collected - ran
+        if code or never_ran:
+            # Release runs used to fail one different test that passes alone (timing, Windows
+            # file locks, threads left by an earlier test, real windows opened side by side). The
+            # failed tests run once more, one at a time; a real failure fails again and stops it.
+            failed = retry_scope.last_failed(ROOT) if code else []
+            if not failed and not never_ran:
+                # Nothing to re-run (pytest's exit 5 used to read as a test failure): the run
+                # failed outside any test, e.g. the AppData guard (exit 3).
+                raise SystemExit(f"pytest failed (exit {code}) with no failed test to re-run; see above")
+            waiting = f" and the {len(never_ran)} that never ran" if never_ran else ""
+            print(f"=== pytest: running only the {len(failed)} failed tests again{waiting} ===", flush=True)
+            again = subprocess.run(rerun_argv(folder, failed, never_ran, workers), cwd=str(ROOT), env=env).returncode
+            never_ran -= ran_tests.read(folder / "second.jsonl")[1]
+            if again or never_ran:
+                print(f"pytest: {len(collected)} collected, {len(collected) - len(never_ran)} ran")
+                # The fixer's commit is tested against just these (and what it touches) next time.
+                retry_scope.record_failure(ROOT, sorted({*(retry_scope.last_failed(ROOT) or failed), *never_ran}))
+                raise SystemExit("; ".join([
+                    *([f"{len(failed)} failed tests{waiting}: red again on their own (exit {again})"] if again else []),
+                    *([named(never_ran)] if never_ran else [])]))
+            print("They passed on their own: the failed ones only fail inside the full suite (see above).")
+        if not collected:
+            raise SystemExit("pytest wrote down no test it collected (release/ran_tests.py): nothing shows that all of them ran")
+    return f"{len(collected)} collected, {len(collected)} ran"
 
 
 def slow_test_files(root: Path = ROOT) -> list[str]:
@@ -1934,17 +2004,22 @@ def run_regression_tests() -> None:
         if retry.web_changed:
             print("=== vitest (panel): the fix changed the web panel ===")
             run_vitest(npm, web, vitest_workers)
-        again = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "--tb=short", "-n", workers, "--dist", "loadfile",
-             "--max-worker-restart", "0", "--timeout", "300", "--timeout-method", "thread", *NOT_SLOW, *retry.targets],
-            cwd=str(ROOT),
-            env=env,
-        )
+        import tempfile
+
+        import ran_tests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            record, targets = Path(tmp, "retry.jsonl"), Path(tmp, "targets.txt")
+            targets.write_text("\n".join(retry.targets) + "\n", encoding="utf-8")
+            again = subprocess.run(pytest_argv(record, *in_parallel(workers), *NOT_SLOW, f"@{targets}"), cwd=str(ROOT), env=env)
+            collected, ran = ran_tests.read(record)
+        never_ran = collected - ran
+        print(f"pytest: {len(collected)} collected, {len(ran)} ran")
         # Only slow tests to run again: nothing is left for this call (pytest's exit 5).
         only_slow = all(target.startswith(f"{SLOW_TESTS}/") for target in retry.targets)
-        if again.returncode != 0 and not (only_slow and again.returncode == 5):
-            retry_scope.record_failure(ROOT, retry_scope.last_failed(ROOT) or retry.targets)
-            raise SystemExit(f"retry tests failed (exit {again.returncode})")
+        if never_ran or again.returncode != 0 and not (only_slow and again.returncode == 5):
+            retry_scope.record_failure(ROOT, sorted({*(retry_scope.last_failed(ROOT) or retry.targets), *never_ran}))
+            raise SystemExit(f"retry tests failed (exit {again.returncode})" + (f"; {named(never_ran)}" if never_ran else ""))
         run_cargo_tests()
         # All of them: the run that failed may have stopped before it came to them.
         run_slow_tests_here()
@@ -1954,43 +2029,14 @@ def run_regression_tests() -> None:
     print("=== vitest (panel) ===")
     with timed("vitest"):
         run_vitest(npm, web, vitest_workers)
-    # Half the cores, each test file on one worker (module state stays together): about 3
-    # minutes instead of 11 to 19 on one core. A test stuck for 5 minutes fails with its
-    # stack instead of holding the release forever (a lock deadlock once hung it 45 minutes).
     print("=== pytest (required before Store publish) ===")
-    # --durations: the slowest tests are listed every run, so they can be made faster.
-    # --max-worker-restart 0: a worker the 300 s timeout kills fails its file instead of getting
-    # a replacement; with --dist loadfile the replacement got no work and the run never ended
-    # (Nov 24 2026: every test done, the controller waited on the new node for 30+ min).
-    with timed("pytest"):
-        full = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "--tb=short", "-n", workers, "--dist", "loadfile",
-             "--max-worker-restart", "0", "--timeout", "300", "--timeout-method", "thread",
-             "--durations=25", *NOT_SLOW, *PYTEST_PATHS],
-            cwd=str(ROOT),
-            env=env,
-        )
-    if full.returncode != 0:
-        # Release runs used to fail one different test that passes alone (timing, Windows
-        # file locks, threads left by an earlier test, real windows opened side by side). The
-        # failed tests run once more, one at a time; a real failure fails again and stops it.
-        failed = retry_scope.last_failed(ROOT)
-        if not failed:
-            # Nothing to re-run (pytest's exit 5 used to read as a test failure): the run
-            # failed outside any test, e.g. the AppData guard (exit 3) or a crashed worker.
-            raise SystemExit(f"pytest failed (exit {full.returncode}) with no failed test to re-run; see above")
-        print(f"=== pytest: running only the {len(failed)} failed tests again ===")
-        alone = subprocess.run(rerun_failed_argv(failed), cwd=str(ROOT), env=env)
-        if alone.returncode != 0:
-            # The fixer's commit is tested against just these (and what it touches) next time.
-            retry_scope.record_failure(ROOT, retry_scope.last_failed(ROOT) or failed)
-            raise SystemExit(f"{len(failed)} failed tests failed again on their own (exit {alone.returncode})")
-        print("The failed tests passed on their own: they only fail inside the full suite (see above).")
+    count = run_every_test(workers, env)
+    print(f"pytest: {count}")
     with timed("cargo test"):
         run_cargo_tests()
     run_slow_tests_here()
     retry_scope.clear(ROOT)
-    print("regression tests ok")
+    print(f"regression tests ok: {count}")
 
 
 def commit_release_version(version: str, platform: str = "all") -> bool:
