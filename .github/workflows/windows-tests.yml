@@ -816,23 +816,46 @@ jobs:
       # gets a small distro first, which stays the default: the agent's calls go there. Without it
       # the row fails, never "unsupported". The mirrored row asks it for WSL's real networking mode.
       # Not on ARM: the distro is x64's, and its runner without virtualization has to reach
-      # Capabilities, which ends the row as unsupported.
+      # Capabilities, which ends the row as unsupported. A call without an answer once held a row
+      # here for half an hour (next-round-x64; it takes 10 seconds): each has a limit, then WSL's
+      # service starts again and all of it is done once more.
       - name: Default distro
         if: ${{ matrix.cap == 'wsl' && matrix.arch == 'x64' && steps.wsl_setup.outputs.limitation == '' }}
+        timeout-minutes: 15
         shell: pwsh
         env:
           ROOTFS: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
           ROOTFS_SHA256: d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa
         run: |
+          function Ask([int]$seconds, [string[]]$call) {
+            $log = "$env:RUNNER_TEMP\default-distro.txt"
+            $run = Start-Process wsl.exe -ArgumentList $call -NoNewWindow -PassThru -RedirectStandardOutput $log
+            $null = $run.Handle  # without it the exit code is lost
+            if (-not $run.WaitForExit($seconds * 1000)) {
+              $run.Kill($true)
+              Write-Host "wsl $call gave no answer in $seconds s"
+              return $false
+            }
+            Write-Host ("wsl $call -> exit $($run.ExitCode)`n" + (Get-Content $log -Raw) -replace "`0", '')
+            return $run.ExitCode -eq 0
+          }
           $tar = "$env:RUNNER_TEMP\default-distro.tar.gz"
-          Invoke-WebRequest $env:ROOTFS -OutFile $tar -MaximumRetryCount 5 -RetryIntervalSec 20
-          $got = (Get-FileHash $tar -Algorithm SHA256).Hash
-          if ($got -ne $env:ROOTFS_SHA256) { "::error::the default distro's download has SHA-256 $got"; exit 1 }
-          $out = ((wsl.exe --import runner-default "$env:RUNNER_TEMP\default-distro" $tar --version 2 2>&1) | Out-String) -replace "`0", ''
-          if ($LASTEXITCODE -ne 0) { "::error::wsl --import exited ${LASTEXITCODE}: $out"; exit 1 }
-          (wsl.exe --list --verbose | Out-String) -replace "`0", ''
-          wsl.exe -u root -e ls
-          exit $LASTEXITCODE
+          foreach ($try in 1, 2) {
+            if ($try -eq 2) {
+              Restart-Service WSLService -Force -ErrorAction Continue
+              $null = Ask 60 '--unregister', 'runner-default'
+            }
+            try {
+              Invoke-WebRequest $env:ROOTFS -OutFile $tar -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 60 -MaximumRetryCount 5 -RetryIntervalSec 20
+            } catch { Write-Host "the download failed: $_"; continue }
+            $got = (Get-FileHash $tar -Algorithm SHA256).Hash
+            if ($got -ne $env:ROOTFS_SHA256) { "::error::the default distro's download has SHA-256 $got"; exit 1 }
+            if ((Ask 120 '--import', 'runner-default', "$env:RUNNER_TEMP\default-distro", $tar, '--version', '2') -and (Ask 120 '-u', 'root', '-e', 'ls')) {
+              $null = Ask 60 '--list', '--verbose'
+              exit 0
+            }
+          }
+          "::error::the default distro could not be set up"; exit 1
       # What this runner can hold, before a minute is spent building: caps.json plus the
       # outputs supported (true/false) and limitation (the runner's real reason).
       - name: Capabilities

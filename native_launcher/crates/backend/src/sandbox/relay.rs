@@ -525,6 +525,18 @@ impl Relays {
         self.lock().remove(&(conv_id.to_string(), port)).inspect(|f| f.task.abort()).is_some()
     }
 
+    /// [`close_port`](Relays::close_port), and wait until this PC's port is free: a stopped task
+    /// drops its listener a moment later, and whoever opens the port again in that moment gets
+    /// another number.
+    pub(super) async fn free_port(&self, conv_id: &str, port: u16) -> bool {
+        let Some(forward) = self.lock().remove(&(conv_id.to_string(), port)) else { return false };
+        forward.task.abort();
+        while !forward.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        true
+    }
+
     /// The local port of an open forward.
     pub(super) fn local(&self, conv_id: &str, port: u16) -> Option<u16> {
         self.lock().get(&(conv_id.to_string(), port)).filter(|f| !f.task.is_finished()).map(|f| f.local)
@@ -782,6 +794,14 @@ pub(super) mod tests {
         let other = relays.open("other", server, &owned, straight()).await.unwrap();
         assert_ne!(other, first, "another chat gets its own forward");
         assert_eq!((relays.count("chat"), relays.count("other")), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_freed_port_opens_again_on_the_same_number() {
+        let (relays, inside) = (Relays::new(IDLE), echo_server().await);
+        let local = relays.open_at("box", inside, 0, straight()).await.unwrap();
+        assert!(relays.free_port("box", inside).await && !relays.free_port("box", inside).await);
+        assert_eq!(relays.open_at("box made again", inside, local, straight()).await, Ok(local));
     }
 
     #[tokio::test]

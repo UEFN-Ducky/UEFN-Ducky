@@ -1259,6 +1259,22 @@ def test_every_row_that_uses_the_vm_has_a_default_distro_of_its_own():
     assert "next-x-x64" in missed and "cluster-x64" in missed and not {"soak-x64", "soak-idle-x64", "next-round-x64", "native-x64"} & set(missed)
 
 
+def test_the_default_distros_step_can_not_hold_a_row():
+    """One WSL call without an answer kept a release's row half an hour in a step of ten seconds."""
+    import re
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    step = next(s for s in doc["jobs"]["walls-windows"]["steps"] if s.get("name") == "Default distro")
+    assert step["timeout-minutes"] <= 15
+    # WSL is asked only through the one function with the limit, and the download has its own.
+    assert re.findall(r".*wsl\.exe.*", step["run"]) == [
+        "  $run = Start-Process wsl.exe -ArgumentList $call -NoNewWindow -PassThru -RedirectStandardOutput $log"]
+    assert "$run.WaitForExit($seconds * 1000)" in step["run"]
+    assert all("-OperationTimeoutSeconds" in line for line in step["run"].splitlines() if "Invoke-WebRequest" in line)
+
+
 def test_the_windows_workflow_accepts_its_own_rows(tmp_path):
     """The preflight's own check, run here on the workflow as it is: a set lost between two rows, a
     row it doesn't know or a changed plan fails here, not after a release has started."""
