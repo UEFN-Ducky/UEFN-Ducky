@@ -12,10 +12,11 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::seats;
+use crate::agent::plans::tree::{has_open_steps, nodes_of, path_to};
 use crate::agent::turn::state::RUNS;
 use crate::api::Api;
 use crate::files::lanes::{self, Env};
-use crate::store::pyjson::{pystr, repr};
+use crate::store::pyjson::{pystr, repr, truthy};
 
 pub const SWARMS_DIR: &str = ".ducky/swarms";
 
@@ -342,6 +343,13 @@ fn start_seat(conv_id: &str, text: &str) -> Result<(), String> {
 pub struct Seated {
     pub started: Vec<String>,
     pub assign: Vec<(String, String)>,
+    /// Why a seat was not made ("" = every one was). Those before it stand all the same.
+    pub failed: String,
+}
+
+/// A section that still needs a chat of its own: a step to do, and nobody assigned.
+fn needs_chat(plan: &Value, section_id: &str) -> bool {
+    has_open_steps(plan, section_id) && path_to(nodes_of(plan), section_id).last().is_some_and(|section| !truthy(&section["assignee"]))
 }
 
 /// `chat_title`: a member chat's title, its sub plan's title (the work), never the seat key ("Verse lead").
@@ -379,11 +387,12 @@ async fn invite(api: &Api, group_id: &str, seat: &Value) -> Result<String, Strin
 }
 
 /// `on_step_completed`: seat the groups and seats of `plan_id`'s swarms that wait on
-/// `step_id`: invite, start, and hand each its sub plan. Err stops at the first failed
-/// invite, the record unsaved (what waits keeps waiting), as Python raises.
+/// `step_id`: invite, start, and hand each its sub plan. A section of `plan` that is off, done
+/// or assigned by hand gets no chat. It stops at the first failed invite: that seat and those
+/// after it keep waiting, and the ones made leave the record, so no later save makes them twice.
 /// ponytail: a waiting *group* needs `group_create`, which the Rust chats API has not got yet
 /// (Hand-off: api/chats — group_create): seating one fails, and the lead gets the point.
-pub async fn on_step_completed(api: &Api, root: &str, plan_id: &str, step_id: &str) -> Result<Seated, String> {
+pub async fn on_step_completed(api: &Api, root: &str, plan: &Value, plan_id: &str, step_id: &str) -> Seated {
     let owned = root.to_string();
     let records = tokio::task::spawn_blocking(move || read_records(&owned)).await.unwrap_or_default();
     let mut done = Seated::default();
@@ -391,22 +400,43 @@ pub async fn on_step_completed(api: &Api, root: &str, plan_id: &str, step_id: &s
         if s(&record["plan_id"]) != plan_id {
             continue;
         }
-        let (due, left): (Vec<Value>, Vec<Value>) = list(&record["waiting"]).into_iter().partition(|w| s(&w["after"]) == step_id);
+        let (due, mut left): (Vec<Value>, Vec<Value>) = list(&record["waiting"]).into_iter().partition(|w| s(&w["after"]) == step_id);
         if due.is_empty() {
             continue;
         }
-        record["waiting"] = json!(left);
         let mut ready = Vec::new();
         for w in due {
-            if w.get("group").is_some() {
-                return Err(format!("seating the waiting group {} needs group_create, which this backend does not have yet", repr(&w["group"]["group"])));
+            let sections = match w.get("group") {
+                Some(group) => walk_seats(std::slice::from_ref(group)),
+                None => vec![&w["seat"]],
+            };
+            if !sections.iter().any(|seat| needs_chat(plan, &s(&seat["sub_plan"]["id"]))) {
+                continue;
             }
+            if !done.failed.is_empty() {
+                left.push(w);
+                continue;
+            }
+            let made = if w.get("group").is_some() {
+                Err(format!("seating the waiting group {} needs group_create, which this backend does not have yet", repr(&w["group"]["group"])))
+            } else {
+                invite(api, &s(&w["group_id"]), &w["seat"]).await
+            };
+            let cid = match made {
+                Ok(cid) => cid,
+                Err(err) => {
+                    done.failed = err;
+                    left.push(w);
+                    continue;
+                }
+            };
             let mut seat = w["seat"].clone();
-            seat["conv_id"] = json!(invite(api, &s(&w["group_id"]), &seat).await?);
+            seat["conv_id"] = json!(cid);
             seat["created"] = json!(true);
             seat["start_after"] = json!("");
             ready.push(seat);
         }
+        record["waiting"] = json!(left);
         // `_start_seats` and `_settle`.
         for seat in &mut ready {
             let cid = s(&seat["conv_id"]);
@@ -427,9 +457,15 @@ pub async fn on_step_completed(api: &Api, root: &str, plan_id: &str, step_id: &s
             }
         }
         let (owned, rec) = (root.to_string(), record.clone());
-        tokio::task::spawn_blocking(move || write_record(&owned, &rec)).await.map_err(|e| e.to_string())??;
+        // Unwritten, the sections just assigned still keep a later save from seating them twice.
+        if let Err(err) = tokio::task::spawn_blocking(move || write_record(&owned, &rec)).await.map_err(|e| e.to_string()).flatten() {
+            done.failed = err;
+        }
+        if !done.failed.is_empty() {
+            break;
+        }
     }
-    Ok(done)
+    done
 }
 
 #[cfg(test)]
@@ -492,6 +528,42 @@ mod tests {
         assert!(validate(&mut tree, &env, "C:/Isle").contains(&"seat 2: two seats called 'Shop'".to_string()));
         assert_eq!(tree[0]["paths"], json!(["Content/A/**"]));
         assert!(walk_seats(&tree).len() == 2 && walk_groups(&tree).len() == 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_makes_no_second_chat_and_a_cancelled_or_taken_section_none() {
+        let dir = std::env::temp_dir().join(format!("ducky-seated-{}", crate::api::uuid4()));
+        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.join("store"))), std::collections::HashMap::new());
+        let (repo, who) = (api.repos.chats().await.unwrap(), api.repos.who().await.unwrap());
+        repo.folders_replace(who, "_no_project".into(), vec![json!({"id": "f-hub", "name": "Kit", "parent_id": "", "group_hub_id": "hub"})]).await.unwrap();
+        for doc in [
+            json!({"id": "lead", "title": "Lead", "folder_id": ""}),
+            json!({"id": "hub", "title": "Kit", "folder_id": "f-hub", "is_group": true, "leader_conv_id": "lead", "group_members": []}),
+        ] {
+            super::super::tools::save_doc(&api, doc, None).await.unwrap();
+        }
+        let root = dir.join("isle").to_string_lossy().to_string();
+        let waits = |id: &str, profile: &str| json!({"after": "a1", "group_id": "hub", "seat": {"name": id, "profile": profile, "model": "", "paths": [], "outputs": "out", "sub_plan": {"id": id, "title": id}}});
+        let waiting = [waits("off", "developer"), waits("taken", "developer"), waits("docs", "developer"), waits("bad", "no-such-ducky"), waits("after", "developer")];
+        write_record(&root, &json!({"id": "x", "dir": ".ducky/swarms/x", "plan_id": "p", "waiting": waiting})).unwrap();
+        let section = |id: &str, status: &str, assignee: &str| json!({"id": id, "content": id, "status": status, "assignee": assignee, "children": [{"id": format!("{id}1"), "content": "go", "status": "pending"}]});
+        let mut plan = json!({"nodes": [section("off", "cancelled", ""), section("taken", "pending", "by-hand"), section("docs", "pending", ""), section("bad", "pending", ""), section("after", "pending", "")]});
+        let still = || read_records(&root)[0]["waiting"].as_array().unwrap().iter().map(|w| s(&w["seat"]["name"])).collect::<Vec<_>>();
+        let first = on_step_completed(&api, &root, &plan, "p", "a1").await;
+        assert!(first.failed.contains("no-such-ducky"), "{first:?}");
+        assert_eq!(first.assign.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["docs"], "only the section that needs one");
+        assert_eq!(still(), ["bad", "after"]);
+        // The step opened and finished once more, the bad ducky as it was: nobody is made twice.
+        plan["nodes"][2]["assignee"] = json!(first.assign[0].1);
+        let again = on_step_completed(&api, &root, &plan, "p", "a1").await;
+        assert!(again.assign.is_empty() && !again.failed.is_empty(), "{again:?}");
+        let members = super::super::group(&api, "hub").await.unwrap()["group_members"].as_array().unwrap().len();
+        assert_eq!((members, still()), (1, vec!["bad".to_string(), "after".to_string()]));
+        // The lead drops the bad one: the last seat starts, and nothing waits any more.
+        plan["nodes"][3]["status"] = json!("cancelled");
+        let last = on_step_completed(&api, &root, &plan, "p", "a1").await;
+        assert_eq!((last.assign.len(), last.failed.as_str(), still().len()), (1, "", 0));
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 
     #[test]

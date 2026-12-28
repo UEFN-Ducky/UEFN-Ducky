@@ -485,6 +485,17 @@ fn add_trust_hint_on(mac: bool, answer: &mut Value) {
     }
 }
 
+/// What to use instead of the PC's Chrome or Edge when a run with one failed inside Windows'
+/// native walls (its `command`, its output or what it left running names the browser).
+fn add_browser_hint(native_windows: bool, command: &str, answer: &mut Value) {
+    let failed = answer["ok"] == false || answer["exit_code"].as_i64().is_some_and(|code| code != 0);
+    let text = format!("{command}\n{}\n{}", said(answer), answer["stopped"].as_str().unwrap_or_default());
+    let hint = walls::windows::browser_hint(native_windows, failed, &text);
+    if !hint.is_empty() {
+        add_hint(answer, hint);
+    }
+}
+
 /// The walls' hint ([`walls::denials::HINT`]) for a failed run inside Windows' native walls
 /// whose output says access was denied: run again with `trace=true` and the answer names
 /// what the walls blocked. Only there, since a trace elsewhere can't tell; never on a traced
@@ -768,6 +779,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         drop(held);
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
+        add_browser_hint(native_windows, command, &mut out);
         loopback_hint(conv_id, &mut out);
         for hint in notes.into_iter().chain(work_hints(conv_id).await) {
             add_hint(&mut out, &hint);
@@ -834,6 +846,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         add_watchdog_reason(conv_id, &session, &mut out);
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
+        add_browser_hint(native_windows, command, &mut out);
         loopback_hint(conv_id, &mut out);
         add_denied_hint(native_windows, trace, &mut out);
         for hint in work_hints(conv_id).await {
@@ -1396,6 +1409,7 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
     if mine >= programs::MAX_PROGRAMS_PER_CHAT || all >= programs::MAX_PROGRAMS {
         return Ok(fail(format!("Too many sandbox programs running ({mine} here, {all} in all). Stop some with sandbox_stop first.")));
     }
+    let launched = program.to_string();
     let (cid, program, cwd, name, box_dir) = (conv_id.to_string(), program.to_string(), cwd.to_string(), name.to_string(), sandbox.clone());
     let git = git_vars(conv_id).await;
     let started = blocking(move || -> Result<Result<(Arc<programs::Program>, Vec<String>), Value>, String> {
@@ -1504,6 +1518,8 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
                 None => exited_at_once(&prog.name, code, &tail_text),
             });
         }
+        let native = cfg!(windows) && matches!(relay::walls_of(conv_id), Ok(relay::Walls::Native { .. }));
+        add_browser_hint(native, &launched, &mut out);
     }
     for note in &notes {
         add_hint(&mut out, note);
@@ -2513,6 +2529,10 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 let restart = action == "restart";
                 return defer(op.0, Box::new(move || {
                     let out = stop_container_row(&row, restart);
+                    // An image run's container goes with its stop.
+                    if out["removed"] == true {
+                        services_gone(move |r| r.id == row.id);
+                    }
                     relist_shared();
                     out
                 }));
@@ -2695,6 +2715,9 @@ fn stack_project_action(args: &Fields, id: &str, action: &str, service: &str, ke
         };
         let me = tools::agent_reads::Caller { chat, project: String::new() };
         let out = tools::stack_call(&me, &sandbox, false, |ctx| vm::stacks::stack_action(ctx, &project, &action, &service));
+        if out["ok"] == true && matches!(action.as_str(), "delete" | "remove") {
+            services_gone(move |r| of_stack(r, &me.chat, &project));
+        }
         relist_shared();
         out
     }))
@@ -2707,6 +2730,13 @@ fn stack_service(row: &inventory::Row) -> Option<(String, String)> {
     let field = |key: &str| detail[key].as_str().unwrap_or_default().to_string();
     let (project, service) = (field("project"), field("service"));
     (row.kind == "service" && !project.is_empty() && !service.is_empty() && field("pod").is_empty() && field("cluster").is_empty()).then_some((project, service))
+}
+
+/// Whether a container row is part of `chat`'s compose project `project`: what taking the
+/// stack down removes.
+fn of_stack(row: &inventory::Row, chat: &str, project: &str) -> bool {
+    let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    row.owner_chat == chat && detail["project"] == project
 }
 
 /// What a container row is a part of: a Kubernetes-file pod or a stack's service. `None`: a
@@ -2756,6 +2786,14 @@ fn relist(inv: &inventory::Inventory) {
 fn relist_shared() {
     if let Some(inv) = inventory::shared() {
         relist(&inv);
+    }
+}
+
+/// A delete ended well: its container rows leave the list now ([`inventory::Inventory::gone`]),
+/// before the engine is asked again, which on a slow PC takes a minute.
+fn services_gone(deleted: impl Fn(&inventory::Row) -> bool + Send + 'static) {
+    if let Some(inv) = inventory::shared() {
+        inv.gone("service", deleted);
     }
 }
 
@@ -2831,15 +2869,8 @@ fn stop_image_run(engine: Option<&dyn vm::Engine>, owner_chat: &str, name: &str,
 }
 
 /// The VM's readiness from its engine's state, never waking it. No engine yet: not installed.
-// ponytail: `Refused` reads as no virtualization; the engine's own fix text says more.
 fn vm_req() -> walls::VmReq {
-    let (virtualization, installed, image) = match vm::production().map(|engine| engine.state()) {
-        None | Some(vm::EngineState::Absent) => (true, false, false),
-        Some(vm::EngineState::Stale) => (true, true, false),
-        Some(vm::EngineState::Refused { .. }) => (false, false, false),
-        Some(vm::EngineState::Ready | vm::EngineState::Starting | vm::EngineState::Sleeping | vm::EngineState::Stopping) => (true, true, true),
-    };
-    walls::VmReq { virtualization, installed, image }
+    vm::req_from(vm::production().map(|engine| engine.state()))
 }
 
 /// The agents' reads get the shared inventory's cached rows (S6.19b).
@@ -3364,6 +3395,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_walled_browser_run_is_told_what_to_use_instead() {
+        let hint = walls::windows::BROWSER_HINT;
+        // Edge hung: the run timed out, and only what was stopped names it.
+        let mut hung = json!({"ok": false, "error": "command timed out", "stopped": "python.exe, msedge.exe", "hint": "It timed out."});
+        add_browser_hint(true, "python draw.py", &mut hung);
+        assert_eq!(hung["hint"], format!("It timed out. {hint}"));
+        let mut named = json!({"ok": false, "exit_code": 66});
+        add_browser_hint(true, "msedge.exe --headless=new", &mut named);
+        assert_eq!(named["hint"], hint);
+        let mut fine = json!({"ok": true, "exit_code": 0, "output_tail": "msedge.exe"});
+        add_browser_hint(true, "msedge.exe", &mut fine);
+        let mut elsewhere = json!({"ok": false, "exit_code": 66});
+        add_browser_hint(false, "msedge.exe", &mut elsewhere);
+        assert!(fine.get("hint").is_none() && elsewhere.get("hint").is_none(), "{fine} {elsewhere}");
+        assert_eq!(body_of("async fn run_command(").matches("add_browser_hint(native_windows, command").count(), 2, "the traced run and the plain one");
+        assert!(body_of("async fn launch(").contains("add_browser_hint(native, &launched"));
+    }
+
+    #[test]
     fn a_failed_walled_run_that_says_access_denied_is_told_to_trace_it() {
         let failed = || json!({"ok": false, "exit_code": 1, "output_tail": "Get-Content : Access is denied."});
         let mut answer = failed();
@@ -3625,6 +3675,25 @@ mod tests {
         let run_path = out["note"] == json!(IMAGE_RUN_ONE_SHOT) && out["removed"] == true;
         assert!(run_path || out["error"] == json!(containers::NO_ENGINE), "{out}");
         assert!(out.get("kept").is_none(), "{out}");
+    }
+
+    #[test]
+    fn a_deleted_stacks_and_an_ended_runs_rows_go_before_the_engine_is_asked_again() {
+        let (inv, probe, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 0);
+        let part = |id: &str, chat: &str, project: &str| json!({"Id": id, "Names": [id], "State": "running", "Labels": {"ducky.chat": chat, "com.docker.compose.project": project, "com.docker.compose.service": id}});
+        let ps = json!([part("web", "a", "shop"), part("db", "a", "shop"), part("blog", "a", "blog"), part("theirs", "b", "shop"), part("lone", "a", "")]);
+        *probe.rows.lock().unwrap() = rows::parse_ps(&ps.to_string()).unwrap();
+        inv.refresh("service");
+        inv.gone("service", |r| of_stack(r, "a", "shop"));
+        let left: Vec<String> = inv.snapshot("service").unwrap().rows.into_iter().map(|r| r.id).collect();
+        assert_eq!(left, ["blog", "theirs", "lone"], "that chat's project only");
+        // Only after a delete that ended well, and before the relist that may take long.
+        for (head, when) in [("fn row_actions_with(", "if out[\"removed\"] == true {"), ("fn stack_project_action(", "if out[\"ok\"] == true && matches!(action.as_str(), \"delete\" | \"remove\") {")] {
+            let body = body_of(head);
+            let at = body.find(when).unwrap_or_else(|| panic!("{head} drops the rows"));
+            let after = &body[at..];
+            assert!(after.find("services_gone(").unwrap() < after.find("relist_shared();").unwrap(), "{head}");
+        }
     }
 
     #[test]
@@ -3970,6 +4039,8 @@ mod tests {
         assert!(open.contains("vm::start_box(&cid, &dir)") && open.contains("out[\"walls\"] = json!(\"vm\")"), "{open}");
         assert!(!body_of("async fn status(").contains("start_box"), "status never wakes the VM");
         assert!(body_of("fn connect_hooks(").contains("walls::level::connect_vm(vm_req)"));
+        // One reading of the engine's state: a VM that doesn't answer is no PC without virtualization.
+        assert!(body_of("fn vm_req(").contains("vm::req_from("));
     }
 
     /// Every `pub fn connect_*` hook under sandbox/ is called outside tests, unless it waits for

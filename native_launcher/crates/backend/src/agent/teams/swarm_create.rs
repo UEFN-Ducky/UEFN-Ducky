@@ -28,7 +28,7 @@ use super::swarm_routing::route;
 use super::tools::{app, caller, field, project_root, resolve_ducky_profile, save_doc, Out};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::chat;
-use crate::agent::plans::tree::{at_mut, flatten, held_by, id, index_path, nodes_of, path_to};
+use crate::agent::plans::tree::{at_mut, flatten, has_open_steps, held_by, id, index_path, nodes_of, path_to};
 use crate::agent::turn::agents;
 use crate::agent::turn::keeper::full_body;
 use crate::api::Api;
@@ -476,10 +476,44 @@ fn schedule_error(schedule: &Value, again: &str) -> Option<String> {
 
 // --------------------------------------------------------------------------- the card
 
-/// `plan_preview`: the plan as it is, one seat per section of steps, one group per section of
-/// sections, nothing added.
+/// `tree` with only the seats `keep` wants, and no group left without one.
+fn keep_seats(tree: Vec<Value>, keep: &dyn Fn(&Value) -> bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    for mut n in tree {
+        if n.get("group").is_some() {
+            n["seats"] = json!(keep_seats(list(&n["seats"]), keep));
+            n["groups"] = json!(keep_seats(list(&n["groups"]), keep));
+            if truthy(&n["seats"]) || truthy(&n["groups"]) {
+                out.push(n);
+            }
+        } else if keep(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The plan's seats with work left: a finished or cancelled section needs no chat.
+fn open_seats(plan: &Value) -> Vec<Value> {
+    keep_seats(swarm::seats_from_plan(plan), &|seat| has_open_steps(plan, &s(&seat["sub_plan"]["id"])))
+}
+
+/// The sections of `seats` that have their chat or group: assigned by hand, or by a build
+/// before. An archived owner works nothing, so its section is free.
+async fn taken(api: &Api, seats: &[&Value]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for seat in seats {
+        if chat(api, &s(&seat["assignee"])).await.is_some_and(|owner| field(&owner, "folder_id") != ARCHIVE) {
+            out.insert(s(&seat["sub_plan"]["id"]));
+        }
+    }
+    out
+}
+
+/// `plan_preview`: the plan as it is, one seat per section of open steps, one group per section
+/// of sections, nothing added.
 fn plan_preview(plan: &Value) -> Value {
-    let tree = swarm::seats_from_plan(plan);
+    let tree = open_seats(plan);
     let seats: Vec<Value> = walk_seats(&tree).into_iter().cloned().collect();
     let muted: Vec<Value> = walk_groups(&tree).into_iter().filter(|g| truthy(&g["muted"])).map(|g| g["group"].clone()).collect();
     let lanes: Map<String, Value> = seats.iter().map(|x| (s(&x["name"]), x["paths"].clone())).collect();
@@ -839,9 +873,16 @@ async fn build_from_plan(api: &Arc<Api>, who: &Value, lead: &str, plan: &Value, 
         return Err("No calling chat: ducky_swarm_create must run in the lead's chat.".into());
     }
     let goal = Some(s(&plan["title"]).trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Swarm".into());
-    let mut tree = swarm::seats_from_plan(plan);
+    let whole = swarm::seats_from_plan(plan);
+    let known: Vec<Value> = walk_seats(&whole).into_iter().cloned().collect();
+    let open = open_seats(plan);
+    let taken = taken(api, &walk_seats(&open)).await;
+    let mut tree = keep_seats(open, &|seat| !taken.contains(&s(&seat["sub_plan"]["id"])));
+    if tree.is_empty() && !taken.is_empty() {
+        return Err("Nothing to seat: every section with open steps has its chat already. A section whose assignee is cleared gets a new one.".into());
+    }
     worktree_lanes(&mut tree, plan, files);
-    build(api, who, lead, &goal, &s(&plan["id"]), tree, None, None, env, root).await
+    build(api, who, lead, &goal, &s(&plan["id"]), tree, None, Some(&known), env, root).await
 }
 
 /// `_build`: `tree` seated in a root group named `goal`. With a `preview` (a goal's jobs) its
@@ -1146,7 +1187,7 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
         return Ok(json!({"error": error, "status": "error", "goal": goal}));
     }
     match build_from_plan(&api, who, &lead, &plan, files.as_deref(), &env, &root).await {
-        Ok(built) => Ok(merged(json!({"status": "started", "goal": goal, "agents": preview["agents"]}), built)),
+        Ok(built) => Ok(merged(json!({"status": "started", "goal": goal, "agents": walk_seats(&list(&built["tree"])).len()}), built)),
         Err(err) => Ok(json!({"status": "error", "goal": goal, "error": err, "tree": preview["tree"]})),
     }
 }
@@ -1156,20 +1197,11 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
 /// `launch_plan`'s `keep`: the sections with a planned owner and no assignee, in the groups
 /// that keep any; a planned chat (`chats`) joins as it is, any other name is the profile.
 fn keep_planned(nodes: Vec<Value>, chats: &HashSet<String>) -> Vec<Value> {
-    let mut out = Vec::new();
-    for mut n in nodes {
-        if n.get("group").is_some() {
-            n["seats"] = json!(keep_planned(list(&n["seats"]), chats));
-            n["groups"] = json!(keep_planned(list(&n["groups"]), chats));
-            if truthy(&n["seats"]) || truthy(&n["groups"]) {
-                out.push(n);
-            }
-        } else if truthy(&n["planned_assignee"]) && !truthy(&n["assignee"]) {
-            let planned = s(&n["planned_assignee"]);
-            n[if chats.contains(&planned) { "existing" } else { "profile" }] = json!(planned);
-            out.push(n);
-        }
-    }
+    let mut out = keep_seats(nodes, &|n| truthy(&n["planned_assignee"]) && !truthy(&n["assignee"]));
+    swarm::walk_seats_mut(&mut out, &mut |n| {
+        let planned = s(&n["planned_assignee"]);
+        n[if chats.contains(&planned) { "existing" } else { "profile" }] = json!(planned);
+    });
     out
 }
 
@@ -1222,7 +1254,7 @@ async fn launch_plan(api: &Arc<Api>, chat_id: &str) -> Out {
             chats.insert(planned);
         }
     }
-    let mut tree = keep_planned(tree, &chats);
+    let mut tree = keep_planned(open_seats(&plan), &chats);
     if tree.is_empty() {
         return Ok(json!({"ok": true, "seated": [], "failed": []}));
     }
@@ -1717,6 +1749,28 @@ mod tests {
         assert_eq!((kept[0]["profile"].clone(), kept[0].get("existing").cloned()), (json!("developer"), None));
         assert_eq!(kept[1]["seats"][0]["existing"], "chat-7", "a planned chat joins as it is");
         assert_eq!(walk_groups(&kept).len(), 1, "a group with no planned section is left out");
+    }
+
+    #[tokio::test]
+    async fn a_closed_section_gets_no_chat_and_an_assigned_one_keeps_its_owner() {
+        let dir = std::env::temp_dir().join(format!("ducky-taken-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        for doc in [json!({"id": "by-hand", "title": "Mine", "folder_id": ""}), json!({"id": "old", "title": "Old", "folder_id": ARCHIVE})] {
+            save_doc(&api, doc, None).await.unwrap();
+        }
+        let sec = |id: &str, status: &str, step: &str, assignee: &str| json!({"id": id, "content": id, "status": status, "assignee": assignee, "planned_assignee": "developer", "children": [{"id": format!("{id}1"), "content": "go", "status": step}]});
+        let plan = json!({"nodes": [
+            sec("open", "pending", "pending", ""), sec("off", "cancelled", "pending", ""), sec("done", "completed", "completed", ""),
+            sec("mine", "pending", "pending", "by-hand"), sec("left", "pending", "pending", "old"), sec("gone", "pending", "pending", "deleted"),
+            {"id": "g", "content": "Art", "status": "cancelled", "children": [sec("mesh", "pending", "pending", "")]},
+        ]});
+        let names = |tree: &[Value]| walk_seats(tree).iter().map(|x| s(&x["name"])).collect::<Vec<_>>();
+        let open = open_seats(&plan);
+        assert_eq!(names(&open), ["open", "mine", "left", "gone"], "a cancelled group takes its seats along");
+        assert_eq!(plan_preview(&plan)["agents"], 4);
+        assert_eq!(taken(&api, &walk_seats(&open)).await, HashSet::from(["mine".to_string()]), "an archived or deleted owner frees its section");
+        assert_eq!(names(&keep_planned(open, &HashSet::new())), ["open"], "a launch leaves every assigned one");
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 
     #[test]

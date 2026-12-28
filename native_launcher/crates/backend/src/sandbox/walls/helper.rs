@@ -122,6 +122,7 @@ fn signal_action(sig: i32) -> CtrlAction {
 
 /// Run one walled command; `args` is everything after `sandbox-exec`. Returns the exit code.
 pub fn exec_main(args: &[String]) -> u8 {
+    no_error_boxes();
     // First: nothing Ducky left inheritable may pass into the walls (S2.10).
     if sweeps_first(args) {
         only_stdio();
@@ -133,6 +134,28 @@ pub fn exec_main(args: &[String]) -> u8 {
         _ => exec(args),
     }
 }
+
+/// Windows: no error box on the person's screen from this process or anything it starts (a
+/// child inherits the error mode). Ducky itself runs with boxes on, and the walls end some
+/// programs while they load: Edge's crash reporter put "msedge.exe - Application Error
+/// (0xc0000142)" over the person's work (Dec 28 2026). The agent reads the exit status
+/// instead ([`status_note`]).
+fn no_error_boxes() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetErrorMode() -> u32;
+            fn SetErrorMode(mode: u32) -> u32;
+        }
+        // SAFETY: both only read or set this process's own flags.
+        unsafe { SetErrorMode(GetErrorMode() | NO_BOXES) };
+    }
+}
+
+/// SEM_FAILCRITICALERRORS (a program that can't start) | SEM_NOGPFAULTERRORBOX (one that crashes).
+#[cfg(windows)]
+const NO_BOXES: u32 = 0x0001 | 0x0002;
 
 /// The handle sweep runs out here, never in the `--reset` copy: that one already runs inside
 /// the walls, which hand it only stdio (MXC's handle list), and its sweep touched every value up
@@ -409,7 +432,7 @@ fn reset_run(program: PathBuf, args: Vec<String>, values: &[(String, String)], s
         match child.try_wait() {
             Ok(Some(status)) => {
                 let code = status.code().unwrap_or(-1);
-                say_status(code);
+                say_status(code, &program);
                 return Ok(exit_code(code));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
@@ -421,10 +444,13 @@ fn reset_run(program: PathBuf, args: Vec<String>, values: &[(String, String)], s
 /// Windows: a walled program that died with a status (`0xC0000008`) is named on stderr. Its
 /// exit code is only the low byte (8), and a program that dies while it starts writes nothing:
 /// Windows ARM64 runs ended "exit 8" with no other word.
-fn say_status(code: i32) {
+fn say_status(code: i32, program: &Path) {
     if cfg!(windows) {
         if let Some(note) = status_note(code) {
             eprintln!("{note}");
+            if super::windows::is_browser(&program.to_string_lossy()) {
+                eprintln!("{}", super::windows::BROWSER_HINT);
+            }
         }
     }
 }
@@ -440,7 +466,7 @@ fn status_note(code: i32) -> Option<String> {
         0xC000_0008 => " (invalid handle)",
         0xC000_0022 => " (access denied)",
         0xC000_0135 => " (a DLL it needs was not found)",
-        0xC000_0142 => " (a DLL failed to start)",
+        0xC000_0142 => " (a DLL failed to start: Windows could not load the program inside the walls)",
         0xC000_013A => " (stopped by Ctrl+C)",
         _ => "",
     };
@@ -495,6 +521,7 @@ const DESKTOP_ENV: &[&str] = &["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
 fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
     // Windows: `request` sets `Containment::ProcessContainer` (spike-mxc-pty).
     let req = request(os, policy, &cmd)?;
+    let program = cmd.program;
     if policy.trace {
         trace_temp();
     }
@@ -520,7 +547,7 @@ fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
                 if policy.trace {
                     finish_trace(&mut child);
                 }
-                say_status(code);
+                say_status(code, &program);
                 return Ok(exit_code(code));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
@@ -667,13 +694,67 @@ mod tests {
     fn a_windows_status_is_named_in_full() {
         let note = status_note(0xC000_0008_u32 as i32).unwrap();
         assert!(note.contains("0xC0000008 (invalid handle)") && note.contains("last byte (8)"), "{note}");
-        assert!(status_note(0xC000_0142_u32 as i32).unwrap().contains("0xC0000142 (a DLL failed to start)"));
+        assert!(status_note(0xC000_0142_u32 as i32).unwrap().contains("0xC0000142 (a DLL failed to start: Windows could not load the program inside the walls)"));
         assert!(status_note(0xC0FF_EE00_u32 as i32).unwrap().contains("0xC0FFEE00;"));
         // Ordinary codes, including a program's own exit 8, say nothing.
         for code in [0, 1, 8, 125, 255, 0x7FFF_FFFF] {
             assert_eq!(status_note(code), None, "{code}");
         }
         assert_eq!(exit_code(0xC000_0008_u32 as i32), 8);
+    }
+
+    /// Not a real test: the helper, then the program it starts, when
+    /// `a_program_that_cant_load_shows_no_box_and_says_why` runs this test binary again.
+    #[cfg(windows)]
+    #[test]
+    fn no_box_child() {
+        extern "system" {
+            fn GetErrorMode() -> u32;
+            fn SetErrorMode(mode: u32) -> u32;
+        }
+        match std::env::var("DUCKY_TEST_NO_BOX").as_deref() {
+            Ok("helper") => {
+                // Boxes on, as in the program that starts the helper.
+                unsafe { SetErrorMode(0) };
+                no_error_boxes();
+                std::env::set_var("DUCKY_TEST_NO_BOX", "program");
+                // Named like the browser, so the browser's sentence is said too.
+                let edge = PathBuf::from(std::env::var_os("DUCKY_TEST_NO_BOX_EXE").unwrap());
+                let args = words(&["sandbox::walls::helper::tests::no_box_child", "--exact", "--nocapture", "--test-threads=1"]);
+                std::process::exit(reset_run(edge, args, &[], &AtomicBool::new(false)).unwrap().into());
+            }
+            Ok("program") => {
+                eprintln!("inherited error mode {}", unsafe { GetErrorMode() } & NO_BOXES);
+                std::process::exit(0xC000_0142_u32 as i32);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_cant_load_shows_no_box_and_says_why() {
+        let dir = scratch("no-box");
+        let edge = dir.join("msedge.exe");
+        let me = std::env::current_exe().unwrap();
+        if std::fs::hard_link(&me, &edge).is_err() {
+            std::fs::copy(&me, &edge).unwrap();
+        }
+        let out = std::process::Command::new(&me)
+            .args(["sandbox::walls::helper::tests::no_box_child", "--exact", "--nocapture", "--test-threads=1"])
+            .env("DUCKY_TEST_NO_BOX", "helper")
+            .env("DUCKY_TEST_NO_BOX_EXE", &edge)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(&format!("inherited error mode {NO_BOXES}")), "the program may still show a box: {said}");
+        assert!(said.contains("0xC0000142 (a DLL failed to start: Windows could not load the program"), "{said}");
+        assert!(said.contains(super::super::windows::BROWSER_HINT), "{said}");
+        assert_eq!(out.status.code(), Some(0x42));
+        let source = include_str!("helper.rs");
+        let main = &source[source.find("pub fn exec_main(").unwrap()..source.find("fn no_error_boxes(").unwrap()];
+        assert!(main.find("no_error_boxes();").unwrap() < main.find("sweeps_first(args)").unwrap(), "first, in both copies of the helper");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

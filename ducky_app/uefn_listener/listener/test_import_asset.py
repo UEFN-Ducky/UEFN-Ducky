@@ -144,6 +144,35 @@ def test_an_editor_that_can_not_be_closed_never_stops_the_import(pipeline, liste
     assert ("import", False) in steps
 
 
+def test_names_folders_and_textures_beside_a_file_reach_uefn_as_they_are(pipeline, listener, tmp_path, monkeypatch):
+    """Cleaned names made two files one asset, a renamed folder lost the old asset, and a copy
+    of an FBX lost the pictures beside it: UEFN gets the person's own file and folder."""
+    module, _steps = pipeline
+    monkeypatch.delitem(sys.modules, "listener.project_paths")
+    paths = importlib.import_module("listener.project_paths")
+    monkeypatch.setattr(paths, "content_root", lambda: "/P/")
+    monkeypatch.setattr(module, "pin_project_folder", paths.pin_project_folder)
+    tasks: list = []
+
+    def run(new):
+        tasks.extend(new)
+        name = Path(new[0].filename).stem  # UEFN names an asset after its file
+        new[0].imported_object_paths = [f"{new[0].destination_path}/{name}.{name}"]
+
+    listener.unreal.AssetToolsHelpers.get_asset_tools = lambda: types.SimpleNamespace(import_asset_tasks=run)
+    folder = tmp_path / "my models"
+    folder.mkdir()
+    (folder / "holz.png").write_bytes(b"x")
+    files = [folder / "椅子.fbx", folder / "机.fbx"]
+    for file in files:
+        file.write_bytes(b"x")
+    made = [module.import_asset(str(file), "/P/3D")["imported"][0] for file in files]
+    assert made == ["/P/3D/椅子.椅子", "/P/3D/机.机"]
+    assert module.import_asset(str(files[0]), "/P/_Core/3D")["destination_path"] == "/P/_Core/3D"
+    assert [task.filename for task in tasks] == [str(files[0]), str(files[1]), str(files[0])]
+    assert not any(hasattr(task, "destination_name") for task in tasks)
+
+
 class _Fields(dict):
     get_editor_property = dict.get
     set_editor_property = dict.__setitem__

@@ -95,6 +95,14 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Network
 # no feature needed. Telemetry is off through .cargo/config.toml's [env].
 mxc-sdk = "=1.2.0"
 
+# Offline dictation with Parakeet Ultra (voice/parakeet.rs): transcribe.cpp linked in, built for
+# AVX2 processors (.cargo/config.toml) and only run after asking for them. Not on Windows ARM:
+# there Microsoft's compiler can only build it for the build machine's own processor. Not with
+# the GNU toolchain either: the crate doesn't link there (ggml.a without `lib`, no libstdc++).
+# Those builds dictate with Whisper. Exact version: its build script runs beside the release's signing login, read it before a bump.
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dependencies]
+transcribe-cpp = { version = "=0.6.0", default-features = false }
+
 # A sign-out and a shutdown send a signal there; Windows ends the backend through the launcher (lib.rs).
 [target.'cfg(unix)'.dependencies]
 tokio = { version = "1", features = ["signal"] }

@@ -18,6 +18,8 @@ const BIN_CHUNK: u32 = 0x004E_4942;
 const FLOAT: i64 = 5126;
 const ORIGIN_MODES: [&str; 5] = ["keep", "min", "center", "max", "mass"];
 const MAPS: [&str; 6] = ["base_color", "roughness", "metallic", "normal", "occlusion", "emissive"];
+/// A texture's longest side in a model for UEFN; a bigger picture is made smaller.
+const MAX_TEXTURE: u32 = 4096;
 
 pub const TYPES: [&str; 6] = ["mesh.info", "mesh.fit_box", "mesh.set_origin", "mesh.rotate", "mesh.textures_extract", "mesh.textures_apply"];
 
@@ -274,7 +276,8 @@ pub fn bounds(gltf: &Value, binary: &[u8], points: bool) -> Result<([f64; 3], [f
 /// `_wrap`: the scene under one new root that moves / turns / scales all of it.
 fn wrap(gltf: &mut Value, translation: Option<[f64; 3]>, rotation: Option<[f64; 4]>, scale: Option<[f64; 3]>) {
     let roots = scene_roots(gltf);
-    let mut node = json!({"name": "Ducky transform", "children": roots});
+    // UEFN names assets and bones after nodes: no space in it.
+    let mut node = json!({"name": "DuckyTransform", "children": roots});
     if let Some(t) = translation {
         node["translation"] = json!(t);
     }
@@ -373,6 +376,10 @@ pub fn fit_box(cfg: &Fields, inputs: &Fields, folder: &Path, data_dir: &Path) ->
     };
     if !scale.iter().all(|s| s.is_finite() && *s > 0.0) {
         return Err("That model is flat on the side you set. Set another side.".into());
+    }
+    let (least, most) = (scale.iter().cloned().fold(f64::INFINITY, f64::min), scale.iter().cloned().fold(0.0, f64::max));
+    if most - least > most * 1e-5 && gltf["skins"].as_array().is_some_and(|s| !s.is_empty()) {
+        return Err("That model has a skeleton, and stretching it unevenly breaks its bones in UEFN. Turn off Stretch to every size.".into());
     }
     wrap(&mut gltf, None, None, Some(scale));
     let new = [0, 1, 2].map(|i| size[i] * scale[i]);
@@ -500,6 +507,16 @@ fn png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
     Ok(buf.into_inner())
 }
 
+/// A picture no longer than [`MAX_TEXTURE`] on any side, its proportions kept.
+fn within_limit(img: image::DynamicImage) -> image::DynamicImage {
+    let longest = img.width().max(img.height());
+    if longest <= MAX_TEXTURE {
+        return img;
+    }
+    let side = |n: u32| ((n as f64 * MAX_TEXTURE as f64 / longest as f64 + 0.5) as u32).max(1);
+    img.resize_exact(side(img.width()), side(img.height()), image::imageops::FilterType::Lanczos3)
+}
+
 fn add_image(gltf: &mut Value, binary: &mut Vec<u8>, png: Vec<u8>) -> usize {
     binary.resize(binary.len() + (4 - binary.len() % 4) % 4, 0);
     for key in ["bufferViews", "images", "textures"] {
@@ -532,7 +549,7 @@ fn apply_textures(inputs: &Fields, folder: &Path, data_dir: &Path) -> Result<Fie
         if !Path::new(&path).is_file() {
             return Err(format!("{} image {} isn't on this PC any more.", pin.split('_').map(title).collect::<Vec<_>>().join(" "), file_name(Path::new(&path))));
         }
-        image::open(&path).map(Some).map_err(|e| e.to_string())
+        image::open(&path).map(|img| Some(within_limit(img))).map_err(|e| e.to_string())
     };
     let names = ["base_color", "roughness", "metallic", "normal", "occlusion"];
     let mut maps = Vec::new();
@@ -656,7 +673,44 @@ mod tests {
         assert_eq!(moved["result"]["moved_by"], json!([-1.0, -0.0, -3.0]));
         let (gltf, _) = read(Path::new(moved["outputs"]["mesh"]["path"].as_str().unwrap())).unwrap();
         assert_eq!(gltf["scenes"][0]["nodes"], json!([1]));
+        assert_eq!(gltf["nodes"][1]["name"], "DuckyTransform");
         assert_eq!(run("mesh.rotate", &Fields::new(), &inputs, &dir, &dir).unwrap(), Err("Set how many degrees to turn around X, Y or Z.".into()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same cases as `test_glbops.py`.
+    #[test]
+    fn a_rigged_model_is_never_stretched_unevenly() {
+        let dir = std::env::temp_dir().join(format!("wf-glb-{}", crate::api::uuid4()));
+        let (plain, rigged) = (dir.join("plain.glb"), dir.join("rigged.glb"));
+        triangle(&plain);
+        let (mut gltf, binary) = read(&plain).unwrap();
+        // 300 bones, as a big character has.
+        gltf["nodes"].as_array_mut().unwrap().extend((0..300).map(|i| json!({"name": format!("bone{i}")})));
+        gltf["skins"] = json!([{"joints": (1..=300).collect::<Vec<_>>()}]);
+        write(&mut gltf, &binary, &rigged).unwrap();
+        let fit = |src: &Path, sizes: Value| {
+            let inputs: Fields = [("mesh".to_string(), json!(src.to_string_lossy()))].into_iter().collect();
+            run("mesh.fit_box", sizes.as_object().unwrap(), &inputs, &dir.join("fit"), &dir).unwrap().map(|out| out["result"]["scale"].clone())
+        };
+        // The model is 2 x 4 x 6: a height of 8 alone is the scale (1, 2, 1).
+        let why = fit(&rigged, json!({"height": 8, "stretch": true})).unwrap_err();
+        assert!(why.contains("skeleton") && why.contains("Turn off Stretch"), "{why}");
+        assert_eq!(fit(&plain, json!({"height": 8, "stretch": true})), Ok(json!([1.0, 2.0, 1.0])));
+        assert_eq!(fit(&rigged, json!({"height": 8})), Ok(json!([2.0, 2.0, 2.0])));
+        assert_eq!(fit(&rigged, json!({"width": 4, "height": 8, "depth": 12, "stretch": true})), Ok(json!([2.0, 2.0, 2.0])), "even on every side");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_texture_over_the_limit_is_made_smaller() {
+        let size = |w, h| {
+            let img = within_limit(image::DynamicImage::new_rgb8(w, h));
+            (img.width(), img.height())
+        };
+        assert_eq!(size(8192, 100), (4096, 50));
+        assert_eq!(size(3, 5000), (2, 4096));
+        assert_eq!(size(1, 9000), (1, 4096));
+        assert_eq!(size(4096, 7), (4096, 7));
     }
 }

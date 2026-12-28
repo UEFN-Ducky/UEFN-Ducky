@@ -8,6 +8,7 @@ import { beginDraft, joinWords, renderDraft, type DictationDraft } from "./compo
 import { useDictationShortcut, useDictationShortcutLabel } from "./dictationShortcut";
 import { getLiveVoiceChatIds } from "./liveChats";
 import { interruptLiveSpeak, startLiveChat, stopLiveChat } from "./liveSpeakService";
+import { engineWithSize } from "./offlineEngines";
 import { runSpeechErrorAction, speechErrorActionLabel } from "./speechErrors";
 import { userAwaitsReply } from "./spokenReplyGate";
 import { prewarmSpeech } from "./transcriptionSession";
@@ -499,7 +500,7 @@ export function VoiceControls({
   return (
     <div ref={boxRef} className="voice-controls">
       {!live && dictation.status === "installing" && (
-        <div className="voice-notice voice-notice--info" role="status">Downloading offline dictation (583 MB)…</div>
+        <div className="voice-notice voice-notice--info" role="status">Downloading {engineWithSize(dictation.installing)} for offline dictation…</div>
       )}
       {!live && dictation.notice ? (
         <VoiceNoticeToast notice={dictation.notice} onDismiss={dictation.dismissNotice} />

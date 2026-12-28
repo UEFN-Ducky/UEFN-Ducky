@@ -26,6 +26,12 @@ pub const MACOS_FIX: &str = "The walls need macOS 15 or newer.";
 pub const OFF_REFUSED: &str =
     "The sandbox walls cannot be switched off in this build; remove DUCKY_SANDBOX_WALLS=off.";
 pub const OFF_WHY: &str = "The sandbox walls are switched off (DUCKY_SANDBOX_WALLS=off, debug builds only).";
+/// The Linux VM was set up here, but gives no clear answer yet: mostly in the seconds after
+/// Ducky was closed and opened again, while the earlier Ducky's stop is still under way.
+pub const VM_BUSY: &str = "Ducky's Linux VM is not answering yet: it may still be switching off or starting. Try again in a few seconds.";
+/// How long a measure waits for such a VM before it answers [`VM_BUSY`].
+const VM_WAIT: Duration = Duration::from_secs(10);
+const VM_LOOK_AGAIN: Duration = Duration::from_millis(500);
 pub const NO_WALLS_OS: &str = "Ducky has no sandbox walls for this operating system.";
 
 /// How a sandbox run is fenced on this machine.
@@ -273,6 +279,44 @@ fn vm_ready() -> bool {
     VM_CHECK.get().is_some_and(|check| check().holds())
 }
 
+/// The VM's readiness from one read of its state, and whether that read is only "no clear
+/// answer" from a VM that was set up here. [`VmReq`] alone can't say that: there it reads as a
+/// VM that isn't installed. Never wakes the machine.
+fn look_at_vm() -> (VmReq, bool) {
+    use crate::sandbox::vm::{self, engine::Driver};
+    // Not connected: the VM never counts ([`connect_vm`]).
+    let Some(engine) = VM_CHECK.get().and_then(|_| vm::production()) else { return (VmReq::default(), false) };
+    let state = engine.state();
+    let busy = no_clear_answer(&state) && vm::engine::PodmanDriver::for_this_ducky().set_up_before();
+    (vm::req_from(Some(state)), busy)
+}
+
+fn no_clear_answer(state: &crate::sandbox::vm::EngineState) -> bool {
+    use crate::sandbox::vm::{engine::NOT_ANSWERING, EngineState};
+    matches!(state, EngineState::Refused { reason, .. } if reason.starts_with(NOT_ANSWERING))
+}
+
+/// `got`, unless it found no walls while the VM is only busy ([`look_at_vm`]): then the VM is
+/// looked at until it answers (`again` decides from that answer) or `limit` is over
+/// ([`VM_BUSY`]). It never lets a run through by itself: only `again` can answer walls.
+#[allow(clippy::disallowed_methods)] // sync: measuring the level blocks, callers use spawn_blocking (`level_async`)
+fn once_vm_answers(got: Level, look: &dyn Fn() -> (VmReq, bool), again: &dyn Fn(&VmReq) -> Level, limit: Duration, pause: Duration) -> Level {
+    if !matches!(&got, Level::Missing(why) if why != OFF_REFUSED) {
+        return got;
+    }
+    let start = Instant::now();
+    loop {
+        let (vm, busy) = look();
+        if !busy {
+            return again(&vm);
+        }
+        if start.elapsed() >= limit {
+            return Level::Missing(VM_BUSY.to_string());
+        }
+        std::thread::sleep(pause);
+    }
+}
+
 /// A working answer once and for good; `Missing` measured again after [`backoff`] from
 /// `recheck`. Inside the back-off the VM is still looked at every `recheck` (`vm_ready`, no
 /// walled start), so a VM set up meanwhile counts at once. The lock is held while measuring,
@@ -344,8 +388,13 @@ pub fn level_for(chat: &str) -> Level {
     if chosen.is_empty() {
         return level().clone();
     }
-    let vm = VM_CHECK.get().map(|check| check()).unwrap_or_default();
-    level_for_choice(level(), &chosen, &vm)
+    let (pc, vm) = (level(), VM_CHECK.get().map(|check| check()).unwrap_or_default());
+    let got = level_for_choice(pc, &chosen, &vm);
+    if got.why() == Some(crate::sandbox::vm::SAVED_BOX_OS) {
+        return got;
+    }
+    // Asked per sandbox and never kept: one more look, no wait.
+    once_vm_answers(got, &look_at_vm, &|vm| level_for_choice(pc, &chosen, vm), Duration::ZERO, VM_LOOK_AGAIN)
 }
 
 /// The pure answer: a chosen Linux box runs in the VM or is refused, never on the native walls.
@@ -444,7 +493,8 @@ fn measure() -> Level {
             tracing::warn!("sandbox walls: the {what} failed: {error}");
         }
     }
-    level_from(os, &probe, &self_test, &vm, env.as_deref())
+    let decide = |vm: &VmReq| level_from(os, &probe, &self_test, vm, env.as_deref());
+    once_vm_answers(decide(&vm), &look_at_vm, &decide, VM_WAIT, VM_LOOK_AGAIN)
 }
 
 /// The rules of a sandbox holding only `dir` (what `policy_for` gives a temp folder): the
@@ -627,6 +677,50 @@ mod tests {
         assert_eq!(call(), &Level::Vm);
         assert_eq!(call(), &Level::Vm);
         assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2, "a working level is not measured again");
+    }
+
+    /// A Ducky opened again while the one before it still switches the VM off: its first look gets
+    /// no clear answer, and the person was told to turn on virtualization.
+    #[test]
+    fn a_vm_that_is_still_switching_off_is_waited_for_and_never_called_missing() {
+        use crate::sandbox::vm::{engine::MachineState, req_from};
+        let look_of = |state: MachineState| (req_from(Some(state.engine_state())), no_clear_answer(&state.engine_state()));
+        let decide = |vm: &VmReq| level_in(true, Os::Linux, &err("no bubblewrap"), &err("not run"), vm, Some("vm"));
+        // One unclear look by itself: refused, but it says nothing about virtualization.
+        let first = || decide(&look_of(MachineState::Unknown).0);
+        assert!(first().why().is_some_and(|why| why.contains("install Ducky's Linux VM") && !why.contains("virtualization")), "{:?}", first());
+        let ms = Duration::from_millis;
+
+        // It answers after a moment: the call goes on in the VM.
+        for later in [MachineState::Stopped, MachineState::Ready] {
+            let looks = std::cell::Cell::new(0);
+            let look = || {
+                looks.set(looks.get() + 1);
+                look_of(if looks.get() < 3 { MachineState::Unknown } else { later.clone() })
+            };
+            assert_eq!(once_vm_answers(first(), &look, &decide, Duration::from_secs(60), ms(1)), Level::Vm);
+            assert_eq!(looks.get(), 3);
+        }
+
+        // It goes on being unclear: refused, with one sentence and no set-up list.
+        let unclear = || look_of(MachineState::Unknown);
+        for limit in [Duration::ZERO, ms(5)] {
+            assert_eq!(once_vm_answers(first(), &unclear, &decide, limit, ms(1)), Level::Missing(VM_BUSY.into()));
+        }
+        assert!(["virtualiz", "nstall", "ownload"].iter().all(|word| !VM_BUSY.contains(word)), "{VM_BUSY}");
+
+        // A PC that really has no VM, or can't run one, keeps its list at once.
+        let cannot = MachineState::Cannot { reason: "virtualization is turned off on this PC".into(), fix: "f".into() };
+        for (state, word) in [(MachineState::NotSetUp, "install Ducky's Linux VM"), (cannot, "turn on virtualization")] {
+            let got = once_vm_answers(first(), &|| look_of(state.clone()), &decide, Duration::from_secs(60), ms(1));
+            assert!(got.why().is_some_and(|why| why.contains(word)), "{got:?}");
+        }
+
+        // Walls that work, and the refused switch, never look at the VM.
+        let never = || -> (VmReq, bool) { panic!("looked at the VM") };
+        for got in [Level::Native("bubblewrap"), Level::Vm, Level::Off, Level::Missing(OFF_REFUSED.into())] {
+            assert_eq!(once_vm_answers(got.clone(), &never, &decide, Duration::ZERO, ms(1)), got);
+        }
     }
 
     #[test]

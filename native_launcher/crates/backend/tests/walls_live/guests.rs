@@ -59,6 +59,7 @@ pub const CASES: &[&str] = &[
     "vm_bad_request_is_refused",
     "vm_idle_guest_shuts_down_and_reads_keep_it_asleep",
     "vm_stale_lease_does_not_keep_the_guest_awake",
+    "vm_started_by_something_else_stays_on",
     "images_foreign_owner_cannot_delete",
     "images_stale_generation_delete_conflicts",
     "images_cleanup_removes_only_owned",
@@ -73,10 +74,11 @@ pub const CASES: &[&str] = &[
 pub const CI_FILTERS: &[&str] = &["vm", "images", "refused_or_vm"];
 
 /// Where a case runs: the drive check is about WSL's `/mnt/<drive>`, so Windows only;
-/// everything else runs on every OS that runs containers.
+/// and only Windows ends a distro nothing holds. Everything else runs on every OS that runs
+/// containers.
 pub fn hosts_for(case: &str) -> &'static [Host] {
     match case {
-        "vm_the_pcs_drives_are_hidden" => &[Host::Windows],
+        "vm_the_pcs_drives_are_hidden" | "vm_started_by_something_else_stays_on" => &[Host::Windows],
         _ => ANY_HOST,
     }
 }
@@ -644,6 +646,64 @@ fn check_stale_lease(o: &Owned, idle: Duration) -> Result<String, String> {
     let slept = wait_for_sleep(o.engine.as_ref(), ttl + sleep_limit(idle)).map_err(|e| format!("{e}: an abandoned lease must run out (Services::acquire_lease's ttl)"));
     let _ = o.engine.release_lease(&lease); // stale by now, or still held after a failure
     Ok(format!("asleep {:?} after an abandoned {ttl:?} lease", slept?))
+}
+
+/// Windows ends a distro about 15 s after the last `wsl.exe` in it when nothing keeps it on.
+const LEFT_ALONE: Duration = Duration::from_secs(120);
+
+/// This boot of Ducky's distro: when its first process started, in the shared kernel's boot. All
+/// distros share one kernel, so its boot id alone stays the same when only the distro restarts.
+/// Over ssh, which never starts a machine that is off.
+fn distro_boot() -> Result<String, String> {
+    use backend::sandbox::vm::engine;
+    let ducky = engine::PodmanDriver::for_this_ducky();
+    let args = ["machine", "ssh", ducky.machine.as_str(), "cat", "/proc/sys/kernel/random/boot_id", "/proc/1/stat"];
+    let ran = support::run_with_timeout(&mut engine::podman(ducky.os, &ducky.paths, &ducky.machine).command(&args), Duration::from_secs(60)).map_err(|e| e.to_string())?;
+    if !ran.ok() {
+        return Err(format!("the VM doesn't answer: {}", ran.text()));
+    }
+    boot_of(&ran.stdout).ok_or_else(|| format!("no boot in: {}", ran.text()))
+}
+
+/// `<kernel boot id>/<start time of process 1>` from the two files of [`distro_boot`].
+fn boot_of(said: &str) -> Option<String> {
+    let id = said.lines().map(str::trim).find(|line| line.len() == 36 && line.matches('-').count() == 4)?;
+    // The name in brackets may hold spaces; the start time is field 22, the 20th after it.
+    let (_, after) = said.lines().find(|line| line.starts_with("1 ("))?.rsplit_once(')')?;
+    Some(format!("{id}/{}", after.split_whitespace().nth(19)?))
+}
+
+/// Another program boots the distro, Ducky uses it, and it is still the same boot after
+/// [`LEFT_ALONE`].
+fn check_started_by_something_else(o: &Owned) -> Result<String, String> {
+    use backend::sandbox::vm::engine;
+    ok_out(o.in_box("wake", &[], &["true"], JOB))?;
+    engine::global().stop_for_person().map_err(|e| format!("the stop: {e}"))?;
+    let distro = format!("podman-{}", engine::PodmanDriver::for_this_ducky().machine);
+    // By name: the PC's default distro may be another one.
+    let booted = support::run_with_timeout(std::process::Command::new("wsl.exe").args(["-d", &distro, "-u", "root", "-e", "ls", "/"]).env("WSL_UTF8", "1"), Duration::from_secs(120)).map_err(|e| e.to_string())?;
+    if !booted.ok() {
+        return Err(format!("wsl -d {distro}: {}", booted.text()));
+    }
+    ok_out(o.in_box("use", &[], &["true"], JOB))?;
+    let before = distro_boot()?;
+    // Ducky's own idle stop is another case's.
+    let _hold = engine::global().hold();
+    std::thread::sleep(LEFT_ALONE);
+    let after = distro_boot().map_err(|why| format!("{LEFT_ALONE:?} after its last use: {why}"))?;
+    if before != after {
+        return Err(format!("the VM went off and was started again: boot {before}, now {after}"));
+    }
+    ok_out(o.in_box("use-again", &[], &["true"], JOB))?;
+    Ok(format!("still the same boot ({after}) {LEFT_ALONE:?} after its last use"))
+}
+
+#[test]
+fn a_restarted_distro_is_another_boot() {
+    let said = |start: &str| format!("0f7c1c0e-3b0e-4b57-9f0e-0f5a3a1f7a11\n1 (init (x) y) S 0 1 1 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 {start} 170 9\n");
+    assert_eq!(boot_of(&said("4711")).as_deref(), Some("0f7c1c0e-3b0e-4b57-9f0e-0f5a3a1f7a11/4711"));
+    assert_ne!(boot_of(&said("4711")), boot_of(&said("90210")));
+    assert_eq!(boot_of("Error: vm is not running"), None);
 }
 
 fn idle_limit() -> Duration {
@@ -1246,6 +1306,15 @@ fn vm_stale_lease_does_not_keep_the_guest_awake() {
     let _g = vm_to_itself("guests::vm_stale_lease_does_not_keep_the_guest_awake");
     let r = check_stale_lease(&Owned::new(&engine, "lease"), idle_limit());
     pass("vm_stale_lease_does_not_keep_the_guest_awake", r.map_err(|why| format!("{why}\n{}", vm_holders())));
+}
+
+#[test]
+#[ignore]
+fn vm_started_by_something_else_stays_on() {
+    let Some(engine) = guest_or_skip("vm_started_by_something_else_stays_on") else { return };
+    let _g = vm_to_itself("guests::vm_started_by_something_else_stays_on");
+    let r = check_started_by_something_else(&Owned::new(&engine, "booted"));
+    pass("vm_started_by_something_else_stays_on", r.map_err(|why| format!("{why}\n{}", vm_holders())));
 }
 
 #[test]

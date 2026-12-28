@@ -1030,6 +1030,24 @@ fn run_media(run: &Runner, ntype: &str, cfg: &Fields, inputs: &Fields, folder: &
 
 // --------------------------------------------------------------------------- send on
 
+/// The files to import, or why none of them is: all are looked at first, so a list is never
+/// left half imported.
+fn importable(items: &[Value]) -> Result<Vec<String>, String> {
+    let paths: Vec<String> = items.iter().take(50).map(path_of).collect();
+    for path in &paths {
+        if is_remote(path) {
+            return Err("Send to UEFN takes files on this PC; wire a generator's file or pick one.".into());
+        }
+        if !Path::new(path).is_file() {
+            return Err(format!("{} isn't on this PC any more.", file_name(path)));
+        }
+        if let Some(why) = crate::bridge::import_check::no_importer(Path::new(path)) {
+            return Err(why);
+        }
+    }
+    Ok(paths)
+}
+
 /// `send_to_uefn`: import files into the open UEFN project's Content Browser.
 fn send_to_uefn(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
     let raw = inputs.get("file").cloned().unwrap_or(Value::Null);
@@ -1040,14 +1058,11 @@ fn send_to_uefn(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
     let folder = Some(first_text(inputs.get("folder"), cfg.get("folder"))).filter(|f| !f.is_empty()).unwrap_or_else(|| "Ducky".into());
     let mut assets: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    for item in items.iter().take(50) {
-        let path = path_of(item);
-        if is_remote(&path) {
-            return failed("Send to UEFN takes files on this PC; wire a generator's file or pick one.", false);
-        }
-        if !Path::new(&path).is_file() {
-            return failed(format!("{} isn't on this PC any more.", file_name(&path)), false);
-        }
+    let paths = match importable(&items) {
+        Ok(paths) => paths,
+        Err(why) => return failed(why, false),
+    };
+    for path in paths {
         let args = json!({"source_file": path, "destination_path": folder, "replace_existing": cfg.get("replace") != Some(&Value::Bool(false))});
         let data = match call(run, "import_asset", args.as_object().cloned().unwrap_or_default()) {
             Ok(d) => d,
@@ -1271,6 +1286,22 @@ mod tests {
 
     fn fields(v: Value) -> Fields {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_kind_uefn_has_no_importer_for_is_named_before_anything_is_imported() {
+        let dir = std::env::temp_dir().join(format!("wf-send-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            json!(dir.join(name).to_string_lossy())
+        };
+        let (good, bad) = (file("car.glb"), file("car.STL"));
+        assert_eq!(importable(&[good.clone(), bad]).unwrap_err(), "UEFN can't import .stl files. Turn car.STL into FBX or GLB first.");
+        assert_eq!(importable(std::slice::from_ref(&good)).unwrap(), [good.as_str().unwrap()]);
+        assert_eq!(importable(&[good, json!(dir.join("gone.png").to_string_lossy())]).unwrap_err(), "gone.png isn't on this PC any more.");
+        assert!(importable(&[json!("https://a.b/c.glb")]).unwrap_err().contains("files on this PC"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

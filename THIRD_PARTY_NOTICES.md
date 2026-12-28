@@ -35,9 +35,44 @@ not affiliated with or endorsed by Epic Games, Inc.
 
 ## Optional offline dictation
 
-The first installation of desktop dictation downloads the multilingual Whisper Small Q8
-model and the Windows CPU build of whisper.cpp. Both projects use the MIT license.
-[Whisper](https://github.com/openai/whisper/blob/main/LICENSE) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp/blob/v1.9.2/LICENSE)
+Offline dictation on Windows uses one of two engines, picked by language. Nothing is
+downloaded before the person asks for it.
+
+### Whisper
+- The first installation downloads OpenAI's multilingual **Whisper large-v3-turbo** model, the
+  **Silero** voice detector and the Windows CPU build of **whisper.cpp** 1.9.2. All three use the
+  MIT license.
+  [Whisper](https://github.com/openai/whisper/blob/main/LICENSE) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp/blob/v1.9.2/LICENSE) · [Silero VAD](https://github.com/snakers4/silero-vad/blob/master/LICENSE)
+
+### Parakeet Ultra (Windows x64)
+- **Model:** Parakeet Ultra by Moondream (https://huggingface.co/moondream/parakeet-ultra),
+  **License:** CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/legalcode). Downloaded on
+  first use, not part of the installer. **Changed:** converted to GGUF and quantized to Q4_K_M by
+  handy-computer (https://huggingface.co/handy-computer/parakeet-ultra-gguf).
+- **Engine:** **transcribe.cpp** 0.6.0, linked into Ducky's program. **License:** MIT,
+  Copyright (c) 2026 The transcribe.cpp authors.
+  Source: https://github.com/handy-computer/transcribe.cpp/tree/v0.6.0. It contains:
+  - **ggml**: MIT, Copyright (c) 2023-2026 The ggml authors (https://github.com/ggml-org/ggml)
+  - **Silero VAD**: MIT, Copyright (c) 2020-present Silero Team (https://github.com/snakers4/silero-vad)
+  - **miniz**: MIT, Copyright 2013-2014 RAD Game Tools and Valve Software, Copyright 2010-2014
+    Rich Geldreich and Tenacious Software LLC (https://github.com/richgel999/miniz)
+
+The MIT license's text, the same for these and for thinking-orbs below:
+
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+> and associated documentation files (the "Software"), to deal in the Software without
+> restriction, including without limitation the rights to use, copy, modify, merge, publish,
+> distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+> Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or
+> substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+> BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+> NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+> DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## Downloaded on first use — sandbox tools
 
@@ -282,6 +317,12 @@ publisher to the user's PC; Ducky passes none of it on.
 ### Monaco Editor
 - **License:** MIT (© Microsoft Corporation)
 - Used by the control-panel web UI for the Verse editor.
+
+### thinking-orbs
+- **Version:** 0.3.2
+- **License:** MIT, Copyright (c) 2026 Jakub Antalik
+- **Source:** https://github.com/Jakubantalik/Libraries.dev (`packages/thinking-orbs`)
+- Used by the control-panel web UI for the moving orb of dictation and live voice.
 
 ### Python runtime and standard library
 - **License:** PSF License — https://docs.python.org/3/license.html

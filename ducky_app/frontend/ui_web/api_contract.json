@@ -2727,8 +2727,12 @@
   "b64_audio",
   "mime='audio/webm'"
  ],
- "voice_whisper_install": [],
- "voice_whisper_installed": [],
+ "voice_whisper_install": [
+  "engine=''"
+ ],
+ "voice_whisper_installed": [
+  "lang=''"
+ ],
  "voice_whisper_transcribe": [
   "b64_audio",
   "lang=''",

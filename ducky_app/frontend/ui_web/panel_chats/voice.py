@@ -34,20 +34,22 @@ def _stt():
     return windows_speech
 
 
-def voice_whisper_installed(self) -> bool:
-    from backend.voice.local_whisper import installed
+def voice_whisper_installed(self, lang: str = "") -> dict[str, Any]:
+    """Offline dictation on this PC (Whisper or Parakeet Ultra): ``{ready, engine, offer,
+    installed, available}`` for ``lang``."""
+    from backend.voice.offline_engine import status
 
-    return installed()
+    return status(str(lang or ""))
 
 
-def voice_whisper_install(self) -> dict[str, Any]:
-    from backend.voice.local_whisper import install
+def voice_whisper_install(self, engine: str = "") -> dict[str, Any]:
+    from backend.voice.offline_engine import install
 
-    return install()
+    return install(str(engine or ""))
 
 
 def voice_whisper_transcribe(self, b64_audio: str, lang: str = "", prompt: str = "") -> dict[str, Any]:
-    from backend.voice.local_whisper import transcribe
+    from backend.voice.offline_engine import transcribe
 
     return transcribe(b64_audio, lang, prompt)
 

@@ -41,14 +41,21 @@ pub fn is_model(path: &Path) -> bool {
     matches!(extension(path).as_str(), "glb" | "gltf" | "fbx")
 }
 
+/// Why UEFN can't import this kind of file; `None` when it may. Looks at the name only.
+pub fn no_importer(path: &Path) -> Option<String> {
+    let (name, ext) = (file_name(path), extension(path));
+    match ext.as_str() {
+        "blend" => Some(format!("UEFN can't read Blender files. Export {name} as FBX or GLB first.")),
+        "zip" | "rar" | "7z" | "tar" | "gz" => Some(format!("{name} is an archive. Unpack it and import the file inside.")),
+        "stl" | "ply" | "dae" | "3ds" | "max" | "c4d" | "lwo" | "ma" | "mb" => Some(format!("UEFN can't import .{ext} files. Turn {name} into FBX or GLB first.")),
+        "exe" | "dll" | "html" | "htm" => Some(format!("{name} is no model, picture or sound.")),
+        _ => None,
+    }
+}
+
 /// [`check`], and a clear word for the kinds UEFN has no importer for.
 fn importable(path: &Path) -> Result<Vec<String>, String> {
-    let name = file_name(path);
-    match extension(path).as_str() {
-        "blend" => Err(format!("UEFN can't read Blender files. Export {name} as FBX or GLB first.")),
-        "zip" | "rar" | "7z" => Err(format!("{name} is an archive. Unpack it and import the file inside.")),
-        _ => check(path),
-    }
+    no_importer(path).map_or_else(|| check(path), Err)
 }
 
 /// Warnings about a file, or why it is broken. Reads the file: call it where blocking is fine.
@@ -607,6 +614,7 @@ mod tests {
             let first = &parts.inside(&objects).unwrap()[0];
             assert_eq!((parts.triangles(first), parts.label(first)), (Ok(2), "the part \"Wheel\"".to_string()));
         }
+        assert_eq!(at.check("椅子.fbx", &fbx_file(vec![part("椅子", &SQUARE, &[0, 1, 2, -4], true)], 7400)), Ok(vec![]));
         assert_eq!(at.check("text.fbx", b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n}\nTakes:  {\n}\n; end\n"), Ok(vec![]));
     }
 
@@ -638,6 +646,11 @@ mod tests {
         assert!(at.check("a.png", b"").unwrap_err().contains("0 bytes"));
         assert!(at.check("a.blend", b"BLENDER").unwrap_err().contains("FBX or GLB"));
         assert!(at.check("a.zip", b"PK").unwrap_err().contains("Unpack it"));
+        assert_eq!(at.check("car.STL", b"solid").unwrap_err(), "UEFN can't import .stl files. Turn car.STL into FBX or GLB first.");
+        // Kinds UEFN reads, and ones nobody listed: UEFN decides.
+        for name in ["a.obj", "a.usdz", "a.wav", "a.exr", "a.new", "noend"] {
+            assert_eq!(no_importer(Path::new(name)), None, "{name}");
+        }
         assert!(importable(&at.0.join("gone.fbx")).unwrap_err().starts_with("Source file not found: "));
         assert!(importable(&at.0).unwrap_err().starts_with("Source file not found: "), "a folder is no file");
     }

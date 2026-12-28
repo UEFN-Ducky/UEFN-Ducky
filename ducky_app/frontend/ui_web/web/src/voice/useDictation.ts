@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import type { OfflineEngine } from "../types/panel";
 import { toSpeechError, type SpeechErrorAction } from "./speechErrors";
 import {
   createBatchTranscriptionSession,
@@ -66,6 +67,7 @@ export function useDictation(opts: {
   optsRef.current = opts;
   const activeRef = useRef(false);
   const [status, setStatus] = useState<DictationStatus>("idle");
+  const [installing, setInstalling] = useState<OfflineEngine>("whisper");
   const { notice, show, clear } = useVoiceNotice();
 
   const setActive = useCallback((on: boolean) => {
@@ -103,6 +105,7 @@ export function useDictation(opts: {
           setActive(false);
         },
         onNotice: (message) => show({ kind: "info", message }),
+        onInstalling: setInstalling,
         onLevel: (level) => {
           if (sessionRef.current === session) optsRef.current.onLevel?.(level);
         },
@@ -166,6 +169,8 @@ export function useDictation(opts: {
 
   return {
     status,
+    /** The offline engine being downloaded while the status is "installing". */
+    installing,
     notice,
     dismissNotice: clear,
     start,

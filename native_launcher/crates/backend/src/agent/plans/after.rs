@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 
 use super::hooks::{self, Caller};
-use super::tree::{children, cut, flatten, id, new_id, nodes_of, normalize_node, owners_of, s, status};
+use super::tree::{children, cut, flatten, id, new_id, nodes_of, normalize_node, open_ids, owners_of, s, status};
 use crate::agent::teams::{broker, seats, swarm};
 use crate::api::Api;
 use crate::store::pyjson::pystr;
@@ -24,6 +24,14 @@ pub fn done_order(before: &Value, after: &Value) -> Vec<Value> {
     let steps = done.iter().filter(|n| children(n).is_empty());
     let sections = done.iter().rev().filter(|n| !children(n).is_empty());
     steps.chain(sections).map(|n| (*n).clone()).collect()
+}
+
+/// The steps this save took off the plan (cancelled, or under a section that was): who waited
+/// for one can go on, as after a finished step.
+fn dropped(before: &Value, after: &Value) -> Vec<String> {
+    let (was, now) = (open_ids(before), open_ids(after));
+    let steps = flatten(nodes_of(after)).into_iter().filter(|n| children(n).is_empty() && status(n) != "completed");
+    steps.map(id).filter(|nid| was.contains(nid) && !now.contains(nid)).collect()
 }
 
 /// `_owner`: the node's assignee, else the nearest assigned section above it.
@@ -105,8 +113,8 @@ pub async fn after_save(api: &Api, previous: &Value, plan: &Value, reports: &[Va
         }
     }
     let mut next = Next::default();
-    let done = done_order(previous, plan);
-    if done.is_empty() {
+    let (done, dropped) = (done_order(previous, plan), dropped(previous, plan));
+    if done.is_empty() && dropped.is_empty() {
         return next;
     }
     // The swarms of the open island (`PanelSwarmApi.project_root`), whatever the plan's root.
@@ -120,6 +128,9 @@ pub async fn after_save(api: &Api, previous: &Value, plan: &Value, reports: &[Va
             start_waiting_seats(api, plan, &nid, &root, &mut next).await;
         }
     }
+    for nid in &dropped {
+        start_waiting_seats(api, plan, nid, &root, &mut next).await;
+    }
     next
 }
 
@@ -131,15 +142,15 @@ async fn start_waiting_seats(api: &Api, plan: &Value, step_id: &str, root: &str,
         keys.push(s(&plan["chat_id"]));
     }
     for key in keys.iter().filter(|k| !k.is_empty()) {
-        match swarm::on_step_completed(api, root, key, step_id).await {
-            Ok(seated) => next.assign.extend(seated.assign),
-            Err(err) => {
-                next.points.push((
-                    format!("Start the seats waiting on {step_id} by hand"),
-                    format!("Seating the swarm groups that wait for `{step_id}` failed: {err}. Invite and assign them with ducky_group_invite and ducky_plan_update_node(assignee=...)."),
-                ));
-                return;
-            }
+        let seated = swarm::on_step_completed(api, root, plan, key, step_id).await;
+        next.assign.extend(seated.assign);
+        let err = seated.failed;
+        if !err.is_empty() {
+            next.points.push((
+                format!("Start the seats waiting on {step_id} by hand"),
+                format!("Seating the swarm groups that wait for `{step_id}` failed: {err}. Invite and assign them with ducky_group_invite and ducky_plan_update_node(assignee=...)."),
+            ));
+            return;
         }
     }
 }
@@ -195,6 +206,23 @@ mod tests {
         assert_eq!(owner(&plan(), "c"), "");
         let point = lead_point(&"x".repeat(300), "why").unwrap_or_default();
         assert_eq!((s(&point["content"]).chars().count(), s(&point["assignee"]), s(&point["status"])), (200, String::new(), "pending".to_string()));
+    }
+
+    #[test]
+    fn a_cancelled_step_or_section_frees_who_waited_for_it() {
+        let mut before = plan();
+        for at in [0, 1] {
+            before["nodes"][0]["children"][at]["status"] = json!("pending");
+        }
+        before["nodes"][0]["children"][1]["children"][0]["status"] = json!("pending");
+        before["nodes"][0]["status"] = json!("in_progress");
+        assert!(dropped(&before, &before).is_empty());
+        let mut after = before.clone();
+        after["nodes"][0]["children"][0]["status"] = json!("cancelled");
+        assert_eq!(dropped(&before, &after), ["a"]);
+        after["nodes"][0]["status"] = json!("cancelled");
+        assert_eq!(dropped(&before, &after), ["a", "b"], "b still says pending, under a cancelled section");
+        assert!(dropped(&before, &plan()).is_empty(), "finished steps are done_order's");
     }
 
     #[test]

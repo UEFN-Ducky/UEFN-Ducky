@@ -9,6 +9,8 @@
 //! - Every answer carries the engine epoch ([`Inventory::restart`] bumps it) and a revision:
 //!   a late answer from before a restart, or one older than what is shown, is dropped.
 //! - A failed probe keeps the last rows and sets `error`; it is never read as "zero".
+//! - What a finished delete removed leaves the rows at once ([`Inventory::gone`]), also while
+//!   the engine's next list is late; a list asked before that never brings it back.
 //! - [`Inventory::tick`] is the timer. With nobody watching ([`Inventory::watch`]) or the
 //!   engine asleep it does nothing. While engine events arrive it only refreshes what an
 //!   event (or a gap in them) marked dirty; otherwise one interval, [`INTERVAL_MS`].
@@ -528,6 +530,9 @@ pub struct Snapshot {
     pub changed: u64,
 }
 
+/// Which rows a finished delete removed.
+type Deleted = Box<dyn Fn(&Row) -> bool + Send>;
+
 #[derive(Default)]
 struct Shelf {
     rows: Vec<Row>,
@@ -540,6 +545,9 @@ struct Shelf {
     applied_epoch: u64,
     /// The issued revision when it was invalidated; a refresh started after it clears it.
     dirty_since: Option<u64>,
+    /// What was deleted ([`Inventory::gone`]), each with the revision it ended at: a listing
+    /// asked before that may still name it.
+    gone: Vec<(u64, Deleted)>,
     busy: bool,
 }
 
@@ -707,11 +715,14 @@ impl Inventory {
             if epoch == current_epoch && rev > shelf.applied_rev {
                 shelf.last_try_ms = Some(now);
                 match answer {
-                    Ok(rows) => {
+                    Ok(mut rows) => {
+                        rows.retain(|row| !shelf.gone.iter().any(|(ended, deleted)| rev < *ended && deleted(row)));
+                        shelf.gone.retain(|(ended, _)| rev < *ended);
                         // Every refresh (a read's, the timer's) is a new revision; what the rows
                         // show only moves on a real change (S9.23 rerun 4: 73 → 82 while idle).
                         if shelf.last_ok_ms.is_none() || visible(&rows) != visible(&shelf.rows) {
-                            shelf.changed_rev = rev;
+                            // Never back: a delete may have moved it past this listing.
+                            shelf.changed_rev = rev.max(shelf.changed_rev + 1);
                         }
                         shelf.rows = rows;
                         shelf.last_ok_ms = Some(now);
@@ -741,6 +752,24 @@ impl Inventory {
                 shelf.dirty_since = Some(issued);
             }
         }
+    }
+
+    /// A delete ended well: the rows of `kind` it removed (`deleted`) leave now, and a listing
+    /// asked before this never brings them back. The next tick lists the kind again; that answer
+    /// is believed as it is. Asks the engine nothing.
+    pub fn gone(&self, kind: &str, deleted: impl Fn(&Row) -> bool + Send + 'static) {
+        let mut s = self.lock();
+        s.issued += 1;
+        let ended = s.issued;
+        let Some(shelf) = s.shelves.get_mut(kind) else { return };
+        let before = shelf.rows.len();
+        shelf.rows.retain(|row| !deleted(row));
+        if shelf.rows.len() != before {
+            shelf.changed_rev = ended;
+        }
+        // Also when it was dirty before: a listing already under way must not clear it.
+        shelf.dirty_since = Some(ended);
+        shelf.gone.push((ended, Box::new(deleted)));
     }
 
     /// The engine (or the backend talking to it) restarted: answers already under way are
@@ -1513,6 +1542,39 @@ pub(crate) mod tests {
         let (never, probe2, _) = setup(EngineState::Ready, 0);
         *probe2.fail.lock().unwrap() = Some("no".into());
         assert!(!never.refresh("service").unwrap().known);
+    }
+
+    #[test]
+    fn a_deleted_row_leaves_at_once_and_an_older_list_never_brings_it_back() {
+        let (inv, probe, _) = setup(EngineState::Ready, 2);
+        let ids = |snap: Option<Snapshot>| snap.unwrap().rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(inv.refresh("service")), ["svc-000", "svc-001"]);
+        let picked = inv.snapshot("service").unwrap().changed;
+        // A list asked before the delete ended, answered after it: it still names the row.
+        probe.delay_ms.store(400, Ordering::SeqCst);
+        let asked = probe.calls();
+        let late = { let inv = inv.clone(); std::thread::spawn(move || inv.refresh("service")) };
+        assert!(wait_until(|| probe.calls() > asked));
+        inv.gone("service", |row| row.id == "svc-000");
+        assert_eq!(ids(inv.snapshot("service")), ["svc-001"], "gone while the engine still lists");
+        let changed = inv.snapshot("service").unwrap().changed;
+        assert!(changed > picked, "a click picked before the delete is an older one");
+        assert_eq!(ids(late.join().unwrap()), ["svc-001"], "the older list does not bring it back");
+        let snap = inv.snapshot("service").unwrap();
+        assert!(snap.stale && snap.changed == changed, "still to be listed again, and nothing else changed");
+        // The engine is late: its list fails, the rows stay without the deleted one.
+        probe.delay_ms.store(0, Ordering::SeqCst);
+        *probe.fail.lock().unwrap() = Some("timed out".into());
+        assert_eq!(ids(inv.refresh("service")), ["svc-001"]);
+        // A new container with the old one's name is another id: it shows.
+        *probe.fail.lock().unwrap() = None;
+        probe.rows.lock().unwrap()[0].id = "svc-new".into();
+        let snap = inv.refresh("service").unwrap();
+        assert!(!snap.stale && snap.changed > changed);
+        assert_eq!((snap.rows[0].id.as_str(), snap.rows[0].name.as_str(), snap.rows.len()), ("svc-new", "web0", 2));
+        // A list asked after the delete is believed as it is.
+        probe.rows.lock().unwrap()[0].id = "svc-000".into();
+        assert_eq!(ids(inv.refresh("service")), ["svc-000", "svc-001"]);
     }
 
     #[test]

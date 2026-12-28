@@ -30,9 +30,10 @@ it("says what the mic is doing, for its own chat only", () => {
   expect(screen.queryByRole("status")).toBeNull();
 });
 
-it("draws five level bars and keeps the level in 0..1", () => {
+it("draws the thinking orb and five level bars and keeps the level in 0..1", () => {
   render(<DictationStrip chatId="a" />);
   act(() => setDictationStatus("a", "listening"));
   setDictationLevel("a", 7);
+  expect(document.querySelector("canvas.dictation-strip-orb")).toBeTruthy();
   expect(document.querySelectorAll(".dictation-strip-bars > span")).toHaveLength(5);
 });

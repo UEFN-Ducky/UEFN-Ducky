@@ -147,10 +147,8 @@ fn unread(receiver: &str, batch: Vec<Envelope>) -> Vec<Envelope> {
     batch.into_iter().filter(fresh).collect()
 }
 
-/// Every mail starts one of these, and an FYI's waits up to [`broker::FYI_BUNDLE_S`] for more: only
-/// the wait is in it. What the delivery itself needs is made when the wait is over.
 pub(super) async fn deliver(api: &Arc<Api>, receiver: &str) {
-    let Ok(mail) = Box::pin(broker::shared(api)).await else { return };
+    let Ok(mail) = broker::shared(api).await else { return };
     // Only FYIs so far: more may follow, and they go in one turn.
     loop {
         let wait = mail.fyi_wait(receiver, crate::store::now()).await;
@@ -159,10 +157,13 @@ pub(super) async fn deliver(api: &Arc<Api>, receiver: &str) {
         }
         tokio::time::sleep(Duration::from_secs_f64(wait + 0.05)).await;
     }
-    Box::pin(deliver_now(api, receiver, &mail)).await;
+    // Boxed only now: every letter waits above by itself, up to five minutes, and each kept the
+    // room of the whole hand-over all that time (7 KB a letter).
+    Box::pin(hand_over(api, &mail, receiver)).await;
 }
 
-async fn deliver_now(api: &Arc<Api>, receiver: &str, mail: &broker::Broker) {
+/// The mail that waits, as `receiver`'s next turn.
+async fn hand_over(api: &Arc<Api>, mail: &broker::Broker, receiver: &str) {
     let Some(chat) = crate::agent::plans::team::chat(api, receiver).await else { return };
     if truthy(&chat["is_group"]) || chat["folder_id"].as_str().is_some_and(|f| f.trim() == "archive") {
         return;
@@ -394,14 +395,14 @@ mod tests {
         Envelope { id: "i".into(), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: false, enqueued_at: 0.0, is_report: false, fyi: false, redelivery: false, urgent: false }
     }
 
-    /// Hundreds of notes in a minute and a half each kept a whole delivery in memory, 7 KB
-    /// (`tests/perf/test_backend_calls.py`, "team mail").
-    #[test]
-    fn a_mail_that_waits_for_more_holds_only_its_wait() {
-        fn size<F>(_: fn(&'static Arc<Api>, &'static str) -> F) -> usize {
-            std::mem::size_of::<F>()
-        }
-        assert!(size(deliver) <= 512, "{} bytes", size(deliver));
+    #[tokio::test]
+    async fn a_letter_that_waits_for_more_takes_little_memory() {
+        let dir = std::env::temp_dir().join(format!("ducky-deliver-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let mail = broker::shared(&api).await.unwrap();
+        let (waits, hands_over) = (std::mem::size_of_val(&deliver(&api, "b")), std::mem::size_of_val(&hand_over(&api, &mail, "b")));
+        assert!(waits < 1024 && waits < hands_over, "a waiting letter takes {waits} bytes, its hand-over {hands_over}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

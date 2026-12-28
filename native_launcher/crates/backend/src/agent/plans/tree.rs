@@ -463,12 +463,35 @@ pub struct Startable<'a> {
     pub above: Vec<&'a Value>,
 }
 
+/// The steps and sections still to do. Whatever sits under a cancelled section is off with it,
+/// whatever its own status says: cancelling a section leaves its steps as they were.
+pub fn open_ids(plan: &Value) -> HashSet<String> {
+    fn walk(nodes: &[Value], off: bool, out: &mut HashMap<String, bool>) {
+        for node in nodes.iter().filter(|n| n.is_object()) {
+            let st = status(node);
+            let off = off || st == "cancelled";
+            // The last node with an id wins, as a dict built from the flat list keeps it.
+            out.insert(id(node), !off && !is_done(&st));
+            walk(children(node), off, out);
+        }
+    }
+    let mut by_id = HashMap::new();
+    walk(nodes_of(plan), false, &mut by_id);
+    by_id.into_iter().filter(|(_, open)| *open).map(|(sid, _)| sid).collect()
+}
+
+/// `section_id` has a step that is still to do.
+pub fn has_open_steps(plan: &Value, section_id: &str) -> bool {
+    let open = open_ids(plan);
+    path_to(nodes_of(plan), section_id).last().is_some_and(|section| steps(std::slice::from_ref(*section)).into_iter().any(|n| open.contains(&id(n))))
+}
+
 /// The open steps that can start now, in plan order: neither the step nor a section above it
-/// still waits by `after`. The one rule for the keeper, a solo chat and a new team's seats.
+/// still waits by `after` or is cancelled. The one rule for the keeper, a solo chat and a new team's seats.
 pub fn can_start(plan: &Value) -> Vec<Startable<'_>> {
     fn walk<'a>(nodes: &'a [Value], above: &mut Vec<&'a Value>, open: &HashSet<String>, out: &mut Vec<Startable<'a>>) {
         for node in nodes.iter().filter(|n| n.is_object()) {
-            if node["after"].as_array().into_iter().flatten().any(|sid| open.contains(&pystr(sid))) {
+            if status(node) == "cancelled" || node["after"].as_array().into_iter().flatten().any(|sid| open.contains(&pystr(sid))) {
                 continue;
             }
             if !is_leaf(node) {
@@ -480,11 +503,8 @@ pub fn can_start(plan: &Value) -> Vec<Startable<'_>> {
             }
         }
     }
-    // The last node with an id wins, as in [`waiting_on`].
-    let by_id: HashMap<String, bool> = flatten(nodes_of(plan)).into_iter().map(|n| (id(n), !is_done(&status(n)))).collect();
-    let open: HashSet<String> = by_id.into_iter().filter(|(_, open)| *open).map(|(sid, _)| sid).collect();
     let mut out = Vec::new();
-    walk(nodes_of(plan), &mut Vec::new(), &open, &mut out);
+    walk(nodes_of(plan), &mut Vec::new(), &open_ids(plan), &mut out);
     out
 }
 
@@ -516,14 +536,10 @@ pub fn waiting_on(plan: &Value, node: &Value) -> Vec<Value> {
     if after.is_empty() {
         return Vec::new();
     }
-    let flat = flatten(nodes_of(plan));
+    let (flat, open) = (flatten(nodes_of(plan)), open_ids(plan));
     let mut out = Vec::new();
-    for sid in after {
-        // The last node with an id wins, as a dict built from the flat list keeps it.
+    for sid in after.into_iter().filter(|sid| open.contains(sid)) {
         let Some(pre) = flat.iter().rev().find(|n| id(n) == sid) else { continue };
-        if is_done(&status(pre)) {
-            continue;
-        }
         out.push(json!({"id": sid, "content": s(&pre["content"]), "status": status(pre), "assignee": s(&pre["assignee"])}));
     }
     out
@@ -538,6 +554,22 @@ pub fn stamp(doc: &Value, first: &str, second: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_section_hands_out_no_step_and_holds_nobody() {
+        let step = |id: &str, after: Value| json!({"id": id, "content": id, "status": "pending", "after": after, "children": []});
+        let mut plan = json!({"nodes": [
+            {"id": "art", "content": "Art", "status": "pending", "assignee": "m1", "children": [step("rock", json!([]))]},
+            {"id": "docs", "content": "Docs", "status": "pending", "assignee": "m2", "children": [step("text", json!(["rock"]))]},
+        ]});
+        let starts = |plan: &Value| can_start(plan).iter().map(|o| id(o.step)).collect::<Vec<_>>();
+        assert_eq!((starts(&plan), held_by(&plan, "docs")), (vec!["rock".to_string()], vec!["rock".to_string()]));
+        assert!(has_open_steps(&plan, "art"));
+        // Cancelled as a whole: its step still says "pending".
+        plan["nodes"][0]["status"] = json!("cancelled");
+        assert_eq!((starts(&plan), held_by(&plan, "docs")), (vec!["text".to_string()], vec![]));
+        assert!(!has_open_steps(&plan, "art") && has_open_steps(&plan, "docs") && !has_open_steps(&plan, "nobody"));
+    }
 
     #[test]
     fn a_node_is_normalised_as_python_does() {

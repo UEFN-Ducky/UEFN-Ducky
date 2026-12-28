@@ -24,7 +24,7 @@ def test_the_release_test_phase_runs_ruff():
     assert 'RUFF_PATHS = ("ducky_app", "release", "build", "scripts")' in source
     assert '"-m", "ruff", "check", *RUFF_PATHS' in source
     phase = source.split("def run_regression_tests", 1)[1]
-    assert phase.index("run_ruff()") < phase.index('"-m", "pytest"'), "ruff must run before pytest"
+    assert phase.index("run_ruff()") < phase.index("run_every_test("), "ruff must run before pytest"
 
 
 @pytest.mark.skipif(importlib.util.find_spec("ruff") is None, reason="ruff not installed")

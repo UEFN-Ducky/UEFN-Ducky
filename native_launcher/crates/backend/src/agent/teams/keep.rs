@@ -508,6 +508,27 @@ mod tests {
     }
 
     #[test]
+    fn a_seat_whose_steps_all_wait_starts_when_the_last_one_is_finished_or_cancelled() {
+        use crate::agent::turn::keeper::Keeper;
+        let step = |id: &str, after: Value| json!({"id": id, "content": id, "status": "pending", "after": after, "children": []});
+        for end in ["completed", "cancelled"] {
+            let mut plan = json!({"id": "p", "chat_id": "lead", "title": "Ship", "status": "open", "nodes": [
+                {"id": "build", "content": "Build", "status": "pending", "assignee": "m1", "children": [step("b1", json!([])), step("b2", json!([]))]},
+                {"id": "docs", "content": "Docs", "status": "pending", "assignee": "m2", "children": [step("d1", json!(["b1"])), step("d2", json!(["b2", "b1"]))]},
+            ]});
+            let chats = ["lead", "m1", "m2"].map(|id| (id.to_string(), json!({"id": id})));
+            let (mut keeper, mut world) = (Keeper::default(), World { chats: HashMap::from(chats), ..World::default() });
+            let mut woken = |plan: &Value, now: f64| keeper.dispatch_members(std::slice::from_ref(plan), &BTreeSet::from(["m1".to_string()]), now, &mut world).0;
+            assert!(woken(&plan, 0.0).is_empty(), "{end}: every step of m2 waits, m1 is at work");
+            plan["nodes"][0]["children"][0]["status"] = json!(end);
+            plan["nodes"][1]["children"][0]["after"] = json!(["b2"]);
+            assert!(woken(&plan, 100.0).is_empty(), "{end}: one is still open");
+            plan["nodes"][0]["children"][1]["status"] = json!(end);
+            assert_eq!(woken(&plan, 200.0), ["m2"], "{end}");
+        }
+    }
+
+    #[test]
     fn a_members_task_names_its_projects_notes_and_none_without_notes() {
         let notes = vec![json!({"name": "signing", "description": "Plugin signing keys and the release signature", "private": false, "author": "", "subs": []})];
         let mut world = World { memory: HashMap::from([("lead".to_string(), notes)]), ..World::default() };

@@ -35,6 +35,38 @@ export function isTooShortRecording(samples: Float32Array, sampleRate: number): 
   return peak < MIN_PEAK;
 }
 
+const WINDOW_S = 0.02;
+/** The shortest word is longer than this, a key press or a click is shorter. */
+const VOICE_WINDOWS = 4;
+/** This loud (RMS) is voice in any room. */
+const LOUD = 0.04;
+/** Below this it is silence. */
+const FAINT = 0.004;
+/** Quiet speech stands out from the room this much; a fan or hiss stays level. */
+const ABOVE_ROOM = 3;
+
+/**
+ * Whether a phrase holds speech and not only silence, steady noise or clicks. In doubt yes:
+ * a lost word is worse than a needless read.
+ */
+export function hasVoice(samples: Float32Array, sampleRate: number): boolean {
+  const size = Math.max(1, Math.round(sampleRate * WINDOW_S));
+  const levels: number[] = [];
+  for (let at = 0; at + size <= samples.length; at += size) {
+    let energy = 0;
+    for (let i = at; i < at + size; i += 1) energy += samples[i]! * samples[i]!;
+    levels.push(Math.sqrt(energy / size));
+  }
+  // The room: the level of the quietest tenth.
+  const room = [...levels].sort((a, b) => a - b)[Math.floor(levels.length / 10)] ?? 0;
+  const enough = Math.min(LOUD, Math.max(FAINT, room * ABOVE_ROOM));
+  let run = 0;
+  return levels.some((level) => {
+    run = level >= enough ? run + 1 : 0;
+    return run >= VOICE_WINDOWS;
+  });
+}
+
 export function encodeWavPcm16(samples: Float32Array, sampleRate: number): Blob {
   const pcm = floatTo16BitPcm(samples);
   const dataBytes = pcm.byteLength;

@@ -6,3 +6,8 @@ linker = "aarch64-linux-gnu-gcc"
 # MXC (sandbox walls) sends no telemetry: an empty component path turns its collection off.
 [env]
 MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
+# Offline dictation's engine (transcribe-cpp, Windows x64): the same processor instructions in
+# every build. Left alone it takes the build machine's own (AVX-512) and crashes elsewhere.
+# voice/parakeet.rs asks the processor for these (`NEEDED`) before it starts the engine.
+TRANSCRIBE_CMAKE_ARGS = { value = "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF", force = true }
+CMAKE_ARGS = { value = "", force = true }

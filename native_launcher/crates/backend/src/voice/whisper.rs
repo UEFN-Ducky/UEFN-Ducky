@@ -1,7 +1,8 @@
 //! On-demand CPU-only Whisper large-v3-turbo dictation for the Windows desktop (`local_whisper.py`).
 //!
 //! One warm `whisper-server.exe` on 127.0.0.1 keeps the model loaded between phrases (the
-//! per-phrase CLI reloaded 260+ MB each time). Silero VAD inside the server trims silence.
+//! per-phrase CLI reloaded 260+ MB each time) and ends after [`IDLE`] without one. Silero VAD
+//! inside the server trims silence.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,9 @@ const RUNTIME_BYTES: u64 = 8_194_445;
 const REQUIRED: [&str; 6] = [SERVER, VAD, "whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll"];
 /// Loading turbo from a cold disk on a slow PC.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// A speech program with nothing to do this long ends and gives the model's memory back.
+pub(super) const IDLE: Duration = Duration::from_secs(600);
+pub(super) const DAMAGED: &str = "The speech model's file was damaged and has been removed. Click Dictate again.";
 /// Earlier words sent as the prompt: keeps names, spelling and script across phrases.
 const PROMPT_CHARS: usize = 400;
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -38,9 +42,11 @@ static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct Server {
     child: tokio::process::Child,
     port: u16,
+    used: Instant,
 }
 
 static SERVER_SLOT: tokio::sync::Mutex<Option<Server>> = tokio::sync::Mutex::const_new(None);
+static CHECKED: Checked = Checked::const_new(false);
 /// Loopback only: never through a system proxy.
 static LOCAL: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().no_proxy().build().unwrap_or_default());
 
@@ -58,8 +64,34 @@ pub async fn installed() -> bool {
     tokio::task::spawn_blocking(move || installed_at(&root)).await.unwrap_or(false)
 }
 
+/// Whether a model's files were read through since Ducky started.
+pub(super) type Checked = tokio::sync::Mutex<bool>;
+
+/// Before a model's first load: each file against its SHA-256. `installed` looks only at the
+/// size, and a damaged file must not reach the engine.
+pub(super) async fn check_once(checked: &Checked, files: Vec<(PathBuf, &'static str)>) -> Result<(), String> {
+    let mut checked = checked.lock().await;
+    if !*checked {
+        tokio::task::spawn_blocking(move || files.iter().try_for_each(|(path, checksum)| check_file(path, checksum))).await.map_err(|error| error.to_string())??;
+        *checked = true;
+    }
+    Ok(())
+}
+
+/// A file with another content goes, so the next dictation asks to download it again.
+#[allow(clippy::disallowed_methods)]
+fn check_file(path: &Path, checksum: &str) -> Result<(), String> {
+    let mut digest = Sha256::new();
+    std::fs::File::open(path).and_then(|mut file| std::io::copy(&mut file, &mut digest)).map_err(|error| error.to_string())?;
+    if format!("{:x}", digest.finalize()) == checksum {
+        return Ok(());
+    }
+    std::fs::remove_file(path).map_err(|error| error.to_string())?;
+    Err(DAMAGED.into())
+}
+
 /// Stream `url` into `target`, refusing anything bigger than `size` or with another SHA-256.
-async fn download(client: &reqwest::Client, url: &str, target: PathBuf, size: u64, checksum: &str) -> Result<(), String> {
+pub(super) async fn download(client: &reqwest::Client, url: &str, target: PathBuf, size: u64, checksum: &str) -> Result<(), String> {
     let mut response = client.get(url).send().await.and_then(reqwest::Response::error_for_status).map_err(|error| error.to_string())?;
     let (chunks, inbox) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     // The disk writes run on a blocking thread; the hash goes with them.
@@ -216,7 +248,7 @@ pub fn check_wav(audio: &[u8]) -> Result<(), String> {
 }
 
 /// A code (`es`) or Whisper's full name (`english`, `haitian creole`); anything else is `auto`.
-fn language_arg(lang: &str) -> String {
+pub(super) fn language_arg(lang: &str) -> String {
     let lang = lang.trim().to_lowercase();
     let ok = !lang.is_empty() && lang.len() <= 24 && lang.chars().all(|ch| ch.is_ascii_lowercase() || ch == ' ' || ch == '-');
     if ok { lang } else { "auto".into() }
@@ -229,7 +261,7 @@ fn prompt_tail(prompt: &str) -> String {
 }
 
 /// Whisper's words for silence or noise (`[BLANK_AUDIO]`, `(music)`) are not dictation.
-fn is_noise(text: &str) -> bool {
+pub(super) fn is_noise(text: &str) -> bool {
     let text = text.trim();
     text.is_empty() || (text.starts_with('[') && text.ends_with(']')) || (text.starts_with('(') && text.ends_with(')'))
 }
@@ -252,12 +284,14 @@ async fn server_port() -> Result<u16, String> {
     let mut slot = SERVER_SLOT.lock().await;
     if let Some(server) = slot.as_mut() {
         if matches!(server.child.try_wait(), Ok(None)) {
+            server.used = Instant::now();
             return Ok(server.port);
         }
     }
     *slot = None;
-    let port = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.and_then(|probe| probe.local_addr()).map_err(|error| error.to_string())?.port();
     let root = folder();
+    check_once(&CHECKED, vec![(root.join(MODEL), MODEL_SHA), (root.join(VAD), VAD_SHA)]).await?;
+    let port = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.and_then(|probe| probe.local_addr()).map_err(|error| error.to_string())?.port();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8);
     let mut command = tokio::process::Command::new(root.join(SERVER));
     command
@@ -291,19 +325,30 @@ async fn server_port() -> Result<u16, String> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    *slot = Some(Server { child, port });
+    *slot = Some(Server { child, port, used: Instant::now() });
+    tokio::spawn(end_when_idle(&SERVER_SLOT, IDLE));
     Ok(port)
 }
 
-/// Start loading the model now (the mic press asks `installed` first), so the first phrase
-/// does not wait for it.
-pub fn warm() {
-    tokio::spawn(async {
-        let _ = server_port().await;
-    });
+/// End the server once no phrase came for `idle`.
+async fn end_when_idle(slot: &tokio::sync::Mutex<Option<Server>>, idle: Duration) {
+    loop {
+        let left = {
+            let mut slot = slot.lock().await;
+            let Some(server) = slot.as_ref() else { return };
+            let left = idle.saturating_sub(server.used.elapsed());
+            if left.is_zero() {
+                *slot = None;
+                return;
+            }
+            left
+        };
+        tokio::time::sleep(left).await;
+    }
 }
 
 /// `{ok, text, language}`: `lang` empty = detect, `prompt` = the words said before this phrase.
+/// An empty `encoded` only loads the model.
 pub async fn transcribe(encoded: &str, lang: &str, prompt: &str) -> Value {
     if !installed().await {
         return json!({"ok": false, "error": "Click Dictate to install offline dictation."});
@@ -317,6 +362,10 @@ pub async fn transcribe(encoded: &str, lang: &str, prompt: &str) -> Value {
 async fn run(encoded: &str, lang: &str, prompt: &str) -> Result<(String, String), String> {
     if encoded.len() > 2_000_000 {
         return Err("Dictation segment is too long.".into());
+    }
+    if encoded.is_empty() {
+        server_port().await?;
+        return Ok(Default::default());
     }
     let audio = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|error| error.to_string())?;
     check_wav(&audio)?;
@@ -382,6 +431,36 @@ mod tests {
     fn half_installed_is_not_installed() {
         let dir = std::env::temp_dir().join(format!("ducky-whisper-{}", crate::api::uuid4()));
         assert!(!installed_at(&dir));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_model_is_refused_and_removed_before_its_first_load() {
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let file = std::env::temp_dir().join(format!("ducky-model-{}", crate::api::uuid4()));
+        let check = async |checked: &Checked| check_once(checked, vec![(file.clone(), ABC)]).await;
+        let checked = Checked::new(false);
+        std::fs::write(&file, "abd").unwrap(); // the right size
+        assert_eq!(check(&checked).await.unwrap_err(), DAMAGED);
+        assert!(!file.exists(), "the next dictation asks to download it");
+        std::fs::write(&file, "abc").unwrap();
+        assert_eq!(check(&checked).await, Ok(()));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(check(&checked).await, Ok(()), "read once per start");
+    }
+
+    #[tokio::test]
+    async fn a_server_without_phrases_ends_and_a_used_one_stays() {
+        let start = || {
+            let child = crate::voice::parakeet::tests::helper().stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
+            tokio::sync::Mutex::new(Some(Server { child, port: 0, used: Instant::now() }))
+        };
+        let quiet = start();
+        tokio::time::timeout(Duration::from_secs(20), end_when_idle(&quiet, Duration::from_millis(200))).await.unwrap();
+        assert!(quiet.lock().await.is_none());
+
+        let used = start();
+        let _ = tokio::time::timeout(Duration::from_millis(300), end_when_idle(&used, Duration::from_secs(60))).await;
+        assert!(used.lock().await.is_some());
     }
 
     #[test]

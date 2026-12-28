@@ -273,13 +273,23 @@
 .voice-orb-core {
   background: radial-gradient(
     circle at 35% 30%,
-    color-mix(in srgb, var(--orb-tone) 35%, var(--fg)) 0%,
-    var(--orb-tone) 45%,
-    color-mix(in srgb, var(--orb-tone) 55%, var(--bg)) 100%
+    color-mix(in srgb, var(--orb-tone) 24%, var(--bg)) 0%,
+    color-mix(in srgb, var(--orb-tone) 32%, transparent) 55%,
+    color-mix(in srgb, var(--orb-tone) 12%, transparent) 100%
   );
   box-shadow: 0 0 calc(24px + var(--orb-level) * 40px) color-mix(in srgb, var(--orb-tone) 45%, transparent);
   transform: scale(calc(0.86 + var(--orb-level) * 0.22));
   transition: transform 90ms linear, box-shadow 90ms linear;
+}
+
+.voice-orb-canvas {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 72%;
+  height: 72%;
+  pointer-events: none;
 }
 
 .voice-orb-ring {

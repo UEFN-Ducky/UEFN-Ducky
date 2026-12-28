@@ -388,6 +388,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_moves_to_a_plugins_model_with_a_thinking_level() {
+        use crate::agent::providers::models::{resolve_model_strict, Catalog};
+        let (api, dir) = team("plugin").await;
+        let catalog: Catalog = serde_json::from_value(json!({"coding_agents": ["codex", "my_plugin"], "agents": {"my_plugin": {"models": ["big-1"], "logged_in": true}}})).unwrap();
+        let choice = resolve_model_strict(&catalog, &json!(["my-plugin:big-1"]), "").unwrap();
+        // The plugin runs in a host of its own: only that one's list has its models.
+        let own = json!({"agents": [{"id": "my_plugin", "models": [{"id": "big-1", "thinking_menu": {"levels": [{"id": "high"}]}}]}]});
+        let menus = Menus::of(&[Ok(json!({"agents": [{"id": "codex", "models": []}]})), Ok(own)], &[]);
+        let known = menus.levels(&RunsOn::picked(&choice));
+        assert!(level(known.as_deref(), "max", "", true).unwrap_err().contains("It has: off, high."));
+        let set = level(known.as_deref(), "high", "", true).unwrap().unwrap();
+        seats::put_settings(&api, "m1", Fields::from_iter([("thinking_effort".to_string(), json!(set))]), Some(&choice)).await.unwrap();
+        let mut row = Fields::new();
+        describe(&saved(&api, "m1").await, &mut row);
+        assert_eq!(Value::Object(row), json!({"model": "my_plugin:big-1", "thinking": "high"}));
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
     async fn a_group_changes_every_member_and_a_refused_field_changes_nothing() {
         let (api, dir) = team("group").await;
         let lead = json!({"conv_id": "lead"});

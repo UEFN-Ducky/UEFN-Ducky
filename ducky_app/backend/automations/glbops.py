@@ -22,6 +22,7 @@ _JSON = 0x4E4F534A
 _BIN = 0x004E4942
 _FLOAT = 5126
 _ORIGIN_MODES = ("keep", "min", "center", "max", "mass")
+_MAX_TEXTURE = 4096  # a texture's longest side in a model for UEFN; a bigger picture is made smaller
 
 
 # --------------------------------------------------------------------------- read / write
@@ -202,7 +203,8 @@ def bounds(gltf: dict[str, Any], binary: bytearray, *, points: bool = False):
 def _wrap(gltf: dict[str, Any], *, translation=None, rotation=None, scale=None) -> None:
     """Put the scene under one new root that moves / turns / scales all of it."""
     roots = _scene_roots(gltf)
-    node: dict[str, Any] = {"name": "Ducky transform", "children": roots}
+    # UEFN names assets and bones after nodes: no space in it.
+    node: dict[str, Any] = {"name": "DuckyTransform", "children": roots}
     if translation:
         node["translation"] = [float(v) for v in translation]
     if rotation:
@@ -274,6 +276,8 @@ def fit_box(cfg: dict[str, Any], inputs: dict[str, Any], folder: Path) -> dict[s
         scale = [min((r for r in ratios if r is not None), default=math.inf)] * 3
     if not all(math.isfinite(s) and s > 0 for s in scale):
         raise ValueError("That model is flat on the side you set. Set another side.")
+    if max(scale) - min(scale) > max(scale) * 1e-5 and gltf.get("skins"):
+        raise ValueError("That model has a skeleton, and stretching it unevenly breaks its bones in UEFN. Turn off Stretch to every size.")
     _wrap(gltf, scale=scale)
     new = [size[i] * scale[i] for i in range(3)]
     return {"ok": True, "outputs": {"mesh": _save(gltf, binary, folder, source)},
@@ -391,6 +395,17 @@ def _png(img) -> bytes:
     return buf.getvalue()
 
 
+def _within_limit(img):
+    """A picture no longer than ``_MAX_TEXTURE`` on any side, its proportions kept."""
+    from PIL import Image
+
+    longest = max(img.size)
+    if longest <= _MAX_TEXTURE:
+        return img
+    size = tuple(max(1, int(n * _MAX_TEXTURE / longest + 0.5)) for n in img.size)
+    return img.resize(size, Image.Resampling.LANCZOS)
+
+
 def _add_image(gltf: dict[str, Any], binary: bytearray, png: bytes) -> int:
     binary.extend(b"\0" * (-len(binary) % 4))
     gltf.setdefault("bufferViews", []).append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(png)})
@@ -414,7 +429,7 @@ def apply_textures(_cfg: dict[str, Any], inputs: dict[str, Any], folder: Path) -
             raise ValueError(f"{pin.replace('_', ' ').title()} image {Path(path).name} isn't on this PC any more.")
         with Image.open(path) as img:
             img.load()
-            return img.copy()
+            return _within_limit(img.copy())
 
     maps = {name: load(name) for name in ("base_color", "roughness", "metallic", "normal", "occlusion")}
     if not any(maps.values()):
