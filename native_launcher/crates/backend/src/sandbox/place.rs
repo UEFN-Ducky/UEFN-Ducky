@@ -665,6 +665,13 @@ fn copy_held(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> 
     }
 }
 
+/// Is the machine's own distro on? A list only: it boots nothing. WSL ends with an error when
+/// none runs.
+fn runs(pc: &dyn Pc, disk: &Disk) -> bool {
+    let said = pc.run(&disk.wsl(&["--list", "--running", "--quiet"], 60), &quiet());
+    said.is_ok_and(|said| super::wsl::distro_names(&said).iter().any(|name| name.eq_ignore_ascii_case(&disk.distro())))
+}
+
 fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), cancel: &AtomicBool) -> Result<(), String> {
     let (source, dir) = (disk.source(), disk.copy_dir(to));
     let started = || "The sandbox VM was started while its disk was copied. Try again.".to_string();
@@ -688,6 +695,12 @@ fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), 
     let (distro, copy_name, file) = (disk.distro(), disk.copy_name(), dir.join("ext4.vhdx"));
     for wait_s in [20, 0] {
         paths::make_private(&dir)?;
+        // Another Ducky's look at the machine can boot it after its stop. Nobody needs it now: the
+        // caller holds its start lock.
+        if runs(pc, disk) {
+            eprintln!("sandbox_vm: the VM ran before its disk was copied and was stopped once more");
+            pc.run(&disk.wsl(&["--terminate", &distro], 120), &quiet())?;
+        }
         let exported = when_free(pc, &disk.wsl(&["--export", &distro, &text(&file), "--vhd"], COPY_S), wait_s, cancel);
         // WSL holds the disk during the export: a change after this line is a start.
         let before = stamp(&source);
@@ -1516,12 +1529,14 @@ mod tests {
         held: Mutex<(&'static str, u32)>,
         /// So many starts of a distro write something late into this disk.
         late: Mutex<(u32, PathBuf)>,
+        /// The machine's distro runs.
+        on: AtomicBool,
     }
 
     impl Fake {
         fn new(disk: &Disk) -> Fake {
             let names = vec![("Ubuntu".to_string(), PathBuf::new()), (disk.distro(), disk.source())];
-            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default() }
+            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default(), on: AtomicBool::default() }
         }
         fn names(&self) -> Vec<String> {
             self.names.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
@@ -1572,6 +1587,11 @@ mod tests {
                     let at = names.iter().position(|(known, _)| known == name).unwrap();
                     let _ = std::fs::remove_file(names.remove(at).1);
                 }
+                ["--list", "--running", ..] => {
+                    let on = self.on.load(Ordering::SeqCst);
+                    return Ok(names.iter().filter(|(name, _)| on || !name.starts_with("podman-")).map(|(name, _)| format!("{name}\r\n")).collect());
+                }
+                ["--terminate", name] if name.starts_with("podman-") && !name.ends_with("-copy") => self.on.store(false, Ordering::SeqCst),
                 ["--list", ..] => return Ok(names.iter().map(|(name, _)| format!("{name}\r\n")).collect()),
                 ["query", ..] => return Ok(names.iter().enumerate().map(|(at, (name, _))| format!("\r\nHKEY_CURRENT_USER\\Lxss\\{{{at}}}\r\n    DistributionName    REG_SZ    {name}\r\n")).collect()),
                 ["add", key, .., "/d", to, "/f"] => {
@@ -1715,6 +1735,22 @@ mod tests {
         }
     }
 
+    /// A snapshot failed on it: the VM ran again while its disk was copied, and no Ducky had
+    /// started it for work.
+    #[test]
+    fn a_vm_that_is_back_after_its_stop_is_ended_before_its_disk_is_copied() {
+        for on in [true, false] {
+            let w = world("back");
+            let pc = Fake { on: AtomicBool::new(on), ..Fake::new(&w.disk) };
+            copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet()).unwrap();
+            let calls = pc.calls();
+            let ended = calls.lines().position(|line| line.ends_with(&format!("--terminate {}", w.disk.distro())));
+            assert_eq!(ended.is_some(), on, "{calls}");
+            assert!(ended < calls.lines().position(|line| line.contains("--export")), "{calls}");
+            assert!(!calls.contains("--terminate Ubuntu"), "{calls}");
+        }
+    }
+
     /// A snapshot right after the VM's stop failed on it (Windows Server 2025, WSL 3.0.5).
     #[test]
     fn a_disk_windows_still_holds_is_asked_for_again() {
@@ -1834,7 +1870,7 @@ mod tests {
         }
         assert_eq!(paths::norm(&copy.join("out")), paths::norm(&outside));
         assert_eq!(paths::norm(&copy.join("own")), paths::norm(&copy.join("store")), "its own old sandbox became the copy");
-        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
+        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default(), on: AtomicBool::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
         assert!(outside.join("kept.txt").is_file() && copy.join("own").join("kept.txt").is_file());
     }
 
