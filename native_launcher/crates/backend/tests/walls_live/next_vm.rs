@@ -217,14 +217,16 @@ impl Known {
 }
 
 /// A resize and a shrink name the other WSL distros that hold the disk and ask the person to
-/// close them. GitHub's own agent starts one: closed here as the person would, and only there.
-fn close_other_distros() {
+/// close them. GitHub's own agent starts one, and the row's first step leaves its VM on: closed
+/// here as the person would, and only there. This case's own VM is Ducky's to stop.
+fn close_other_distros(fx: &Fixture) {
     if !cfg!(windows) || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
         return;
     }
     let wsl = |args: &[&str]| support::run_with_timeout(Command::new("wsl.exe").args(args).env("WSL_UTF8", "1"), CALL).expect("start wsl");
-    for name in wsl(&["--list", "--running", "--quiet"]).stdout.lines().map(str::trim).filter(|name| !name.is_empty() && !name.starts_with("podman-")) {
-        eprintln!("walls-live: closing the runner's own distro {name}: {}", wsl(&["--terminate", name]).text());
+    let own = format!("podman-{}", backend::sandbox::vm::engine::machine_for(backend::sandbox::vm::engine::Os::current(), &engine_paths(fx)));
+    for name in wsl(&["--list", "--running", "--quiet"]).stdout.lines().map(str::trim).filter(|name| !name.is_empty() && *name != own) {
+        eprintln!("walls-live: closing the runner's other distro {name}: {}", wsl(&["--terminate", name]).text());
     }
 }
 
@@ -308,7 +310,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         assert!(Snapshot::of(&place).bytes > 100 << 20, "the VM's disk is not in the chosen folder: {:?}", Snapshot::of(&place));
 
         const GB: u64 = 40;
-        close_other_distros();
+        close_other_distros(&world.fx);
         change(&sb, "sandbox_vm_disk", json!({"action": "resize", "gb": GB}), "read", "the resize");
         // The VM's own word for its size; a file system keeps a part for itself.
         let size = disk(&sb)["size_mb"].as_u64().expect("the disk's size");
@@ -321,7 +323,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         let filled = podman(&world.fx, &["exec", inside.as_str(), "sh", "-c", "head -c 2147483648 /dev/urandom > /data/big && sync && rm /data/big && sync"]);
         assert!(filled.ok(), "the disk could not be filled: {}", filled.text());
         let before = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
-        close_other_distros();
+        close_other_distros(&world.fx);
         change(&sb, "sandbox_vm_disk", json!({"action": "shrink"}), "read", "the shrink");
         let after = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
         eprintln!("walls-live: the disk's file went from {before} MB to {after} MB");

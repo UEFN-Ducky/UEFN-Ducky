@@ -1553,7 +1553,14 @@ mod tests {
     impl Tools for Steered {
         fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
             Box::pin(async move {
-                let rows = conv(&self.api, &self.conv).await["messages"].clone();
+                let mut rows = conv(&self.api, &self.conv).await["messages"].clone();
+                // The reply so far is saved beside the turn, so a later call may begin first.
+                let later = !self.saved.lock().unwrap().is_empty();
+                let until = Instant::now() + std::time::Duration::from_secs(20);
+                while later && rows.as_array().and_then(|r| r.last()).is_none_or(|r| r["incomplete"] != true) && Instant::now() < until {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    rows = conv(&self.api, &self.conv).await["messages"].clone();
+                }
                 self.saved.lock().unwrap().push(rows);
                 for words in std::mem::take(&mut *self.words.lock().unwrap()) {
                     crate::panel_chats::steer::STEER.lock().unwrap().hold(&self.conv, words, words, now());

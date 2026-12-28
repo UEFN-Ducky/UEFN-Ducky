@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -442,6 +443,11 @@ def test_the_pdf_reader_limits_itself_and_does_nothing_else(rust, tmp_path) -> N
     out = subprocess.run([exe, "read-pdf"], input=small_pdf("Hello", ""), capture_output=True, env=env, timeout=30)
     assert out.returncode == 0 and json.loads(out.stdout) == {"title": "", "pages": 2, "read": 2, "lines": [[1, "Hello"]]}
     assert list(home.iterdir()) == [], "no database, no folder"
+    # Started by a program that holds more than the reader may: only the reader's own memory counts.
+    big = ("import subprocess, sys; held = b'x' * 450_000_000; "
+           "sys.exit(subprocess.run([sys.argv[1], 'read-pdf'], stdin=sys.stdin.buffer).returncode)")
+    out = subprocess.run([sys.executable, "-c", big, exe], input=small_pdf("Hello", ""), capture_output=True, env=env, timeout=60)
+    assert out.returncode == 0 and json.loads(out.stdout)["lines"] == [[1, "Hello"]], out
     # 700 MB on its stdin are more than it may hold: it says so, or its guard ends it (exit 3).
     said = tmp_path / "said.json"
     with open(said, "wb") as out_file:

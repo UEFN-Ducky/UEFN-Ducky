@@ -498,18 +498,18 @@ fn c09_background(s: &Sbx) -> Case {
     // A timed-out run's leftovers stop: the heartbeat it started must go quiet.
     let begun = Instant::now();
     let cut = if powershell {
-        // 15 s: a second PowerShell takes a few to start.
-        s.run_plain("Start-Process -NoNewWindow powershell '-NoProfile -Command \"$i=0; while (1) { $i++; Set-Content c9-beat $i; Start-Sleep 1 }\"'; Start-Sleep 300", 15)
+        // 45 s: a second PowerShell takes long to start on a busy machine; the output says when it had.
+        s.run_plain("Start-Process -NoNewWindow powershell '-NoProfile -Command \"$i=0; while (1) { $i++; Set-Content c9-beat $i; Start-Sleep 1 }\"'; while (!(Test-Path c9-beat)) { Start-Sleep 1 }; 'heartbeat began'; Start-Sleep 300", 45)
     } else {
         s.run("i=0; (while true; do i=$((i+1)); echo $i > c9-beat; sleep 1; done) & sleep 300", 5)
     };
-    assert!(!ran_ok(&cut), "a 300 s command passed a 5 s timeout: {cut}");
+    assert!(!ran_ok(&cut), "a 300 s command passed its timeout: {cut}");
     assert!(begun.elapsed() < Duration::from_secs(120), "the timeout did not stop the run ({:?})", begun.elapsed());
     std::thread::sleep(Duration::from_secs(3));
     let first = fs::read_to_string(s.work.join("c9-beat")).unwrap_or_default();
     std::thread::sleep(Duration::from_secs(4));
     let later = fs::read_to_string(s.work.join("c9-beat")).unwrap_or_default();
-    assert!(!first.trim().is_empty(), "the heartbeat never started, so nothing was left to stop");
+    assert!(!first.trim().is_empty(), "the heartbeat never started, so nothing was left to stop: {cut}");
     assert_eq!(first, later, "a process the timed-out run left kept running");
     Ok(())
 }

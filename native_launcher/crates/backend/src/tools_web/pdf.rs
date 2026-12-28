@@ -177,6 +177,12 @@ mod limits {
 
     /// The most memory this process ever held, in bytes.
     pub fn used() -> usize {
+        // Linux hands `ru_maxrss` on from the program that started this one: a backend that ever
+        // held more than the guard allows would have every PDF refused. `VmHWM` is this one's own.
+        #[cfg(target_os = "linux")]
+        if let Some(kb) = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| own_peak_kb(&status)) {
+            return kb * 1024;
+        }
         // SAFETY: getrusage fills the zeroed struct; a failed call leaves zeros.
         let most = unsafe {
             let mut usage: libc::rusage = std::mem::zeroed();
@@ -184,6 +190,22 @@ mod limits {
             usage.ru_maxrss as usize
         };
         if cfg!(target_os = "macos") { most } else { most * 1024 }
+    }
+
+    /// `VmHWM` of a `/proc/<pid>/status`, in KB.
+    #[cfg(target_os = "linux")]
+    fn own_peak_kb(status: &str) -> Option<usize> {
+        status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?.split_whitespace().next()?.parse().ok()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        #[test]
+        fn the_peak_is_read_from_the_status_file() {
+            assert_eq!(super::own_peak_kb("Name:\tx\nVmPeak:\t  900 kB\nVmHWM:\t    5124 kB\nVmRSS:\t 12 kB\n"), Some(5124));
+            assert_eq!(super::own_peak_kb("Name:\tx\n"), None);
+            assert!(super::own_peak_kb(&std::fs::read_to_string("/proc/self/status").unwrap()).unwrap() > 0);
+        }
     }
 }
 
