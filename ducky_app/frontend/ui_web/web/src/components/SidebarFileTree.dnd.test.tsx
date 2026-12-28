@@ -3,6 +3,7 @@ import { act, cleanup, createEvent, fireEvent, render, waitFor } from "@testing-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UndoHistoryProvider, useUndoHistoryOptional } from "../navigation/UndoHistoryContext";
 import { useUndoShortcuts } from "../navigation/useUndoShortcuts";
+import { subscribeAppHooks } from "../sfx/appHooks";
 import type { ProjectFileEntry } from "../types/panel";
 import { setProjectContentRoot } from "../verse-editor/utils/isVerseFile";
 import { outermostPaths, SidebarFileTree, trashEach, withPendingMoves } from "./SidebarFileTree";
@@ -126,6 +127,18 @@ describe("Content tree on the shared drag engine", () => {
     await Promise.resolve();
     expect(api.move_project_entry).not.toHaveBeenCalled();
   });
+});
+
+it("pressing one file fires file.selected, adding another fires items.selected", async () => {
+  const heard: string[] = [];
+  const stop = subscribeAppHooks((hook) => heard.push(hook.id));
+  render(<Tree />);
+  await waitFor(() => expect(row("file:Content/a.verse")).toBeTruthy());
+  fireEvent.click(row("file:Content/a.verse")!);
+  expect(heard).toEqual(["file.selected"]);
+  fireEvent.click(row("dir:Content/Art")!, { ctrlKey: true });
+  expect(heard).toEqual(["file.selected", "items.selected"]);
+  stop();
 });
 
 describe("moves still being saved", () => {

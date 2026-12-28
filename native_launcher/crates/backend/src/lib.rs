@@ -67,6 +67,7 @@ fn main() -> std::process::ExitCode {
     let _browser = (browser_sites::never, browser_store::get, vault::browser_running, vault::hello, vault_guard::own, vault_guard::start_helper);
     let _locks = (vault_box::state, vault_box::repair, vault_box::lock, vault_box::unlock, vault_box::leave_open, vault_box::set_aside);
     let _new_key = |key: &dyn vault::Sealer| key.create(0);
+    let _reader = (tools_web::browser::refuse, tools_web::browser::wall);
     cli::run(Vec::new())
 }
 

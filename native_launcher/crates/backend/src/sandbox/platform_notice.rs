@@ -130,6 +130,30 @@ pub fn settings_line() -> Option<String> {
     line(std::env::consts::OS, arm_pc())
 }
 
+/// For the features' own tests, which run on a Mac and on Windows on ARM too. There a feature must
+/// answer with its refusal; where it works, all of this is None, false or as strict as before.
+#[cfg(test)]
+pub mod on_this_pc {
+    use super::*;
+
+    /// The refusal's sentence.
+    pub fn sentence(feature: &str) -> Option<String> {
+        later_here(feature).map(|later| later["error"].as_str().unwrap().to_string())
+    }
+
+    /// Whether `feature` comes later here; `out` is then checked to be its refusal.
+    pub fn refused(feature: &str, out: &Value) -> bool {
+        let Some(later) = later_here(feature) else { return false };
+        assert_eq!(*out, later, "{feature}");
+        true
+    }
+
+    /// Whether a connected call answered for itself: with its own answer, or "comes later" here.
+    pub fn answered(out: &Value) -> bool {
+        out["ok"].is_boolean() && (out["unavailable"] != true || (settings_line().is_some() && out["later"] == true))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

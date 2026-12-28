@@ -25,6 +25,7 @@ ducky_app/frontend/ui_web/web/src/theme/styles/critical.css text eol=lf
 *.gif binary
 *.woff binary
 *.woff2 binary
+*.wav binary
 
 # Content-addressed fixtures: the file name IS the hash of the file's bytes, so
 # checking them out with CRLF makes every hash wrong. The legacy-store importer

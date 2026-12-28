@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mediaToken, resetLocalSecretForTests } from "../remote/remoteSocket";
+import { APP_HOOKS } from "./appHooks";
+import { BUILTIN_SOUNDS } from "./builtinSounds";
 import {
   DEFAULT_SOUNDS,
   normalizeSounds,
   parseSoundRef,
+  playHookSound,
   resolveSoundRef,
   soundUrlForRef,
 } from "./soundFx";
@@ -51,7 +54,46 @@ describe("soundFx mapping", () => {
     ).toBe("/plugin-ui/demo/assets/ping.wav");
     expect(soundUrlForRef("plugin:demo:missing", {})).toBeNull();
     expect(soundUrlForRef("file:hello.mp3")).toBe("/user-sounds/hello.mp3");
-    expect(soundUrlForRef("builtin:click")).toBeNull();
+  });
+});
+
+describe("recorded built-in sounds", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("plays the recording for a finished agent and a sent message, also with older saved settings", async () => {
+    const played: string[] = [];
+    vi.stubGlobal("Audio", class {
+      volume = 1;
+      currentTime = 0;
+      constructor(public src: string) {}
+      async play() { played.push(this.src); }
+    });
+    const saved = normalizeSounds({ enabled: true, mapping: { "agent.done": "builtin:ding" } });
+    playHookSound(saved, "agent.done");
+    playHookSound(saved, "message.sent");
+    await vi.waitFor(() => expect(played).toHaveLength(2));
+    expect(played).toEqual([soundUrlForRef("builtin:ding"), soundUrlForRef("builtin:swoosh")]);
+  });
+
+  it("are all different and inside the bundle, where the phone panel has them too", () => {
+    const urls = BUILTIN_SOUNDS.map((s) => soundUrlForRef(`builtin:${s.id}`));
+    for (const url of urls) expect(url).toMatch(/^data:audio\/[a-z-]*wav[a-z]*;base64,UklGR/);
+    expect(new Set(urls).size).toBe(BUILTIN_SOUNDS.length);
+  });
+
+  it("every default is a built-in sound on a hook Settings lists", () => {
+    for (const [hook, ref] of Object.entries(DEFAULT_SOUNDS.mapping)) {
+      expect(APP_HOOKS.map((h) => h.id)).toContain(hook);
+      expect(parseSoundRef(ref).kind).toBe("builtin");
+    }
+    expect(DEFAULT_SOUNDS.mapping["items.selected"]).not.toBe(DEFAULT_SOUNDS.mapping["file.selected"]);
+  });
+
+  it("plays nothing while sound effects are off", () => {
+    const made = vi.fn();
+    vi.stubGlobal("Audio", made);
+    playHookSound(normalizeSounds(null), "message.sent");
+    expect(made).not.toHaveBeenCalled();
   });
 });
 

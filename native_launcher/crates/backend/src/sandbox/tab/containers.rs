@@ -563,7 +563,7 @@ mod tests {
         for name in ["sandbox_transfer", "sandbox_terminals", "sandbox_file_open", "sandbox_gpu", "sandbox_devices"] {
             assert!(SERVED.contains(&name), "{name}");
             let out = call(api(), name, nothing.clone(), Caller::Local).await;
-            assert!(out["ok"].is_boolean() && out["unavailable"] != true, "{name}: {out}");
+            assert!(crate::sandbox::platform_notice::on_this_pc::answered(&out), "{name}: {out}");
         }
         for name in ["sandbox_debug_shell", "sandbox_service_publish", "sandbox_gpu", "sandbox_devices", "sandbox_transfer"] {
             assert_eq!(call(api(), name, nothing.clone(), Caller::Remote).await["code"], "forbidden", "{name}");

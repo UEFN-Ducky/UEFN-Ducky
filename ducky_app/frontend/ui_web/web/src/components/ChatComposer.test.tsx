@@ -23,6 +23,7 @@ import { _resetChatReferenceStoreForTests } from "./chatReferenceStore";
 import { _resetAskUserForTests, runAskUser } from "../ask-user/runAskUser";
 import { ConfirmModalProvider } from "../contexts/ConfirmModalContext";
 import { useComposerAttachments } from "../hooks/useComposerAttachments";
+import { subscribeAppHooks } from "../sfx/appHooks";
 
 const chat: ChatTab = { id: "composer-chat", name: "Builder" };
 const noop = () => {};
@@ -198,6 +199,19 @@ it("a refused send's text goes back in the box, above anything typed since", () 
   expect(refusedDraft("look at this", "look at this")).toBe("look at this");
   expect(refusedDraft("and this too", "look at this")).toBe("look at this\n\nand this too");
   expect(refusedDraft("and this too", ""), "a send of only pictures keeps what was typed").toBe("and this too");
+});
+
+it("each message sent fires message.sent once, a send that goes nowhere fires none", () => {
+  const heard: string[] = [];
+  const stop = subscribeAppHooks((hook) => heard.push(hook.id));
+  composerSend({ ...sendCtx("straight out", { agentRunning: false }), chatId: "sent-now" });
+  expect(heard).toEqual(["message.sent"]);
+  composerSend({ ...sendCtx("while it works"), chatId: "sent-queued" });
+  expect(heard).toEqual(["message.sent", "message.sent"]);
+  composerSend({ ...sendCtx("", { agentRunning: false }), chatId: "sent-empty" });
+  composerSend({ ...sendCtx("no model", { agentRunning: false, pickModelFirst: true }), chatId: "sent-held" });
+  expect(heard).toHaveLength(2);
+  stop();
 });
 
 it("Send with no open question steers the running turn as before", () => {

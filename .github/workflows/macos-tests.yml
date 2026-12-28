@@ -645,10 +645,15 @@ jobs:
             printf '{"target":"%s","name":"%s","outcome":"%s","tests_matched":%s,"passed":%s,"failed":%s,"skipped":%s,"cause":"%s"}\n' \
               "$1" "$2" "$outcome" "$matched" "$passed" "$failed" "$skipped" "$cause" >> "$RESULTS/sets.jsonl"
           }
-          for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f" --nocapture; done
+          # The newer sets (next_* and round_two) test features that come later on a Mac. A filter picks
+          # by part of a name (`vm` is in next_vm::, `project_` in a next_data case), so no row runs
+          # them; only `cases`, which names its tests itself, still can.
+          newer="--skip next_ --skip round_two::"
+          [ "$CASES_MODE" != true ] || newer=
+          for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f" $newer --nocapture; done
           # The data cases each bring a stack up in the one-CPU VM: side by side its calls time out
           # (run 50686611381: 15 of 18 on "HTTP 504: timed out after 30000 ms"), so they run one at a time.
-          for f in $DESKTOP; do one=; case "$f" in data*) one=--test-threads=1;; esac; run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" $one --nocapture; done
+          for f in $DESKTOP; do one=; case "$f" in data*) one=--test-threads=1;; esac; run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" $newer $one --nocapture; done
           # crate=filter; an empty filter runs the crate's whole lib suite.
           for p in $LIB; do
             c="${p%%=*}"; f="${p#*=}"

@@ -1577,6 +1577,10 @@ mod tests {
             ..Default::default()
         };
         let call = Call { target: Some("dev"), ..Call::default() };
+        if let Some(later) = crate::sandbox::platform_notice::on_this_pc::sentence("build_cache") {
+            assert_eq!(option_args(&options, "chat", &call), Err(later));
+            return;
+        }
         let args = option_args(&options, "chat", &call).unwrap();
         let expected = [
             "--target", "dev", "--ssh", "default=@DUCKY_BUILD_FILES@/ssh-key", "--secret", "id=npm,src=@DUCKY_BUILD_FILES@/secret-npm",
@@ -1717,7 +1721,8 @@ mod tests {
         let options = Options { cache_repo: Some("ghcr.io/me/shop-cache".into()), cache_write: true, ..Default::default() };
         let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
         let run = build(&podman, &owner(), &Spec { options, ..spec("web", 1) });
-        assert_eq!((run.error.as_deref(), podman.builds()), (Some(cache::AGENT_READS), 0));
+        let later = crate::sandbox::platform_notice::on_this_pc::sentence("build_cache");
+        assert_eq!((run.error.as_deref(), podman.builds()), (Some(later.as_deref().unwrap_or(cache::AGENT_READS)), 0));
     }
 
     #[test]

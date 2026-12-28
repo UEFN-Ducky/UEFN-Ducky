@@ -1052,6 +1052,30 @@ def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchan
     assert 'soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;;' in tests
 
 
+def test_the_disk_row_says_what_its_pc_has_left_and_every_case_ends_by_itself():
+    """Dec 28 2026: GitHub lost the PC of next-vm-x64 in the middle of its tests, without a log."""
+    import json
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    by = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
+    # GitHub's agent starts the default distro every half minute: never a VM of Ducky's here.
+    assert "matrix.case == 'next-vm-x64'" in by["Default distro"]["if"]
+    tests = by["Tests"]["run"]
+    watch = tests.split('if [ "$CASE" = next-vm-x64 ]; then', 1)[1].split("\nfi\n", 1)[0]
+    assert "/proc/meminfo" in watch and "df -m /c /d" in watch and "sleep 30" in watch and "trap 'kill '$!'" in watch
+    assert tests.index("/proc/meminfo") < tests.index("cargo test")
+    row = next(c for c in json.loads(doc["env"]["WALLS_MATRIX"]) if c["case"] == "next-vm-x64")
+    assert row["filter"] == "next_vm:: --test-threads=1"  # no case is left out
+    case = (ROOT / "native_launcher/crates/backend/tests/walls_live/next_vm.rs").read_text(encoding="utf-8")
+    limit = int(re.search(r"const CASE: .*cfg!\(windows\) \{ (\d+) \}", case)[1])
+    assert limit <= 25 and case.count("    on_its_own_vm(\"") * limit + 60 <= row["timeout"]  # an hour to build and set up
+    # All of WSL is ended on GitHub's throwaway PC only.
+    body = case.split("fn end_wsl(", 1)[1].split("\n}\n", 1)[0]
+    assert body.index('Ok("github-hosted")') < body.index("return;") < body.index("--shutdown") and case.count('"--shutdown"') == 1
+
+
 def test_the_windows_workflow_accepts_its_own_rows(tmp_path):
     """The preflight's own check, run here on the workflow as it is: a set lost between two rows, a
     row it doesn't know or a changed plan fails here, not after a release has started."""
@@ -1220,6 +1244,11 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
     linux = json.loads(_planned("linux-tests.yml", "walls-plan", "plan", {"SELECT": "all", "COMMIT": head}, tmp_path)["matrix"])["include"]
     mac = json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
         "WALLS": "all", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git("rev-parse", "--absolute-git-dir")}, tmp_path)["matrix"])["include"]
+    # Every Mac row runs its words one by one, each with the same --skip words.
+    run = next(s for s in yaml.safe_load((ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8"))["jobs"]["walls"]["steps"] if s.get("name") == "Test sets")["run"]
+    skip = " ".join(re.findall(r'^newer="(.*)"$', run, re.M))
+    for c in mac:
+        c["sets"], c["desktop"] = f'{c["sets"]} {skip}', f'{c["desktop"]} {skip}'
     # The runner that has every set of its system; the others repeat a part of them.
     systems = {
         "windows": [(c["case"], c["target"], c["filter"], c["timeout"]) for c in windows if c["arch"] == "x64"],
@@ -1240,14 +1269,16 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
             reasons = [start for start in left_out if name.startswith(start)]
             used.update(reasons)
             ran[system] += bool(hits) and not reasons
-            if system == "macos" and reasons:
-                continue  # a word of an older Mac row may still pick a newer case, which ends itself there
             if len(hits) + len(reasons) != 1 and not (name in TWICE and len(hits) == 2):
                 wrong.append(f"{system}: {name} is in {hits or 'no row'}{', and left out' if reasons else ''}")
         assert used == set(left_out), f"{system}: left out, but no such case: {set(left_out) - used}"
         # A release waits for its slowest row: the newer ones have less time than the longest older one.
         assert all(minutes <= 180 for row, _, _, minutes in rows if "next-" in row), system
     assert not wrong, "\n".join(wrong)
+    live = [line for line in run.splitlines() if "-- --ignored" in line]
+    assert len(live) == 2 and all('--ignored "$f" $newer ' in line for line in live)
+    # A Mac run that names its tests itself (`cases`) may still ask for a newer one.
+    assert '[ "$CASES_MODE" != true ] || newer=\n' in run and run.count("newer=") == 2
     assert ran["windows"] >= 200 and ran["linux"] >= 200 and ran["macos"] >= 100, ran
     assert not [c["case"] for c in linux if "next-" in c["case"] and c["runner"] != "ubuntu-24.04"]
     assert [c["case"] for c in linux if c["own_vm"]] == ["vm-next-vm-24.04"]

@@ -30,7 +30,10 @@ const CORE_VARIABLES: [&str; 31] = [
     "border-light", "border-focus", "select", "green", "red", "amber", "blue", "purple", "yellow", "accent", "accent-hover",
     "dropdown-bg", "radius", "radius-sm", "font-ui", "font-mono", "font-ui-size", "font-mono-size", "blur-md",
 ];
-const APP_SOUND_HOOKS: [&str; 6] = ["tab.changed", "settings.opened", "agent.selected", "agent.done", "agent.error", "verse.errors"];
+const APP_SOUND_HOOKS: [&str; 9] = [
+    "tab.changed", "settings.opened", "agent.selected", "file.selected", "items.selected", "message.sent",
+    "agent.done", "agent.error", "verse.errors",
+];
 const PLUGIN_PROFILE_PREFIX: &str = "__plugin__:";
 const ACTIVATE_WAIT: Duration = Duration::from_secs(6);
 const BLOCKED: &str = "Appearance changes are off: the person turned off 'Change Ducky Settings' (Settings → Account).";

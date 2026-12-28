@@ -14,8 +14,10 @@
 //! serves the hash; a lost file is made again from new random bytes, so its hash is another.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -23,15 +25,67 @@ use serde_json::{json, Value};
 use crate::next_containers::{app_data, container, engine_paths, field, podman, start, BUSYBOX, CALL, PCS, READY, UP};
 use crate::services::{free_port, get, unique, wait_until, Answer, Fixture, Reply, Sandbox};
 use crate::support::{self, Host, Snapshot};
+use backend::sandbox::vm_disk::HELD_STEP;
 
 /// Set in the child that holds the throwaway VM.
 const CHILD: &str = "WALLS_LIVE_NEXT_VM_CHILD";
-/// A VM's set-up, its images and a few copies of its disk.
-const CASE: Duration = Duration::from_secs(90 * 60);
+/// A VM's set-up, its images and a few copies of its disk. On Windows a healthy case takes 3 to
+/// 15 minutes; the row that ran longer lost GitHub's whole PC, and its log with it.
+const CASE: Duration = Duration::from_secs(if cfg!(windows) { 25 } else { 90 } * 60);
+/// Before [`CASE`] is over the case's own waits end, so it fails with its reason and cleans up.
+const CLEAN_UP: Duration = Duration::from_secs(3 * 60);
 /// A first set-up of the VM, its image too (`guests::setup_vm_on_a_fresh_machine`'s limit).
 const SET_UP: Duration = Duration::from_secs(25 * 60);
 /// One move, resize or shrink.
 const CHANGE: Duration = Duration::from_secs(30 * 60);
+
+/// `limit`, or what is left of the case's own time.
+fn left(limit: Duration) -> Duration {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    limit.min((CASE - CLEAN_UP).saturating_sub(BEGAN.get_or_init(Instant::now).elapsed()))
+}
+
+/// Shows each line of `from` as it comes and keeps it. Written past libtest's capture, which
+/// would hold everything back until the case has ended.
+fn show_live(from: impl Read + Send + 'static) -> Arc<Mutex<String>> {
+    let kept = Arc::new(Mutex::new(String::new()));
+    let keep = kept.clone();
+    std::thread::spawn(move || {
+        let (mut from, mut line) = (BufReader::new(from), Vec::new());
+        while from.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+            let _ = std::io::stderr().write_all(&line);
+            keep.lock().unwrap().push_str(&String::from_utf8_lossy(&line));
+            line.clear();
+        }
+    });
+    kept
+}
+
+/// Runs the case's child, its lines shown live, for `limit` at most: what it printed, and
+/// whether it ended well. Past the limit it ends with everything it started.
+fn run_child(cmd: &mut Command, limit: Duration) -> (String, Result<(), String>) {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("start the case's child");
+    let (out, _err) = (show_live(child.stdout.take().unwrap()), show_live(child.stderr.take().unwrap()));
+    let began = Instant::now();
+    let end = loop {
+        if let Some(status) = child.try_wait().expect("the case's child") {
+            break if status.success() { Ok(()) } else { Err(format!("it ended with {status}")) };
+        }
+        if began.elapsed() >= limit {
+            if cfg!(windows) {
+                let _ = support::run_with_timeout(Command::new("taskkill.exe").args(["/PID", &child.id().to_string(), "/T", "/F"]), CALL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(format!("it was still running after {} minutes and was ended", limit.as_secs() / 60));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // The last lines are still on their way through the pipe.
+    std::thread::sleep(Duration::from_secs(1));
+    let said = out.lock().unwrap().clone();
+    (said, end)
+}
 
 /// Whether this run named the module (`next_vm`), not only a word inside its name.
 fn asked_for<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
@@ -50,6 +104,7 @@ fn on_its_own_vm(case: &str, body: fn(&mut World)) {
         if !others.is_empty() {
             return crate::can::unsupported(&format!("next_vm::{case}"), &format!("this account's Lima home holds other VMs ({}), which a move would take along: run it on an account of its own", others.join(", ")));
         }
+        left(CASE); // the case's clock starts
         let mut world = World { fx: start("next-vm").expect("the parent checked the host"), places: Vec::new() };
         return body(&mut world);
     }
@@ -59,10 +114,11 @@ fn on_its_own_vm(case: &str, body: fn(&mut World)) {
     let _one = crate::guests::alone();
     let mut cmd = Command::new(std::env::current_exe().expect("this test binary"));
     cmd.args(["--ignored", "--exact", &format!("next_vm::{case}"), "--nocapture"]).env(CHILD, "1").env_remove("WALLS_LIVE_DATA");
-    let run = support::run_with_timeout(&mut cmd, CASE).expect("start the case's child");
-    println!("{}", run.text());
-    assert_eq!(crate::count_ran(&run.stdout), Ok(1), "next_vm::{case}: the child ran nothing");
-    assert!(run.ok(), "next_vm::{case} failed in its child (above)");
+    let (said, end) = run_child(&mut cmd, CASE);
+    if let Err(why) = end {
+        panic!("next_vm::{case} failed in its child (above): {why}");
+    }
+    assert_eq!(crate::count_ran(&said), Ok(1), "next_vm::{case}: the child ran nothing");
 }
 
 /// The VMs in this account's Lima home (Lima's own folders start with `_`). None on Windows.
@@ -160,7 +216,7 @@ fn on_its_way(reply: &Reply) -> bool {
 /// create refuses there. Any other refusal fails the case with its words.
 #[track_caller]
 fn vm_up(sb: &Sandbox) {
-    wait_until("Ducky's Linux VM to come up", SET_UP, || {
+    wait_until("Ducky's Linux VM to come up", left(SET_UP), || {
         let reply = sb.panel("sandbox_vm_start", json!({}), UP);
         if reply.answer != Answer::Ok && on_its_way(&reply) {
             return None;
@@ -216,19 +272,21 @@ impl Known {
     }
 }
 
-/// A resize and a shrink name the other WSL distros that hold the disk and ask the person to
-/// close them. The row's first step leaves its VM on, and GitHub's own agent runs `ls` in WSL's
-/// default distro about every 32 s, which starts that VM again: closed here as the person would,
-/// and only there. This case's own VM is Ducky's to stop.
-fn close_other_distros(fx: &Fixture) {
+/// WSL 3 holds a stopped distro's disk for as long as any other distro runs, and on GitHub's PC
+/// one always does: its own agent runs `ls` in the default distro about every 32 s. Closing that
+/// one doesn't help, WSL's VM lives a minute longer. So all of WSL ends here, as its own words
+/// say, on that throwaway PC only, and only while Ducky's machine is stopped.
+fn end_wsl(why: &str) {
     if !cfg!(windows) || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
         return;
     }
-    let wsl = |args: &[&str]| support::run_with_timeout(Command::new("wsl.exe").args(args).env("WSL_UTF8", "1"), CALL).expect("start wsl");
-    let own = format!("podman-{}", backend::sandbox::vm::engine::machine_for(backend::sandbox::vm::engine::Os::current(), &engine_paths(fx)));
-    for name in wsl(&["--list", "--running", "--quiet"]).stdout.lines().map(str::trim).filter(|name| !name.is_empty() && *name != own) {
-        eprintln!("walls-live: closing the runner's other distro {name}: {}", wsl(&["--terminate", name]).text());
-    }
+    let ended = support::run_with_timeout(Command::new("wsl.exe").arg("--shutdown").env("WSL_UTF8", "1"), CALL).expect("start wsl");
+    eprintln!("walls-live: {why}: {}", ended.text());
+}
+
+/// Whether a change failed because WSL still held the disk.
+fn held(why: &str) -> bool {
+    ["your other Linux distros run", "currently in use", "os error 32"].iter().any(|said| why.contains(said))
 }
 
 /// How a change's job stands: `Ok(true)` done, `Ok(false)` still going, `Err` why it failed.
@@ -244,17 +302,18 @@ fn ended(answer: &Value) -> Result<bool, String> {
     }
 }
 
-/// Changes the VM's disk and follows it to its end, with the other distros closed at each look.
-/// GitHub's agent can still start one in between: then again, as Ducky's own words say.
+/// Changes the VM's disk and follows it to its end. A disk WSL holds is freed as the person
+/// would: while Ducky waits for it, or after its refusal, with Ducky's VM stopped first.
 #[track_caller]
-fn change_disk(fx: &Fixture, sb: &Sandbox, args: &Value, what: &str) {
-    const TRIES: u32 = 5;
+fn change_disk(sb: &Sandbox, args: &Value, what: &str) {
+    const TRIES: u32 = 3;
     for attempt in 1..=TRIES {
-        close_other_distros(fx);
         sb.panel("sandbox_vm_disk", args.clone(), CHANGE).done();
-        let done = wait_until(&format!("{what} to end"), CHANGE, || {
-            close_other_distros(fx);
+        let done = wait_until(&format!("{what} to end"), left(CHANGE), || {
             let answer = sb.panel("sandbox_vm_disk", json!({"action": "read"}), CALL).ok();
+            if field(&answer.value, &["job"]).is_some_and(|job| job["running"] == true && job["step"] == HELD_STEP) {
+                end_wsl(HELD_STEP);
+            }
             match ended(&answer.value) {
                 Ok(done) => done.then_some(Ok(())),
                 Err(why) => Some(Err(why)),
@@ -262,7 +321,11 @@ fn change_disk(fx: &Fixture, sb: &Sandbox, args: &Value, what: &str) {
         });
         match done {
             Ok(()) => return,
-            Err(why) if attempt < TRIES && why.contains("your other Linux distros run") => eprintln!("walls-live: {what}, try {attempt}: {why}"),
+            Err(why) if attempt < TRIES && held(&why) => {
+                eprintln!("walls-live: {what}, try {attempt}: {why}");
+                sb.panel("sandbox_vm_stop", json!({}), UP).done();
+                end_wsl("closing the other distros");
+            }
             Err(why) => panic!("{what} failed: {why}"),
         }
     }
@@ -270,7 +333,7 @@ fn change_disk(fx: &Fixture, sb: &Sandbox, args: &Value, what: &str) {
 
 #[track_caller]
 fn follow(sb: &Sandbox, method: &str, look: &str, what: &str) {
-    wait_until(&format!("{what} to end"), CHANGE, || {
+    wait_until(&format!("{what} to end"), left(CHANGE), || {
         let answer = sb.panel(method, json!({"action": look}), CALL).ok();
         ended(&answer.value).unwrap_or_else(|why| panic!("{what} failed: {why}")).then_some(())
     });
@@ -328,7 +391,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         assert!(Snapshot::of(&place).bytes > 100 << 20, "the VM's disk is not in the chosen folder: {:?}", Snapshot::of(&place));
 
         const GB: u64 = 40;
-        change_disk(&world.fx, &sb, &json!({"action": "resize", "gb": GB}), "the resize");
+        change_disk(&sb, &json!({"action": "resize", "gb": GB}), "the resize");
         // The VM's own word for its size; a file system keeps a part for itself.
         let size = disk(&sb)["size_mb"].as_u64().expect("the disk's size");
         assert!((GB * 1024 * 8 / 10..=GB * 1024).contains(&size), "the disk was set to {GB} GB and the VM sees {size} MB");
@@ -340,7 +403,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         let filled = podman(&world.fx, &["exec", inside.as_str(), "sh", "-c", "head -c 2147483648 /dev/urandom > /data/big && sync && rm /data/big && sync"]);
         assert!(filled.ok(), "the disk could not be filled: {}", filled.text());
         let before = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
-        change_disk(&world.fx, &sb, &json!({"action": "shrink"}), "the shrink");
+        change_disk(&sb, &json!({"action": "shrink"}), "the shrink");
         let after = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
         eprintln!("walls-live: the disk's file went from {before} MB to {after} MB");
         assert!(after + 1024 < before, "2 GB were deleted and the disk's file went from {before} MB to {after} MB only");
@@ -429,6 +492,30 @@ mod plain {
         assert!(asked_for(["walls_live", "--ignored", "next_vm::"]));
         assert!(!asked_for(["walls_live", "--ignored", "vm"]), "the CI's word");
         assert!(!asked_for(["target/next_vm/walls_live", "--ignored"]), "the program's own path");
+    }
+
+    #[test]
+    fn a_child_shows_its_lines_and_one_past_its_time_is_ended() {
+        let shell = |windows: &str, unix: &str| {
+            let mut cmd = Command::new(if cfg!(windows) { "cmd.exe" } else { "sh" });
+            cmd.args(if cfg!(windows) { ["/c", windows] } else { ["-c", unix] });
+            cmd
+        };
+        let (said, end) = run_child(&mut shell("echo first& exit 3", "echo first; exit 3"), Duration::from_secs(30));
+        assert!(said.contains("first") && end.unwrap_err().contains('3'), "{said}");
+        assert!(run_child(&mut shell("exit 0", "exit 0"), Duration::from_secs(30)).1.is_ok());
+        let began = Instant::now();
+        let (said, end) = run_child(&mut shell("echo before& ping -n 60 127.0.0.1 >nul", "echo before; exec sleep 60"), Duration::from_secs(2));
+        assert!(said.contains("before"), "what it said is kept: {said}");
+        assert!(end.unwrap_err().contains("was ended") && began.elapsed() < Duration::from_secs(40));
+        assert!(left(CHANGE) < CASE, "a wait ends before the case does");
+    }
+
+    #[test]
+    fn only_a_held_disk_is_tried_again() {
+        assert!(held("WSL can't change the disk while your other Linux distros run: Ubuntu."));
+        assert!(held("The operation could not be completed because the VHD is currently in use."));
+        assert!(!held("1 volumes or images were missing on the fresh disk."));
     }
 
     #[test]

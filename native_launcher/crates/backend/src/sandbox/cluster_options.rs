@@ -1372,6 +1372,9 @@ mod tests {
     async fn an_agent_can_not_ask() {
         for action in ["copy", "add", "remove", "status", "reset", "yaml_apply", ""] {
             let out = agent(json!({"action": action, "chat_id": "another"}), json!({"conv_id": "chat-without-a-cluster"})).await;
+            if platform_notice::on_this_pc::refused("cluster_options", &out) {
+                return;
+            }
             assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("forbidden")), "{action}: {out}");
         }
         let other = agent(json!({"action": "open", "target": "default/Service/web:80", "chat_id": "another"}), json!({"conv_id": "chat-without-a-cluster"})).await;

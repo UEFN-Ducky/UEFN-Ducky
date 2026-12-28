@@ -79,6 +79,7 @@ import {
   pluginContributesSettingsTab,
   usePluginContributions,
 } from "../hooks/usePluginContributions";
+import { emitAppHook } from "../sfx/appHooks";
 import { isEnglishLang } from "../views/settings/translationLanguages";
 import { FileTabHoverCard } from "./editor/FileTabHoverCard";
 import type { EditorTabHoverCardPlacement } from "../hooks/useEditorTabHoverCard";
@@ -1263,6 +1264,7 @@ export const SidebarFileTree = forwardRef<SidebarFileTreeHandle, SidebarFileTree
       (entry: ProjectFileEntry) => {
         setSelection(selectOnly(entry.path));
         syncParentFromFocus(entry);
+        emitAppHook("file.selected", { path: entry.path });
       },
       [syncParentFromFocus],
     );
@@ -1275,6 +1277,7 @@ export const SidebarFileTree = forwardRef<SidebarFileTreeHandle, SidebarFileTree
             : toggleSelection(prev, entry.path),
         );
         syncParentFromFocus(entry);
+        emitAppHook("items.selected");
       },
       [syncParentFromFocus, visibleOrder],
     );

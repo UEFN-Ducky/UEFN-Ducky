@@ -1018,12 +1018,12 @@ mod tests {
             assert!(SERVED.contains(&name), "{name}");
             let args = || fields(&[("action", json!("nope")), ("backup_id", json!("panel-none")), ("chat_id", json!("panel-none-chat")), ("project", json!("panel-none"))]);
             let out = call(api(), name, args(), Caller::Local).await;
-            assert!(out["ok"].is_boolean() && out["unavailable"] != true, "{name}: {out}");
+            assert!(crate::sandbox::platform_notice::on_this_pc::answered(&out), "{name}: {out}");
             assert_eq!(call(api(), name, args(), Caller::Remote).await["code"], "forbidden", "{name}");
         }
         // The disk's own look (an unknown action answers `unsupported` there).
         let disk = call(api(), "sandbox_vm_disk", fields(&[("action", json!("read"))]), Caller::Local).await;
-        assert!(disk["ok"].is_boolean() && disk["unavailable"] != true, "{disk}");
+        assert!(crate::sandbox::platform_notice::on_this_pc::answered(&disk), "{disk}");
     }
 
     #[test]

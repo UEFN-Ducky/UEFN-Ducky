@@ -2388,6 +2388,11 @@ mod tests {
         // The builder takes them in these shapes, and `none` stays closed.
         let mut options = build.options.clone();
         options.contexts.clear();
+        // A cache repository comes later on a Mac: refused there, and the other keys go on.
+        if let Some(later) = super::super::platform_notice::on_this_pc::sentence("build_cache") {
+            assert_eq!(super::super::vm::build::option_args(&options, "chat-1", &Default::default()).unwrap_err(), later);
+            options.cache_repo = None;
+        }
         let flags = super::super::vm::build::option_args(&options, "chat-1", &Default::default()).unwrap();
         for flag in ["--network=none", "--shm-size=268435456", "--ulimit=nofile=1024:2048", "team=web", "--add-host=api.example:93.184.216.34"] {
             assert!(flags.iter().any(|a| a == flag), "{flag} in {flags:?}");

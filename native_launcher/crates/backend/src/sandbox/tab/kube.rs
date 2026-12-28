@@ -113,7 +113,7 @@ mod tests {
     async fn helm_answers_for_itself_and_never_a_remote_caller() {
         let args = || fields(&[("action", json!("nope")), ("args", json!({})), ("chat_id", json!("panel-no-cluster-chat"))]);
         let out = call(api(), "sandbox_helm", args(), Caller::Local).await;
-        assert!(out["ok"] == false && out["unavailable"] != true, "{out}");
+        assert!(out["ok"] == false && crate::sandbox::platform_notice::on_this_pc::answered(&out), "{out}");
         assert_eq!(call(api(), "sandbox_helm", args(), Caller::Remote).await["code"], "forbidden");
     }
 

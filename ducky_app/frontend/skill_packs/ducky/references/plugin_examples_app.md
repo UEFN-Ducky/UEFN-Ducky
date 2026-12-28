@@ -201,7 +201,8 @@ that streams and handles `tools` (`StreamEventKind.TOOL_CALLS`). Say so to the u
 `sounds` adds sound files; `hooks` adds named moments. In Settings → Appearance →
 Sounds the user puts a sound on any moment: the app's own (`tab.changed`,
 `settings.opened`, `llms.settings`, `model.picker`, `store.opened`,
-`agent.selected`, `agent.done`, `agent.error`, `verse.errors`) and the plugins'.
+`agent.selected`, `file.selected`, `items.selected`, `message.sent`, `agent.done`,
+`agent.error`, `verse.errors`) and the plugins'.
 A plugin fires its own hooks with `api.emit_hook(hook_id, payload)`; the main window
 plays the mapped sound once (nothing plays until the user maps one). Prefix hook ids
 with the plugin id.

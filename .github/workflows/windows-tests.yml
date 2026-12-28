@@ -813,8 +813,10 @@ jobs:
       # (soak-x64: `idle restart at 902.6280595s`). The soak rows get a small distro first, which
       # stays the default: the agent's calls go there. Without it the row fails, never "unsupported".
       # The mirrored row asks it for WSL's real networking mode, before anything is built.
+      # next-vm changes the disks of VMs of its own: the agent's calls must not start the row's VM
+      # beside them.
       - name: Default distro
-        if: ${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-mirrored-x64') && steps.wsl_setup.outputs.limitation == '' }}
+        if: ${{ (startsWith(matrix.case, 'soak-') || matrix.case == 'next-mirrored-x64' || matrix.case == 'next-vm-x64') && steps.wsl_setup.outputs.limitation == '' }}
         shell: pwsh
         env:
           ROOTFS: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
@@ -990,6 +992,15 @@ jobs:
           # watches a 30-minute window, not its 120-minute default; the restart soak reads no minutes
           # and keeps its cycles, so its row keeps the 180 minutes that soak needs.
           case "$CASE" in soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;; esac
+          # GitHub once lost this row's whole PC ("lost communication with the server") and with it
+          # the log: what is free on it, every 30 seconds, for whoever watches the run.
+          if [ "$CASE" = next-vm-x64 ]; then
+            while :; do
+              echo "pc $(date -u +%H:%M:%S): $(awk '/^(MemFree|SwapFree)/ {printf "%s %d MB, ", $1, $2/1024}' /proc/meminfo) $(df -m /c /d 2>/dev/null | awk 'NR>1 {printf "%s %d MB free, ", $NF, $(NF-2)}')"
+              sleep 30 > /dev/null 2>&1
+            done &
+            trap 'kill '$!' 2> /dev/null' EXIT
+          fi
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           # --show-output: a passed case's own lines too (why it was skipped here, what it measured).

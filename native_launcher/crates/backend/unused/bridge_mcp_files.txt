@@ -101,4 +101,3 @@ mcp/login_path.rs::which | host: CLI detection on Linux and macOS (backend/mcp_p
 mcp/mod.rs::routes | test: the parity test routes
 mcp/registry.rs::intent_pattern | old: Python's plugin_intent_pattern had no caller either; nothing matches a plugin's intents in either app
 mcp/server.rs::close_run | later: for ending a run's /mcp/<run> when its turn ends; the Python runner opens runs through POST /mcp/run and never closes them, and RUN_KEEP / RUNS_MAX bound the table meanwhile
-mcp/server.rs::serving | host: the coding-agent config is built by the Python runner (backend/agent/coding_agents/runner.py), which asks POST /mcp/run; agent/cli/mcp.rs::config, the only caller, is uncalled too
