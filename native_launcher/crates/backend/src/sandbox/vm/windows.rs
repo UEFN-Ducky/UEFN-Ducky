@@ -3,8 +3,7 @@
 //! install, created with its limits, mounting only the sandboxes folder when that verifies
 //! (S1.3 step 6) and with the PC's own addresses rejected inside it (S1.3 step 5).
 //! The WSL distro shows as `podman-<name>` in `wsl -l`. The machine is driven only through
-//! `podman machine ssh`: running commands in the distro directly dropped Podman's socket. One
-//! exception, as root like Podman's own calls: [`keep_on`].
+//! `podman machine ssh`: running commands in the distro directly dropped Podman's socket.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -568,7 +567,10 @@ impl Podman {
     }
 
     async fn start(&self) -> Result<(), String> {
-        started(self.run(&start_args(&self.name), INIT_SECONDS).await, || keep_on(&self.name)).await
+        match self.run(&start_args(&self.name), INIT_SECONDS).await {
+            Err(error) if !error.contains("already running") => Err(error),
+            _ => Ok(()),
+        }
     }
 
     async fn restart(&self) -> Result<(), String> {
@@ -581,70 +583,6 @@ impl Podman {
     async fn start_again(&self) -> Result<(), String> {
         let _ = self.run(&self.machine("stop"), 180).await;
         self.start().await
-    }
-}
-
-/// What `podman machine start` runs in the distro, and the file that marks a machine made by
-/// Podman 6.1 or older (6.2.1: `StartVM` in `wsl/stubber.go`, `bootstrap` and `legacyEnterns` in
-/// `wsl/declares.go`).
-const BOOTSTRAP: &str = "/root/bootstrap";
-const LEGACY: &str = "/usr/local/bin/enterns";
-
-/// Root script: a distro that runs stays on. Windows ends one about 15 s after the last `wsl.exe`
-/// in it is gone, whatever systemd and ssh still run there, unless a process such a call left
-/// behind lives (measured with WSL 3.0.5: off after 16 s, with a `sleep 90` after 106 s). Podman's
-/// start leaves a root `sleep infinity` for that. A distro another program booted has none, and
-/// Podman calls it "already running" and does nothing. So its bootstrap is run here, once: no
-/// restart, nothing in the machine ends, and a stop ends it as always. An older machine only
-/// counts as running with the systemd its bootstrap left behind, which keeps it on.
-///
-/// Other `sleep infinity`s hold nothing: a box's and [`lan_holder`]'s are the user's, one in a
-/// pod of the cluster machine is root's with process ids of its own, and one that came over ssh
-/// is in one of systemd's slices.
-fn keep_on_script(bootstrap: &str, legacy: &str, proc: &str) -> String {
-    format!(
-        "[ -e {legacy} ] && exit 0\n\
-         for p in $(ps -e -o pid= -o uid= -o args= | awk '$2 == 0 && $3 == \"sleep\" && $4 == \"infinity\" {{print $1}}'); do\n\
-         [ \"$(readlink {proc}/$p/ns/pid)\" = \"$(readlink {proc}/1/ns/pid)\" ] && ! grep -q '[.]slice' {proc}/$p/cgroup && exit 0\n\
-         done\n\
-         {bootstrap} </dev/null && echo ducky-kept-on\n"
-    )
-}
-
-/// [`keep_on_script`] in the distro of `machine`. Not over ssh: what sshd starts doesn't count for
-/// Windows. The script goes in on stdin, as Podman's own do: wsl.exe rewrites arguments.
-pub async fn keep_on(machine: &str) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-    let mut command = tokio::process::Command::new(wsl::wsl_exe());
-    super::engine::no_window(command.as_std_mut());
-    command.args(["--distribution", &format!("podman-{machine}"), "--user", "root", "sh"]).env("WSL_UTF8", "1");
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let run = async {
-        let mut child = command.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(keep_on_script(BOOTSTRAP, LEGACY, "/proc").as_bytes()).await?;
-        }
-        child.wait_with_output().await
-    };
-    let failed = |why: String| format!("the Linux VM ran already and could not be kept on: {why}");
-    // The bootstrap waits up to 60 s for systemd.
-    let out = tokio::time::timeout(Duration::from_secs(120), run).await.map_err(|_| failed("no answer within 120 s".into()))?.map_err(|error| failed(error.to_string()))?;
-    if !out.status.success() {
-        return Err(failed(super::said::or_exit_code(super::said::telling(&String::from_utf8_lossy(&out.stderr), 600), "it", out.status.code())));
-    }
-    if String::from_utf8_lossy(&out.stdout).contains("ducky-kept-on") {
-        eprintln!("sandbox_vm: pid {} {machine} was started by something else and is kept on now", std::process::id());
-    }
-    Ok(())
-}
-
-/// The end of a `machine start`: one that runs already was maybe started by another program, so
-/// it is kept on. Podman's own start did that itself.
-pub async fn started<F: std::future::Future<Output = Result<(), String>>>(said: Result<String, String>, keep_on: impl FnOnce() -> F) -> Result<(), String> {
-    match said {
-        Ok(_) => Ok(()),
-        Err(error) if error.contains("already running") => keep_on().await,
-        Err(error) => Err(error),
     }
 }
 
@@ -1957,66 +1895,6 @@ mod tests {
             assert!(!source.contains(&exec) && !source.contains(&distro));
         }
         assert!(include_str!("windows.rs").contains("self.machine(\"ssh\")"));
-        // The one call into the distro itself: root's, which leaves the user's session alone.
-        let long = ["\"--", "distribution\""].concat();
-        let source = include_str!("windows.rs");
-        assert_eq!(source.matches(&long).count(), 1);
-        assert!(source.contains(&[&long, ", &format!(\"podman-{machine}\"), \"--user\", \"root\", \"sh\"]"].concat()));
-    }
-
-    /// GitHub, Dec 28 2026: another program had booted the distro, Podman said "already running",
-    /// and Windows ended it minutes later under Ducky's work.
-    #[tokio::test]
-    async fn a_vm_something_else_started_is_kept_on_and_duckys_own_is_left_alone() {
-        let kept = std::cell::Cell::new(0);
-        let keep_on = |answer: Result<(), String>| {
-            let kept = &kept;
-            move || async move {
-                kept.set(kept.get() + 1);
-                answer
-            }
-        };
-        let running = || Err("podman machine start: Error: unable to start \"m\": already running".to_string());
-        assert_eq!(started(running(), keep_on(Ok(()))).await, Ok(()));
-        assert_eq!(kept.get(), 1, "it ran, and nothing of Podman's start held it");
-        assert_eq!(started(running(), keep_on(Err("no".into()))).await, Err("no".into()), "never used unheld");
-        kept.set(0);
-        assert_eq!(started(Ok("Machine \"m\" started successfully".into()), keep_on(Ok(()))).await, Ok(()));
-        assert_eq!(started(Err("no disk".into()), keep_on(Ok(()))).await, Err("no disk".into()));
-        assert_eq!(kept.get(), 0, "Podman's own start holds it, and one that failed has nothing to hold");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_bootstrap_runs_only_where_nothing_keeps_the_distro_on() {
-        // A stand-in /proc: process 1, and each `sleep infinity` with its process ids' namespace
-        // and its control group (the last two as WSL 3.0.5 shows them).
-        let proc = scratch();
-        for (pid, space, group) in [(1, 1, "0::/init.scope"), (50, 1, "0::/user.slice/user-0.slice/session-3.scope"), (60, 7, "0::/kubelet/pod1"), (70, 1, "0::/non-systemd"), (80, 1, "0::/")] {
-            let at = proc.join(pid.to_string());
-            std::fs::create_dir_all(at.join("ns")).unwrap();
-            std::os::unix::fs::symlink(format!("pid:[{space}]"), at.join("ns/pid")).unwrap();
-            std::fs::write(at.join("cgroup"), format!("{group}\n")).unwrap();
-        }
-        // `ps` lists these processes; the bootstrap says that it ran.
-        let says = |processes: &str, legacy: &str, bootstrap: &str| {
-            let script = format!("ps() {{ printf '%s\\n' {processes}; }}\n{}", keep_on_script(bootstrap, legacy, &proc.to_string_lossy()));
-            let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
-            (out.status.success(), String::from_utf8(out.stdout).unwrap())
-        };
-        let now = |processes: &str| says(processes, "/no/such/file", "echo booted");
-        let ran = (true, "booted\nducky-kept-on\n".to_string());
-        let held = (true, String::new());
-        assert_eq!(now("'  1     0 /sbin/init' ' 40     0 sshd: core'"), ran);
-        assert_eq!(now("' 70  1000 sleep infinity' ' 80 100999 sleep infinity'"), ran, "a chat's box, the home network's rules: never root");
-        assert_eq!(now("' 50     0 sleep infinity'"), ran, "one that came over ssh");
-        assert_eq!(now("' 60     0 sleep infinity'"), ran, "a pod's, in the rootful cluster machine");
-        assert_eq!(now("' 70     0 sleep 15' ' 80     0 bash sleep infinity'"), ran);
-        assert_eq!(now("'  1     0 /sbin/init' ' 60     0 sleep infinity' ' 70     0 sleep infinity'"), held, "Podman's own start, or this one before");
-        assert_eq!(now("' 80     0 sleep infinity'"), held, "an older WSL");
-        assert_eq!(says("'  1     0 /init'", "/", "echo booted"), held, "an older machine has its own way");
-        assert_eq!(says("'  1     0 /sbin/init'", "/no/such/file", "false"), (false, String::new()), "a bootstrap that fails is told");
-        let _ = std::fs::remove_dir_all(&proc);
     }
 
     /// Answers `info` from `infos` in turn (the last one repeats) and records every script.

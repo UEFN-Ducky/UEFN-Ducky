@@ -79,10 +79,8 @@ def _record_runs(pa, monkeypatch, *, cargo: str | None = "cargo", cargo_exit: in
     monkeypatch.setattr(pa.shutil, "which", lambda name: cargo if name == "cargo" else name)
     monkeypatch.setattr(pa.subprocess, "run", fake_run)
     monkeypatch.setattr(pa.os, "cpu_count", lambda: 8)
-    import ran_tests
     import retry_scope
 
-    monkeypatch.setattr(ran_tests, "read", lambda path: ({"t"}, {"t"}))  # what a real pytest writes down
     monkeypatch.setattr(retry_scope, "retry_targets", lambda root: None)
     monkeypatch.setattr(retry_scope, "clear", lambda root: None)
     return calls
@@ -172,10 +170,7 @@ def test_a_retry_run_also_runs_cargo(pa, tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(retry_scope, "retry_targets", lambda root: _Retry())
     pa.run_regression_tests()
-    cargo = next(i for i, c in enumerate(calls) if c[:3] == ["cargo", "test", "--no-fail-fast"])
-    slow = [i for i, c in enumerate(calls) if c[-3:-1] == ["-m", "slow"]]
-    # The slow tests too, after everything else: the run that failed may never have come to them.
-    assert len(slow) == len(pa.slow_test_files()) and min(slow) > cargo
+    assert calls[-1][:2] == ["cargo", "test"]
 
 
 def test_the_full_pytest_run_collects_every_test_folder(pa, tmp_path, monkeypatch) -> None:

@@ -257,15 +257,13 @@ ALL_PLATFORMS = "linux,macos,windows"  # store-publish.yml's own default, for th
 # The publish job's `needs` each build's release cannot go live without. An ARM run that takes
 # an Intel run's test results (tests_run) needs them in place of the x64 suite: `needed_jobs`.
 RELEASE_JOBS = {
-    "windows-x64": ("windows-tests", "windows-slow-tests", "walls-windows", "windows-build", "windows-installer-check"),
-    "windows-arm64": ("windows-tests", "windows-slow-tests", "walls-windows", "windows-arm64", "windows-build"),
+    "windows-x64": ("windows-tests", "walls-windows", "windows-build", "windows-installer-check"),
+    "windows-arm64": ("windows-tests", "walls-windows", "windows-arm64", "windows-build"),
     "linux-x64": ("linux-tests", "linux-build", "linux-flatpak"),
     "linux-arm64": ("linux-tests", "linux-build"),
     "macos-x64": ("walls-macos", "macos-build"),
     "macos-arm64": ("walls-macos", "macos-build"),
 }
-# They run on Intel machines only, so an ARM run takes the Intel run's results for them.
-INTEL_SUITES = ("windows-tests", "windows-slow-tests")
 PUBLISH_JOB = "publish to the Store"
 # A Linux release is out once apt and dnf serve it too (linux-repo.yml, after the upload).
 REPO_JOB = "apt + dnf lists / publish"
@@ -325,7 +323,7 @@ def needed_jobs(platform: str, tests_run: str = "") -> tuple[str, ...]:
     """The jobs `platform`'s release waits for, with another run's Intel tests when it takes them."""
     own = RELEASE_JOBS[platform]
     if tests_run:
-        own = ("intel-tests", *(job for job in own if job not in INTEL_SUITES))
+        own = ("intel-tests", *(job for job in own if job != "windows-tests"))
     return ("linux-version", "security-gate", *own)
 
 

@@ -30,6 +30,7 @@ sandbox/vm.rs::new | test: FakeEngine::new (Vm::new is reached through vm())
 sandbox/vm.rs::ready | test: FakeEngine::ready; the free vm::ready() is old too: jobs wake through Vm::wake_for_job, the tab's start through Vm::set_up_blocking
 sandbox/vm.rs::ready_with | old: vm::ready()'s async path; Vm::ready_blocking and Vm::wake_for_job run the same start, host block and host gate (only tests call it)
 sandbox/vm.rs::refused | test: FakeEngine::refused
+sandbox/vm.rs::req_from | old: sandbox/mod.rs::vm_req (it reads any Refused engine as no virtualization; this one only when the reason names it)
 sandbox/vm.rs::sleeping | test: FakeEngine::sleeping
 sandbox/vm.rs::stale | test: FakeEngine::stale
 sandbox/vm.rs::starts | test: FakeEngine's counter

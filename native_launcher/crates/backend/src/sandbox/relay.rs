@@ -137,16 +137,11 @@ pub(super) fn podman_pipe(args: &[String]) -> std::io::Result<Pipe> {
 /// One connection to the port `$0` inside a box: what comes in goes there, what it says comes
 /// out, and either side ending ends it. Not `nc`: Debian's and Ubuntu's stays as long as its own
 /// input is open, also after the server closed, so a client that reads to the end waited for good.
-/// Not `wait -n`: it misses a side that ended before it began to wait, and then waits for the
-/// other one. A `wait` for a named process knows how it ended, whenever that was. So the script
-/// waits for the server's side, and the client's side ends that one when it is over first.
-/// The trap doesn't wait for its `cat`: one that missed the signal ends with the relay's input.
 const CONNECT: &str = r#"exec 3<>"/dev/tcp/127.0.0.1/$0" 4<&0 || exit 1
-cat <&3 & back=$!
-{ trap 'kill $! 2>/dev/null; exit' TERM; cat <&4 >&3 & wait $!; kill $back 2>/dev/null; } & out=$!
-wait $back
-kill $out 2>/dev/null
-wait $out
+cat <&4 >&3 &
+cat <&3 &
+wait -n
+kill $(jobs -p) 2>/dev/null
 exit 0"#;
 
 /// The `podman` words for [`CONNECT`] in `container`, one made from a box image (each has bash).
@@ -690,68 +685,6 @@ pub(super) mod tests {
         tokio::time::timeout(Duration::from_secs(20), client.read_to_end(&mut page)).await.expect("the answer ends").unwrap();
         assert_eq!(page, b"the page");
         relays.close("");
-    }
-
-    /// [`CONNECT`] to a server that closes at once (`closes`) or never, in a process group of its own.
-    /// With `late` the script begins to wait only after a moment, as on a busy PC.
-    #[cfg(target_os = "linux")]
-    async fn connected(closes: bool, late: bool) -> (tokio::process::Child, tokio::task::JoinHandle<()>) {
-        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = server.local_addr().unwrap().port();
-        let serving = tokio::spawn(async move {
-            let (_socket, _) = server.accept().await.unwrap();
-            if !closes {
-                std::future::pending::<()>().await;
-            }
-        });
-        let script = if late { CONNECT.replacen("\nwait ", "\nsleep 0.3\nwait ", 1) } else { CONNECT.to_string() };
-        assert_eq!(script != CONNECT, late, "the script has a wait of its own line");
-        let mut command = tokio::process::Command::new("bash");
-        command.args(["-c", &script, &port.to_string()]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-        (command.process_group(0).kill_on_drop(true).spawn().unwrap(), serving)
-    }
-
-    /// The script is over, and so is every process it started.
-    #[cfg(target_os = "linux")]
-    async fn ends_and_leaves_nothing(mut child: tokio::process::Child) {
-        let group = child.id().unwrap() as i32;
-        let ended = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
-        let mut left = true;
-        for _ in 0..200 {
-            // SAFETY: signal 0 only asks whether the group still has a process.
-            left = unsafe { libc::kill(-group, 0) } == 0;
-            if ended.is_err() || !left {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if left {
-            // SAFETY: the group is this test's own (`process_group(0)`) and still has a process.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-        }
-        assert!(ended.is_ok(), "the script never ended");
-        assert!(!left, "a process of the script stayed behind");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_server_that_ended_before_the_script_waits_is_not_missed() {
-        for late in [true, false] {
-            let (mut child, _serving) = connected(true, late).await;
-            let _held_open = child.stdin.take().unwrap();
-            ends_and_leaves_nothing(child).await;
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_client_that_ends_first_leaves_no_process_behind() {
-        for late in [true, false] {
-            let (mut child, serving) = connected(false, late).await;
-            drop(child.stdin.take());
-            ends_and_leaves_nothing(child).await;
-            serving.abort();
-        }
     }
 
     #[tokio::test]

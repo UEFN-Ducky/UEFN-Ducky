@@ -147,8 +147,10 @@ fn unread(receiver: &str, batch: Vec<Envelope>) -> Vec<Envelope> {
     batch.into_iter().filter(fresh).collect()
 }
 
+/// Every mail starts one of these, and an FYI's waits up to [`broker::FYI_BUNDLE_S`] for more: only
+/// the wait is in it. What the delivery itself needs is made when the wait is over.
 pub(super) async fn deliver(api: &Arc<Api>, receiver: &str) {
-    let Ok(mail) = broker::shared(api).await else { return };
+    let Ok(mail) = Box::pin(broker::shared(api)).await else { return };
     // Only FYIs so far: more may follow, and they go in one turn.
     loop {
         let wait = mail.fyi_wait(receiver, crate::store::now()).await;
@@ -157,6 +159,10 @@ pub(super) async fn deliver(api: &Arc<Api>, receiver: &str) {
         }
         tokio::time::sleep(Duration::from_secs_f64(wait + 0.05)).await;
     }
+    Box::pin(deliver_now(api, receiver, &mail)).await;
+}
+
+async fn deliver_now(api: &Arc<Api>, receiver: &str, mail: &broker::Broker) {
     let Some(chat) = crate::agent::plans::team::chat(api, receiver).await else { return };
     if truthy(&chat["is_group"]) || chat["folder_id"].as_str().is_some_and(|f| f.trim() == "archive") {
         return;
@@ -386,6 +392,16 @@ mod tests {
 
     fn env(sender: &str, receiver: &str, body: &str) -> Envelope {
         Envelope { id: "i".into(), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: false, enqueued_at: 0.0, is_report: false, fyi: false, redelivery: false, urgent: false }
+    }
+
+    /// Hundreds of notes in a minute and a half each kept a whole delivery in memory, 7 KB
+    /// (`tests/perf/test_backend_calls.py`, "team mail").
+    #[test]
+    fn a_mail_that_waits_for_more_holds_only_its_wait() {
+        fn size<F>(_: fn(&'static Arc<Api>, &'static str) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        assert!(size(deliver) <= 512, "{} bytes", size(deliver));
     }
 
     #[test]

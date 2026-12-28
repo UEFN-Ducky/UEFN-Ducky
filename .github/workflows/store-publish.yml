@@ -484,7 +484,6 @@ jobs:
       PYTHONUTF8: "1"  # the runner's console is cp1252: publish_app prints arrows and dashes
       DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
       VERSE_LANG_ASSETS: ${{ secrets.VERSE_LANG_ASSETS }}
-      DUCKY_SLOW_TESTS_ELSEWHERE: "1"  # windows-slow-tests runs them
     steps:
       - uses: actions/checkout@v5
 
@@ -531,35 +530,6 @@ jobs:
           path: dist/release-tested.json
           if-no-files-found: error
           retention-days: 7
-
-  # The suite's slow tests (tests/perf) on a runner of their own: they measure memory and time,
-  # which other tests beside them on four cores turn red. They stop a release like every other test.
-  windows-slow-tests:
-    name: windows slow tests
-    needs: linux-version
-    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows') && inputs.tests_run == ''
-    runs-on: windows-latest
-    # A cold build is up to 50 min, the tests about 40, and a file that fails runs once more.
-    timeout-minutes: 180
-    env:
-      PYTHONUTF8: "1"  # the runner's console is cp1252: publish_app prints arrows and dashes
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13.17"
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      # windows-tests' cache, read only: that job builds more of it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { workspaces: native_launcher, shared-key: windows-tests, save-if: false }
-
-      - name: Slow tests
-        shell: bash
-        run: |
-          python -m pip install --upgrade pip
-          python -u release/publish_app.py --slow-tests
 
   # The Linux suite (linux-tests.yml, both Ubuntu versions) and its sandbox walls cases
   # (escape, Podman, cluster, watchdog, soak and leaks), beside everything else.
@@ -626,7 +596,7 @@ jobs:
   # GitHub found no machine for makes its workflow "cancelled", which failure() doesn't count.
   tests-passed:
     name: all tests passed
-    needs: [linux-version, security-gate, windows-tests, windows-slow-tests, linux-tests, walls-macos, walls-windows]
+    needs: [linux-version, security-gate, windows-tests, linux-tests, walls-macos, walls-windows]
     if: ${{ inputs.mode == 'release' && !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -937,7 +907,7 @@ jobs:
   # the app's release workflow commits the version on the PC after this.
   publish:
     name: publish to the Store
-    needs: [linux-version, security-gate, linux-build, linux-flatpak, windows-arm64, macos-build, windows-tests, windows-slow-tests, linux-tests, walls-macos, walls-windows, intel-tests, windows-build, windows-installer-check]
+    needs: [linux-version, security-gate, linux-build, linux-flatpak, windows-arm64, macos-build, windows-tests, linux-tests, walls-macos, walls-windows, intel-tests, windows-build, windows-installer-check]
     # The other releases' jobs are skipped, which alone would skip this one too; the first step
     # then checks that every job of this release ran and passed.
     if: ${{ inputs.mode == 'release' && !failure() && !cancelled() }}

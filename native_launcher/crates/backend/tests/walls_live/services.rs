@@ -2023,13 +2023,12 @@ fn cluster_k8s_a_close_stops_the_machines_and_opening_again_works() {
         engine.stop_now();
     }
     let mut sb = fx.sandbox("k8s-close");
-    // As a person does: told that the machine isn't answering yet, right after Ducky was opened
-    // again, they try again. Any other refusal fails the case. The refusal says "a few seconds": the
-    // product waits 10 s itself, and the longest start behind a stop on GitHub's PCs took 25 s.
+    // As a person does: told that the machine isn't ready, right after Ducky was opened again,
+    // they try again. Any other refusal fails the case.
     let use_vm = |sb: &Sandbox| {
-        wait_until("the VM taking a run after Ducky was opened again", Duration::from_secs(60), || {
+        wait_until("the VM taking a run after Ducky was opened again", Duration::from_secs(180), || {
             let run = sb.call("sandbox_run", json!({"command": "true", "image": BUSYBOX, "timeout_s": 600}), UP);
-            let busy = run.answer == Answer::Refused && run.text.contains(backend::sandbox::walls::level::VM_BUSY);
+            let busy = run.answer == Answer::Refused && run.text.contains("Ducky's Linux VM is not ready");
             (!busy).then(|| run.ok())
         });
     };

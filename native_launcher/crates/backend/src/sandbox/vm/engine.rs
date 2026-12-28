@@ -1278,11 +1278,6 @@ fn end_while_back(back: &dyn Fn() -> bool, end: &dyn Fn() -> bool, pause: Durati
     was
 }
 
-/// [`PodmanDriver::mounted_here`] was answered for the machine as it runs now. Off, its mount is
-/// gone: another program can boot the distro next, without Ducky's folder and without what keeps
-/// it on, and it reads Ready like Ducky's own start.
-static MOUNT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 impl Driver for PodmanDriver {
     fn probe(&self) -> Probes {
         let mut p = Probes::default();
@@ -1336,10 +1331,7 @@ impl Driver for PodmanDriver {
         let running = p.machines.as_deref().and_then(|j| listed(self.os, j)).unwrap_or_default().iter().find(|m| m.name == self.machine).and_then(|m| m.running);
         match running {
             Some(true) => (p.info_ok, p.info_refused) = self.info(),
-            Some(false) if self.os == Os::Windows => {
-                MOUNT_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
-                p.distro_word = Some(self.distro_word());
-            }
+            Some(false) if self.os == Os::Windows => p.distro_word = Some(self.distro_word()),
             _ => {}
         }
         p
@@ -1377,7 +1369,6 @@ impl Driver for PodmanDriver {
         match self.os {
             Os::Windows => {
                 let _alone = LOOKING.write().unwrap_or_else(|p| p.into_inner());
-                MOUNT_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
                 // Meant to stop: nothing noted before it comes back by itself.
                 super::windows::forget_stopped();
                 let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
@@ -1407,11 +1398,11 @@ impl Driver for PodmanDriver {
         }
     }
 
-    // ponytail: asked once until the machine is seen off; a later remount by another process
-    // isn't noticed. A false sends one start (`windows_ready` mounts this folder and keeps a
-    // machine on that another program booted), never a start per job.
+    // ponytail: asked once per run; a later remount by another process isn't noticed. A
+    // false sends one start (`windows_ready` mounts this folder), never a start per job.
     fn mounted_here(&self) -> bool {
-        if self.os != Os::Windows || MOUNT_ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if self.os != Os::Windows || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return true;
         }
         // Asked under the engine's own lock: never waits here. Several processes that each
@@ -3921,25 +3912,6 @@ pub(crate) mod tests {
         let stop = &source[source.find("    fn stop(&self) -> VmResult<()> {\n        match self.os").unwrap()..];
         let stop = &stop[..stop.find("Os::MacOs | Os::Linux").unwrap()];
         assert!(stop.contains("end_while_back(") && stop.contains("!self.bringing_up_elsewhere() &&"), "{stop}");
-    }
-
-    /// After its idle stop another program booted the VM: it read Ready, and Ducky took it for
-    /// the one it had mounted its folder in.
-    #[test]
-    fn a_machine_that_was_off_is_asked_for_its_mount_again() {
-        let source = include_str!("engine.rs").replace("\r\n", "\n");
-        let driver = &source[source.find("impl Driver for PodmanDriver {").unwrap()..];
-        let again = "MOUNT_ASKED.store(false";
-        for (from, to) in [("Some(false) if self.os == Os::Windows", "self.distro_word()"), ("LOOKING.write()", "\"machine\", \"stop\"")] {
-            let part = &driver[driver.find(from).unwrap()..];
-            assert!(part[..part.find(to).unwrap()].contains(again), "{from}");
-        }
-        // A Ready machine that isn't mounted gets one start, which keeps it on (`windows::started`).
-        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
-        *fake.state.lock().unwrap() = (true, true);
-        fake.unmounted.store(true, Ordering::SeqCst);
-        assert_eq!((e.ensure_ready(), e.ensure_ready()), (Ok(()), Ok(())));
-        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

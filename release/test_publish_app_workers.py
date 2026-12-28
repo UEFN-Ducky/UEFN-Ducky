@@ -16,99 +16,16 @@ def _load():
     return mod
 
 
-def test_the_second_runs_tests_are_never_on_the_command_line(tmp_path) -> None:
+def test_failed_tests_rerun_from_pytests_cache_never_on_the_command_line() -> None:
     """2251 failed ids on one command line: [WinError 206] (Nov 10 2026)."""
     import pytest
 
     pa = _load()
-    failed = [f"ducky_app/t.py::test_{n}" for n in range(pa.FLAKY_RERUN_MAX)]
-    argv = pa.rerun_argv(tmp_path, failed, {"tests/u.py::test_x"}, "4")
-    assert not any("::" in a for a in argv) and sum(len(a) + 3 for a in argv) < 2000
-    assert set((tmp_path / "tests.txt").read_text(encoding="utf-8").split()) == {*failed, "tests/u.py::test_x"}
-    assert (tmp_path / "files.txt").read_text(encoding="utf-8").split() == ["ducky_app/t.py", "tests/u.py"]
-    assert "-n" not in argv  # one at a time
-    assert "-n" in pa.rerun_argv(tmp_path, [], {f"t.py::t{n}" for n in range(5000)}, "4")  # not hours of waiting ones
+    argv = pa.rerun_failed_argv([f"ducky_app/t.py::test_{n}" for n in range(pa.FLAKY_RERUN_MAX)])
+    assert "--lf" in argv and not any("::" in a for a in argv)
+    assert sum(len(a) + 3 for a in argv) < 2000
     with pytest.raises(SystemExit, match="too many to be flaky"):
-        pa.rerun_argv(tmp_path, ["x.py::t"] * (pa.FLAKY_RERUN_MAX + 1), set(), "4")
-
-
-def _project(tmp_path, monkeypatch, **files: str):
-    """publish_app on a tiny project of its own: its real pytest calls, two workers."""
-    import os
-    import shutil
-    import sys
-
-    root = tmp_path / "project"
-    (root / "release").mkdir(parents=True)
-    (root / "tests").mkdir()
-    shutil.copy(RELEASE / "ran_tests.py", root / "release")
-    (root / "pytest.ini").write_text("[pytest]\nmarkers =\n    slow: slow\n", encoding="utf-8")
-    for name, text in files.items():
-        (root / "tests" / f"test_{name}.py").write_text("import os, pathlib, time\nonce = pathlib.Path(__file__).with_suffix('.once')\n" + text, encoding="utf-8")
-    pa = _load()
-    monkeypatch.setattr(pa, "ROOT", root)
-    monkeypatch.setattr(pa, "PYTEST_PATHS", ("tests",))
-    monkeypatch.syspath_prepend(str(RELEASE))
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
-    assert sys.executable
-    return pa, root, lambda: pa.run_every_test("2", env)
-
-
-# The worker of this file ends in its second test (as the time limit ends it), two more wait on it.
-_ENDS = """
-def test_1(): pass
-def test_2():
-    if {when}:
-        once.touch()
-        os._exit(1)
-def test_3(): once.with_name('three').touch()
-def test_4(): once.with_name('four').touch()
-"""
-
-
-def test_tests_a_dead_worker_left_waiting_run_in_the_second_run(tmp_path, monkeypatch, capsys) -> None:
-    pa, root, run = _project(tmp_path, monkeypatch, ends=_ENDS.format(when="not once.exists()"))
-    assert run() == "4 collected, 4 ran"
-    assert "the 1 failed tests again and the 2 that never ran" in capsys.readouterr().out
-    assert (root / "tests" / "three").exists() and (root / "tests" / "four").exists()
-
-
-def test_tests_that_never_run_end_the_phase_red_with_their_names(tmp_path, monkeypatch, capsys) -> None:
-    import json
-
-    import pytest
-
-    pa, root, run = _project(tmp_path, monkeypatch, ends=_ENDS.format(when="True"))
-    with pytest.raises(SystemExit, match=r"red again on their own \(exit 1\); 2 tests never ran: tests/test_ends.py::test_3, tests/test_ends.py::test_4$"):
-        run()
-    assert "pytest: 4 collected, 2 ran" in capsys.readouterr().out
-    record = json.loads((root / "dist" / "release-test-failed.json").read_text(encoding="utf-8"))
-    assert {"tests/test_ends.py::test_3", "tests/test_ends.py::test_4"} <= set(record["failed"])  # the fix is tested on them
-    assert pa.named({f"t{n:02}" for n in range(12)}) == "12 tests never ran: t00, t01, t02, t03, t04, t05, t06, t07, t08, t09 and 2 more"
-
-
-def test_a_run_nothing_ends_counts_skipped_and_failed_tests_too(tmp_path, monkeypatch, capsys) -> None:
-    import pytest
-
-    text = "import pytest\ndef test_ok(): pass\n@pytest.mark.skip\ndef test_skipped(): pass\n@pytest.mark.slow\ndef test_slow(): assert False\n"
-    pa, root, run = _project(tmp_path, monkeypatch, a=text, b="def test_flaky():\n    if not once.exists():\n        once.touch()\n        assert False\n")
-    assert run() == "3 collected, 3 ran"  # the slow one is another call's
-    assert "the 1 failed tests again ===" in capsys.readouterr().out
-    (root / "tests" / "test_a.py").write_text("def test_red(): assert False\n", encoding="utf-8")
-    with pytest.raises(SystemExit, match=r"^1 failed tests: red again on their own \(exit 1\)$"):
-        run()
-
-
-def test_a_run_that_writes_nothing_down_proves_nothing(monkeypatch) -> None:
-    import types
-
-    import pytest
-
-    pa = _load()
-    monkeypatch.syspath_prepend(str(RELEASE))
-    monkeypatch.setattr(pa.subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=0))
-    with pytest.raises(SystemExit, match="wrote down no test"):
-        pa.run_every_test("2", {})
+        pa.rerun_failed_argv(["x.py::t"] * (pa.FLAKY_RERUN_MAX + 1))
 
 
 def _vitest(monkeypatch, tmp_path, codes: list[int], failed: list[str]):
@@ -215,101 +132,11 @@ def test_the_suite_and_build_use_the_scaled_settings(monkeypatch) -> None:
     # A real dist/release-test-failed.json from an earlier run must not turn this into a retry.
     monkeypatch.setattr(retry_scope, "retry_targets", lambda root: None)
     monkeypatch.setattr(retry_scope, "clear", lambda root: None)
-    import ran_tests
-
-    monkeypatch.setattr(ran_tests, "read", lambda path: ({"t"}, {"t"}))
     pa.run_regression_tests()
     pytest_cmd = next(cmd for cmd, _kw in calls if "pytest" in cmd and "-n" in cmd)
     assert pytest_cmd[pytest_cmd.index("-n") + 1] == "16"
     assert "--durations=25" in pytest_cmd
-    assert pytest_cmd[-5:] == ["-m", "not slow", *pa.PYTEST_PATHS]
     assert any(cmd[:2] == ["npm", "test"] and "--maxWorkers=16" in cmd for cmd, _kw in calls)
-
-
-def _slow(monkeypatch, codes: dict[str, list[int]]):
-    """publish_app with a pytest that ends each slow file with its next code (else 0)."""
-    pa = _load()
-    ran: list[str] = []
-
-    class _Done:
-        def __init__(self, code: int) -> None:
-            self.returncode = code
-
-    def fake_run(cmd, **kw):
-        if "pytest" not in cmd:
-            return _Done(0)
-        ran.append(cmd[-1])
-        return _Done((codes.get(cmd[-1]) or [0]).pop(0))
-
-    monkeypatch.syspath_prepend(str(RELEASE))
-    import retry_scope
-
-    recorded: list[str] = []
-    monkeypatch.setattr(retry_scope, "record_failure", lambda root, failed: recorded.extend(failed))
-    monkeypatch.setattr(pa.subprocess, "run", fake_run)
-    monkeypatch.setattr(pa, "slow_test_files", lambda: ["a.py", "b.py", "c.py"])
-    return pa, ran, recorded
-
-
-def test_the_two_pytest_calls_together_run_every_test(monkeypatch) -> None:
-    """The full run leaves out what is marked slow, the slow run takes nothing else: a slow test
-    outside tests/perf would run in neither."""
-    import re
-    import subprocess
-    import sys
-
-    pa = _load()
-    root = RELEASE.parent
-    marked = {path.relative_to(root).as_posix() for folder in pa.PYTEST_PATHS for path in (root / folder).rglob("*.py")
-              if "node_modules" not in path.parts and re.search(r"^\s*(pytestmark = |@|)pytest\.mark\.slow\b", path.read_text(encoding="utf-8"), re.M)}
-    assert marked and marked <= set(pa.slow_test_files())
-
-    def collected(*args: str) -> list[str]:
-        out = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
-                             cwd=root, capture_output=True, text=True, encoding="utf-8").stdout
-        return sorted(line for line in out.splitlines() if "::" in line)
-
-    every = collected(pa.SLOW_TESTS)
-    slow, quick = collected("-m", "slow", *pa.slow_test_files()), collected(*pa.NOT_SLOW, pa.SLOW_TESTS)
-    assert slow and quick and sorted(slow + quick) == every
-
-
-def test_a_slow_file_that_fails_runs_once_more_and_every_file_runs(monkeypatch) -> None:
-    import pytest
-
-    pa, ran, recorded = _slow(monkeypatch, {"a.py": [1, 0], "b.py": [5]})
-    pa.run_slow_tests()
-    assert ran == ["a.py", "a.py", "b.py", "c.py"] and recorded == []
-    pa, ran, recorded = _slow(monkeypatch, {"a.py": [1, 1], "b.py": [3]})
-    with pytest.raises(SystemExit, match="slow tests failed: a.py, b.py"):
-        pa.run_slow_tests()
-    assert ran == ["a.py", "a.py", "b.py", "c.py"] and recorded == ["a.py", "b.py"]  # exit 3 is no test: not tried again
-    pa, ran, recorded = _slow(monkeypatch, {name: [5] for name in ("a.py", "b.py", "c.py")})
-    with pytest.raises(SystemExit, match="no slow test"):
-        pa.run_slow_tests()
-
-
-def test_a_local_release_runs_the_slow_tests_last_and_github_in_their_own_job(monkeypatch) -> None:
-    pa, ran, _recorded = _slow(monkeypatch, {})
-    import ran_tests
-    import retry_scope
-
-    order: list[str] = []
-    monkeypatch.setattr(ran_tests, "read", lambda path: ({"t"}, {"t"}))
-    monkeypatch.setattr(pa, "uefn_open", lambda names=None: False)
-    monkeypatch.setattr(pa.shutil, "which", lambda name: name)
-    monkeypatch.setattr(pa, "build_test_backend", lambda: None)
-    monkeypatch.setattr(pa, "run_cargo_tests", lambda: order.append("cargo") or order.extend(ran))
-    monkeypatch.setattr(retry_scope, "clear", lambda root: None)
-    for retry in (None, retry_scope.Retry(since="a" * 9, targets=["tests/test_x.py"])):
-        monkeypatch.setattr(retry_scope, "retry_targets", lambda root, retry=retry: retry)
-        for elsewhere in ("", "1"):
-            ran.clear()
-            order.clear()
-            monkeypatch.setenv(pa.SLOW_TESTS_ELSEWHERE, elsewhere)
-            pa.run_regression_tests()
-            assert order[0] == "cargo" and not {"a.py", "b.py", "c.py"} & set(order)  # none before the last other test
-            assert [name for name in ran if name in ("a.py", "b.py", "c.py")] == ([] if elsewhere else ["a.py", "b.py", "c.py"])
 
 
 def test_pytest_gets_the_ffmpeg_bundle_when_it_exists(tmp_path, monkeypatch) -> None:

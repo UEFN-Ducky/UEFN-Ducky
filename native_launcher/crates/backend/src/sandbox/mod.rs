@@ -2831,8 +2831,15 @@ fn stop_image_run(engine: Option<&dyn vm::Engine>, owner_chat: &str, name: &str,
 }
 
 /// The VM's readiness from its engine's state, never waking it. No engine yet: not installed.
+// ponytail: `Refused` reads as no virtualization; the engine's own fix text says more.
 fn vm_req() -> walls::VmReq {
-    vm::req_from(vm::production().map(|engine| engine.state()))
+    let (virtualization, installed, image) = match vm::production().map(|engine| engine.state()) {
+        None | Some(vm::EngineState::Absent) => (true, false, false),
+        Some(vm::EngineState::Stale) => (true, true, false),
+        Some(vm::EngineState::Refused { .. }) => (false, false, false),
+        Some(vm::EngineState::Ready | vm::EngineState::Starting | vm::EngineState::Sleeping | vm::EngineState::Stopping) => (true, true, true),
+    };
+    walls::VmReq { virtualization, installed, image }
 }
 
 /// The agents' reads get the shared inventory's cached rows (S6.19b).
@@ -3963,8 +3970,6 @@ mod tests {
         assert!(open.contains("vm::start_box(&cid, &dir)") && open.contains("out[\"walls\"] = json!(\"vm\")"), "{open}");
         assert!(!body_of("async fn status(").contains("start_box"), "status never wakes the VM");
         assert!(body_of("fn connect_hooks(").contains("walls::level::connect_vm(vm_req)"));
-        // One reading of the engine's state: a VM that doesn't answer is no PC without virtualization.
-        assert!(body_of("fn vm_req(").contains("vm::req_from("));
     }
 
     /// Every `pub fn connect_*` hook under sandbox/ is called outside tests, unless it waits for
