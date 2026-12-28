@@ -864,7 +864,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     mac_doc, mac = steps_of("macos-tests.yml", "walls")
     _, linux = steps_of("linux-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
-        (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
+        (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' && matrix.case != 'next-vm-x64' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
         (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/debug/Ducky-Backend"),
         (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm && !matrix.own_vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
@@ -891,7 +891,8 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
         assert "was left" in cleanup["run"] or 'left="the sandbox VM' in cleanup["run"]  # what stayed is named
 
     by = {s.get("name"): s for s in win if s.get("name")}
-    assert by["VM build"]["if"] == by["VM set-up"]["if"]
+    # The next_vm cases make VMs of their own, and Cleanup keeps a VM they left stopped: no set-up.
+    assert by["VM build"]["if"].replace(" }}", " && matrix.case != 'next-vm-x64' }}") == by["VM set-up"]["if"]
     cleanup = by["Cleanup"]["run"]
     # Ducky-Backend.exe is windowed: & would not wait or set an exit code. The real code is read,
     # and a removal without one says why it did not run; either way a VM left fails Cleanup.
