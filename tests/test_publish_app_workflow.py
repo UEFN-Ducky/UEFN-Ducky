@@ -183,7 +183,8 @@ def test_publish_needs_the_walls_gate_on_three_systems():
         assert job["uses"] == uses, name
         system = {"linux-tests": "linux", "walls-macos": "macos", "walls-windows": "windows"}[name]
         assert job["if"] == f"inputs.mode == 'release' && contains(inputs.platforms, '{system}')", name  # a dry run is a release run too
-        assert "needs" not in job, name  # beside the builds, not after them
+        # Beside the builds, not after them; no Mac starts before the big rows were asked for.
+        assert job.get("needs") == ("mac-sandbox-rows" if name == "walls-macos" else None), name
 
 
 def _builds():
@@ -348,11 +349,132 @@ def test_a_run_for_one_build_downloads_and_uploads_only_that_one():
     assert doc[True]["workflow_dispatch"]["inputs"]["platforms"]["default"] == gb.ALL_PLATFORMS
 
 
+def test_a_mac_release_asks_for_the_big_rows_before_any_mac_starts():
+    jobs, gb = _jobs(), _builds()
+    first = jobs["mac-sandbox-rows"]
+    assert first["runs-on"] == "ubuntu-latest" and "needs" not in first and not first.get("continue-on-error")
+    assert first["steps"][-1]["run"] == 'python -u release/mac_rows.py "$GITHUB_SHA"'
+    for name in ("walls-macos", "macos-build"):  # the jobs that run on Macs
+        assert "mac-sandbox-rows" in jobs[name]["needs"], name
+    assert "!failure()" in jobs["macos-build"]["if"] and "!cancelled()" in jobs["macos-build"]["if"]
+    for waits in ("publish", "tests-passed"):
+        assert "mac-sandbox-rows" in jobs[waits]["needs"], waits
+    for build in gb.RELEASE_JOBS:
+        for tests_run in (["", "5"] if build.endswith("-arm64") else [""]):
+            assert ("mac-sandbox-rows" in gb.needed_jobs(build, tests_run)) == build.startswith("macos-"), (build, tests_run)
+
+
+def test_a_mac_release_runs_one_job_a_chip_and_the_big_rows_are_the_rest(tmp_path):
+    import json
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    def plan(walls: str, **more: str) -> dict[str, dict]:
+        env = {"WALLS": walls, "SHA": git("rev-parse", "HEAD"), "VM_RUNNER": "macos-15-intel", "GIT_DIR": git("rev-parse", "--absolute-git-dir"), **more}
+        return {e["id"]: e for e in json.loads(_planned("macos-tests.yml", "walls-select", "pick", env, tmp_path)["matrix"])["include"]}
+
+    def words(row: dict) -> set[str]:
+        return {(target, w) for target in ("native", "sets", "desktop", "lib") for w in row[target].split()}
+
+    every, release, big = plan("all"), plan("release"), plan("big")
+    assert "release-x64" not in every and len(every) == 13
+    assert set(release) == {"release-x64", "release-arm64"}
+    assert [plan("release", ARCH=arch).keys() for arch in ("x64", "arm64")] == [{"release-x64"}, {"release-arm64"}]
+    # `big` is every VM row a release leaves out, exactly as `all` runs it.
+    assert set(big) == {i for i in every if i.startswith("vm-x64-")} - {"vm-x64-guests"} and len(big) == 9
+    assert all(big[i] == every[i] for i in big)
+    # `all` runs lib-x64 only for a release of that chip.
+    every |= plan("all", ARCH="x64")
+    x64, arm = release["release-x64"], release["release-arm64"]
+    as_native = {("native", w) for w in every["native-x64"]["sets"].split()}
+    assert words(x64) == as_native | words(every["vm-x64-guests"]) | words(every["lib-x64"]) | {
+        ("sets" if start == "services::" else "desktop", case) for case, (start, _) in SHORT_ON_A_MAC.items()}
+    assert words(arm) == words(every["native-arm64"]) | words(every["lib-arm64"])
+    assert x64["sandbox_check"] and x64["mode"] == "vm" and x64["runner"] == "macos-15-intel" and arm["runner"] == "macos-26"
+    assert x64["expect_level"] == arm["expect_level"] == every["native-x64"]["expect_level"] == "Native(seatbelt)"
+    # A part that can't run is red, never left out, and no part has less time than in its own row.
+    assert x64["required"] and arm["required"] and not x64["skip"] and not arm["skip"]
+    assert x64["timeout"] >= max(every[i]["timeout"] for i in ("vm-x64-guests", "native-x64", "lib-x64"))
+    assert arm["timeout"] >= max(every[i]["timeout"] for i in ("native-arm64", "lib-arm64"))
+    # One case by name goes into the live sets alone.
+    one = plan("release", ONLY="release-x64", CASES="tools::x")["release-x64"]
+    assert (one["sets"], one["desktop"], one["native"], one["lib"]) == ("tools::x", "tools::x", "", "")
+
+
+# The one live case each of a stack, a volume, a project and an image that a Mac release runs beside
+# the guests: the case, the start of its kind's names and the big row that keeps it as well. Only
+# these run in both: a release that changed no sandbox code runs no big row.
+SHORT_ON_A_MAC = {
+    "services::files_stacks_come_up_and_talk": ("services::", "vm-x64-files"),
+    "data::live::data_order_survives_stop_start": ("data::live::", "vm-x64-data-b"),
+    "service::project_live_repeat_start_makes_no_duplicates": ("service::project_live_", "vm-x64-projects"),
+    "image::images_live_public_pinned_pull_runs_offline": ("image::images_live_", "vm-x64-images"),
+}
+
+
+def test_the_four_short_mac_cases_exist_and_stay_in_their_big_rows():
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))
+    select = next(s for s in doc["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
+    rows = re.findall(r'\("(vm-x64-[a-z-]+)", "([^"]*)", "([^"]*)"', select)
+    for case, (start, big) in SHORT_ON_A_MAC.items():
+        target = "walls_live" if start == "services::" else "desktop_cases"
+        cases = _live_cases(target)
+        assert case.startswith(start) and [c for c in cases if case in c] == [case], case  # the filter picks this one alone
+        assert [name for name, sets, desktop in rows if any(w in case for w in (sets if target == "walls_live" else desktop).split())] == [big], case
+
+
+def test_the_macs_release_job_runs_its_native_part_before_the_vm_and_names_each_red_part():
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))
+    steps = doc["jobs"]["walls"]["steps"]
+    names, by = [s.get("name") for s in steps], {s.get("name"): s for s in steps if s.get("name")}
+    order = ["Test script", "Build", "Native sets and unit tests", "The VM switch", "VM set-up", "Test sets", "sandbox-check --full", "Cleanup", "Result row"]
+    assert [names.index(n) for n in order] == sorted(names.index(n) for n in order)
+    native, live = by["Native sets and unit tests"], by["Test sets"]
+    assert native["run"] == live["run"] == 'bash -e "$WALLS_ROOT/sets.sh"'
+    script = by["Test script"]["run"]
+    assert script.startswith("cat > \"$WALLS_ROOT/sets.sh\" <<'SETS_SH'\n") and script.rstrip().endswith("exit $bad\nSETS_SH")
+    assert "matrix.native != ''" in native["if"] and native["env"]["SETS"] == "${{ matrix.native }}" and native["env"]["MODE"] == "native"
+    assert live["env"]["LIB"] == "${{ matrix.native == '' && matrix.lib || '' }}"  # once
+    # A red native part never hides the VM's parts; a failed build or set-up still stops them.
+    for name in ("The VM switch", "VM set-up", "Test sets"):
+        assert "!cancelled()" in by[name]["if"], name
+    assert "steps.build.outcome == 'success'" in by["VM set-up"]["if"] and "steps.build.outcome == 'success'" in live["if"]
+    assert not any(s.get("continue-on-error") for s in steps)
+    assert 'env["NATIVE"].split() + env["SETS"].split()' in by["Result row"]["run"]
+    assert '[ -n "$NATIVE" ]' in by["Runner capabilities"]["run"]
+
+
+def test_a_mac_run_by_hand_names_the_commit_it_tests():
+    """release/mac_rows.py reads it back: the run's own commit is its branch's."""
+    import yaml
+
+    import sys
+    sys.path.insert(0, str(ROOT / "release"))
+    import mac_rows
+
+    name = yaml.safe_load((ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))["run-name"]
+    assert "format('walls {0} on {1}{2}{3}', inputs.walls, inputs.candidate_sha," in name
+    assert "format(' only {0}', inputs.only)" in name and "format(' cases {0}', inputs.cases)" in name
+    run = {"path": ".github/workflows/macos-tests.yml", "head_sha": "b" * 40}
+    sha = "a" * 40
+    for title, tested in ((f"walls big on {sha}", sha), (f"walls all on {sha} only vm-x64-files vm-x64-images", sha),
+                          (f"walls big on {sha} cases data::live::x", ""), (f"walls big on {sha} only vm-x64-files cases x", ""),
+                          (f"walls release on {sha}", ""), ("walls big on main", ""), ("macos-tests", "")):
+        assert mac_rows.tested_commit({**run, "display_title": title}) == tested, title
+
+
 def test_the_release_passes_walls_all_to_each_os():
     jobs = _jobs()
     arch = jobs["linux-tests"]["with"]["arch"]
     assert jobs["linux-tests"]["with"] == {"walls": "all", "commit": "${{ github.sha }}", "arch": arch}
-    assert jobs["walls-macos"]["with"] == {"walls": "all", "candidate_sha": "${{ github.sha }}", "vm_runner": "macos-15-intel", "arch": arch}
+    # The Mac's long rows run before a release, and only when sandbox code changed.
+    assert jobs["walls-macos"]["with"] == {"walls": "release", "candidate_sha": "${{ github.sha }}", "vm_runner": "macos-15-intel", "arch": arch}
     assert jobs["walls-windows"]["with"] == {"suite": "walls", "wsl": True, "commit": "${{ github.sha }}", "arch": arch}
     # github.sha is what the builds test: none of them checks out another ref.
     for name in ("linux-build", "macos-build", "windows-build", "windows-arm64"):
@@ -642,7 +764,7 @@ def test_macos_walls_read_the_level_file_and_always_run_the_sandbox_check():
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))
     steps = {s.get("name"): s for s in doc["jobs"]["walls"]["steps"]}
     tests = steps["Test sets"]
-    run = tests["run"]
+    run = steps["Test script"]["run"]
     assert tests["env"]["LEVEL_FILE"].endswith("/walls-results/level.json")
     export = 'if [ "$n" = report_level ]; then rm -f "$LEVEL_FILE"; export WALLS_LIVE_LEVEL_FILE="$LEVEL_FILE"; fi'
     assert export in run and run.index(export) < run.index("cargo test --manifest-path")
@@ -881,7 +1003,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     _, linux = steps_of("linux-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
         (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' && matrix.case != 'next-vm-x64' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
-        (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/debug/Ducky-Backend"),
+        (mac, "Build", "Test sets", "${{ !cancelled() && steps.build.outcome == 'success' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/debug/Ducky-Backend"),
         (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm && !matrix.own_vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
         names = [s.get("name") for s in steps]
@@ -900,7 +1022,8 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
         assert "reason=$(grep -A1 'panicked at' \"$out\" | sed -n 2p" in run  # the product's own words
         assert 'echo "reason=$reason" >> "$GITHUB_OUTPUT"' in run and run.rstrip().endswith("exit 1")
         # Set-up failed: the VM sets are not run.
-        assert "steps.vm_setup.outcome != 'failure'" in by[first_set]["if"]
+        ready = "(matrix.mode != 'vm' || steps.vm_setup.outcome == 'success')" if steps is mac else "steps.vm_setup.outcome != 'failure'"
+        assert ready in by[first_set]["if"]
         cleanup = by["Cleanup"]
         assert cleanup["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"
         assert exe in cleanup["run"] and "--remove-sandbox-vm" in cleanup["run"]
@@ -967,14 +1090,14 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert 'bad = s["outcome"] in ("fail", "untested")' in summary  # skipped shows, never fails
     assert '("vm-x64-guests", "vm caps::container_ caps::budget_", ' in select
     mac_on = mac_doc.get("on") or mac_doc[True]  # YAML reads a bare `on` as True
-    assert mac_on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "native", "vm", "all"]
+    assert mac_on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "native", "vm", "all", "release", "big"]
     # `only` reruns single jobs; empty by default, and the release's call doesn't pass it.
     for trigger in ("workflow_dispatch", "workflow_call"):
         assert mac_on[trigger]["inputs"]["only"]["default"] == "", trigger
     assert "only" not in _jobs()["walls-macos"]["with"]
     assert 'only = os.environ.get("ONLY", "").split()' in select and "chosen = [e for e in chosen if e[\"id\"] in only]" in select
     assert '"group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm"' in select
-    assert "SKIP_CASE" not in select and "SKIP_CASE" not in by["Test sets"]["run"]  # no single case is left out
+    assert "SKIP_CASE" not in select and "SKIP_CASE" not in by["Test script"]["run"]  # no single case is left out
     for job in ("guests", "cluster", "files", "data-a", "data-b", "data-c", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
     # Five Macs at once for ten rows: the two longest (160 minutes) take the first slots.
@@ -1055,7 +1178,7 @@ def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchan
     pick = next(s for s in mac["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
     assert '("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 180),' in pick
     assert '("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 300),' in pick
-    sets = next(s for s in mac["jobs"]["walls"]["steps"] if s.get("name") == "Test sets")["run"]
+    sets = next(s for s in mac["jobs"]["walls"]["steps"] if s.get("name") == "Test script")["run"]
     assert '[ "$JOB_ID" != vm-x64-soak-idle ] || export DUCKY_SOAK_MINUTES=30' in sets
 
     win = yaml.safe_load((wf / "windows-tests.yml").read_text(encoding="utf-8"))
@@ -1305,7 +1428,7 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
     mac = json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
         "WALLS": "all", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git("rev-parse", "--absolute-git-dir")}, tmp_path)["matrix"])["include"]
     # Every Mac row runs its words one by one, each with the same --skip words.
-    run = next(s for s in yaml.safe_load((ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8"))["jobs"]["walls"]["steps"] if s.get("name") == "Test sets")["run"]
+    run = next(s for s in yaml.safe_load((ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8"))["jobs"]["walls"]["steps"] if s.get("name") == "Test script")["run"]
     skip = " ".join(re.findall(r'^newer="(.*)"$', run, re.M))
     for c in mac:
         c["sets"], c["desktop"] = f'{c["sets"]} {skip}', f'{c["desktop"]} {skip}'

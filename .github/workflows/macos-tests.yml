@@ -12,6 +12,14 @@
 # (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima). On macOS
 # the k8s set runs the real cluster in its own Lima VM (ducky-k8s), as cluster-x64 does on Windows.
 name: macos-tests
+# release/mac_rows.py reads the tested commit back from here: the run's own commit is the branch's,
+# not candidate_sha. A re-run keeps the name.
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && (inputs.walls || 'none') != 'none'
+  && format('walls {0} on {1}{2}{3}', inputs.walls, inputs.candidate_sha,
+  inputs.only != '' && format(' only {0}', inputs.only) || '',
+  inputs.cases != '' && format(' cases {0}', inputs.cases) || '')
+  || github.event.pull_request.title || 'macos-tests' }}
 
 # Manual, PR or called by the release: a push to main starts nothing (each run costs CI credits).
 on:
@@ -20,7 +28,7 @@ on:
   workflow_call:
     inputs:
       walls:
-        description: "none, native, vm or all"
+        description: "none, native, vm, all, release or big"
         type: string
         default: none
       candidate_sha:
@@ -50,10 +58,10 @@ on:
   workflow_dispatch:
     inputs:
       walls:
-        description: "Walls checks to run (final test phase only). none = the usual suite."
+        description: "Walls checks to run. none = the usual suite; release = what a release runs, one Mac a chip; big = the long VM rows, needed before a release that changes sandbox code"
         type: choice
         default: none
-        options: [none, native, vm, all]
+        options: [none, native, vm, all, release, big]
       candidate_sha:
         description: "Full 40-character commit the walls checks test (required unless walls=none)"
         type: string
@@ -316,16 +324,36 @@ jobs:
                   "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,
                   "min_macos": 13, "sandbox_check": check, "required": False, "timeout": minutes}
                  for i, sets, desktop, check, minutes in VM] + SHORT
+          # walls=release: one Mac a chip, one build each. The Intel one runs its unit tests and the
+          # native sets first (`native`: before the Linux VM exists, as in their own rows), then all
+          # of vm-x64-guests and one short live case each for a stack, a volume, a project and an
+          # image. Those four stay in their big rows as well: a release that changes no sandbox code
+          # runs no big row, and still starts each of the four once.
+          RELEASE_CASES = {"sets": "services::files_stacks_come_up_and_talk",
+                           "desktop": "data::live::data_order_survives_stop_start service::project_live_repeat_start_makes_no_duplicates "
+                                      "image::images_live_public_pinned_pull_runs_offline"}
+          for e in ALL:
+              e["native"] = ""
+          row = {e["id"]: e for e in ALL}
+          RELEASE = [
+              # Its parts, each measured in its own row in December 2026, add up to 160 to 230 minutes.
+              {**row["vm-x64-guests"], "id": "release-x64", "group": "release", "required": True, "min_macos": 15, "timeout": 350,
+               "native": row["native-x64"]["sets"], "expect_level": row["native-x64"]["expect_level"], "lib": row["lib-x64"]["lib"],
+               "sets": f'{row["vm-x64-guests"]["sets"]} {RELEASE_CASES["sets"]}', "desktop": RELEASE_CASES["desktop"]},
+              {**row["native-arm64"], "id": "release-arm64", "group": "release", "lib": row["lib-arm64"]["lib"], "timeout": 240},
+          ]
+          # walls=big: every VM row a release leaves out (release/mac_rows.py asks for them).
+          BIG = [e for e in ALL if e["group"] == "vm" and e["id"] != "vm-x64-guests"]
           # The standard hosted Intel runner (the one whose VM gets DUCKY_TEST_VM_CPUS=1) can't bring
           # a cluster up inside the VM: kind never answered within the product's 600 s there, even
           # with a one-CPU cluster VM (run 50657906580). On that runner only, the row's cases are
           # skipped with this line; a larger runner or a real Mac still runs them.
           STANDARD_VM_RUNNER = "macos-15-intel"
           SKIP_ON_STANDARD = {"vm-x64-cluster": "Mac cluster cases - a cluster inside the VM does not start within 600 s on the standard GitHub Mac runner (run 50657906580); not tested on Mac"}
-          for e in ALL:
+          for e in ALL + RELEASE:
               e["skip"] = SKIP_ON_STANDARD.get(e["id"], "") if e["mode"] == "vm" and e["runner"] == STANDARD_VM_RUNNER else ""
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
-          for e in ALL:
+          for e in ALL + RELEASE:
               words = (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()
               if not words:
                   errors.append(f"{e['id']}: empty test filter list")
@@ -339,7 +367,8 @@ jobs:
                   errors.append(f"{e['id']}: Apple-silicon runners can't run a VM inside a VM")
               if not 0 < e["timeout"] <= 360:
                   errors.append(f"{e['id']}: timeout {e['timeout']} is outside GitHub's 1 to 360 minutes")
-          # A filter in two jobs runs twice; one in none would be lost from the gate.
+          # A filter in two jobs runs twice; one in none would be lost from the gate. RELEASE repeats
+          # these rows' filters on purpose.
           seen = {}
           for e in ALL:
               for w in (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split():
@@ -348,19 +377,20 @@ jobs:
                       errors.append(f"{e['id']}: filter {w} is already in {seen[key]}")
                   seen[key] = e["id"]
 
-          groups = {"native": {"native"}, "vm": {"vm"}, "all": {"native", "vm"}}.get(walls)
+          groups = {"native": {"native"}, "vm": {"vm"}, "all": {"native", "vm"}, "release": set(), "big": set()}.get(walls)
           if groups is None:
               errors.append(f"unknown walls selection {walls!r}")
               groups = set()
-          chosen = [e for e in ALL if groups and e["group"] in groups | {"always"}]
+          chosen = {"release": RELEASE, "big": BIG}.get(walls) or [e for e in ALL if groups and e["group"] in groups | {"always"}]
+          KNOWN = ALL + (RELEASE if walls == "release" else [])
           # `only`: just these jobs of the walls selection (a rerun of the red ones); lib-arm64
           # is then not forced in. Every other job is written down untested, as below.
           if only:
               in_walls = {e["id"] for e in chosen}
-              unknown = [i for i in only if i not in {e["id"] for e in ALL}]
+              unknown = [i for i in only if i not in {e["id"] for e in ALL + RELEASE}]
               outside = [i for i in only if i not in unknown and i not in in_walls]
               if unknown:
-                  errors.append(f"only names no job: {' '.join(unknown)} (jobs: {' '.join(e['id'] for e in ALL)})")
+                  errors.append(f"only names no job: {' '.join(unknown)} (jobs: {' '.join(e['id'] for e in ALL + RELEASE)})")
               if outside:
                   errors.append(f"only names jobs walls={walls} doesn't run: {' '.join(outside)}")
               chosen = [e for e in chosen if e["id"] in only]
@@ -375,10 +405,13 @@ jobs:
           # fails if it lists none in any. A lib job runs them as backend unit filters.
           # sandbox-check --full is the job's whole-PC check, not a case: a short run skips it.
           cases = os.environ.get("CASES", "").split()
-          for e in ALL:
+          for e in ALL + RELEASE:
               e["cases"] = False
           if cases:
               for e in chosen:
+                  # A release job runs them in its live sets alone, never as unit filters too.
+                  if e["group"] == "release":
+                      e["native"] = e["lib"] = ""
                   e["sets"] = " ".join(cases) if e["sets"] else ""
                   e["desktop"] = " ".join(cases) if e["desktop"] else ""
                   e["lib"] = " ".join(f"backend={w}" for w in cases) if e["lib"] else ""
@@ -391,7 +424,7 @@ jobs:
           disabled = [{"job": e["id"], "runner": e["runner"], "arch": e["arch"],
                        "sets": [{"name": s, "outcome": "untested", "cause": why}
                                 for s in (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()]}
-                      for e in ALL if e not in chosen]
+                      for e in KNOWN if e not in chosen]
           os.makedirs("walls-results", exist_ok=True)
           with open("walls-results/selection.json", "w", encoding="utf-8") as f:
               json.dump({"schema": "ducky.ci-result/1", "walls": walls, "sha": sha, "only": only, "cases": cases,
@@ -449,159 +482,14 @@ jobs:
           mkdir -p "$WALLS_ROOT" "$RESULTS"
           : > "$RESULTS/sets.jsonl"
 
-      # Records the host and decides whether this runner can run the job at all. A wrong runner
-      # (arch mismatch) fails; a runner that lacks a capability is recorded as unsupported.
-      - name: Runner capabilities
-        id: cap
-        env:
-          WANT_ARCH: ${{ matrix.arch }}
-          MODE: ${{ matrix.mode }}
-          MIN_MEM_GB: ${{ matrix.min_mem_gb }}
-          MIN_MACOS: ${{ matrix.min_macos }}
-          REQUIRED: ${{ matrix.required }}
+      # What runs a job's sets: one script, because a release's Intel job runs it twice (without
+      # and with the Linux VM). Each filter runs alone so its count is its own. libtest prints
+      # `running N tests`; a filter with no `running` line or N = 0 fails (an empty match is never
+      # a pass). The live sets run with --nocapture: a failing case's panic is in the log when it
+      # happens, not after the last case. Counts are read from libtest's own `test result:` lines.
+      - name: Test script
         run: |
-          os_ver="$(sw_vers -productVersion)"; os_build="$(sw_vers -buildVersion)"
-          machine="$(uname -m)"; mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-          cpus="$(sysctl -n hw.ncpu)"; hv="$(sysctl -n kern.hv_support 2>/dev/null || echo 0)"
-          case "$machine" in arm64) arch=arm64 ;; x86_64) arch=x64 ;; *) arch="$machine" ;; esac
-          {
-            echo "os_version=$os_ver"; echo "os_build=$os_build"; echo "arch=$arch"
-            echo "mem_gb=$mem_gb"; echo "cpus=$cpus"; echo "hv_support=$hv"
-          } >> "$GITHUB_OUTPUT"
-          echo "macOS $os_ver ($os_build) · $arch · ${mem_gb} GB · $cpus threads · kern.hv_support=$hv"
-          if [ "$arch" != "$WANT_ARCH" ]; then
-            echo "::error::runner is $arch, the job needs $WANT_ARCH: fix the runner label"; exit 1
-          fi
-          why=""
-          [ "${os_ver%%.*}" -ge "$MIN_MACOS" ] || why="macOS $os_ver is older than the required $MIN_MACOS"
-          if [ "$MODE" = native ] && [ ! -x /usr/bin/sandbox-exec ]; then why="no /usr/bin/sandbox-exec (Seatbelt)"; fi
-          if [ "$MODE" = vm ] && [ "$hv" != 1 ]; then why="no nested virtualization (kern.hv_support=$hv)"; fi
-          if [ "$mem_gb" -lt "$MIN_MEM_GB" ]; then why="${mem_gb} GB memory, the set needs ${MIN_MEM_GB} GB"; fi
-          if [ -n "$why" ]; then
-            echo "::warning::$JOB_ID unsupported on this runner: $why"
-            echo "ok=false" >> "$GITHUB_OUTPUT"; echo "limitation=$why" >> "$GITHUB_OUTPUT"
-            # The release gate needs these jobs: unsupported here fails, it never passes.
-            if [ "$REQUIRED" = true ]; then echo "::error::$JOB_ID is required and unsupported: $why"; exit 1; fi
-          else
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: dtolnay/rust-toolchain@master
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
-        with: { toolchain: "${{ inputs.rust_toolchain }}" }
-      - uses: Swatinem/rust-cache@v2
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
-        # The VM, native and unit jobs all build the backend's tests: one cache per chip.
-        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: walls, save-if: "${{ github.ref == 'refs/heads/main' }}" }
-
-      # No Lima is installed here: the product's set-up downloads its own pinned build into its
-      # tools folder and never starts a limactl from PATH.
-      - name: The VM switch
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}
-        run: |
-          mkdir -p "$LIMA_HOME"
-          # Forces the Linux VM even on macOS 15; Lima's own CI needs one CPU for vz on GitHub.
-          echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"
-          echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"  # the name the product's set-up reads (vm/macos.rs)
-
-      # A row this runner can't run (walls-select's SKIP_ON_STANDARD): nothing is built or started.
-      # One plain SKIPPED line with the count of cases goes to the log and the job summary, and
-      # each set is written down as skipped, never as passed. The count is the #[ignore] cases
-      # of walls_live whose test path holds the filter, as libtest would match them.
-      - name: Skipped on this runner
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip != '' }}
-        env:
-          SETS: ${{ matrix.sets }}
-          SKIP: ${{ matrix.skip }}
-        run: |
-          total=0
-          for f in $SETS; do
-            n=$(awk -v w="$f" '
-              FNR == 1 { m = FILENAME; sub(/.*\//, "", m); sub(/\.rs$/, "", m); ign = 0 }
-              /^#\[ignore/ { ign = 1; next }
-              ign && /^fn / { name = $2; sub(/\(.*/, "", name); p = (m == "walls_live" ? name : m "::" name); if (index(p, w)) c++; ign = 0; next }
-              !/^#\[/ { ign = 0 }
-              END { print c + 0 }' native_launcher/crates/backend/tests/walls_live.rs native_launcher/crates/backend/tests/walls_live/*.rs)
-            # An empty match is never a skip either: the filter must still name cases.
-            [ "$n" -gt 0 ] || { echo "::error::$JOB_ID: filter $f matches no walls_live case"; exit 1; }
-            total=$((total + n))
-            printf '{"target":"walls_live","name":"%s","outcome":"skipped","tests_matched":%s,"passed":0,"failed":0,"skipped":%s,"cause":"SKIPPED: %s"}\n' \
-              "$f" "$n" "$n" "$SKIP" >> "$RESULTS/sets.jsonl"
-          done
-          line="SKIPPED: $SKIP · $total cases skipped (walls_live filters: $SETS)"
-          echo "$line"
-          echo "::notice::$line"
-          echo "$line" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Build
-        id: build
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' && matrix.skip == '' }}
-        run: |
-          # The test build is all a row needs: the live cases (built here, so VM set-up's limit times
-          # the set-up only) and the Ducky-Backend they start, which also answers `sandbox-check` and
-          # removes the VM, as on Linux. The optimized build took up to an hour of every row on the
-          # Intel runners, and nothing but those two steps used it.
-          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
-
-      # The VM's Fedora image, kept from the first job that got it, as linux-tests.yml does: Lima
-      # checks its digest either way. Saved right after the set-up, so the queued jobs find it.
-      - name: Kept VM image
-        id: vm_image
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/Library/Caches/lima
-          key: lima-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native_launcher/crates/backend/src/sandbox/vm/macos.rs') }}
-          restore-keys: lima-image-${{ runner.os }}-${{ runner.arch }}-
-
-      # VM jobs: no case sets Ducky's Linux VM up, so the product does it first, through the live
-      # case that calls its own set-up, in the data folder and environment the VM cases then use.
-      # Failed: the product's own reason goes into the result row as "reason", every set of the
-      # job is recorded as failed with it, and the sets are not run (they would all fail on the
-      # same line). The case itself waits at most 25 minutes.
-      - name: VM set-up
-        id: vm_setup
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}
-        timeout-minutes: 35
-        env:
-          WALLS_LIVE_SETUP_VM: "1"
-        run: |
-          out="$WALLS_ROOT/vm-setup.log"
-          set +e
-          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- --ignored --exact guests::setup_vm_on_a_fresh_machine --nocapture 2>&1 | tee "$out"
-          rc=${PIPESTATUS[0]}
-          set -e
-          if [ "$rc" -eq 0 ] && grep -q 'guests::setup_vm_on_a_fresh_machine: ready after' "$out"; then exit 0; fi
-          # The panic's own text: the line after libtest's "panicked at <file>:<line>".
-          reason=$(grep -A1 'panicked at' "$out" | sed -n 2p | tr -d '\r')
-          [ -n "$reason" ] || reason="cargo test exited $rc without the ready line"
-          echo "reason=$reason" >> "$GITHUB_OUTPUT"
-          echo "::error::VM set-up failed: $reason"
-          exit 1
-
-      - name: Keep the VM image
-        if: ${{ steps.vm_setup.outcome == 'success' && steps.vm_image.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/Library/Caches/lima
-          key: ${{ steps.vm_image.outputs.cache-primary-key }}
-
-      # Each filter runs alone so its count is its own. libtest prints `running N tests`; a filter
-      # with no `running` line or N = 0 fails (an empty match is never a pass). The live sets run
-      # with --nocapture: a failing case's panic is in the log when it happens, not after the
-      # last case. Counts are read from libtest's own `test result:` lines only.
-      - name: Test sets
-        if: ${{ steps.cap.outputs.ok == 'true' && steps.vm_setup.outcome != 'failure' && matrix.skip == '' }}
-        env:
-          SETS: ${{ matrix.sets }}
-          DESKTOP: ${{ matrix.desktop }}
-          LIB: ${{ matrix.lib }}
-          EXPECT_LEVEL: ${{ matrix.expect_level }}
-          # report_level writes its one JSON object here; the result row keeps it.
-          LEVEL_FILE: ${{ github.workspace }}/walls-results/level.json
-          MODE: ${{ matrix.mode }}
-          CASES_MODE: ${{ matrix.cases }}
-        run: |
+          cat > "$WALLS_ROOT/sets.sh" <<'SETS_SH'
           # VM jobs: every VM case uses the data folder VM set-up used (the product's own,
           # app_data_dir), as Windows' vm-fallback jobs do; without it each case looked in a
           # fresh root of its own and found no VM ("Linux VM is not ready").
@@ -667,6 +555,172 @@ jobs:
             done
           fi
           exit $bad
+          SETS_SH
+
+      # Records the host and decides whether this runner can run the job at all. A wrong runner
+      # (arch mismatch) fails; a runner that lacks a capability is recorded as unsupported.
+      - name: Runner capabilities
+        id: cap
+        env:
+          WANT_ARCH: ${{ matrix.arch }}
+          MODE: ${{ matrix.mode }}
+          NATIVE: ${{ matrix.native }}
+          MIN_MEM_GB: ${{ matrix.min_mem_gb }}
+          MIN_MACOS: ${{ matrix.min_macos }}
+          REQUIRED: ${{ matrix.required }}
+        run: |
+          os_ver="$(sw_vers -productVersion)"; os_build="$(sw_vers -buildVersion)"
+          machine="$(uname -m)"; mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+          cpus="$(sysctl -n hw.ncpu)"; hv="$(sysctl -n kern.hv_support 2>/dev/null || echo 0)"
+          case "$machine" in arm64) arch=arm64 ;; x86_64) arch=x64 ;; *) arch="$machine" ;; esac
+          {
+            echo "os_version=$os_ver"; echo "os_build=$os_build"; echo "arch=$arch"
+            echo "mem_gb=$mem_gb"; echo "cpus=$cpus"; echo "hv_support=$hv"
+          } >> "$GITHUB_OUTPUT"
+          echo "macOS $os_ver ($os_build) · $arch · ${mem_gb} GB · $cpus threads · kern.hv_support=$hv"
+          if [ "$arch" != "$WANT_ARCH" ]; then
+            echo "::error::runner is $arch, the job needs $WANT_ARCH: fix the runner label"; exit 1
+          fi
+          why=""
+          [ "${os_ver%%.*}" -ge "$MIN_MACOS" ] || why="macOS $os_ver is older than the required $MIN_MACOS"
+          if { [ "$MODE" = native ] || [ -n "$NATIVE" ]; } && [ ! -x /usr/bin/sandbox-exec ]; then why="no /usr/bin/sandbox-exec (Seatbelt)"; fi
+          if [ "$MODE" = vm ] && [ "$hv" != 1 ]; then why="no nested virtualization (kern.hv_support=$hv)"; fi
+          if [ "$mem_gb" -lt "$MIN_MEM_GB" ]; then why="${mem_gb} GB memory, the set needs ${MIN_MEM_GB} GB"; fi
+          if [ -n "$why" ]; then
+            echo "::warning::$JOB_ID unsupported on this runner: $why"
+            echo "ok=false" >> "$GITHUB_OUTPUT"; echo "limitation=$why" >> "$GITHUB_OUTPUT"
+            # The release gate needs these jobs: unsupported here fails, it never passes.
+            if [ "$REQUIRED" = true ]; then echo "::error::$JOB_ID is required and unsupported: $why"; exit 1; fi
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@master
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
+        with: { toolchain: "${{ inputs.rust_toolchain }}" }
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
+        # The VM, native and unit jobs all build the backend's tests: one cache per chip.
+        with: { workspaces: native_launcher, cache-on-failure: true, shared-key: walls, save-if: "${{ github.ref == 'refs/heads/main' }}" }
+
+      # A row this runner can't run (walls-select's SKIP_ON_STANDARD): nothing is built or started.
+      # One plain SKIPPED line with the count of cases goes to the log and the job summary, and
+      # each set is written down as skipped, never as passed. The count is the #[ignore] cases
+      # of walls_live whose test path holds the filter, as libtest would match them.
+      - name: Skipped on this runner
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip != '' }}
+        env:
+          SETS: ${{ matrix.sets }}
+          SKIP: ${{ matrix.skip }}
+        run: |
+          total=0
+          for f in $SETS; do
+            n=$(awk -v w="$f" '
+              FNR == 1 { m = FILENAME; sub(/.*\//, "", m); sub(/\.rs$/, "", m); ign = 0 }
+              /^#\[ignore/ { ign = 1; next }
+              ign && /^fn / { name = $2; sub(/\(.*/, "", name); p = (m == "walls_live" ? name : m "::" name); if (index(p, w)) c++; ign = 0; next }
+              !/^#\[/ { ign = 0 }
+              END { print c + 0 }' native_launcher/crates/backend/tests/walls_live.rs native_launcher/crates/backend/tests/walls_live/*.rs)
+            # An empty match is never a skip either: the filter must still name cases.
+            [ "$n" -gt 0 ] || { echo "::error::$JOB_ID: filter $f matches no walls_live case"; exit 1; }
+            total=$((total + n))
+            printf '{"target":"walls_live","name":"%s","outcome":"skipped","tests_matched":%s,"passed":0,"failed":0,"skipped":%s,"cause":"SKIPPED: %s"}\n' \
+              "$f" "$n" "$n" "$SKIP" >> "$RESULTS/sets.jsonl"
+          done
+          line="SKIPPED: $SKIP · $total cases skipped (walls_live filters: $SETS)"
+          echo "$line"
+          echo "::notice::$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build
+        id: build
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' && matrix.skip == '' }}
+        run: |
+          # The test build is all a row needs: the live cases (built here, so VM set-up's limit times
+          # the set-up only) and the Ducky-Backend they start, which also answers `sandbox-check` and
+          # removes the VM, as on Linux. The optimized build took up to an hour of every row on the
+          # Intel runners, and nothing but those two steps used it.
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
+
+      # A release's Intel job only: what its own rows run without a Linux VM, before there is one.
+      # Red, the VM's sets still run, so one run names every part that fails.
+      - name: Native sets and unit tests
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.native != '' }}
+        env:
+          SETS: ${{ matrix.native }}
+          DESKTOP: ""
+          LIB: ${{ matrix.lib }}
+          EXPECT_LEVEL: ${{ matrix.expect_level }}
+          LEVEL_FILE: ${{ github.workspace }}/walls-results/level.json
+          MODE: native
+          CASES_MODE: "false"
+        run: bash -e "$WALLS_ROOT/sets.sh"
+
+      # No Lima is installed here: the product's set-up downloads its own pinned build into its
+      # tools folder and never starts a limactl from PATH.
+      - name: The VM switch
+        if: ${{ !cancelled() && steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}
+        run: |
+          mkdir -p "$LIMA_HOME"
+          # Forces the Linux VM even on macOS 15; Lima's own CI needs one CPU for vz on GitHub.
+          echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"
+          echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"  # the name the product's set-up reads (vm/macos.rs)
+
+      # The VM's Fedora image, kept from the first job that got it, as linux-tests.yml does: Lima
+      # checks its digest either way. Saved right after the set-up, so the queued jobs find it.
+      - name: Kept VM image
+        id: vm_image
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.mode == 'vm' && matrix.skip == '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/lima
+          key: lima-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native_launcher/crates/backend/src/sandbox/vm/macos.rs') }}
+          restore-keys: lima-image-${{ runner.os }}-${{ runner.arch }}-
+
+      # VM jobs: no case sets Ducky's Linux VM up, so the product does it first, through the live
+      # case that calls its own set-up, in the data folder and environment the VM cases then use.
+      # Failed: the product's own reason goes into the result row as "reason", every set of the
+      # job is recorded as failed with it, and the sets are not run (they would all fail on the
+      # same line). The case itself waits at most 25 minutes.
+      - name: VM set-up
+        id: vm_setup
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.mode == 'vm' && matrix.skip == '' }}
+        timeout-minutes: 35
+        env:
+          WALLS_LIVE_SETUP_VM: "1"
+        run: |
+          out="$WALLS_ROOT/vm-setup.log"
+          set +e
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- --ignored --exact guests::setup_vm_on_a_fresh_machine --nocapture 2>&1 | tee "$out"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ] && grep -q 'guests::setup_vm_on_a_fresh_machine: ready after' "$out"; then exit 0; fi
+          # The panic's own text: the line after libtest's "panicked at <file>:<line>".
+          reason=$(grep -A1 'panicked at' "$out" | sed -n 2p | tr -d '\r')
+          [ -n "$reason" ] || reason="cargo test exited $rc without the ready line"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "::error::VM set-up failed: $reason"
+          exit 1
+
+      - name: Keep the VM image
+        if: ${{ !cancelled() && steps.vm_setup.outcome == 'success' && steps.vm_image.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/lima
+          key: ${{ steps.vm_image.outputs.cache-primary-key }}
+
+      - name: Test sets
+        if: ${{ !cancelled() && steps.cap.outputs.ok == 'true' && (matrix.mode == 'lib' || steps.build.outcome == 'success') && (matrix.mode != 'vm' || steps.vm_setup.outcome == 'success') && matrix.skip == '' }}
+        env:
+          SETS: ${{ matrix.sets }}
+          DESKTOP: ${{ matrix.desktop }}
+          LIB: ${{ matrix.native == '' && matrix.lib || '' }}
+          EXPECT_LEVEL: ${{ matrix.expect_level }}
+          # report_level writes its one JSON object here; the result row keeps it.
+          LEVEL_FILE: ${{ github.workspace }}/walls-results/level.json
+          MODE: ${{ matrix.mode }}
+          CASES_MODE: ${{ matrix.cases }}
+        run: bash -e "$WALLS_ROOT/sets.sh"
 
       # Runs whenever the build succeeded, also after a failed test set; its exit is recorded.
       - name: sandbox-check --full
@@ -737,6 +791,7 @@ jobs:
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
           MODE: ${{ matrix.mode }}
+          NATIVE: ${{ matrix.native }}
           SETS: ${{ matrix.sets }}
           DESKTOP: ${{ matrix.desktop }}
           LIB: ${{ matrix.lib }}
@@ -772,7 +827,7 @@ jobs:
           results = Path(env["RESULTS"]); results.mkdir(parents=True, exist_ok=True)
           sets_file = results / "sets.jsonl"
           ran = [json.loads(l) for l in sets_file.read_text().splitlines() if l.strip()] if sets_file.exists() else []
-          expected = [("walls_live", s) for s in env["SETS"].split()] + \
+          expected = [("walls_live", s) for s in env["NATIVE"].split() + env["SETS"].split()] + \
                      [("desktop_cases", s) for s in env["DESKTOP"].split()] + \
                      [(p.split("=")[0] + "-lib", p.split("=", 1)[1] or "all") for p in env["LIB"].split()]
           if env["SANDBOX_CHECK"] == "true":
