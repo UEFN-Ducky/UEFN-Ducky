@@ -1897,7 +1897,7 @@ mod tests {
         }
         assert_eq!(paths::norm(&copy.join("out")), paths::norm(&outside));
         assert_eq!(paths::norm(&copy.join("own")), paths::norm(&copy.join("store")), "its own old sandbox became the copy");
-        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default(), on: AtomicBool::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
+        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), ..Fake::new(&w.disk) }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
         assert!(outside.join("kept.txt").is_file() && copy.join("own").join("kept.txt").is_file());
     }
 
