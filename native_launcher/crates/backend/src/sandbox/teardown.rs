@@ -23,6 +23,10 @@ pub enum Why {
     Cancel,
     /// The chat's sandbox is cleared (or the chat deleted): everything of that chat.
     Clear,
+    /// Nobody used the sandbox for a while (`sweep`) and nobody asked for this: what belongs to
+    /// the folder goes with it. Clusters and the person's saved variables stay, and a sleeping
+    /// VM is left asleep.
+    Unused,
     /// Ducky quits: every sandbox program and forward; worktrees and boxes stay for next time.
     Shutdown,
 }
@@ -42,7 +46,7 @@ pub struct Steps {
 pub const fn steps(why: Why) -> Steps {
     match why {
         Why::Cancel => Steps { terminals: true, programs: false, relays: false, worktrees: false, vm_box: false, sweep: false },
-        Why::Clear => Steps { terminals: true, programs: true, relays: true, worktrees: true, vm_box: true, sweep: true },
+        Why::Clear | Why::Unused => Steps { terminals: true, programs: true, relays: true, worktrees: true, vm_box: true, sweep: true },
         Why::Shutdown => Steps { terminals: false, programs: true, relays: true, worktrees: false, vm_box: false, sweep: false },
     }
 }
@@ -87,7 +91,13 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
     if todo.worktrees {
         answer["worktrees_removed"] = json!(gitops::remove_worktrees(conv_id).await);
     }
-    if todo.vm_box {
+    if todo.vm_box && why == Why::Unused {
+        if vm_is_up().await {
+            answer["box_removed"] = json!(remove_box(conv_id).await == Ok(true));
+            answer["networks_left"] = leave_networks(conv_id).await;
+        }
+        forget_made(conv_id).await;
+    } else if todo.vm_box {
         // While the sandbox folder is still there: a cluster's claims are checked against it.
         let (removed, kept) = super::tools::clear_chat_clusters(conv_id).await;
         for (key, rows) in [("clusters_removed", removed), ("clusters_kept", kept)] {
@@ -123,17 +133,29 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
     answer
 }
 
-/// What Ducky saved for a chat's sandbox outside its folder: the template it started from, how
-/// far its kit is, its variables and its meters' history.
-pub async fn forget_choices(conv_id: &str) {
+/// What Ducky saved about a sandbox's folder outside it: the template it started from, how far
+/// its kit is and its meters' history.
+async fn forget_made(conv_id: &str) {
     let cid = conv_id.to_string();
-    let done = tokio::task::spawn_blocking(move || {
+    let _ = tokio::task::spawn_blocking(move || {
         super::templates::forget(&cid);
         super::kit::forget(&cid);
         super::stats_tool::forget_sandbox(&cid);
-        super::env_store::forget(&cid)
     })
     .await;
+}
+
+/// The VM answers without being started. Never set up: it does not.
+async fn vm_is_up() -> bool {
+    tokio::task::spawn_blocking(|| !super::vm_asleep(super::vm::production().as_deref())).await.unwrap_or(false)
+}
+
+/// Everything Ducky saved for a chat's sandbox outside its folder ([`forget_made`]), the
+/// variables the person saved for it too.
+pub async fn forget_choices(conv_id: &str) {
+    forget_made(conv_id).await;
+    let cid = conv_id.to_string();
+    let done = tokio::task::spawn_blocking(move || super::env_store::forget(&cid)).await;
     if let Ok(Err(why)) = done {
         eprintln!("[sandbox] the saved variables of {conv_id} stay: {why}");
     }
@@ -237,6 +259,20 @@ mod tests {
     #[test]
     fn a_clear_ends_everything_of_that_chat() {
         assert_eq!(steps(Why::Clear), Steps { terminals: true, programs: true, relays: true, worktrees: true, vm_box: true, sweep: true });
+    }
+
+    /// The sweep used the full clear: after two days it took a chat's clusters down and forgot
+    /// the variables the person had saved for it.
+    #[test]
+    fn an_unused_sandbox_takes_no_cluster_and_no_saved_variable_with_it() {
+        let source = include_str!("teardown.rs");
+        let chat = &source[source.find("async fn chat_with(").unwrap()..];
+        let unused = &chat[chat.find("if todo.vm_box && why == Why::Unused {").unwrap()..chat.find("} else if todo.vm_box {").unwrap()];
+        assert!(!unused.contains("clear_chat_clusters") && !unused.contains("forget_choices"), "{unused}");
+        let (up, asked) = (unused.find("if vm_is_up().await {").unwrap(), unused.find("remove_box(").unwrap());
+        assert!(up < asked && asked < unused.find("leave_networks(").unwrap(), "a sleeping VM is asked nothing: {unused}");
+        let made = &source[source.find("async fn forget_made(").unwrap()..];
+        assert!(!made[..made.find("\n}\n").unwrap()].contains("env_store"));
     }
 
     #[test]
@@ -362,6 +398,7 @@ mod tests {
         let source = include_str!("teardown.rs");
         let chat = &source[source.find("async fn chat_with(").unwrap()..];
         let chat = &chat[..chat.find("\n}\n").unwrap()];
+        let chat = &chat[chat.find("} else if todo.vm_box {").unwrap()..];
         let (boxed, left) = (chat.find("if todo.vm_box {").unwrap(), chat.find("leave_networks(conv_id).await").unwrap());
         assert!(boxed < left && left < chat.find("if todo.sweep {").unwrap());
         let (clusters, gone, choices) = (chat.find("clear_chat_clusters(conv_id)").unwrap(), chat.find("remove_box(conv_id)").unwrap(), chat.find("forget_choices(conv_id)").unwrap());

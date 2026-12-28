@@ -844,15 +844,6 @@ fn program_rows(progs: &[Arc<crate::sandbox::programs::Program>], procs: &Table,
     progs.iter().zip(&trees).map(row).collect()
 }
 
-/// `service.prune`: clears what `sandbox::prunable` names. The chats removed, or why none was.
-async fn prune_sandboxes(api: &Arc<Api>) -> Result<Vec<String>, String> {
-    let stale = crate::sandbox::prunable(api).await?;
-    for id in &stale {
-        crate::sandbox::call(api, "clear", &Fields::from_iter([("conv_id".to_string(), json!(id))])).await;
-    }
-    Ok(stale)
-}
-
 /// `stop_sandbox` (one chat's programs, or every chat's for `all` or none) and
 /// `prune_sandboxes`, with the app's memory before and after.
 async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
@@ -860,7 +851,7 @@ async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
     let before = rss().await;
     let mut done = Fields::from_iter([("ok".to_string(), true.into()), ("action".to_string(), action.into())]);
     if action == "prune_sandboxes" {
-        let (removed, kept) = match prune_sandboxes(api).await {
+        let (removed, kept) = match crate::sandbox::prune(api).await {
             Ok(removed) => (removed, None),
             Err(why) => (Vec::new(), Some(why)),
         };

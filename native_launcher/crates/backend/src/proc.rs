@@ -127,6 +127,11 @@ const THE_PERSONS: [&str; 13] = [
     "robloxstudio",
 ];
 
+/// The person plays Fortnite now: work on the disk that can wait, waits.
+pub fn game_runs(procs: &Table) -> bool {
+    procs.values().any(|proc| proc.name.to_lowercase().starts_with("fortniteclient"))
+}
+
 /// [`tree`] of a Ducky process, for what Ducky itself uses: a program the person works in is
 /// theirs, and what it started too, though Ducky opened it (Dec 2026: with UEFN opened from
 /// Ducky, Ducky "used 38.9 GB", nearly all of it UEFN's and Fortnite's).
@@ -769,6 +774,8 @@ mod tests {
         };
         assert_eq!(sorted(own_tree(&procs, 10)), [10, 11, 15, 16], "UEFN, its game and its helper, and Blender are the person's");
         assert_eq!(sorted(tree(&procs, 10)), [10, 11, 12, 13, 14, 15, 16, 17], "stopping a tree still finds all of it");
+        assert!(game_runs(&procs));
+        assert!(!game_runs(&procs.into_iter().filter(|(pid, _)| *pid != 13).collect()), "UEFN alone is no game");
     }
 
     #[test]

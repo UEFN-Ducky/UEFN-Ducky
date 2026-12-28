@@ -1470,6 +1470,13 @@ impl Manager {
         picked
     }
 
+    /// A live terminal whose start folder `inside` picks runs a command now, or one it left in
+    /// its background.
+    pub fn works_where(&self, inside: impl Fn(&str) -> bool) -> bool {
+        let live: Vec<Arc<Session>> = locked(&self.sessions).iter().map(|entry| Arc::clone(&entry.session)).collect();
+        live.iter().any(|session| session.is_alive() && (session.is_busy() || session.ran_background()) && inside(&session.cwd))
+    }
+
     /// `set_visible_terminals`: the terminals window `viewer_id` shows now; output to the
     /// others is held (one status frame a second) and replayed when one is shown.
     pub async fn set_visible_terminals(&self, session_ids: &[String], viewer_id: &str) {

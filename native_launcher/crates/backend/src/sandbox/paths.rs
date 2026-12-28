@@ -470,10 +470,13 @@ pub fn touch(path: &Path) {
     let _ = std::fs::write(path.join(TOUCH), format!("{}", now() as i64));
 }
 
+/// When the sandbox was last used. A mark that can't be read (a power cut leaves it empty) counts
+/// from when it was written: the folder's own time can be weeks older.
 pub fn last_used(path: &Path) -> f64 {
+    let written = |path: &Path| path.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |at| at.as_secs_f64());
     match std::fs::read_to_string(path.join(TOUCH)).ok().and_then(|text| text.trim().parse::<f64>().ok()) {
         Some(at) => at,
-        None => path.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |at| at.as_secs_f64()),
+        None => written(&path.join(TOUCH)).max(written(path)),
     }
 }
 
@@ -1294,6 +1297,15 @@ pub(super) mod tests {
         assert!(now() - last_used(&dir) > PRUNE_AFTER_S, "and takes it on its next round");
         touch(&dir);
         assert!(!is_gone(&dir), "the chat used its sandbox again");
+        // A power cut emptied the mark: used when it was written, not when the folder was made.
+        std::fs::write(dir.join(TOUCH), "").unwrap();
+        let week = SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+        let mark = std::fs::OpenOptions::new().write(true).open(dir.join(TOUCH)).unwrap();
+        mark.set_modified(week).unwrap();
+        assert!(now() - last_used(&dir) < 60.0, "the folder is newer");
+        mark.set_modified(SystemTime::now() + Duration::from_secs(600)).unwrap();
+        assert!(last_used(&dir) > now() + 500.0, "the mark is newer");
+        drop(mark);
         let _ = std::fs::remove_dir_all(dir);
     }
 

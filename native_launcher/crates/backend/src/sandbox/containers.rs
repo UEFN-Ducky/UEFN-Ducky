@@ -280,6 +280,11 @@ impl Saved {
         self.rows.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, r)| r.clone()).collect()
     }
 
+    /// Every chat with a saved container.
+    pub fn chats(&self) -> Vec<String> {
+        self.rows.lock().unwrap_or_else(|p| p.into_inner()).keys().filter_map(|key| key.split_once('\n')).map(|(chat, _)| chat.to_string()).collect()
+    }
+
     fn put(&self, chat: &str, record: Record) -> Result<(), String> {
         self.change(|rows| {
             rows.insert(row_key(chat, &record.spec.name), record);
@@ -1411,6 +1416,12 @@ pub(crate) fn live_volumes() -> Result<&'static Volumes, String> {
 pub fn volumes_of(chat: &str, container: &str) -> Vec<String> {
     let all = live_volumes().map(|volumes| volumes.list(chat)).unwrap_or_default();
     all.into_iter().filter(|v| v.mounts.iter().any(|mounted| mounted == container)).map(|v| v.key.name).collect()
+}
+
+/// Every chat with a container saved on this PC. `Err`: the list can't be read, so nobody can
+/// say that a chat has none.
+pub fn container_owners() -> Result<Vec<String>, String> {
+    Ok(live_saved()?.chats())
 }
 
 /// Every chat owning a volume in the live index; none when it can't be opened.
