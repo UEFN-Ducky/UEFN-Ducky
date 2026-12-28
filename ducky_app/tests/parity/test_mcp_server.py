@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -47,6 +48,7 @@ class FakeToolServer:
         self.rows = _rows()
         self.hellos: list[dict[str, Any]] = []
         self.release = threading.Event()
+        self.answering: list[threading.Thread] = []  # one thread a request, as the daemon has
         self.sock = socket.create_server(("127.0.0.1", 0))
         port = self.sock.getsockname()[1]
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -66,6 +68,7 @@ class FakeToolServer:
         from backend.bridge.shared_mcp import read_frame, write_frame
 
         lock = threading.Lock()
+        mine: list[threading.Thread] = []
 
         def send(payload: dict[str, Any]) -> None:
             with lock:
@@ -89,10 +92,15 @@ class FakeToolServer:
                 if msg.get("op") == "bye":
                     return
                 if msg.get("op") == "mcp":
-                    threading.Thread(target=answer, args=(msg,), daemon=True).start()
+                    thread = threading.Thread(target=answer, args=(msg,), daemon=True)
+                    thread.start()
+                    mine.append(thread)
+                    self.answering.append(thread)
         except (OSError, EOFError, ValueError):
             return
         finally:
+            for thread in mine:
+                thread.join()  # never close under an answer on its way
             conn.close()
 
     def _answer(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -106,6 +114,7 @@ class FakeToolServer:
         elif method == "tools/call":
             if params.get("name") == "hang":
                 self.release.wait(60)
+                time.sleep(0.2)  # a busy PC wakes this thread late: its answer still has to find the link open
             if params.get("name") == "broken":
                 return {"op": "mcp", "id": msg.get("id"), "error": {"code": -32000, "message": "broken tool"}}
             text = json.dumps({"name": params.get("name"), "arguments": params.get("arguments")}, sort_keys=True)
@@ -113,6 +122,13 @@ class FakeToolServer:
         else:
             result = {}
         return {"op": "mcp", "id": msg.get("id"), "result": result}
+
+    def finish_calls(self) -> None:
+        """Let the hung calls go and wait until every answer is out, while the client still listens."""
+        self.release.set()
+        for thread in list(self.answering):
+            thread.join(10)
+            assert not thread.is_alive(), "a call got no answer out"
 
     def close(self) -> None:
         self.release.set()
@@ -253,7 +269,7 @@ def test_a_hung_call_holds_no_other(client, tool_server) -> None:
         answers = client.send([hang, quick], [201], timeout=10)
         assert answers[201]["result"]["isError"] is False
     finally:
-        tool_server.release.set()  # the backend ends only once its requests have
+        tool_server.finish_calls()  # the backend ends only once its requests have
 
 
 def test_a_tool_server_error(client) -> None:
