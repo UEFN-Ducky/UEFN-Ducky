@@ -2027,8 +2027,14 @@ fn persons_helm(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi
     names.filter(|name| name.to_string_lossy().to_ascii_uppercase().starts_with("HELM_")).collect()
 }
 
-/// Runs a program with its environment and none of [`persons_helm`]; Ok(stdout), else Err(what it
-/// said, its error lines first and any Go stack trace left out: [`super::said::telling`]).
+/// Why a program failed: what it said, its error lines first and any Go stack trace left out
+/// ([`super::said::telling`]), or its exit code when nothing it said is a reason.
+fn why_failed(said: &str, status: std::process::ExitStatus) -> String {
+    super::said::or_exit_code(super::said::telling(said, 600), "it", status.code())
+}
+
+/// Runs a program with its environment and none of [`persons_helm`]; Ok(stdout), else
+/// Err([`why_failed`]).
 async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64) -> Result<String, String> {
     let mut command = tokio::process::Command::new(exe);
     for name in persons_helm(std::env::vars_os().map(|(name, _)| name)) {
@@ -2043,7 +2049,7 @@ async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64
         Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         Ok(Ok(out)) => {
             let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-            Err(format!("{shown}: {}", super::said::telling(&said, 600)))
+            Err(format!("{shown}: {}", why_failed(&said, out.status)))
         }
         Ok(Err(error)) => Err(format!("{shown}: {error}")),
         Err(_) => Err(format!("{shown} took longer than {seconds} s")),
@@ -2102,7 +2108,7 @@ async fn run_logged(exe: &Path, args: &[String], env: &[(String, String)], secon
     let shown = format!("{program} {}", args.iter().take(2).cloned().collect::<Vec<_>>().join(" "));
     match tokio::time::timeout(Duration::from_secs(seconds), command.status()).await {
         Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(_)) => Err(format!("{shown}: {}", super::said::telling(&said_since(log, from), 600))),
+        Ok(Ok(status)) => Err(format!("{shown}: {}", why_failed(&said_since(log, from), status))),
         Ok(Err(error)) => Err(format!("{shown}: {error}")),
         Err(_) => {
             let last = read_step(log, from).map(|step| format!("; its last words: {step}")).unwrap_or_default();
@@ -4499,6 +4505,25 @@ mod tests {
         assert!(all.contains(&format!("shell|--workdir|/|ducky-k8s|sudo|sh|-c|mkdir -p '{GUEST_ROOT}/kube'")), "{all}");
         assert!(all.contains(&format!("'{}' '--kubeconfig' '{GUEST_ROOT}/kube/c1.kubeconfig' 'get' 'pods'; code=$?", tools.kubectl.display())), "{all}");
         assert!(!all.contains("copy|"), "a plain command copies nothing: {all}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// WSL's warning about a folder of the PC's PATH is no reason: alone, the exit code is told.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_cluster_program_never_gives_an_empty_reason() {
+        let dir = scratch();
+        let (sh, script, log) = (Path::new("/bin/sh"), dir.join("fails"), dir.join("words.log"));
+        let warning = r"wsl: Failed to translate 'X:\Program Files\X'";
+        let real = r"wsl: Failed to mount 'X:\', see dmesg for more details.";
+        for (said, reason) in [(warning.to_string(), "it ended with exit code 7"), (format!("{warning}\n{real}"), real)] {
+            std::fs::write(&script, format!("cat >&2 <<'END'\n{said}\nEND\nexit 7\n")).unwrap();
+            let args = [script.to_string_lossy().into_owned()];
+            let told = [run(sh, &args, &[], 30).await.unwrap_err(), run_logged(sh, &args, &[], 30, &log).await.unwrap_err()];
+            for told in told {
+                assert_eq!(told, format!("sh {}: {reason}", args[0]));
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
