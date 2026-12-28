@@ -157,6 +157,13 @@ pub(super) async fn deliver(api: &Arc<Api>, receiver: &str) {
         }
         tokio::time::sleep(Duration::from_secs_f64(wait + 0.05)).await;
     }
+    // Boxed only now: every letter waits above by itself, up to five minutes, and each kept the
+    // room of the whole hand-over all that time (7 KB a letter).
+    Box::pin(hand_over(api, &mail, receiver)).await;
+}
+
+/// The mail that waits, as `receiver`'s next turn.
+async fn hand_over(api: &Arc<Api>, mail: &broker::Broker, receiver: &str) {
     let Some(chat) = crate::agent::plans::team::chat(api, receiver).await else { return };
     if truthy(&chat["is_group"]) || chat["folder_id"].as_str().is_some_and(|f| f.trim() == "archive") {
         return;
@@ -386,6 +393,16 @@ mod tests {
 
     fn env(sender: &str, receiver: &str, body: &str) -> Envelope {
         Envelope { id: "i".into(), sender_conv_id: sender.into(), receiver_conv_id: receiver.into(), body: body.into(), response_id: String::new(), is_notice: false, enqueued_at: 0.0, is_report: false, fyi: false, redelivery: false, urgent: false }
+    }
+
+    #[tokio::test]
+    async fn a_letter_that_waits_for_more_takes_little_memory() {
+        let dir = std::env::temp_dir().join(format!("ducky-deliver-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let mail = broker::shared(&api).await.unwrap();
+        let (waits, hands_over) = (std::mem::size_of_val(&deliver(&api, "b")), std::mem::size_of_val(&hand_over(&api, &mail, "b")));
+        assert!(waits < 1024 && waits < hands_over, "a waiting letter takes {waits} bytes, its hand-over {hands_over}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
