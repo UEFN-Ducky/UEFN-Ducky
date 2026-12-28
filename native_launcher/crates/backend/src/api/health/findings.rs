@@ -447,6 +447,19 @@ pub fn findings(snap: &Value, now: f64) -> Vec<Value> {
             "Close what you don't need among the top apps listed.",
         ));
     }
+    let left = low_memory::Left {
+        ram: num(&pc["memory_free_gb"]),
+        total: pc["memory_total_gb"].as_f64(),
+        promise: pc["promise_left_gb"].as_f64().zip(pc["promise_limit_gb"].as_f64()),
+    };
+    if let Some((free, limit)) = left.promised().filter(|(free, _)| *free < low_memory::warn_below_gb(left.total)) {
+        out.push(finding(
+            "high",
+            format!("{}.", low_memory::promise_text(free, limit)),
+            "A program reserves memory when it asks for it, used or not. With none left, programs and the PC crash while RAM still looks free.",
+            "Start no builds or other big programs. Only closing a program gives its share back; UEFN's too, so ask the person to save and reopen it when it holds the most.",
+        ));
+    }
     let ended = int(&pc["ended_held"]);
     if ended > ENDED_HELD {
         out.push(finding(
@@ -528,6 +541,17 @@ mod tests {
         assert_eq!((&bad["severity"], &bad["what"]), (&json!("high"), &json!("Windows still holds about 397,000 programs that have ended.")));
         assert_eq!(found(25_000).expect("a finding")["severity"], "medium");
         assert!(found(900).is_none());
+    }
+
+    #[test]
+    fn promises_running_out_are_high_while_ram_looks_free() {
+        let found = |left: Value| {
+            let pc = json!({"memory_used_percent": 58.0, "memory_total_gb": 63.7, "memory_free_gb": 26.6, "promise_left_gb": left, "promise_limit_gb": 84.3});
+            findings(&json!({"pc": pc}), 0.0).into_iter().find(|f| pystr(&f["what"]).starts_with("Programs have reserved"))
+        };
+        let short = found(json!(4.1)).expect("a finding");
+        assert_eq!((&short["severity"], &short["what"]), (&json!("high"), &json!("Programs have reserved almost all of this PC's memory: 4.1 GB of 84 GB left.")));
+        assert!(found(json!(20.0)).is_none() && found(Value::Null).is_none(), "room, or no limit: nothing said");
     }
 
     #[test]

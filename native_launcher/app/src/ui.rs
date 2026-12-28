@@ -318,8 +318,8 @@ impl Host for UiHost {
         if std::env::var_os(SKIP_LOW_MEMORY_ENV).is_some_and(|v| !v.is_empty()) {
             return None;
         }
-        let (total, free) = backend::proc::memory();
-        let gb = (total > 0).then_some(free as f64 / (1u64 << 30) as f64)?;
+        // RAM, or what Windows may still promise to programs when that is less.
+        let gb = backend::app_services::low_memory::left()?.free();
         self.first_free_gb.get_or_insert(gb);
         Some(gb)
     }
