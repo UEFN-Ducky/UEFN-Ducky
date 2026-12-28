@@ -4,6 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+include!("../../../exe_manifest_test.rs");
+
+#[cfg(windows)]
+#[test]
+fn the_backend_asks_for_the_segment_heap() {
+    asks_for_the_segment_heap_once(env!("CARGO_BIN_EXE_Ducky-Backend"));
+}
+
 fn ensure(dist: &Path) -> (bool, PathBuf) {
     let out = Command::new(env!("CARGO_BIN_EXE_Ducky-Backend")).arg("--ensure-panel").arg(dist).output().unwrap();
     (out.status.success(), PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))

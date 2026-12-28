@@ -386,6 +386,10 @@ fn headline(ducky: u64, vm: u64, others: u64, chats: &[(String, u64)]) -> String
     parts.extend([("Ducky itself".into(), ducky), ("the Linux VM".into(), vm), ("your other chats".into(), more), ("other programs Ducky started".into(), others)]);
     parts.sort_by_key(|part| std::cmp::Reverse(part.1));
     let (total, shares) = tenths(&parts.iter().map(|part| part.1).collect::<Vec<_>>());
+    if total == 0 {
+        // Too little for tenths of a GB: the biggest by name, never an empty list.
+        return format!("{}: {}", size(parts.iter().map(|part| part.1).sum()), parts[0].0);
+    }
     let tenth = |n: u64| format!("{}.{}", n / 10, n % 10);
     let words: Vec<String> = parts.iter().zip(&shares).filter(|(_, share)| **share > 0).map(|((name, _), share)| format!("{name} {}", tenth(*share))).collect();
     format!("{} GB: {}", tenth(total), words.join(", "))
@@ -715,6 +719,7 @@ mod tests {
         let one = |name: &str, tenths: u64| (name.to_string(), gb(tenths));
         assert_eq!(headline(gb(39), 0, 0, &[one("car team", 71), one("a", 5), one("b", 4), one("c", 2)]), "12.1 GB: car team 7.1, Ducky itself 3.9, your other chats 0.6, a 0.5");
         assert_eq!(headline(gb(16), 0, 0, &[]), "1.6 GB: Ducky itself 1.6");
+        assert_eq!(headline(43, 0, 2, &[("a".into(), 5)]), "50 MB: Ducky itself", "too little for tenths");
         for parts in [vec![333, 333, 358], vec![1, 1, 1], vec![51, 51, 51, 51, 51], vec![], vec![7777, 1, 2049]] {
             let (total, shares) = tenths(&parts);
             assert_eq!(shares.iter().sum::<u64>(), total, "{parts:?}");

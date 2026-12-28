@@ -446,6 +446,7 @@ class App:
             raise
         threading.Thread(target=self._drain, daemon=True).start()
         self._local = threading.local()
+        self._conns: list[http.client.HTTPConnection] = []  # every thread's: stop() closes them
 
     def _drain(self) -> None:
         for _ in self.proc.stdout:
@@ -456,6 +457,7 @@ class App:
         conn = getattr(self._local, "conn", None)
         if conn is None:
             conn = self._local.conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+            self._conns.append(conn)
         headers = {"content-type": "application/json", "host": "127.0.0.1"}
         try:
             headers["x-ducky-local-secret"] = (self.data / "run" / "local_secret").read_text(encoding="utf-8").strip()
@@ -510,6 +512,8 @@ class App:
                 pass
         self.proc.stdout.close()
         self._out.close()
+        for conn in getattr(self, "_conns", []):  # none yet when the start failed
+            conn.close()
 
 
 class Window(threading.Thread):

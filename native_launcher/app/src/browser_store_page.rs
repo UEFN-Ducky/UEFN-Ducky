@@ -62,11 +62,12 @@ const ours=[
 ].every(Boolean);
 for(const name of['onInstalled','onUninstalled','onEnabled','onDisabled'])put(man,name,event(name));
 
-// The store's button, for what its functions can't say.
+// The store's button, for what its functions can't say. The strip above it ("Switch to Chrome …")
+// has an "Install Chrome" button too: that one carries a label of its own.
 let mine=null,said='';
 const button=()=>{
   if(mine&&mine.isConnected)return mine;
-  const shown=(b)=>!b.closest('header,[role=banner],a')&&b.getClientRects().length>0&&/chrome|edge/i.test(b.innerText);
+  const shown=(b)=>!b.closest('header,[role=banner],a')&&!b.getAttribute('aria-label')&&b.getClientRects().length>0&&/chrome|edge/i.test(b.innerText);
   return mine=[...document.querySelectorAll('button')].find(shown)||null;
 };
 const label=()=>{

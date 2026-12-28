@@ -48,7 +48,8 @@ def test_pythons_own_blocks_are_told_as_used_and_free() -> None:
     survivors = kept[::500]  # one object holds its whole 1 MB block
     kept.clear()
     after = memory_report._python_heap()
-    assert after["used_mb"] < full["used_mb"] - 10 and after["free_mb"] > before["free_mb"] + 5, (before, full, after)
+    # Beside "full": blocks that earlier tests freed may have taken the objects in.
+    assert after["used_mb"] < full["used_mb"] - 10 and after["free_mb"] > full["free_mb"] + 5, (before, full, after)
     assert after["committed_mb"] >= after["used_mb"] and survivors
 
 

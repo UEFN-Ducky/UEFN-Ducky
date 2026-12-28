@@ -2,6 +2,14 @@
 #![allow(dead_code)]
 
 include!("../../win_resources.rs");
+include!("../../exe_manifest_test.rs");
+
+/// `after_update.rs` and `update_crash.rs` start this EXE.
+#[cfg(windows)]
+#[test]
+fn the_launcher_asks_for_the_segment_heap() {
+    asks_for_the_segment_heap_once(env!("CARGO_BIN_EXE_Ducky-Launcher"));
+}
 
 #[test]
 fn every_exe_says_uefn_ducky() {

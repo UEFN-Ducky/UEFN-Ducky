@@ -372,6 +372,11 @@ class Rig:
 
         words = random.Random(1)
         call("set_agent_allow_everything", AGENT, True)  # no Allow card: nobody is here to press it
+        tool("sandbox_open")
+        # Only a debug build runs a sandbox without walls; the optimized one refuses, as it should.
+        walls = "cannot be switched off" in tool("sandbox_run", command="cmd /c echo hi", shell="powershell")
+        if walls:
+            print("a sandbox: not measured, this build has no sandbox without walls", flush=True)
         return {
             "read a file of 200 KB": Group(lambda _n: tool("workspace_read_file", path="read.txt", end_line=4_400), 150),
             "search": Group(lambda n: tool("workspace_search", pattern=f"needle {n:06}"), 100),
@@ -403,7 +408,7 @@ class Rig:
             "health page": Group(lambda _n: call("ducky_health_snapshot"), 2),
             "a connected server": Group(connected, 100),
             "a workflow saved and run": Group(workflow, 30),
-            "a sandbox": Group(sandbox, 12),
+            **({} if walls else {"a sandbox": Group(sandbox, 12)}),
             "search by meaning" if self.model else "search by words, no model here": Group(meaning, 40),
             "team mail, 24 letters": Group(mail, 20),
         }
@@ -547,6 +552,7 @@ def run_all(tmp: Path, exe: Path, times: int, only: list[str]) -> tuple[list[Row
             try:
                 rows.append(rig.measure(name, group, times))
             except Exception as exc:
+                print(f"{name}: failed, {exc}", flush=True)  # a job cut off later still names it
                 raise AssertionError(f"{name}: {exc}\n{_tail(rig.app.log)}") from exc
             print(rows[-1].line(), flush=True)
         report = rig.app.call("memory_report", False, False, False, 1)["backend"]

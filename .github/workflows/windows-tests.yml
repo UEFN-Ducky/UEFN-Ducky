@@ -160,7 +160,7 @@ jobs:
     name: perf-budgets
     if: ${{ inputs.suite == 'app' }}
     runs-on: windows-latest
-    timeout-minutes: 80  # the build on a cold cache, then up to 35 for the tests
+    timeout-minutes: 120  # on a cold cache the build takes 50, then up to 35 for the tests
     continue-on-error: true
     steps:
       - uses: actions/checkout@v5
@@ -259,8 +259,9 @@ jobs:
     name: windows-tests
     if: ${{ inputs.suite == 'app' }}
     runs-on: windows-latest
-    # A cold Ducky-Backend build is ~23 min and pytest ~28 min: 60 cut the rerun off.
-    timeout-minutes: 90
+    # On a cold cache (every branch) the builds take ~38 min and pytest ~35: 90 left too little
+    # for the rerun, the root tests and vitest.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -328,11 +329,12 @@ jobs:
         if: ${{ !cancelled() && steps.pytest.outcome == 'failure' && steps.pytest_rerun.outcome != 'success' }}
         run: exit 1
 
-      # Repo-root tests/ (release workflow guards, build drift) and release/ run in no other job.
+      # Repo-root tests/ (release workflow guards, build drift) and release/ run in no other job;
+      # the slow ones (tests/perf, 13 min) do, in perf-budgets.
       - name: pytest tests release
         id: pytest_root
         if: ${{ !cancelled() }}
-        run: python -m pytest tests release -q
+        run: python -m pytest tests release -q -m "not slow"
 
       # The Verse grammar and theme come from the person's own UEFN install (Epic's files,
       # never in the repo; scripts/ensure-verse-assets.mjs). CI has no UEFN: the editor's

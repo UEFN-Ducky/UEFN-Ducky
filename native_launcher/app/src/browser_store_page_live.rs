@@ -48,8 +48,9 @@ fn link() -> String {
     format!("https://chromewebstore.google.com/detail/ublock-origin-lite/{ID}")
 }
 
-/// The store's button, as a person finds it.
-const BUTTON: &str = "[...document.querySelectorAll('button')].find(b=>!b.closest('header,[role=banner],a')&&b.getClientRects().length&&/chrome|edge/i.test(b.innerText))";
+/// The store's button, as a person finds it: not "Install Chrome" in the strip above it, which has
+/// a label of its own.
+const BUTTON: &str = "[...document.querySelectorAll('button')].find(b=>!b.closest('header,[role=banner],a')&&!b.getAttribute('aria-label')&&b.getClientRects().length&&/chrome|edge/i.test(b.innerText))";
 
 fn press() {
     session::ask(&page(), "Emulation.setFocusEmulationEnabled", json!({"enabled": true}), |_| ());
@@ -123,6 +124,6 @@ fn live_store_page_button_adds_and_removes() {
 fn live_store_page_says_no_in_a_private_window() {
     let pc = Pc::with_args(|_| INTERNET.into());
     pc.open(TAB, &link(), "private");
-    until("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='Not in private windows')");
+    until("[...document.querySelectorAll('button')].some(b=>b.innerText.trim()==='Not in private windows'&&!b.getAttribute('aria-label'))");
     assert!(questions().is_empty());
 }

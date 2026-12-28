@@ -67,7 +67,7 @@ TOOL_ERRORS = (
 # The same names as ``SandboxErrorCode`` in ``types/panel.ts`` (test_the_panel_codes_are_the_pages).
 PANEL_ERRORS = (
     "forbidden", "unsupported", "disconnected", "stale_generation", "not_found", "invalid", "busy", "over_budget", "unknown_version",
-    "stale_preview", "paused", "exists", "disk_full", "no_room", "offline", "too_large", "too_small", "only_grows", "wsl_old",
+    "stale_preview", "paused", "exists", "disk_full", "no_room", "no_space", "offline", "too_large", "too_small", "only_grows", "wsl_old",
     "not_running", "not_listening", "not_allowed", "already_done", "cancelled", "preview_stale", "stale", "confirm", "conflict",
     "setting_up", "needs_person", "not_open", "no_network", "refused", "unavailable", "failed", "unknown",
 )  # fmt: skip
