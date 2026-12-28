@@ -2468,10 +2468,10 @@ impl Host for RealHost {
     async fn start(&self) -> Result<(), String> {
         match self.driver()? {
             Driver::Podman { .. } => {
-                match self.podman(self.machine("start"), INIT_SECONDS).await {
-                    Err(error) if !error.contains("already running") => return Err(error),
-                    _ => {}
-                }
+                // One that runs already may have been opened by the person (Explorer lists it under
+                // Linux): it would go off under the cluster.
+                let name = self.name();
+                windows::started(self.podman(self.machine("start"), INIT_SECONDS).await, || windows::keep_on(&name)).await?;
                 // ponytail: modules are VM-wide in WSL; loading them again each start is harmless
                 let _ = self.shell(true, &format!("modprobe -a {NFT_MODULES}")).await;
                 Ok(())
@@ -4753,6 +4753,22 @@ mod tests {
         let made = machine_name(&data);
         assert_eq!(kept_name(&data), Some(made));
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A machine another program booted has nothing that keeps it on. What `started` and the script
+    /// do is tested in `windows`; here: both machines' starts go through them, and no other way
+    /// takes "already running" for started.
+    #[test]
+    fn a_machine_something_else_started_is_kept_on_like_the_sandbox_vm() {
+        let code = |source: &'static str| &source[..source.find("\nmod tests {").unwrap()];
+        let (cluster, vm) = (code(include_str!("cluster.rs")), code(include_str!("windows.rs")));
+        let start = &cluster[cluster.rfind("    async fn start(&self) -> Result<(), String> {").unwrap()..];
+        let start = &start[..start.find("Driver::Lima").unwrap()];
+        assert!(start.contains("windows::started(self.podman(self.machine(\"start\"), INIT_SECONDS).await, || windows::keep_on(&name)).await?;"), "{start}");
+        assert!(vm.contains("started(self.run(&start_args(&self.name), INIT_SECONDS).await, || keep_on(&self.name)).await"));
+        let taken = ["contains(\"already", " running\")"].concat();
+        assert_eq!((cluster.matches(&taken).count(), vm.matches(&taken).count()), (0, 1));
+        assert_eq!(cluster.matches("self.machine(\"start\")").count(), 1);
     }
 
     /// The idle stop only happens if something looks: the watch starts with the machine itself,
