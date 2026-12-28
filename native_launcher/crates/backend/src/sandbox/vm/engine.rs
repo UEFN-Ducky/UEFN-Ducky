@@ -23,7 +23,7 @@ use super::contracts::{Capacity, Commands, EngineState, Health, Installer, Recov
 use super::idle::Idle;
 use super::upgrade;
 use crate::sandbox::slow_vm::{self, patience};
-use crate::sandbox::{place, vm_disk};
+use crate::sandbox::{place, vm_disk, wsl};
 
 /// Time limit of one engine command.
 pub const CALL_LIMIT: Duration = Duration::from_secs(60);
@@ -580,24 +580,46 @@ fn listed(os: Os, json: &str) -> Option<Vec<Listed>> {
     Some(all)
 }
 
-/// What `wsl --status` says. `there`: wsl.exe is on this PC.
-fn wsl_from(status: &VmResult<Ran>, there: bool) -> Wsl {
+/// What `wsl --status` says; None when its answer is unclear. `there`: wsl.exe is on this PC.
+fn wsl_from(status: &VmResult<Ran>, there: bool) -> Option<Wsl> {
     let ran = match status {
         Ok(ran) => ran,
-        Err(VmError::TimedOut { .. }) => return Wsl::NoAnswer,
+        Err(VmError::TimedOut { .. }) => return Some(Wsl::NoAnswer),
         // Windows could not start it (no memory left): not a PC without WSL.
-        Err(_) => return if there { Wsl::NoAnswer } else { Wsl::Missing },
+        Err(_) => return Some(if there { Wsl::NoAnswer } else { Wsl::Missing }),
     };
     let said = format!("{}\n{}", ran.stdout, ran.stderr).to_lowercase();
     if said.contains("virtualization") || said.contains("virtual machine platform") || said.contains("hcs_e_hyperv_not_installed") {
-        Wsl::VirtualizationOff
+        Some(Wsl::VirtualizationOff)
     } else if ran.ok {
-        Wsl::Ready
-    } else if said.trim().is_empty() || said.contains("wsl/service") {
-        // `Error code: Wsl/Service/0x…`: WSL is there and its service failed, in any language.
-        Wsl::NoAnswer
+        Some(Wsl::Ready)
     } else {
-        Wsl::Missing
+        wsl::refusal(&said).map(|refusal| match refusal {
+            wsl::Refusal::NotInstalled => Wsl::Missing,
+            wsl::Refusal::Error => Wsl::NoAnswer,
+        })
+    }
+}
+
+/// `ask` runs `wsl --status` within the time it is given. Only an unclear answer is asked for
+/// again ([`wsl::Unclear`]); all asks together stay within [`CALL_LIMIT`].
+fn wsl_asked(mut ask: impl FnMut(Duration) -> VmResult<(Ran, Option<i32>)>, there: bool, pause: Duration) -> Wsl {
+    let began = Instant::now();
+    let mut unclear = wsl::Unclear::new();
+    loop {
+        let (status, code) = match ask(CALL_LIMIT.saturating_sub(began.elapsed())) {
+            Ok((ran, code)) => (Ok(ran), code),
+            Err(error) => (Err(error), None),
+        };
+        if let Some(word) = wsl_from(&status, there) {
+            return word;
+        }
+        let said = status.map(|ran| format!("{}\n{}", ran.stdout, ran.stderr)).unwrap_or_default();
+        match unclear.heard(&said, code) {
+            wsl::Next::Ask => std::thread::sleep(pause),
+            wsl::Next::Missing => return Wsl::Missing,
+            wsl::Next::NoAnswer => return Wsl::NoAnswer,
+        }
     }
 }
 
@@ -746,7 +768,12 @@ fn text_of(bytes: &[u8]) -> String {
 }
 
 /// Run `cmd` with a time limit; past it the program is killed.
-pub fn run_limited(mut cmd: Command, limit: Duration) -> VmResult<Ran> {
+pub fn run_limited(cmd: Command, limit: Duration) -> VmResult<Ran> {
+    run_with_code(cmd, limit).map(|(ran, _)| ran)
+}
+
+/// [`run_limited`], with the exit code (None: it was ended from outside).
+pub fn run_with_code(mut cmd: Command, limit: Duration) -> VmResult<(Ran, Option<i32>)> {
     no_window(&mut cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let program = cmd.get_program().to_string_lossy().into_owned();
     let child = cmd
@@ -771,7 +798,7 @@ pub fn run_limited(mut cmd: Command, limit: Duration) -> VmResult<Ran> {
     let rest = limit.saturating_sub(started.elapsed()).max(WAIT_SLICE);
     let stdout = text_of(&out.within(rest));
     let stderr = text_of(&err.within(rest));
-    Ok(Ran { ok: status.success(), stdout, stderr })
+    Ok((Ran { ok: status.success(), stdout, stderr }, status.code()))
 }
 
 /// One pipe read on its own thread, chunk by chunk, so a reader still blocked gives up what it has.
@@ -1199,9 +1226,12 @@ impl PodmanDriver {
     }
 
     fn wsl(&self) -> Wsl {
-        let mut cmd = Command::new("wsl.exe");
-        no_window(&mut cmd).arg("--status");
-        wsl_from(&run_limited(cmd, CALL_LIMIT), super::super::wsl::wsl_exe().is_file())
+        let ask = |limit| {
+            let mut cmd = Command::new("wsl.exe");
+            no_window(&mut cmd).arg("--status");
+            run_with_code(cmd, limit)
+        };
+        wsl_asked(ask, wsl::wsl_exe().is_file(), wsl::ASK_AGAIN)
     }
 
     /// WSL's own word on Ducky's distro. Reads lists only: it boots nothing.
@@ -2407,11 +2437,11 @@ pub(crate) mod tests {
             }
         }
         // `EngineCmd::command` (every podman.exe and limactl, `image_archive`'s runner too) and
-        // `run_limited` (whatever it is handed) both apply it.
+        // `run_limited`'s `run_with_code` (whatever it is handed) both apply it.
         let body = include_str!("engine.rs");
         let command = &body[body.find("pub fn command<S").unwrap()..];
         assert!(command[..command.find("\n    }\n").unwrap()].contains("no_window(&mut cmd)"));
-        let run = &body[body.find("pub fn run_limited(").unwrap()..];
+        let run = &body[body.find("pub fn run_with_code(").unwrap()..];
         assert!(run[..run.find("\n}\n").unwrap()].contains("no_window(&mut cmd)"));
     }
 
@@ -2729,14 +2759,46 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wsl_that_gives_no_answer_is_not_a_missing_one() {
-        assert_eq!(wsl_from(&said(true, "Default Version: 2", ""), true), Wsl::Ready);
-        assert_eq!(wsl_from(&late(), true), Wsl::NoAnswer);
-        assert_eq!(wsl_from(&said(false, "", ""), true), Wsl::NoAnswer);
-        assert_eq!(wsl_from(&said(false, "", "Error code: Wsl/Service/0x8007000e"), true), Wsl::NoAnswer);
+        assert_eq!(wsl_from(&said(true, "Default Version: 2", ""), true), Some(Wsl::Ready));
+        assert_eq!(wsl_from(&late(), true), Some(Wsl::NoAnswer));
+        assert_eq!(wsl_from(&said(false, "", ""), true), None);
+        assert_eq!(wsl_from(&said(false, "", "Error code: Wsl/Service/0x8007000e"), true), Some(Wsl::NoAnswer));
+        assert_eq!(wsl_from(&said(false, "Klasse nicht registriert (0x80040154)", ""), true), Some(Wsl::NoAnswer));
         let no_start = Err(VmError::Refused { reason: "wsl.exe did not start".into(), fix: "f".into() });
-        assert_eq!((wsl_from(&no_start, true), wsl_from(&no_start, false)), (Wsl::NoAnswer, Wsl::Missing));
-        assert_eq!(wsl_from(&said(false, "The Windows Subsystem for Linux is not installed.", ""), true), Wsl::Missing);
-        assert_eq!(wsl_from(&said(false, "Please enable the Virtual Machine Platform", ""), true), Wsl::VirtualizationOff);
+        assert_eq!((wsl_from(&no_start, true), wsl_from(&no_start, false)), (Some(Wsl::NoAnswer), Some(Wsl::Missing)));
+        for no_wsl in wsl::tests::NO_WSL {
+            assert_eq!(wsl_from(&said(false, no_wsl, ""), true), Some(Wsl::Missing), "{no_wsl}");
+        }
+        assert_eq!(wsl_from(&said(false, "The service is stopping.", ""), true), None);
+        assert_eq!(wsl_from(&said(false, "Please enable the Virtual Machine Platform", ""), true), Some(Wsl::VirtualizationOff));
+    }
+
+    #[test]
+    fn one_unclear_answer_of_wsl_is_not_a_missing_wsl() {
+        // What each ask hears (the last one again and again): the word and how often it asked.
+        let heard = |answers: &[VmResult<Ran>]| {
+            let mut asked = 0;
+            let word = wsl_asked(
+                |limit| {
+                    assert!(limit <= CALL_LIMIT && limit > CALL_LIMIT / 2, "{limit:?}");
+                    asked += 1;
+                    answers[(asked - 1).min(answers.len() - 1)].clone().map(|ran| (ran, Some(1)))
+                },
+                true,
+                Duration::ZERO,
+            );
+            (word, asked)
+        };
+        let odd = said(false, "The service is stopping.", "");
+        let fine = said(true, "Default Version: 2", "");
+        assert_eq!(heard(std::slice::from_ref(&fine)), (Wsl::Ready, 1), "a clear answer is asked for once");
+        assert_eq!(heard(&[odd.clone(), fine.clone()]), (Wsl::Ready, 2));
+        assert_eq!(heard(&[odd.clone(), odd.clone(), fine]), (Wsl::Ready, 3));
+        assert_eq!(heard(std::slice::from_ref(&odd)), (Wsl::Missing, 3), "a WSL that doesn't know --status");
+        assert_eq!(heard(&[said(false, "", "")]), (Wsl::NoAnswer, 3));
+        assert_eq!(heard(&[odd.clone(), late()]), (Wsl::NoAnswer, 2));
+        assert_eq!(heard(&[odd, said(false, "", "Fehlercode: Wsl/Service/0x8007000e")]), (Wsl::NoAnswer, 2));
+        assert_eq!(heard(&[said(false, wsl::tests::NO_WSL[1], "")]), (Wsl::Missing, 1));
     }
 
     #[test]
