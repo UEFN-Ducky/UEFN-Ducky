@@ -2820,7 +2820,7 @@ mod tests {
         assert_eq!(super::capped_stack_call(&chat, "rev-9", Duration::from_secs(5), || panic!("an up beside the down"))["code"], "busy");
         release.send(()).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
-        while super::STACKS_IN_FLIGHT.lock().unwrap().iter().any(|c| *c == chat) {
+        while super::STACKS_IN_FLIGHT.lock().unwrap().contains(&chat) {
             assert!(Instant::now() < end, "the down never ended");
             std::thread::sleep(Duration::from_millis(10));
         }
