@@ -521,7 +521,7 @@ mod tests {
             // No action a feature knows, no project, no switch and no generation: nothing is saved.
             let args = || fields(&[("action", json!("nope")), ("project", json!("")), ("settings", json!({}))]);
             let out = call(api(), name, args(), Caller::Local).await;
-            assert!(out["ok"].is_boolean() && out["unavailable"] != true, "{name}: {out}");
+            assert!(crate::sandbox::platform_notice::on_this_pc::answered(&out), "{name}: {out}");
             assert_eq!(call(api(), name, args(), Caller::Remote).await["code"], "forbidden", "{name}");
         }
         assert_eq!(call(api(), "sandbox_vm_migrate", Fields::new(), Caller::Remote).await["code"], "forbidden");

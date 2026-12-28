@@ -1219,6 +1219,9 @@ mod tests {
     async fn an_agent_can_not_change_the_list() {
         for action in ["add", "remove", "expect", "forget"] {
             let out = agent(json!({"action": action, "pattern": "evil/*", "image": APP}), json!({"conv_id": "c1"})).await;
+            if super::super::platform_notice::on_this_pc::refused("signatures", &out) {
+                return;
+            }
             assert_eq!((out["ok"].clone(), out["code"].clone()), (json!(false), json!("forbidden")), "{action}");
         }
         assert_eq!(agent(json!({"image": APP}), json!({})).await["code"], "invalid", "no chat");

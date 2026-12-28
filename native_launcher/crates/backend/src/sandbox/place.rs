@@ -1630,6 +1630,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_move_proves_the_copy_then_switches_and_keeps_the_old_one() {
         let w = world("move");
         let pc = Fake::new(&w.disk);
@@ -1734,6 +1735,7 @@ mod tests {
     /// WSL 3 never lets go of a stopped machine's disk while another distro runs: every move and
     /// every snapshot failed after 90 seconds.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_disk_wsl_never_lets_go_of_is_copied_beside_it() {
         let w = world("kept");
         let pc = Fake { held: Mutex::new(("--export", u32::MAX)), ..Fake::new(&w.disk) };
@@ -1768,6 +1770,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn no_shutdown_is_ever_sent() {
         let w = world("shutdown");
         let pc = Fake::new(&w.disk);
@@ -1784,6 +1787,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_worktree_works_after_the_move() {
         let w = world("tree");
         let base = w.temp.0.join("git");
@@ -1812,6 +1816,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn links_are_copied_as_links() {
         let w = world("links");
         let work = w.root.join("chat-1").join("work");
@@ -1905,6 +1910,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_copy_in_a_long_folder_starts_from_a_short_one() {
         // Short by itself: a Mac's temp folder is long already.
         let temp = Temp(PathBuf::from(format!("/tmp/dl-{}", &crate::api::uuid4()[..8])));

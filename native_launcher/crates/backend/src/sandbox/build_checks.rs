@@ -666,6 +666,9 @@ mod tests {
     async fn a_folder_outside_the_sandbox_is_refused() {
         let chat = format!("b2e65e88-check-{}", crate::api::uuid4());
         let out = agent(json!({"context": std::env::temp_dir().to_string_lossy()}), json!({"conv_id": chat})).await;
+        if platform_notice::on_this_pc::refused("build_checks", &out) {
+            return;
+        }
         assert_eq!((out["ok"].clone(), out["code"].clone()), (json!(false), json!("invalid")));
         assert_eq!(agent(json!({"context": "work"}), json!({})).await["code"], "no_chat");
     }

@@ -648,7 +648,7 @@ mod tests {
             assert!(SERVED.contains(&name), "{name}");
             let args = || fields(&[("action", json!("nope"))]);
             let out = call(api(), name, args(), Caller::Local).await;
-            assert!(out["ok"].is_boolean() && out["unavailable"] != true, "{name}: {out}");
+            assert!(crate::sandbox::platform_notice::on_this_pc::answered(&out), "{name}: {out}");
             assert_eq!(call(api(), name, args(), Caller::Remote).await["code"], "forbidden", "{name}");
         }
     }

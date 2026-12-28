@@ -1040,10 +1040,10 @@ mod tests {
         // Nothing linked: the same answer, and no link kept.
         assert_eq!(unlink("Ubuntu").await, json!({"ok": true, "linked": false}));
         assert!(!LINKS.lock().await.contains_key("Ubuntu"));
-        // The real relay on this Linux or Mac: a program reaches the engine through its socket,
-        // and after the stop neither the socket nor its folder is there.
-        #[cfg(unix)]
-        {
+        // The real relay on this Linux, as in a WSL distro: a program reaches the engine through its
+        // socket, and after the stop neither the socket nor its folder is there.
+        #[cfg(target_os = "linux")]
+        tokio::time::timeout(Duration::from_secs(120), async {
             use std::os::unix::fs::PermissionsExt;
             let home = std::path::PathBuf::from("/tmp").join(format!("ducky-own-{}", &crate::api::uuid4()[..8]));
             tokio::fs::create_dir_all(&home).await.unwrap();
@@ -1064,6 +1064,8 @@ mod tests {
             stop(link).await;
             assert!(tokio::fs::metadata(home.join(".uefn-ducky")).await.is_err(), "the relay's folder is still there");
             tokio::fs::remove_dir_all(&home).await.unwrap();
-        }
+        })
+        .await
+        .expect("the relay never answered");
     }
 }

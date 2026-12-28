@@ -173,8 +173,18 @@ mod tests {
         }
     }
 
+    /// Whether this PC gets the feature later; then the VM is not even asked.
+    fn later() -> bool {
+        let Some(later) = platform_notice::on_this_pc::sentence("emulation") else { return false };
+        assert_eq!(ensure_with(&both(), HOST, &|_| panic!("the VM was asked")), Err(later));
+        true
+    }
+
     #[test]
     fn an_existing_entry_is_kept() {
+        if later() {
+            return;
+        }
         let vm = Vm { entry: RefCell::new(Some("the-persons-own")), ..Vm::default() };
         assert_eq!(vm.ensure(), Ok(Some(Ready::Kept("the-persons-own".into()))));
         // The script looks first and leaves; only what comes after it installs or registers.
@@ -192,6 +202,9 @@ mod tests {
 
     #[test]
     fn a_missing_entry_after_a_restart_is_made_again() {
+        if later() {
+            return;
+        }
         let vm = Vm::default();
         assert_eq!(vm.ensure(), Ok(Some(Ready::Installed)), "first use");
         assert_eq!(vm.ensure(), Ok(Some(Ready::Kept("qemu-aarch64".into()))), "the next build finds it");
@@ -218,6 +231,9 @@ mod tests {
 
     #[test]
     fn a_failure_is_a_sentence_and_never_a_ready() {
+        if later() {
+            return;
+        }
         for (said, want) in [("ducky-emulation:failed:its kernel has no binfmt_misc", "no binfmt_misc"), ("", "no answer"), ("hello", "no answer")] {
             let why = ensure_with(&both(), HOST, &|_| Ok(said.to_string())).unwrap_err();
             assert!(why.contains(want), "{why}");

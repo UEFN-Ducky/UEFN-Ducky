@@ -1405,7 +1405,8 @@ mod tests {
         let mut args = app();
         args["cache_repo"] = json!("ghcr.io/me/shop-cache");
         args["cache_write"] = json!(true);
-        assert_eq!(sbx.build(&podman, args).unwrap_err(), vm_build::cache::AGENT_READS);
+        let why = super::super::platform_notice::on_this_pc::sentence("build_cache").unwrap_or_else(|| vm_build::cache::AGENT_READS.to_string());
+        assert_eq!(sbx.build(&podman, args).unwrap_err(), why);
         assert_eq!(podman.builds(), 0);
         assert!(history(&sbx.id).records.is_empty());
     }
@@ -1418,6 +1419,10 @@ mod tests {
         args["cache_repo"] = json!("ghcr.io/me/shop-cache");
         args["platforms"] = json!(["linux/amd64"]);
         args["target"] = json!("dev");
+        if let Some(later) = super::super::platform_notice::on_this_pc::sentence("build_cache") {
+            assert_eq!((sbx.build(&podman, args).unwrap_err(), podman.builds()), (later, 0));
+            return;
+        }
         let got = sbx.build(&podman, args).unwrap();
         let argv = podman.0.lock().unwrap().calls.iter().find(|call| call[0] == "build").cloned().unwrap();
         for word in ["--target", "dev", "--cache-from", "ghcr.io/me/shop-cache", "--platform", "linux/amd64"] {

@@ -22,6 +22,7 @@ use std::sync::{mpsc, Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::{Context, Ctx, Function, Module, Runtime};
 use serde_json::{json, Value};
 
@@ -220,6 +221,76 @@ const HARNESS: &str = r#"
 })
 "#;
 
+/// The run's memory: at most `cap` bytes, and `refused` says that it once asked for more. The
+/// engine alone doesn't tell: with nothing left it throws null, or a promise just never settles.
+struct Capped {
+    held: usize,
+    cap: usize,
+    refused: Arc<AtomicBool>,
+}
+
+impl Capped {
+    /// Whether `size` more bytes fit beside what stays held when `freed` go.
+    fn fits(&self, freed: usize, size: usize) -> bool {
+        let fits = (self.held - freed).checked_add(size).is_some_and(|all| all <= self.cap);
+        if !fits {
+            self.refused.store(true, Ordering::SeqCst);
+        }
+        fits
+    }
+
+    fn took(&mut self, ptr: *mut u8) -> *mut u8 {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was just given by `RustAllocator`.
+            self.held += unsafe { RustAllocator::usable_size(ptr) };
+        }
+        ptr
+    }
+}
+
+// SAFETY: every pointer is `RustAllocator`'s own; this only counts, and answers null at the cap.
+unsafe impl Allocator for Capped {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        if !self.fits(0, size) {
+            return std::ptr::null_mut();
+        }
+        let ptr = RustAllocator.alloc(size);
+        self.took(ptr)
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        if !self.fits(0, count.saturating_mul(size)) {
+            return std::ptr::null_mut();
+        }
+        let ptr = RustAllocator.calloc(count, size);
+        self.took(ptr)
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        self.held -= RustAllocator::usable_size(ptr);
+        RustAllocator.dealloc(ptr);
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return self.alloc(new_size);
+        }
+        let old = RustAllocator::usable_size(ptr);
+        if !self.fits(old, new_size) {
+            return std::ptr::null_mut();
+        }
+        let moved = RustAllocator.realloc(ptr, new_size);
+        if !moved.is_null() {
+            self.held -= old;
+        }
+        self.took(moved)
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        RustAllocator::usable_size(ptr)
+    }
+}
+
 /// What the isolate's thread keeps between `ducky` calls.
 struct Job {
     host: Box<dyn Host>,
@@ -357,11 +428,11 @@ fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBo
     let memory = setup.memory_mb.max(16) * 1024 * 1024;
     let job = Rc::new(RefCell::new(Job { host, cancel: cancel.clone(), log: Vec::new(), log_size: 0, log_sent: None, done: None, eval_on: true }));
     let quit = |why: String| (failure(&sanitize(&why, 300), Value::Null, Value::Null), String::new());
-    let runtime = match Runtime::new() {
+    let refused = Arc::new(AtomicBool::new(false));
+    let runtime = match Runtime::new_with_alloc(Capped { held: 0, cap: memory, refused: refused.clone() }) {
         Ok(runtime) => runtime,
         Err(why) => return quit(why.to_string()),
     };
-    runtime.set_memory_limit(memory);
     runtime.set_max_stack_size(JS_STACK);
     let limit_ms = (if setup.timeout_s == 0 { TIME_LIMIT_S } else { setup.timeout_s }) * 1000;
     let (base, last_call, timed_out) = (Instant::now(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
@@ -424,16 +495,20 @@ fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBo
         }
         Ok(_) => result_of(job.done.as_ref()),
     };
-    // QuickJS throws a plain "out of memory" at the cap, in the code or the harness.
-    let out_of_memory = result["error"]["message"].as_str().is_some_and(|m| m.to_lowercase().contains("out of memory"));
+    // At the cap QuickJS throws a plain "out of memory", in the code or the harness, or null
+    // when there is no room for that error; a promise whose next step found none never settles.
+    let out_of_memory = result["error"]["message"].as_str().is_some_and(|m| m.to_lowercase().contains("out of memory") || (refused.load(Ordering::SeqCst) && ["null", NO_RESULT].contains(&m)));
     if out_of_memory {
         return (failure(&format!("Out of memory: custom code may use at most {} MB.", memory / (1024 * 1024)), Value::Null, Value::Null), log);
     }
     (result, log)
 }
+
+const NO_RESULT: &str = "The code ended without a result.";
+
 /// `_Run._result`: what `run` handed back, or why it failed.
 fn result_of(done: Option<&Value>) -> Value {
-    let Some(done) = done.filter(|d| d.is_object()) else { return failure("The code ended without a result.", Value::Null, Value::Null) };
+    let Some(done) = done.filter(|d| d.is_object()) else { return failure(NO_RESULT, Value::Null, Value::Null) };
     if done.get("ok") != Some(&Value::Bool(true)) {
         let (line, col) = place(done.get("stack").and_then(Value::as_str).unwrap_or_default());
         let name = done.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -494,7 +569,7 @@ pub fn run(code: &str, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicB
     let (outcome, log) = loop {
         match done_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(out) => break out,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break (failure("The code ended without a result.", Value::Null, Value::Null), String::new()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break (failure(NO_RESULT, Value::Null, Value::Null), String::new()),
             // The interrupt handler sees the flag; a host call in progress ends on its own.
             Err(mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::SeqCst) && !stopped => {
                 stopped = true;
@@ -616,7 +691,7 @@ mod tests {
     /// too, though the engine drains its queue in one call.
     #[test]
     fn an_endless_chain_of_awaits_ends_on_stop_and_at_the_limit() {
-        let setup = |timeout_s| Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb: 32, timeout_s };
+        let setup = |timeout_s, memory_mb| Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb, timeout_s };
         for code in [
             "export default async function run() { while (true) await null; }",
             "export default async function run() { const step = () => Promise.resolve().then(step); await step(); }",
@@ -628,14 +703,15 @@ mod tests {
                 flag.store(true, Ordering::SeqCst);
             });
             let started = Instant::now();
-            let out = run(code, setup(0), Box::new(Echo), cancel);
+            // The second one keeps every step's promise: with 32 MB it could end before the Stop.
+            let out = run(code, setup(0, MEMORY_MB), Box::new(Echo), cancel);
             assert_eq!((out["ok"].clone(), out["stopped"].clone()), (json!(false), json!(true)), "{code}: {out}");
             assert!(started.elapsed() < Duration::from_secs(10), "{code}: Stop took {:?}", started.elapsed());
             let started = Instant::now();
-            let out = run(code, setup(1), Box::new(Echo), Arc::new(AtomicBool::new(false)));
+            let out = run(code, setup(1, 32), Box::new(Echo), Arc::new(AtomicBool::new(false)));
             assert!(started.elapsed() < Duration::from_secs(20), "{code}: the limit took {:?}", started.elapsed());
             let said = out["error"]["message"].as_str().unwrap_or_default();
-            // The second one keeps every step's promise: it may reach the memory cap first.
+            // Here it may reach the memory cap first.
             assert!(said.starts_with("Timed out") || said.starts_with("Out of memory"), "{code}: {out}");
         }
         // A step that throws doesn't end the others.
@@ -647,6 +723,22 @@ mod tests {
     fn the_memory_cap_ends_a_run() {
         let out = go("export default async function run() { const all = []; while (true) all.push('x'.repeat(1 << 16) + all.length); }");
         assert_eq!(out["error"]["message"], json!("Out of memory: custom code may use at most 32 MB."), "{out}");
+    }
+
+    /// Where the last byte goes decides how the engine fails: an error, null, or a promise that
+    /// never settles. Every one of them has to read as the memory cap.
+    #[test]
+    fn a_chain_of_promises_at_the_memory_cap_says_so() {
+        for pad in 0..12 {
+            let code = format!("const pad = new ArrayBuffer({}); export default async function run() {{ const step = () => Promise.resolve().then(step); await step(); return {{ n: pad.byteLength }}; }}", pad * 40_009);
+            let setup = Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb: 16, timeout_s: 3 };
+            let out = run(&code, setup, Box::new(Echo), Arc::new(AtomicBool::new(false)));
+            let said = out["error"]["message"].as_str().unwrap_or_default();
+            assert!(said.starts_with("Out of memory") || said.starts_with("Timed out"), "pad {pad}: {out}");
+        }
+        // The code's own null, and a promise nobody settles, are not the memory's fault.
+        assert_eq!(go("export default async function run() { throw null; }")["error"]["message"], json!("null"));
+        assert_eq!(go("export default async function run() { await new Promise(() => {}); }")["error"]["message"], json!(NO_RESULT));
     }
 
     #[test]
