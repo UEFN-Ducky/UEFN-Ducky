@@ -1155,8 +1155,16 @@ mod tests {
         pub(super) static DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     }
 
+    /// [`RECORD`] is the whole process's: another test's `begin` would take the early stages of
+    /// this one, so the tests that begin a run go one after the other.
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_stage_said_before_the_record_is_written_is_in_it() {
+        let _turn = turn();
         let dir = std::env::temp_dir().join(format!("ducky-boot-record-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         DIR.with(|at| *at.borrow_mut() = Some(dir.clone()));
@@ -1176,6 +1184,7 @@ mod tests {
 
     #[test]
     fn a_page_error_is_kept_in_the_record_and_printed_with_its_stage() {
+        let _turn = turn();
         let dir = std::env::temp_dir().join(format!("ducky-boot-page-error-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         DIR.with(|at| *at.borrow_mut() = Some(dir.clone()));
@@ -1198,6 +1207,7 @@ mod tests {
 
     #[test]
     fn a_run_closed_by_a_sign_out_signal_is_no_crash_at_the_next_start() {
+        let _turn = turn();
         let dir = std::env::temp_dir().join(format!("ducky-boot-signal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         DIR.with(|at| *at.borrow_mut() = Some(dir.clone()));

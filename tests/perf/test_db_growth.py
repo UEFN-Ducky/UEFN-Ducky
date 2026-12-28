@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.slow
+# Its cargo compiles the backend's tests first. The release's own limit of 300 s for a test ended
+# the whole worker there, and with it the run: the tests still open never ran.
+pytestmark = [pytest.mark.slow, pytest.mark.timeout(1900)]
 
 _NATIVE = Path(__file__).resolve().parents[2] / "native_launcher"
 

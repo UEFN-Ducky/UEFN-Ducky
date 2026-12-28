@@ -175,7 +175,7 @@ impl Probe for PodmanProbe {
             env: Vec::new(),
             timeout: std::time::Duration::from_secs(10),
         };
-        let done = self.engine.run(&vm::OperationKey(format!("inventory-ps-{n}")), &self.owner, &job).map_err(|e| format!("{e:?}"))?;
+        let done = self.engine.run_awake(&vm::OperationKey(format!("inventory-ps-{n}")), &self.owner, &job).map_err(|e| format!("{e:?}"))?;
         if done.exit_code != 0 {
             return Err(String::from_utf8_lossy(&done.stderr).trim().to_string());
         }
@@ -692,9 +692,14 @@ impl Inventory {
 
         ENGINE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let answer = self.probe.list(kind);
+        // An engine that went to sleep under the listing: as one that slept before it, no error.
+        let asleep = answer.is_err().then(|| self.probe.state()).filter(|state| !awake(state));
         let now = (self.clock)();
 
         let mut s = self.lock();
+        if let Some(state) = &asleep {
+            s.engine = state.clone();
+        }
         let current_epoch = s.epoch;
         if let Some(shelf) = s.shelves.get_mut(kind) {
             shelf.busy = false;
@@ -718,7 +723,7 @@ impl Inventory {
                         }
                     }
                     // Keep the rows: a failed probe is never an empty list.
-                    Err(why) => shelf.error = Some(why),
+                    Err(why) => shelf.error = asleep.is_none().then_some(why),
                 }
             }
         }
@@ -1471,6 +1476,29 @@ pub(crate) mod tests {
         assert!(snap.stale && !snap.live);
         assert_eq!(snap.last_seen_ms, seen);
         assert_eq!(engine_word(&snap.engine), "sleeping");
+    }
+
+    /// The idle stop began between the look at the engine and the listing.
+    #[test]
+    fn an_engine_that_falls_asleep_under_the_listing_keeps_its_rows_without_an_error() {
+        struct FallsAsleep(AtomicUsize);
+        impl Probe for FallsAsleep {
+            fn state(&self) -> EngineState {
+                if self.0.load(Ordering::SeqCst) < 2 { EngineState::Ready } else { EngineState::Sleeping }
+            }
+            fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => FakeProbe::new(EngineState::Ready, 3).list(kind),
+                    _ => Err("the sandbox VM is asleep".into()),
+                }
+            }
+        }
+        let inv = Inventory::new(Arc::new(FallsAsleep(AtomicUsize::new(0))), KINDS, fake_clock().0);
+        inv.set_pace(None);
+        assert!(inv.refresh("service").unwrap().live);
+        let snap = inv.refresh("service").unwrap();
+        assert_eq!((snap.rows.len(), snap.error.as_deref(), engine_word(&snap.engine)), (3, None, "sleeping"));
+        assert!(snap.stale && !snap.live);
     }
 
     #[test]

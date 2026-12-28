@@ -95,6 +95,10 @@ trait Machine {
     fn others(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Ducky's own cluster machine off, for the same reason. Err: a cluster runs in it.
+    fn make_way(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn failed(error: impl Into<String>) -> Value {
@@ -373,6 +377,7 @@ fn restore(store: &Store, pc: &dyn Machine, id: &str) -> Result<Snapshot, Value>
     if free < s.bytes().saturating_add(SPACE_MARGIN) {
         return Err(refusal("refused", format!("Restoring needs {} beside the VM's disk of now, which stays until the restored one answers; {} are free. Nothing was changed.", gb(s.bytes()), gb(free)), Some("Free some space first.")));
     }
+    pc.make_way().map_err(|why| refusal("refused", format!("Not restored, and nothing was changed: {why}"), None))?;
     // Copied and checked while the VM still runs.
     for (disk, part) in disks.iter().filter_map(|disk| s.parts.iter().find(|p| p.name == file_name(disk)).map(|p| (disk, p))) {
         let copy = copy_hashed(&store.dir.join(&s.id).join(&part.name), Some(&beside(disk, COMING)));
@@ -567,6 +572,10 @@ impl Machine for Real {
         let own = format!("podman-{}", self.machine);
         wsl::distro_names(&said).into_iter().filter(|name| !name.eq_ignore_ascii_case(&own)).collect()
     }
+
+    fn make_way(&self) -> Result<(), String> {
+        super::cluster::make_way(&self.others())
+    }
 }
 
 /// One save or restore at a time.
@@ -636,6 +645,7 @@ mod tests {
         starts_on: RefCell<Option<&'static str>>,
         did: RefCell<Vec<&'static str>>,
         others: RefCell<Vec<String>>,
+        cluster_runs: Cell<bool>,
     }
 
     impl Fake {
@@ -645,7 +655,7 @@ mod tests {
             let disk = dir.0.join("vm/ext4.vhdx");
             fs::write(&disk, "monday").unwrap();
             let store = Store { dir: dir.0.join("snapshots") };
-            (Fake { dir, disk, free: Cell::new(1 << 40), up: Cell::new(true), starts_on: RefCell::new(None), did: RefCell::default(), others: RefCell::default() }, store)
+            (Fake { dir, disk, free: Cell::new(1 << 40), up: Cell::new(true), starts_on: RefCell::new(None), did: RefCell::default(), others: RefCell::default(), cluster_runs: Cell::new(false) }, store)
         }
         fn holds(&self) -> String {
             fs::read_to_string(&self.disk).unwrap()
@@ -703,6 +713,10 @@ mod tests {
         fn others(&self) -> Vec<String> {
             self.others.borrow().clone()
         }
+        fn make_way(&self) -> Result<(), String> {
+            self.did.borrow_mut().push("make way");
+            if self.cluster_runs.get() { Err("a cluster runs".into()) } else { Ok(()) }
+        }
     }
 
     #[test]
@@ -716,7 +730,13 @@ mod tests {
         assert_eq!((s.engine.as_str(), s.bytes(), pc.took()), ("6.2.1", 6, vec!["stop", "start"]));
         fs::write(&pc.disk, "tuesday").unwrap();
         restore(&store, &pc, &s.id).unwrap();
-        assert_eq!((pc.holds().as_str(), pc.beside_it(), pc.took()), ("monday", 0, vec!["stop", "start"]));
+        assert_eq!((pc.holds().as_str(), pc.beside_it(), pc.took()), ("monday", 0, vec!["make way", "stop", "start"]));
+        // Beside a running cluster nothing is stopped or swapped.
+        fs::write(&pc.disk, "tuesday").unwrap();
+        pc.cluster_runs.set(true);
+        let refused = restore(&store, &pc, &s.id).unwrap_err();
+        assert!(refused["code"] == "refused" && refused["error"].as_str().unwrap().contains("nothing was changed: a cluster runs"), "{refused}");
+        assert_eq!((pc.holds().as_str(), pc.beside_it(), pc.took()), ("tuesday", 0, vec!["make way"]));
         store.delete(&s.id).unwrap();
         assert!(store.all().is_empty() && store.delete("../../vm").is_err());
         // A VM that was asleep stays asleep.
@@ -813,7 +833,7 @@ mod tests {
         let why = restore(&store, &pc, &s.id).unwrap_err();
         assert!(why["error"].as_str().unwrap().contains("changed since it was saved"), "{why}");
         assert_eq!((pc.holds().as_str(), pc.beside_it()), ("tuesday", 0));
-        assert!(pc.took().is_empty(), "the VM was never stopped for it");
+        assert_eq!(pc.took(), ["make way"], "the VM was never stopped for it");
     }
 
     #[test]

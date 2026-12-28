@@ -64,15 +64,22 @@ class _Backend:
 LISTED_CHATS = 300
 WORKING_CHATS = 12
 LONG_CHAT_MESSAGES = 5000
-# Two turns of the same length do the same work: what is left after the second and was not
-# after the first is memory nobody gave back.
+# Two turns of the same length do the same work: what is held after the second and was not after
+# the first is a leak. Not counted: freed memory the heap has not handed back yet (the shipped
+# Launcher does that every 5 s, the plain Ducky-Backend built for tests when Windows likes to:
+# 98 MB 10 s after a turn, 80 MB after 15 s), and the stores below, which fill up to a limit of
+# their own. Over eight turns the heap in use beside them stayed at 12 to 13 MB (Dec 28 2026).
 TURN_ROUNDS = 60
 ROUNDS = 2 * TURN_ROUNDS
 # The goal is 400; eight runs peaked at 408 to 454 MB. Most of it is twelve saves at the same
 # moment, each holding its whole 5 MB reply several times over (`upsert_run_message`, and here
 # the request's own copy). Lower this when a save takes only what changed.
 BUSY_BUDGET_MB = 500
-SECOND_TURN_KEEPS_MB = 15
+SECOND_TURN_KEEPS_MB = 10
+GIVE_BACK_S = 30
+# `store/conn.rs`: a 32 MB page cache for the writer, 2 MB for each of two idle readers, and
+# their statements. `store/messages.rs`: OPENED_MAX_BYTES.
+LIMITED_STORES_MB = {"the database (pages and statements)": 40, "opened chat messages": 16.1}
 
 
 def test_backend_stays_small_with_a_dozen_agents_at_work(tmp_path: Path) -> None:
@@ -120,7 +127,27 @@ def test_backend_stays_small_with_a_dozen_agents_at_work(tmp_path: Path) -> None
             row = {"role": "assistant", "content": f"step {step}", "blocks": replies[chat], "run_id": run}
             link.post("/__rs/store/chats/upsert_run_message", {"conv_id": chat, "run_id": run, "message": row, "updated": time.time()})
 
-        readings, settled = [private_mb(proc.pid)], []
+        def report() -> dict:
+            told = backend.post("/__panel_api/memory_report", {"args": {}})
+            held = (told.get("result") or {}).get("backend") or {}
+            assert held.get("heap") and held.get("stores"), told
+            return held
+
+        def settle() -> None:
+            """After a turn: the lowest private bytes, and the heap in use beside the limited stores."""
+            lows = []
+            for _ in range(GIVE_BACK_S):
+                time.sleep(1.0)
+                lows.append(private_mb(proc.pid))
+            settled.append(min(lows))
+            held = report()
+            stores = {row["name"]: row["mb"] for row in held["stores"]}
+            for name, limit in LIMITED_STORES_MB.items():
+                assert name in stores, f"{name} is not in the report: {held}"
+                assert stores[name] <= limit, f"{name}: {stores[name]} MB, its limit is {limit} MB"
+            holds.append(held["heap"]["used_mb"] - sum(stores[name] for name in LIMITED_STORES_MB))
+
+        readings, settled, holds = [private_mb(proc.pid)], [], []
         with ThreadPoolExecutor(WORKING_CHATS) as pool:
             for step in range(ROUNDS):
                 for blocks in replies.values():
@@ -137,19 +164,18 @@ def test_backend_stays_small_with_a_dozen_agents_at_work(tmp_path: Path) -> None
                     done.result()
                 readings.append(private_mb(proc.pid))
                 if (step + 1) % TURN_ROUNDS == 0:
-                    time.sleep(SETTLE_S)
-                    settled.append(private_mb(proc.pid))
+                    settle()
         for chat in replies:
             shown = json.dumps(backend.post("/__panel_api/load_messages", {"args": [chat, None, 300]}))
             assert f"step {ROUNDS - 1}" in shown, f"{chat} did not save its turn: {shown[:300]}"
-        told = backend.post("/__panel_api/memory_report", {"args": {}})
-        held = (told.get("result") or {}).get("backend") or {}
+        held = report()
         print(f"backend with {WORKING_CHATS} agents at work: start {readings[0]:.0f}, peak {max(readings):.0f}, "
-              f"{SETTLE_S:.0f} s after each turn {[round(mb) for mb in settled]} MB private; heap {held.get('heap')}; stores {held.get('stores')}")
+              f"after each turn {[round(mb) for mb in settled]} MB private, {[round(mb) for mb in holds]} MB held beside the limited stores; "
+              f"heap {held['heap']}; stores {held['stores']}")
         assert proc.poll() is None, _tail(log)
-        assert held.get("stores"), told
         within_budget(f"backend at its peak with {WORKING_CHATS} agents at work", max(readings), BUSY_BUDGET_MB)
-        assert settled[-1] <= settled[0] + SECOND_TURN_KEEPS_MB, f"the second turn left more than the first: {settled} MB"
+        within_budget("backend after its agents' turns", max(settled), BACKEND_BUDGET_MB)
+        assert holds[-1] <= holds[0] + SECOND_TURN_KEEPS_MB, f"the second turn left more than the first: {holds} MB held, {settled} MB private"
     finally:
         for link in links:
             link.conn.close()

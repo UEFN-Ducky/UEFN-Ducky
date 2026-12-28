@@ -774,40 +774,55 @@ pub fn referenced_images(hist: &History) -> Vec<String> {
 /// The VM gets this PC's proxy of now first. A test has neither disks nor a VM.
 struct DiskWatch {
     held: Option<super::health_watch::Running>,
-    /// The build's job, once it has one.
-    job: std::sync::Arc<std::sync::OnceLock<String>>,
-    why: std::sync::Arc<std::sync::Mutex<String>>,
+    build: Arc<Watched>,
+}
+
+/// The build the disk watch stops, which may have no job yet when it does.
+#[derive(Default)]
+struct Watched {
+    job: std::sync::OnceLock<OperationKey>,
+    /// Why it was stopped; empty when it was not.
+    why: Mutex<String>,
+}
+
+impl Watched {
+    fn stop(&self, engine: Option<&dyn Engine>, why: &str) {
+        *held(&self.why) = why.to_string();
+        if let (Some(job), Some(engine)) = (self.job.get(), engine) {
+            let _ = vm_build::cancel(engine, job);
+        }
+    }
+
+    /// Its job is known now. A stop that came before is done here.
+    fn is(&self, engine: &dyn Engine, job: &str) {
+        let job = self.job.get_or_init(|| OperationKey(job.to_string()));
+        let stopped = !held(&self.why).is_empty();
+        if stopped {
+            let _ = vm_build::cancel(engine, job);
+        }
+    }
 }
 
 impl DiskWatch {
     fn begin(tag: &str) -> Result<DiskWatch, String> {
-        let mut watch = DiskWatch { held: None, job: Default::default(), why: Default::default() };
+        let mut watch = DiskWatch { held: None, build: Default::default() };
         if cfg!(test) {
             return Ok(watch);
         }
         if let Some(Err(why)) = super::vm::on_own_thread(super::proxy::vm_in_step()) {
             tracing::warn!(target: "sandbox_vm", %why, "the VM's proxy is not this PC's of now");
         }
-        let (job, why) = (watch.job.clone(), watch.why.clone());
-        let stop = move |text: &str| {
-            *why.lock().unwrap_or_else(|p| p.into_inner()) = text.to_string();
-            if let (Some(job), Some(engine)) = (job.get(), super::vm::production()) {
-                let _ = vm_build::cancel(engine.as_ref(), &OperationKey(job.clone()));
-            }
-        };
+        let build = Arc::clone(&watch.build);
+        let stop = move |text: &str| build.stop(super::vm::production().as_deref(), text);
         // Nothing to tidy: a cancelled build takes its own staging tag away.
         let held = super::health_watch::big_job("build", tag, Box::new(stop), Box::new(|| {}));
         watch.held = Some(held.map_err(|no| format!("{} {}", no["error"].as_str().unwrap_or_default(), no["fix"].as_str().unwrap_or_default()))?);
         Ok(watch)
     }
 
-    fn is(&self, job: &str) {
-        let _ = self.job.set(job.to_string());
-    }
-
     /// Why the disk watch stopped it; None when it did not.
     fn stopped_by(&self) -> Option<String> {
-        self.held.as_ref().filter(|held| held.stopped()).map(|_| self.why.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        self.held.as_ref().filter(|held| held.stopped()).map(|_| held(&self.build.why).clone())
     }
 }
 
@@ -1032,15 +1047,17 @@ pub fn image_build_by(
         asked: asked(&req, &sandbox),
         ..Default::default()
     };
-    let id = update(conv_id, |hist| {
+    let (id, cancellable) = update(conv_id, |hist| {
         let id = begin(hist, record);
         let job = job_id(conv_id, id);
         live().insert(job.clone());
+        // Before anyone can read that it runs.
+        let cancellable = vm_build::cancellable(OperationKey(job.clone()));
         hist.records.last_mut().expect("begun").job = job;
-        id
+        (id, cancellable)
     })?;
     let job = job_id(conv_id, id);
-    running.is(&job);
+    running.build.is(engine, &job);
     let start = build_insight::Start { job: &job, sandbox: &sandbox, context: &req.context, dockerfile: req.dockerfile.as_deref(), target: req.target.as_deref(), options: &req.options };
     build_insight::begin(engine, owner, &history(conv_id), &start);
     // Asked last: a rule makes sure its gate is up, and the bases have woken the VM by now.
@@ -1068,6 +1085,7 @@ pub fn image_build_by(
     let files = run.made.as_ref().map(|made| made.text(&sandbox));
     let record = update(conv_id, |hist| {
         live().remove(&job_id(conv_id, id));
+        drop(cancellable);
         finish(hist, id, &run);
         if let Some(record) = hist.records.iter_mut().find(|r| r.id == id) {
             record.files = files;
@@ -1549,6 +1567,79 @@ mod tests {
         assert!(err.starts_with("Build 1 cancelled"), "{err}");
         assert_eq!(history(&sbx.id).records[0].result, "cancelled");
         assert!(cancel(&podman, &sbx.id, 1).is_err(), "only a running build can be cancelled");
+    }
+
+    /// Podman, and a Cancel in the moment a build is recorded and its run not started: the
+    /// budget is asked for there.
+    struct Early<'a> {
+        podman: &'a Podman,
+        conv_id: &'a str,
+        said: Mutex<Vec<Result<(), String>>>,
+    }
+
+    impl super::super::vm::Commands for Early<'_> {
+        fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &super::super::vm::JobSpec) -> super::super::vm::VmResult<super::super::vm::JobResult> {
+            self.podman.run(op, owner, job)
+        }
+        fn cancel(&self, op: &OperationKey, _: super::super::vm::CancelReason) -> super::super::vm::VmResult<()> {
+            Err(super::super::vm::VmError::NotFound { name: format!("operation {}", op.0) })
+        }
+    }
+    impl super::super::vm::Health for Early<'_> {
+        fn state(&self) -> super::super::vm::EngineState {
+            super::super::vm::EngineState::Ready
+        }
+    }
+    impl super::super::vm::Capacity for Early<'_> {
+        fn budget(&self) -> super::super::vm::VmResult<super::super::vm::Budget> {
+            let id = history(self.conv_id).last_id;
+            held(&self.said).push(cancel(self, self.conv_id, id));
+            Err(super::super::vm::VmError::Unavailable { op: "budget" })
+        }
+    }
+    impl super::super::vm::Storage for Early<'_> {}
+    impl super::super::vm::Services for Early<'_> {}
+    impl super::super::vm::Recovery for Early<'_> {}
+    impl super::super::vm::Installer for Early<'_> {}
+
+    #[test]
+    fn a_cancel_right_after_the_start_ends_the_build() {
+        let sbx = Sbx::new();
+        let podman = Podman::with(STEPS, 0);
+        sbx.build(&podman, app()).unwrap();
+        let good = podman.id("ducky-b2e65e88/app:dev");
+        let early = Early { podman: &podman, conv_id: &sbx.id, said: Mutex::default() };
+        let err = image_build(Some(&early), &sbx.owner(), &sbx.id, &app(), &to_box, &allow_all).unwrap_err();
+        assert_eq!(*held(&early.said), [Ok(())], "the cancel is taken");
+        assert!(err.starts_with("Build 2 cancelled"), "{err}");
+        assert_eq!(history(&sbx.id).records[1].result, "cancelled");
+        assert_eq!(podman.builds(), 1, "the cancelled build never ran");
+        assert_eq!(podman.id("ducky-b2e65e88/app:dev"), good, "the last good image keeps its tag");
+        assert!(cancel(&podman, &sbx.id, 2).unwrap_err().starts_with("No running build 2"), "it has ended");
+        // The next build is its own.
+        sbx.build(&podman, app()).unwrap();
+        assert_eq!(podman.builds(), 2);
+    }
+
+    #[test]
+    fn the_disk_watch_stops_a_build_that_has_not_started_its_run() {
+        let owner = OwnerKey::new("b2e65e88-x", "b2e65e88-x");
+        let podman = Podman::with(STEPS, 0);
+        for (job, known_first) in [("disk-stop-before-the-job", false), ("disk-stop-before-the-run", true)] {
+            let op = OperationKey(job.into());
+            let _cancellable = vm_build::cancellable(op.clone());
+            let watched = Watched::default();
+            if known_first {
+                watched.is(&podman, job);
+                watched.stop(Some(&podman), "400 MB left.");
+            } else {
+                watched.stop(Some(&podman), "400 MB left.");
+                watched.is(&podman, job);
+            }
+            let spec = Spec { tag: "app", dockerfile: None, context: "/sbx/work/app", timeout: DEFAULT_TIMEOUT, no_cache: false, build: 1, op, options: Options::default() };
+            assert!(vm_build::build_with(&podman, &owner, &spec, None).cancelled, "{job}");
+        }
+        assert_eq!(podman.builds(), 0);
     }
 
     #[test]

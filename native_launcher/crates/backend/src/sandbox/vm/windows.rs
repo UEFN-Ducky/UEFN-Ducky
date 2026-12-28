@@ -180,12 +180,14 @@ pub fn host_rules(said: &str) -> Option<(usize, usize)> {
     Some((loaded.trim().parse().ok()?, wanted.trim().parse().ok()?))
 }
 
+const NO_ADDRESSES: &str = "Windows listed none of the PC's own addresses";
+
 /// Load the block and read it back: Ok(the rule count) only when every rule is in the
 /// machine. A table with an empty chain is not a block.
 async fn block_host(machine: &impl Machine, pc: &[IpAddr]) -> Result<usize, String> {
     let own = dialable(pc).len();
     if own == 0 {
-        return Err("Windows listed none of the PC's own addresses".into());
+        return Err(NO_ADDRESSES.into());
     }
     let said = machine.sh(true, &host_block_script(pc)).await?;
     match host_rules(&said) {
@@ -203,10 +205,18 @@ pub fn host_status(applied: Result<usize, String>) -> Value {
     }
 }
 
+/// [`block_host`] for the addresses Windows listed; without any it is refused, with the reason.
+async fn block_listed(machine: &impl Machine, listed: Result<Vec<IpAddr>, String>) -> Result<usize, String> {
+    match listed {
+        Ok(pc) => block_host(machine, &pc).await,
+        Err(why) => Err(format!("{NO_ADDRESSES} ({why})")),
+    }
+}
+
 /// [`block_host`]; a machine it can't block is stopped (closed, not open): nothing runs in a
 /// machine that can dial the PC.
 async fn blocked_or_stopped(podman: &Podman) -> Value {
-    let host = host_status(block_host(podman, &pc_addresses().await).await);
+    let host = host_status(block_listed(podman, pc_addresses().await).await);
     if host["host_blocked"] != true {
         let _ = tokio::fs::remove_file(data_dir().join(READY)).await;
         let _ = podman.run(&podman.machine("stop"), 180).await;
@@ -425,8 +435,81 @@ pub async fn api_stdio() -> Result<tokio::process::Child, String> {
     command.spawn().map_err(|error| format!("podman system dial-stdio: {error}"))
 }
 
-/// The PC's own addresses (every adapter, the WSL one included).
-async fn pc_addresses() -> Vec<IpAddr> {
+/// How long Windows is asked for the PC's addresses: one ask, and all of them with their pauses.
+/// A refusal still has to stop the machine within `engine::START_LIMIT`.
+const ONE_ASK: Duration = Duration::from_secs(30);
+const ALL_ASKS: Duration = Duration::from_secs(45);
+
+/// The PC's own addresses (every adapter, the WSL one included), or why Windows named none.
+async fn pc_addresses() -> Result<Vec<IpAddr>, String> {
+    asked_again(ask_windows_addresses, Duration::from_secs(2), ONE_ASK, ALL_ASKS).await
+}
+
+/// `ask` until it names an address a container could dial, three times at most and within `all`.
+/// On a busy PC the command below can come back empty, and one empty list refused the VM (GitHub,
+/// Dec 28 2026). Never Ok without such an address: Err says what went wrong.
+async fn asked_again<A: std::future::Future<Output = Result<Vec<IpAddr>, String>>>(ask: impl Fn() -> A, pause: Duration, one: Duration, all: Duration) -> Result<Vec<IpAddr>, String> {
+    let until = tokio::time::Instant::now() + all;
+    let left = || until.saturating_duration_since(tokio::time::Instant::now());
+    let (mut asked, mut why) = (0, String::new());
+    while asked < 3 && !left().is_zero() {
+        if asked > 0 {
+            tokio::time::sleep(pause.min(left())).await;
+        }
+        let limit = one.min(left());
+        if limit.is_zero() {
+            break;
+        }
+        asked += 1;
+        why = match tokio::time::timeout(limit, ask()).await {
+            Ok(Ok(found)) if !dialable(&found).is_empty() => return Ok(found),
+            Ok(Ok(found)) if found.is_empty() => "PowerShell answered with an empty list".into(),
+            Ok(Ok(_)) => "PowerShell listed only addresses like 127.0.0.1".into(),
+            Ok(Err(error)) => error,
+            // Cut short by `all`: an earlier ask's reason says more.
+            Err(_) if limit < one && !why.is_empty() => why,
+            Err(_) => format!("PowerShell took longer than {} s", limit.as_secs()),
+        };
+    }
+    let times = match asked {
+        1 => "asked once".to_string(),
+        2 => "asked twice".to_string(),
+        n => format!("asked {n} times"),
+    };
+    Err(format!("{why}, {times}"))
+}
+
+/// The addresses PowerShell printed, or its error when none of them can be dialed.
+fn listed_addresses(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Vec<IpAddr>, String> {
+    // ponytail: `%zone` suffixes (link-local v6) don't parse and are skipped; containers can't route to them anyway
+    let found: Vec<IpAddr> = stdout.lines().filter_map(|line| line.trim().parse().ok()).collect();
+    if !dialable(&found).is_empty() {
+        return Ok(found);
+    }
+    match stderr.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("#<")) {
+        Some(line) => Err(format!("PowerShell ended with an error: {}", without_addresses(line).chars().take(200).collect::<String>())),
+        None if code != Some(0) => Err(code.map_or("PowerShell was ended".into(), |code| format!("PowerShell ended with exit code {code}"))),
+        None => Ok(found),
+    }
+}
+
+/// `line` with each IP address in it left out: the refusal is shown and logged.
+fn without_addresses(line: &str) -> String {
+    let part = |c: char| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '%');
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(first) = rest.chars().next() {
+        let end = rest.find(|c| part(c) != part(first)).unwrap_or(rest.len());
+        let (piece, after) = rest.split_at(end);
+        let bare = piece.trim_matches(['.', ':']).split('%').next().unwrap_or_default();
+        let address = part(first) && (bare.parse::<IpAddr>().is_ok() || piece.trim_end_matches('.').split('%').next().unwrap_or_default().parse::<IpAddr>().is_ok());
+        out.push_str(if address { "(an address)" } else { piece });
+        rest = after;
+    }
+    out
+}
+
+async fn ask_windows_addresses() -> Result<Vec<IpAddr>, String> {
     let mut command = tokio::process::Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
     super::engine::no_window(command.as_std_mut());
     command
@@ -435,13 +518,11 @@ async fn pc_addresses() -> Vec<IpAddr> {
         .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
+        // [`asked_again`] drops an ask that takes too long: its PowerShell ends with it.
         .kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
-        // ponytail: `%zone` suffixes (link-local v6) don't parse and are skipped; containers can't route to them anyway
-        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect(),
-        _ => Vec::new(),
-    }
+    let out = command.output().await.map_err(|error| format!("PowerShell did not start: {error}"))?;
+    listed_addresses(out.status.code(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 
 struct Podman {
@@ -463,7 +544,7 @@ impl Podman {
             Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
             Ok(Ok(out)) => {
                 let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-                Err(format!("podman {shown}: {}", super::said::telling(&said, 600)))
+                Err(format!("podman {shown}: {}", super::said::or_exit_code(super::said::telling(&said, 600), "it", out.status.code())))
             }
             Ok(Err(error)) => Err(format!("podman {shown}: {error}")),
             Err(_) => Err(format!("podman {shown} took longer than {seconds} s")),
@@ -1463,6 +1544,82 @@ mod tests {
         assert!(body.find("create_dir_all(&root)").unwrap() < body.find("mount_data(&podman, &root)").unwrap());
         assert!(body.find("mount_data(&podman, &root)").unwrap() < body.find("blocked_or_stopped(&podman)").unwrap());
         assert!(body.rfind("mount_data(&podman, &root)").unwrap() < body.find("engine_up(&podman)").unwrap(), "the engine it may stop is brought up after");
+    }
+
+    #[tokio::test]
+    async fn an_empty_address_list_is_asked_for_again_and_stays_a_refusal() {
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        for (answers, asked, dials) in [
+            (vec![vec!["192.168.86.231"]], 1, 1),
+            (vec![vec![], vec!["127.0.0.1"], vec!["127.0.0.1", "192.168.86.231"]], 3, 1),
+            (vec![vec![], vec![], vec!["127.0.0.1"], vec!["192.168.86.231"]], 3, 0),
+        ] {
+            let count = std::cell::Cell::new(0);
+            let ask = || {
+                let said: Vec<IpAddr> = answers[count.get()].iter().map(|a| ip(a)).collect();
+                count.set(count.get() + 1);
+                async move { Ok(said) }
+            };
+            let found = asked_again(ask, Duration::ZERO, ONE_ASK, ALL_ASKS).await;
+            assert_eq!((count.get(), found.map_or(0, |found| dialable(&found).len())), (asked, dials), "{answers:?}");
+        }
+        // No address to dial, whatever the reason: no block, so no VM, nothing is sent to it, and
+        // the refusal says why.
+        for (said, why) in [
+            (Ok(vec![]), "PowerShell answered with an empty list, asked 3 times"),
+            (Ok(vec![ip("127.0.0.1")]), "PowerShell listed only addresses like 127.0.0.1, asked 3 times"),
+            (Err("PowerShell did not start: os error 2"), "PowerShell did not start: os error 2, asked 3 times"),
+        ] {
+            let silent = Fake::new(vec![Ok("up".into())], Ok("ducky-host-rules:4:4\n".into()));
+            let ask = || {
+                let said = said.clone().map_err(String::from);
+                async move { said }
+            };
+            let refused = host_status(block_listed(&silent, asked_again(ask, Duration::ZERO, ONE_ASK, ALL_ASKS).await).await);
+            assert_eq!(refused["host_blocked"], false);
+            assert!(refused["host_block"].as_str().unwrap().ends_with(&format!("Windows listed none of the PC's own addresses ({why})")), "{refused}");
+            assert!(silent.scripts().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_that_hang_end_within_one_limit() {
+        let ms = Duration::from_millis;
+        let count = std::cell::Cell::new(0);
+        // The first and second hang, a third would answer: there is no time left for it.
+        let ask = || {
+            count.set(count.get() + 1);
+            let hangs = count.get() < 3;
+            async move {
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                Ok(vec!["192.168.86.231".parse().unwrap()])
+            }
+        };
+        let began = std::time::Instant::now();
+        let why = asked_again(&ask, ms(20), ms(1000), ms(1500)).await.unwrap_err();
+        let took = began.elapsed();
+        assert!(took >= ms(1490) && took < ms(1500) + ONE_ASK / 3, "{took:?}");
+        assert_eq!(why, "PowerShell took longer than 1 s, asked twice");
+        // One that hangs and then answers is good.
+        count.set(1);
+        assert_eq!(asked_again(&ask, Duration::ZERO, ms(50), ms(10_000)).await.unwrap().len(), 1);
+        // What is left for stopping the machine again.
+        assert!(ONE_ASK < ALL_ASKS && ALL_ASKS * 4 <= super::super::engine::START_LIMIT);
+    }
+
+    #[test]
+    fn powershells_own_error_is_told_without_an_address() {
+        let error = "\r\nGet-NetIPAddress : 192.168.86.231 (fe80::1c2d:3e4f%12) is not there: 0x80041002.\r\nAt line:1 char:2\r\n";
+        assert_eq!(
+            listed_addresses(Some(1), "", error).unwrap_err(),
+            "PowerShell ended with an error: Get-NetIPAddress : (an address) ((an address)) is not there: 0x80041002."
+        );
+        assert_eq!(listed_addresses(Some(5), "127.0.0.1\r\n", "").unwrap_err(), "PowerShell ended with exit code 5");
+        // An address it did print counts, whatever else it said.
+        assert_eq!(listed_addresses(Some(1), "fe80::1%4\r\n172.27.240.1\r\n", error).unwrap().len(), 1);
+        assert_eq!(listed_addresses(Some(0), "", ""), Ok(vec![]));
     }
 
     #[tokio::test]

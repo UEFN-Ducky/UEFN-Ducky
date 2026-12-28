@@ -3,7 +3,7 @@
 //! replaces the machine's automount of every drive (S1.3 step 6).
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::runtimes::{Arch, Kind, Manifest, Os};
 
@@ -45,6 +45,8 @@ pub enum WslState {
     NoVirtualization,
     /// The inbox WSL (no `--status`/`--version`) or WSL 1 as the default.
     Old,
+    /// WSL is there and gave no clear answer (busy, its service failed): nothing is known.
+    NoAnswer,
 }
 
 impl WslState {
@@ -55,6 +57,7 @@ impl WslState {
             WslState::NotInstalled => Some("This PC needs WSL for sandboxes. Press Turn on WSL (it asks for admin, then a restart)."),
             WslState::NoVirtualization => Some("Turn on virtualization in the PC's BIOS, or move to Windows 11."),
             WslState::Old => Some("Update WSL: run wsl --update."),
+            WslState::NoAnswer => Some("WSL is not answering right now. Try again shortly."),
         }
     }
 
@@ -64,25 +67,118 @@ impl WslState {
             WslState::NotInstalled => "not_installed",
             WslState::NoVirtualization => "no_virtualization",
             WslState::Old => "old",
+            WslState::NoAnswer => "no_answer",
         }
     }
 }
 
-/// Read `wsl --status` + `wsl --version` output (joined) and `--status`'s exit code (None when
-/// wsl.exe did not run at all).
-pub fn state_from(output: &str, exit_code: Option<i32>) -> WslState {
+/// What a failed `wsl --status` clearly says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    NotInstalled,
+    /// WSL is there and names an error.
+    Error,
+}
+
+/// The clear word in a failed `wsl --status`, in every language; None: ask again. Without WSL
+/// the answer names the way to install it (`wsl.exe --install`, aka.ms/wslinstall). A WSL
+/// without a distro says `--install <Distro>`: that one is installed.
+pub(crate) fn refusal(said: &str) -> Option<Refusal> {
+    let text = said.to_lowercase();
+    if text.contains("aka.ms/wslinstall") || text.contains("wsl_optional_component_required") {
+        return Some(Refusal::NotInstalled);
+    }
+    // `Error code: Wsl/Service/0x…`; not the `/wsl/` of a link.
+    if text.replace("/wsl/", "").contains("wsl/") || text.contains("0x8") {
+        return Some(Refusal::Error);
+    }
+    (text.contains("--install") && !text.contains("--install <")).then_some(Refusal::NotInstalled)
+}
+
+/// How often an unclear `wsl --status` is asked, how long after each, and how long after the
+/// first ask no other one begins.
+const ASKS: u32 = 3;
+pub(crate) const ASK_AGAIN: Duration = Duration::from_secs(2);
+const ASKS_WITHIN: Duration = Duration::from_secs(30);
+
+/// The unclear answers to one question so far. One alone says nothing: WSL failed with words
+/// nobody knew a second before it answered well.
+pub(crate) struct Unclear {
+    began: Instant,
+    asked: u32,
+    with_words: u32,
+}
+
+/// What to do after an unclear answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    Ask,
+    /// The same every time: a WSL too old for `--status`, or none.
+    Missing,
+    NoAnswer,
+}
+
+impl Unclear {
+    pub(crate) fn new() -> Unclear {
+        Unclear { began: Instant::now(), asked: 0, with_words: 0 }
+    }
+
+    /// One more unclear answer. The log keeps its words.
+    pub(crate) fn heard(&mut self, said: &str, code: Option<i32>) -> Next {
+        self.asked += 1;
+        self.with_words += u32::from(!said.trim().is_empty());
+        tracing::warn!(target: "sandbox_vm", ask = self.asked, ?code, said = %for_the_log(said), "wsl --status gave an unclear answer");
+        if self.asked >= ASKS {
+            if self.with_words == self.asked { Next::Missing } else { Next::NoAnswer }
+        } else if self.began.elapsed() >= ASKS_WITHIN {
+            Next::NoAnswer
+        } else {
+            Next::Ask
+        }
+    }
+}
+
+/// WSL's words without a path or a distro's name: a line ends at its first quote, path or
+/// colon, and after a colon only an error code or an option stays.
+fn for_the_log(said: &str) -> String {
+    let line = |line: &str| -> String {
+        let mut before = ' ';
+        for (at, c) in line.char_indices() {
+            let opens = (before.is_whitespace() || before == '(') && matches!(c, '\'' | '/' | '~');
+            if matches!(c, ':' | '：') {
+                let value = line[at + c.len_utf8()..].split_whitespace().next().unwrap_or_default();
+                let lower = value.to_lowercase();
+                let known = ["wsl/", "0x", "--"].iter().any(|start| lower.starts_with(start)) && !value.contains('\\');
+                return format!("{}: {}", &line[..at], if known { value } else { "(left out)" });
+            }
+            if opens || matches!(c, '\\' | '"' | '“' | '„' | '«' | '‘' | '‚' | '「') {
+                return format!("{}(left out)", &line[..at]);
+            }
+            before = c;
+        }
+        line.into()
+    };
+    let all: Vec<String> = said.lines().map(|l| line(l.trim())).filter(|l| !l.is_empty()).collect();
+    all.join(" | ").chars().take(400).collect()
+}
+
+/// Read `wsl --status` + `wsl --version` output (joined) and `--status`'s exit code. None: an
+/// unclear answer ([`Unclear`]).
+pub fn state_from(output: &str, exit_code: Option<i32>) -> Option<WslState> {
     let text = output.to_lowercase();
     if ["virtual machine platform", "virtualization", "hcs_e_hyperv_not_installed", "0x80370102"].iter().any(|said| text.contains(said)) {
-        return WslState::NoVirtualization;
+        return Some(WslState::NoVirtualization);
     }
     if exit_code.is_some() && (text.contains("invalid command line option") || text.contains("default version: 1")) {
-        return WslState::Old;
+        return Some(WslState::Old);
     }
     if exit_code == Some(0) {
-        WslState::Ready
-    } else {
-        WslState::NotInstalled
+        return Some(WslState::Ready);
     }
+    refusal(output).map(|refusal| match refusal {
+        Refusal::NotInstalled => WslState::NotInstalled,
+        Refusal::Error => WslState::NoAnswer,
+    })
 }
 
 /// wsl.exe speaks UTF-16LE unless `WSL_UTF8=1` took; read either.
@@ -119,18 +215,39 @@ async fn wsl_says(args: &[&str]) -> Option<(String, Option<i32>)> {
 }
 
 /// This PC's WSL. Off Windows, and where wsl.exe is missing, `NotInstalled`.
+#[allow(clippy::disallowed_methods)] // a stat
 pub async fn state() -> WslState {
     if !cfg!(windows) {
         return WslState::NotInstalled;
     }
-    let Some((status, code)) = wsl_says(&["--status"]).await else {
-        return WslState::NotInstalled;
+    let ask = || async {
+        let (status, code) = wsl_says(&["--status"]).await?;
+        let version = match code {
+            Some(0) => wsl_says(&["--version"]).await.map(|(said, _)| said).unwrap_or_default(),
+            _ => String::new(),
+        };
+        Some((format!("{status}\n{version}"), code))
     };
-    let version = match code {
-        Some(0) => wsl_says(&["--version"]).await.map(|(said, _)| said).unwrap_or_default(),
-        _ => String::new(),
-    };
-    state_from(&format!("{status}\n{version}"), code)
+    state_asked(ask, wsl_exe().is_file(), ASK_AGAIN).await
+}
+
+/// [`state`] from what `ask` hears (None: no answer in time, or it did not start). `there`:
+/// wsl.exe is on this PC.
+async fn state_asked<A: std::future::Future<Output = Option<(String, Option<i32>)>>>(ask: impl Fn() -> A, there: bool, pause: Duration) -> WslState {
+    let mut unclear = Unclear::new();
+    loop {
+        let Some((said, code)) = ask().await else {
+            return if there { WslState::NoAnswer } else { WslState::NotInstalled };
+        };
+        if let Some(state) = state_from(&said, code) {
+            return state;
+        }
+        match unclear.heard(&said, code) {
+            Next::Ask => tokio::time::sleep(pause).await,
+            Next::Missing => return WslState::NotInstalled,
+            Next::NoAnswer => return WslState::NoAnswer,
+        }
+    }
 }
 
 /// Names of the running WSL distros (read only: Ducky never stops one).
@@ -515,7 +632,7 @@ pub fn check_script() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::runtimes::{select_in, Selection, Target};
     use super::*;
 
@@ -567,15 +684,88 @@ mod tests {
         let missing = "The Windows Subsystem for Linux is not installed. You can install by running 'wsl.exe --install'.\n";
         let no_vm = "Please enable the Virtual Machine Platform Windows feature and ensure virtualization is enabled in the BIOS.\nError code: Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_HYPERV_NOT_INSTALLED\n";
         let inbox = "Invalid command line option: --status\nUsage: wsl.exe [Argument] [Options...] [CommandLine]\n";
-        assert_eq!(state_from(ready, Some(0)), WslState::Ready);
-        assert_eq!(state_from(missing, Some(1)), WslState::NotInstalled);
-        assert_eq!(state_from("", None), WslState::NotInstalled);
-        assert_eq!(state_from(no_vm, Some(-1)), WslState::NoVirtualization);
-        assert_eq!(state_from(inbox, Some(-1)), WslState::Old);
-        assert_eq!(state_from("Default Version: 1\n", Some(0)), WslState::Old);
+        assert_eq!(state_from(ready, Some(0)), Some(WslState::Ready));
+        assert_eq!(state_from(missing, Some(1)), Some(WslState::NotInstalled));
+        assert_eq!(state_from("", None), None);
+        assert_eq!(state_from(no_vm, Some(-1)), Some(WslState::NoVirtualization));
+        assert_eq!(state_from(inbox, Some(-1)), Some(WslState::Old));
+        assert_eq!(state_from("Default Version: 1\n", Some(0)), Some(WslState::Old));
         let utf16: Vec<u8> = ready.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(decode(&utf16), ready);
         assert_eq!(decode(ready.as_bytes()), ready);
+    }
+
+    pub(crate) const NO_WSL: [&str; 3] = [
+        "The Windows Subsystem for Linux is not installed. You can install by running 'wsl.exe --install'.\nFor more information please visit https://aka.ms/wslinstall\n",
+        "Das Windows-Subsystem für Linux ist nicht installiert. Sie können es installieren, indem Sie \"wsl.exe --install\" ausführen.\n",
+        "Weitere Informationen finden Sie unter https://aka.ms/wslinstall\n",
+    ];
+
+    #[test]
+    fn only_a_clear_word_says_that_wsl_is_not_installed() {
+        for said in NO_WSL {
+            assert_eq!(refusal(said), Some(Refusal::NotInstalled), "{said}");
+        }
+        assert_eq!(refusal("Error code: Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED"), Some(Refusal::NotInstalled));
+        for error in [
+            "Not enough memory resources are available.\nError code: Wsl/Service/0x8007000e",
+            "Fehlercode: Wsl/0x80040154",
+            "Klasse nicht registriert (0x80040154)",
+            // WSL without a distro, as in the middle of a move.
+            "There is no distribution. Use 'wsl.exe --install <Distro>'.\nError code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND",
+        ] {
+            assert_eq!(refusal(error), Some(Refusal::Error), "{error}");
+        }
+        for unclear in ["", "\r\n", "The service is stopping.", "Use 'wsl.exe --install <Distro>' to install.", "See https://learn.microsoft.com/windows/wsl/about"] {
+            assert_eq!(refusal(unclear), None, "{unclear}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclear_answer_is_asked_again_before_wsl_counts_as_missing() {
+        use std::cell::Cell;
+        // What each ask hears (the last one again and again): the state and how often it asked.
+        async fn heard(answers: &[Option<(&str, i32)>]) -> (WslState, usize) {
+            let asked = Cell::new(0);
+            let ask = || {
+                let at = asked.replace(asked.get() + 1).min(answers.len() - 1);
+                async move { answers[at].map(|(said, code)| (said.to_string(), Some(code))) }
+            };
+            (state_asked(ask, true, Duration::ZERO).await, asked.get())
+        }
+        let odd = Some(("The service is stopping.", 1));
+        let fine = Some(("Default Version: 2\n", 0));
+        assert_eq!(heard(&[fine]).await, (WslState::Ready, 1));
+        assert_eq!(heard(&[odd, fine]).await, (WslState::Ready, 2));
+        assert_eq!(heard(&[odd, odd, fine]).await, (WslState::Ready, 3));
+        assert_eq!(heard(&[odd]).await, (WslState::NotInstalled, 3));
+        assert_eq!(heard(&[Some(("", 1))]).await, (WslState::NoAnswer, 3));
+        assert_eq!(heard(&[odd, Some(("", 1)), odd]).await, (WslState::NoAnswer, 3));
+        assert_eq!(heard(&[odd, Some(("Error code: Wsl/Service/0x8007000e", 1))]).await, (WslState::NoAnswer, 2));
+        assert_eq!(heard(&[Some((NO_WSL[1], 1))]).await, (WslState::NotInstalled, 1));
+        // Too late: nothing is known. No wsl.exe: it is missing.
+        assert_eq!(heard(&[None]).await, (WslState::NoAnswer, 1));
+        assert_eq!(state_asked(|| async { None }, false, Duration::ZERO).await, WslState::NotInstalled);
+        assert!(gate(WslState::NoAnswer).unwrap_err().contains("not answering"), "nothing starts on it");
+    }
+
+    #[test]
+    fn the_log_has_wsls_words_without_a_path_or_a_distros_name() {
+        assert_eq!(for_the_log("The service is stopping.\r\n\r\nError code: Wsl/Service/0x8007000e\r\n"), "The service is stopping. | Error code: Wsl/Service/0x8007000e");
+        assert_eq!(for_the_log("Invalid command line option: --status"), "Invalid command line option: --status");
+        for (said, gone) in [
+            (r"Cannot open C:\Users\Ada Lovelace\x.vhdx", "Ada"),
+            (r"Cannot open \\server\Ada Lovelace\x", "Ada"),
+            ("Cannot open /home/ada", "ada"),
+            ("Default Distribution: Ada", "Ada"),
+            ("The distro 'Ada' is busy", "Ada"),
+            ("Die Distribution „Ada“ ist belegt", "Ada"),
+            ("Standardverteilung： Ada", "Ada"),
+        ] {
+            let kept = for_the_log(said);
+            assert!(!kept.contains(gone) && kept.contains("(left out)"), "{kept}");
+        }
+        assert_eq!(for_the_log(&"x".repeat(5000)).len(), 400);
     }
 
     #[test]

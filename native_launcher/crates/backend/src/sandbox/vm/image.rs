@@ -29,6 +29,8 @@ const LOOK: Duration = if cfg!(test) { Duration::from_millis(10) } else { Durati
 const LEFT_LOOKS: u32 = 40;
 /// Times a build's `wait` is asked again after its connection to the VM dropped.
 const DROPS: u32 = 5;
+/// Times the VM is asked again whether an image is there when it gave no answer.
+const NO_ANSWERS: u32 = 2;
 
 /// One Linux OS a sandbox box can run.
 #[derive(Debug, PartialEq, Eq)]
@@ -209,7 +211,7 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
     let tag = box_image_for(os);
     loop {
         // Asked again after a wait: the build waited for may have made it.
-        if run(engine, "exists", "podman", &["image", "exists", &tag], QUICK_TIMEOUT).map(|(c, _)| c == 0) == Ok(true) {
+        if is_there(engine, &tag)? {
             return Ok(BoxImage::Ready(tag));
         }
         let mut slot = FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
@@ -236,6 +238,27 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
             return answer.clone().unwrap_or(Ok(BoxImage::SettingUp));
         }
         // Another OS's build ended: this one's turn.
+    }
+}
+
+/// Whether the VM has image `tag`. Podman says 0 for yes and 1 for no; anything else is no
+/// answer (its connection dropped, a busy PC) and is asked again: taken for "no", it started a
+/// build of an image that was there.
+#[allow(clippy::disallowed_methods)] // sync: blocking callers only, as the build's own jobs
+fn is_there(engine: &dyn Commands, tag: &str) -> Result<bool, String> {
+    let mut again = 0;
+    loop {
+        let why = match run(engine, "exists", "podman", &["image", "exists", tag], QUICK_TIMEOUT) {
+            Ok((0, _)) => return Ok(true),
+            Ok((1, _)) => return Ok(false),
+            Ok((_, last)) => last,
+            Err(why) => why,
+        };
+        if again == NO_ANSWERS {
+            return Err(format!("Ducky's Linux VM did not say whether the sandbox image is there: {why}"));
+        }
+        again += 1;
+        std::thread::sleep(LOOK);
     }
 }
 
@@ -438,6 +461,8 @@ mod tests {
         drops: Mutex<u32>,
         /// The install's attached `run` loses its connection (after making its container).
         run_drops: Mutex<bool>,
+        /// `image exists` calls that get no answer.
+        silent: Mutex<u32>,
     }
 
     impl Podman {
@@ -451,6 +476,7 @@ mod tests {
                 own: Mutex::new(None),
                 drops: Mutex::new(0),
                 run_drops: Mutex::new(false),
+                silent: Mutex::new(0),
             }
         }
         fn count(&self, first: &str) -> usize {
@@ -499,6 +525,10 @@ mod tests {
                 ("podman", ["rm", "-f", "--ignore", _]) => {
                     *self.own.lock().unwrap() = None;
                     ok(0, "", "")
+                }
+                ("podman", ["image", "exists", _]) if *self.silent.lock().unwrap() > 0 => {
+                    *self.silent.lock().unwrap() -= 1;
+                    ok(125, "", "Error: unable to connect to Podman socket: connection refused\n")
                 }
                 ("podman", ["image", "exists", t]) => ok(if images.iter().any(|i| i == t) { 0 } else { 1 }, "", ""),
                 ("podman", ["run", "--name", name, "--label", label, _, "sh", "-c", _]) => {
@@ -590,6 +620,23 @@ mod tests {
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
         assert_eq!(podman.count("run"), 0);
         assert_eq!(podman.jobs.lock().unwrap().len(), 1);
+    }
+
+    /// A VM that failed to answer one look had its box image installed again, and the call that
+    /// asked was told its box isn't running.
+    #[test]
+    fn a_vm_that_does_not_answer_is_asked_again_and_builds_nothing() {
+        let _s = serial();
+        let podman = Podman::new(&[&box_image()], 0);
+        *podman.silent.lock().unwrap() = NO_ANSWERS;
+        assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
+        assert_eq!((podman.count("image"), podman.count("run")), (1 + NO_ANSWERS as usize, 0));
+        // No answer at all: its own reason, and still no build.
+        let gone = Podman::new(&[&box_image()], 0);
+        *gone.silent.lock().unwrap() = u32::MAX;
+        let why = ensure_box_image(&gone).unwrap_err();
+        assert!(why.contains("did not say whether") && why.ends_with("connection refused"), "{why}");
+        assert_eq!(gone.count("run"), 0);
     }
 
     #[test]

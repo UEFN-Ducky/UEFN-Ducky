@@ -1606,6 +1606,8 @@ fn production_in(cell: &'static OnceLock<Stacks>, root: impl FnOnce() -> PathBuf
 pub const NO_VM: &str = "Ducky's Linux VM hasn't started in this Ducky run, so no stack can be reached. Start a container or stack first.";
 pub const VM_STOPPED: &str = "Ducky's Linux VM is stopped. Start a container or stack to wake it, then try again.";
 pub const VM_NOT_SET_UP: &str = "Ducky's Linux VM isn't set up on this PC. Set it up from the sandbox tab first.";
+/// Only for a box that is not there: one that could not be asked for answers its own reason
+/// ([`look_for_box`]).
 pub const NO_BOX: &str = "This sandbox's VM box isn't running yet; sandbox_stack_up starts it.";
 pub const NO_COMPOSE: &str = "docker-compose isn't downloaded yet: it downloads with the first sandbox_stack_up.";
 
@@ -1615,7 +1617,7 @@ pub struct Facts {
     pub os: EngineOs,
     pub state: MachineState,
     pub level: walls::level::Level,
-    /// The chat's VM box, when its sandbox runs in the VM (`apps::vm_for`).
+    /// The chat's VM box, when its sandbox runs in the VM (`vm::box_or_why`).
     pub vm_box: Option<VmBox>,
     /// `compose::compose_root()`.
     pub compose_root: PathBuf,
@@ -1796,6 +1798,36 @@ fn wake_vm() -> Result<(), String> {
     })
 }
 
+/// How long, and how often, a stack's down, logs, stop or clear asks again for its box.
+const BOX_ASK_FOR: Duration = Duration::from_secs(10);
+const BOX_ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// The machine's state and, on one that is up, the box a stack was started from. A look that
+/// fails (one Podman call without an answer on a busy PC) is asked again for `wait`; after
+/// that its own reason is the answer, never [`NO_BOX`]. The state is read before each look: a
+/// look starts a machine that is off, and taking a stack down must not. Blocking.
+#[allow(clippy::disallowed_methods)] // live_runner's blocking thread (`spawn_blocking`)
+fn look_for_box(state: impl Fn() -> MachineState, look: impl Fn() -> Result<Option<VmBox>, String>, wait: Duration, pause: Duration) -> Result<(MachineState, Option<VmBox>), String> {
+    let mut until = None;
+    loop {
+        let now = state();
+        let failed = match now {
+            MachineState::Ready => match look() {
+                Ok(found) => return Ok((now, found)),
+                Err(why) => Some(why),
+            },
+            // No clear answer: `pick` says so when it stays that way.
+            MachineState::Unknown | MachineState::EngineDown => None,
+            _ => return Ok((now, None)),
+        };
+        // Counted from the first failure: a slow one is asked again too.
+        if Instant::now() >= *until.get_or_insert_with(|| Instant::now() + wait) {
+            return failed.map_or(Ok((now, None)), Err);
+        }
+        std::thread::sleep(pause);
+    }
+}
+
 /// The real [`Live`] runner for `chat`'s sandbox. Reads state only: a VM that isn't running,
 /// walls that aren't there or a compose that isn't downloaded answer what to set up.
 /// Blocking: call from `spawn_blocking`.
@@ -1803,12 +1835,20 @@ pub fn live_runner(chat: &str) -> Result<Live, String> {
     let sandbox = super::super::paths::sandbox_dir_in_place(chat)?;
     let engine = super::engine::started().ok_or(NO_VM)?;
     let (os, machine, paths) = (engine.os(), engine.machine().to_string(), super::engine::Paths::this_ducky());
+    // The sandbox's own choice (a Linux box runs in the VM); the PC's level when it has none.
+    let level = walls::level::level_for(chat);
+    // macOS and Linux resolve in the Lima machine itself, never in a box.
+    let (state, vm_box) = if level == walls::level::Level::Vm && !os.lima() {
+        look_for_box(|| engine.machine_state(), || super::box_or_why(&sandbox), BOX_ASK_FOR, BOX_ASK_EVERY)
+            .inspect_err(|why| tracing::warn!("sandbox stacks: no answer from the sandbox's Linux box: {why}"))?
+    } else {
+        (engine.machine_state(), None)
+    };
     let facts = Facts {
         os,
-        state: engine.machine_state(),
-        // The sandbox's own choice (a Linux box runs in the VM); the PC's level when it has none.
-        level: walls::level::level_for(chat),
-        vm_box: apps::vm_for()(&sandbox),
+        state,
+        level,
+        vm_box,
         compose_root: compose::compose_root(),
         arch: Target::current().map(|target| target.arch),
     };
@@ -2140,6 +2180,76 @@ mod production_tests {
         // With a stack of its own, the clear still needs the runner (and says so when it has none).
         stacks.record_up(Stack { chat: chat.into(), name: "web".into(), project: project_name(chat, "web"), digest: String::new(), file: String::new(), services: vec!["web".into()] }).unwrap();
         assert_eq!(clear_with::<Downs>(chat, Ok(&stacks), || Err(NO_VM.into()), &volumes, 6)["code"], "disconnected");
+    }
+
+    /// What taking down a chat's one stack on VM walls answers, with the machine's `state` and the
+    /// `look` at its box as given.
+    fn down_with(state: impl Fn() -> MachineState, look: impl Fn() -> Result<Option<VmBox>, String>) -> Value {
+        let (chat, root) = ("chat-1", with_binaries("look"));
+        let stacks = Stacks::open(temp("look-stacks")).unwrap();
+        stacks.record_up(Stack { chat: chat.into(), name: "shop".into(), project: project_name(chat, "shop"), digest: String::new(), file: String::new(), services: vec!["db".into()] }).unwrap();
+        let runner = || {
+            let (state, vm_box) = look_for_box(state, look, Duration::from_millis(50), Duration::from_millis(1))?;
+            pick(&Facts { vm_box, ..facts(EngineOs::Windows, state, walls::level::Level::Vm, &root) }, lima).map(|_| Downs(Mutex::new(Vec::new())))
+        };
+        let done = clear_with(chat, Ok(&stacks), runner, &Volumes::in_memory(), 5);
+        assert_eq!(stacks.get(chat, "shop").is_none(), done["taken_down"] == json!(["shop"]), "{done}");
+        done
+    }
+
+    fn a_box() -> Result<Option<VmBox>, String> {
+        Ok(Some(VmBox { podman_args: Vec::new(), podman: "podman.exe".into(), podman_env: vec![], container: "ducky-chat-1".into(), host_root: "C:/sb/chat-1".into(), box_root: "/sandbox".into() }))
+    }
+
+    /// Windows fallback row, Dec 28 2026: a stack that ran was refused its down with "this
+    /// sandbox's VM box isn't running yet", because one look at the box got no answer.
+    #[test]
+    fn a_stack_goes_down_when_the_first_look_at_its_box_fails() {
+        let looks = std::cell::Cell::new(0);
+        let second = || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 { Err("connection refused".to_string()) } else { a_box() }
+        };
+        assert_eq!(down_with(|| MachineState::Ready, second)["taken_down"], json!(["shop"]));
+        assert_eq!(looks.get(), 2);
+        // The machine's own state got no answer once.
+        let states = std::cell::Cell::new(0);
+        let unclear_once = || {
+            states.set(states.get() + 1);
+            if states.get() == 1 { MachineState::Unknown } else { MachineState::Ready }
+        };
+        assert_eq!(down_with(unclear_once, a_box)["taken_down"], json!(["shop"]));
+    }
+
+    #[test]
+    fn a_box_that_never_answers_is_refused_with_its_own_reason() {
+        let looks = std::cell::Cell::new(0);
+        let refused = down_with(|| MachineState::Ready, || {
+            looks.set(looks.get() + 1);
+            Err("The sandbox box could not be started: no space left on device".into())
+        });
+        assert_eq!((&refused["code"], &refused["error"]), (&json!("disconnected"), &json!("The sandbox box could not be started: no space left on device")));
+        assert!(looks.get() > 1, "asked again before it is refused");
+        // Really no box: the one case that says so. No answer from the machine is said as that.
+        assert_eq!(down_with(|| MachineState::Ready, || Ok(None))["error"], NO_BOX);
+        assert!(down_with(|| MachineState::Unknown, a_box)["error"].as_str().unwrap().starts_with(super::super::engine::NOT_ANSWERING));
+    }
+
+    #[test]
+    fn taking_a_stack_down_never_starts_a_stopped_vm() {
+        // A look at the box starts the machine (`vm::start_box`), so there is none.
+        assert_eq!(down_with(|| MachineState::Stopped, || panic!("looked at the box of a stopped VM"))["error"], VM_STOPPED);
+        // It stopped while it was asked again: no further look.
+        let looks = std::cell::Cell::new(0);
+        let state = || if looks.get() == 0 { MachineState::Ready } else { MachineState::Stopped };
+        let stopped = down_with(state, || {
+            looks.set(looks.get() + 1);
+            Err("connection refused".into())
+        });
+        assert_eq!((&stopped["error"], looks.get()), (&json!(VM_STOPPED), 1));
+        // The real runner asks this way, and only where a stack runs in a box.
+        let body = runner_level_source();
+        assert!(body.contains("look_for_box(|| engine.machine_state(), || super::box_or_why(&sandbox), BOX_ASK_FOR, BOX_ASK_EVERY)") && body.contains("Level::Vm && !os.lima()"), "{body}");
     }
 }
 

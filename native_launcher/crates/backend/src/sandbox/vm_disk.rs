@@ -143,13 +143,22 @@ fn guest_args(os: Os, machine: &str, root: bool, script: &str) -> Vec<String> {
 
 /// Runs a program to its end: what it printed, or why it failed.
 fn run(cmd: std::process::Command, limit: Duration) -> Result<String, String> {
-    let ran = engine::run_limited(cmd, limit).map_err(|error| error.to_string())?;
+    let program = Path::new(cmd.get_program()).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let command = format!("{program} {}", cmd.get_args().next().unwrap_or_default().to_string_lossy());
+    let (ran, code) = engine::run_with_code(cmd, limit).map_err(|error| error.to_string())?;
     if ran.ok {
         return Ok(ran.stdout);
     }
-    let said = format!("{}\n{}", ran.stderr.trim(), ran.stdout.trim());
-    let said = said.trim();
-    Err(said.chars().skip(said.chars().count().saturating_sub(600)).collect())
+    Err(failure(command.trim(), code, &format!("{}\n{}", ran.stderr, ran.stdout)))
+}
+
+/// Why `command` failed: what it printed and its exit code.
+fn failure(command: &str, code: Option<i32>, printed: &str) -> String {
+    use super::vm::said;
+    match (said::in_order(printed, 600), code) {
+        (said, Some(code)) if !said.is_empty() => format!("{} (exit code {code})", said.trim_end_matches('.')),
+        (said, code) => said::or_exit_code(said, command, code),
+    }
 }
 
 /// `script` in a machine that runs already. A stopped one answers an error and stays stopped.
@@ -357,6 +366,11 @@ impl Live {
     fn other_distros(&self) -> Vec<String> {
         let own = distro(&self.driver.machine);
         self.runtime.block_on(super::wsl::running_distros()).into_iter().filter(|name| !name.eq_ignore_ascii_case(&own)).collect()
+    }
+
+    /// Before anything is stopped: Ducky's own cluster machine would keep the disk open too.
+    fn make_way(&self) -> Result<(), String> {
+        super::vm::cluster::make_way(&self.other_distros()).map_err(|why| format!("Nothing was changed: {why}"))
     }
 }
 
@@ -568,7 +582,7 @@ async fn resize(api: Arc<Api>, gb: u32) -> Value {
     let live = Live::here();
     let work = move || {
         let containers = running_containers();
-        let done = resize_with(&live, gb, before);
+        let done = live.make_way().and_then(|()| resize_with(&live, gb, before));
         let left = start_again(&containers);
         running.end(match done {
             Ok(_) => match live.runtime.block_on(save_choice(&api, gb)) {
@@ -940,6 +954,7 @@ fn give_back(live: &Live) -> Result<String, String> {
         // The disk file lets go of trimmed blocks itself: nothing stops.
         None => trimmed?,
         Some(base) => {
+            live.make_way()?;
             let work = base.parent().ok_or("The Linux VM's disk has no folder of its own.")?.join(format!("{own}-shrink"));
             let containers = running_containers();
             let disk = WslDisk { distro: own, base, work, wsl: &wsl_command, registered: &distro_base };
@@ -1106,6 +1121,8 @@ mod tests {
         registered: std::cell::RefCell<std::collections::BTreeMap<String, PathBuf>>,
         fails: std::cell::RefCell<Vec<&'static str>>,
         said: std::cell::RefCell<Vec<String>>,
+        /// What a failing verb prints.
+        prints: std::cell::Cell<&'static str>,
     }
 
     const OLD: &str = "the old disk, with a lot of unused space";
@@ -1116,7 +1133,7 @@ mod tests {
             let base = root.join("podman-m");
             std::fs::create_dir_all(&base).unwrap();
             std::fs::write(base.join("ext4.vhdx"), OLD).unwrap();
-            FakeWsl { registered: std::cell::RefCell::new([("podman-m".to_string(), base)].into()), fails: std::cell::RefCell::new(fails.to_vec()), said: Default::default() }
+            FakeWsl { registered: std::cell::RefCell::new([("podman-m".to_string(), base)].into()), fails: std::cell::RefCell::new(fails.to_vec()), said: Default::default(), prints: Default::default() }
         }
 
         fn run(&self, args: &[&str]) -> Result<String, String> {
@@ -1125,7 +1142,7 @@ mod tests {
             let failing = self.fails.borrow().iter().position(|verb| *verb == args[0] || *verb == line);
             if let Some(at) = failing {
                 self.fails.borrow_mut().remove(at);
-                return Err(format!("{} failed", args[0]));
+                return Err(failure(&format!("wsl {}", args[0]), Some(1), self.prints.get()));
             }
             match args[0] {
                 "--export" => std::fs::write(args[2], FRESH).unwrap(),
@@ -1206,6 +1223,23 @@ mod tests {
         let (pc, wsl) = (Fake::failing(&["start"]), FakeWsl::at(&root, &[]));
         assert!(renewed(&root, &pc, &wsl).unwrap_err().contains("didn't start from the fresh disk"));
         assert_eq!(wsl.disk().as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn a_failed_shrink_says_why_and_not_wsls_warning_about_a_path() {
+        for (prints, why) in [
+            ("wsl: Failed to translate 'C:\\Program Files\\X'\r\nThe disk is still in use by another Linux system.\r\n", "The disk is still in use by another Linux system (exit code 1)"),
+            ("wsl: Failed to translate 'C:\\Program Files\\X'\r\n", "wsl --export ended with exit code 1"),
+            ("", "wsl --export ended with exit code 1"),
+        ] {
+            let root = tmp("why");
+            let (pc, wsl) = (Fake::failing(&[]), FakeWsl::at(&root, &["--export"]));
+            wsl.prints.set(prints);
+            let said = renewed(&root, &pc, &wsl).unwrap_err();
+            assert!(said.starts_with(why) && !said.contains("Program Files"), "{said}");
+        }
+        // Still read as "somebody has the disk open", so the way out is told.
+        assert!(held(&failure("wsl --manage", Some(-1), "The process cannot access the file because it is being used by another process.")));
     }
 
     #[test]
