@@ -71,6 +71,12 @@ class FakeToolServer:
             with lock:
                 write_frame(conn, payload)
 
+        def answer(msg: dict[str, Any]) -> None:
+            try:
+                send(self._answer(msg))
+            except OSError:
+                pass  # the client hung up before its answer: nobody left to tell
+
         try:
             hello = read_frame(conn)
             if hello.get("token") != self.token:
@@ -83,7 +89,7 @@ class FakeToolServer:
                 if msg.get("op") == "bye":
                     return
                 if msg.get("op") == "mcp":
-                    threading.Thread(target=lambda m=msg: send(self._answer(m)), daemon=True).start()
+                    threading.Thread(target=answer, args=(msg,), daemon=True).start()
         except (OSError, EOFError, ValueError):
             return
         finally:
