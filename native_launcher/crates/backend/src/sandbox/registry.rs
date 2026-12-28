@@ -135,7 +135,7 @@ pub trait Vault: Send + Sync {
 }
 
 /// Windows: DPAPI-sealed files (bound to this Windows account), one per grant.
-/// macOS/Linux: the Keychain / Secret Service through `keyring`.
+/// macOS/Linux: the Keychain / Secret Service ([`crate::store::os_keyring`]).
 pub struct OsVault {
     #[cfg_attr(not(windows), allow(dead_code))]
     dir: PathBuf,
@@ -186,21 +186,24 @@ impl Vault for OsVault {
     fn get(&self, key: &str) -> Result<Option<Secret>, String> {
         match entry(key)?.get_password() {
             Ok(s) => Ok(Some(Secret(s))),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(os_keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
     fn remove(&self, key: &str) -> Result<(), String> {
         match entry(key)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(os_keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
     }
 }
 
 #[cfg(not(windows))]
-fn entry(key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new("UEFN Ducky registry", key).map_err(|e| e.to_string())
+use crate::store::os_keyring;
+
+#[cfg(not(windows))]
+fn entry(key: &str) -> Result<os_keyring::Entry, String> {
+    os_keyring::Entry::new("UEFN Ducky registry", key).map_err(|e| e.to_string())
 }
 
 fn grant_key(project: &str, scope: &str) -> String {

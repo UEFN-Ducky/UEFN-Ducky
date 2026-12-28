@@ -470,6 +470,7 @@ async fn turn_body(
     evidence::bind(&app, &scope).await;
 
     let bound = model.for_chat(&conv, conv_id, &fields);
+    drop(conv); // the whole chat: not kept while the turn runs
     let model = bound.as_deref().unwrap_or(model);
     // A capture tool's picture goes only to a model listed as seeing pictures.
     let sighted = run::Sighted(model);
@@ -480,6 +481,8 @@ async fn turn_body(
     let done_before = tick_claim::completed_steps(api, conv_id, "").await;
     let images_since = now();
     let started = Instant::now();
+    // What the person sends into this turn is saved with its reply (`Tools::steered`).
+    let _keeping = crate::panel_chats::steer::keep(conv_id);
     // A chat over the model's window is shortened and sent once more; never twice.
     let mut shortened = false;
     loop {
@@ -599,6 +602,7 @@ async fn turn_body(
                     }
                     ("text_delta", _) => {
                         live.text(&event.text);
+                        crate::panel_chats::steer::said(conv_id, &event.text);
                         None
                     }
                     _ => None,
@@ -671,6 +675,7 @@ impl InFlight {
             "type": "tool_call", "id": rec.id, "name": rec.name, "arguments": rec.arguments, "started": rec.started,
             "duration_ms": rec.duration_ms, "result": rec.result, "status": rec.status, "llm_content": rec.llm_content,
         }));
+        self.blocks.extend(rec.steered.iter().map(|text| super::history::person_block(text, &rec.id)));
         json!({"role": "assistant", "content": self.content, "blocks": self.blocks, "ts": now(), "incomplete": true})
     }
 }
@@ -811,6 +816,7 @@ impl Model for HttpModel {
 /// agent connected to `/mcp` with this chat's identity calls them.
 pub struct McpTools {
     session: Arc<crate::mcp::server::Session>,
+    conv_id: String,
     /// The turn's own mode: Plan and Ask refuse every call that is not a read ([`Tools::blocked`]).
     mode: String,
     catalog: super::toolsets::Catalog,
@@ -893,11 +899,12 @@ impl McpTools {
     /// The session and its tool list, as the chat's `identity`; None when the tool server
     /// can't be reached.
     pub async fn open(api: Arc<Api>, identity: Value, mode: &str) -> Option<(McpTools, Vec<Value>)> {
+        let conv_id = text_of(&identity["conv_id"]);
         let session = crate::mcp::server::Session::open(identity, None, Some(Arc::clone(&api))).await.ok()?;
         let list = session.handle(json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}})).await?;
         let defs = list["result"]["tools"].as_array().cloned().unwrap_or_default();
         let catalog = defs.iter().filter_map(|d| Some((d["name"].as_str()?.to_string(), d.clone()))).collect();
-        Some((McpTools { session, mode: mode.to_string(), catalog, api, edits: FileEdits::default() }, defs))
+        Some((McpTools { session, conv_id, mode: mode.to_string(), catalog, api, edits: FileEdits::default() }, defs))
     }
 }
 
@@ -943,6 +950,10 @@ impl Tools for McpTools {
 
     fn file_edit<'a>(&'a self, name: &'a str, arguments: &'a Value, result: &'a Value) -> BoxFuture<'a, Option<Value>> {
         Box::pin(self.edits.after(&self.api, name, arguments, result))
+    }
+
+    fn steered(&self) -> Vec<String> {
+        crate::panel_chats::steer::taken(&self.conv_id)
     }
 
     /// The server's `initialize` instructions, the prompt's MCP block.
@@ -1000,6 +1011,8 @@ pub async fn coding_agent_turn(api: &Api, conv_id: &str, run_id: &str, mode: &st
     let (turn_text, compact_first) = crate::panel_chats::context_checkpoint::for_turn(api, &conv, turn_text).await;
     let turn_text = crate::terminals::manager::MANAGER.running_note(conv_id).await + &turn_text;
     let body = json!({"conv_id": conv_id, "run_id": run_id, "text": turn_text, "model": text_of(&conv["model"]), "mode": mode, "compact_first": compact_first});
+    // The whole chat was read for the lines above; the agent may now work for hours.
+    drop(conv);
     crate::plugins::coding_agent_turn(pool, body, async move { cancel.wait().await }).await?;
     Ok(true)
 }
@@ -1043,7 +1056,7 @@ mod tests {
     fn the_saved_reply_so_far_has_every_finished_call_in_order() {
         let rec = |id: &str| run::ToolRecord {
             id: id.into(), name: "ping".into(), arguments: json!({}), started: 1.0, duration_ms: 2, result: json!({"ok": true}),
-            status: "success".into(), llm_content: "ok".into(), llm_tokens: 1,
+            status: "success".into(), llm_content: "ok".into(), llm_tokens: 1, steered: Vec::new(),
         };
         let mut live = InFlight::default();
         live.text("Looking. ");
@@ -1519,6 +1532,149 @@ mod tests {
         assert_eq!(attach_pictures(&mut row, &picture), picture);
         assert_eq!(attach_pictures(&mut row, &picture), picture, "each once");
         assert_eq!(row["attachments"], json!(picture));
+    }
+
+    /// The chat's tools while the person writes `words` during the first call: its result takes
+    /// them in as every tool's does. `stop`: they press Stop right after, and the call never ends.
+    struct Steered {
+        api: Arc<Api>,
+        conv: String,
+        words: std::sync::Mutex<Vec<&'static str>>,
+        data: String,
+        stop: Option<tokio::sync::watch::Sender<bool>>,
+        /// The chat's saved rows as each call began.
+        saved: std::sync::Mutex<Vec<Value>>,
+    }
+    impl Steered {
+        fn new(api: &Arc<Api>, conv: &str, words: &[&'static str], data: &str) -> Steered {
+            Steered { api: Arc::clone(api), conv: conv.into(), words: std::sync::Mutex::new(words.to_vec()), data: data.into(), stop: None, saved: std::sync::Mutex::default() }
+        }
+    }
+    impl Tools for Steered {
+        fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async move {
+                let rows = conv(&self.api, &self.conv).await["messages"].clone();
+                self.saved.lock().unwrap().push(rows);
+                for words in std::mem::take(&mut *self.words.lock().unwrap()) {
+                    crate::panel_chats::steer::STEER.lock().unwrap().hold(&self.conv, words, words, now());
+                }
+                let result = json!({"content": [{"type": "text", "text": self.data}]});
+                let result = crate::mcp::gates::with_steer(&self.api, &json!({"conv_id": self.conv}), result).await;
+                if let Some(stop) = &self.stop {
+                    let _ = stop.send(true);
+                    std::future::pending::<()>().await;
+                }
+                mcp_result(&json!({"result": result}), 1)
+            })
+        }
+
+        fn steered(&self) -> Vec<String> {
+            crate::panel_chats::steer::taken(&self.conv)
+        }
+    }
+
+    fn call_step(id: &str) -> Value {
+        json!([{"kind": "tool_calls", "tool_calls": [{"id": id, "name": "ping", "arguments": {"of": id}}]}])
+    }
+
+    fn said_step(text: &str) -> Value {
+        json!([{"kind": "text_delta", "text": text}, {"kind": "done"}])
+    }
+
+    /// A turn of `id`; what its pushes were and what each of its requests sent the model.
+    async fn turn_of(api: &Api, id: &str, steps: Value, tools: &dyn Tools, cancel: Cancel) -> (Vec<Value>, Vec<String>) {
+        let model = Recorder(super::super::ScriptedModel::from_json(&steps), std::sync::Mutex::default());
+        let seen = std::sync::Mutex::new(Vec::new());
+        let sink = |_: &AgentEvent, push: Option<&Value>| seen.lock().unwrap().extend(push.cloned());
+        run_chat_turn(api, id, &format!("run-{}", crate::api::uuid4()), "agent", "go", &model, tools, &[], cancel, &sink).await.unwrap();
+        (seen.into_inner().unwrap(), model.1.into_inner().unwrap())
+    }
+
+    /// A saved row's blocks: a call as its id, the person's message as `text<after`.
+    fn blocks_of(row: &Value) -> Vec<String> {
+        let one = |b: &Value| match b["type"].as_str() {
+            Some("user") => format!("{}<{}", text_of(&b["text"]), text_of(&b["after"])),
+            Some("tool_call") => text_of(&b["id"]),
+            _ => text_of(&b["text"]),
+        };
+        row["blocks"].as_array().into_iter().flatten().map(one).collect()
+    }
+
+    async fn last_row(api: &Api, id: &str) -> Value {
+        conv(api, id).await["messages"].as_array().unwrap().last().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_into_the_turn_is_saved_where_it_came_in_and_read_once_afterwards() {
+        let id = format!("c-steer-{}", crate::api::uuid4());
+        let (api, dir) = chat_api(&id).await;
+        let tools = Steered::new(&api, &id, &["use blue", "eta?"], "online");
+        let (_stop, cancel) = Cancel::new();
+        let steps = json!([call_step("t1"), [{"kind": "text_delta", "text": "Blue it is."}, call_step("t2")[0]], said_step("Done.")]);
+        let (pushes, requests) = turn_of(&api, &id, steps, &tools, cancel.clone()).await;
+        let row = last_row(&api, &id).await;
+        assert_eq!(blocks_of(&row), ["t1", "use blue<t1", "eta?<t1", "Blue it is.", "t2"], "{row}");
+        assert_eq!(row["content"], "Done.");
+        // The reply so far, saved after the first call, had them already.
+        let so_far = tools.saved.lock().unwrap()[1].as_array().unwrap().last().unwrap().clone();
+        assert_eq!((blocks_of(&so_far), so_far["incomplete"].clone()), (vec!["t1".to_string(), "use blue<t1".into(), "eta?<t1".into()], json!(true)));
+        // The bubble comes from `steer::show` alone, so the turn's own pushes hold no second one.
+        assert!(of_type(&pushes, "user_steered").is_empty() && !pushes.iter().any(|p| p.get("steered").is_some()));
+        assert_eq!(requests[1].matches("use blue").count(), 1, "{}", requests[1]);
+        // The next turn reads them once, and not as the assistant's words.
+        let (_, next) = turn_of(&api, &id, json!([said_step("ok")]), &NoTools, cancel).await;
+        assert_eq!(next[0].matches("use blue").count(), 1, "{}", next[0]);
+        let sent: Vec<Value> = serde_json::from_str(&next[0]).unwrap();
+        assert!(sent.iter().all(|m| m["role"] != "assistant" || !m["content"].as_str().unwrap_or_default().contains("use blue")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_or_failed_turn_keeps_the_persons_message() {
+        for stopped in [true, false] {
+            let id = format!("c-steer-{}", crate::api::uuid4());
+            let (api, dir) = chat_api(&id).await;
+            let mut tools = Steered::new(&api, &id, &["use blue"], "online");
+            let (stop, cancel) = Cancel::new();
+            tools.stop = stopped.then_some(stop);
+            let steps = json!([call_step("t1"), [{"kind": "error", "error": "boom"}]]);
+            let (pushes, _) = turn_of(&api, &id, steps, &tools, cancel).await;
+            assert_eq!(pushes.last().unwrap()["reason"], if stopped { "cancelled" } else { "error" });
+            let row = last_row(&api, &id).await;
+            assert_eq!((blocks_of(&row), row["incomplete"].clone()), (vec!["t1".to_string(), "use blue<t1".into()], json!(true)), "{row}");
+            // A stopped call's result never had the words: the model reads them all the same.
+            let (_stop, cancel) = Cancel::new();
+            let (_, next) = turn_of(&api, &id, json!([said_step("ok")]), &NoTools, cancel).await;
+            assert_eq!(next[0].matches("use blue").count(), 1, "{}", next[0]);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_too_long_for_the_model_does_not_cut_the_persons_message_off() {
+        let id = format!("c-steer-{}", crate::api::uuid4());
+        let (api, dir) = chat_api(&id).await;
+        let tools = Steered::new(&api, &id, &["use blue"], &"y".repeat(20_000));
+        let (_stop, cancel) = Cancel::new();
+        let (_, requests) = turn_of(&api, &id, json!([call_step("t1"), said_step("Blue it is.")]), &tools, cancel).await;
+        let sent: Vec<Value> = serde_json::from_str(&requests[1]).unwrap();
+        assert!(sent.iter().any(|m| m["role"] == "user" && m["content"] == "use blue"), "{sent:?}");
+        assert_eq!(requests[1].matches("use blue").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_a_message_saves_what_it_always_saved() {
+        let id = format!("c-steer-{}", crate::api::uuid4());
+        let (api, dir) = chat_api(&id).await;
+        let tools = Steered::new(&api, &id, &[], "online");
+        let (_stop, cancel) = Cancel::new();
+        let (_, requests) = turn_of(&api, &id, json!([call_step("t1"), said_step("Done.")]), &tools, cancel).await;
+        assert_eq!(blocks_of(&last_row(&api, &id).await), ["t1"]);
+        let roles: Vec<Value> = serde_json::from_str::<Vec<Value>>(&requests[1]).unwrap().iter().map(|m| m["role"].clone()).collect();
+        assert_eq!(roles[..3], [json!("user"), json!("assistant"), json!("tool")]);
+        assert!(crate::panel_chats::steer::taken(&id).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

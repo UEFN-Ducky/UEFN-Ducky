@@ -276,9 +276,15 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
             {p}
           </label>
         ))}
-        <button type="button" onClick={runPreview} disabled={previewing || inputs.files.length === 0}>
-          {previewing ? "Previewing…" : "Preview changes"}
-        </button>
+        {/* The next step stands out: Preview first, Apply once there is one to apply. */}
+        <div className={styles.controls}>
+          <button type="button" className={canApply || applying ? undefined : styles.main} onClick={runPreview} disabled={previewing || inputs.files.length === 0}>
+            {previewing ? "Previewing…" : "Preview changes"}
+          </button>
+          <button type="button" className={canApply || applying ? styles.main : undefined} onClick={apply} disabled={!canApply}>
+            {applying ? "Applying…" : "Apply"}
+          </button>
+        </div>
         {previewError && <p role="alert" className={styles.error}>{previewError}</p>}
       </section>
 
@@ -351,10 +357,6 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
           )}
         </section>
       )}
-
-      <button type="button" onClick={apply} disabled={!canApply}>
-        {applying ? "Applying…" : "Apply"}
-      </button>
 
       {stages.length > 0 && (
         <ol aria-label="Progress" className={styles.order}>
@@ -446,7 +448,7 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
 
       {api.watch && <WatchBar api={api.watch} refresh={gen} onProjects={onProjects} />}
       {started.map((project) => api.stackActions && (
-        <div key={project} role="group" aria-label={`Jobs of ${project}`}>
+        <div key={project} role="group" aria-label={`Jobs of ${project}`} className={styles.root}>
           {started.length > 1 && <h3>{project}</h3>}
           <StackActions api={api.stackActions} project={project} />
         </div>

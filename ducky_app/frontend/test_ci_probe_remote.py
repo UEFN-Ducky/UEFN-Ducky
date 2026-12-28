@@ -50,7 +50,7 @@ def runner(monkeypatch, tmp_path):
     from backend.agent import secrets
     from frontend import ducky_link
 
-    for name in ("get_key", "get_key_fresh", "set_key", "clear_key"):
+    for name in ("get_key", "get_key_fresh", "stored_key", "set_key", "clear_key"):
         monkeypatch.setattr(secrets, name, getattr(secrets, name))  # the probe swaps them: undone after
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("DUCKY_SANDBOX", "1")

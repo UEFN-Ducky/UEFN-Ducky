@@ -38,13 +38,16 @@
   color: var(--green);
 }
 
-.engine-loading {
+.engine-waiting {
   background: var(--amber-dim);
   color: var(--amber);
 }
 
-.engine-offline,
-.engine-error {
+.engine-off {
+  color: var(--fg-dim);
+}
+
+.engine-failed {
   background: var(--red-dim);
   color: var(--red);
 }

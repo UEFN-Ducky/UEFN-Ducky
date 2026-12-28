@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ChatMessage } from "../types/panel";
 
-const api = vi.hoisted(() => ({ load_tool_result: vi.fn() }));
+const api = vi.hoisted(() => ({ load_tool_result: vi.fn(), load_messages: vi.fn() }));
 vi.mock("../hooks/usePanelApi", async (orig) => ({ ...(await orig<object>()), getApi: () => api }));
 const { ToolExecutionCard } = await import("./ToolExecutionCard");
 const { ChatCollapseScopeProvider } = await import("../hooks/useChatCollapseState");
@@ -40,6 +40,23 @@ it("says so in the card when the rest can't be read", async () => {
   fireEvent.click(screen.getByRole("button", { name: /Show full result/ }));
   expect((await screen.findByRole("alert")).textContent).toContain("Chat not found");
   expect(screen.getByRole("button", { name: /Show full result/ })).toBeTruthy();
+});
+
+it("a call whose arguments the page shortened is read whole, saved or still running", async () => {
+  const cut = { id: "t1", arguments: { note: "first lines\n… (190 KB more)" }, argumentsCut: true };
+  const saved = row({ id: "t1", arguments: { note: "first lines and the END" }, result: "whole" });
+  api.load_messages.mockResolvedValue([saved]);
+  const first = openCard(row(cut), "args");
+  fireEvent.click(screen.getByRole("button", { name: "Show full call" }));
+  await waitFor(() => expect(first.container.textContent).toContain("the END"));
+  expect(api.load_messages.mock.calls).toEqual([["chat1", 43, 1, true]]);
+  cleanup();
+
+  api.load_messages.mockClear();
+  const live = openCard({ ...row(cut), id: "opt-7" }, "args-live");
+  fireEvent.click(screen.getByRole("button", { name: "Show full call" }));
+  await waitFor(() => expect(live.container.textContent).toContain("the END"));
+  expect(api.load_messages.mock.calls).toEqual([["chat1", null, 300], ["chat1", 43, 1, true]]);
 });
 
 it("a whole result has no button", () => {

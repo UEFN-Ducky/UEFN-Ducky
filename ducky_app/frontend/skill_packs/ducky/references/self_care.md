@@ -10,10 +10,13 @@ metadata:
 ## Check first, then explain, then fix
 
 1. `ducky_health()`: one call. It samples CPU for a second and lists Ducky's window process
-   (memory, threads, handles), its helpers (WebView2, shells, servers), other Ducky processes
-   (leftover tool servers flagged `orphan`), sandbox programs, terminals, disk use, UEFN's
-   memory, the PC's memory and its top apps, and `findings`: the likely causes, most important
-   first, each with its fix.
+   (memory, threads, handles), sandbox programs, terminals, disk use, UEFN's memory, the PC's
+   memory and its top apps, and `findings`: the likely causes, most important first, each with
+   its fix. `memory` answers "whose is all this memory?": `text` is the line to tell the person
+   ("12.3 GB: car team 7.1, Ducky itself 3.9, your other chats 1.3"), `rows` add up to
+   `total_mb` (Ducky itself, each chat, the Linux VM and its file cache), and `ended` names the
+   chats' programs that ended in the last ten minutes. The person sees the same list, with a
+   Stop button per chat, in Settings > General > Memory.
 2. Tell the person what it found in plain words, with the numbers that matter ("Ducky uses
    0.4 GB; UEFN uses 38 GB after 5 hours, which is what stalls the editor"). Say clearly when
    it is NOT Ducky.

@@ -13,6 +13,7 @@ import type { SettingsTab } from "../views/SettingsView";
 import { isTextEditingContext } from "../navigation/useUndoShortcuts";
 import { isAgentsTab, requestOpenPluginUiTab } from "./openPluginUiTab";
 import { requestPanelItem } from "./panelOpenItem";
+import { setPanelMemory, setPanelRestorable } from "./panelMemory";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { getDirectTransport } from "../remote/directTransport";
 import { pluginPrefsKey } from "../hooks/pluginPrefsStorage";
@@ -869,6 +870,19 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     if (!panelWindow().focus) throw new Error("window.zen: only in a window of its own");
     setZen(params.on === true);
     return panelWindow();
+  },
+  /** The page saves what it shows and opens there again, so Ducky may unload it while its tab
+   * is hidden (`on: false` takes that back). Asked for on each load; see event `panel.sleep`. */
+  "panel.restorable": (ctx, params) => {
+    setPanelRestorable(paneKey(ctx), params.on !== false);
+    return { ok: true };
+  },
+  /** The MB of shapes, pictures and buffers the page holds now, for Ducky's memory report. */
+  "panel.memory": (ctx, params) => {
+    const mb = Number(params.mb);
+    if (!Number.isFinite(mb) || mb < 0) throw new Error("panel.memory: mb must be a number of MB");
+    setPanelMemory(paneKey(ctx), Math.min(mb, 65536));
+    return { ok: true };
   },
   /** Appearance CSS custom properties (no leading --). Live updates: appearance_theme push. */
   "theme.get": () => ({ vars: getPluginThemeVars() }),

@@ -43,6 +43,7 @@ pub mod shell; // sandbox terminals in the chat's box (S6.5)
 pub mod size;
 pub mod snapshot; // the whole VM saved and restored
 pub mod stacks;
+pub mod start_menu; // Ducky's machines stay out of the Start menu and Windows Terminal
 pub mod tool_door; // the checked way out for an agent's helm and kubectl on Windows
 pub mod uninstall;
 pub mod upgrade;
@@ -2795,7 +2796,9 @@ mod tests {
         fn transfer(&self, _owner: &OwnerKey, args: &[String], cancel: &AtomicBool) -> Result<Value, String> {
             self.transfers.lock().unwrap().push(args.to_vec());
             if self.hang.load(Ordering::SeqCst) {
+                let began = Instant::now();
                 while !cancel.load(Ordering::SeqCst) {
+                    assert!(began.elapsed() < Duration::from_secs(30), "nobody cancelled it in 30 s");
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 return Err("the transfer stopped".into());
@@ -3386,7 +3389,9 @@ mod tests {
             let (vm, op) = (Arc::clone(&vm), op.clone());
             std::thread::spawn(move || vm.run(&op, &owner(), &podman_job(&["build", "."])))
         };
+        let began = Instant::now();
         while client.calls.lock().unwrap().is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(30), "no call came in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(vm.cancel(&op, CancelReason::ByCaller), Ok(()));
@@ -3503,7 +3508,9 @@ mod tests {
             let (vm, op) = (Arc::clone(&vm), op.clone());
             std::thread::spawn(move || vm.run(&op, &owner(), &service_job(&["transfer", "web", "export", "web", "C:/out.tar"])))
         };
+        let began = Instant::now();
         while client.transfers.lock().unwrap().is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(30), "no transfer began in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(vm.cancel(&op, CancelReason::ByCaller), Ok(()));
@@ -3521,7 +3528,9 @@ mod tests {
             let (vm, cancel, steps, undo) = (Arc::clone(&vm), Arc::clone(&cancel), steps.clone(), undo.clone());
             std::thread::spawn(move || vm.run_steps(&owner(), &steps, &undo, &cancel))
         };
+        let began = Instant::now();
         while !client.calls.lock().unwrap().iter().any(|c| c[0] == "stop") {
+            assert!(began.elapsed() < Duration::from_secs(30), "no stop came in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         cancel.set(CancelReason::ByCaller);
@@ -3538,7 +3547,9 @@ mod tests {
             let (vm, cancel, one) = (Arc::clone(&vm), Arc::clone(&cancel), one.clone());
             std::thread::spawn(move || vm.run_steps(&owner(), &one, &[], &cancel))
         };
+        let began = Instant::now();
         while client.calls.lock().unwrap().len() < ran.len() + 1 {
+            assert!(began.elapsed() < Duration::from_secs(30), "the next step did not begin in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         cancel.set(CancelReason::ByCaller);

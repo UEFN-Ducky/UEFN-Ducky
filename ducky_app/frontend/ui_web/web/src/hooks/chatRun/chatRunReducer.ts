@@ -1,5 +1,7 @@
 import type { AgentEvent, ChatMessage, MessageAttachmentDto, MessageAuthorDto } from "../../types/panel";
 import { isStartupStatus } from "../../utils/agentActivity";
+import { parseAutomatedPrompt } from "../../utils/automatedPrompt";
+import { shortRows, shortTool } from "./shortRows";
 
 /**
  * The one chat-run flow, as a pure state machine.
@@ -80,7 +82,13 @@ export interface RunState {
    *  dropped the saved reply; a chat that got no live text ("Done" with no answer until the
    *  tab was reopened) lost the whole turn. */
   settling?: boolean;
+  /** The live turn's older rows were let go while the pane was hidden ("trim"): the next
+   *  load puts the saved ones back above the rows kept (see joinTrimmed). */
+  trimmed?: boolean;
 }
+
+/** Rows a hidden pane keeps of a running turn. */
+export const TRIM_KEEP_ROWS = 80;
 
 export type RunAction =
   | { type: "send"; text: string; attachments?: MessageAttachmentDto[] }
@@ -97,6 +105,8 @@ export type RunAction =
   | { type: "older"; rows: ChatMessage[] }
   /** A hidden, idle pane lets go of its rows; showing it again loads them back. */
   | { type: "release" }
+  /** A hidden pane with a turn running keeps only its newest rows. */
+  | { type: "trim" }
   | { type: "externalRunning"; running: boolean }
   | { type: "reconcile"; running: boolean }
   | { type: "atBottom"; atBottom: boolean };
@@ -246,6 +256,21 @@ export function mergeCommitted(existing: ChatMessage[], incoming: ChatMessage[])
   return merged;
 }
 
+/** A trimmed pane's rows with the saved ones back above them: the saved copy, then the live
+ *  rows newer than the last call it holds. Null when the two share no call yet (the saved
+ *  copy lags): the rows stay as they are until the next load. */
+function joinTrimmed(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] | null {
+  const saved = withoutReplyInProgress(incoming, -1);
+  const calls = new Set(saved.map(toolKey).filter(Boolean));
+  let at = existing.length - 1;
+  while (at >= 0 && !calls.has(toolKey(existing[at]))) at--;
+  if (at < 0) return null;
+  const key = toolKey(existing[at]);
+  const said = (m: ChatMessage) => (m.tool ? "" : `${m.role}\u0000${squash(m.text)}\u0000${squash(m.thinking)}`);
+  const texts = new Set(saved.slice(saved.findIndex((m) => toolKey(m) === key)).map(said).filter(Boolean));
+  return [...saved, ...withoutSavedTools(saved, existing.slice(at + 1)).filter((m) => !texts.has(said(m)))];
+}
+
 /** A late event belongs to the current run when: we haven't been stopped, and it
  *  either carries no run id or matches the one we're tracking (a null runId means
  *  we sent but haven't learned the id yet, so accept anything). */
@@ -312,6 +337,41 @@ function focusFromToolCall(tool: AgentEvent["tool"]): string {
     }
   }
   return "";
+}
+
+/** What streamed so far as rows of their own: the thought, then the words. */
+function spokenRows(state: RunState, author: Pick<ChatMessage, "author"> = {}): { rows: ChatMessage[]; idSeq: number } {
+  const rows: ChatMessage[] = [];
+  let seq = state.idSeq;
+  if (state.thinking.trim()) {
+    const thinkingDurationMs = resolveThinkingDurationMs(state);
+    rows.push({
+      id: optId(seq++),
+      role: "assistant",
+      text: "",
+      thinking: state.thinking,
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+      ...author,
+    });
+  }
+  if (state.stream.trim()) rows.push({ id: optId(seq++), role: "assistant", text: state.stream, ...author });
+  return { rows, idSeq: seq };
+}
+
+/** Are the words streaming now said to a message the person sent into this turn, before the next
+ *  tool call? The stretch in which markAnswers (chatMessageGroups.ts) keeps thoughts quiet. */
+function answersPerson(messages: readonly ChatMessage[]): boolean {
+  let worked = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === "user") {
+      if (!m.steered) return false;
+      if (!parseAutomatedPrompt(m.text)) return true;
+      worked = true;
+    } else if (m.role !== "assistant") worked = true;
+    else if (worked && m.text?.trim()) return false;
+  }
+  return false;
 }
 
 /** Fold live stream/thinking into a committed bubble so Stop keeps what was on screen. */
@@ -450,12 +510,18 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
 
     case "thinking": {
       const explicitMs = eventThinkingDurationMs(event);
-      const startedAt = state.thinkingStartedAt ?? Date.now();
+      // A thought after the answer to the person's message stays after it, as the saved chat
+      // has it; joined to the thought before it, it changed its place on a reload.
+      const spoken = event.text && state.stream.trim() && answersPerson(state.messages)
+        ? spokenRows(state, event.author ? { author: event.author } : {})
+        : null;
+      const before = spoken ? { thinking: "", thinkingStartedAt: null, thinkingDurationMs: null } : state;
       return reset(state, {
+        ...(spoken ? { messages: [...state.messages, ...spoken.rows], idSeq: spoken.idSeq, stream: "" } : {}),
         status: "running",
-        thinking: state.thinking + (event.text ?? ""),
-        thinkingStartedAt: startedAt,
-        thinkingDurationMs: explicitMs ?? state.thinkingDurationMs,
+        thinking: before.thinking + (event.text ?? ""),
+        thinkingStartedAt: before.thinkingStartedAt ?? Date.now(),
+        thinkingDurationMs: explicitMs ?? before.thinkingDurationMs,
         statusText: "",
         hasNewBelow: markNewBelow(state),
       });
@@ -491,25 +557,10 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       }
       // Flush reasoning/answer streamed before this tool into committed bubbles so
       // they stay interleaved *above* the tool (Cursor-style) while still live.
-      const flushed: ChatMessage[] = [];
-      let seq = state.idSeq;
       const author = event.author ? { author: event.author } : {};
-      if (state.thinking.trim()) {
-        const thinkingDurationMs = resolveThinkingDurationMs(state);
-        flushed.push({
-          id: optId(seq++),
-          role: "assistant",
-          text: "",
-          thinking: state.thinking,
-          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-          ...author,
-        });
-      }
-      if (state.stream.trim()) {
-        flushed.push({ id: optId(seq++), role: "assistant", text: state.stream, ...author });
-      }
+      const { rows: flushed, idSeq: seq } = spokenRows(state, author);
       const toolFocus = focusFromToolCall(event.tool);
-      const toolRow: ChatMessage = { id: optId(seq++), role: "tool", text: event.text ?? "", tool: event.tool ? { ...event.tool, startedAt: event.tool.startedAt ?? Date.now() } : undefined, ...author };
+      const toolRow: ChatMessage = { id: optId(seq), role: "tool", text: event.text ?? "", tool: event.tool ? { ...shortTool(event.tool), startedAt: event.tool.startedAt ?? Date.now() } : undefined, ...author };
       return reset(state, {
         status: "running",
         messages: [...state.messages, ...flushed, toolRow],
@@ -519,7 +570,7 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
         thinkingDurationMs: null,
         statusText: "",
         ...(toolFocus ? { focusText: toolFocus } : {}),
-        idSeq: seq,
+        idSeq: seq + 1,
         hasNewBelow: markNewBelow(state),
       });
     }
@@ -529,27 +580,15 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       // turn is now (after what streamed so far) and the run keeps going.
       const text = (event.text ?? "").trim();
       if (!text) return state;
-      const rows: ChatMessage[] = [];
-      let seq = state.idSeq;
-      if (state.thinking.trim()) {
-        const thinkingDurationMs = resolveThinkingDurationMs(state);
-        rows.push({
-          id: optId(seq++),
-          role: "assistant",
-          text: "",
-          thinking: state.thinking,
-          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-        });
-      }
-      if (state.stream.trim()) rows.push({ id: optId(seq++), role: "assistant", text: state.stream });
-      rows.push({ id: optId(seq++), role: "user", text, steered: true });
+      const { rows, idSeq: seq } = spokenRows(state);
+      rows.push({ id: optId(seq), role: "user", text, steered: true });
       return reset(state, {
         messages: [...state.messages, ...rows],
         stream: "",
         thinking: "",
         thinkingStartedAt: null,
         thinkingDurationMs: null,
-        idSeq: seq,
+        idSeq: seq + 1,
         hasNewBelow: markNewBelow(state),
       });
     }
@@ -561,7 +600,7 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
         id: optId(seq),
         role: event.success ? "success" : "error",
         text: event.text ?? "",
-        tool: event.tool,
+        tool: shortTool(event.tool),
         ...(event.author ? { author: event.author } : {}),
       };
       return reset(state, {
@@ -843,31 +882,42 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
       if (!Array.isArray(action.rows)) return state; // a load that brought nothing keeps what is shown
       // The saved copy of a turn that ended here (see RunState.settling).
       const settled = Boolean(state.settling) && state.status === "idle" && !state.stopped;
-      return (isInFlight(state) && !settled) || state.stopped
-        ? reset(state, { messages: mergeCommitted(state.messages, action.rows) })
-        : reset(state, {
-            messages: action.rows,
-            stream: "",
-            thinking: "",
-            thinkingStartedAt: null,
-            thinkingDurationMs: null,
-            statusText: "",
-            focusText: "",
-            hasNewBelow: false,
-            settling: false,
-          });
+      const rows = shortRows(action.rows);
+      if ((isInFlight(state) && !settled) || state.stopped) {
+        const joined = state.trimmed ? joinTrimmed(state.messages, rows) : null;
+        return reset(state, joined ? { messages: joined, trimmed: false } : { messages: mergeCommitted(state.messages, rows) });
+      }
+      return reset(state, {
+        messages: rows,
+        trimmed: false,
+        stream: "",
+        thinking: "",
+        thinkingStartedAt: null,
+        thinkingDurationMs: null,
+        statusText: "",
+        focusText: "",
+        hasNewBelow: false,
+        settling: false,
+      });
     }
 
     case "release":
       // Only a settled, idle view: a run, a stopped turn or a turn still settling keeps its rows.
       return state.status === "idle" && !state.stopped && !state.settling && state.messages.length
-        ? { ...state, messages: [], stream: "", thinking: "", hasNewBelow: false }
+        ? { ...state, messages: [], stream: "", thinking: "", hasNewBelow: false, trimmed: false }
         : state;
+
+    case "trim": {
+      if (state.status !== "running" || !state.atBottom || state.messages.length <= TRIM_KEEP_ROWS) return state;
+      const messages = state.messages.slice(-TRIM_KEEP_ROWS);
+      // Rows above a saved row come back as the reader scrolls up; above a live one, only by the join.
+      return { ...state, messages, trimmed: state.trimmed || isOptimistic(messages[0]) };
+    }
 
     case "older": {
       const first = state.messages.find((m) => typeof m.id === "number")?.id;
       const add = typeof first === "number"
-        ? action.rows.filter((m) => typeof m.id === "number" && m.id < first)
+        ? shortRows(action.rows.filter((m) => typeof m.id === "number" && m.id < first))
         : [];
       return add.length ? reset(state, { messages: [...add, ...state.messages] }) : state;
     }

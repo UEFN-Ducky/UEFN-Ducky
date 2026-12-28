@@ -644,7 +644,12 @@ impl Sandbox {
     /// `done`, else the case fails with the job's own words. An answer with no job: nothing to wait.
     #[track_caller]
     pub fn wait_job(&self, reply: &Reply, what: &str) {
-        let Some(id) = reply.value["job"]["id"].as_str().map(String::from) else { return };
+        let job = &reply.value["job"];
+        let Some(id) = job["id"].as_str().map(String::from) else { return };
+        // A backup ends inside its own call and is on no list.
+        if matches!(job["state"].as_str(), Some("done" | "failed" | "cancelled")) {
+            return assert_eq!(job["state"], "done", "{what}: job {id} did not end done: {job}");
+        }
         let ended = wait_until(&format!("{what}: job {id} ending"), UP, || {
             let jobs = self.panel("sandbox_jobs", json!(["", 100]), CALL).done().value["items"].as_array().cloned().unwrap_or_default();
             jobs.into_iter().find(|j| j["id"] == id.as_str()).filter(|j| !matches!(j["state"].as_str(), Some("running" | "queued" | "pending")))

@@ -24,6 +24,7 @@
 #[path = "health_admission.rs"]
 pub mod admission;
 mod findings;
+mod memory;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -878,10 +879,22 @@ async fn sandbox_care(api: &Arc<Api>, action: &str, target: &str) -> Value {
     done.into()
 }
 
-/// `ducky_health` from an agent's tool server, and the Settings health card.
+/// `ducky_health` from an agent's tool server, and the health page of Settings, which asks for
+/// `detail` "memory": only who uses the memory ([`memory::look`]), a cheap look it may repeat.
 pub async fn ducky_health_snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    if args.get("detail").is_some_and(|detail| detail == "memory") {
+        return Ok(json!({"ok": true, "memory": memory::look(&api).await}));
+    }
     start_core_wait();
-    snapshot(api, args).await
+    let (report, who) = tokio::join!(snapshot(Arc::clone(&api), args), memory::look(&api));
+    let mut report = report?;
+    if let Some(out) = report.as_object_mut() {
+        // The findings stay last.
+        let found = out.remove("findings").unwrap_or_default();
+        out.insert("memory".into(), who);
+        out.insert("findings".into(), found);
+    }
+    Ok(report)
 }
 
 /// The report itself. Auto-heal asks it without the core-wait meter, which would wake 100
@@ -1166,8 +1179,11 @@ pub async fn ducky_self_care_run(api: Arc<Api>, args: Fields) -> Result<Value, S
         "compact_history" => return Ok(compact_history(&api).await),
         _ => {}
     }
+    let target = args.get("target").map(super::site::text).unwrap_or_default();
+    if action == "stop_chat" {
+        return Ok(memory::stop_chat(&api, &target).await);
+    }
     if ["stop_sandbox", "prune_sandboxes"].contains(&action.as_str()) {
-        let target = args.get("target").map(super::site::text).unwrap_or_default();
         return Ok(sandbox_care(&api, &action, &target).await);
     }
     let base = api.repos.data_dir().to_path_buf();
@@ -1188,6 +1204,7 @@ pub(super) fn table_of(rows: &Value) -> Table {
         name: pystr(&p["name"]),
         rss: p["rss"].as_u64().unwrap_or(0),
         private: p["private"].as_u64().unwrap_or(0),
+        shown: p["private"].as_u64().unwrap_or(0),
         threads: int(&p["threads"]) as u32,
         handles: int(&p["handles"]) as u32,
         cpu_s: p["cpu_s"].as_f64().unwrap_or(0.0),

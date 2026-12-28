@@ -144,7 +144,7 @@ pub async fn running_distros() -> Vec<String> {
     }
 }
 
-fn distro_names(said: &str) -> Vec<String> {
+pub(crate) fn distro_names(said: &str) -> Vec<String> {
     said.lines().map(|line| line.trim().trim_matches('\u{feff}')).filter(|line| !line.is_empty()).map(String::from).collect()
 }
 

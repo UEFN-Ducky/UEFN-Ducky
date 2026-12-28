@@ -43,6 +43,9 @@ static GENERATED: LazyLock<Regex> = LazyLock::new(|| ci(r"^generated-images/([A-
 static CHAT_ATTACHMENT: LazyLock<Regex> = LazyLock::new(|| ci(r"^chat-attachments/([A-Za-z0-9._-]{1,80})/([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|mp4|webm|mov|mkv))$"));
 static WORKFLOW_MEDIA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^workflow-media/([0-9a-f]{32})/([A-Za-z0-9_-]+)/[^/]+$").expect("route pattern"));
 static TOOL_CAPTURE: LazyLock<Regex> = LazyLock::new(|| ci(r"^tool-captures/([A-Za-z0-9._-]+\.(?:png|jpe?g|webp))$"));
+/// Under the tool pictures' address, which the UI port, the signed links and a phone already
+/// know: a site's icon beside a web search is one of them.
+static SITE_ICON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^tool-captures/site-icon/([a-z0-9._-]{1,253})\.ico$").expect("route pattern"));
 static PROJECT_THUMB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^project-thumb/([A-Za-z0-9_.-]+)$").expect("route pattern"));
 static PROJECT_MEDIA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^project-media/(.+)$").expect("route pattern"));
 static MODEL_FILES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^model-files/([^/]+)/(.+)$").expect("route pattern"));
@@ -295,6 +298,13 @@ async fn answer(api: &Arc<Api>, headers: &HeaderMap, rel: &str, raw_rel: &str) -
         let data = read(&path).await?;
         return Some(tagged(headers, data, false).header(header::CONTENT_TYPE, mime(&path)).header(header::CACHE_CONTROL, "private, max-age=3600"));
     }
+    if let Some(found) = SITE_ICON.captures(rel) {
+        let Some(icon) = crate::files::site_icon::of(&found[1]).await else {
+            return Some(Reply::new(StatusCode::NOT_FOUND).bytes(Vec::new()));
+        };
+        let reply = Reply::new(StatusCode::OK).header(header::CONTENT_TYPE, icon.kind).header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        return Some(reply.header(header::CACHE_CONTROL, "private, max-age=86400").bytes(icon.data.clone()));
+    }
     if let Some(found) = PROJECT_THUMB.captures(rel) {
         let slug = unquote(&found[1]);
         let thumb = crate::api::project_files::with_known(api, move |known| crate::sources::known::thumbnail_for_slug(known, &slug)).await.ok()?;
@@ -516,6 +526,15 @@ mod tests {
         assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
         assert!(reply.headers.iter().any(|(n, v)| *n == header::CONTENT_RANGE && v == "bytes 10-19/100"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_site_icon_has_its_own_address_and_a_capture_keeps_its() {
+        assert_eq!(&SITE_ICON.captures("tool-captures/site-icon/www.epri.com.ico").unwrap()[1], "www.epri.com");
+        for other in ["tool-captures/shot_1.png", "tool-captures/site-icon/a/b.com.ico", "tool-captures/site-icon/a.com:80.ico", "tool-captures/site-icon/.ico"] {
+            assert!(!SITE_ICON.is_match(other), "{other}");
+        }
+        assert!(!TOOL_CAPTURE.is_match("tool-captures/site-icon/a.com.ico"));
     }
 
     #[test]

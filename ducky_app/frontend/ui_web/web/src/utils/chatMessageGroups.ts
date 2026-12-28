@@ -1,5 +1,7 @@
 import { isStandaloneToolCard } from "../components/tool-cards/toolCategories";
 import type { ChatMessage } from "../types/panel";
+import { isWebRoundTool } from "./agentActivity";
+import { parseAutomatedPrompt } from "./automatedPrompt";
 import { effectiveFileEdits } from "./fileEditDiff";
 import { unwrapCodingAgentTool } from "./unwrapCodingAgentTool";
 
@@ -13,6 +15,8 @@ export type ActivityItem =
       isStreaming?: boolean;
       incomplete?: boolean;
       author?: ChatMessage["author"];
+      /** Thought beside the answer to a message sent into the turn: stays folded, never speaks. */
+      quiet?: boolean;
     }
   | { kind: "tool"; id: string; intent: ChatMessage; result: ChatMessage | null };
 
@@ -37,6 +41,12 @@ export type ChatRow =
       waiting?: boolean;
       /** The running turn took it in: it sits inside that turn, not before it. */
       steered?: boolean;
+      /** Taken in by the running turn, with nothing said to the person since. */
+      unanswered?: boolean;
+      /** Its thought came beside the answer to such a message (see markAnswers). */
+      quiet?: boolean;
+      /** The agent's answer to such a message: drawn bright, apart from its working notes. */
+      answer?: boolean;
       ts?: ChatMessage["ts"];
     }
   | { kind: "tool"; id: string; intent: ChatMessage; result: ChatMessage | null }
@@ -53,7 +63,7 @@ function isThinkingOnlyBubble(row: ChatRow): row is Extract<ChatRow, { kind: "bu
   );
 }
 
-function toolFromRow(row: Extract<ChatRow, { kind: "tool" }>): { name: string; arguments: Record<string, unknown> } {
+function toolFromRow(row: Pick<Extract<ChatRow, { kind: "tool" }>, "intent" | "result">): { name: string; arguments: Record<string, unknown> } {
   const rawName = row.intent.tool?.name ?? row.result?.tool?.name ?? "";
   const rawArgs = row.intent.tool?.arguments ?? row.result?.tool?.arguments ?? {};
   return unwrapCodingAgentTool(
@@ -103,6 +113,7 @@ function toActivityItem(row: ChatRow): ActivityItem | null {
       isStreaming: row.isStreaming,
       incomplete: row.incomplete,
       author: row.author,
+      ...(row.quiet ? { quiet: true } : {}),
     };
   }
   return null;
@@ -120,6 +131,52 @@ function rowAuthorKey(row: ChatRow): string {
   return row.author?.member_conv_id ?? "";
 }
 
+/** A message the person (not Ducky or another agent) sent into the running turn. */
+function isPersonSteer(row: ChatRow): boolean {
+  return row.kind === "bubble" && row.role === "user" && !!row.steered && !parseAutomatedPrompt(row.text);
+}
+
+/** The agent's first reply after a message sent into the turn is marked as the answer to it.
+ *  What it says next is a working note again, also before a tool call: Claude Code answers in a
+ *  reply of its own, is told to go on, and says "Now file 5". The thoughts before the answer and up to the next call are marked quiet: a
+ *  thought's first sentence there ("The user asks for an ETA, so I ...") read like a weak or
+ *  a second answer beside the real one. A marked row is kept as it is, so rows do not change twice. */
+function markAnswers(rows: ChatRow[]): ChatRow[] {
+  let out: ChatRow[] | null = null;
+  let at: "work" | "waiting" | "answer" = "work";
+  rows.forEach((row, i) => {
+    if (row.kind !== "bubble") {
+      const called = row.kind === "tool" || row.items.some((item) => item.kind === "tool");
+      if (at === "answer" && called) at = "work";
+      return;
+    }
+    if (row.role === "user") {
+      at = row.steered && (at === "waiting" || isPersonSteer(row)) ? "waiting" : "work";
+      return;
+    }
+    if (at === "work" || row.role !== "assistant") return;
+    const quiet = !!row.thinking?.trim();
+    const answer = at === "waiting" && !!row.text?.trim();
+    if (answer) at = "answer";
+    if ((quiet && !row.quiet) || (answer && !row.answer)) {
+      out ??= rows.slice();
+      out[i] = { ...row, ...(quiet ? { quiet } : {}), ...(answer ? { answer } : {}) };
+    }
+  });
+  return out ?? rows;
+}
+
+/** The person's last message into the running turn, while the agent has said nothing since. */
+export function unansweredSteerIndex(rows: ChatRow[]): number {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.kind !== "bubble") continue;
+    if (isPersonSteer(row)) return i;
+    if (row.role === "user" ? !row.steered : !!row.text?.trim()) return -1;
+  }
+  return -1;
+}
+
 /** A thought, the agent's words ("Let me read X"), then tools: the words show first and the
  *  thought heads the tools it led to, the same live (its own row) and saved (one row with the
  *  words). Rows come back as they were when nothing moves. */
@@ -135,8 +192,8 @@ function liftThoughtsPastText(rows: ChatRow[]): ChatRow[] {
     }
     out ??= rows.slice(0, i);
     if (row.kind === "bubble" && row.thinking?.trim()) {
-      const { thinking, thinkingDurationMs, thinkingStartedAt, ...said } = row;
-      out.push(said, { kind: "bubble", id: `${row.id}-thought`, role: "assistant", text: "", thinking, thinkingDurationMs, thinkingStartedAt, author: row.author });
+      const { thinking, thinkingDurationMs, thinkingStartedAt, quiet, ...said } = row;
+      out.push(said, { kind: "bubble", id: `${row.id}-thought`, role: "assistant", text: "", thinking, thinkingDurationMs, thinkingStartedAt, author: row.author, ...(quiet ? { quiet } : {}) });
       continue;
     }
     let at = out.length;
@@ -146,9 +203,42 @@ function liftThoughtsPastText(rows: ChatRow[]): ChatRow[] {
   return out ?? rows;
 }
 
-/** A thought after a group's tools belongs to the tools that follow it, not to that group. */
-function thoughtStartsNewGroup(item: ActivityItem, group: ActivityItem[]): boolean {
-  return item.kind === "thinking" && group.some((i) => i.kind === "tool");
+function isWebItem(item: ActivityItem): boolean {
+  return item.kind === "tool" && isWebRoundTool(toolFromRow(item).name);
+}
+
+/** A thought after a group's tools belongs to the tools that follow it, not to that group.
+ *  Web lookups and other tools never share a group: a round on the web is a line of its own. */
+function startsNewGroup(item: ActivityItem, group: ActivityItem[]): boolean {
+  const last = [...group].reverse().find((i) => i.kind === "tool");
+  return !!last && (item.kind === "thinking" || isWebItem(item) !== isWebItem(last));
+}
+
+/** Tools, and only searches and pages among them. */
+function isWebRound(items: ActivityItem[]): boolean {
+  return items.some((i) => i.kind === "tool") && items.every((i) => i.kind !== "tool" || isWebItem(i));
+}
+
+/** A row that starts with no words of the agent on screen. */
+function startsSilent(items: ActivityItem[]): boolean {
+  const lead = items[0];
+  return lead?.kind === "tool" || (lead?.kind === "thinking" && (!!lead.quiet || !/[\p{L}\p{N}]/u.test(lead.text)));
+}
+
+/** Two web rounds with nothing said between them are one line. */
+function joinWebRounds(rows: ChatRow[]): ChatRow[] {
+  const out: ChatRow[] = [];
+  for (const row of rows) {
+    const last = out[out.length - 1];
+    // Cheap checks first: this runs over every row while a reply streams.
+    if (row.kind === "activity" && last?.kind === "activity" && startsSilent(row.items)
+      && activityAuthorKey(row.items[0]) === activityAuthorKey(last.items[0]) && isWebRound(row.items) && isWebRound(last.items)) {
+      out[out.length - 1] = { ...last, items: [...last.items, ...row.items] };
+      continue;
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 /**
@@ -168,7 +258,7 @@ export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
     out.push(row);
   };
 
-  for (const row of liftThoughtsPastText(rows)) {
+  for (const row of liftThoughtsPastText(markAnswers(rows))) {
     if (row.kind === "activity") {
       flush();
       out.push(row);
@@ -181,7 +271,7 @@ export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
       const incomingKey = activityAuthorKey(item);
       if (buffer.length === 0 && last?.kind === "activity") {
         const lastKey = last.author?.member_conv_id ?? activityAuthorKey(last.items[0]);
-        if (incomingKey === lastKey && !thoughtStartsNewGroup(item, last.items)) {
+        if (incomingKey === lastKey && !startsNewGroup(item, last.items)) {
           // Clone — never mutate a memoized prior activity row in place.
           out[out.length - 1] = { ...last, items: [...last.items, item] };
           continue;
@@ -191,7 +281,7 @@ export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
       }
       if (
         buffer.length > 0 &&
-        (incomingKey !== activityAuthorKey(buffer[0]) || thoughtStartsNewGroup(item, buffer))
+        (incomingKey !== activityAuthorKey(buffer[0]) || startsNewGroup(item, buffer))
       ) {
         flush();
       }
@@ -202,7 +292,7 @@ export function coalesceActivityRows(rows: ChatRow[]): ChatRow[] {
     out.push(row);
   }
   flush();
-  return out;
+  return joinWebRounds(out);
 }
 
 export function groupChatMessages(messages: ChatMessage[]): ChatRow[] {

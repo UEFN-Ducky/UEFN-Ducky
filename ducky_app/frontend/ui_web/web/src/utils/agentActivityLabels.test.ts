@@ -91,6 +91,12 @@ describe("shell commands in the running status", () => {
     expect(line("sandbox_template", {})).toBe("Sandbox templates");
   });
 
+  it("names the tools an agent picks in plain words, never their code names", () => {
+    const pick = (query: string) => buildActivityLines([{ id: 1, role: "tool", text: "", tool: { name: "ToolSearch", arguments: { query }, status: "pending" } } as unknown as ChatMessage], "")[0].text;
+    expect(pick("select:mcp__uefn__web_search,mcp__uefn__web_fetch")).toBe("Tool Registry Search · web search, web fetch");
+    expect(pick("+slack send")).toBe("Tool Registry Search · +slack send");
+  });
+
   it("names the new file tools", () => {
     expect(humanToolLabel("mcp__uefn__workspace_search")).toBe("Search File Content");
     expect(humanToolLabel("workspace_replace_lines")).toBe("Edit file");

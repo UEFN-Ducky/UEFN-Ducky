@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -631,15 +632,35 @@ fn clear_short_home(pc: &dyn Pc, disk: &Disk) {
     }
 }
 
+const HELD: &str = "ERROR_SHARING_VIOLATION";
+
 /// Runs a WSL call on a disk file, again while Windows still holds the file: WSL lets go of a
 /// stopped machine's disk after some seconds, and a virus scanner looks at a new file.
-fn when_free(pc: &dyn Pc, call: &Call, cancel: &AtomicBool) -> Result<String, String> {
-    let (limit, pause) = if cfg!(test) { (Duration::from_secs(2), Duration::from_millis(1)) } else { (Duration::from_secs(90), Duration::from_secs(2)) };
+fn when_free(pc: &dyn Pc, call: &Call, limit_s: u64, cancel: &AtomicBool) -> Result<String, String> {
+    let (limit, pause) = if cfg!(test) { (Duration::from_millis(300), Duration::from_millis(1)) } else { (Duration::from_secs(limit_s), Duration::from_secs(2)) };
     let began = Instant::now();
     loop {
         match pc.run(call, cancel) {
-            Err(why) if why.contains("ERROR_SHARING_VIOLATION") && began.elapsed() < limit => std::thread::sleep(pause),
+            Err(why) if why.contains(HELD) && began.elapsed() < limit => std::thread::sleep(pause),
             done => return done,
+        }
+    }
+}
+
+/// The stopped machine's disk, byte for byte. WSL 3 keeps the file open while any other distro
+/// runs: its own export is refused then, reading beside it is not.
+fn copy_held(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    let mut source = std::fs::File::open(from).map_err(|error| failed(from, error))?;
+    let mut copy = std::fs::File::create(to).map_err(|error| failed(to, error))?;
+    let mut part = vec![0u8; 8 << 20];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.into());
+        }
+        match source.read(&mut part).map_err(|error| failed(from, error))? {
+            0 => return copy.sync_all().map_err(|error| failed(to, error)),
+            read => copy.write_all(&part[..read]).map_err(|error| failed(to, error))?,
         }
     }
 }
@@ -664,23 +685,43 @@ fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), 
         pc.run(&disk.lima_in(&home, &["stop", &disk.machine], 180), &quiet())?;
         return Ok(());
     }
-    paths::make_private(&dir)?;
     let (distro, copy_name, file) = (disk.distro(), disk.copy_name(), dir.join("ext4.vhdx"));
-    when_free(pc, &disk.wsl(&["--export", &distro, &text(&file), "--vhd"], COPY_S), cancel)?;
-    // WSL holds the disk during the export: a change after this line is a start.
-    let before = stamp(&source);
-    let (had, got) = (before.bytes, stamp(&file).bytes);
-    if got == 0 || got < had / 10 * 9 {
-        return Err(format!("The copy of the VM's disk is too small ({} of {} GB).", gb(got, false), gb(had, false)));
+    for wait_s in [20, 0] {
+        paths::make_private(&dir)?;
+        let exported = when_free(pc, &disk.wsl(&["--export", &distro, &text(&file), "--vhd"], COPY_S), wait_s, cancel);
+        // WSL holds the disk during the export: a change after this line is a start.
+        let before = stamp(&source);
+        let held = match exported {
+            Err(why) if why.contains(HELD) => {
+                copy_held(&source, &file, cancel)?;
+                true
+            }
+            done => {
+                done?;
+                false
+            }
+        };
+        let (had, got) = (before.bytes, stamp(&file).bytes);
+        if got == 0 || got < had / 10 * 9 {
+            return Err(format!("The copy of the VM's disk is too small ({} of {} GB).", gb(got, false), gb(had, false)));
+        }
+        progress("Starting the VM once from the copy");
+        when_free(pc, &disk.wsl(&["--import-in-place", &copy_name, &text(&file)], 600), 90, cancel)?;
+        super::vm::start_menu::hide(&copy_name);
+        when_free(pc, &disk.wsl(&["-d", &copy_name, "-u", "root", "--exec", "/bin/true"], 300), 90, cancel)?;
+        pc.run(&disk.wsl(&["--terminate", &copy_name], 120), &quiet())?;
+        if stamp(&source) == before {
+            return Ok(());
+        }
+        if !held {
+            break;
+        }
+        // A held disk is still mounted: Linux writes its rest and unmounts it when the next distro
+        // starts, which was this copy. The second copy has everything, and nothing changes any more.
+        pc.run(&disk.wsl(&["--unregister", &copy_name], 300), &quiet())?;
+        progress("Copying the VM's disk");
     }
-    progress("Starting the VM once from the copy");
-    when_free(pc, &disk.wsl(&["--import-in-place", &copy_name, &text(&file)], 600), cancel)?;
-    when_free(pc, &disk.wsl(&["-d", &copy_name, "-u", "root", "--exec", "/bin/true"], 300), cancel)?;
-    pc.run(&disk.wsl(&["--terminate", &copy_name], 120), &quiet())?;
-    if stamp(&source) != before {
-        return Err(started());
-    }
-    Ok(())
+    Err(started())
 }
 
 /// Takes the unused copy away: only the `-copy` distro and the copy's own folder.
@@ -1473,12 +1514,14 @@ mod tests {
         fail: Option<&'static str>,
         /// The next calls holding this text find the disk still held, so often.
         held: Mutex<(&'static str, u32)>,
+        /// So many starts of a distro write something late into this disk.
+        late: Mutex<(u32, PathBuf)>,
     }
 
     impl Fake {
         fn new(disk: &Disk) -> Fake {
             let names = vec![("Ubuntu".to_string(), PathBuf::new()), (disk.distro(), disk.source())];
-            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None, held: Mutex::default() }
+            Fake { names: Mutex::new(names), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default() }
         }
         fn names(&self) -> Vec<String> {
             self.names.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
@@ -1506,6 +1549,15 @@ mod tests {
                 if held.1 > 0 && line.contains(held.0) {
                     held.1 -= 1;
                     return Err("wsl failed: The process cannot access the file. Error code: Wsl/Service/ERROR_SHARING_VIOLATION".into());
+                }
+            }
+            if line.contains("--exec") {
+                let mut late = self.late.lock().unwrap();
+                if late.0 > 0 {
+                    late.0 -= 1;
+                    let mut disk = std::fs::read(&late.1).unwrap();
+                    disk.push(9);
+                    std::fs::write(&late.1, disk).unwrap();
                 }
             }
             let args: Vec<&str> = call.args.iter().map(String::as_str).collect();
@@ -1551,6 +1603,8 @@ mod tests {
         std::fs::create_dir_all(home.join("data").join("dist")).unwrap();
         std::fs::write(home.join("data").join("dist").join("ext4.vhdx"), vec![7u8; MB as usize]).unwrap();
         std::fs::create_dir_all(root.join("chat-1").join("work")).unwrap();
+        // Every Windows root has one ([`super::super::wsl::mount_marker`]).
+        std::fs::write(root.join(".ducky-mount-1a2b3c4d"), "").unwrap();
         std::fs::write(root.join("chat-1").join(".last_used"), "5").unwrap();
         std::fs::write(root.join("chat-1").join("work").join("a.txt"), "hello").unwrap();
         World {
@@ -1592,6 +1646,7 @@ mod tests {
         delete_old(&pc, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
         assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro()]);
         assert!(!w.root.join("chat-1").exists() && w.to.join("vm").join("ext4.vhdx").is_file());
+        assert!(!w.root.join(".ducky-mount-1a2b3c4d").exists(), "a file in the old root goes too");
         assert_eq!(w.book.folder(), Some(w.to.clone()));
         assert!(delete_old(&pc, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).is_err(), "nothing left to delete");
     }
@@ -1676,6 +1731,42 @@ mod tests {
         assert_eq!(pc.calls().matches("--export").count(), 1);
     }
 
+    /// WSL 3 never lets go of a stopped machine's disk while another distro runs: every move and
+    /// every snapshot failed after 90 seconds.
+    #[test]
+    fn a_disk_wsl_never_lets_go_of_is_copied_beside_it() {
+        let w = world("kept");
+        let pc = Fake { held: Mutex::new(("--export", u32::MAX)), ..Fake::new(&w.disk) };
+        w.go(&pc, &w.job()).unwrap();
+        let copy = w.to.join("vm").join("ext4.vhdx");
+        assert_eq!(pc.disk_of(&w.disk.distro()), copy);
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(pc.disk_of(&w.disk.old_name())).unwrap());
+        assert!(pc.calls().contains("--exec /bin/true"), "this copy is started once too");
+        w.old_is_whole();
+
+        // The rest of the old disk is written when the copy starts: a second copy has it.
+        let w = world("late");
+        let pc = Fake { held: Mutex::new(("--export", u32::MAX)), late: Mutex::new((1, w.disk.source())), ..Fake::new(&w.disk) };
+        copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet()).unwrap();
+        let copy = std::fs::read(w.to.join("vm").join("ext4.vhdx")).unwrap();
+        assert_eq!((copy.len() as u64, copy.last()), (MB + 1, Some(&9)));
+        assert_eq!(pc.calls().matches("--exec").count(), 2, "the second copy is started too");
+        assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro(), w.disk.copy_name()], "one copy is registered");
+        // Changed again after that, or changed although WSL's own export went through: a start.
+        for (held, late) in [(u32::MAX, 2), (0, 1)] {
+            let w = world("started");
+            let pc = Fake { held: Mutex::new(("--export", held)), late: Mutex::new((late, w.disk.source())), ..Fake::new(&w.disk) };
+            assert!(copy_disk_in(&pc, &w.disk, &w.to, &|_| {}, &quiet()).unwrap_err().contains("was started"));
+            assert_eq!(pc.names(), ["Ubuntu".to_string(), w.disk.distro()]);
+            assert!(!w.to.join("vm").exists());
+        }
+
+        let (from, to, stop) = (w.disk.source(), w.temp.0.join("half"), quiet());
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(copy_held(&from, &to, &stop), Err(CANCELLED.to_string()));
+        assert!(copy_held(&w.temp.0.join("none"), &to, &quiet()).is_err());
+    }
+
     #[test]
     fn no_shutdown_is_ever_sent() {
         let w = world("shutdown");
@@ -1738,7 +1829,7 @@ mod tests {
         }
         assert_eq!(paths::norm(&copy.join("out")), paths::norm(&outside));
         assert_eq!(paths::norm(&copy.join("own")), paths::norm(&copy.join("store")), "its own old sandbox became the copy");
-        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
+        delete_old(&Fake { names: Mutex::new(vec![(w.disk.distro(), PathBuf::new())]), calls: Mutex::default(), fail: None, held: Mutex::default(), late: Mutex::default() }, &w.book, Some(&w.disk), std::slice::from_ref(&w.root)).unwrap();
         assert!(outside.join("kept.txt").is_file() && copy.join("own").join("kept.txt").is_file());
     }
 
@@ -1764,7 +1855,7 @@ mod tests {
         }
         std::fs::write(w.root.join("networks.json"), "{}").unwrap();
         let names: Vec<_> = sources(std::slice::from_ref(&w.root)).into_iter().map(|(_, name)| name.to_string_lossy().into_owned()).collect();
-        assert_eq!(names, [".ducky-kube-checked", "chat-1", "networks.json"]);
+        assert_eq!(names, [".ducky-kube-checked", ".ducky-mount-1a2b3c4d", "chat-1", "networks.json"]);
     }
 
     #[cfg(unix)]

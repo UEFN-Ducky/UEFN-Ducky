@@ -202,7 +202,8 @@ A YouTube link: `web_video(url)` reads its transcript, chapters and description;
 `overview=12` and `frames=[seconds]` save frames you open with `view_image`. Never ask
 the person to paste a transcript. Names, repos and PR numbers seen on screen lead to
 the real code with `web_github` (search, repo, pr, read). Load
-`skill_read_subskill("ducky", "web_research")` for the full recipe.
+`skill_read_subskill("ducky", "web_research")` for the full recipe; it also says how to
+research a question and write a report with a link beside each claim.
 
 ## Sandbox: try, build, run, verify
 

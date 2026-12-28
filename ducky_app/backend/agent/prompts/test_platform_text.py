@@ -48,7 +48,7 @@ def test_linux_sample_command():
 
 def test_coding_agent_bootstrap_text_on_linux():
     sample = ('`ducky_terminal_open` (shell "bash" or "powershell", cwd = the folder)\n'
-              "working around it with PowerShell.\nnative WebSearch, the Browser tab, Bash, PowerShell, Glob")
+              "working around it with PowerShell.\nno Browser tab, Bash, PowerShell, Glob")
     out = for_platform(sample, linux=True)
     assert "powershell" not in out.lower() and '(shell "bash",' in out and "Bash, Glob" in out
 

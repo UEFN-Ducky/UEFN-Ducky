@@ -238,11 +238,28 @@ impl State {
                 self.closed.remove(&s(&event["rid"]));
             }
             "sent" => {
+                let at = event["at"].as_f64().unwrap_or_default();
+                // Compared for [`REPEAT_WINDOW_S`] only: every sender's older texts go.
+                self.sent.retain(|_, log| {
+                    log.retain(|(sent, _, _)| at - sent <= REPEAT_WINDOW_S);
+                    !log.is_empty()
+                });
                 let log = self.sent.entry(s(&event["sender"])).or_default();
-                log.push_back((event["at"].as_f64().unwrap_or_default(), s(&event["receiver"]), s(&event["key"])));
+                log.push_back((at, s(&event["receiver"]), s(&event["key"])));
                 if log.len() > SENT_LOG_MAX {
                     log.pop_front();
                 }
+            }
+            "forget" => {
+                let gone: Vec<String> = event["chats"].as_array().into_iter().flatten().map(s).collect();
+                for id in &gone {
+                    self.inbox.remove(id);
+                    self.ring.remove(id);
+                    self.sent.remove(id);
+                    self.reports.remove(id);
+                }
+                self.threads.retain(|t| !gone.contains(&t.sender_conv_id) && !gone.contains(&t.receiver_conv_id));
+                self.closed.retain(|_, (sender, receiver, _)| !gone.contains(sender) && !gone.contains(receiver));
             }
             _ => {} // a torn or unknown line: skipped
         }
@@ -259,6 +276,13 @@ impl State {
             Some(_) => {}
             None => kept.push(Report { envelope: e, redeliveries: 0, taken_at: at }),
         }
+    }
+
+    /// Anything kept for this chat, as `forget` would drop it.
+    fn holds(&self, id: &str) -> bool {
+        self.inbox.contains_key(id) || self.ring.contains_key(id) || self.sent.contains_key(id) || self.reports.contains_key(id)
+            || self.threads.iter().any(|t| t.sender_conv_id == id || t.receiver_conv_id == id)
+            || self.closed.values().any(|(sender, receiver, _)| sender == id || receiver == id)
     }
 
     fn has_report(&self, lead: &str, member: &str) -> bool {
@@ -610,6 +634,16 @@ impl Broker {
         self.commit(&mut state, vec![event]).await
     }
 
+    /// Deleted chats' mail, read and unread, goes with them: up to [`RING_MAX`] whole letters a
+    /// chat stayed in memory and in the journal for good. What they wrote to others stays.
+    pub async fn forget(&self, chats: &[String]) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        if !chats.iter().any(|id| state.holds(id)) {
+            return Ok(());
+        }
+        self.commit(&mut state, vec![json!({"op": "forget", "chats": chats})]).await
+    }
+
     /// `read_inbox`: the recent mail, delivered and waiting.
     pub async fn read_inbox(&self, conv_id: &str) -> Vec<Value> {
         let state = self.state.lock().await;
@@ -782,6 +816,49 @@ mod tests {
         // The journal's replay keeps the same cap.
         let broker = Broker::open(dir).await.unwrap();
         check(broker.pending("b").await);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_chats_mail_goes_with_it_and_stays_gone_after_a_restart() {
+        let dir = temp();
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        let teams = Teams::default();
+        for k in 0..6 {
+            broker.send(&teams, msg("a", "gone", &format!("note {k}")), 1.0).await.unwrap();
+        }
+        let read: Vec<String> = broker.pending("gone").await.iter().take(4).map(|e| e.id.clone()).collect();
+        broker.ack("gone", &read).await.unwrap();
+        broker.send(&teams, msg("gone", "a", "my last words"), 2.0).await.unwrap();
+        broker.send(&teams, Send { expect_reply: true, ..msg("a", "gone", "question?") }, 3.0).await.unwrap();
+        broker.send(&teams, msg("a", "b", "for b"), 4.0).await.unwrap();
+        assert_eq!(broker.read_inbox("gone").await.len(), 7);
+
+        broker.forget(&["gone".to_string(), "never-wrote".to_string()]).await.unwrap();
+        drop(broker);
+        for broker in [Broker::open(dir.clone()).await.unwrap(), Broker::open(dir.clone()).await.unwrap()] {
+            assert!(!broker.state.lock().await.holds("gone"));
+            assert!(broker.read_inbox("gone").await.is_empty());
+            assert_eq!(broker.pending("a").await[0].body, "my last words");
+            assert_eq!(broker.pending("b").await[0].body, "for b");
+        }
+        // A chat with no mail writes nothing.
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        let size = || std::fs::metadata(dir.join("journal.jsonl")).unwrap().len();
+        let before = size();
+        broker.forget(&["gone".to_string()]).await.unwrap();
+        assert_eq!(size(), before);
+    }
+
+    #[tokio::test]
+    async fn sent_texts_are_kept_only_while_a_repeat_is_refused() {
+        let broker = Broker::open(temp()).await.unwrap();
+        let teams = Teams::default();
+        broker.send(&teams, msg("a", "b", "early"), 0.0).await.unwrap();
+        broker.send(&teams, msg("c", "b", "later"), REPEAT_WINDOW_S - 1.0).await.unwrap();
+        assert_eq!(broker.send(&teams, msg("a", "b", "early"), REPEAT_WINDOW_S).await.unwrap()["not_sent"], "repeat");
+        broker.send(&teams, msg("c", "b", "much later"), REPEAT_WINDOW_S + 1.0).await.unwrap();
+        let state = broker.state.lock().await;
+        assert_eq!((state.sent.contains_key("a"), state.sent["c"].len()), (false, 2));
     }
 
     #[tokio::test]

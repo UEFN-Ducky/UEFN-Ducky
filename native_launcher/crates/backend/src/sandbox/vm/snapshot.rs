@@ -32,7 +32,7 @@ use super::upgrade;
 use crate::api::Api;
 use crate::sandbox::image_archive::{disk_free, SPACE_MARGIN};
 use crate::sandbox::panel::refusal;
-use crate::sandbox::{paths, place, platform_notice};
+use crate::sandbox::{paths, place, platform_notice, vm_disk, wsl};
 
 const KEPT: &str = "before-restore";
 const COMING: &str = "restoring";
@@ -41,8 +41,8 @@ const DONE: &str = "after-restore";
 pub const LIMA_DISKS: [&str; 3] = ["disk", "diffdisk", "basedisk"];
 /// How long the restored VM has to answer.
 const ANSWER: Duration = Duration::from_secs(10 * 60);
-/// WSL lets go of a stopped machine's disk after some seconds.
-const LET_GO: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 60 });
+/// WSL lets go of a stopped machine's disk when its own VM ends, a minute after the last distro.
+const LET_GO: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 90 });
 pub const HOLDS_KEYS: &str = "A snapshot holds saved sign-ins and keys. It stays in Ducky's private folder on this PC.";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -91,6 +91,10 @@ trait Machine {
     fn stop(&self) -> Result<Box<dyn Any>, String>;
     /// Start it and wait until it answers.
     fn start(&self) -> Result<(), String>;
+    /// The person's distros that run now: WSL keeps a stopped machine's disk open beside them.
+    fn others(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 fn failed(error: impl Into<String>) -> Value {
@@ -121,6 +125,15 @@ fn rename(from: &Path, to: &Path) -> Result<(), String> {
             Err(_) => std::thread::sleep(Duration::from_secs(1)),
         }
     }
+}
+
+/// Takes a file out of a folder that goes next. One that WSL still holds can't be renamed, but
+/// it can get a second name: the first one goes with its folder.
+fn take_out(from: &Path, to: &Path) -> Result<(), String> {
+    if fs::rename(from, to).is_ok() || fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    rename(from, to)
 }
 
 /// Copy `from` into `to` (or only read it) and answer its checksum.
@@ -378,6 +391,7 @@ fn restore(store: &Store, pc: &dyn Machine, id: &str) -> Result<Snapshot, Value>
     })?;
     let swapped = disks.iter().try_for_each(|disk| rename(disk, &beside(disk, KEPT)).and_then(|()| rename(&beside(disk, COMING), disk)));
     if let Err(why) = swapped {
+        let why = vm_disk::in_use(why, &pc.others());
         let back = put_back(&disks);
         drop(held);
         return Err(failed(undone(&why, back.and_then(|()| if was_up { pc.start() } else { Ok(()) }))));
@@ -505,7 +519,7 @@ impl Machine for Real {
         place::copy_disk(to, &|_| {})?;
         let from = to.join(if self.os.lima() { "lima" } else { "vm" });
         let files = if self.os.lima() { disks_in(true, &from, None, &self.machine) } else { vec![from.join("ext4.vhdx")] };
-        let out = files.iter().try_for_each(|file| rename(file, &to.join(file_name(file))));
+        let out = files.iter().try_for_each(|file| take_out(file, &to.join(file_name(file))));
         // Only now: WSL deletes the disk of a distro it forgets, so the file has left first.
         // Kept on the list, the copy would block the next save and be taken for a move's.
         if let (false, Some(copy)) = (self.os.lima(), copy_distro(&self.machine)) {
@@ -541,6 +555,17 @@ impl Machine for Real {
                 Err(why) => return Err(why.to_string()),
             }
         }
+    }
+
+    fn others(&self) -> Vec<String> {
+        if self.os.lima() {
+            return Vec::new();
+        }
+        let mut command = std::process::Command::new(wsl::wsl_exe());
+        command.args(["--list", "--running", "--quiet"]).env("WSL_UTF8", "1");
+        let said = engine::run_limited(command, Duration::from_secs(60)).map(|ran| ran.stdout).unwrap_or_default();
+        let own = format!("podman-{}", self.machine);
+        wsl::distro_names(&said).into_iter().filter(|name| !name.eq_ignore_ascii_case(&own)).collect()
     }
 }
 
@@ -610,6 +635,7 @@ mod tests {
         /// It starts only on a disk that holds this.
         starts_on: RefCell<Option<&'static str>>,
         did: RefCell<Vec<&'static str>>,
+        others: RefCell<Vec<String>>,
     }
 
     impl Fake {
@@ -619,7 +645,7 @@ mod tests {
             let disk = dir.0.join("vm/ext4.vhdx");
             fs::write(&disk, "monday").unwrap();
             let store = Store { dir: dir.0.join("snapshots") };
-            (Fake { dir, disk, free: Cell::new(1 << 40), up: Cell::new(true), starts_on: RefCell::new(None), did: RefCell::default() }, store)
+            (Fake { dir, disk, free: Cell::new(1 << 40), up: Cell::new(true), starts_on: RefCell::new(None), did: RefCell::default(), others: RefCell::default() }, store)
         }
         fn holds(&self) -> String {
             fs::read_to_string(&self.disk).unwrap()
@@ -674,6 +700,9 @@ mod tests {
             self.up.set(true);
             Ok(())
         }
+        fn others(&self) -> Vec<String> {
+            self.others.borrow().clone()
+        }
     }
 
     #[test]
@@ -721,6 +750,36 @@ mod tests {
         pc.up.set(true);
         settle(&pc).unwrap();
         assert_eq!((pc.holds().as_str(), pc.beside_it()), ("monday", 0), "it answered: the restored one stays");
+    }
+
+    /// WSL holds a stopped distro's disk while another one runs: read yes, rename no.
+    #[cfg(windows)]
+    #[test]
+    fn a_disk_wsl_still_holds_is_saved_and_a_restore_names_who_runs() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let hold = |file: &Path| File::options().read(true).share_mode(FILE_SHARE_READ).open(file).unwrap();
+        let (pc, store) = Fake::new();
+        let s = pc.saved(&store);
+
+        let (copy, out) = (pc.dir.0.join("vm/copy.vhdx"), pc.dir.0.join("out.vhdx"));
+        fs::write(&copy, "monday").unwrap();
+        let held = hold(&copy);
+        assert!(fs::rename(&copy, &out).is_err(), "held as WSL holds it");
+        take_out(&copy, &out).unwrap();
+        // WSL deletes the disk of a distro it forgets.
+        drop(held);
+        fs::remove_file(&copy).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "monday");
+
+        fs::write(&pc.disk, "tuesday").unwrap();
+        *pc.others.borrow_mut() = vec!["Ubuntu".into()];
+        let held = hold(&pc.disk);
+        let why = restore(&store, &pc, &s.id).unwrap_err();
+        let said = why["error"].as_str().unwrap();
+        assert!(said.contains("Ubuntu") && said.contains("as it was before"), "{why}");
+        drop(held);
+        assert_eq!((pc.holds().as_str(), pc.up.get(), pc.beside_it()), ("tuesday", true, 0));
     }
 
     #[test]

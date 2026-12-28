@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import functools
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from backend.store import account_rows, db
+
+if TYPE_CHECKING:
+    from backend.store.repos.live_reply import LiveReply
 
 
 def prepare_save(
@@ -83,11 +86,16 @@ def still_prepared(
     )
 
 
-def prepare_run_message(message: dict[str, Any]) -> tuple:
+def prepare_run_message(message: dict[str, Any], live: LiveReply | None = None) -> tuple:
     """The row work ``upsert_run_message`` does before its write lock; pass it back as
-    ``prepared=`` (see :func:`prepare_save`)."""
+    ``prepared=`` (see :func:`prepare_save`). *live*: the run's encoder, for a save while
+    the turn runs, or its ``at_end()`` for the turn's last save; without it the message is
+    encoded whole."""
     from backend.store.repos import chats as c
 
+    by_blocks = live.prepare(message) if live is not None else None
+    if by_blocks is not None:
+        return by_blocks
     account = account_rows.current()
     key = account_rows.ready(account)
     body = c._dumps(message)

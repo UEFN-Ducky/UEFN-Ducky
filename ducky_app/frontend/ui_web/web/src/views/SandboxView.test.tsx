@@ -35,6 +35,7 @@ const api = vi.hoisted(() => ({
   sandbox_vm_stop: vi.fn(async () => ({ ok: true })),
   get_settings: vi.fn(async () => ({ sandbox_idle_stop_minutes: 20 })),
   plugin_call: vi.fn(),
+  list_all_conversations: vi.fn(async (): Promise<Reply[]> => []),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
 const openChat = vi.hoisted(() => vi.fn(() => true));
@@ -46,6 +47,7 @@ import {
   NO_CHAT_FOR_COMPOSE,
   NO_CHAT_FOR_CREATE,
   makeComposeApi,
+  projectEngine,
   projectSetup,
   SANDBOX_ROWS_PAGE,
   SandboxView,
@@ -74,7 +76,10 @@ import {
 import { ImagesShell } from "./sandbox/shellPages";
 import { totalsText } from "./sandbox/StatsPane";
 import ClustersPage, { NO_KUBE_CHAT, panelKubeApi } from "./sandbox/KubernetesPane";
+import { STARTING_TEXT } from "./sandbox/clusterStart";
 import { EMPTY_ROW_STATE } from "./sandbox/pageContract";
+import { _resetFocusedChatForAsk, setFocusedChatForAsk } from "../ask-user/focusedChatForAsk";
+import { loadChatTitles } from "../hooks/agentBackgroundActivity";
 import { NO_PROJECT_CHAT } from "./sandbox/ProjectList";
 import { vmStateText } from "./sandbox/EngineBar";
 import { clock } from "./sandbox/ActivityPane";
@@ -136,6 +141,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   forgetSandboxSelection();
+  _resetFocusedChatForAsk();
   vi.clearAllMocks();
   vi.useRealTimers();
 });
@@ -507,6 +513,30 @@ it("aborts an obsolete detail request when the target changes", async () => {
   fireEvent.click(screen.getByText("shop").closest("button")!);
   expect(firstSignal.aborted).toBe(true);
   expect(signals[signals.length - 1].aborted).toBe(false);
+});
+
+it("a plain button is as wide as its words, also in a column that stretches its parts", () => {
+  const rule = /:where\(\.sandbox-tab\) button:where\(:not\(\[class\]\), \[class=""\]\),[^{]*\{([^}]*)\}/.exec(sandboxCss)?.[1] ?? "";
+  expect(rule).toContain("width: fit-content");
+});
+
+it.each([
+  [null, "Not set up yet", "not set up"],
+  [{ state: "stopped" }, "Stopped, starts by itself", "stopped"],
+  [{ state: "starting" }, "Starting", "starting"],
+  [{ state: "setting_up", setup_step: "preparing" }, "Setting up", "setting up: preparing"],
+  [{ state: "unavailable", reason: "WSL is off." }, "Can't run", "can't run: WSL is off."],
+  [{ state: "running" }, "Engine ready", "running · 1 container"],
+] as const)("the Projects page and the engine bar say the same about the machine: %o", async (vm, label, bar) => {
+  api.sandbox_overview.mockResolvedValue({ ...SANDBOX_FIXTURES.success.overview, os: "windows", vm: vm?.state === "running" ? { ...vm, running: ["web"] } : vm } as never);
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("tab", { name: "Projects" }));
+  await waitFor(() => expect(screen.getByTestId("engine-status").textContent).toBe(label), { timeout: 4000 });
+  expect((await screen.findByTestId("vm-state", {}, { timeout: 4000 })).textContent).toBe(bar);
+});
+
+it("the machine's state is unknown until the overview answers", () => {
+  expect(projectEngine(null)).toBeUndefined();
 });
 
 it("uses theme variables only, with visible focus, so dark and light themes both hold", () => {
@@ -1458,6 +1488,108 @@ it("with a chat's details open, the Clusters tab shows that chat's cluster page,
   expect(screen.getByRole("region", { name: "Details for Chat padding and bullets" })).toBeTruthy();
 });
 
+const NO_ROWS = { ok: true, generation: 7, items: [], next_cursor: null };
+const COMING = { ok: true, state: "starting", cluster: null, workloads: [], claims: [] };
+/** The Clusters page, opened behind More when the row of page tabs doesn't show it. */
+async function openClusters() {
+  if (!screen.queryByRole("tab", { name: "Clusters" })) fireEvent.click(await screen.findByRole("button", { name: "More" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Clusters" }));
+  return screen.findByRole("region", { name: "Kubernetes" }, { timeout: 4000 });
+}
+
+it("a first start shows for the open chat although no row of it exists yet, and offers no second one", async () => {
+  api.sandbox_rows.mockResolvedValue(NO_ROWS);
+  api.sandbox_kube_overview.mockResolvedValue(COMING);
+  setFocusedChatForAsk("c-new");
+  render(<SandboxView widthPx={1200} />);
+  await openClusters();
+  expect((await screen.findByTestId("kube-starting")).textContent).toBe(STARTING_TEXT);
+  expect(screen.getByRole("button", { name: "Start a real cluster…" })).toHaveProperty("disabled", true);
+  expect(new Set(api.sandbox_kube_overview.mock.calls.map((c) => (c as unknown[])[1]))).toEqual(new Set(["c-new"]));
+});
+
+it("the chat the tab was opened for comes before the open chat; with neither, the page says where to go", async () => {
+  api.sandbox_rows.mockResolvedValue(NO_ROWS);
+  api.sandbox_kube_overview.mockResolvedValue(COMING);
+  setFocusedChatForAsk("c-new");
+  render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "missing:c-asked/" }} />);
+  await openClusters();
+  await screen.findByTestId("kube-starting");
+  expect(new Set(api.sandbox_kube_overview.mock.calls.map((c) => (c as unknown[])[1]))).toEqual(new Set(["c-asked"]));
+  cleanup();
+  forgetSandboxSelection();
+  _resetFocusedChatForAsk();
+  api.sandbox_kube_overview.mockClear();
+  render(<SandboxView widthPx={1200} />);
+  expect((await openClusters()).textContent).toBe(NO_KUBE_CHAT);
+  expect(api.sandbox_kube_overview).not.toHaveBeenCalled();
+});
+
+it("a picked row wins over the open chat on the Clusters page", async () => {
+  api.sandbox_kube_overview.mockResolvedValue({ ok: true, state: "running", cluster: "ducky-c1", workloads: [], claims: [] });
+  setFocusedChatForAsk("c-new");
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Details for Chat padding and bullets" }));
+  await openClusters();
+  expect(await screen.findByText("ducky-c1: running")).toBeTruthy();
+  expect(api.sandbox_kube_overview.mock.calls).toEqual([["", "c1"]]);
+});
+
+it("the page and the question before a start name the open chat, and the start goes to that chat", async () => {
+  api.sandbox_rows.mockResolvedValue(NO_ROWS);
+  api.sandbox_kube_overview.mockResolvedValue({ ok: true, state: "none", cluster: null, workloads: [] });
+  setFocusedChatForAsk("c-shop");
+  render(<SandboxView widthPx={1200} />);
+  const page = await openClusters();
+  // The title isn't known yet: neutral words, never the id.
+  expect((await within(page).findByTestId("kube-owner")).textContent).toBe("For the chat you last had open");
+  expect(page.textContent).not.toContain("c-shop");
+  expect(api.list_all_conversations).not.toHaveBeenCalled();
+  // Ducky's header reads the chat list: the page follows it.
+  api.list_all_conversations.mockResolvedValueOnce([{ id: "c-shop", title: "Shop <b>website</b>" }]);
+  await act(async () => void (await loadChatTitles()));
+  const words = "For the chat “Shop <b>website</b>”";
+  expect(within(page).getByTestId("kube-owner").textContent).toBe(words);
+  expect(within(page).getByTestId("kube-owner").title).toBe(words);
+  fireEvent.click(within(page).getByRole("button", { name: "Start a real cluster…" }));
+  const question = within(page).getByRole("dialog", { name: "Start a real cluster" });
+  expect(question.firstElementChild?.textContent).toBe(words);
+  fireEvent.click(within(question).getByRole("button", { name: "Start cluster" }));
+  await waitFor(() => expect(api.sandbox_kube_action).toHaveBeenCalledTimes(1));
+  expect(api.sandbox_kube_action.mock.calls[0]).toEqual(["cluster_start", { chat_id: "c-shop" }, 0, "c-shop"]);
+});
+
+it("a picked row's chat is the one named, not the open chat", async () => {
+  api.sandbox_kube_overview.mockResolvedValue({ ok: true, state: "running", cluster: "ducky-c1", workloads: [], claims: [] });
+  setFocusedChatForAsk("c-new");
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Details for Chat padding and bullets" }));
+  await openClusters();
+  expect((await screen.findByTestId("kube-owner")).textContent).toBe("For the chat “Chat padding and bullets”");
+});
+
+it("several chats: each name stands once, in its heading, and in its own question; no id shows", async () => {
+  api.sandbox_kube_overview.mockResolvedValue({ ok: true, state: "none", cluster: null, workloads: [] });
+  const { container } = render(<ClustersPage {...clustersProps} chatIds={["c-one", "c-two"]} chatTitles={{ "c-one": "Shop", "c-two": "c-two" }} openChatId="c-new" />);
+  const shop = await screen.findByRole("region", { name: "Shop" });
+  fireEvent.click(await within(shop).findByRole("button", { name: "Start a real cluster…" }));
+  expect(screen.getAllByTestId("kube-owner").map((e) => e.textContent)).toEqual(["For the chat “Shop”"]);
+  expect(within(shop).getByRole("dialog").firstElementChild?.textContent).toBe("For the chat “Shop”");
+  expect(screen.getByRole("region", { name: "A chat that has no title yet" })).toBeTruthy();
+  expect(container.textContent).not.toMatch(/c-one|c-two/);
+});
+
+it("a question open for one chat is gone when the page turns to another chat", async () => {
+  api.sandbox_kube_overview.mockResolvedValue({ ok: true, state: "none", cluster: null, workloads: [] });
+  const page = (chatId: string) => <ClustersPage {...clustersProps} chatId={chatId} chatTitles={{ "c-one": "Shop", "c-two": "Game" }} />;
+  const { rerender } = render(page("c-one"));
+  fireEvent.click(await screen.findByRole("button", { name: "Start a real cluster…" }));
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  rerender(page("c-two"));
+  expect((await screen.findByTestId("kube-owner")).textContent).toBe("For the chat “Game”");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
 it("the chats with Kubernetes are those with a cluster row or a pod's or cluster's container", () => {
   const rows = fromWire([
     { ...fixtureRow({ id: "k1", kind: "cluster", name: "dev", conv_id: "c1" }) },
@@ -1758,6 +1890,12 @@ it("a container that is gone is named in words, never by its 64 letters", async 
   const missing = await screen.findByRole("region", { name: "Missing item" });
   expect(missing.textContent).toContain("The container you had open is no longer listed.");
   expect(document.body.textContent).not.toContain(id);
+});
+
+it("a chat's sandbox with nothing in it is named too, never a blank", async () => {
+  render(<SandboxView route={{ tab: "sandboxes", view: "rows", row_id: "c-empty/" }} />);
+  const missing = await screen.findByRole("region", { name: "Missing item" });
+  expect(missing.textContent).toContain("This sandbox is no longer listed.");
 });
 
 it("Usage names a row as the list does, and offers no Stop on one that ended", async () => {

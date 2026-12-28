@@ -1,16 +1,19 @@
 //! The MCP server agents connect to ([`server`]), the gates around a Rust tool's call
-//! ([`gates`]), its calls' time limits ([`limits`]), its link to the Python tool server
-//! ([`passthrough`]) and the nested MCP servers it calls ([`nested`]). Its panel methods
+//! ([`gates`]), its calls' time limits ([`limits`]), the app's own channel for agents' relays
+//! ([`frames`]), its link to the Python tool server ([`passthrough`]) and the nested MCP servers it calls ([`nested`]). Its panel methods
 //! are the IDE setup ([`ide`]: the `uefn` entry in each IDE's MCP config).
 //!
 //! A tool in `crate::tools::table()` runs here; any other passes through to Python.
 
+#[cfg(test)]
+pub mod antivirus_stand_in;
 pub mod bridge_proxy;
 pub mod catalog;
 pub mod dispatch;
 pub mod epic;
 pub mod epic_array_set;
 pub mod epic_catalog;
+pub mod frames;
 pub mod gates;
 pub mod ide;
 pub mod limits;
@@ -32,6 +35,15 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method};
+
+/// Why an answer that came can't be read. Never "not running" or "nothing answered": the other
+/// side is there and got the request.
+pub const UNREADABLE: &str = "its answer arrived damaged or was cut off (an antivirus that scans local traffic, like AVG or Avast, can cause this)";
+
+/// The words for an answer of a program on this PC whose body failed with `error`.
+pub fn unreadable(error: &reqwest::Error) -> String {
+    if error.is_timeout() { error.to_string() } else { format!("{UNREADABLE}: {error}") }
+}
 
 pub fn methods() -> HashMap<&'static str, Method> {
     ide::methods().into_iter().collect()
@@ -71,8 +83,9 @@ pub fn routes(api: Arc<Api>) -> Router {
     // `ducky_get_tools` / `ducky_call_tool` as an agent calls them (`servers`: the nested
     // servers to keep first).
     let dispatched = |Json(body): Json<Value>| async move { Json(dispatch::probe(&body).await) };
-    let publish = |Json(body): Json<Value>| async move {
-        let done = server::start(body["origin"].as_str().unwrap_or_default()).await;
+    let served = Arc::clone(&api);
+    let publish = move |Json(body): Json<Value>| async move {
+        let done = server::start(body["origin"].as_str().unwrap_or_default(), &served).await;
         Json(json!({"ok": done.is_ok()}))
     };
     // The IDE check's handshake with a stand-in bridge a test names (it starts a program:

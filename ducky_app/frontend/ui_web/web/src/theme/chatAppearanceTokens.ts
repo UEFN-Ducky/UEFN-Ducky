@@ -5,7 +5,7 @@ export interface ChatColorToken {
   id: string;
   name: string;
   group: "text" | "chips" | "blocks" | "callouts";
-  auto: (vars: Vars) => string;
+  auto: (vars: Vars, overrides: Vars) => string;
 }
 export interface ChatNumberToken {
   id: string;
@@ -30,6 +30,8 @@ const from = (id: string) => (vars: Vars) => vars[id]!;
 
 export const CHAT_COLOR_TOKENS: ChatColorToken[] = [
   { id: "chat-body-color", name: "Response text", group: "text", auto: from("fg-dim") },
+  // Brighter than the working notes around it, unless the person chose their own response text.
+  { id: "chat-answer-color", name: "Answer to your message", group: "text", auto: (vars, overrides) => overrides["chat-body-color"] || vars.fg! },
   { id: "chat-list-color", name: "List text", group: "text", auto: from("fg-dim") },
   { id: "chat-heading-color", name: "Heading text", group: "text", auto: from("fg") },
   { id: "chat-emphasis-color", name: "Default emphasis", group: "text", auto: from("fg") },
@@ -93,7 +95,7 @@ export const CHAT_APPEARANCE_TOKEN_IDS = [
 
 /** Apply after global palette, fonts and status colors so Auto follows the active theme. */
 export function applyChatAppearance(vars: Vars, overrides: Vars): void {
-  for (const token of CHAT_COLOR_TOKENS) vars[token.id] = overrides[token.id] || token.auto(vars);
+  for (const token of CHAT_COLOR_TOKENS) vars[token.id] = overrides[token.id] || token.auto(vars, overrides);
   for (const token of CHAT_NUMBER_TOKENS) {
     vars[token.id] = overrides[token.id] || (token.id === "chat-block-radius" ? vars["radius-sm"] : `${token.value}${token.unit}`)!;
   }

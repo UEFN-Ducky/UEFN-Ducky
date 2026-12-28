@@ -110,6 +110,15 @@
   text-decoration: underline;
 }
 
+/* The open tab: its own ground was lost to .link's. */
+.link[aria-selected="true"] {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tab-active);
+  color: var(--fg);
+  font-weight: 500;
+}
+
 .logs {
   max-height: 280px;
   margin: 0;

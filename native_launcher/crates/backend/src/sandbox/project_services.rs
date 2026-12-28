@@ -1767,10 +1767,8 @@ mod tests {
             std::thread::spawn(move || submit(&ops, &ck, change(Verb::Pull, "cache", 0)))
         };
         {
-            let mut s = eng.s();
-            while s.entered < 1 {
-                s = eng.cv.wait(s).unwrap();
-            }
+            let (_s, late) = eng.cv.wait_timeout_while(eng.s(), std::time::Duration::from_secs(30), |s| s.entered < 1).unwrap();
+            assert!(!late.timed_out(), "the job did not begin in 30 s");
         }
         let id = ops.list("chat-1")[0].id;
         ops.cancel(id, &me()).unwrap();

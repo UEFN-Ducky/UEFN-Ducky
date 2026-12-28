@@ -1,5 +1,6 @@
 import type { AgentEvent, ChatMessage } from "../types/panel";
-import { unwrapCodingAgentTool } from "./unwrapCodingAgentTool";
+import { stripMcpServerPrefix, unwrapCodingAgentTool } from "./unwrapCodingAgentTool";
+import { webCallText } from "./webLookup";
 
 export interface ActivityLine {
   id: string;
@@ -181,7 +182,7 @@ export function prefixSpeaker(author: ChatMessage["author"] | null | undefined, 
 }
 
 export function humanToolLabel(toolName: string): string {
-  const bare = toolName.replace(/^mcp__uefn__/i, "").replace(/^mcp__[^_]+__/i, "");
+  const bare = stripMcpServerPrefix(toolName);
   return TOOL_ACTIVITY_LABELS[toolName] ?? TOOL_ACTIVITY_LABELS[bare] ?? bare.replace(/_/g, " ");
 }
 
@@ -190,6 +191,11 @@ const WEB_LOOKUP_TOOLS = new Set(["web_search", "web_fetch", "web_video", "web_g
 /** Ducky's web tools: each gets its own card (results, pictures, frames). */
 export function isWebLookupTool(name: string): boolean {
   return WEB_LOOKUP_TOOLS.has(name);
+}
+
+/** A search or a page read: these show as one quiet line for a whole round. */
+export function isWebRoundTool(name: string): boolean {
+  return name === "web_search" || name === "web_fetch";
 }
 
 /** A few words saying what a web tool looked at: the query, the page's site, the repo. */
@@ -400,7 +406,7 @@ const FILE_EDIT_TOOLS = new Set([
 /** Concise target detail shown inline on EVERY ToolExecutionCard row (running & finished):
  *  `Header.tsx #L1-450`, `"pattern" in src`, `git status`, `media.png`, etc. */
 export function toolCardDetail(name: string, args: Record<string, unknown>): string {
-  const bare = name.replace(/^mcp__uefn__/i, "").replace(/^mcp__[^_]+__/i, "");
+  const bare = stripMcpServerPrefix(name);
   const lower = bare.toLowerCase();
 
   if (isWebLookupTool(bare)) {
@@ -581,9 +587,11 @@ function toolLineText(msg: ChatMessage, completed = false): string {
   const name = unwrapped.name;
   const args = unwrapped.arguments;
   if (name) {
+    const web = isWebRoundTool(name) ? webCallText(name, args, !completed) : "";
+    if (web) return web;
     const label = isWebLookupTool(name)
       ? webToolLabel(name, args, !completed) : humanToolLabel(name);
-    const bare = name.replace(/^mcp__uefn__/i, "").replace(/^mcp__[^_]+__/i, "");
+    const bare = stripMcpServerPrefix(name);
     const [namedVerb, namedArg] = NAMED_TARGET_VERBS[bare] ?? [];
     const named = namedArg ? cleanStr(args[namedArg]) : "";
     if (named) {
@@ -606,7 +614,10 @@ function toolLineText(msg: ChatMessage, completed = false): string {
     }
     const query = args.pattern ?? args.query ?? args.Query ?? args.q;
     if (typeof query === "string" && query.trim()) {
-      return `${label} · ${shortText(query)}`;
+      // Claude's own tool search picks tools by their code names: "select:mcp__uefn__web_search,…".
+      const picked = /^\s*select:(.+)/is.exec(query)?.[1];
+      const words = picked ? picked.split(",").map((tool) => stripMcpServerPrefix(tool.trim()).replace(/_+/g, " ")).join(", ") : query;
+      return `${label} · ${shortText(words)}`;
     }
     return label;
   }
@@ -618,7 +629,7 @@ function toolLineText(msg: ChatMessage, completed = false): string {
 /** A tool row in a few words, as the live line says it: "Reading saves.py" while it runs,
  *  "Read file · saves.py" once done (a web lookup's result names what it found). */
 export function toolRowText(intent: ChatMessage, result: ChatMessage | null, done = Boolean(result)): string {
-  const found = done && isWebLookupTool(intent.tool?.name ?? "") ? result?.tool : undefined;
+  const found = done && isWebLookupTool(stripMcpServerPrefix(intent.tool?.name ?? "")) ? result?.tool : undefined;
   return toolLineText(found ? { ...intent, tool: found } : intent, done);
 }
 

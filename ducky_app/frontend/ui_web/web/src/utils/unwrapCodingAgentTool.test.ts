@@ -97,6 +97,20 @@ describe("unwrapCodingAgentTool", () => {
     expect(isStandaloneToolCard(unwrapped.name, unwrapped.arguments)).toBe(true);
   });
 
+  it.each([
+    "mcp__uefn__web_search", "uefn/web_search", "uefn.web_search", "uefn:web_search", "uefn_web_search", "mcp_uefn_web_search",
+    "ducky-1a2b_web_search", "mcp__ducky-1a2b__web_search", "uefn/web search", "web_search (uefn MCP Server)", "WebSearch", "web_search",
+  ])("knows Ducky's search as %s", (name) => {
+    expect(unwrapCodingAgentTool(name, { query: "x" })).toEqual({ name: "web_search", arguments: { query: "x" } });
+    expect(unwrapCodingAgentTool("CallMcpTool", { toolName: name, args: {} }).name).toBe("web_search");
+  });
+
+  it.each([["uefn/workspace_read_file", "workspace_read_file"], ["WebFetch", "web_fetch"], ["uefn_popups", "uefn_popups"],
+    ["uefn_window_list", "uefn_window_list"], ["uefn_skill", "uefn_skill"], ["ducky_health", "ducky_health"], ["github/search_code", "github/search_code"],
+    ["ToolSearch", "ToolSearch"], ["workspace_search", "workspace_search"]])("%s is %s", (name, bare) => {
+    expect(unwrapCodingAgentTool(name, {}).name).toBe(bare);
+  });
+
   it("keeps generic tool when there is no inner MCP name", () => {
     expect(unwrapCodingAgentTool("tool", { path: "C:/proj/Content/Verse" })).toEqual({
       name: "tool",

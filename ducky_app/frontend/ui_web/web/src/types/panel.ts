@@ -1040,6 +1040,8 @@ export interface ToolCallData {
   resultTruncated?: boolean;
   /** The whole result's size in bytes, when it was cut. */
   resultBytes?: number;
+  /** The page kept only the first lines of a long argument (hooks/chatRun/shortRows). */
+  argumentsCut?: boolean;
   llmTokens?: number;
   hint?: string;
   fileEdit?: FileEditData;
@@ -1358,6 +1360,7 @@ export type SandboxErrorCode =
   | "exists" // something is already there; nothing was written over it
   | "disk_full" // the PC or the VM has too little room
   | "no_room"
+  | "no_space" // sandbox_place: the chosen drive is too small for the sandboxes
   | "offline" // no internet, and what is needed isn't on this PC
   | "too_large"
   | "too_small"
@@ -4249,7 +4252,8 @@ export interface PanelApi {
     holes?: number[][],
   ): Promise<{ ok?: boolean; error?: string }>;
   browser_pane_navigate?(pane_id: string, url: string): Promise<{ ok?: boolean; error?: string }>;
-  browser_pane_command?(pane_id: string, command: string, arg?: unknown): Promise<{ ok?: boolean; error?: string }>;
+  /** `closed` (of `show_check`): why the page did not open, `no_window` when Ducky has none. */
+  browser_pane_command?(pane_id: string, command: string, arg?: unknown): Promise<{ ok?: boolean; error?: string; closed?: string }>;
   browser_pane_state?(pane_id: string): Promise<BrowserPaneState>;
   browser_pane_close?(pane_id: string): Promise<{ ok?: boolean; closed?: boolean }>;
   /** JPEG data URL of what the pane shows, painted in its place under HTML overlays. */
@@ -4738,7 +4742,7 @@ export interface PanelApi {
   /** keepInside: only this group goes; what was in it stays, on its own. */
   delete_conversation(conv_id: string, keepInside?: boolean): Promise<void>;
   /** `limit`: only the newest rows (before `before_id`); without it the whole chat. */
-  load_messages(conv_id: string, before_id?: number | null, limit?: number): Promise<ChatMessage[]>;
+  load_messages(conv_id: string, before_id?: number | null, limit?: number, full_results?: boolean): Promise<ChatMessage[]>;
   /** The whole result of a tool row `load_messages` cut. */
   load_tool_result?(conv_id: string, row_id: number): Promise<{ ok: boolean; result?: string; error?: string }>;
   load_tool_file_edits?(conv_id: string, row_id: number): Promise<{ ok: boolean; fileEdits?: FileEditData[]; error?: string }>;
@@ -6045,6 +6049,38 @@ export interface PanelApi {
   terminal_reject_command(request_id: string, reason?: string): Promise<Record<string, unknown>>;
   terminal_read_output(session_id: string, max_chars?: number): Promise<Record<string, unknown>>;
   exit_all(): Promise<boolean>;
+  /** "memory": only who uses the memory, a cheap look. */
+  ducky_health_snapshot?(detail?: boolean | "memory"): Promise<{ ok: boolean; memory?: MemoryUseAnswer | null }>;
+  /** `stop_chat` (target = the chat): its programs and terminals; the turn is `cancel_agent`'s. */
+  ducky_self_care_run?(action: string, target?: string): Promise<{ ok: boolean; error?: string }>;
+}
+
+/** One owner of memory (backend api/health/memory.rs). Its `*_mb` parts add up to `mb`. */
+export interface MemoryUseRow {
+  kind: "ducky" | "chat" | "vm" | "terminals" | "rest";
+  title: string;
+  mb: number;
+  window_mb?: number;
+  background_mb?: number;
+  plugins_mb?: number;
+  id?: string;
+  team_id?: string;
+  team?: string;
+  agent_mb?: number;
+  shells_mb?: number;
+  programs_mb?: number;
+  containers_mb?: number;
+  file_cache_mb?: number;
+  processes?: number;
+  programs?: { name: string; count: number; mb: number }[];
+}
+
+export interface MemoryUseAnswer {
+  /** "12.3 GB: car team 7.1, Ducky itself 3.9, your other chats 1.3" */
+  text: string;
+  total_mb: number;
+  rows: MemoryUseRow[];
+  ended: { id: string; title: string; name: string; peak_mb: number; ended_s_ago: number; text: string }[];
 }
 
 export interface SkillFileDto {

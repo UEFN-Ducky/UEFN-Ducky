@@ -183,7 +183,7 @@ fn run<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> 
 }
 
 async fn run_now(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value, String> {
-    super::run_command(api, conv_id, &text(args, "command"), &or(text(args, "shell"), "bash"), number(args, "timeout_s", 600.0), truthy(args, "background"), truthy(args, "trace")).await
+    super::run_command(api, conv_id, &text(args, "command"), &text(args, "shell"), number(args, "timeout_s", 600.0), truthy(args, "background"), truthy(args, "trace")).await
 }
 
 fn output<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {

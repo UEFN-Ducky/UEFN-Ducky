@@ -8,7 +8,8 @@
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-/// At most this many distinct denied targets go into an answer.
+/// At most this many distinct denied targets go into an answer: the last ones. PowerShell
+/// looks at every drive letter as it starts, so what the command itself was refused comes last.
 pub const MAX: usize = 40;
 pub const NOT_AVAILABLE: &str = "Not available on this OS.";
 /// Added to a failed walled run without `trace` whose output says access was denied.
@@ -19,17 +20,19 @@ pub fn report_in(sandbox: &Path, ms: u64) -> PathBuf {
     sandbox.join("logs").join(format!("denials-{ms}.json"))
 }
 
-/// Distinct denied paths or network targets in a report's `denials`, in order, at most [`MAX`].
-/// An entry is a string, or an object naming its target in `path`, `target`, `resource`,
+/// Distinct denied paths or network targets in a report's `denials`, in order, the last [`MAX`],
+/// and how many earlier ones that leaves out. An entry is a string, or an object naming its target in `path`, `target`, `resource`,
 /// `objectName` or `remote`.
-pub fn denied_from(report: &Value) -> Vec<String> {
-    entries(report).map(|(t, _)| t.to_string()).collect()
+pub fn denied_from(report: &Value) -> (Vec<String>, usize) {
+    let (last, earlier) = entries(report);
+    (last.into_iter().map(|(t, _)| t.to_string()).collect(), earlier)
 }
 
-/// The report's distinct entries as (target, entry), at most [`MAX`].
-fn entries(report: &Value) -> impl Iterator<Item = (&str, &Value)> {
+/// The report's distinct entries as (target, entry), the last [`MAX`] of them in order, and
+/// how many earlier ones that leaves out.
+fn entries(report: &Value) -> (Vec<(&str, &Value)>, usize) {
     let mut seen: Vec<&str> = Vec::new();
-    report
+    let mut all: Vec<(&str, &Value)> = report
         .get("denials")
         .and_then(Value::as_array)
         .into_iter()
@@ -51,17 +54,21 @@ fn entries(report: &Value) -> impl Iterator<Item = (&str, &Value)> {
             }
             new
         })
-        .take(MAX)
+        .collect();
+    let earlier = all.len().saturating_sub(MAX);
+    (all.split_off(earlier), earlier)
 }
 
-/// The newest `logs/denials-<ms>.json` in `sandbox` and its ms.
+/// The newest report in `sandbox`'s `logs` and its ms. MXC stamps a run id into the name
+/// (`denials-<ms>.<id>.json`); the `….verbose.json` beside it is not the report.
 pub fn newest_report(sandbox: &Path) -> Option<(u64, PathBuf)> {
     std::fs::read_dir(sandbox.join("logs"))
         .ok()?
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let ms = name.strip_prefix("denials-")?.strip_suffix(".json")?.parse::<u64>().ok()?;
+            let stamp = name.strip_prefix("denials-")?.strip_suffix(".json").filter(|s| !s.ends_with(".verbose"))?;
+            let ms = stamp.split('.').next()?.parse::<u64>().ok()?;
             Some((ms, e.path()))
         })
         .max_by_key(|(ms, _)| *ms)
@@ -84,13 +91,13 @@ pub fn redact(path: &str, home: Option<&Path>) -> String {
 }
 
 /// The access pane's `blocked`: the newest report's entries as `{target, at, op?, program?}`
-/// (`at` in Unix seconds), home redacted, at most [`MAX`]. No report: empty.
+/// (`at` in Unix seconds), home redacted, the last [`MAX`]. No report: empty.
 pub fn blocked(sandbox: &Path, home: Option<&Path>) -> Vec<Value> {
     let Some((ms, path)) = newest_report(sandbox) else { return Vec::new() };
-    let Some(report) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
-        return Vec::new();
-    };
+    let Some(report) = parsed(&path) else { return Vec::new() };
     entries(&report)
+        .0
+        .into_iter()
         .map(|(target, entry)| {
             let mut out = Map::new();
             out.insert("target".into(), json!(redact(target, home)));
@@ -105,22 +112,28 @@ pub fn blocked(sandbox: &Path, home: Option<&Path>) -> Vec<Value> {
         .collect()
 }
 
-/// [`denied_from`] a report file; a missing or broken report is an empty list.
-pub fn read_report(path: &Path) -> Vec<String> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .map(|v| denied_from(&v))
-        .unwrap_or_default()
+fn parsed(path: &Path) -> Option<Value> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-/// Adds `denied` (+ `denied_report`) to a run's answer. `report` is `Some` only when the run
-/// was traced on Windows with native walls; otherwise `denied: []` with `denied_note`.
+/// [`denied_from`] a report file; a missing or broken report is an empty list.
+pub fn read_report(path: &Path) -> (Vec<String>, usize) {
+    parsed(path).map(|v| denied_from(&v)).unwrap_or_default()
+}
+
+/// Adds `denied` (+ `denied_report`) to a run's answer, and a `denied_note` when the report
+/// holds more than the answer shows. `report` is `Some` only when the run was traced on
+/// Windows with native walls; otherwise `denied: []` with `denied_note`.
 pub fn add_to_answer(answer: &mut Map<String, Value>, report: Option<&Path>) {
     match report {
         Some(path) => {
-            answer.insert("denied".into(), json!(read_report(path)));
+            let (last, earlier) = read_report(path);
+            answer.insert("denied".into(), json!(last));
             answer.insert("denied_report".into(), json!(path.display().to_string()));
+            if earlier > 0 {
+                let note = format!("These are the last {MAX} blocked entries; {earlier} earlier ones are only in the report (denied_report).");
+                answer.insert("denied_note".into(), json!(note));
+            }
         }
         None => {
             answer.insert("denied".into(), json!([]));
@@ -171,16 +184,44 @@ mod tests {
         assert_eq!(answer["denied_report"], json!(report.display().to_string()));
         assert!(answer.get("denied_note").is_none());
 
-        assert!(read_report(&dir.join("logs").join("missing.json")).is_empty(), "no report: nothing denied");
+        assert!(read_report(&dir.join("logs").join("missing.json")).0.is_empty(), "no report: nothing denied");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn at_most_forty_denied_entries_are_returned() {
-        let many: Vec<String> = (0..100).map(|i| format!("C:\\d\\{i}")).collect();
-        let got = denied_from(&json!({ "denials": many }));
-        assert_eq!(got.len(), MAX);
-        assert_eq!(got[39], "C:\\d\\39");
+        let many = |n: std::ops::Range<usize>| n.map(|i| format!("C:\\d\\{i}")).collect::<Vec<String>>();
+        assert_eq!(MAX, 40);
+        assert_eq!(denied_from(&json!({ "denials": many(0..100) })), (many(60..100), 60), "the last ones, in order");
+    }
+
+    #[test]
+    fn the_answer_says_how_many_entries_it_leaves_out() {
+        let dir = std::env::temp_dir().join(format!("ducky-left-out-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let answer = |ms: u64, n: usize| {
+            let report = report_in(&dir, ms);
+            // Each entry twice: a repeat is neither shown nor counted.
+            let many: Vec<String> = (0..n).flat_map(|i| [format!("C:\\d\\{i}"), format!("C:\\d\\{i}")]).collect();
+            std::fs::write(&report, json!({ "denials": many }).to_string()).unwrap();
+            let mut answer = Map::new();
+            add_to_answer(&mut answer, Some(&report));
+            answer
+        };
+        let all = answer(1000, 40);
+        assert_eq!(all["denied"].as_array().unwrap().len(), 40);
+        assert!(all.get("denied_note").is_none(), "nothing left out: {all:?}");
+
+        let more = answer(2000, 41);
+        let denied = more["denied"].as_array().unwrap();
+        assert_eq!((denied.len(), &denied[0], &denied[39]), (40, &json!("C:\\d\\1"), &json!("C:\\d\\40")));
+        let note = more["denied_note"].as_str().unwrap();
+        assert!(note.contains("; 1 earlier") && note.contains("denied_report"), "{note}");
+
+        // The access pane shows the same entries.
+        let pane = blocked(&dir, None);
+        assert_eq!((pane.len(), &pane[39]["target"]), (40, &json!("C:\\d\\40")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -208,6 +249,11 @@ mod tests {
         assert_eq!(got[1], json!({"target": "140.82.112.3:443", "at": 5, "op": "connect"}));
         assert!(!serde_json::to_string(&got).unwrap().contains("Users"), "the home folder is never shown");
         assert_eq!(redact("C:\\Users\\younger\\x", Some(home)), "C:\\Users\\younger\\x", "only the whole folder");
+
+        // As MXC names them: a run id in the name, a longer file beside the report.
+        std::fs::write(dir.join("logs").join("denials-7000.run-7.json"), json!({"denials": ["C:\\new"]}).to_string()).unwrap();
+        std::fs::write(dir.join("logs").join("denials-8000.run-8.verbose.json"), "{}").unwrap();
+        assert_eq!(blocked(&dir, Some(home)), [json!({"target": "C:\\new", "at": 7})]);
 
         assert!(blocked(&dir.join("none"), Some(home)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);

@@ -86,8 +86,20 @@ fn failed(error: &reqwest::Error) -> Fail {
     })
 }
 
+/// How big a PDF the page reader takes.
+pub const MAX_PDF: usize = 30_000_000;
+
+/// `_is_pdf`: the answer is a PDF, also one sent as a plain file with a `.pdf` name.
+pub fn is_pdf(headers: &Headers) -> bool {
+    let ctype = headers.get("content-type").map(|c| c.to_lowercase()).unwrap_or_default();
+    ctype.starts_with("application/pdf") || (ctype.starts_with("application/octet-stream") && headers.get("content-disposition").is_some_and(|cd| cd.to_lowercase().contains(".pdf")))
+}
+
 /// `_type_error`: an attachment, or a type the page reader can't read.
 pub fn type_error(headers: &Headers) -> Option<&'static str> {
+    if is_pdf(headers) {
+        return None;
+    }
     if headers.get("content-disposition").is_some_and(|cd| cd.to_lowercase().contains("attachment")) {
         return Some("attachment refused");
     }
@@ -143,6 +155,7 @@ pub async fn send(url: &str, method: &str, body: Option<Vec<u8>>, headers: &[(&s
     if page && type_error(&got).is_some() {
         return Ok(Reply { status, headers: got, ..Reply::default() });
     }
+    let limit = if page && is_pdf(&got) { Limit::Refuse(MAX_PDF) } else { limit };
     let cap = match limit {
         Limit::Cut(n) | Limit::Refuse(n) => n,
     };

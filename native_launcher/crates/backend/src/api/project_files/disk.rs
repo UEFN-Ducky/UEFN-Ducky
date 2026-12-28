@@ -209,6 +209,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What [`ROWS`] holds, for the memory report.
+pub fn held() -> usize {
+    lock(&ROWS).as_ref().map_or(0, |(_, rows)| rows.iter().map(|(a, b)| a.capacity() + b.capacity() + 48).sum())
+}
+
 /// Forget the index: a file was made, moved or removed.
 pub fn forget_rows() {
     *lock(&ROWS) = None;

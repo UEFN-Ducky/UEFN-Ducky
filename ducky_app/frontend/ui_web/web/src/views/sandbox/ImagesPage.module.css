@@ -62,9 +62,17 @@
 .name button {
   flex: 0 1 auto;
   min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
   overflow-wrap: anywhere;
   text-align: left;
   white-space: normal;
+}
+
+.name button:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
 }
 
 .table .inUse {

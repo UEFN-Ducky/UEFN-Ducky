@@ -216,6 +216,18 @@ impl Known {
     }
 }
 
+/// A resize and a shrink name the other WSL distros that hold the disk and ask the person to
+/// close them. GitHub's own agent starts one: closed here as the person would, and only there.
+fn close_other_distros() {
+    if !cfg!(windows) || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
+        return;
+    }
+    let wsl = |args: &[&str]| support::run_with_timeout(Command::new("wsl.exe").args(args).env("WSL_UTF8", "1"), CALL).expect("start wsl");
+    for name in wsl(&["--list", "--running", "--quiet"]).stdout.lines().map(str::trim).filter(|name| !name.is_empty() && !name.starts_with("podman-")) {
+        eprintln!("walls-live: closing the runner's own distro {name}: {}", wsl(&["--terminate", name]).text());
+    }
+}
+
 /// How a change's job stands: `Ok(true)` done, `Ok(false)` still going, `Err` why it failed.
 fn ended(answer: &Value) -> Result<bool, String> {
     let job = field(answer, &["job"]).unwrap_or(answer);
@@ -296,6 +308,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         assert!(Snapshot::of(&place).bytes > 100 << 20, "the VM's disk is not in the chosen folder: {:?}", Snapshot::of(&place));
 
         const GB: u64 = 40;
+        close_other_distros();
         change(&sb, "sandbox_vm_disk", json!({"action": "resize", "gb": GB}), "read", "the resize");
         // The VM's own word for its size; a file system keeps a part for itself.
         let size = disk(&sb)["size_mb"].as_u64().expect("the disk's size");
@@ -308,6 +321,7 @@ fn a_volume_survives_a_move_a_resize_and_a_shrink() {
         let filled = podman(&world.fx, &["exec", inside.as_str(), "sh", "-c", "head -c 2147483648 /dev/urandom > /data/big && sync && rm /data/big && sync"]);
         assert!(filled.ok(), "the disk could not be filled: {}", filled.text());
         let before = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
+        close_other_distros();
         change(&sb, "sandbox_vm_disk", json!({"action": "shrink"}), "read", "the shrink");
         let after = disk(&sb)["file_mb"].as_u64().expect("the disk file's size");
         eprintln!("walls-live: the disk's file went from {before} MB to {after} MB");
@@ -359,9 +373,13 @@ fn an_older_pinned_engine_migrates_and_keeps_its_volume() {
         // Data in the VM lets an update wait for a backup of it.
         let volumes = sb.panel("sandbox_volumes", json!({}), CALL).done();
         let mine = volumes.value["volumes"].as_array().into_iter().flatten().find(|v| v["owner"]["conv_id"] == sb.chat.conv.as_str()).unwrap_or_else(|| panic!("the volume is not listed: {}", volumes.text));
-        let backup = sb.panel("sandbox_backup", json!({"row_id": mine["id"], "label": "protected"}), CHANGE).done();
-        sb.wait_job(&backup, "the backup");
+        // A volume in use is not backed up, and the stop's job can end before its container is down.
         sb.act_done(&known.id, "stop");
+        let backup = wait_until("the volume to be free for its backup", READY, || {
+            let made = sb.panel("sandbox_backup", json!({"row_id": mine["id"], "label": "protected"}), CHANGE).done();
+            (!made.text.contains("stop the writers first")).then_some(made)
+        });
+        sb.wait_job(&backup, "the backup");
         let _ = sb.panel("sandbox_vm_stop", json!({}), UP);
 
         let data = app_data(&world.fx);

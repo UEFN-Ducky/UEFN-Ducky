@@ -272,6 +272,50 @@ def test_a_run_writes_its_reply_as_one_row(rust_store, account) -> None:
     assert rust_store.store("chats", "upsert_run_message", conv_id="missing", run_id="x", message=_REPLY, updated=1.0) == {"skipped": 1}
 
 
+def test_a_running_reply_saved_by_the_plugin_host_is_read_and_kept_alike(rust_store, account) -> None:
+    """The plugin host saves a running reply block by block (``live_reply``): Rust reads it
+    whole, and a stale copy saved by either never writes over the newer reply."""
+    from backend.store.repos.live_reply import LiveReply, is_live
+
+    _both(rust_store, [_USER])
+    blocks = [{"type": "tool_call", "id": f"t{i}", "status": "success", "result": {"data": f"{i} é 😀 " * 900, "n": 1.5}} for i in range(4)]
+    encoders = {"r": LiveReply(), "p": LiveReply()}
+
+    def running(count: int) -> dict:
+        message = {"role": "assistant", "content": "", "ts": 5.0 + count, "run_id": "run", "blocks": [*blocks[:count], {"type": "text", "text": "é"}]}
+        for conv_id, live in encoders.items():
+            prepared = chats.prepare_run_message(message, live)
+            chats.upsert_run_message(conv_id, "run", message, updated=9.0, prepared=prepared)
+        return message
+
+    # A turn's last save: an ordinary row that points at the values its running row stored.
+    ended = {"role": "assistant", "content": "done", "ts": 4.0, "run_id": "run",
+             "blocks": [{"started": 1.25, **block} for block in blocks]}
+    for conv_id in encoders:
+        live = LiveReply()
+        for message, encoder in (({**ended, "blocks": blocks}, live), (ended, live.at_end())):
+            prepared = chats.prepare_run_message(message, encoder)
+            chats.upsert_run_message(conv_id, "run", message, updated=8.0, prepared=prepared)
+    _same_chats(rust_store)
+    got, rev, hashes = rust_store.store("chats", "messages_get_rev", conv_id="r")
+    assert got[-1] == ended and hashes[-1] == chats._hash(chats._dumps(ended))
+    stats = _both(rust_store, got)
+    assert (stats["path"], stats["updated"], stats["inserted"]) == ("full", 0, 0)
+
+    first = running(2)
+    _same_chats(rust_store)
+    stale, rev, hashes = rust_store.store("chats", "messages_get_rev", conv_id="r")
+    assert stale[-1] == first and is_live(hashes[-1])
+    newest = running(4)
+    _same_chats(rust_store)
+    stats = _both(rust_store, stale, dirty_from=1, expect_rev=rev, base_hashes=hashes)
+    assert (stats["path"], stats["theirs"], stats["updated"]) == ("merge", [1], 0)
+    assert chats.messages_get("r")[-1] == newest
+    stale[-1]["content"] = "changed here"
+    stats = _both(rust_store, stale, dirty_from=1, expect_rev=rev, base_hashes=hashes)
+    assert (stats["theirs"], stats["updated"]) == ([], 1) and chats.messages_get("p")[-1] == stale[-1]
+
+
 def test_search_finds_the_same_messages(rust_store, account) -> None:
     _both(rust_store, _ALL)
     chats.conv_save("p2", _doc("elsewhere", title="Other project"), messages=[{"role": "user", "text": "hello needle elsewhere"}])

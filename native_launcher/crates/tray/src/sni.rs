@@ -47,14 +47,14 @@ impl<F: Fn(MenuAction) + Send + 'static> ksni::Tray for DuckyTray<F> {
     fn icon_name(&self) -> String {
         THEME_ICON.into()
     }
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _token: Option<String>) {
         (self.on)(default_action())
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         menu_items()
             .into_iter()
             .map(|(label, action)| {
-                ksni::menu::StandardItem { label: label.into(), activate: Box::new(move |t: &mut Self| (t.on)(action)), ..Default::default() }
+                ksni::menu::StandardItem { label: label.into(), activate: Box::new(move |t: &mut Self, _token| (t.on)(action)), ..Default::default() }
                     .into()
             })
             .collect()

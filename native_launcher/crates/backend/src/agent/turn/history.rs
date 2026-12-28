@@ -47,15 +47,36 @@ fn text_of(value: Option<&Value>) -> String {
     value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
+/// A message the person sent into a turn, as the turn's saved block: `after` is the call whose
+/// result took it in (a coding agent's: `cli::runner::checkpoint`).
+pub fn person_block(text: &str, after: &str) -> Value {
+    serde_json::json!({"type": "user", "text": text, "after": after})
+}
+
+/// Whether the tool result a model reads still ends with the person's `words`. They are added at
+/// its end (`gates::with_steer`), which is what a result too long for the model loses.
+pub fn carries(result: &str, words: &str) -> bool {
+    let end = |text: &str| text.trim_end_matches(['"', '}']).to_string();
+    let quoted = serde_json::to_string(words).unwrap_or_default();
+    let quoted = quoted.strip_prefix('"').and_then(|text| text.strip_suffix('"')).unwrap_or_default();
+    let result = end(result);
+    [end(words), end(quoted)].iter().any(|words| !words.is_empty() && result.ends_with(words.as_str()))
+}
+
 /// One saved turn as assistant → tool results → assistant.
 fn assistant_turn(message: &Map<String, Value>, stub_tools: &[&str], fmt: Fmt) -> Vec<ProviderMessage> {
     let blocks: Vec<&Map<String, Value>> =
         message.get("blocks").and_then(Value::as_array).map(|blocks| blocks.iter().filter_map(Value::as_object).collect()).unwrap_or_default();
     let final_text = message.get("content").filter(|v| truthy(v)).or_else(|| message.get("text")).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
-    let mut turn = Replay { out: Vec::new(), text_parts: Vec::new(), batch: Vec::new(), thinking: String::new(), stub_tools, fmt };
+    let mut turn = Replay { out: Vec::new(), text_parts: Vec::new(), batch: Vec::new(), said: Vec::new(), thinking: String::new(), stub_tools, fmt };
     for &block in &blocks {
         let text = text_of(block.get("text"));
-        match text_of(block.get("type")).as_str() {
+        let kind = text_of(block.get("type"));
+        if kind != "user" {
+            turn.person();
+        }
+        match kind.as_str() {
+            "user" if !text.trim().is_empty() => turn.said.push(text),
             "thinking" if !text.trim().is_empty() => turn.thinking = text,
             "text" if !text.trim().is_empty() => {
                 turn.flush();
@@ -65,6 +86,7 @@ fn assistant_turn(message: &Map<String, Value>, stub_tools: &[&str], fmt: Fmt) -
             _ => {}
         }
     }
+    turn.person();
     turn.flush();
     let Replay { mut out, text_parts, thinking, .. } = turn;
 
@@ -82,12 +104,37 @@ struct Replay<'a> {
     out: Vec<ProviderMessage>,
     text_parts: Vec<String>,
     batch: Vec<&'a Map<String, Value>>,
+    /// The person's messages the last call took in.
+    said: Vec<String>,
     thinking: String,
     stub_tools: &'a [&'a str],
     fmt: Fmt,
 }
 
 impl Replay<'_> {
+    /// What the model reads of a call's result.
+    fn result(&self, name: &str, block: &Map<String, Value>) -> String {
+        if self.stub_tools.contains(&name) { stub(name) } else { format::tool_block(&Value::Object(block.clone()), self.fmt) }
+    }
+
+    /// The person's messages gathered so far: their own user message, unless the result of the
+    /// call that took them in still says them.
+    fn person(&mut self) {
+        if self.said.is_empty() {
+            return;
+        }
+        let words = std::mem::take(&mut self.said).join("\n\n");
+        if self.batch.last().is_some_and(|block| carries(&self.result(&text_of(block.get("name")), block), &words)) {
+            return;
+        }
+        self.flush();
+        if !self.text_parts.is_empty() {
+            let text = std::mem::take(&mut self.text_parts).join("\n");
+            self.out.push(ProviderMessage { thinking: std::mem::take(&mut self.thinking), ..ProviderMessage::new("assistant", text) });
+        }
+        self.out.push(ProviderMessage::new("user", words));
+    }
+
     /// The calls gathered so far as one assistant message and their results.
     fn flush(&mut self) {
         if self.batch.is_empty() {
@@ -118,10 +165,7 @@ impl Replay<'_> {
         let results: Vec<ProviderMessage> = calls
             .iter()
             .zip(&kept)
-            .map(|(call, block)| {
-                let content = if self.stub_tools.contains(&call.name.as_str()) { stub(&call.name) } else { format::tool_block(&Value::Object((*block).clone()), self.fmt) };
-                ProviderMessage::tool(&call.id, content)
-            })
+            .map(|(call, block)| ProviderMessage::tool(&call.id, self.result(&call.name, block)))
             .collect();
         let text = self.text_parts.join("\n");
         self.out.push(ProviderMessage { tool_calls: calls, thinking: std::mem::take(&mut self.thinking), ..ProviderMessage::new("assistant", text) });
@@ -199,6 +243,36 @@ mod tests {
         let sent = to_provider(&history, &[], Fmt::Json);
         assert_eq!(sent.len(), 2);
         assert!(sent.iter().all(|m| m.role == "user" && !m.content.contains("BOOM")));
+    }
+
+    #[test]
+    fn a_message_sent_into_a_turn_is_replayed_once_and_as_the_persons() {
+        let words = "use \"blue\"\nand C:\\art";
+        let turn = |result: &str, fmt: Fmt| {
+            let sent = format::tool_result("ping", &json!({"ok": true, "tool": "ping", "data": result}).to_string(), fmt);
+            json!({"role": "assistant", "content": "Blue it is.", "blocks": [
+                {"type": "tool_call", "id": "t1", "name": "ping", "status": "success", "llm_content": sent},
+                person_block(words, "t1"),
+                {"type": "tool_call", "id": "t2", "name": "ping", "status": "success", "llm_content": "ok"},
+            ]})
+        };
+        let roles = |out: &[ProviderMessage]| out.iter().map(|m| m.role.clone()).collect::<Vec<_>>();
+        for fmt in [Fmt::Json, Fmt::Toon] {
+            // The result says it: nothing is added, and both calls stay one step.
+            let out = to_provider(&[turn(&format!("online\n[note]\n{words}"), fmt)], &[], fmt);
+            assert_eq!(roles(&out), ["assistant", "tool", "tool", "assistant"], "{fmt:?}");
+            // Cut off it, or never in it (a stopped call, another agent's turn): its own message.
+            for result in [format!("{}\n[note]\n{words}", "y".repeat(20_000)), "online".to_string()] {
+                let out = to_provider(&[turn(&result, fmt)], &[], fmt);
+                assert_eq!(roles(&out), ["assistant", "tool", "user", "assistant", "tool", "assistant"], "{fmt:?}");
+                assert_eq!(out[2].content, words);
+            }
+        }
+        // What the agent said before it stays before it.
+        let said = json!({"role": "assistant", "content": "Done.", "blocks": [{"type": "text", "text": "Looking."}, person_block("eta?", ""), person_block("use B", "")]});
+        let out = to_provider(&[said], &[], Fmt::Json);
+        assert_eq!(out.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["Looking.", "eta?\n\nuse B", "Done."]);
+        assert!(!carries("ok", "") && !carries("{\"data\":\"stop it\"}", "stop"));
     }
 
     #[test]

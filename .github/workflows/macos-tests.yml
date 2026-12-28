@@ -105,7 +105,14 @@ jobs:
           - { runner: macos-26, arch: arm64 }
           - { runner: macos-15-intel, arch: x64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90  # a cold Ducky-Backend build on macos-15-intel takes ~30 min
+    # Built as shipped on a cold cache, Ducky-Backend alone took 58 minutes on macos-26 (Dec 2026).
+    timeout-minutes: 150
+    env:
+      # A quick test backend, as in linux-tests.yml: no link-time optimization and opt-level 1.
+      # For the whole job, so rust-cache keys on it.
+      CARGO_PROFILE_BACKEND_LTO: "off"
+      CARGO_PROFILE_BACKEND_CODEGEN_UNITS: "256"
+      CARGO_PROFILE_BACKEND_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -121,8 +128,10 @@ jobs:
           cache: npm
           cache-dependency-path: ducky_app/frontend/ui_web/web/package-lock.json
 
+      # fish on Apple silicon only: Homebrew has no Intel bottles, and its source build (LLVM and
+      # Rust) outran the job's limit before one test ran. The shell tests take the shells they find.
       - name: System packages
-        run: brew install portaudio fish
+        run: brew install portaudio ${{ matrix.arch == 'arm64' && 'fish' || '' }}
 
       - name: Install
         run: |
@@ -155,6 +164,17 @@ jobs:
           --ignore=ducky_app/tests/parity
           --timeout=120 --timeout-method=thread -o faulthandler_timeout=110
           --max-worker-restart=50 --junitxml=junit-${{ matrix.arch }}.xml
+
+      # test_routes.py talks to the Rust UI port through this example, as in linux-tests.yml;
+      # without it 20 tests end as errors (DUCKY_PARITY_REQUIRED).
+      - name: Build ui_port for the parity suite
+        if: ${{ !cancelled() }}
+        env:
+          EXE: ${{ github.workspace }}/native_launcher/target/debug/examples/ui_port
+        run: |
+          cargo build -p server --example ui_port --manifest-path native_launcher/Cargo.toml
+          test -f "$EXE" || { echo "::error::ui_port was not built at $EXE"; exit 1; }
+          echo "DUCKY_UI_PORT_EXE=$EXE" >> "$GITHUB_ENV"
 
       # The parity suite runs Python and Rust side by side in one process: on its own, so no
       # cache another test left in that process (prompts, lanes, link keys) changes Python's side.

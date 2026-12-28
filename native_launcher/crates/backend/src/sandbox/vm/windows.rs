@@ -1137,12 +1137,14 @@ pub async fn ensure_ready() -> Value {
         // It runs already, with whatever a step below may take down.
         note_running(&podman).await;
     }
+    let hiding = (!made).then(|| super::start_menu::watch(&format!("podman-{}", podman.name)));
     let up = if made {
         podman.start().await
     } else {
         let init = podman.run(&init_args(&podman.name, &MachineOptions::this_ducky()), INIT_SECONDS).await;
         up_after_init(init, async { podman.run(&podman.machine("inspect"), 60).await.is_ok() }, podman.start_again()).await
     };
+    drop(hiding);
     if let Err(error) = up {
         return json!({"ok": false, "runtime": "podman", "error": format!("Setting up Ducky's Podman machine failed: {error}")});
     }

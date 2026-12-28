@@ -18,6 +18,7 @@ APP = Path(__file__).resolve().parents[2]
 REPLY = "hello from the fake CLI"
 LISTEN = "wait for what I write next"  # the fake CLI works until the person writes again
 SEND = "look both up"  # the fake CLI sends two quick helpers, and waits for one until the person writes
+ANSWER_FIRST = "\n\n[Ducky: this message interrupts your job."  # steer.rs says it to an agent that takes user messages
 
 PLUGIN = {
     "id": "fake-cli",
@@ -160,7 +161,9 @@ def test_a_message_sent_while_the_agent_works_is_the_persons_own_and_no_tool_res
     assert "the file's own words" in read and asked not in read, read
     assert rust_store.call("wait_for_agent_idle", "mid", 60)[1]["result"] is True
     # Heard once: a message the agent never confirmed would run again as the next turn.
-    assert _replies("mid") == [f"heard: {asked}"]
+    # Ducky's word beside it is for the agent: the chat below keeps only what the person wrote.
+    [heard] = _replies("mid")
+    assert heard.startswith(f"heard: {asked}{ANSWER_FIRST}"), heard
     rows = chats.conv_get("mid", with_messages=True)["messages"]
     assert [m["role"] for m in rows] == ["user", "assistant"], rows
     assert [b["text"] for b in rows[-1]["blocks"] if b.get("type") == "user"] == [asked], rows[-1]
@@ -221,7 +224,8 @@ def test_an_agents_quick_helpers_show_while_they_work_and_one_can_be_stopped(app
     asked = "and where is the ship?"
     assert rust_store.call("send_message", "qh", asked, "agent", "claude-opus-5-5")[1]["result"].get("queued")
     assert rust_store.call("wait_for_agent_idle", "qh", 60)[1]["result"] is True
-    assert states() == [] and _replies("qh") == [f"heard: {asked}"]
+    [heard] = _replies("qh")
+    assert states() == [] and heard.startswith(f"heard: {asked}{ANSWER_FIRST}"), heard
     blocks = chats.conv_get("qh", with_messages=True)["messages"][-1]["blocks"]
     kept = [(b["helper"]["id"], b["helper"]["state"], b["helper"]["answer"]) for b in blocks if b["type"] == "tool_call"]
     assert kept == [("h1", "done", "by the harbour"), ("h2", "stopped", "")] and [b["text"] for b in blocks if b["type"] == "user"] == [asked], blocks

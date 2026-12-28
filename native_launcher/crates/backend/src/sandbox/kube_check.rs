@@ -195,8 +195,21 @@ pub struct NextRelease {
     pub later: Vec<String>,
 }
 
+/// `printed` without the two lines helm writes before the JSON when it pulls an `oci://` chart:
+/// `Pulled: <ref>` and `Digest: sha256:<64 hex digits>`. Only both together, once, at the very
+/// start; anything else stays and is refused as unreadable.
+fn after_oci_notice(printed: &str) -> &str {
+    let past = || {
+        let (pulled, rest) = printed.strip_prefix("Pulled: ")?.split_once('\n')?;
+        let (digest, rest) = rest.strip_prefix("Digest: sha256:")?.split_once('\n')?;
+        let known = !pulled.is_empty() && !pulled.contains(char::is_whitespace) && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        known.then_some(rest)
+    };
+    past().unwrap_or(printed)
+}
+
 pub fn next_release(printed: &str) -> Result<NextRelease, String> {
-    let release: Value = serde_json::from_str(printed).map_err(|error| format!("helm's answer could not be read: {error}"))?;
+    let release: Value = serde_json::from_str(after_oci_notice(printed)).map_err(|error| format!("helm's answer could not be read: {error}"))?;
     let text = |key: &str| release[key].as_str().map(String::from).ok_or_else(|| format!("helm's answer holds no {key}"));
     let (name, space) = (text("name")?, text("namespace")?);
     let manifest = text("manifest")?;
@@ -213,7 +226,7 @@ pub fn next_release(printed: &str) -> Result<NextRelease, String> {
 /// The images in what `helm install|upgrade -o json` printed: the release's manifest and its
 /// hooks, without those that only run for `helm test`.
 pub fn images_of_release(printed: &str) -> Result<BTreeSet<String>, String> {
-    let release: Value = serde_json::from_str(printed).map_err(|error| format!("helm's answer could not be read: {error}"))?;
+    let release: Value = serde_json::from_str(after_oci_notice(printed)).map_err(|error| format!("helm's answer could not be read: {error}"))?;
     let manifest = release["manifest"].as_str().ok_or("helm's answer holds no manifest")?;
     let only_tests = |hook: &Value| hook["events"].as_array().is_some_and(|events| !events.is_empty() && events.iter().all(|event| event.as_str().is_some_and(|event| event.starts_with("test"))));
     let hooks = release["hooks"].as_array().into_iter().flatten().filter(|hook| !only_tests(hook)).filter_map(|hook| hook["manifest"].as_str());
@@ -557,5 +570,46 @@ kind: Deployment\nmetadata:\n  name: api\nspec:\n  selector:\n    matchLabels:\n
         let many = "kind: ConfigMap\nmetadata:\n  name: c\n---\n".repeat(21);
         assert!(checked(&many, &root).unwrap_err().starts_with("too many documents"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Helm 4.3.3's real stdout prefix for an `oci://` pull, captured live from
+    /// `helm install x oci://ghcr.io/stefanprodan/charts/podinfo --dry-run=client -o json`.
+    const OCI_NOTICE: &str = "Pulled: ghcr.io/stefanprodan/charts/podinfo:7.1.0\nDigest: sha256:e8484a4d948b3136f3fdc51dedb2de76cd8dfa6d76b72d24d8bb13fa2722317c\n";
+
+    #[test]
+    fn helms_oci_pull_notice_is_read_past_for_install_and_upgrade() {
+        // install and upgrade both pull the chart first, so both carry the notice before the JSON.
+        let release = r#"{"name": "pi6", "namespace": "default", "manifest": "kind: Deployment\nmetadata:\n  name: pi6\n", "hooks": []}"#;
+        let printed = format!("{OCI_NOTICE}{release}");
+        let next = next_release(&printed).expect("the oci notice is read past");
+        assert_eq!((next.name.as_str(), next.space.as_str()), ("pi6", "default"));
+        assert!(images_of_release(&printed).is_ok(), "the image check reads past it too");
+        // A clean release (no oci pull, no notice) is untouched.
+        assert_eq!(next_release(release).unwrap().name, "pi6");
+    }
+
+    #[test]
+    fn only_the_known_oci_notice_lines_are_skipped() {
+        let release = r#"{"name": "web", "namespace": "default", "manifest": ""}"#;
+        // Any other leading text stays unreadable.
+        assert!(next_release(&format!("Saving 1 charts\n{release}")).is_err());
+        // The notice without its newline is not a whole line to skip: refused.
+        assert!(next_release("Pulled: ghcr.io/x").is_err());
+        // A second release after the first is not one JSON value: refused.
+        assert!(next_release(&format!("{OCI_NOTICE}{release}{release}")).is_err());
+        // One line alone, the wrong order, a digest that is none, or the notice twice: refused.
+        let (pulled, digest) = OCI_NOTICE.split_once('\n').unwrap();
+        for start in [format!("{pulled}\n"), digest.to_string(), format!("{digest}{pulled}\n"), format!("{pulled}\nDigest: sha256:abc\n"), format!("{OCI_NOTICE}{OCI_NOTICE}"), format!("{OCI_NOTICE}hello\n"), format!("hello\n{OCI_NOTICE}")] {
+            assert!(next_release(&format!("{start}{release}")).is_err(), "{start}");
+            assert!(images_of_release(&format!("{start}{release}")).is_err(), "{start}");
+        }
+        // Text after the JSON too, also when it is the notice again.
+        assert!(next_release(&format!("{OCI_NOTICE}{release}\nhello")).is_err());
+        assert!(next_release(&format!("{OCI_NOTICE}{release}{OCI_NOTICE}{release}")).is_err());
+        // A cut-off JSON: refused.
+        assert!(next_release(&format!("{OCI_NOTICE}{}", &release[..release.len() - 5])).is_err());
+        // A chart whose own manifest text imitates the two lines does not throw the parser off.
+        let sneaky = r#"{"name": "web", "namespace": "default", "manifest": "Pulled: x\nDigest: sha256:y\nkind: Service\n"}"#;
+        assert_eq!(next_release(&format!("{OCI_NOTICE}{sneaky}")).unwrap().name, "web");
     }
 }

@@ -12,7 +12,7 @@ def _call(operation: str, *args, **kwargs):
         from backend.agent import a2a_broker
 
         return getattr(a2a_broker, operation)(*args, **kwargs)
-    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+    from backend.uefn_plugins.plugin_host.events import UNREADABLE, UNREADABLE_ANSWER, local_secret_headers
     from frontend.settings import PANEL_LISTENER_PORT
 
     request = urllib.request.Request(
@@ -25,6 +25,8 @@ def _call(operation: str, *args, **kwargs):
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise RuntimeError("Ducky window broker unavailable; message was not queued locally") from exc
+    except UNREADABLE_ANSWER as exc:
+        raise RuntimeError(f"Ducky's window got this, but {UNREADABLE}. It may be done: check before you send it again.") from exc
     if not isinstance(payload, dict) or not payload.get("ok"):
         raise RuntimeError("Ducky window broker request failed; message was not queued locally")
     result = payload.get("result")

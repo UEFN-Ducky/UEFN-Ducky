@@ -5,6 +5,7 @@ import {
   coalesceActivityRows,
   groupChatRowsIntoTurns,
   reconcileTurns,
+  unansweredSteerIndex,
   userTurnRowIndices,
   type ChatRow,
 } from "./chatMessageGroups";
@@ -249,6 +250,113 @@ describe("coalesceActivityRows", () => {
     const next = coalesceActivityRows([...grown, thought("b"), tool("3")]);
     expect(shape(next)).toEqual([["a", "1", "2"], ["b", "3"]]);
     expect(next[0]).toBe(grown[0]);
+  });
+});
+
+describe("the answer to a message sent into the turn", () => {
+  const call = (id: string): ChatMessage[] => [
+    { id, role: "tool", text: "", tool: { name: "Read", arguments: {}, status: "success" } },
+    { id: `${id}-r`, role: "success", text: "ok", tool: { name: "Read", arguments: {}, status: "success" } },
+  ];
+  const think = (id: string): ChatMessage => ({ id, role: "assistant", text: "", thinking: `The user asks. ${id}` });
+  const say = (id: string, text: string): ChatMessage => ({ id, role: "assistant", text });
+  const start: ChatMessage[] = [{ id: "u", role: "user", text: "build it" }, think("t0"), ...call("a")];
+  const eta: ChatMessage = { id: "s", role: "user", text: "eta?", steered: true };
+  const answer = "About 10 minutes: 6 of 10 files are read.";
+  /** Bubbles as their text; a group as its items, a quiet thought in brackets. */
+  const shape = (rows: ChatRow[]) =>
+    rows.map((r) =>
+      r.kind === "activity" ? r.items.map((i) => (i.kind === "thinking" && i.quiet ? `(${i.id})` : i.id)) : r.kind === "bubble" ? r.text : r.id,
+    );
+
+  it("message, thought, answer, tools: the answer is a plain reply and the thought stays quiet, live and saved", () => {
+    const turn = [...start, eta, think("t1"), say("w", answer), ...call("b"), ...call("c"), think("t2"), ...call("d")];
+    const expected = ["build it", ["t0", "a"], "eta?", answer, ["(t1)", "b", "c"], ["t2", "d"]];
+    const saved = buildCommittedChatRows(turn, [], false);
+    expect(shape(saved)).toEqual(expected);
+    expect(shape(buildCommittedChatRows([], turn, true))).toEqual(expected);
+    expect(saved[3]).toMatchObject({ kind: "bubble", role: "assistant", text: answer });
+  });
+
+  it("an answer saved with its thought in one row keeps that thought quiet too", () => {
+    const rows = buildCommittedChatRows([...start, eta, { ...say("w", answer), thinking: "Hm." }, ...call("b")], [], false);
+    expect(shape(rows).slice(2)).toEqual(["eta?", answer, ["(w-thought)", "b"]]);
+  });
+
+  it("every thought is quiet until the answer comes, also with tools in between", () => {
+    const rows = buildCommittedChatRows([], [...start, eta, think("t1"), ...call("b"), think("t2"), ...call("c")], true);
+    expect(shape(rows).slice(2)).toEqual(["eta?", ["(t1)", "b"], ["(t2)", "c"]]);
+    expect(unansweredSteerIndex(rows)).toBe(2);
+  });
+
+  it("an answer that comes in pieces is a reply from its first piece, and rows above keep their identity", () => {
+    const base = buildCommittedChatRows([], [...start, eta, think("t1"), ...call("b")], true);
+    const thinking = coalesceActivityRows(appendStreamRow(base, "", true, "The user wants"));
+    expect(thinking.at(-1)).toMatchObject({ kind: "activity", items: [{ kind: "thinking", quiet: true, isStreaming: true }] });
+    for (const piece of ["About", "About 10 minutes", answer]) {
+      const rows = coalesceActivityRows(appendStreamRow(base, piece, true, "The user wants"));
+      expect(rows.at(-1)).toMatchObject({ kind: "bubble", role: "assistant", text: piece, isStreaming: true });
+      expect(rows.slice(0, -1).every((row, i) => row === base[i])).toBe(true);
+      expect(unansweredSteerIndex(rows)).toBe(-1);
+    }
+  });
+
+  it("a normal message and one from Ducky or another agent change nothing", () => {
+    for (const other of [
+      { id: "s", role: "user", text: "eta?" },
+      { id: "s", role: "user", text: "[Team plan] Writer B completed step b1.", steered: true },
+    ] as ChatMessage[]) {
+      const rows = buildCommittedChatRows([...start, other, think("t1"), ...call("b")], [], false);
+      expect(shape(rows).at(-1)).toEqual(["t1", "b"]);
+      expect(unansweredSteerIndex(rows)).toBe(-1);
+    }
+  });
+
+  /** The texts marked as the answer. */
+  const answers = (rows: ChatRow[]) => rows.flatMap((r) => (r.kind === "bubble" && r.answer ? [r.text] : []));
+
+  it("marks the first reply as the answer, live and saved alike; the notes after it stay notes", () => {
+    const note = "The cache is written twice.";
+    const turn = [...start, say("n0", "Reading on."), ...call("b"), eta, think("t1"), say("w", answer), ...call("c"), say("n1", note), ...call("d"), say("end", "Done.")];
+    const saved = buildCommittedChatRows(turn, [], false);
+    expect(answers(saved)).toEqual([answer]);
+    expect(answers(buildCommittedChatRows([], turn, true))).toEqual([answer]);
+    expect(shape(saved)).toContain(note);
+  });
+
+  it("an answer in pieces is marked from its first piece; what it says on going on never is", () => {
+    const asked = buildCommittedChatRows([], [...start, eta, think("t1"), ...call("b")], true);
+    for (const piece of ["About", "About 10", "About 10 minutes."]) {
+      expect(answers(coalesceActivityRows(appendStreamRow(asked, piece, true)))).toEqual([piece]);
+    }
+    // Claude Code: the answer, Ducky's hidden "go on", then a note before the next call, with or without a thought.
+    for (const between of [[], [think("t2")]]) {
+      const base = buildCommittedChatRows([], [...start, eta, say("w", answer), ...between], true);
+      for (const piece of ["Now", "Now file 7."]) {
+        const rows = coalesceActivityRows(appendStreamRow(base, piece, true));
+        expect(answers(rows)).toEqual([answer]);
+        expect(rows.slice(0, -1).every((row, i) => row === base[i])).toBe(true);
+      }
+      const turn = [...start, eta, say("w", answer), ...between, say("n", "Now file 7."), ...call("c")];
+      expect(answers(buildCommittedChatRows(turn, [], false))).toEqual([answer]);
+    }
+    const working = buildCommittedChatRows([], [...start, eta, say("w", answer), ...call("b")], true);
+    expect(answers(coalesceActivityRows(appendStreamRow(working, "Now file 7.", true)))).toEqual([answer]);
+  });
+
+  it("two messages before one answer mark that one answer", () => {
+    const blue: ChatMessage = { id: "s2", role: "user", text: "and use blue", steered: true };
+    const rows = buildCommittedChatRows([...start, eta, think("t1"), ...call("b"), blue, say("w", answer), ...call("c"), say("n", "Now file 7.")], [], false);
+    expect(answers(rows)).toEqual([answer]);
+  });
+
+  it("marks nothing in a normal turn, nor after a message from Ducky or another agent", () => {
+    const told: ChatMessage = { id: "s", role: "user", text: "[Team plan] Writer B completed step b1.", steered: true };
+    expect(answers(buildCommittedChatRows([...start, say("w", answer)], [], false))).toEqual([]);
+    expect(answers(buildCommittedChatRows([...start, told, say("w", answer)], [], false))).toEqual([]);
+    // It ends an answer, and it does not take the person's question away.
+    expect(answers(buildCommittedChatRows([...start, eta, say("w", answer), told, say("n", "Noted.")], [], false))).toEqual([answer]);
+    expect(answers(buildCommittedChatRows([...start, eta, told, say("w", answer)], [], false))).toEqual([answer]);
   });
 });
 

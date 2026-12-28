@@ -971,7 +971,46 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert 'echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"' in switch and "DUCKY_VM_CPUS" not in switch
     # The product downloads its own pinned Lima at set-up: the job installs none.
     assert "brew install lima" not in (ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8")
+    # No fish on Intel: Homebrew would build LLVM and Rust from source for it, past the job's limit.
+    suite = mac_doc["jobs"]["macos-tests"]
+    # The suite's backend is the same quick build as on Linux: as shipped it took 58 of the job's minutes.
+    quick = yaml.safe_load((ROOT / ".github/workflows/linux-tests.yml").read_text(encoding="utf-8"))["jobs"]["linux-tests"]["env"]
+    assert quick["CARGO_PROFILE_BACKEND_LTO"] == "off" and quick.items() <= suite["env"].items()
+    assert suite["timeout-minutes"] >= 150
+    # The parity suite's route tests need the ui_port example on every system that runs it.
+    order = [s.get("name") for s in suite["steps"]]
+    assert order.index("Build ui_port for the parity suite") < order.index("pytest parity")
+    ui_port = suite["steps"][order.index("Build ui_port for the parity suite")]["run"]
+    assert "-p server --example ui_port" in ui_port and "DUCKY_UI_PORT_EXE=$EXE" in ui_port
+    packages = next(s for s in suite["steps"] if s.get("name") == "System packages")
+    assert packages["run"] == "brew install portaudio ${{ matrix.arch == 'arm64' && 'fish' || '' }}"
     assert 'lima_in(&tools, || runtimes::setup_pinned("lima"))' in product
+
+
+def test_the_big_project_memory_test_runs_as_a_report_on_windows_and_linux():
+    """Twelve agents in a big project once held gigabytes and no test noticed. Until it was green
+    twice on GitHub it reports: red, it stops neither a release nor the tests after it."""
+    import yaml
+
+    wf = ROOT / ".github" / "workflows"
+    windows = yaml.safe_load((wf / "windows-tests.yml").read_text(encoding="utf-8"))["jobs"]["perf-budgets"]
+    steps = {s.get("name"): s for s in windows["steps"]}
+    perf = steps["pytest tests/perf -m slow"]
+    assert "pytest tests/perf -m slow" in perf["run"]  # the whole folder: a new test joins by itself
+    assert windows["continue-on-error"] is True and perf["continue-on-error"] is True
+    assert perf["timeout-minutes"] == 35 and windows["timeout-minutes"] >= 80  # and the build before it
+    pattern = re.search(r're\.search\(r"([^"]+)"', steps["Summary"]["run"]).group(1)
+    for line in ("big project: host 540 MB at its peak", ".big project, 1.2.554: host 1640 MB", "  holds   12.5 MB  chats._cache (dict, 300)"):
+        assert re.search(pattern, line), line
+    suite = yaml.safe_load((wf / "linux-tests.yml").read_text(encoding="utf-8"))["jobs"]["linux-tests"]
+    names = [s.get("name") for s in suite["steps"]]
+    report = suite["steps"][names.index("Big project memory (report)")]
+    assert names.index("Build Ducky-Backend for the Python tests") < names.index("Big project memory (report)") < names.index("pytest")
+    assert report["continue-on-error"] is True and report["timeout-minutes"] == 20
+    assert report["if"] == "matrix.part == 'app' && matrix.runner == 'ubuntu-24.04'"
+    assert "pytest tests/perf/test_big_project.py -m slow -q -s -rA" in report["run"] and "GITHUB_STEP_SUMMARY" in report["run"]
+    test = (ROOT / "tests" / "perf" / "test_big_project.py").read_text(encoding="utf-8")
+    assert 'print(f"big project: ' in test and 'print(f"  holds ' in test  # what both summaries look for
 
 
 def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchanged():
@@ -1314,10 +1353,32 @@ def test_linux_images_rows_get_a_secret_service_proven_before_their_tests():
              run.index("secret-tool store"), run.index("secret-tool lookup"), run.index("secret-tool clear")]
     assert order == sorted(order)
     assert 'echo "reason=$1" >> "$GITHUB_OUTPUT"' in run
+    # A keyring lost in the middle of a row is named with its test and started again, before the next.
+    tests = steps["Tests"]["run"]
+    order = [tests.index('[ "$SECRET_SERVICE" = true ] && ! keyring_owned'), tests.index("the keyring was lost during $last"),
+             tests.index("gnome-keyring-daemon --unlock"), tests.index("last=$t"), tests.index("timeout -k 15")]
+    assert order == sorted(order)
     # A missing service is the row's set-up failing with its reason, not a test's.
     result = steps["Result"]
     assert result["env"]["KEYRING"] == "${{ steps.keyring.outcome }}"
     assert '"Secret Service set-up failed: "' in result["run"]
+    # The backend's own ignored tests of the key store lock a keyring and kill its daemon: they run
+    # in the images rows on a bus and a keyring of their own, over before the row's keyring starts.
+    # One that fails, or fewer than there are, fails the row, not its other tests.
+    keys = steps["Key ring tests"]
+    assert keys["id"] == "keys" and "startsWith(matrix.case, 'vm-images-')" in keys["if"] and keys["continue-on-error"] is True
+    assert names.index("VM set-up") < names.index("Key ring tests") < names.index("Secret Service")
+    line = next(l for l in keys["run"].splitlines() if "cargo test" in l)
+    assert line.startswith("DUCKY_KEYRING_TEST_BUS=1 dbus-run-session -- sh -c 'printf test | gnome-keyring-daemon --unlock --components=secrets && ")
+    assert "-p backend --lib -- --ignored --test-threads=1 --nocapture keyring'" in line and "| tee" not in line
+    before = keys["run"].split(line)[0]
+    assert "XDG_DATA_HOME=$(mktemp -d); XDG_RUNTIME_DIR=$(mktemp -d)" in before and "unset DISPLAY" in before and "command -v busctl" in before
+    store = ROOT / "native_launcher/crates/backend/src/store"
+    there = sum((store / name).read_text(encoding="utf-8").count('#[ignore = "needs a session bus of its own') for name in ("os_keyring.rs", "seal.rs"))
+    assert 3 <= int(re.search(r'"\$\{passed:-0\}" -ge (\d+) \]', keys["run"]).group(1)) <= there
+    assert "DUCKY_KEYRING_TEST_BUS" in (store / "os_keyring.rs").read_text(encoding="utf-8")
+    assert result["env"]["KEYS"] == "${{ steps.keys.outcome }}"
+    assert 'if e.get("KEYS") == "failure" and status in ("passed", "failed"):' in result["run"]
     cleanup = steps["Cleanup"]["run"]
     assert "pkill -f gnome-keyring-daemon" in cleanup and 'kill "$DUCKY_CI_DBUS_PID"' in cleanup
     assert 'procs gnome-keyring-daemon && left="$left keyring"' in cleanup

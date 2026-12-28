@@ -507,6 +507,8 @@ pub fn hold(os: Os, sandbox: &Path) -> Result<Held, String> {
     if os != Os::Windows {
         linux::make_own(sandbox)?;
     }
+    // All of this start's letters first, or none: then the ones below are there already.
+    let _all = if os == Os::Windows { Some(drives::for_run(sandbox)?) } else { None };
     hold_with(os, sandbox, |path, shared| {
         if !shared {
             drives::lease(path)
@@ -1176,6 +1178,8 @@ mod tests {
         assert!(body.find("drives::made(&super::paths::tools_root(), \"tools\")?").unwrap() < body.find("hold_with(os, sandbox").unwrap());
         // macOS and Linux: the sandbox's own folders too, before the rules name them to bwrap.
         assert!(body.find("linux::make_own(sandbox)?").unwrap() < body.find("hold_with(os, sandbox").unwrap());
+        // Every letter of the start is taken in one go before they are taken one by one.
+        assert!(body.find("drives::for_run(sandbox)?").unwrap() < body.find("hold_with(os, sandbox").unwrap());
         let base = std::env::temp_dir().join(format!("ducky-tools-folder-{}", std::process::id()));
         let tools = base.join("fresh").join("tools").join("sandbox");
         drives::made(&tools, "tools").unwrap();

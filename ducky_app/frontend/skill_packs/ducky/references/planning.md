@@ -270,7 +270,7 @@ many agents you can start.
 
 | Tool | Use it for |
 |---|---|
-| `ducky_swarm_create(from_plan=true)` | Seat the whole plan in one call: one seat per section. The profile comes from the section's `**Ducky:**` line, the model from its `Model:` line. The preview lists **Files** overlaps between sections; fix them, then `confirm=true`. Never hand-chain group and spawn tools. |
+| `ducky_swarm_create(from_plan=true)` | Seat the whole plan in one call: one seat per section. The profile comes from the section's `**Ducky:**` line, the model from its `Model:` line, its thinking level from `Thinking:` (none = off). The preview lists **Files** overlaps between sections; fix them, then `confirm=true`. Never hand-chain group and spawn tools. |
 | `ducky_group_invite(group_id, ducky, name, model)` then `ducky_plan_update_node(section, assignee=<member chat id>)` | One more seat later. Add the section and its steps first, WITHOUT an assignee; assigning it is what starts the member. |
 | `ducky_group_members(group_id)` | Who is seated, and their chat ids. |
 | `ducky_recycle_member(conv_id)` | A member whose context is bloated: same chat, fresh session. |

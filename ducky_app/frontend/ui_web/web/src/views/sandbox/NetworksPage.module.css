@@ -66,7 +66,10 @@
 
 li[aria-selected="true"] > .service {
   background: var(--tab-active);
-  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+li[aria-selected="true"] > .service > :first-child {
+  font-weight: 600;
 }
 
 .badge,

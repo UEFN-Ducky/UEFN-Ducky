@@ -30,6 +30,8 @@ pub mod boot;
 pub mod minidump;
 #[path = "reports_perf.rs"]
 pub mod perf;
+#[path = "reports_heap.rs"]
+pub mod heap;
 #[path = "reports_tools.rs"]
 pub mod tools;
 

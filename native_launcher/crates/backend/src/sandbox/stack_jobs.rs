@@ -1124,7 +1124,9 @@ mod tests {
         let run = std::thread::spawn(move || {
             carry_out(&World { ops: &theirs, engine: worker.as_ref(), ready: &|_, _| Ok(()) }, &stack(), "api", "abc", made(&["x"], CapsLevel::Total), None, &|| false)
         });
+        let began = std::time::Instant::now();
         while locked(&engine.there).is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(30), "no container was made in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         let job = ops.list("chat-a").pop().unwrap();

@@ -348,7 +348,13 @@ def test_a_report_of_this_pc_has_the_same_parts_and_reads_the_same_files(health,
     assert any("could not join Ducky's tool server" in found["what"] for found in ours["findings"])
 
     # Rust only: the sandbox VM's idle sources (Python has no sandbox VM), just before findings.
-    assert set(ours.pop("sandbox_idle")) == {"sandbox_vm", "sampler_ticks", "engine_calls", "watchdog"}
+    assert set(ours.pop("sandbox_idle")) == {"sandbox_vm", "sampler_ticks", "engine_calls", "watchdog", "vm_memory"}
+    # Rust only: who uses the memory, chat by chat. No chat of this backend runs: any it lists
+    # belong to a Ducky whose terminal these tests run in, so none has a name here.
+    memory = ours.pop("memory")
+    assert memory["total_mb"] == sum(row["mb"] for row in memory["rows"]) > 0
+    assert "Ducky itself" in memory["text"]
+    assert {row["title"] for row in memory["rows"] if row["kind"] == "chat"} <= {"A chat that is gone"}
     # Rust only: the ended programs Windows still holds; elsewhere none are counted.
     ended = ours["pc"].pop("ended_held")
     assert ended >= 0 if sys.platform == "win32" else ended == 0

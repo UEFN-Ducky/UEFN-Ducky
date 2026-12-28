@@ -288,7 +288,9 @@ mod tests {
             seen.store(true, std::sync::atomic::Ordering::SeqCst);
             out
         });
+        let began = std::time::Instant::now();
         while !sync.is_asked() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "nobody asked in 30 s");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

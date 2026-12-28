@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import sys
 import zlib
 
 import pytest
@@ -473,6 +474,61 @@ def test_who_is_signed_in_is_read_once_and_follows_a_sign_in_at_once(monkeypatch
     account_rows.current()
     assert reads[0] == before + 1
     data_crypto.reset_for_tests()
+
+
+@pytest.fixture
+def opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """An empty cache of opened values, and every sealed value opened from here on."""
+    account_rows.forget()
+    calls: list[str] = []
+    real = account_rows.open_text
+    monkeypatch.setattr(account_rows, "open_text", lambda stored, account: calls.append(stored) or real(stored, account))
+    yield calls
+    account_rows.forget()
+
+
+def _held() -> int:
+    return sum(sys.getsizeof(text) for text in account_rows._opened.values())
+
+
+def test_a_value_nobody_read_goes_and_opens_equal_again(who: _Who, opens: list[str]) -> None:
+    alice = who.be(ALICE)
+    used, unused = (account_rows.seal(text, alice) for text in ("a used title", "an unused title"))
+    assert account_rows.open_cached(used, alice) == "a used title"
+    assert account_rows.open_cached(unused, alice) == "an unused title"
+    account_rows.forget_unused()  # both were just opened
+    assert len(account_rows._opened) == 2
+    for _ in range(2):
+        assert account_rows.open_cached(used, alice) == "a used title"
+        account_rows.forget_unused()
+        assert list(account_rows._opened.values()) == ["a used title"]
+        assert account_rows._opened_bytes == _held()
+    assert opens == [used, unused]
+    account_rows.forget_unused()
+    assert not account_rows._opened and account_rows._opened_bytes == 0
+    assert account_rows.open_cached(unused, alice) == "an unused title" and opens == [used, unused, unused]
+
+
+def test_opened_values_count_the_bytes_python_holds(who: _Who, opens: list[str], monkeypatch) -> None:
+    alice = who.be(ALICE)
+    wide = ["Ж" * 1000 + str(n) for n in range(5)]  # about 2 KB each, 1,001 characters
+    monkeypatch.setattr(account_rows, "_OPENED_MAX_BYTES", 5000)
+    for text in wide:
+        assert account_rows.open_cached(account_rows.seal(text, alice), alice) == text
+    assert list(account_rows._opened.values()) == wide[-2:]
+    assert account_rows._opened_bytes == _held() <= 5000
+    assert account_rows._opened_used == set(account_rows._opened)
+
+
+def test_the_cache_holds_no_sealed_value_and_no_other_accounts_text(who: _Who, opens: list[str]) -> None:
+    alice = who.be(ALICE)
+    sealed = account_rows.seal("harbour " * 500, alice)
+    account_rows.open_cached(sealed, alice)
+    ((account, name),) = account_rows._opened
+    assert account == alice and len(name) == 32
+    bob = who.be(BOB)
+    with pytest.raises(OSError):
+        account_rows.open_cached(sealed, bob)
 
 
 def test_the_file_keys_are_looked_for_once_per_account(monkeypatch: pytest.MonkeyPatch) -> None:

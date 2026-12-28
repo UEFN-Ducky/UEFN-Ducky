@@ -150,4 +150,21 @@ describe("chat list perf: 2,000 messages", () => {
     // Its budgets are counts, not times: building 2,000 messages and streaming TOKENS rerenders
     // can pass vitest's 5 s default on a loaded PC (a release run), which says nothing about them.
   }, 60_000);
+
+  it("an answer streaming after a message sent into the turn re-renders one row per token", () => {
+    const messages = syntheticMessages(MESSAGES / 8);
+    const committed = buildChatRows({
+      committed: [...messages, { id: "steer", role: "user", text: "eta?", steered: true }],
+      turnMessages: [], streamBuffer: "", inFlight: false,
+    });
+    const at = (text: string) => coalesceActivityRows(appendStreamRow(committed, text, true));
+    const view = render(<VirtualChatMessageList {...props(at("About"))} />);
+    expect(view.container.querySelectorAll(".is-answer")).toHaveLength(1);
+    for (let i = 0; i < 20; i++) {
+      probes.renders = 0;
+      const rows = at(`About ${"ten ".repeat(i + 1)}`);
+      act(() => view.rerender(<VirtualChatMessageList {...props(rows)} />));
+      expect(probes.renders).toBe(1);
+    }
+  }, 60_000);
 });

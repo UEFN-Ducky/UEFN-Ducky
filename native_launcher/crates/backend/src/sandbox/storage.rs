@@ -526,7 +526,7 @@ pub const TOKEN_LABEL: &str = "ducky.token";
 /// start the engine.
 pub type Podman = Box<dyn Fn(&[&str]) -> Result<Vec<u8>, String> + Send + Sync>;
 
-/// [`Disk`] over Ducky's Podman. Reads are `image ls`, `image inspect`, `image history`,
+/// [`Disk`] over Ducky's Podman. Reads are `image ls`, `image inspect`, `manifest inspect`, `image history`,
 /// `ps`, `container inspect`, `volume ls` and `system df`; the only changes it can make are
 /// `image rm` of one image's exact tags (or its id when it has none) and `rm` of one ended run.
 /// Never a prune, never `--force`.
@@ -580,6 +580,12 @@ fn repo_tags(doc: &Value) -> Vec<&str> {
     doc["RepoTags"].as_array().map(|tags| tags.iter().filter_map(Value::as_str).filter(|t| !t.is_empty()).collect()).unwrap_or_default()
 }
 
+/// Every manifest digest the image goes by, without `sha256:`.
+fn image_digests(doc: &Value) -> Vec<&str> {
+    let pulled = doc["RepoDigests"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|name| name.rsplit_once('@')).map(|(_, digest)| digest);
+    doc["Digest"].as_str().into_iter().chain(pulled).map(|digest| digest.trim_start_matches("sha256:")).collect()
+}
+
 /// A `-rollback` tag (`vm::build::rollback_name`) holds the image a rebuild replaced: it
 /// stays until the next rebuild moves that tag on.
 fn rollback_holds(tags: &[&str]) -> Vec<String> {
@@ -610,6 +616,15 @@ impl PodmanDisk {
     fn list(&self, args: &[&str]) -> VmResult<Vec<Value>> {
         let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         rows(&(self.podman)(args).map_err(bad)?, &what)
+    }
+
+    /// The digests of the images in the list `id` (one image for several platforms). Anything
+    /// that is no list is an error, so nothing is offered on a guess.
+    fn list_parts(&self, id: &str) -> VmResult<Vec<String>> {
+        let unread = || bad(format!("podman image inspect did not answer for image {id}"));
+        let said = (self.podman)(&["manifest", "inspect", id]).map_err(bad)?;
+        let doc: Value = serde_json::from_slice(&said).map_err(|_| unread())?;
+        doc["manifests"].as_array().ok_or_else(unread)?.iter().map(|part| text(part, "digest", "manifest inspect")).collect()
     }
 
     fn history(&self, id: &str) -> VmResult<Vec<Value>> {
@@ -678,8 +693,23 @@ impl Disk for PodmanDisk {
             for doc in self.list(&args)? {
                 inspected.insert(text(&doc, "Id", "image inspect")?, doc);
             }
+            // One image for several platforms is a list: `image inspect` answers this PC's image
+            // in it, never the list. Its images have no name of their own, so the list holds them.
+            let mut parts: BTreeMap<String, String> = BTreeMap::new();
+            for id in ids.iter().filter(|id| !inspected.contains_key(*id)) {
+                let name: String = if shown[id].is_empty() { id.chars().take(12).collect() } else { engine_name(&shown[id]).to_string() };
+                for digest in self.list_parts(id)? {
+                    parts.insert(digest, name.clone());
+                }
+                // ponytail: never offered by a cleanup; the person deletes it by its name.
+                out.push(Item { id: id.clone(), name, piece: Piece::Image, token: None, layers: Vec::new(), bytes: None, users: vec!["its platforms".into()], done: true });
+            }
+            let mut unseen: Vec<&String> = parts.keys().collect();
             for id in &ids {
-                let doc = inspected.get(id).ok_or_else(|| bad(format!("podman image inspect did not answer for image {id}")))?;
+                let Some(doc) = inspected.get(id) else { continue };
+                let digests = image_digests(doc);
+                unseen.retain(|part| !digests.contains(&part.as_str()));
+                let list = digests.iter().find_map(|digest| parts.get(*digest));
                 let digests = doc["RootFS"]["Layers"]
                     .as_array()
                     .and_then(|layers| layers.iter().map(|l| l.as_str().map(String::from)).collect::<Option<Vec<String>>>())
@@ -693,11 +723,12 @@ impl Disk for PodmanDisk {
                 let reserved = token.as_ref().and_then(|t| tags.iter().copied().find(|tag| engine_name(tag).ends_with(&format!("-{t}"))));
                 let reference = reserved.or(tags.first().copied()).unwrap_or(shown[id].as_str());
                 // A pulled image without a tag still has the digest it was pulled by.
-                if tags.is_empty() && doc["RepoDigests"].as_array().is_none_or(Vec::is_empty) {
+                if tags.is_empty() && list.is_none() && doc["RepoDigests"].as_array().is_none_or(Vec::is_empty) {
                     unnamed.push(id.clone());
                 }
                 let mut held = users.remove(id).unwrap_or_default();
                 held.extend(rollback_holds(&tags));
+                held.extend(list.map(|name| format!("{name} (several platforms)")));
                 out.push(Item {
                     id: id.clone(),
                     name: if reference.is_empty() { id.chars().take(12).collect() } else { engine_name(reference).to_string() },
@@ -708,6 +739,12 @@ impl Disk for PodmanDisk {
                     users: held,
                     done: true,
                 });
+            }
+            // A list's image that no row here is known as: it may be any of the nameless ones.
+            if !unseen.is_empty() {
+                for item in out.iter_mut().filter(|item| unnamed.contains(&item.id)) {
+                    item.users.push("an image for several platforms".into());
+                }
             }
         }
         let own: BTreeMap<String, Option<u64>> = {
@@ -1449,6 +1486,41 @@ mod cleanup_tests {
         let p = preview_cleanup(&disk, &index, &BTreeMap::new()).unwrap();
         assert_eq!(p.remove.len(), 1);
         assert!(p.retained.iter().any(|(_, why)| why == "build still running"));
+    }
+
+    /// `image inspect` answers a list with this PC's image in it, so the listing ended with "did
+    /// not answer" from the first image for two platforms on.
+    #[test]
+    fn an_image_for_several_platforms_is_listed_and_its_parts_stay() {
+        let (list, x64, arm, left) = ("1".repeat(64), "2".repeat(64), "3".repeat(64), "4".repeat(64));
+        let disk_with = |arm_digest: &'static str| {
+            let (list, x64, arm, left) = (list.clone(), x64.clone(), arm.clone(), left.clone());
+            let podman: Podman = Box::new(move |args: &[&str]| {
+                let line = args.join(" ");
+                let doc = |id: &str, digest: &str| format!(r#"{{"Id":"{id}","Digest":"sha256:{digest}","RepoTags":[],"RepoDigests":[],"RootFS":{{"Layers":["sha256:l-{digest}"]}}}}"#);
+                let (a, b, c) = (doc(&x64, "da"), doc(&arm, arm_digest), doc(&left, "dc"));
+                Ok(match line.as_str() {
+                    "image ls --format json" => format!(r#"[{{"Id":"{list}","Names":["localhost/shop:1"]}},{{"Id":"{x64}"}},{{"Id":"{arm}"}},{{"Id":"{left}"}}]"#),
+                    "ps -a --external --format json" | "volume ls --format json" | "system df --format json" => "[]".into(),
+                    l if l == format!("image inspect {list} {x64} {arm} {left}") => format!("[{a},{a},{b},{c}]"),
+                    l if l == format!("manifest inspect {list}") => r#"{"manifests":[{"digest":"sha256:da"},{"digest":"sha256:db"}]}"#.into(),
+                    l if l.starts_with("image history ") => r#"[{"size":7}]"#.into(),
+                    other => return Err(format!("unexpected podman call: {other}")),
+                }
+                .into_bytes())
+            });
+            PodmanDisk { podman, engine_id: "vm-1".into(), state: Box::new(|| EngineState::Ready), ducky_machine: true, machine_disk: Box::new(|| (None, None)), confirm: None, histories: Default::default() }
+        };
+        let (path, _) = setup("podman-platforms");
+        let index = Index::load(&path).unwrap();
+        let p = preview_cleanup(&disk_with("db"), &index, &BTreeMap::new()).unwrap();
+        assert_eq!(p.remove.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), [left.as_str()], "only what no list holds");
+        let kept = |name: &str| p.retained.iter().find(|(n, _)| n == name).map(|(_, why)| why.clone()).unwrap_or_default();
+        assert_eq!(kept("shop:1"), "in use by its platforms");
+        assert_eq!((kept(&x64[..12]), kept(&arm[..12])), ("in use by shop:1 (several platforms)".into(), "in use by shop:1 (several platforms)".into()));
+        // A part no row is known as: any nameless image may be it, so none is offered.
+        let p = preview_cleanup(&disk_with("other"), &index, &BTreeMap::new()).unwrap();
+        assert!(p.remove.is_empty(), "{:?}", p.remove);
     }
 
     #[test]

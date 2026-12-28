@@ -62,12 +62,35 @@ function fullEditLoader(convId: string, rowId: unknown, callId: unknown, path: s
   };
 }
 
-/** "Show full result (40 KB)" under a result `load_messages` cut; the click reads it whole. */
-function FullResultButton({ convId, rowId, bytes, onLoaded }: {
+type WholeCall = { result?: string; arguments?: Record<string, unknown> };
+/** Newest rows searched for a running turn's call, which has no saved row id on screen yet. */
+const LIVE_CALL_ROWS = 300;
+
+/** A call whose texts are cut on screen, read whole from the saved chat. */
+async function loadWholeCall(convId: string, rowId: unknown, tool: ToolCallData | undefined): Promise<WholeCall> {
+  const api = getApi();
+  if (typeof rowId === "number" && !tool?.argumentsCut) {
+    const res = await api?.load_tool_result?.(convId, rowId);
+    if (res?.ok && typeof res.result === "string") return { result: res.result };
+    throw new Error(res?.error || "Could not load the full result");
+  }
+  let id = rowId;
+  if (typeof id !== "number") {
+    const rows = tool?.id ? await api?.load_messages(convId, null, LIVE_CALL_ROWS) : [];
+    id = (rows ?? []).filter((m) => m.role !== "tool" && m.tool && m.tool.id === tool?.id).pop()?.id;
+    if (typeof id !== "number") throw new Error("Not saved yet. Try again in a moment.");
+  }
+  const [row] = (await api?.load_messages(convId, (id as number) + 1, 1, true)) ?? [];
+  if (row?.id !== id || !row.tool) throw new Error("Could not load the full result");
+  return { result: row.tool.result, arguments: row.tool.arguments };
+}
+
+/** "Show full result (40 KB)" under a call the page or `load_messages` cut; the click reads it whole. */
+function FullResultButton({ convId, rowId, tool, onLoaded }: {
   convId: string;
-  rowId: number;
-  bytes?: number;
-  onLoaded: (text: string) => void;
+  rowId: unknown;
+  tool: ToolCallData | undefined;
+  onLoaded: (whole: WholeCall) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -75,20 +98,19 @@ function FullResultButton({ convId, rowId, bytes, onLoaded }: {
     setBusy(true);
     setError("");
     try {
-      const res = await getApi()?.load_tool_result?.(convId, rowId);
-      if (res?.ok && typeof res.result === "string") onLoaded(res.result);
-      else setError(res?.error || "Could not load the full result");
+      onLoaded(await loadWholeCall(convId, rowId, tool));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
   };
-  const size = bytes ? ` (${Math.max(1, Math.round(bytes / 1024))} KB)` : "";
+  const size = tool?.resultBytes ? ` (${Math.max(1, Math.round(tool.resultBytes / 1024))} KB)` : "";
+  const what = tool?.resultTruncated ? "result" : "call";
   return (
     <div className="tool-execution-card-hint">
       <button type="button" className="ds-btn" disabled={busy} onClick={() => void load()}>
-        {busy ? "Loading…" : `Show full result${size}`}
+        {busy ? "Loading…" : `Show full ${what}${size}`}
       </button>
       {error ? <span role="alert"> {error}</span> : null}
     </div>
@@ -180,10 +202,11 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
   const target = useToolActivityTarget(convId);
   const toolId = toolActivityId(intent.tool);
   const meta = toolMeta(intent, result);
-  // The whole result, once the person asked for the rest of a cut one.
-  const [fullResult, setFullResult] = useState<string | null>(null);
-  if (fullResult !== null) meta.result = fullResult;
-  const truncated = fullResult === null && Boolean(result?.tool?.resultTruncated) && typeof result?.id === "number";
+  // The whole call, once the person asked for the rest of a cut one.
+  const [whole, setWhole] = useState<WholeCall | null>(null);
+  if (whole?.result !== undefined) meta.result = whole.result;
+  if (whole?.arguments) meta.arguments = unwrapCodingAgentTool(result?.tool?.name ?? meta.name, whole.arguments).arguments;
+  const truncated = !whole && Boolean(result?.tool?.resultTruncated || result?.tool?.argumentsCut);
   const isCancelled = meta.status === "cancelled";
   const isRunning = meta.status === "pending" || meta.status === "running";
   // One timer for every running card in the window, not one each (utils/sharedClock).
@@ -659,7 +682,7 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
                 />
               ) : null}
               {truncated && convId && !isRunning && !isCancelled && !isGuardBlocked ? (
-                <FullResultButton convId={convId} rowId={result!.id as number} bytes={result?.tool?.resultBytes} onLoaded={setFullResult} />
+                <FullResultButton convId={convId} rowId={result?.id} tool={result?.tool} onLoaded={setWhole} />
               ) : null}
               {!isSuccess && !isRunning && resultText.includes("AI_FILE_PROTECTION:") ? <FileProtectionRecovery /> : null}
             </div>

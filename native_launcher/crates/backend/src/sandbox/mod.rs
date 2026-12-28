@@ -612,6 +612,16 @@ fn no_sh(asked: &str, native_windows: bool) -> Option<String> {
     (native_windows && crate::terminals::shells::shell_label(asked) == "bash").then(no_sh_refusal)
 }
 
+/// The shell a run uses: the one asked for by name; with none, PowerShell inside Windows'
+/// native walls (`sandbox_run(command="npm ci")` was refused there), else bash.
+fn run_shell(asked: &str, native_windows: bool) -> &str {
+    match asked.trim() {
+        "" if native_windows => "powershell",
+        "" => "bash",
+        named => named,
+    }
+}
+
 /// The shell a run's terminal really is.
 fn ran_shell(opened: &Value) -> String {
     opened["shell"].as_str().unwrap_or_default().into()
@@ -744,6 +754,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     };
     // Windows' native walls: the one place a trace can tell, and PowerShell only.
     let native_windows = letter.is_some();
+    let shell = run_shell(shell, native_windows);
     if let Some(refusal) = no_sh(shell, native_windows) {
         return Ok(fail(refusal));
     }
@@ -872,7 +883,7 @@ async fn hold_letter(conv_id: &str, sandbox: &Path) -> Result<Option<walls::driv
     let (cid, dir) = (conv_id.to_string(), sandbox.to_path_buf());
     // A sandbox set to a Linux box runs in the VM: no letter.
     blocking(move || match walls::level::level_for(&cid) {
-        walls::level::Level::Native(_) => walls::drives::lease(&dir).map(Some),
+        walls::level::Level::Native(_) => walls::drives::for_run(&dir).map(Some),
         _ => Ok(None),
     })
     .await?
@@ -2335,6 +2346,7 @@ fn connect_hooks(api: &Arc<Api>) {
 /// is off, and does nothing here, until it was turned on. And the `sandbox` command line gets its
 /// answers, for this user only. On its own task: start-up waits on none.
 async fn start_what_was_left_on(api: Arc<Api>) {
+    vm::start_menu::tidy_soon();
     // First: nothing below may start a VM whose disk a cut-off restore left aside.
     let _ = blocking(vm::snapshot::settle_at_start).await;
     cli::listen(&api);
@@ -3132,6 +3144,21 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_a_shell_name_is_powershell_only_inside_windows_walls() {
+        for none in ["", "  "] {
+            assert_eq!(run_shell(none, true), "powershell");
+            assert_eq!(run_shell(none, false), "bash");
+        }
+        // Asked for by name: that one, and bash there keeps its refusal.
+        for (named, native) in [("bash", true), ("bash", false), ("powershell", true), ("zsh", false)] {
+            assert_eq!(run_shell(named, native), named);
+        }
+        assert!(no_sh(run_shell("bash", true), true).is_some() && no_sh(run_shell("", true), true).is_none());
+        let run = body_of("async fn run_command(");
+        assert!(run.find("run_shell(shell, native_windows)").unwrap() < run.find("no_sh(shell, native_windows").unwrap(), "{run}");
+    }
+
+    #[test]
     fn two_bash_runs_inside_windows_walls_answer_the_same_refusal_and_start_nothing() {
         let first = no_sh("bash", true).expect("refused");
         let second = no_sh("", true).expect("refused again");
@@ -3418,7 +3445,7 @@ mod tests {
         let route = include_str!("dispatch.rs");
         let run = &route[route.find("fn run<'a>").unwrap()..];
         let run = &run[..run.find("\n}\n").unwrap()];
-        assert!(run.find("super::image_run(").unwrap() < run.find("super::run_command(").unwrap(), "an image never reaches a host shell: {run}");
+        assert!(run.find("super::image_run(").unwrap() < run.find("run_now(").unwrap(), "an image never reaches a host shell: {run}");
         let image = body_of("async fn image_run(");
         assert!(image.find("policy::refusal(").unwrap() < image.find("blocking(").unwrap(), "refused first: {image}");
         assert!(image.contains("BACKGROUND"), "background keeps the BACKGROUND list");
@@ -3467,7 +3494,7 @@ mod tests {
         let background = body_of("async fn start_background(");
         let task = &background[background.find("tokio::spawn(async move").expect("the run's task")..];
         assert!(task.find("drop(letter)").expect("the task holds the letter") > task.find("run_agent_command(").unwrap(), "held until the run ends");
-        assert!(body_of("async fn hold_letter(").contains("walls::drives::lease(&dir)"));
+        assert!(body_of("async fn hold_letter(").contains("walls::drives::for_run(&dir)"), "with the start's other letters, or none");
     }
 
     #[test]

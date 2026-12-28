@@ -279,10 +279,6 @@ KNOWN_CARGO_WARNINGS: dict[str, str] = {
     "RUSTSEC-2025-0057": "fxhash, from wry's Android part, which we don't build",
     "RUSTSEC-2026-0543": "chrono, no successor version; watch mxc-sdk and lopdf for a move to another crate",
     "RUSTSEC-2026-0192": "ttf-parser, no successor version; watch ab_glyph for a move to skrifa",
-    # zbus 6 took these three in: they go once keyring, ksni and rfd use it.
-    "RUSTSEC-2026-0370": "zvariant, Linux only; watch keyring, ksni and rfd for zbus 6",
-    "RUSTSEC-2026-0371": "zbus_names, Linux only; watch keyring, ksni and rfd for zbus 6",
-    "RUSTSEC-2026-0372": "zvariant_derive, runs while building; watch keyring, ksni and rfd for zbus 6",
     "RUSTSEC-2024-0436": "paste, runs while building; watch tokenizers",
     "RUSTSEC-2024-0370": "proc-macro-error, runs while building; from gtk 0.18's macros",
 }

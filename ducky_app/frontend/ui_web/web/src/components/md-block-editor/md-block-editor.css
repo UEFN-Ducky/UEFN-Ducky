@@ -138,8 +138,7 @@
 
 .md-block-quote {
   margin: 0.4em 0;
-  padding: 0.15em 0 0.15em 0.85em;
-  border-left: 3px solid var(--border);
+  padding: 0.15em 0 0.15em 1.4em;
   color: var(--muted);
 }
 

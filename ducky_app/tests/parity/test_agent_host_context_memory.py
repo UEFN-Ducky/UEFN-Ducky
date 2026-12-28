@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import frontend.ui_web.panel_api  # noqa: F401 — before a stand-in is in chats.saves: the panel would keep it
 from backend.agent import context_memory as py
 
 _MESSAGES = [

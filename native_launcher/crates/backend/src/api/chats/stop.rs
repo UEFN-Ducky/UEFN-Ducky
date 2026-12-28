@@ -72,8 +72,12 @@ async fn clear_sandbox(conv_id: &str) -> serde_json::Value {
 }
 
 /// What a deleted chat leaves outside its own rows: its remembered approvals (its "Allow
-/// everything" must not outlive it) and its sandbox. A failure never fails the delete.
-pub(super) async fn forget_deleted(conv_ids: &[String]) {
+/// everything" must not outlive it), its mail and its sandbox. A failure never fails the delete.
+pub(super) async fn forget_deleted(api: &Api, conv_ids: &[String]) {
+    if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
+        let _ = mail.forget(conv_ids).await;
+    }
+    crate::tools_web::seen::forget(conv_ids);
     let kv = Kv::open().await;
     let ids = conv_ids.to_vec();
     let _ = tokio::task::spawn_blocking(move || {

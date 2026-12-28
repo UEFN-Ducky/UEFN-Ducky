@@ -1,4 +1,9 @@
+import { isWebRoundTool } from "../../../utils/agentActivity";
+import { safeWebHref, webSteps } from "../../../utils/webLookup";
 import type { ToolCardBodyProps } from "../toolCardTypes";
+import { WebSteps } from "../WebLookup";
+
+export { safeWebHref };
 
 type WebRow = { title: string; url: string; snippet: string };
 type WebImage = { title: string; url: string; thumb: string };
@@ -40,20 +45,6 @@ function parsePayload(resultText: string): WebPayload | null {
     } catch {
       return null;
     }
-  }
-}
-
-/** Only http(s) links the tool already checked. Anything else is plain text. */
-export function safeWebHref(raw: string): string {
-  const text = (raw || "").trim();
-  if (!text || /\s/.test(text)) return "";
-  try {
-    const url = new URL(text);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return "";
-    if (url.username || url.password) return "";
-    return url.toString();
-  } catch {
-    return "";
   }
 }
 
@@ -110,25 +101,37 @@ function ResultLink({ url, title }: { url: string; title: string }) {
   );
 }
 
-export function WebSearchBody({
-  toolName,
+/** A search or a page read: its pictures, then what it searched and read. */
+function LookupBody({ toolName, args, resultText, isError }: ToolCardBodyProps) {
+  const images = (parsePayload(resultText)?.images ?? []).filter((image) => safeImageSrc(String(image?.thumb || "")));
+  const steps = webSteps({ id: "card", name: toolName, args, result: resultText, status: isError ? "error" : "success" })
+    .map((step) => (images.length && step.outcome === "empty" ? { ...step, outcome: "ok" as const } : step));
+  return (
+    <div className="tool-card-web">
+      {images.length ? (
+        <div className="tool-card-web-images">
+          {images.map((image, index) => <Picture key={`${image.thumb}-${index}`} image={image} />)}
+        </div>
+      ) : null}
+      <WebSteps steps={steps} />
+    </div>
+  );
+}
+
+export function WebSearchBody(props: ToolCardBodyProps) {
+  return isWebRoundTool(props.toolName) ? <LookupBody {...props} /> : <MediaBody {...props} />;
+}
+
+/** A video's frames, or what was found on GitHub. */
+function MediaBody({
   args,
   resultText,
   isError,
 }: ToolCardBodyProps) {
   const payload = parsePayload(resultText);
-  const action = args.action && typeof args.action === "object" && !Array.isArray(args.action)
-    ? args.action as Record<string, unknown> : {};
-  const query = typeof args.query === "string" ? args.query.trim()
-    : typeof action.query === "string" ? action.query.trim()
-    : Array.isArray(action.queries) ? action.queries.filter((q) => typeof q === "string").join(" · ")
-    : String(payload?.query || "").trim();
-  const fetchUrl = typeof args.url === "string" ? args.url.trim() : typeof action.url === "string" ? action.url.trim() : "";
-  const isFind = action.type === "find_in_page";
-  const isFetch = toolName === "web_fetch" || action.type === "open_page" || isFind || Boolean(payload?.url && !Array.isArray(payload.results));
-  const pattern = typeof action.pattern === "string" ? action.pattern : "";
-  // Native Codex completions can contain only the echoed query. That is not
-  // an empty result set, nor is it returned page content.
+  const query = typeof args.query === "string" ? args.query.trim() : String(payload?.query || "").trim();
+  const fetchUrl = typeof args.url === "string" ? args.url.trim() : "";
+  const isFetch = Boolean(payload?.url && !Array.isArray(payload.results));
   const raw = (resultText || "").trim();
   const excerpt = String(payload?.excerpt || payload?.text || "").trim()
     || (!payload && raw !== query ? raw : "");
@@ -169,7 +172,6 @@ export function WebSearchBody({
           ))}
         </div>
       ) : null}
-      {isFind && pattern ? <div className="tool-card-web-query">Find in page: <strong>{pattern}</strong></div> : null}
       {query && !isFetch ? (
         <div className="tool-card-web-query">
           Search query: <strong>{query}</strong>
@@ -186,7 +188,7 @@ export function WebSearchBody({
       {rows.length === 0 ? (
         !excerpt && images.length === 0 && frames.length === 0 ? (
           <div className="tool-card-web-note">
-            {!isFetch && Array.isArray(payload?.results) ? "No results." : "Result details unavailable."}
+            {!isFetch && Array.isArray(payload?.results) ? "No results." : "It gave nothing back to show."}
           </div>
         ) : null
       ) : (

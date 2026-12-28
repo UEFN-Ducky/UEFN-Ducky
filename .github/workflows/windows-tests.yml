@@ -153,13 +153,14 @@ env:
 jobs:
   # tests/perf -m slow, report-only: the numbers of what the memory and DB diet fixed (plugin
   # host threads and sockets over 300 tool calls, backend idle CPU, file history capped and
-  # vacuumed) go to the job summary. Each test asserts its budget, but nothing here fails
-  # the workflow or is a required check.
+  # vacuumed, what twelve agents in a big project hold) go to the job summary. Each test asserts
+  # its budget, but nothing here fails the workflow or is a required check.
+  # test_big_project.py becomes a required check once it was green twice on GitHub.
   perf-budgets:
     name: perf-budgets
     if: ${{ inputs.suite == 'app' }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 80  # the build on a cold cache, then up to 35 for the tests
     continue-on-error: true
     steps:
       - uses: actions/checkout@v5
@@ -191,7 +192,7 @@ jobs:
       - name: pytest tests/perf -m slow
         id: perf
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 35
         shell: bash
         run: python -m pytest tests/perf -m slow -q -s -rA 2>&1 | tee "${{ runner.temp }}/perf.txt"; exit ${PIPESTATUS[0]}
       - name: Summary
@@ -206,7 +207,7 @@ jobs:
           text = out.read_text(encoding="utf-8", errors="replace") if out.is_file() else ""
           # The numbers each budget prints, then how each test ended.
           # -s prints them inline, after pytest's progress dots.
-          found = (re.search(r"(plugin host after|fresh plugin host|backend at its peak|backend idle|history:|agent host|app imports).*", l) for l in text.splitlines())
+          found = (re.search(r"(plugin host after|big project|holds |fresh plugin host|backend at its peak|backend idle|history:|agent host|app imports).*", l) for l in text.splitlines())
           numbers = [m.group(0) for m in found if m]
           ended = [l for l in text.splitlines() if re.match(r"^(PASSED|FAILED|SKIPPED|ERROR) ", l)]
           ok = "${{ steps.perf.outcome }}" == "success"

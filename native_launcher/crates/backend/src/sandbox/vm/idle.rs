@@ -429,6 +429,8 @@ mod tests {
         *fake.state.lock().unwrap() = (true, false);
         assert_eq!(snapshot_of(&e), json!({"state": "stopped", "containers": 0, "progress": "", "engine_update": ""}));
         assert_eq!(fake.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Another engine: this one takes its own word 'off' for a few seconds.
+        let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
         *fake.state.lock().unwrap() = (true, true);
         *fake.ps.lock().unwrap() = r#"[{"Names":["db"],"State":"running"}]"#.into();
         assert_eq!(snapshot_of(&e)["containers"], 1);

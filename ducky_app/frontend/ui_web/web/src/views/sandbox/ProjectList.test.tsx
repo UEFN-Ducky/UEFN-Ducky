@@ -115,7 +115,20 @@ describe("page states", () => {
     await flush();
     expect(screen.getByTestId("empty")).toBeTruthy();
     for (const label of ["Run image", "Build from Dockerfile", "Open Compose project"]) screen.getByRole("button", { name: label });
-    expect(screen.getByTestId("engine-status").textContent).toBe("Engine ready");
+    // A loaded list alone says nothing about the machine.
+    expect(screen.getByTestId("engine-status").textContent).toBe("Checking engine");
+  });
+
+  it("says the machine's own state beside a loaded list; a list that failed wins", () => {
+    const said = () => screen.getByTestId("engine-status").textContent;
+    direct({ engine: { text: "Not set up yet", tone: "off" } });
+    expect(said()).toBe("Not set up yet");
+    cleanup();
+    direct({ load: "offline", engine: { text: "Engine ready", tone: "ready" } });
+    expect(said()).toBe("Engine offline");
+    cleanup();
+    direct({ load: "loading", engine: { text: "Engine ready", tone: "ready" } });
+    expect(said()).toBe("Checking engine");
   });
 
   it("loading: says so until the list replies", async () => {

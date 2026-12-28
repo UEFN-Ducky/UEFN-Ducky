@@ -37,7 +37,7 @@ def _window(method: str, args: dict[str, Any] | None = None, timeout: float = 15
     """Run one PanelApi method in the Ducky window; raise RuntimeError with its error."""
     import urllib.request
 
-    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+    from backend.uefn_plugins.plugin_host.events import UNREADABLE, UNREADABLE_ANSWER, local_secret_headers
 
     request = urllib.request.Request(
         f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/{method}",
@@ -50,6 +50,8 @@ def _window(method: str, args: dict[str, Any] | None = None, timeout: float = 15
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"The Ducky window isn't answering: {exc}") from exc
+    except UNREADABLE_ANSWER as exc:
+        raise RuntimeError(f"The Ducky window got this, but {UNREADABLE}") from exc
     if not isinstance(payload, dict) or not payload.get("ok", True):
         raise RuntimeError(str((payload or {}).get("error") or f"{method} failed"))
     return payload.get("result", payload)

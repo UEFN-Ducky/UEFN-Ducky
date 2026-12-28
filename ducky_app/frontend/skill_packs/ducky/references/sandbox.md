@@ -18,6 +18,10 @@ approval cards; nothing in it shows as a project change.
 Use it for ALL scratch work: never the project, never the OS temp folder. A file you only read,
 write or look at needs no sandbox: `workspace_*` and `view_image` do that.
 
+- **Packages and downloaded programs run only here**, never on the person's PC, also with Allow
+  everything. A terminal outside the walls refuses `npm ci`, `pip install`, `npx -y`, `curl … | sh`
+  or a saved `.exe` / `.zip`, and its package managers are offline: `ENOTCACHED` there means "do it
+  in the sandbox", not "no internet". A project's packages: `sandbox_worktree`, then `sandbox_run("npm ci")`.
 - **Heavy programs are shared and stopped, not one per agent.** Before a program that needs more
   than 2 GB (Blender 2 to 6 GB, a compiler, many browsers, a local AI model), look at
   `sandbox_stats()`: it shows your use and one number for all other sandboxes. Little memory

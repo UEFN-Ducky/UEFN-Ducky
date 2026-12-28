@@ -10,6 +10,7 @@ pub mod focus_guard;
 pub mod install_guard;
 pub mod manager;
 pub mod output;
+pub mod package_guard;
 pub mod path_env;
 pub mod plain_keys;
 pub mod resource_guard;

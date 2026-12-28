@@ -1520,6 +1520,9 @@ struct Work {
     last: VmResult<()>,
     /// When a check last read the machine Ready; any job that ends clears it.
     ready_at: Option<Instant>,
+    /// When a look last read the machine clearly off; any other clear state and any job that
+    /// ends clears it.
+    off_at: Option<Instant>,
     /// A set-up ended Ok and no check has read the machine since. A check that still finds
     /// it not set up refuses instead of starting another set-up: a set-up that makes a
     /// machine the engine can't see never loops in `setting_up`.
@@ -1543,6 +1546,7 @@ impl Work {
 
     /// `state` is sure.
     fn sure(&mut self, state: MachineState) {
+        self.off_at = (state == MachineState::Stopped).then(Instant::now);
         self.seen = Some(state);
         self.refusing = None;
     }
@@ -1553,6 +1557,10 @@ impl Work {
 /// past the tab's 30 s.
 /// ponytail: a machine stopped outside Ducky inside this window fails one job; its error says so.
 const READY_FRESH: Duration = Duration::from_secs(10);
+
+/// A clear 'off' this recent stands for what only shows the state: the open Sandbox tab asks from
+/// several places, and a machine that was off cost a `podman machine list` every second.
+const OFF_FRESH: Duration = Duration::from_secs(5);
 
 /// Ducky's machine: readiness one caller at a time, holds, and the idle stop.
 pub struct VmEngine {
@@ -1584,7 +1592,7 @@ impl VmEngine {
             os,
             name: name.into(),
             driver,
-            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false, seen: None, refusing: None, since: None, start_limit: start_limit(os) }),
+            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, off_at: None, set_up_unseen: false, seen: None, refusing: None, since: None, start_limit: start_limit(os) }),
             done: Condvar::new(),
             patience,
             idle: Arc::new(Idle::new(idle_after)),
@@ -1729,6 +1737,7 @@ impl VmEngine {
             match &state {
                 MachineState::Unknown => {}
                 MachineState::EngineDown => {
+                    w.off_at = None;
                     w.refusing.get_or_insert_with(Instant::now);
                 }
                 sure => w.sure(sure.clone()),
@@ -1750,7 +1759,17 @@ impl VmEngine {
 
     /// [`VmEngine::machine_state`] for what only shows it or asks the engine next.
     pub fn known_state(&self) -> MachineState {
+        if self.off_lately() {
+            return MachineState::Stopped;
+        }
         self.as_known(self.machine_state())
+    }
+
+    /// Nothing in flight and a look read the machine off within [`OFF_FRESH`]. Never for a job:
+    /// that one looks itself and starts the machine.
+    fn off_lately(&self) -> bool {
+        let w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        w.job.is_none() && w.off_at.is_some_and(|at| at.elapsed() < OFF_FRESH)
     }
 
     fn not_answering() -> VmError {
@@ -1785,6 +1804,7 @@ impl VmEngine {
         w.round += 1;
         w.last = Err(err.clone());
         w.ready_at = None;
+        w.off_at = None;
         w.job = Some(Job::Stopping);
         w.since = Some(Instant::now());
         self.done.notify_all();
@@ -1808,6 +1828,7 @@ impl VmEngine {
         w.round += 1;
         w.last = last;
         w.ready_at = None;
+        w.off_at = None;
         self.done.notify_all();
     }
 
@@ -2273,6 +2294,9 @@ impl Health for VmEngine {
         if self.ready_lately() {
             return EngineState::Ready;
         }
+        if self.off_lately() {
+            return EngineState::Sleeping;
+        }
         // No clear answer is not asleep: the last sure state stays until the next one.
         self.as_known(self.state_looked()).engine_state()
     }
@@ -2410,7 +2434,9 @@ pub(crate) mod tests {
         let probe = || {
             let up = UP.load(Ordering::SeqCst);
             BEGUN.fetch_add(1, Ordering::SeqCst);
+            let began = std::time::Instant::now();
             while !OPEN.load(Ordering::SeqCst) {
+                assert!(began.elapsed() < Duration::from_secs(30), "nobody let the look go in 30 s");
                 std::thread::sleep(Duration::from_millis(1));
             }
             if up { MachineState::Ready } else { MachineState::Stopped }
@@ -3123,11 +3149,13 @@ pub(crate) mod tests {
 
     /// Every caller waits until the job in flight ends (the tab polling `sandbox_vm_start`).
     fn poll(e: &Arc<VmEngine>) -> VmResult<()> {
+        let began = std::time::Instant::now();
         loop {
             match e.ensure_ready() {
                 Err(VmError::Refused { fix, .. }) if fix == TRY_AGAIN => std::thread::sleep(Duration::from_millis(5)),
                 done => return done,
             }
+            assert!(began.elapsed() < Duration::from_secs(30), "the VM was still on its way after 30 s");
         }
     }
 
@@ -3265,7 +3293,9 @@ pub(crate) mod tests {
         let (e, fake) = engine(Duration::from_millis(30), Duration::ZERO);
         no_inventory(&e);
         assert!(e.ensure_ready().is_err(), "busy: the set-up runs on");
+        let began = std::time::Instant::now();
         while fake.set_up.load(Ordering::SeqCst) == 0 || e.work.lock().unwrap().job.is_some() {
+            assert!(began.elapsed() < Duration::from_secs(30), "the set-up did not end in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         // Stopped (idle stop, or `podman info` not answering yet) before anyone looked.
@@ -3508,25 +3538,41 @@ pub(crate) mod tests {
     fn a_process_sees_another_that_uses_the_machine() {
         let dir = lock_dir("users");
         let (a, b) = (Mutex::new(None), Mutex::new(None));
-        note_user_in(&a, &dir);
-        assert!(!others_use_in(&a, &dir), "alone: nobody else");
+        // A program another test starts holds a copy of a lock's file until it runs. So a look that
+        // must find nobody, and a share that must be free, are asked again: 20 times at most.
+        let soon = |look: &dyn Fn() -> bool| {
+            (0..20).any(|_| look() || {
+                std::thread::sleep(Duration::from_millis(50));
+                false
+            })
+        };
+        let alone = |slot: &Mutex<Option<std::fs::File>>| soon(&|| !others_use_in(slot, &dir));
+        let uses = |slot: &Mutex<Option<std::fs::File>>| {
+            let shared = soon(&|| {
+                note_user_in(slot, &dir);
+                slot.lock().unwrap().is_some()
+            });
+            assert!(shared, "nobody holds it alone, so a user gets its share");
+        };
+        uses(&a);
+        assert!(alone(&a), "alone: nobody else");
         assert!(a.lock().unwrap().is_none(), "alone: it let its share go before its stop");
+        uses(&a);
         note_user_in(&a, &dir);
-        note_user_in(&a, &dir);
-        note_user_in(&b, &dir);
+        uses(&b);
         assert!(others_use_in(&a, &dir), "b uses it");
         assert!(a.lock().unwrap().is_none(), "a is idle: it holds no share for b to wait on");
         // Both idle in turn: the second one's stop finds nobody and stops the machine.
-        assert!(!others_use_in(&b, &dir), "a let go: b is alone");
+        assert!(alone(&b), "a let go: b is alone");
         // A use takes a share again.
-        note_user_in(&a, &dir);
-        note_user_in(&b, &dir);
+        uses(&a);
+        uses(&b);
         assert!(others_use_in(&b, &dir), "a used it again: an owner alive holds the machine");
         // A killed process's handle is closed by the OS, and its share with it.
         drop(a.lock().unwrap().take());
-        assert!(!others_use_in(&b, &dir), "an owner that is gone holds nothing");
+        assert!(alone(&b), "an owner that is gone holds nothing");
         let c = Mutex::new(None);
-        assert!(!others_use_in(&c, &dir), "one that never used it asks too");
+        assert!(alone(&c), "one that never used it asks too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3716,7 +3762,9 @@ pub(crate) mod tests {
         *fake.slow_power.lock().unwrap() = Duration::from_millis(1500);
         let starter = Arc::clone(&e);
         let start = std::thread::spawn(move || starter.ensure_ready());
+        let began = std::time::Instant::now();
         while e.work.lock().unwrap().job != Some(Job::Starting) {
+            assert!(began.elapsed() < Duration::from_secs(30), "the start did not begin in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         let asked = Instant::now();
@@ -3726,7 +3774,9 @@ pub(crate) mod tests {
         assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
         let _ = start.join();
         *fake.slow_power.lock().unwrap() = Duration::ZERO;
+        let began = std::time::Instant::now();
         while e.work.lock().unwrap().job.is_some() {
+            assert!(began.elapsed() < Duration::from_secs(30), "the job did not end in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(e.stop_for_person(), Ok(true));
@@ -3981,6 +4031,28 @@ pub(crate) mod tests {
         assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()));
         assert!(fake.probes.load(Ordering::SeqCst) > probed, "after a stop the machine is looked at again");
         assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "and started");
+    }
+
+    /// The open Sandbox tab over a stopped VM ran `podman machine list` about once a second.
+    #[test]
+    fn a_machine_seen_off_moments_ago_is_not_looked_at_again_and_a_job_still_starts_it() {
+        let (e, fake) = slow_power(Duration::ZERO);
+        for _ in 0..5 {
+            assert_eq!((e.state(), e.known_state()), (EngineState::Sleeping, MachineState::Stopped));
+        }
+        assert_eq!(fake.probes.load(Ordering::SeqCst), 1, "one look for all of them");
+        // Older than that: looked at again.
+        e.work.lock().unwrap().off_at = Instant::now().checked_sub(OFF_FRESH);
+        assert_eq!(e.state(), EngineState::Sleeping);
+        assert_eq!(fake.probes.load(Ordering::SeqCst), 2);
+        // A job never takes that word for it, and a start ends it at once.
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()));
+        assert_eq!((fake.starts.load(Ordering::SeqCst), e.state()), (1, EngineState::Ready));
+        // A stop too: the machine is looked at, not remembered.
+        assert!(e.stop_now());
+        let looks = fake.probes.load(Ordering::SeqCst);
+        assert_eq!(e.state(), EngineState::Sleeping);
+        assert!(fake.probes.load(Ordering::SeqCst) > looks);
     }
 
     #[test]

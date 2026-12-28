@@ -241,6 +241,11 @@ pub fn shown_shell(label: &str, argv: &[String]) -> String {
 /// a walled process may not ("Access is denied ... reading the console output buffer").
 pub const PS_QUIET: &str = "$ProgressPreference = 'SilentlyContinue';";
 
+/// Why a line stopped, before its end mark: PowerShell prints an error that ends the line only
+/// after `finally`, and the output is cut at the mark (`nosuchprogram` answered just "exit code 1").
+/// A line that doesn't parse says the parser's words, without Ducky's own line around them.
+const PS_WHY: &str = "catch { $(if ($_.Exception.InnerException -is [Management.Automation.ParseException]) { $_.Exception.InnerException.Message } else { $_ }) | Out-Default }";
+
 /// A terminal mode switched on or off (`ESC[?9001h`), for [`Session::runaway_clues`].
 static TERMINAL_MODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\x1b\[\?[0-9;]+[hl]").expect("terminal mode"));
 
@@ -254,21 +259,35 @@ static TERMINAL_MODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::ne
 /// "The term 'Write-Output' is not recognized") the done marker still prints, so the command
 /// ends at once with that error instead of waiting out its time limit.
 pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
+    wrap_to("Out-Default", shell, command, tag, background)
+}
+
+/// Where a PowerShell line's output goes. `Out-Default` leaves a program on the terminal itself.
+/// Inside Windows' walls that ends git: as it exits it restores the terminal through the output
+/// it has just closed, Windows stops a walled program for that, and a `git` that worked answered
+/// -1073741816 (a `git pull` did nothing: the gits it starts ended the same way). `Out-Host`
+/// hands git a pipe, which it leaves alone.
+fn sink(walled: bool, command: &str) -> &'static str {
+    static GIT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(^|[^\w.-])git(\.exe)?([\s"');|]|$)"#).expect("git"));
+    if cfg!(windows) && walled && GIT.is_match(command) { "Out-Host" } else { "Out-Default" }
+}
+
+fn wrap_to(sink: &str, shell: &str, command: &str, tag: &str, background: bool) -> String {
     let cmd = command.trim_end_matches(['\r', '\n']);
     let end = enter(shell);
     if shell == "powershell" {
         let set = std::iter::once(PS_QUIET.to_string()).chain(AGENT_ENV.iter().map(|(k, v)| format!("$env:{k} = '{v}';"))).collect::<Vec<_>>().join(" ");
         if background {
-            return format!("{set} . ([scriptblock]::Create({})); (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\"){end}", ps_literal(cmd));
+            return format!("{set} try {{ . ([scriptblock]::Create({})) | {sink} }} {PS_WHY} finally {{ (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\") }}{end}", ps_literal(cmd));
         }
         // `Out-Default` (built in, no module) draws the output before the done marker, as
         // `Invoke-Expression` did: a table's last row no longer runs into the marker.
-        let run = format!("$__duckyOk = $false; . ([scriptblock]::Create({} + \"`n`$__duckyOk = `$?\")) | Out-Default", ps_literal(cmd));
+        let run = format!("$__duckyOk = $false; . ([scriptblock]::Create({} + \"`n`$__duckyOk = `$?\")) | {sink}", ps_literal(cmd));
         // `finally`: an error that ends the whole line (a host error) still prints the done
         // marker, so the command ends at once instead of waiting for its time limit.
         let (plain, escape) = if cfg!(windows) { (format!("{{1}}{PLAIN_KEYS}"), ", [char]27") } else { (String::new(), "") };
         return format!(
-            "(\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; try {{ {run} }} finally {{ \
+            "(\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; try {{ {run} }} {PS_WHY} finally {{ \
              (\"{plain}__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }}){escape}) }}{end}"
         );
     }
@@ -333,6 +352,8 @@ pub struct Session {
     pub pid: u32,
     /// No shell: the terminal's own process is the one command it runs ([`Session::run_own`]).
     pub own: bool,
+    /// Started inside the sandbox walls (its program is Ducky's walls helper).
+    walled: bool,
     /// `pid` is Git Bash's launcher, not the shell ([`super::shells::is_launcher`]).
     launcher: bool,
     /// An agent's terminal: its shell's job, in the memory budget agent terminals share
@@ -426,6 +447,7 @@ impl Session {
             owner,
             pid,
             own,
+            walled: argv.get(1).is_some_and(|word| word == crate::sandbox::walls::wrapper::HELPER),
             launcher: super::shells::is_launcher(program),
             guard,
             console,
@@ -526,6 +548,11 @@ impl Session {
             }
         }
         alive
+    }
+
+    /// The processes everything of this terminal hangs under: its shell and its console host.
+    pub(crate) fn roots(&self) -> Vec<i64> {
+        [i64::from(self.pid)].into_iter().chain(self.console.as_ref().map(|console| console.pid)).collect()
     }
 
     /// End the terminal's console host when it ran away ([`ConsoleHost::runaway_mb`]) and leave
@@ -737,7 +764,7 @@ impl Session {
             }
             // eval reads the command after this, so the aliases are gone for it already.
             let first = cfg!(windows) && self.shell == "bash" && !std::mem::replace(&mut state.winpty_dropped, true);
-            (format!("{}{}", if first { format!("{DROP_WINPTY}; ") } else { String::new() }, wrap(&self.shell, command, &tag, background)), became_busy, idle)
+            (format!("{}{}", if first { format!("{DROP_WINPTY}; ") } else { String::new() }, wrap_to(sink(self.walled, command), &self.shell, command, &tag, background)), became_busy, idle)
         };
         let back_to_normal = || {
             if let Some(guard) = self.guard.as_ref().filter(|_| idle) {
@@ -996,10 +1023,15 @@ mod tests {
         assert!(!BG_DONE.is_match(&bg), "its echo is no end mark");
         assert!(ps.ends_with(enter("powershell")));
         // No progress bar is drawn, and the done marker is printed even when the line is cut short.
-        let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("[scriptblock]::Create(").unwrap(), ps.find(if cfg!(windows) { "| Out-Default } finally { (\"{1}[?9001l__DUCKY_DONE_ab__" } else { "| Out-Default } finally { (\"__DUCKY_DONE_ab__" }).unwrap());
+        let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("[scriptblock]::Create(").unwrap(), ps.find(if cfg!(windows) { " finally { (\"{1}[?9001l__DUCKY_DONE_ab__" } else { " finally { (\"__DUCKY_DONE_ab__" }).unwrap());
         assert!(quiet < body && body < done, "{ps}");
         let bg = wrap("powershell", "x", "t", true);
-        assert!(bg.contains(PS_QUIET));
+        assert!(bg.contains(PS_QUIET) && !BG_DONE.is_match(&bg));
+        // Why the line stopped is written before the mark, in both forms.
+        for (line, mark) in [(&ps, "DONE_ab__"), (&bg, "BGDONE_t")] {
+            let (run, why) = (line.find("| Out-Default } catch {").expect("the output first"), line.find(PS_WHY).expect("the reason"));
+            assert!(run < why && line[why + PS_WHY.len()..].starts_with(" finally { (") && why < line.find(mark).unwrap(), "{line}");
+        }
         // No module cmdlet: a PowerShell whose Utility module won't load still prints both markers.
         for line in [&ps, &bg] {
             assert!(!line.contains("Write-Output") && !line.contains("Invoke-Expression"), "{line}");
@@ -1037,6 +1069,46 @@ mod tests {
         }
         typed.kill();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_walled_line_that_calls_git_is_piped() {
+        let here = if cfg!(windows) { "Out-Host" } else { "Out-Default" };
+        for line in ["git status", "cd a; git pull --rebase", "if ($?) {git push}", "& 'C:\\t\\cmd\\git.exe' log", "GIT"] {
+            assert_eq!((sink(true, line), sink(false, line)), (here, "Out-Default"), "{line}");
+        }
+        for line in ["npm ci", "cat .git/config", "cat .gitignore", "python digit.py", "cd my-git", "github"] {
+            assert_eq!(sink(true, line), "Out-Default", "{line}");
+        }
+        for background in [false, true] {
+            assert!(wrap_to("Out-Host", "powershell", "git log", "t", background).contains(")) | Out-Host }"));
+            assert!(wrap("powershell", "git log", "t", background).contains(")) | Out-Default }"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_failed_powershell_line_says_why_once() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let shell = super::super::shells::resolve_shell("powershell", true).unwrap();
+        let typed = Session::spawn(&shell, "powershell", &cwd, "why", true, false, &[]).unwrap();
+        for (line, code, why) in [
+            ("nosuchprogram", 1, "'nosuchprogram' is not recognized"),
+            ("a && b", 1, "is not a valid statement separator"),
+            ("throw 'x-y'", 1, "FullyQualifiedErrorId : x-y"),
+            ("cmd /c exit 3; throw 'late'", 3, "FullyQualifiedErrorId : late"),
+            // Said before, and still said once.
+            ("Get-Item C:\\nosuchfile-ducky", 1, "Cannot find path"),
+            ("cmd /c exit 3", 3, ""),
+            ("'fine'", 0, "fine"),
+        ] {
+            let ran = typed.run_command(line, false, 60.0).await;
+            let said = ran["output_tail"].as_str().unwrap_or_default();
+            assert_eq!(ran["exit_code"], code, "{line}: {ran}");
+            assert!(why.is_empty() || said.matches(why).count() == 1, "{line}: {said}");
+            assert!(!said.contains("__duckyOk") && !said.contains("scriptblock"), "Ducky's own line shows: {said}");
+        }
+        typed.kill();
     }
 
     #[tokio::test]

@@ -64,6 +64,12 @@ export interface ProjectSetup {
   reason?: string;
 }
 
+/** The machine the projects run in, as the engine bar shows it. */
+export interface ProjectEngine {
+  text: string;
+  tone: "ready" | "waiting" | "off" | "failed";
+}
+
 /** A bulk run that only partly worked rejects with this; the rest succeeded. */
 export class BulkError extends Error {
   constructor(readonly failedIds: readonly string[], message = "Some projects failed") {
@@ -307,6 +313,8 @@ const c = (k: string) => (styles as Record<string, string | undefined>)[k];
 export interface ProjectListProps extends SandboxPageProps {
   /** Setup the create commands need; unknown until the shell asks the engine. */
   setup?: ProjectSetup;
+  /** The machine's state; unknown until the shell asks the engine. A loaded list says nothing about it. */
+  engine?: ProjectEngine;
   /** Hash to read a deep link from; defaults to the window's. */
   hash?: string;
   /** Measures the rows' disk. Slow in the engine: asked only while the disk fact is shown, once per set of rows. */
@@ -316,7 +324,7 @@ export interface ProjectListProps extends SandboxPageProps {
 }
 
 export default function ProjectList(props: ProjectListProps) {
-  const { load, error, rowState, onSelect, runCommand, narrow, captureFocus, setup, disk, devices } = props;
+  const { load, error, rowState, onSelect, runCommand, narrow, captureFocus, setup, engine, disk, devices } = props;
   const rows = props.rows as readonly ProjectRow[];
   const [view, setView] = useState<ViewState>(readView);
   const [bulk, setBulk] = useState<null | { cmd: string; label: string; ids: string[] }>(null);
@@ -419,16 +427,18 @@ export default function ProjectList(props: ProjectListProps) {
     void runCommand(cmd, id ? [id] : []).catch(() => {});
   };
 
-  const status =
-    load === "offline" ? "Engine offline" : load === "error" ? "Engine error" : load === "loading" ? "Checking engine" : "Engine ready";
+  const status: ProjectEngine =
+    load === "offline" ? { text: "Engine offline", tone: "failed" }
+    : load === "error" ? { text: "Engine error", tone: "failed" }
+    : (load === "ready" && engine) || { text: "Checking engine", tone: "waiting" };
   const running = rows.filter((r) => r.state === "running").length;
   const problems = rows.filter(isProblem).length;
 
   return (
     <section className={cx(c("root"), narrow && c("narrow"))} aria-label="Projects">
       <header className={c("header")}>
-        <span className={cx(c("engine"), c(`engine-${load}`))} role="status" data-testid="engine-status">
-          {status}
+        <span className={cx(c("engine"), c(`engine-${status.tone}`))} role="status" data-testid="engine-status">
+          {status.text}
         </span>
         {load === "ready" && (
           <span className={c("activity")} data-testid="activity">

@@ -30,6 +30,7 @@ import { ToolExecutionCard } from "./ToolExecutionCard";
 
 import { AgentActivityGroup } from "./AgentActivityGroup";
 import { ShowMeButtons } from "./ShowMeButtons";
+import { WebSources } from "./tool-cards/WebLookup";
 
 import type { ActivityLine } from "../utils/agentActivity";
 
@@ -309,6 +310,10 @@ const ChatRowView = memo(function ChatRowView({
             <div className="chat-waiting-note" role="status">
               Goes in at the agent's next step
             </div>
+          ) : row.unanswered ? (
+            <div className="chat-waiting-note" role="status">
+              The agent has your message. No answer yet
+            </div>
           ) : null}
         </div>
       </ChatCollapseScopeProvider>
@@ -385,7 +390,10 @@ const ChatRowView = memo(function ChatRowView({
 
   return (
     <ChatCollapseScopeProvider scope={scope}>
-      <div className="virtual-chat-message-list-item" data-chat-row-id={row.id}>
+      <div
+        className={`virtual-chat-message-list-item${row.kind === "bubble" && row.answer ? " is-answer" : ""}`}
+        data-chat-row-id={row.id}
+      >
         {body}
       </div>
     </ChatCollapseScopeProvider>
@@ -483,6 +491,7 @@ const ChatTurnView = memo(function ChatTurnView({
               />
             </div>
           ))}
+          {turnTools.length && lastRow?.kind === "bubble" ? <WebSources answer={lastRow.text} items={turnTools} /> : null}
           {turnTools.length ? <ShowMeButtons items={turnTools} className="virtual-chat-turn-showme" /> : null}
         </div>
       ) : null}

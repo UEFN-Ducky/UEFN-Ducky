@@ -163,7 +163,10 @@ async fn ducky_terminal_open(args: Value, who: Value) -> Value {
     } else {
         String::new()
     };
-    let out = MANAGER.spawn_with_owner(api, &shell, &arg_str(&args, "cwd"), &arg_str(&args, "title"), true, &conv_id, true, false, true, &owner_hint, &[]).await;
+    let mut out = MANAGER.spawn_with_owner(api, &shell, &arg_str(&args, "cwd"), &arg_str(&args, "title"), true, &conv_id, true, false, true, &owner_hint, &[]).await;
+    if shell.trim().eq_ignore_ascii_case("cmd") && out["shell"] == "bash" {
+        out["shell_note"] = json!("There is no cmd terminal: this one is bash.");
+    }
     if conv_id.is_empty() {
         MANAGER.set_run_chat(out["session_id"].as_str().unwrap_or_default(), &crate::workflows::grants::run_chat(&who));
     }

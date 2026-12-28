@@ -640,10 +640,26 @@ pub fn leftover_dir(conv_id: &str) -> Option<PathBuf> {
     (windows_layout() && is_chat_sandbox(&root().join(&id)) && is_chat_sandbox(&old)).then_some(old)
 }
 
-/// Delete a folder tree; the paths that could not go (a program still has them open). A link
-/// inside (a `node_modules` junction) goes itself: what it points at is never touched.
+/// Deletes one file or link, a read-only one too. A link to a folder (a junction) only goes
+/// with `remove_dir`.
+fn remove_one(file: &Path, meta: Option<std::fs::Metadata>) -> bool {
+    if let Some(meta) = meta.filter(|meta| !meta.file_type().is_symlink()) {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(file, perms);
+    }
+    std::fs::remove_file(file).or_else(|_| std::fs::remove_dir(file)).is_ok()
+}
+
+/// Delete a folder tree or a single file; the paths that could not go (a program still has them
+/// open). A link inside (a `node_modules` junction) goes itself: what it points at is never touched.
 pub fn remove_tree(path: &Path) -> Vec<String> {
-    if std::fs::symlink_metadata(path).is_err() || std::fs::remove_dir_all(path).is_ok() {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return Vec::new() };
+    if !meta.is_dir() {
+        return if remove_one(path, Some(meta)) { Vec::new() } else { vec![path.to_string_lossy().into_owned()] };
+    }
+    if std::fs::remove_dir_all(path).is_ok() {
         return Vec::new();
     }
     // ponytail: a second pass file by file, read-only flags cleared, then what is left is the answer.
@@ -656,14 +672,7 @@ pub fn remove_tree(path: &Path) -> Vec<String> {
                 folders.push(file);
                 continue;
             }
-            if let Some(meta) = meta.filter(|meta| !meta.file_type().is_symlink()) {
-                let mut perms = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(&file, perms);
-            }
-            // A link to a folder (a junction) only goes with remove_dir.
-            if std::fs::remove_file(&file).or_else(|_| std::fs::remove_dir(&file)).is_err() {
+            if !remove_one(&file, meta) {
                 failed.push(file.to_string_lossy().into_owned());
             }
         }
@@ -1081,6 +1090,9 @@ fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<
         env.insert(key.into(), value);
     }
     env.extend(GNULLVM_ENV.iter().map(|(key, value)| (key.to_string(), value.to_string())));
+    // PowerShell takes `npm` for `npm.ps1`, and behind the walls it can't read whether scripts may
+    // run: "AuthorizationManager check failed". No wall of Ducky's: it only opens script files.
+    env.entry("PSExecutionPolicyPreference".into()).or_insert_with(|| "Bypass".into());
     // Written for the letters: a value that only holds a path (Java's options) isn't spelled above.
     let langs = super::runtimes::languages::added(sandbox, Path::new(&t("")), Path::new(&s("")));
     env.extend(langs.env);
@@ -1288,6 +1300,18 @@ pub(super) mod tests {
         link_folder(&target, &tree.join("web").join("node_modules"));
         assert!(remove_tree(&tree).is_empty());
         assert!(!tree.exists());
+        assert!(target.join("keep.txt").is_file());
+        // A single file goes too (a move left the mount marker behind and called it 'in use'), a
+        // read-only one as well, and a link itself, never what it names.
+        let file = base.join(".ducky-mount-1a2b3c4d");
+        std::fs::write(&file, "").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        assert!(remove_tree(&file).is_empty() && !file.exists());
+        let link = base.join("link");
+        link_folder(&target, &link);
+        assert!(remove_tree(&link).is_empty() && std::fs::symlink_metadata(&link).is_err());
         assert!(target.join("keep.txt").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1594,6 +1618,19 @@ pub(super) mod tests {
         assert!(!sandbox_env_with(&sandbox, &Map::new(), letters(), None).values().any(|value| value.contains("ducky-node-preload")));
         assert_eq!(sandbox_env_with(&sandbox, &Map::new(), None, Some(&file)), sandbox_env(&sandbox, &Map::new()));
         assert_eq!(node_options(Path::new(r"T:\x.cjs"), Some("  ")), "--require T:/x.cjs");
+    }
+
+    #[test]
+    fn script_files_open_in_powershell_only_inside_the_windows_walls() {
+        const POLICY: &str = "PSExecutionPolicyPreference";
+        let sandbox = root().join("chat-policy");
+        assert_eq!(sandbox_env_on(&sandbox, &Map::new(), letters())[POLICY], "Bypass");
+        // The caller's own stays; nothing is set where no letters are, nor in a terminal's own values.
+        let extra = Map::from_iter([(POLICY.to_string(), json!("AllSigned"))]);
+        assert_eq!(sandbox_env_on(&sandbox, &extra, letters())[POLICY], "AllSigned");
+        let inherited = std::env::var(POLICY).ok();
+        assert_eq!(sandbox_env(&sandbox, &Map::new()).get(POLICY).cloned(), inherited);
+        assert_eq!(sandbox_env_on(&sandbox, &Map::new(), None).get(POLICY).cloned(), inherited);
     }
 
     #[test]

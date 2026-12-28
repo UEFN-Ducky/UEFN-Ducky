@@ -667,7 +667,9 @@ mod tests {
         let answers: Vec<_> = std::thread::scope(|s| {
             let first = s.spawn(|| ensure_box_image(&podman));
             // The second asks while the first installs.
+            let began = std::time::Instant::now();
             while podman.count("run") == 0 {
+                assert!(began.elapsed() < Duration::from_secs(30), "no install began in 30 s");
                 std::thread::sleep(Duration::from_millis(5));
             }
             let second = s.spawn(|| ensure_box_image(&podman));
@@ -689,7 +691,9 @@ mod tests {
         let ubuntu = box_os("ubuntu").unwrap();
         let (debian_said, ubuntu_said) = std::thread::scope(|s| {
             let first = s.spawn(|| ensure_box_image(&podman));
+            let began = std::time::Instant::now();
             while podman.count("run") == 0 {
+                assert!(began.elapsed() < Duration::from_secs(30), "no install began in 30 s");
                 std::thread::sleep(Duration::from_millis(5));
             }
             let second = s.spawn(|| ensure_box_image_for(&podman, ubuntu));
@@ -709,7 +713,9 @@ mod tests {
         let said = std::thread::scope(|s| {
             let asked = s.spawn(|| ensure_box_image(&podman));
             // Looked at a few times, it is still running; then its commit lands and it clears its builder.
+            let began = std::time::Instant::now();
             while podman.count("ps") < 3 {
+                assert!(began.elapsed() < Duration::from_secs(30), "it did not look three times in 30 s");
                 std::thread::sleep(Duration::from_millis(5));
             }
             podman.images.lock().unwrap().push(box_image());

@@ -260,12 +260,13 @@ CODING_AGENT_FOLDER_NOTE = (
 
 # Everything an agent does goes through Ducky's tools, so the person sees it in the app:
 # commands run in a terminal tab they can open and stop, edits land in the change
-# journal, other agents are chats. The agent's own shell, file, web and sub-agent tools
+# journal, other agents are chats. The agent's own shell, file and sub-agent tools
 # are switched off by its plugin, all but the quick helpers the app shows: the plugin's
-# own rule tells an agent that has them.
+# own rule tells an agent that has them. Its own web search may be on (the plugin decides),
+# so the text never says it is off.
 FILE_TOOLS_RULE = (
     "\n## Ducky tools only\n"
-    "Do every action with the `uefn` tools. Your own shell, file, edit, web, picture, "
+    "Do every action with the `uefn` tools. Your own shell, file, edit, picture, "
     "sub-agent and question tools are switched off here: never look for them or ask for "
     "them, and never edit a file with Codex `apply_patch`. The tools work in the person's selected "
     "project (relative paths) and, selected or not, in all their other Ducky projects (absolute "
@@ -295,7 +296,7 @@ FILE_TOOLS_RULE = (
     "dir, ls, cat, type, rg, grep, findstr, git grep, git status/diff/log/show, sed or Python "
     "one-liners (rg is not installed here).\n"
     "- pictures (an attachment, a screenshot, an image file): `view_image` with its path\n"
-    "- the web: `web_search`, `web_fetch`; a video (YouTube): `web_video`; GitHub code: `web_github`\n"
+    "- the web, videos, GitHub code: see Web lookup\n"
     "- scratch work (try, install, build, run, a test copy of Ducky): the chat's sandbox, `sandbox_open` "
     "then `sandbox_setup` / `sandbox_clone` / `sandbox_worktree` / `sandbox_run` / `sandbox_launch` / "
     "`sandbox_look` / `sandbox_http` / `sandbox_mcp`; never the project or the OS temp folder\n"
@@ -408,20 +409,22 @@ def bootstrap_system_prompt(
         "it out. Verse-error popups on project open are answered for you; "
         "then fix Verse and build it clean before anything saves the level.\n"
         "\n## Web lookup\n"
-        "When the user wants live facts or pictures, call `web_search` once "
-        "(`images=true` for pictures). Call that tool directly — not `ducky_find_tools` "
-        "and not `ducky_call_tool`. The UEFN listener being offline is not a reason "
-        "to skip it. That tool asks in this chat if needed, then the chat card shows "
-        "the links and pictures. Do not use native WebSearch, the Browser tab, Bash, "
-        "PowerShell, Glob, or the brainrot asset folder. Do not download files. "
-        "If search is denied, stop.\n"
+        "Search with your own web search if you have one, else `web_search`; read pages with "
+        "`web_fetch`. Quick fact: 1 to 2 searches, open the source. Report: 3 to 5 "
+        "`queries` a call, open the sources, PDFs too, then a round for the gaps; two sources for "
+        "what matters. One line per round: what you found. Link each claim to the opened page that "
+        "says it; call a guess an estimate. Off topic: ask differently. `needs_person`: say which "
+        "page needs a click, go on. Pictures: `web_search(images=true)`, no downloads. "
+        "Search denied: stop.\n"
         "A video link (YouTube): `web_video(url)` for the transcript, then `overview=12` and "
         "`frames=[seconds]` for pictures you open with `view_image`; never ask the person to paste "
         "a transcript. Names, repos and numbers shown on screen lead to the real code: "
         "`web_github(action='search', query='\"<exact name>\"')`, then `repo`, `pr`, `read`. "
         "Recipe: `skill_read_subskill(\"ducky\", \"web_research\")`.\n"
         "\n## Sandbox and verifying (HARD)\n"
-        "All scratch work happens in the chat's sandbox (`sandbox_open`): clones, downloads, installs, "
+        "Packages, downloaded programs and foreign repos are fetched and run only in the sandbox, never on "
+        "the person's PC, also with Allow everything and also for one quick try. "
+        "All scratch work happens in the chat's sandbox (`sandbox_open`): "
         "builds, running programs and test copies of Ducky. A file you only read, write or look at needs none. "
         "Before a program over 2 GB (Blender, a compiler, many browsers, a local AI model) look at "
         "`sandbox_stats`; stop it when you won't need it for a while. \"Done\" means the tests that cover the change "

@@ -158,47 +158,8 @@ fn guest(driver: &PodmanDriver, root: bool, script: &str, limit: Duration) -> Re
 }
 
 /// Where Windows has the WSL distro `name` (`HKCU\...\Lxss\{id}`: `BasePath`).
-#[cfg(windows)]
 fn distro_base(name: &str) -> Option<PathBuf> {
-    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ};
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Lxss");
-    let mut lxss: HKEY = std::ptr::null_mut();
-    // SAFETY: `key` ends in NUL and `lxss` takes the one handle, closed below.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut lxss) } != 0 {
-        return None;
-    }
-    let text = |sub: &[u16], value: &str| -> Option<String> {
-        let value = wide(value);
-        let (mut buf, mut bytes) = (vec![0u16; 1024], 2048u32);
-        // SAFETY: `sub` and `value` end in NUL; `buf` holds `bytes` bytes.
-        let status = unsafe { RegGetValueW(lxss, sub.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut bytes) };
-        (status == 0).then(|| String::from_utf16_lossy(&buf[..(bytes as usize / 2).min(buf.len())]).trim_end_matches('\0').to_string())
-    };
-    let mut found = None;
-    for index in 0.. {
-        let (mut id, mut len) = ([0u16; 256], 256u32);
-        // SAFETY: `id` holds `len` characters; the other outputs are not asked for.
-        let status = unsafe { RegEnumKeyExW(lxss, index, id.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
-        match status {
-            0 => {}
-            234 => continue, // ERROR_MORE_DATA: not a distro id
-            _ => break,      // ERROR_NO_MORE_ITEMS, or the key cannot be read
-        }
-        let sub: Vec<u16> = id[..len as usize].iter().copied().chain([0]).collect();
-        if text(&sub, "DistributionName").is_some_and(|n| n.eq_ignore_ascii_case(name)) {
-            found = text(&sub, "BasePath").map(PathBuf::from);
-            break;
-        }
-    }
-    // SAFETY: the handle opened above, closed once.
-    unsafe { RegCloseKey(lxss) };
-    found
-}
-
-#[cfg(not(windows))]
-fn distro_base(_name: &str) -> Option<PathBuf> {
-    None
+    super::vm::start_menu::registered()?.into_iter().find(|distro| distro.name.eq_ignore_ascii_case(name))?.base
 }
 
 /// Podman's name for Ducky's machine among the WSL distros.
@@ -432,7 +393,16 @@ impl Machine for Live {
             return run(engine::limactl(&self.driver.paths).command(&args), engine::CALL_LIMIT).map(drop);
         }
         let args = wsl_size_args(&self.driver.machine, gb);
-        wsl_command(&args.each_ref().map(String::as_str)).map(drop).map_err(|error| in_use(error, &self.other_distros()))
+        let until = Instant::now() + Duration::from_secs(90);
+        loop {
+            let Err(error) = wsl_command(&args.each_ref().map(String::as_str)) else { return Ok(()) };
+            let others = self.other_distros();
+            // With nobody else running, WSL's own VM ends in a minute and lets go of the disk.
+            if !held(&error) || !others.is_empty() || Instant::now() >= until {
+                return Err(in_use(error, &others));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
     }
 
     fn contents(&self) -> Result<Vec<String>, String> {
@@ -457,11 +427,15 @@ fn lima_size_args(machine: &str, gb: u32) -> Vec<String> {
     vec!["edit".into(), "--tty=false".into(), format!("--disk={gb}"), machine.into()]
 }
 
-/// WSL's refusal, with the way out when other distros hold it. Ducky never stops one itself.
-fn in_use(error: String, others: &[String]) -> String {
+/// Whether a refusal says that somebody has the disk open. Windows says 32 in any language.
+fn held(error: &str) -> bool {
     let said = error.to_ascii_lowercase();
-    let held = ["not_stopped", "not stopped", "0x8004032d", "sharing_violation", "in use", "being used", "--shutdown"].iter().any(|word| said.contains(word));
-    if !held || others.is_empty() {
+    ["not_stopped", "not stopped", "0x8004032d", "sharing_violation", "os error 32", "in use", "being used", "--shutdown"].iter().any(|word| said.contains(word))
+}
+
+/// WSL's refusal, with the way out when other distros hold it. Ducky never stops one itself.
+pub(crate) fn in_use(error: String, others: &[String]) -> String {
+    if !held(&error) || others.is_empty() {
         return error;
     }
     format!("WSL can't change the disk while your other Linux distros run: {}. Close them (wsl --terminate <name>), then try again. WSL said: {error}", others.join(", "))
@@ -913,7 +887,13 @@ fn recover() -> Result<(), String> {
 fn wsl_command(args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new(super::wsl::wsl_exe());
     cmd.args(args).env("WSL_UTF8", "1");
-    run(cmd, DISK_LIMIT)
+    let said = run(cmd, DISK_LIMIT);
+    if let [verb, name, ..] = args {
+        if verb.starts_with("--import") {
+            super::vm::start_menu::hide(name);
+        }
+    }
+    said
 }
 
 /// The whole shrink on its own thread: what the tab shows at the end.
@@ -1298,6 +1278,7 @@ mod tests {
         assert!(!code.contains("[\"--shutdown\""), "never all of WSL");
         let others = ["Ubuntu".to_string()];
         assert!(in_use("Error code: Wsl/Service/WSL_E_DISTRO_NOT_STOPPED".into(), &others).contains("Ubuntu"));
+        assert!(in_use("ext4.vhdx: Der Prozess kann nicht zugreifen (os error 32)".into(), &others).contains("Ubuntu"));
         assert_eq!(in_use("disk full".into(), &others), "disk full", "another fault is not blamed on them");
     }
 

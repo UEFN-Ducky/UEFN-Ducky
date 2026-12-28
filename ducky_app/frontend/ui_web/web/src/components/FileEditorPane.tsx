@@ -292,6 +292,9 @@ export function FileEditorPane({ relativePath }: FileEditorPaneProps) {
   }, []);
 
   const kind = classifyFilePath(relativePath);
+  // No project is selected, and none is on its way: the editors need one, so a file that opens
+  // without it (a chat's sandbox file) is shown read-only instead of loading forever.
+  const withoutProject = verseEnabled !== null && !projectRoot;
 
   // Images / audio / video first — never open as hex/Monaco.
   if (kind === "image" || isImageFilePath(relativePath)) {
@@ -338,6 +341,7 @@ export function FileEditorPane({ relativePath }: FileEditorPaneProps) {
         />
       );
     }
+    if (withoutProject) return <ReadOnlyFilePane key={relativePath} relativePath={relativePath} />;
     if (!projectRoot) {
       return <DuckyParadeOverlay size="sm" label="Loading" />;
     }
@@ -350,12 +354,13 @@ export function FileEditorPane({ relativePath }: FileEditorPaneProps) {
     return <DuckyParadeOverlay size="sm" label="Loading" />;
   }
 
+  if (withoutProject && kind !== "binary") {
+    return <ReadOnlyFilePane key={relativePath} relativePath={relativePath} />;
+  }
+
   const readOnly = isPanelReadOnlyFile(relativePath);
 
   if (verseEnabled && isVerseFile(relativePath)) {
-    if (!projectRoot) {
-      return <DuckyParadeOverlay size="sm" label="Loading" />;
-    }
     return (
       <Suspense fallback={<DuckyParadeOverlay size="sm" label="Loading" />}>
         <div className="file-editor-pane file-editor-pane-layout">
@@ -367,9 +372,6 @@ export function FileEditorPane({ relativePath }: FileEditorPaneProps) {
 
   // Text (including .gitignore / Makefile / extensionless candidates) → Monaco.
   if (verseEnabled && (isEditableTextFile(relativePath) || kind === "text")) {
-    if (!projectRoot) {
-      return <DuckyParadeOverlay size="sm" label="Loading" />;
-    }
     return (
       <GuardedTextEditor key={relativePath} relativePath={relativePath} projectRoot={projectRoot} readOnly={readOnly} />
     );

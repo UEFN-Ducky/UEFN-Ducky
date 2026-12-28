@@ -427,11 +427,12 @@ pub(super) mod tests {
         }
     }
 
-    /// Linux and macOS have one; on Windows it is Git's.
+    /// Linux and macOS have one; on Windows it is Git's alone: a Perl made for Windows (Strawberry)
+    /// plays `fork` with threads, and a passed connection hangs in it.
     fn perl() -> Option<String> {
-        let git = std::env::var("ProgramFiles").map(|p| format!("{p}\\Git\\usr\\bin\\perl.exe")).unwrap_or_default();
+        let exe = if cfg!(windows) { std::env::var("ProgramFiles").map(|p| format!("{p}\\Git\\usr\\bin\\perl.exe")).unwrap_or_default() } else { "perl".into() };
         let works = |exe: &str| Command::new(exe).args(["-MIO::Socket::INET", "-e", "1"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-        let found = ["perl".to_string(), git].into_iter().find(|exe| !exe.is_empty() && works(exe));
+        let found = Some(exe).filter(|exe| !exe.is_empty() && works(exe));
         assert!(found.is_some() || cfg!(windows), "these tests run the gate's script: install perl");
         found
     }

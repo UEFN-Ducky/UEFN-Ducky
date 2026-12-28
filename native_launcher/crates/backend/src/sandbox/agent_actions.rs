@@ -687,7 +687,9 @@ mod tests {
         assert_eq!(answered(restart(&ops))["job_id"], job["job_id"], "a retry while it runs is the same job");
         engine.unblock();
         let id = job["job_id"].as_u64().unwrap();
+        let began = std::time::Instant::now();
         while status(&ops, &me("chat-a"), id)["phase"] != "succeeded" {
+            assert!(began.elapsed() < Duration::from_secs(30), "the job did not end well in 30 s");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(engine.runs().len(), 2);

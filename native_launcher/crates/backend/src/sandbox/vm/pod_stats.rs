@@ -122,7 +122,9 @@ mod look_tests {
 
     /// A look that is slow until let go: no sleep a stalled PC could outlast.
     fn wait_while(held: &AtomicBool) {
+        let began = std::time::Instant::now();
         while held.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(30), "nobody let the look go in 30 s");
             std::thread::sleep(Duration::from_millis(1));
         }
     }

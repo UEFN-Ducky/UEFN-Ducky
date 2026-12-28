@@ -572,6 +572,11 @@
   overflow-wrap: break-word;
 }
 
+/* A table inside the answer to the person's message has the answer's color. */
+.is-answer .rich-table-td {
+  color: var(--chat-answer-color, var(--fg));
+}
+
 .rich-table tbody tr:last-child .rich-table-td {
   border-bottom: none;
 }
@@ -1034,7 +1039,6 @@
 
 .rich-stats:has(.rich-stats-nums) .rich-stats-programs {
   padding-left: 2em;
-  border-left: 1px solid var(--chat-border-color, var(--border));
 }
 
 .rich-stats-programs-head {

@@ -275,13 +275,23 @@ impl Line {
 /// `text` of the line of `at` without the times inside it: a line that reached the engine in
 /// pieces (a long one, or one with a break in it) is given with a time before each piece, stuck to
 /// the piece before (seen live: eight in a line of 40,000 letters). A program's own time stays: it
-/// stands after a space or a sign like `=`, or is of another moment.
+/// was written before the engine got its piece, so it is older than the engine's time before it.
+/// After a space or a sign like `=`, where a program's times stand, only the next moment counts:
+/// a time to come (`expires=`) stays too.
 fn whole(text: &str, at: f64) -> std::borrow::Cow<'_, str> {
     static PIECE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r#"([^\s=:,;"'\[({<|])(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}(?:Z|[+-]\d\d:\d\d)) "#).expect("a time"));
-    PIECE.replace_all(text, |found: &regex::Captures| match stamp(&found[2]) {
-        Some(piece) if (piece - at).abs() < 60.0 => found[1].to_string(),
-        _ => found[0].to_string(),
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}(?:Z|[+-]\d\d:\d\d)) ").expect("a time"));
+    let mut last = at;
+    PIECE.replace_all(text, |found: &regex::Captures| {
+        let before = text[..found.get(0).map_or(0, |m| m.start())].chars().next_back();
+        let apart = before.is_none_or(|c| c.is_whitespace() || "=:,;\"'[({<|".contains(c));
+        match stamp(&found[1]) {
+            Some(piece) if piece >= last && piece - last < if apart { 1.0 } else { 60.0 } => {
+                last = piece;
+                String::new()
+            }
+            _ => found[0].to_string(),
+        }
     })
 }
 
@@ -290,9 +300,12 @@ pub fn shown(raw: &str) -> String {
     crate::api::privacy::scrub(&plain_terminal_text(raw))
 }
 
-/// `podman logs` with each line's time, for the last `tail` lines (None: all) within `span`.
-fn log_args(container: &str, tail: Option<usize>, span: Span) -> Vec<String> {
-    let mut args = vec!["logs".to_string(), "--timestamps".into()];
+/// `podman logs`, with each line's time if `times`, for the last `tail` lines (None: all) within `span`.
+fn log_args(container: &str, tail: Option<usize>, span: Span, times: bool) -> Vec<String> {
+    let mut args = vec!["logs".to_string()];
+    if times {
+        args.push("--timestamps".into());
+    }
     if let Some(tail) = tail {
         args.extend(["--tail".into(), tail.to_string()]);
     }
@@ -323,7 +336,7 @@ pub fn read_container(engine: Option<&dyn Engine>, row: &ContainerRow, tail: usi
     let now = paths::now();
     // The engine reads from the last line's millisecond on; its own lines are dropped below.
     let from = Span { since: after.map(|at| at - 0.001).or(span.since), until: span.until };
-    let job = JobSpec { program: "podman".into(), args: log_args(&row.container, Some(tail), from), cwd: None, env: Vec::new(), timeout: vm_logs::TIMEOUT };
+    let job = JobSpec { program: "podman".into(), args: log_args(&row.container, Some(tail), from, true), cwd: None, env: Vec::new(), timeout: vm_logs::TIMEOUT };
     let op = OperationKey(format!("logs-{}", crate::api::uuid4()));
     let out = engine.run(&op, &OwnerKey::new(row.conv_id.as_str(), row.conv_id.as_str()), &job).map_err(|error| error.to_string())?;
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -552,8 +565,8 @@ pub struct Saved {
 }
 
 /// Copies a log line by line, each as the screen shows it ([`shown`]); one line is in memory
-/// at a time. `stamped`: each line starts with the engine's time, kept only with `times`.
-pub fn write_log(from: impl Read, to: impl Write, stamped: bool, times: bool) -> io::Result<Saved> {
+/// at a time. `times`: each line starts with the engine's time.
+pub fn write_log(from: impl Read, to: impl Write, times: bool) -> io::Result<Saved> {
     let (mut from, mut to, mut out) = (io::BufReader::new(from), io::BufWriter::new(to), Saved::default());
     let (mut raw, mut starts) = (Vec::new(), true);
     loop {
@@ -565,9 +578,8 @@ pub fn write_log(from: impl Read, to: impl Write, stamped: bool, times: bool) ->
         let line = String::from_utf8_lossy(&raw);
         let line = line.trim_end_matches(['\n', '\r']);
         let (head, rest) = line.split_once(' ').unwrap_or((line, ""));
-        let mut text = match stamp(head).filter(|_| stamped && starts) {
-            Some(at) if times => format!("{head} {}", shown(&whole(rest, at))),
-            Some(at) => shown(&whole(rest, at)),
+        let mut text = match stamp(head).filter(|_| times && starts) {
+            Some(at) => format!("{head} {}", shown(&whole(rest, at))),
             None => shown(line),
         };
         out.lines += u64::from(starts);
@@ -599,17 +611,18 @@ fn to_file(dest: &Path, fill: impl FnOnce(&std::fs::File) -> Result<Saved, Strin
 }
 
 /// A container's log from the engine into `dest`. Both streams go through one pipe, so their
-/// lines keep the order they were written in, and nothing but one line is held here.
+/// lines keep the order they were written in, and nothing but one line is held here. Without
+/// `times` the engine is asked for none: it puts a line's pieces together itself.
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn save_container(podman: &EngineCmd, container: &str, span: Span, times: bool, dest: &Path) -> Result<Saved, String> {
     let why = |error: io::Error| format!("The engine's log could not be read: {error}");
     to_file(dest, |file| {
         let (reader, writer) = io::pipe().map_err(why)?;
-        let mut cmd = podman.command(&log_args(container, None, span));
+        let mut cmd = podman.command(&log_args(container, None, span, times));
         cmd.stdin(std::process::Stdio::null()).stdout(writer.try_clone().map_err(why)?).stderr(writer);
         let mut child = cmd.spawn().map_err(why)?;
         drop(cmd); // it holds the pipe's writing end: the read would never end
-        let saved = write_log(reader, file, true, times);
+        let saved = write_log(reader, file, times);
         if saved.is_err() {
             let _ = child.kill();
         }
@@ -665,10 +678,10 @@ impl Source {
             }
             Source::File(log) => {
                 let from = std::fs::File::open(log).map_err(|_| NO_SAVED_OUTPUT.to_string())?;
-                to_file(dest, |to| write_log(from, to, false, false).map_err(why))
+                to_file(dest, |to| write_log(from, to, false).map_err(why))
             }
-            Source::Run(pages) => to_file(dest, |to| write_log(pages, to, false, false).map_err(why)),
-            Source::Shown(text) => to_file(dest, |to| write_log(text.as_bytes(), to, false, false).map_err(why)),
+            Source::Run(pages) => to_file(dest, |to| write_log(pages, to, false).map_err(why)),
+            Source::Shown(text) => to_file(dest, |to| write_log(text.as_bytes(), to, false).map_err(why)),
         }
     }
 }
@@ -1045,17 +1058,27 @@ mod tests {
         let (at, next) = ("2023-11-14T22:13:20.250000001+01:00", "2023-11-14T22:13:20.250400000+01:00");
         assert_eq!(text(&format!("{at} aaa{next} bbb{next} ccc")), "aaabbbccc");
         assert_eq!(text(&format!("{at} Grüße 📚{next} 2")), "Grüße 📚2");
-        // A program's own times: after a space or a sign, or of another moment.
-        for own in [format!("done at {next} ok"), format!("ts={next} level=info"), format!("[{next} x]"), "v12022-11-14T22:13:20.250400000Z old".to_string()] {
+        // A piece may end after a space or a sign.
+        assert_eq!(text(&format!("{at} line 7 of {next} 7000")), "line 7 of 7000");
+        assert_eq!(text(&format!("{at} a={next} 1 b{next} c")), "a=1 bc");
+        // A program's own times: written before the engine got them, or of another moment.
+        let (own, later) = ("2023-11-14T22:13:20.249900000+01:00", "2023-11-14T22:13:50.250400000+01:00");
+        for own in [format!("{own} up"), format!("done at {own} ok"), format!("ts={own} level=info"), format!("[{own} x]"), format!("expires={later} ok"), "v12022-11-14T22:13:20.250400000Z old".to_string()] {
             assert_eq!(text(&format!("{at} {own}")), own);
         }
+        // In a later piece too: older than that piece's time.
+        assert_eq!(text(&format!("{at} aaa{next} at 2023-11-14T22:13:20.250300000+01:00 ok")), "aaaat 2023-11-14T22:13:20.250300000+01:00 ok");
         // The saved file has the same words.
         let mut out = Vec::new();
-        write_log(format!("{at} aaa{next} bbb\n").as_bytes(), &mut out, true, true).unwrap();
+        write_log(format!("{at} aaa{next} bbb\n").as_bytes(), &mut out, true).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!("{at} aaabbb\n"));
+        // Without times the engine is asked for none.
+        let all = Span::default();
+        assert_eq!(log_args("web", None, all, false), ["logs", "web"]);
+        assert_eq!(log_args("web", None, all, true), ["logs", "--timestamps", "web"]);
     }
 
-    /// `count` stamped lines made as they are read: never all in memory.
+    /// `count` lines made as they are read: never all in memory.
     struct Many {
         next: u32,
         count: u32,
@@ -1068,7 +1091,7 @@ mod tests {
             if got > 0 || self.next == self.count {
                 return Ok(got);
             }
-            self.line = io::Cursor::new(format!("2023-11-14T22:13:20Z line {}\n", self.next).into_bytes());
+            self.line = io::Cursor::new(format!("line {}\n", self.next).into_bytes());
             self.next += 1;
             self.line.read(buf)
         }
@@ -1080,14 +1103,14 @@ mod tests {
         let dest = dir.join("shop-api.log");
         std::fs::write(&dest, "an older save").unwrap();
         let many = Many { next: 0, count: 20_000, line: io::Cursor::default() };
-        let saved = to_file(&dest, |to| write_log(many, to, true, false).map_err(|e| e.to_string())).unwrap();
+        let saved = to_file(&dest, |to| write_log(many, to, false).map_err(|e| e.to_string())).unwrap();
         let text = std::fs::read_to_string(&dest).unwrap();
         assert_eq!((saved.lines, saved.bytes), (20_000, text.len() as u64));
         assert!(text.starts_with("line 0\nline 1\n") && text.ends_with("line 19999\n"));
         // With times, and a line longer than one piece stays one line.
         let mut out = Vec::new();
         let long = format!("2023-11-14T22:13:20Z {}\nend", "x".repeat(LINE_BYTES as usize + 10));
-        assert_eq!(write_log(long.as_bytes(), &mut out, true, true).unwrap().lines, 2);
+        assert_eq!(write_log(long.as_bytes(), &mut out, true).unwrap().lines, 2);
         assert_eq!(String::from_utf8(out).unwrap(), long);
         // A save that fails leaves the file and no scrap.
         assert!(to_file(&dest, |_| Err("stopped".into())).is_err());
@@ -1100,7 +1123,7 @@ mod tests {
     fn a_secret_is_masked_in_the_file() {
         let raw = "2023-11-14T22:13:20Z login password=hunter22 ok\n\x1b[32mAuthorization: Bearer abcdefgh.12345\x1b[0m\n";
         let mut out = Vec::new();
-        write_log(raw.as_bytes(), &mut out, true, true).unwrap();
+        write_log(raw.as_bytes(), &mut out, true).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains("hunter22") && !text.contains("abcdefgh") && !text.contains('\x1b'), "{text}");
         assert!(text.starts_with("2023-11-14T22:13:20Z login password="), "{text}");
@@ -1120,11 +1143,13 @@ mod tests {
         assert_eq!(save("", "", json!({"job": "nope"})).await["code"], "not_found");
         // Shown lines need no row; with no window the job says so, once.
         let job = save("", "", json!({"lines": ["a", "b"]})).await["job"]["id"].as_str().unwrap().to_string();
+        let began = std::time::Instant::now();
         let ended = loop {
             let out = save("", "", json!({"job": job})).await;
             if out["job"]["state"] != "running" {
                 break out;
             }
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "the save still ran after 30 s");
             tokio::task::yield_now().await;
         };
         assert_eq!((ended["job"]["state"].clone(), ended["job"]["error"].clone()), (json!("failed"), json!(NO_WINDOW)));

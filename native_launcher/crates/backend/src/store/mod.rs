@@ -24,6 +24,8 @@ pub mod memory;
 pub mod messages;
 pub mod migrate;
 pub mod misc;
+#[cfg(not(windows))]
+pub mod os_keyring;
 pub mod plans;
 pub mod plugin_data;
 pub mod plugin_kv;

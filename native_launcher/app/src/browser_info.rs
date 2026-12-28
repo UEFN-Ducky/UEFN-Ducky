@@ -170,7 +170,7 @@ fn pick_pane(wanted: &str) -> Option<String> {
             // A pane that is not open never borrows a sibling's padlock.
             return pool.iter().find(|x| x.visible && x.css[2] > 0.0).or(pool.first()).map(|x| x.id.clone());
         }
-        let any = || p.list.iter().find(|x| !downloads::is_unseen(&x.id));
+        let any = || p.list.iter().find(|x| !downloads::is_unseen(&x.id) && !super::reader::is_reader(&x.id));
         p.list.iter().find(|x| x.visible && x.css[2] > 0.0).or_else(any).map(|x| x.id.clone())
     })
 }

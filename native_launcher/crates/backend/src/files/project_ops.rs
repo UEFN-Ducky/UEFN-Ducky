@@ -19,6 +19,7 @@ use super::editor;
 use super::paths::{island_root, pyrepr, real_path, rel_from_root};
 use super::writer::{Change, Ctx, Op, WriteResult, Writer};
 use crate::api::file_kinds::{classify, classify_by_name, file_name, is_known_text_filename, stem_suffix};
+use crate::bridge::import_check;
 
 pub const CONTENT_DIR: &str = "Content";
 pub const ROOTS_PATH: &str = "__roots__";
@@ -489,6 +490,13 @@ impl<'a> Ops<'a> {
                 errors.push(format!("{name}: cannot copy a folder into itself"));
                 continue;
             }
+            // UEFN imports a model dropped into its Content folder: a broken one stays out.
+            if !self.folder && !is_dir && import_check::is_model(&source) {
+                if let Err(why) = import_check::check(&source) {
+                    errors.push(why);
+                    continue;
+                }
+            }
             let dest = dir.join(dedupe(&dir, &name, is_dir));
             match self.apply(Op::Import { from: source }, &dest, "import_external_entries") {
                 Ok(_) => created.push(self.rel_of(&dest)),
@@ -673,6 +681,44 @@ mod tests {
         assert_eq!(purge_stale_trash(&data, &opened), 1);
         assert!(!root.join(TRASH_DIR_NAME).exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// UEFN watches its Content folder: a file shows up there whole, and a broken model never.
+    #[test]
+    fn a_dropped_file_arrives_whole_and_a_broken_model_stays_out() {
+        const BIG: usize = 64 << 20;
+        let (root, other, outside) = (island("drop"), island("dropfolder"), island("dropsource"));
+        fs::write(outside.join("half.fbx"), "; FBX 7.4.0 project file\nObjects:  {\n").unwrap();
+        fs::write(outside.join("note.txt"), "").unwrap();
+        fs::write(outside.join("big.wav"), vec![7u8; BIG]).unwrap();
+        fs::create_dir_all(outside.join("set/deep")).unwrap();
+        fs::write(outside.join("set/deep/paint.png"), "p").unwrap();
+        let sources: Vec<String> = ["half.fbx", "note.txt", "set", "big.wav"].iter().map(|n| outside.join(n).to_string_lossy().into_owned()).collect();
+        let arriving = root.join("Content/big.wav");
+        let first_seen = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until {
+                if let Ok(meta) = fs::metadata(&arriving) {
+                    return meta.len() as usize;
+                }
+            }
+            0
+        });
+        let w = writer(&root);
+        let done = Ops::new(&w, false, None).import("Content", &sources).unwrap();
+        assert_eq!(done["paths"], json!(["Content/note.txt", "Content/set", "Content/big.wav"]));
+        assert_eq!(done["errors"], json!(["half.fbx is cut off: its end is missing. Export or download it again."]));
+        assert_eq!(first_seen.join().unwrap(), BIG, "never seen half copied");
+        assert_eq!(fs::read_to_string(root.join("Content/set/deep/paint.png")).unwrap(), "p");
+        let names = |dir: &Path| fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp")).count();
+        assert_eq!(names(&root.join("Content")) + names(&root.join("Content/set/deep")), 0, "no temp file is left");
+        // Any other folder takes any file.
+        let w = Writer { other_roots: vec![other.clone()], ..writer(&root) };
+        let done = Ops::at(&w, &other, None).import("Content", &sources[..1]).unwrap();
+        assert_eq!((&done["paths"], &done["errors"]), (&json!(["Content/half.fbx"]), &json!([])));
+        for dir in [&root, &other, &outside] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

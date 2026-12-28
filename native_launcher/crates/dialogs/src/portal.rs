@@ -68,7 +68,7 @@ pub fn portal(call: &PortalCall) -> Option<Vec<PathBuf>> {
 }
 
 /// A message box; true when the person picked OK / Yes.
-// ponytail: the portal has no message dialog, so rfd asks zenity / kdialog here; no box
+// ponytail: the portal has no message dialog, so rfd asks zenity here; no box
 // at all without one (returns false), which only matters on a bare window manager.
 pub fn message(title: &str, text: &str, ask: bool) -> bool {
     let buttons = if ask { rfd::MessageButtons::YesNo } else { rfd::MessageButtons::Ok };

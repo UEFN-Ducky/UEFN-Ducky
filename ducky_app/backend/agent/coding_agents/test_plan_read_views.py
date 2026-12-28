@@ -119,7 +119,8 @@ def test_get_plan_outline_and_section_views(big_plan):
     ids = [n['id'] for n in section['section']['children']]
     assert section['ok'] and section['n'] == '1' and ids[:2] == ['a1', 'a2'] and len(ids) == 42
     assert all('Long notes.' in n['body_markdown'] for n in section['section']['children'][2:])
-    assert 'S40' not in json.dumps(section) and section['progress']['total'] == 42
+    # The caller's own next step (S40, in the other section) is named beside the section, not in it.
+    assert 'S40' not in json.dumps(section['section']) and section['progress']['total'] == 42
     assert not json.loads(panel.ducky_get_plan(chat_id='coord', section='nope'))['ok']
 
 

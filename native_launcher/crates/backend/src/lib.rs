@@ -220,6 +220,11 @@ pub fn router(data_dir: PathBuf) -> Router {
 }
 
 fn routes(api: Arc<api::Api>) -> Router {
+    routes_under(api, guard::CALL_LIMIT)
+}
+
+/// [`routes`], with `limit` for every route that sets none of its own.
+fn routes_under(api: Arc<api::Api>, limit: Duration) -> Router {
     // For the web tools' permission questions.
     tools_web::keep_app(&api);
     let routes = Router::new()
@@ -263,9 +268,14 @@ fn routes(api: Arc<api::Api>) -> Router {
         engine = engine.route(&format!("/__panel_api/{method}"), post(call));
     }
     let engine = guard::wrap(engine.with_state(Arc::clone(&api)), SANDBOX_CALL_LIMIT);
+    // An agent's sandbox tool from the Python tool server (`sandbox_tools.py`): a build or a
+    // clone runs inside its call and has its own limit there. No page calls it.
+    let tool = |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, "sandbox_call", headers, body);
+    let tool = Router::new().route("/__panel_api/sandbox_call", post(tool)).with_state(Arc::clone(&api));
+    let engine = engine.merge(guard::wrap(tool, SANDBOX_TOOL_LIMIT));
     // The page's media and plugin files stream (a video plays for minutes): no call limit.
     let files = files::serve::routes(Arc::clone(&api)).route("/__panel_open_files", post(open_files));
-    guard::wrap(routes, guard::CALL_LIMIT).merge(engine).merge(waits.with_state(api)).merge(files).merge(mcp)
+    guard::wrap(routes, limit).merge(engine).merge(waits.with_state(api)).merge(files).merge(mcp)
         // A message's files go inline as base64: axum's own 2 MB cap refused them. Big, not
         // unlimited: the largest is a 200 MB video (Settings → Videos), ~270 MB as base64,
         // and with no cap at all one request could take every byte of memory.
@@ -401,6 +411,9 @@ fn island_alert(title: &str, status: &str, detail: &str) {
 /// How long a Sandbox tab call may run: several engine commands, each with its own minute
 /// (`sandbox::vm::engine`), where [`guard::CALL_LIMIT`] is shorter than one of them.
 const SANDBOX_CALL_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long an agent's sandbox tool may run over `sandbox_call`: past the longest wait of its
+/// caller (`_TIMEOUTS` in `sandbox_tools.py`), so the caller's own limit ends it first.
+const SANDBOX_TOOL_LIMIT: Duration = Duration::from_secs(65 * 60);
 
 async fn own_limit(api: State<Arc<api::Api>>, method: &str, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     api::router::call(api, Path(method.to_string()), headers, body).await
@@ -524,9 +537,7 @@ async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<Str
         "steer_take" => ok(panel_chats::steer::hand_over(&conv_id).await),
         "steer_ack" => {
             let shown = STEER.lock().unwrap_or_else(|e| e.into_inner()).ack(&conv_id, &text("lease_id"));
-            if !shown.is_empty() {
-                api.publish(shown);
-            }
+            panel_chats::steer::show(api, &conv_id, shown).await;
             Some(rpc_reply(StatusCode::OK, json!({"ok": true, "result": {"ok": true}})))
         }
         "steer_pending" => ok(json!({"pending": STEER.lock().unwrap_or_else(|e| e.into_inner()).has_queued(&conv_id, now())})),
@@ -736,11 +747,11 @@ pub fn unpublished_mcp_token() -> Option<String> {
     (!publishes).then(mcp::server::unpublished_token)
 }
 
-async fn publish_mcp(origin: &str) {
+async fn publish_mcp(origin: &str, api: &Arc<api::Api>) {
     if !publishes_mcp(std::env::var("DUCKY_MCP_PUBLISH").ok().as_deref(), std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()) {
         return;
     }
-    match mcp::server::start(origin).await {
+    match mcp::server::start(origin, api).await {
         Ok(()) => MCP.store(true, Ordering::Relaxed),
         Err(why) => eprintln!("agents' MCP not published: {why}"),
     }
@@ -920,7 +931,7 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     }
     let origin = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let _ = plugins::ORIGIN.set(origin.clone());
-    publish_mcp(&origin).await;
+    publish_mcp(&origin, &api).await;
     // The plugin host: its pool now, so the plugin methods reach it. Its processes start
     // with the first call, or at once when the launcher names Rust's (`DUCKY_PLUGIN_HOST=rust`).
     // ponytail: until then Python's app may load the same plugins in its own process.
@@ -1065,6 +1076,48 @@ mod tests {
         let routed: Value = serde_json::from_str(&reply.text().await.unwrap()).expect("the method's JSON answer");
         assert_eq!(routed.get("ok"), direct.get("ok"), "{routed} / {direct}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every sandbox tool over `sandbox_call` was cut at the 30 s of the other routes, while its
+    /// caller waited up to an hour for it.
+    #[tokio::test]
+    async fn a_long_sandbox_tool_is_answered_where_another_call_is_cut() {
+        use api::{Method, Reach};
+        let slow = || Method {
+            run: |_, _| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    Ok(json!({"ok": true, "output": "built"}))
+                })
+            },
+            reach: Reach::ThisPc,
+        };
+        let (_, dir) = api_in("sandbox-tool");
+        let methods = std::collections::HashMap::from([("sandbox_call", slow()), ("list_workflows", slow())]);
+        let api = api::Api::new(Arc::new(store::http::Repos::new(dir.clone())), methods);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/__panel_api", listener.local_addr().unwrap());
+        // The real routes, with a short limit in place of the 30 s.
+        tokio::spawn(async move { axum::serve(listener, routes_under(api, Duration::from_millis(100))).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ask = |method: &str, args: Value| client.post(format!("{base}/{method}")).header("content-type", "application/json").body(json!({"args": args}).to_string()).send();
+        let (tool, other) = tokio::join!(ask("sandbox_call", json!({"name": "run", "args": {}})), ask("list_workflows", json!({})));
+        let tool = tool.unwrap();
+        assert_eq!(tool.status(), reqwest::StatusCode::OK);
+        let said = tool.text().await.unwrap();
+        assert!(said.contains("built"), "{said}");
+        assert_eq!(other.unwrap().status(), reqwest::StatusCode::GATEWAY_TIMEOUT);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_sandbox_tools_route_outlasts_its_python_caller() {
+        let source = include_str!("../../../../ducky_app/backend/tools/core/sandbox_tools.py");
+        let table = source.split_once("\n_TIMEOUTS = {").expect("the table").1.split_once('}').unwrap().0;
+        let waits: Vec<f64> = table.split(',').filter(|row| !row.trim().is_empty()).map(|row| row.rsplit(':').next().unwrap().trim().parse().expect(row)).collect();
+        let longest = waits.iter().copied().fold(0.0, f64::max);
+        assert!(waits.len() > 10 && longest >= 3600.0, "{waits:?}");
+        assert!(SANDBOX_TOOL_LIMIT.as_secs_f64() > longest, "{longest}");
     }
 
     #[tokio::test]

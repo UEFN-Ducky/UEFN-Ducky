@@ -1,8 +1,10 @@
 import { cachedChatStats } from "../hooks/chatMessagesCache";
 import { mountedChatPanes } from "../hooks/chatRun/backgroundRuns";
+import { panelMemoryStats, type PanelMemoryStats } from "../plugin-ui/panelMemory";
 
-/** What the window's page holds: script heap, page elements and kept chats. */
-export type MemoryStats = {
+/** What the window's page holds: script heap, page elements, kept chats and, outside the
+ *  script heap, what its plugin panels say they hold. */
+export type MemoryStats = PanelMemoryStats & {
   /** Chromium's `performance.memory`; null where the browser has none. */
   js_heap_mb: number | null;
   dom_nodes: number;
@@ -24,5 +26,6 @@ export function memoryStats(): MemoryStats {
     cached_chats: cached.chats,
     cached_chat_mb: mb(cached.bytes),
     mounted_chat_panes: mountedChatPanes(),
+    ...panelMemoryStats(),
   };
 }

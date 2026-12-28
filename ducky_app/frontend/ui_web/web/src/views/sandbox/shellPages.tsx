@@ -119,9 +119,7 @@ export function NetworksShell(page: SandboxPageProps) {
   return (
     <>
       <Part name="Networks"><NetworksPage {...page} api={networkApi} /></Part>
-      <div style={{ marginTop: 12 }}>
-        <Part name="Proxy, certificates and mirrors"><ProxyCard api={proxyApi} /></Part>
-      </div>
+      <Part name="Proxy, certificates and mirrors"><ProxyCard api={proxyApi} /></Part>
     </>
   );
 }

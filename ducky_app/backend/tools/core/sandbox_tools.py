@@ -10,16 +10,22 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
 from typing import Any, Literal
 
 from backend.server import mcp
 from backend.util.json_util import tool_json
 
-# Long steps (a build, a runtime download) may run this long before the window answers.
-_TIMEOUTS = {"run": 3700.0, "setup": 1200.0, "worktree": 900.0, "clone": 900.0, "fetch": 900.0, "mcp": 1800.0,
-             "copy_in": 330.0, "debug": 330.0, "image_report": 630.0, "models": 1830.0,
-             "stack_job": 630.0, "k8s_port": 330.0, "template": 630.0, "image_save": 630.0}
+# Long steps (a build, a runtime download) may run this long before the window answers, every
+# other call 180 s. The window's route outlasts them all (SANDBOX_TOOL_LIMIT in lib.rs).
+_TIMEOUTS = {"run": 3700.0, "output": 1860.0, "setup": 1200.0, "worktree": 900.0, "clone": 900.0, "fetch": 900.0,
+             "mcp": 1800.0, "copy_in": 330.0, "debug": 330.0, "image_report": 630.0, "models": 1830.0,
+             "stack_job": 630.0, "k8s_port": 330.0, "template": 630.0, "image_save": 630.0,
+             "image_build": 1830.0, "container_create": 330.0, "service_action": 330.0,
+             "stack_up": 630.0, "stack_down": 330.0, "volume_attach": 630.0, "volume_detach": 630.0,
+             "kube_apply": 630.0, "kube_delete": 330.0,
+             "k8s_start": 630.0, "k8s": 330.0, "k8s_load": 630.0, "k8s_stop": 330.0}
 
 
 def _chat() -> str:
@@ -29,6 +35,13 @@ def _chat() -> str:
         return _resolve_ask_user_conv_id()
     except Exception:
         return ""
+
+
+def _took_too_long(call: str) -> dict[str, Any]:
+    return {"ok": False, "error": f"sandbox_{call} took longer than its answer may take. Ducky is open, and the work may "
+                                  "still go on or wait for the person's Allow card. Look before you start it again: "
+                                  "sandbox_output for a run, sandbox_job_status for a job, sandbox_open for what "
+                                  "happened in this sandbox so far."}
 
 
 def _forward(call: str, /, **args: Any) -> dict[str, Any]:
@@ -50,6 +63,10 @@ def _forward(call: str, /, **args: Any) -> dict[str, Any]:
     try:
         with urllib.request.urlopen(req, timeout=_TIMEOUTS.get(call, 180.0)) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return _took_too_long(call) if exc.code == 504 else {"ok": False, "error": f"Ducky's window refused the call ({exc})."}
+    except TimeoutError:  # connected, no answer in time; a window that can't be reached is a URLError
+        return _took_too_long(call)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"Ducky's window didn't answer ({exc}). Is Ducky open?"}
     result = payload.get("result", payload) if isinstance(payload, dict) else None

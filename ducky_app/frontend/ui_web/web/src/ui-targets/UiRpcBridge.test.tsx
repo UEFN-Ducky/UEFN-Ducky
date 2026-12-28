@@ -3,12 +3,19 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "../types/panel";
 
-let handler: ((event: AgentEvent) => void) | null = null;
+let batched: ((event: AgentEvent) => void) | null = null;
+let immediate: ((event: AgentEvent) => void) | null = null;
+/** An event as the bus hands it on: at once, then again with the next frame. */
+const handler = (event: AgentEvent) => { immediate?.(event); batched?.(event); };
 vi.mock("../hooks/useAgentEventBus", () => ({
   installAgentEventBus: vi.fn(),
   subscribeAgentEvents: (fn: (event: AgentEvent) => void) => {
-    handler = fn;
-    return () => { handler = null; };
+    batched = fn;
+    return () => { batched = null; };
+  },
+  subscribeAgentEventsImmediate: (fn: (event: AgentEvent) => void) => {
+    immediate = fn;
+    return () => { immediate = null; };
   },
 }));
 const api = {
@@ -27,7 +34,7 @@ vi.mock("../hooks/onApiReady", () => ({
 import { UI_CLIENT_ID, UiRpcBridge } from "./UiRpcBridge";
 
 const request = (id: string, method: string, params: Record<string, unknown>) =>
-  handler?.({ type: "ui_rpc_request", request_id: id, method, params } as unknown as AgentEvent);
+  handler({ type: "ui_rpc_request", request_id: id, method, params } as unknown as AgentEvent);
 
 beforeEach(() => render(<UiRpcBridge />));
 afterEach(() => {
@@ -60,7 +67,7 @@ describe("which window answers", () => {
     const { countAskUserSessionsForConv } = await import("../ask-user");
     request("r7", "ask_user", { conv_id: "c1", questions: [{ id: "agent_permission", prompt: "Allow?", options: [{ id: "once", label: "Allow once" }] }] });
     await waitFor(() => expect(countAskUserSessionsForConv("c1")).toBe(1));
-    handler?.({ type: "ui_rpc_settled", request_id: "r7" } as unknown as AgentEvent);
+    handler({ type: "ui_rpc_settled", request_id: "r7" } as unknown as AgentEvent);
     await waitFor(() => expect(countAskUserSessionsForConv("c1")).toBe(0));
     await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("r7", { error: "answered in another window" }));
   });
@@ -75,10 +82,10 @@ describe("which window answers", () => {
     render(<UiRpcBridge />);
     const { countAskUserSessionsForConv } = await import("../ask-user");
     await waitFor(() => expect(countAskUserSessionsForConv("restored")).toBe(1));
-    handler?.(event);
+    handler(event);
     await waitFor(() => expect(countAskUserSessionsForConv("restored")).toBe(1));
     expect(api.ui_rpc_respond).not.toHaveBeenCalledWith("replayed", expect.anything());
-    handler?.({ type: "ui_rpc_settled", request_id: "replayed" } as unknown as AgentEvent);
+    handler({ type: "ui_rpc_settled", request_id: "replayed" } as unknown as AgentEvent);
     await waitFor(() => expect(countAskUserSessionsForConv("restored")).toBe(0));
   });
 
@@ -87,7 +94,7 @@ describe("which window answers", () => {
     let release!: (events: AgentEvent[]) => void;
     api.ui_rpc_pending_questions.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
     render(<UiRpcBridge />);
-    handler?.({ type: "ui_rpc_settled", request_id: "already-answered" } as unknown as AgentEvent);
+    handler({ type: "ui_rpc_settled", request_id: "already-answered" } as unknown as AgentEvent);
     release([{
       type: "ui_rpc_request", request_id: "already-answered", method: "ask_user",
       params: { conv_id: "race", questions: [{ id: "q", prompt: "Continue?" }] },
@@ -106,7 +113,7 @@ describe("which window answers", () => {
       type: "ui_rpc_request", request_id: "new", method: "ask_user",
       params: { conv_id: "asked-meanwhile", questions: [{ id: "q", prompt: "New?" }] },
     } as unknown as AgentEvent]);
-    handler?.({ type: "remote_resync" } as unknown as AgentEvent);
+    handler({ type: "remote_resync" } as unknown as AgentEvent);
     await waitFor(() => expect(countAskUserSessionsForConv("slept")).toBe(0));
     await waitFor(() => expect(countAskUserSessionsForConv("asked-meanwhile")).toBe(1));
   });
@@ -146,6 +153,30 @@ describe("which window answers", () => {
     expect(command).not.toHaveBeenCalled();
     request("p6", "browser_pane", { fn: "browser_pane_command", args: [pane, "reload"] });  // plain commands still pass
     await waitFor(() => expect(command).toHaveBeenCalledWith(pane, "reload"));
+    unregister();
+  });
+});
+
+describe("a minimized window", () => {
+  it("answers for the browser before any frame, and only once", async () => {
+    // Dec 27 2026: minimized, the page heard "read_ready" with the next frame, up to a minute
+    // later; the search had gone on without the browser and found nothing.
+    const { registerOpenPluginUiTab } = await import("../plugin-ui/openPluginUiTab");
+    const unregister = registerOpenPluginUiTab(() => {});
+    const command = vi.fn(async () => ({ ok: true }));
+    Object.assign(api, { browser_pane_command: command });
+    const hello = { type: "ui_rpc_request", request_id: "m1", method: "browser_pane", params: { fn: "browser_pane_command", args: ["", "read_ready"] } } as unknown as AgentEvent;
+    immediate?.(hello);
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("m1", { ok: true }));
+    batched?.(hello);  // the window is shown again
+    // What belongs in the order of the agents' events waits for its frame, and comes once too.
+    const list = { type: "ui_rpc_request", request_id: "m2", method: "list_targets", params: { route: "workflows" } } as unknown as AgentEvent;
+    immediate?.(list);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(api.ui_rpc_respond).toHaveBeenCalledTimes(1);
+    batched?.(list);
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("m2", expect.anything()));
     unregister();
   });
 });

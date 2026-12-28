@@ -196,9 +196,8 @@
 /* --- one change ----------------------------------------------------------- */
 
 .changes-row {
-  padding: 0 14px 0 26px;
+  padding: 0 14px 0 28px;
   font-size: 12px;
-  border-left: 2px solid transparent;
 }
 
 .changes-row-line--openable {
@@ -222,8 +221,7 @@
 }
 
 .changes-row--focus {
-  border-left-color: var(--accent, #6ee7b7);
-  background: var(--tab-hover);
+  background: var(--tab-active);
 }
 
 .changes-program-head,

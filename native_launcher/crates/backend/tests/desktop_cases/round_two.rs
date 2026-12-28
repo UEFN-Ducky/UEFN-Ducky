@@ -1272,6 +1272,14 @@ fn next_zz_a_template_starts_a_chat_and_a_vm_snapshot_comes_back() {
     };
     assert_eq!(word(), "before");
     sh(port, "echo after > /data/word && sync").unwrap();
+    // A restore names the other WSL distros that hold the disk and asks the person to close them.
+    // GitHub's own agent starts one: closed here as the person would, and only there.
+    if cfg!(windows) && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted") {
+        let wsl = |args: &[&str]| Command::new("wsl.exe").args(args).env("WSL_UTF8", "1").stdin(Stdio::null()).output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+        for other in wsl(&["--list", "--running", "--quiet"]).lines().map(str::trim).filter(|name| !name.is_empty() && !name.starts_with("podman-")) {
+            eprintln!("closing the runner's own distro {other}: {}", wsl(&["--terminate", other]));
+        }
+    }
     d.done_in(UP, "sandbox_snapshots", json!({"action": "restore", "id": id}));
     assert_eq!(word(), "before", "the VM is as it was when it was saved");
     d.finish();

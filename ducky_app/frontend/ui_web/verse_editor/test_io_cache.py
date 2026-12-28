@@ -24,6 +24,22 @@ def test_big_generated_files_are_capped_by_size() -> None:
     assert cache.get("Content/Generated/big19.json") == "19" * 4_000_000
 
 
+def test_files_nobody_used_since_the_last_round_are_dropped(monkeypatch) -> None:
+    """Dec 27 2026: 12 agents a round, each editing a 200 KB file of its own, added 2.4 MB a round."""
+    from frontend import heap_trim
+
+    monkeypatch.setattr(io, "_cache", io.ContentCache())
+    io.seed_cache("Content/Verse/open.verse", "in use")
+    io.seed_cache("Content/Verse/done.verse", "an ended turn's file")
+    heap_trim._forget_unused()  # both were just set
+    assert io.get_cached("Content/Verse/open.verse") == "in use"
+    heap_trim._forget_unused()
+    assert list(io._cache._by_path) == ["Content/Verse/open.verse"]
+    assert io._cache._chars == len("in use")
+    heap_trim._forget_unused()
+    assert not io._cache._by_path and io._cache._chars == 0
+
+
 def test_panel_save_returns_the_disk_stat_the_watcher_will_see(monkeypatch, tmp_path) -> None:
     import types
 

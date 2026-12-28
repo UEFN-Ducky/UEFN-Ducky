@@ -158,7 +158,7 @@ def test_a_failed_edit_record_is_logged(turn, monkeypatch, caplog) -> None:
     with caplog.at_level(logging.WARNING, logger=runner.__name__):
         failed = run()
     def stable(outcome):
-        return {k: v for k, v in outcome.items() if k not in ("push", "images_since")}
+        return {k: v for k, v in outcome.items() if k not in ("push", "images_since", "live")}
 
     assert stable(failed) == stable(clean)  # the turn's answer does not change
     warnings = [r for r in caplog.records if "could not record the agent's edits" in r.getMessage()]

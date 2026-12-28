@@ -11,4 +11,5 @@ fn every_exe_says_uefn_ducky() {
     }
     assert!(rc.contains(r#"VALUE "OriginalFilename", "Ducky-Backend.exe""#));
     assert!(rc.contains("FILEVERSION 1,2,3,0"));
+    assert!(rc.contains(">SegmentHeap</heapType>"));
 }

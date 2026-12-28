@@ -105,6 +105,19 @@ describe("EngineBar", () => {
     expect(screen.queryByText(said)).toBeNull();
   });
 
+  it("a VM that was never set up can be started from the bar, on Linux nothing is offered", async () => {
+    const said = "Setting up the sandbox VM (first time, a few minutes). Try again shortly.";
+    const start = vi.fn().mockResolvedValue({ ok: false, code: "setting_up", error: said });
+    const { rerender } = render(<EngineBar overview={overview(null)} actions={{ start }} />);
+    expect(screen.getByTestId("vm-state").textContent).toBe("not set up");
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect((await screen.findByText(said)).getAttribute("role")).toBe("status");
+    expect(start).toHaveBeenCalledTimes(1);
+    rerender(<EngineBar overview={overview(null, "linux")} actions={{ start }} />);
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+  });
+
   it("offers Turn on WSL for the WSL reason", () => {
     const turnOnWsl = vi.fn().mockResolvedValue({ ok: true });
     const { rerender } = render(

@@ -78,7 +78,7 @@ async fn kube_overview_answer(chat: &str) -> Value {
     if let Some(why) = crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Cluster) {
         return json!({"ok": true, "state": "unsupported", "reason": why, "cluster": null, "workloads": [], "claims": []});
     }
-    crate::sandbox::vm::cluster::MACHINE.overview(chat).await
+    crate::sandbox::tools::overview_while_starting(chat, crate::sandbox::vm::cluster::MACHINE.overview(chat).await)
 }
 
 #[cfg(test)]

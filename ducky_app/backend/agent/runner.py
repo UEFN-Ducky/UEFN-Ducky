@@ -1408,8 +1408,7 @@ class AgentRunner:
 
             blocked_steps = blocked_steps + 1 if len(guarded) == len(pending_records) else 0
             if blocked_steps >= _MAX_BLOCKED_STEPS:
-                stop = _looping_stop_message(guarded[-1])
-                assistant_blocks.append({"type": "text", "text": stop})
+                stop = _looping_stop_message(guarded[-1])  # the reply only: as a block too, the chat shows it twice
                 try:
                     from frontend import usage_stats
 
@@ -1423,7 +1422,6 @@ class AgentRunner:
                 return
             if turn + 1 >= _MAX_STEPS:
                 stop = f"I stopped here: this turn reached its limit of {_MAX_STEPS} steps. Tell me how you'd like me to go on."
-                assistant_blocks.append({"type": "text", "text": stop})
                 yield AgentEvent(kind="done", usage=total_usage, assistant_message={
                     "role": "assistant", "content": stop, "blocks": assistant_blocks,
                     "ts": time.time(), "usage": total_usage,

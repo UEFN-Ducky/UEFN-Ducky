@@ -423,7 +423,7 @@ pub async fn delete_conversation(api: Arc<Api>, args: Fields) -> Result<Value, S
     for id in doomed.iter().rev() {
         sidebar.chats.conv_delete(sidebar.who.id.clone(), id.clone()).await.map_err(failed)?;
     }
-    forget_deleted(&doomed).await;
+    forget_deleted(&api, &doomed).await;
     let folders = doomed.iter().filter(|id| safe_id(id)).map(|id| chat_folder(api.repos.data_dir(), ONE_LIST, id)).collect();
     tokio::task::spawn_blocking(move || remove_chat_files(folders)).await.map_err(|stopped| stopped.to_string())??;
     api.publish(vec![removed(&doomed, &[])]);

@@ -24,6 +24,7 @@ import {
 import { confirmFromHost } from "../contexts/ConfirmModalContext";
 import { getApi } from "../hooks/usePanelApi";
 import { Icons } from "../icons/Icons";
+import { getFocusedChatForAsk } from "../ask-user/focusedChatForAsk";
 import { requestOpenChatTab } from "../navigation/openChatReference";
 import { sandboxLimitsInfo } from "../navigation/openSandboxTab";
 import { setVisibleInterval } from "../utils/visibleInterval";
@@ -71,7 +72,7 @@ import type { ModelProject, ModelsPageApi } from "./sandbox/ModelsPage";
 import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
 import OsPicker, { type Later, type SandboxOsInfo } from "./sandbox/OsPicker";
 import { plainName } from "./sandbox/plainName";
-import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectListProps, type ProjectRow, type ProjectSetup, type ProjectState } from "./sandbox/ProjectList";
+import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectEngine, type ProjectListProps, type ProjectRow, type ProjectSetup, type ProjectState } from "./sandbox/ProjectList";
 import type { QuickSearchApi } from "./sandbox/QuickSearch";
 import type { RunImageProps } from "./sandbox/RunImage";
 import type { SettingsShellProps } from "./sandbox/SettingsShell";
@@ -457,6 +458,20 @@ export function projectSetup(ov: SandboxOverview | null): ProjectSetup | undefin
   return { target: `Ducky's Linux VM · ${state}`, sizeMb: vm.state === "setting_up" ? undefined : 0, available: true };
 }
 
+/** The Projects page's word for the machine, from the same `vm` the engine bar shows. */
+export function projectEngine(ov: SandboxOverview | null): ProjectEngine | undefined {
+  if (!ov) return undefined;
+  switch (ov.vm?.state) {
+    case undefined: return { text: "Not set up yet", tone: "off" };
+    case "running": return { text: "Engine ready", tone: "ready" };
+    case "starting": return { text: "Starting", tone: "waiting" };
+    case "setting_up": return { text: "Setting up", tone: "waiting" };
+    case "stopping": return { text: "Stopping", tone: "waiting" };
+    case "stopped": return { text: "Stopped, starts by itself", tone: "off" };
+    default: return { text: "Can't run", tone: "failed" };
+  }
+}
+
 /** `sandbox_metrics`' figures now: one per measured row (by meter name and chat), the VM and the PC. */
 export interface MetricsNow {
   rows?: { name: string; sandbox: string; cpu_percent: number; memory_mb: number }[];
@@ -506,6 +521,8 @@ interface ShellEnv {
   reload(): void;
   /** The chat of the selected row or sandbox ('' when none): Run image creates for it. */
   chatId(): string;
+  /** The chat the tab was opened for while no row of it is listed ('' when none). */
+  unlistedChat?(): string;
   /** The selected row's project ('' when none): recovery compares within it. */
   project(): string;
   /** Shows a row on the Sandboxes page, whatever page is open. */
@@ -961,7 +978,7 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       const later = useLater();
       return (
         <>
-          <ProjectList {...ctx} setup={projectSetup(env.overview())} devices={devicesOf} />
+          <ProjectList {...ctx} setup={projectSetup(env.overview())} engine={projectEngine(env.overview())} devices={devicesOf} />
           {!later ? null : later.stacks ? (
             <LaterNotice said={[later.stacks]} />
           ) : composeChat ? (
@@ -1042,11 +1059,16 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       load: () => import("./sandbox/shellPages").then((m) => ({ default: m.NetworksShell })),
       props: (ctx) => ctx,
     }),
-    definePage<SandboxPageProps & { chatId?: string; chatIds?: readonly string[]; helmApi?: typeof makeHelmApi; optionsApi?: typeof makeClusterOptionsApi }>({
+    definePage<SandboxPageProps & { chatId?: string; chatIds?: readonly string[]; chatTitles?: Readonly<Record<string, string>>; openChatId?: string; helmApi?: typeof makeHelmApi; optionsApi?: typeof makeClusterOptionsApi }>({
       id: "clusters",
       title: "Clusters",
       load: async () => ({ default: laterOr(["cluster", "kube"], (await import("./sandbox/KubernetesPane")).default) }),
-      props: (ctx) => ({ ...ctx, chatId: env.chatId(), chatIds: kubeChats(env.rows()), helmApi: makeHelmApi, optionsApi: makeClusterOptionsApi }),
+      props: (ctx) => {
+        const chats = kubeChats(env.rows());
+        const openChatId = getFocusedChatForAsk();
+        const chatTitles = Object.fromEntries(env.rows().flatMap((r) => (r.conv_id && chatTitle(r) ? [[r.conv_id, chatTitle(r)!]] : [])));
+        return { ...ctx, chatId: env.chatId() || env.unlistedChat?.() || "", chatIds: chats.length ? chats : [openChatId], chatTitles, openChatId, helmApi: makeHelmApi, optionsApi: makeClusterOptionsApi };
+      },
     }),
     definePage<SandboxPageProps>({ id: "budgets", title: "Use and limits", load: async () => ({ default: BudgetsPage }), props: (ctx) => ctx }),
     definePage<BuildsPageProps>({
@@ -1442,8 +1464,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     setPaneHome(page);
   };
   // Pages reach the shell through one stable env that reads the latest state.
-  const live = useRef({ rows, overview, pick, load, target: null as SandboxTarget | null, refusedImage });
-  live.current = { rows, overview, pick, load, target, refusedImage };
+  const live = useRef({ rows, overview, pick, load, target: null as SandboxTarget | null, selection, refusedImage });
+  live.current = { rows, overview, pick, load, target, selection, refusedImage };
   /** The row buttons' own Start and Stop, for the pages that offer them too. */
   const rowActs = useRef<Partial<Record<"start" | "stop", (r: SandboxRow) => Promise<void>>>>({});
   const env = useMemo<ShellEnv>(() => ({
@@ -1460,6 +1482,10 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     chatId: () => {
       const t = live.current.target;
       return (t?.kind === "row" ? t.row.conv_id : t?.group.convId) ?? "";
+    },
+    unlistedChat: () => {
+      const s = live.current.selection;
+      return (s?.kind === "row" && /^missing:(?!project:)([^/]+)\//.exec(s.id)?.[1]) || "";
     },
     project: () => {
       const t = live.current.target;
@@ -1865,7 +1891,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
         </div>
       ) : (
         <p className="sandbox-tab__pane-body sandbox-tab__muted" role="status">
-          {selection.kind !== "row" ? "This sandbox" : /^[0-9a-f]{32,}$/.test(selection.id) ? "The container you had open" : selection.id.split("/").pop()} is no longer listed. Nothing else was selected in its place.
+          {selection.kind !== "row" ? "This sandbox" : /^[0-9a-f]{32,}$/.test(selection.id) ? "The container you had open" : selection.id.split("/").pop() || "This sandbox"} is no longer listed. Nothing else was selected in its place.
         </p>
       )}
     </section>
@@ -2049,7 +2075,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                     <span className="sandbox-tab__meta">
                       <WallsBadge wall={wallOf(g.sandbox) ?? overview?.wall} title={g.title} onOpen={() => pick({ kind: "group", key: g.key }, "details")} />
                       {size || inUse ? <span>{[size ? fmtMb(size) : "", inUse ? `${fmtMb(inUse)} in use` : ""].filter(Boolean).join(" · ")}</span> : null}
-                      {g.shared.map((name) => <span key={name} className="sandbox-tab__tag">shared: {name}</span>)}
+                      {g.shared.map((name) => <span key={name} className="sandbox-tab__tag" title={`shared: ${name}`}>shared: {name}</span>)}
                     </span>
                     <span className="sandbox-tab__actions">
                       <input type="checkbox" className={`sandbox-tab__tick${ticked.size ? " is-on" : ""}`} checked={ticked.has(g.key)} title="Select"

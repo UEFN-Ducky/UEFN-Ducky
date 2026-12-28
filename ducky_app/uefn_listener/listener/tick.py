@@ -268,7 +268,10 @@ def _tick(delta_time: float) -> None:
     # Heartbeat for zero-cost GET health (status polls must never POST ping).
     unreal._mcp_last_tick_at = time.time()
     if getattr(unreal, "_mcp_dispatching", False):
+        # An import's progress window ticks the editor from inside the import. A waiting level
+        # save or main-thread job run here would change assets under it, and UEFN can crash.
         _note_nested_tick(unreal._mcp_last_tick_at)
+        return
     lookup.invalidate()
     scene_graph.invalidate()
     _self_heal_stuck_inflight()

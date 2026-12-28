@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
 use super::session::{hex_id, now, Session, BG_START_GRACE_S};
-use super::{approval, commit_guard, install_guard, path_env, run_durations, shells};
+use super::{approval, commit_guard, install_guard, package_guard, path_env, run_durations, shells};
 use crate::api::Api;
 use crate::panel_misc::ws::Bridge;
 use crate::sandbox::walls;
@@ -373,6 +373,13 @@ fn walls_hold(workdir: &Path) -> bool {
     !owner.is_empty() && WALLS.get().is_some_and(|link| level_of(*link, &owner) == walls::Level::Native)
 }
 
+/// Whether a program started in `workdir` runs inside walls, the PC's or the Linux VM's. For
+/// one not started yet; a terminal keeps how it really started ([`Entry::walled`]).
+fn starts_walled(workdir: &Path) -> bool {
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    !owner.is_empty() && WALLS.get().is_some_and(|link| matches!(level_of(*link, &owner), walls::Level::Native | walls::Level::Vm))
+}
+
 /// A walled shell that ended at once with the helper's [`WALLS_EXIT`]: the walls failed,
 /// not the shell. `None` for anything else. A helper that printed no reason: `what` was being
 /// started is said instead.
@@ -512,14 +519,19 @@ pub(crate) async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Optio
 
 /// Why `command` may not run in a terminal whose shell shows `cwd` and that was opened in
 /// `opened_in`: it would change the installed app, or a chat's agent (a command the person typed
-/// into a workflow may clone anywhere) makes scratch outside its sandbox.
-async fn guard_refusal(source: &str, command: &str, cwd: &Path, opened_in: &Path, conv_id: &str) -> Option<Value> {
+/// into a workflow may clone anywhere) makes scratch outside its sandbox, or it brings a package
+/// or a program from the web onto the PC (`walled`: the terminal is inside the sandbox walls).
+async fn guard_refusal(source: &str, command: &str, shell: &str, walled: bool, cwd: &Path, opened_in: &Path, conv_id: &str) -> Option<Value> {
     // Every agent and workflow; not Ducky's own start of a coding agent, whose arguments it wrote.
     if source != "coding_agent" {
         let folders = tokio::task::spawn_blocking(install_guard::folders).await.unwrap_or_default();
         let installed = install_guard::refusal(command, cwd, &folders);
         if !installed.is_empty() {
             return Some(json!({"ok": false, "fail": "installed_app", "error": installed}));
+        }
+        let package = package_guard::refusal(command, shell, walled);
+        if !package.is_empty() {
+            return Some(json!({"ok": false, "fail": "packages_outside_sandbox", "error": package}));
         }
     }
     let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal_on(command, cwd, opened_in, &crate::files::paths::sandboxes_root()) };
@@ -755,6 +767,8 @@ struct Entry {
     chat: String,
     /// (chat, shell, folder, the caller's PATH, the sandbox's grants: [`grants_of`]).
     reuse_key: Option<(String, String, String, String, String)>,
+    /// It started inside the sandbox walls. False in a sandbox folder whose walls are off.
+    walled: bool,
     /// A workflow run holds it: closed like an agent's once let go.
     run_owned: bool,
     /// The chat that started that workflow run ('' when none): listed as its `conv_id` only.
@@ -881,6 +895,16 @@ impl Manager {
     /// run that did), '' for the person's own.
     pub fn list(&self) -> Vec<Value> {
         locked(&self.sessions).iter().filter(|entry| !entry.session.hidden).map(Self::listed).collect()
+    }
+
+    /// Every live terminal's processes ([`Session::roots`]), hidden ones too, with the chat it
+    /// works for ('' for none) and whether an agent or a workflow opened it.
+    pub fn roots(&self) -> Vec<(String, bool, Vec<i64>)> {
+        locked(&self.sessions)
+            .iter()
+            .filter(|entry| entry.session.is_alive())
+            .map(|entry| (if entry.chat.is_empty() { &entry.run_chat } else { &entry.chat }.clone(), entry.session.agent || entry.run_owned, entry.session.roots()))
+            .collect()
     }
 
     fn listed(entry: &Entry) -> Value {
@@ -1064,7 +1088,11 @@ impl Manager {
         }
         let env: &[(String, String)] = &own;
         let grants = if grants.is_empty() { grants } else { format!("{grants}|{}", vars_stamp(env)) };
-        let reuse_key = (!conv_id.is_empty()).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env), grants));
+        // An agent's terminal outside the walls keeps its package managers offline, and one that
+        // may not is never handed out again.
+        let online = env.contains(&(package_guard::ONLINE.0.to_string(), package_guard::ONLINE.1.to_string()));
+        let offline = from_agent && !online;
+        let reuse_key = (!conv_id.is_empty() && !online).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env), grants));
         if reuse_idle {
             if let Some(idle) = self.idle(reuse_key.as_ref()).await {
                 if push_open {
@@ -1101,7 +1129,11 @@ impl Manager {
                     let argv = shells::resolve_shell(&label, agent).map_err(|error| (false, error))?;
                     let mut env = path_env::env_with_fresh_path(None);
                     env.extend(extra.iter().cloned());
-                    walled_launch(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))
+                    let mut launch = walled_launch(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))?;
+                    if offline && !launch.walled {
+                        package_guard::keep_offline(&mut launch.env);
+                    }
+                    Ok(launch)
                 });
                 started.await.map_err(|error| (false, error.to_string()))?
             }
@@ -1136,10 +1168,10 @@ impl Manager {
                         }
                     }
                 }
-                Ok::<_, (bool, String)>((session, held))
+                Ok::<_, (bool, String)>((session, held, walled))
             }
         };
-        let (session, held) = match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
+        let (session, held, walled) = match spawn_one(shell_norm.clone(), start(shell_norm.clone()).await).await {
             Ok(started) => started,
             Err((true, why)) => return json!({"ok": false, "error": why, "walls": false}),
             Err((false, first)) if shell_norm == "bash" => {
@@ -1155,7 +1187,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key, walled, run_owned: from_agent && conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
@@ -1287,7 +1319,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id); // the lock is let go before the await
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge, guard, target: None });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, walled: false, run_owned: false, run_chat: String::new(), bridge, guard, target: None });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
@@ -1305,7 +1337,10 @@ impl Manager {
     /// guards a typed one passes; refused here, nothing started.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_program(&'static self, api: &Arc<Api>, argv: Vec<String>, command: &str, cwd: &str, title: &str, conv_id: &str, env: &[(String, String)]) -> Value {
-        if let Some(refused) = guard_refusal("sandbox_run", command, Path::new(cwd), Path::new(cwd), conv_id).await {
+        let folder = PathBuf::from(cwd);
+        let walled = tokio::task::spawn_blocking(move || starts_walled(&folder)).await.unwrap_or(false);
+        let shell = if cfg!(windows) { "powershell" } else { "bash" };
+        if let Some(refused) = guard_refusal("sandbox_run", command, shell, walled, Path::new(cwd), Path::new(cwd), conv_id).await {
             return refused;
         }
         let closed = self.make_room(api, conv_id).await;
@@ -1315,9 +1350,13 @@ impl Manager {
         let started = tokio::task::spawn_blocking(move || {
             let mut env = path_env::env_with_fresh_path(None);
             env.extend(extra.iter().cloned());
-            walled_launch(argv, env, &extra, &folder, WALLS.get().copied())
+            let mut launch = walled_launch(argv, env, &extra, &folder, WALLS.get().copied())?;
+            if !launch.walled {
+                package_guard::keep_offline(&mut launch.env);
+            }
+            Ok::<_, String>(launch)
         });
-        let Launch { argv, env, held, cwd: on_letter, .. } = match started.await {
+        let Launch { argv, env, held, cwd: on_letter, walled } = match started.await {
             Ok(Ok(launch)) => launch,
             Ok(Err(why)) => return json!({"ok": false, "error": why, "walls": false}),
             Err(error) => return json!({"ok": false, "error": error.to_string()}),
@@ -1329,7 +1368,7 @@ impl Manager {
         };
         let shown = is_shown(&locked(&self.visible), &session.id);
         let bridge = bridged(&session, shown).await;
-        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key: None, run_owned: conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
+        locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: conv_id.to_string(), reuse_key: None, walled, run_owned: conv_id.is_empty(), run_chat: String::new(), bridge, guard: held.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>), target: None });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());
         session.set_on_busy(Arc::new(move |busy| {
@@ -1511,6 +1550,11 @@ impl Manager {
         Some((real.into(), entry.session.cwd.clone().into()))
     }
 
+    /// Whether the terminal started inside the sandbox walls.
+    pub fn is_walled(&self, session_id: &str) -> bool {
+        locked(&self.sessions).iter().any(|entry| entry.session.id == session_id && entry.walled)
+    }
+
     pub fn read_output(&self, session_id: &str, max_chars: i64) -> Value {
         let Some(session) = self.get(session_id) else { return json!({"ok": false, "error": "session not found"}) };
         let output = session.tail(usize::try_from(max_chars).unwrap_or(0));
@@ -1684,11 +1728,14 @@ impl Manager {
         let cwd = known.as_ref().map(|session| session.cwd.clone()).unwrap_or_default();
         // A command without a shell passed them before it started ([`Self::spawn_program`]).
         let started = known.as_ref().is_some_and(|session| session.own);
+        // A closed terminal answers "session not found" below: `sandbox_run` tries again on it.
+        let walled = known.is_none() || self.is_walled(session_id);
         if !started {
             // The folder the terminal was opened in: a walled one on Windows starts on its sandbox's
             // drive letter, which names no folder under the sandboxes root.
             let opened_in = self.folders(session_id).map_or_else(|| PathBuf::from(&cwd), |(real, _)| real);
-            if let Some(refused) = guard_refusal(source, command, Path::new(&cwd), &opened_in, conv_id).await {
+            let shell = known.as_ref().map(|session| session.shell.clone()).unwrap_or_default();
+            if let Some(refused) = guard_refusal(source, command, &shell, walled, Path::new(&cwd), &opened_in, conv_id).await {
                 return refused;
             }
         }
@@ -1704,6 +1751,10 @@ impl Manager {
         let mut out = self.approve_and_run(api, session_id, command, source, conv_id, background, runs_here, auto_approve, approval_timeout_s, command_timeout_s, expect_minutes, steer).await;
         if !warning.is_empty() {
             out["commit_warning"] = json!(warning);
+        }
+        if !walled && source != "coding_agent" && out["output_tail"].as_str().is_some_and(package_guard::stopped_offline) {
+            let hint = out["hint"].as_str().map_or_else(String::new, |own| format!("{own} "));
+            out["hint"] = json!(format!("{hint}{}", package_guard::SAID));
         }
         out
     }
@@ -1898,7 +1949,10 @@ impl Manager {
             }
             jobs.remove(session_id)?
         };
-        let body = background_done_text(&job, session_id, at, ended, tail);
+        let mut body = background_done_text(&job, session_id, at, ended, tail);
+        if package_guard::stopped_offline(tail) && !self.is_walled(session_id) {
+            body = format!("{body}\n{}", package_guard::SAID);
+        }
         Some((session_id.to_string(), job.chat, body))
     }
 
@@ -2678,7 +2732,7 @@ mod tests {
         let mgr = super::Manager::default();
         let (argv, label) = if cfg!(windows) { (super::shells::resolve_shell("powershell", true).expect("PowerShell"), "powershell") } else { (words(&["sh"]), "bash") };
         let session = super::Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
-        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-a".into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
+        super::locked(&mgr.sessions).push(super::Entry { session: session.clone(), chat: "chat-a".into(), reuse_key: None, walled: false, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
         assert_eq!(mgr.running_note("chat-a").await, "", "nothing runs");
         let command = if cfg!(windows) { "Start-Sleep 60" } else { "sleep 60" };
         assert_eq!(session.run_command(command, true, 60.0).await["ok"], true);
@@ -2716,7 +2770,7 @@ mod tests {
         let mut sessions = Vec::new();
         for chat in ["chat-1", "", ""] {
             let session = super::Session::spawn(&argv, "probe", &cwd, chat, false, false, &[]).unwrap();
-            super::locked(&manager.sessions).push(super::Entry { session: session.clone(), chat: chat.into(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
+            super::locked(&manager.sessions).push(super::Entry { session: session.clone(), chat: chat.into(), reuse_key: None, walled: false, run_owned: false, run_chat: String::new(), bridge: None, guard: None, target: None });
             sessions.push(session);
         }
         manager.set_run_chat(&sessions[2].id, "chat-2");
@@ -3100,6 +3154,75 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         until_idle(&session).await;
         assert!(session.tail(8000).contains("card-ran"));
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_package_is_refused_in_a_terminal_without_walls_also_with_allow_everything() {
+        super::connect_walls_off();
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let (project, sbx) = (std::env::temp_dir(), SandboxWork::new());
+        // A project folder, and a sandbox folder whose walls are off: its name alone is no wall.
+        for folder in [&project, &sbx.1] {
+            let opened = mgr.spawn(&api, "bash", &folder.to_string_lossy(), "packages", false, "chat-packages", false, false, true, &[]).await;
+            let sid = opened["session_id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
+            assert!(!mgr.is_walled(&sid), "{opened}");
+            let line = "echo started > started.txt; npm ci";
+            let out = mgr.run_agent_command(&api, &sid, line, "ducky_terminal_run", "chat-packages", false, true, 30.0, 60.0, true, 0.0).await;
+            assert_eq!((out["fail"].as_str(), out["error"].as_str()), (Some("packages_outside_sandbox"), Some(super::package_guard::SAID)), "{out}");
+            assert!(!folder.join("started.txt").exists(), "nothing of the line ran");
+        }
+        // A workflow's step (no chat) too; not Ducky's own start of a coding agent.
+        let ask = |source: &'static str, walled: bool| {
+            let project = project.clone();
+            async move { super::guard_refusal(source, "npm ci", "bash", walled, &project, &project, "").await }
+        };
+        assert!(ask("ducky_terminal_run", false).await.is_some());
+        assert!(ask("ducky_terminal_run", true).await.is_none() && ask("coding_agent", false).await.is_none());
+        // `sandbox_run` tries again on a terminal that closed meanwhile: it must hear that.
+        let gone = mgr.run_agent_command(&api, "gone", "npm ci", "sandbox_run", "chat-packages", false, true, 30.0, 60.0, true, 0.0).await;
+        assert_eq!(gone["error"], "session not found", "{gone}");
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn only_an_agents_terminal_without_walls_keeps_its_package_managers_offline() {
+        super::connect_walls_off();
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let online = [(super::package_guard::ONLINE.0.to_string(), super::package_guard::ONLINE.1.to_string())];
+        // An agent's, the person's own, and the one Ducky starts a coding agent in.
+        for (agent, env, want) in [(true, &[][..], "is:true:1"), (false, &[][..], "is::"), (true, &online[..], "is::")] {
+            let opened = mgr.spawn(&api, "bash", &cwd, "offline", false, "chat-offline", false, false, agent, env).await;
+            let sid = opened["session_id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
+            let ask = if opened["shell"] == "powershell" { "\"is:$($env:npm_config_offline):$($env:UV_OFFLINE)\"" } else { "echo \"is:$npm_config_offline:$UV_OFFLINE\"" };
+            let ran = mgr.get(&sid).unwrap().run_command(ask, false, 60.0).await;
+            assert_eq!(ran["output_tail"], want, "agent {agent}: {ran}");
+            // The coding agent's own terminal is never handed to the chat's next command.
+            let again = mgr.spawn(&api, "bash", &cwd, "again", false, "chat-offline", true, false, true, &[]).await;
+            assert!(env.is_empty() || again["session_id"] != sid.as_str(), "{again}");
+        }
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_install_a_script_hid_ends_with_the_rule_said_once() {
+        super::connect_walls_off();
+        let (api, dir) = leaked_api();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let opened = mgr.spawn(&api, "bash", &cwd, "hidden", false, "chat-hidden", false, false, true, &[]).await;
+        let sid = opened["session_id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
+        for (line, said) in [("echo 'npm error code ENOTCACHED npm error request failed: only-if-cached'", 1), ("echo 'built in 3 s'", 0)] {
+            let out = mgr.run_agent_command(&api, &sid, line, "ducky_terminal_run", "chat-hidden", false, true, 30.0, 60.0, true, 0.0).await;
+            assert_eq!(out["exit_code"], 0, "{out}");
+            assert_eq!(out.to_string().matches("never run on the person's PC").count(), said, "{out}");
+        }
         mgr.shutdown_all(&api);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1612,8 +1612,9 @@ impl<H: Host> ClusterMachine<H> {
 
     /// `sandbox_kube_overview`: the workloads of `chat`'s cluster, their pods and each pod's
     /// containers. Reads only: a chat with no cluster answers `state: "none"`, a stopped machine
-    /// or cluster `state: "stopped"` (so does one from before a restart, until it is used), each
-    /// with no workloads, and nothing is started or woken.
+    /// or cluster `state: "stopped"` (so does one from before a restart, until it is used), one
+    /// still being made `state: "starting"`, each with no workloads, and nothing is started or
+    /// woken.
     pub async fn overview(&self, chat: &str) -> Value {
         // ponytail: one cluster per sandbox and the tab names no sandbox: the chat's first one.
         let up = self.registry().iter().find(|(_, owner)| owner.chat == chat).map(|(name, _)| name.clone());
@@ -1625,7 +1626,12 @@ impl<H: Host> ClusterMachine<H> {
         let Some(tools) = tools else {
             return json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": [], "claims": []});
         };
-        let kubeconfig = self.kubeconfig(&cluster).to_string_lossy().into_owned();
+        let kubeconfig = self.kubeconfig(&cluster);
+        // Not written yet: kubectl's answer was "GetFileAttributesEx C:\...: cannot find the file".
+        if !tokio::fs::try_exists(&kubeconfig).await.unwrap_or(true) {
+            return json!({"ok": true, "state": "starting", "cluster": cluster, "workloads": [], "claims": []});
+        }
+        let kubeconfig = kubeconfig.to_string_lossy().into_owned();
         let get = |what: &str| -> Vec<String> { ["get", what, "-A", "-o", "json", "--kubeconfig", kubeconfig.as_str()].map(String::from).into() };
         let pods = match self.host.tool(&tools.kubectl, &get("pods"), kind::COMMAND_TIMEOUT_SECS).await {
             Ok(pods) => pods,
@@ -2410,7 +2416,9 @@ impl Host for RealHost {
     async fn create(&self) -> Result<(), String> {
         match self.driver()? {
             Driver::Podman { .. } => {
+                let hiding = super::start_menu::watch(&format!("podman-{}", self.name()));
                 let init = self.podman(windows_init_args(&self.name()), INIT_SECONDS).await;
+                drop(hiding);
                 let again = async {
                     let _ = self.podman(self.machine("stop"), 180).await;
                     self.start().await
@@ -3465,6 +3473,12 @@ mod tests {
         assert!(fake.calls.lock().unwrap().iter().any(|c| c[1..] == ["get", "pods", "-A", "-o", "json", "--kubeconfig", kubeconfig.as_str()]), "its own cluster's kubeconfig");
         // Another chat sees none of it.
         assert_eq!(machine.overview("another-chat").await["state"], "none");
+        // One still being made has no kubeconfig yet: said so, kubectl is not asked.
+        let (written, asked) = (std::fs::read(&kubeconfig).unwrap(), fake.calls.lock().unwrap().len());
+        std::fs::remove_file(&kubeconfig).unwrap();
+        assert_eq!(machine.overview(&chat).await, json!({"ok": true, "state": "starting", "cluster": cluster, "workloads": [], "claims": []}));
+        assert_eq!(fake.calls.lock().unwrap().len(), asked);
+        std::fs::write(&kubeconfig, written).unwrap();
         // A stopped machine: the cluster is named, no workloads, nothing started.
         machine.stop().await.unwrap();
         let starts = fake.starts.load(Ordering::SeqCst);
@@ -3895,6 +3909,32 @@ mod tests {
             assert_eq!(answer["ok"], ok, "{held} {line}: {answer}");
             assert_eq!(ran(&fake, from).iter().any(|call| call.starts_with("apply")), ok, "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_oci_charts_pull_notice_does_not_stop_the_install() {
+        // helm 4.3.3 prints these two lines to stdout before the JSON when it pulls an oci:// chart
+        // (captured live). The kept-data dry run must read past them, for install and for upgrade.
+        const NOTICE: &str = "Pulled: ghcr.io/stefanprodan/charts/podinfo:7.1.0\nDigest: sha256:e8484a4d948b3136f3fdc51dedb2de76cd8dfa6d76b72d24d8bb13fa2722317c\n";
+        let release = json!({"name": "pi6", "namespace": "default", "manifest": "kind: Deployment\nmetadata:\n  name: pi6\n"}).to_string();
+        for line in ["helm install pi6 oci://ghcr.io/stefanprodan/charts/podinfo", "helm upgrade pi6 oci://ghcr.io/stefanprodan/charts/podinfo"] {
+            let fake = Arc::new(Fake { dry_run: format!("{NOTICE}{release}"), ..Fake::default() });
+            let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+            machine.start_cluster(&owner("box-1")).await;
+            let from = fake.calls.lock().unwrap().len();
+            let answer = machine.command(&owner("box-1"), line, &scratch()).await;
+            assert_eq!(answer["ok"], true, "{line}: {answer}");
+            assert!(ran(&fake, from).contains(&line.strip_prefix("helm ").unwrap().to_string()), "{line} ran");
+        }
+        // An unknown line before the JSON is still 'couldn't be read'; nothing runs.
+        let fake = Arc::new(Fake { dry_run: format!("Saving 1 charts\n{release}"), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        machine.start_cluster(&owner("box-1")).await;
+        let from = fake.calls.lock().unwrap().len();
+        let answer = machine.command(&owner("box-1"), "helm install pi6 oci://ghcr.io/stefanprodan/charts/podinfo", &scratch()).await;
+        assert!(answer["refused"] == true && answer["error"].as_str().unwrap().contains("couldn't be read"), "{answer}");
+        let calls = ran(&fake, from);
+        assert!(!calls.is_empty() && calls.iter().all(|call| call.contains("--dry-run=")), "looked at, never installed: {calls:?}");
     }
 
     #[test]
@@ -4534,6 +4574,21 @@ mod tests {
         assert!(!machine.free_at_close(), "its idle stop came first");
     }
 
+    /// [`ClusterMachine::stop_free`] of a machine no Ducky uses. A program another test starts holds
+    /// a copy of the lock's file until it runs (seen on Linux: 28 of 200 looks, 0 of 200 with no
+    /// program starting), so "another Ducky uses it" is asked again: 20 times at most. Every other
+    /// answer counts at once.
+    async fn stop_unused(helper: &ClusterMachine<Arc<Fake>>) -> Answer {
+        let used = Answer::Kept("another Ducky uses it".into());
+        for _ in 1..20 {
+            match helper.stop_free().await {
+                answer if answer == used => tokio::time::sleep(Duration::from_millis(50)).await,
+                answer => return answer,
+            }
+        }
+        helper.stop_free().await
+    }
+
     /// The helper after a close, a Ducky that has the machine up beside it, and one opened in the
     /// middle of the stop.
     #[tokio::test]
@@ -4547,22 +4602,31 @@ mod tests {
         // That Ducky is gone (the OS drops its share), but a cluster still runs on the machine.
         drop(first);
         *fake.nodes_up.lock().unwrap() = "4f1c2d\n".into();
-        assert_eq!(helper.stop_free().await, Answer::Kept("a cluster runs on it".into()));
+        assert_eq!(stop_unused(&helper).await, Answer::Kept("a cluster runs on it".into()));
         assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
         fake.nodes_up.lock().unwrap().clear();
         let next = ducky();
+        let answered = AtomicBool::new(false);
+        let closing = async {
+            let answer = stop_unused(&helper).await;
+            answered.store(true, Ordering::SeqCst);
+            answer
+        };
         let opened_again = async {
-            while !fake.stopping.load(Ordering::SeqCst) {
+            // The count, not `stopping`: a PC that stood still for the whole stop never saw that one
+            // true, and the test waited for ever. An answer without a stop ends the wait too.
+            while fake.stops.load(Ordering::SeqCst) == 0 && !answered.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             next.ensure().await
         };
-        let (stopped, up) = tokio::join!(helper.stop_free(), opened_again);
-        assert_eq!((stopped, up["ok"].clone()), (Answer::Stopped, json!(true)));
+        let (stopped, up) = tokio::join!(closing, opened_again);
+        assert_eq!(stopped, Answer::Stopped, "stop_free answered {stopped:?}");
+        assert_eq!(up["ok"], true, "{up}");
         assert!(!fake.started_mid_stop.load(Ordering::SeqCst), "the start waited until the machine was off");
         // Its own idle stop gives the share back.
         next.stop().await.unwrap();
-        assert_eq!(helper.stop_free().await, Answer::Stopped);
+        assert_eq!(stop_unused(&helper).await, Answer::Stopped);
     }
 
     /// The idle stop only happens if something looks: the watch starts with the machine itself,

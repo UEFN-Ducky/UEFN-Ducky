@@ -122,7 +122,7 @@ as of this app.
 **Shape and depth:** `radius` `radius-sm` `shadow-sm` `shadow-md` `shadow-lg`
 `shadow-dropdown` `shadow-glow` `blur-md`
 
-**Chat:** `chat-block-radius` `chat-body-color` `chat-border-color`
+**Chat:** `chat-answer-color` `chat-block-radius` `chat-body-color` `chat-border-color`
 `chat-callout-error-background` `chat-callout-error-border`
 `chat-callout-error-color` `chat-callout-info-background`
 `chat-callout-info-border` `chat-callout-info-color`
@@ -248,6 +248,13 @@ The kit already does this; prefer the kit.
   pushes `{ event: { type: "panel.visibility", visible } }` on every show and hide
   and on load. Pause timers, polling, animation loops, audio and video while
   `visible` is false; `document.visibilityState` does **not** change.
+- A tab hidden for 5 minutes gets `{ event: { type: "panel.sleep", unload } }`. Free the 3D
+  shapes, textures and buffers you can make again (a WebGL scene can hold hundreds of MB) and
+  make them when `visible` is true again. Better: call `panel.restorable` on load if the page
+  saves where the person was and opens there again. It then gets `unload: true`, has 3 seconds
+  to save, is removed, and loads afresh when shown.
+- A panel with a 3D view or many pictures says its size with `panel.memory {mb}` whenever it
+  changes much; Ducky's memory report then names it.
 - Moving a tab to a window of its own (or back) **reloads the page** there; a split or
   another group of the same window keeps it. Keep anything that must survive in
   `prefs.set` (small UI choices) or `data.put` (records), never only in page memory,
@@ -260,6 +267,7 @@ The kit already does this; prefer the kit.
 window.addEventListener("message", (ev) => {
   const e = ev.data?.channel === "uefn-plugin-ui" ? ev.data.event : null;
   if (e?.type === "panel.visibility") e.visible ? resume() : pause();
+  if (e?.type === "panel.sleep") e.unload ? saveState() : freeShapes();
   if (e?.type === "plugin_scope_changed") reload(e.reason === "synced" ? e.keys : null);  // merge, or start over
 });
 ```
@@ -306,6 +314,9 @@ In a Ducky panel its tokens map onto the kit, so you never type its hex values:
 | One icon set, one size | one inline SVG set at 16 px, stroke 1.5, `currentColor` |
 | Copy rules | sentence case labels, no `!`, no trailing periods, no greetings, no hype words |
 | Motion | color/opacity/transform transitions of 120–220 ms, no `transition: all`, no looping pulse on things that aren't live |
+
+Never mark anything with a line at its left; use weight, color, a background for the
+selected row, or room.
 
 Where the two disagree, this page's house style wins (for example the small
 uppercase section titles in §3). Fix every remaining sign before reporting the

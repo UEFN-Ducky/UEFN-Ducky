@@ -48,8 +48,12 @@ class _Unreachable(Exception):
         self.timed_out = timed_out
 
 
+class _Unreadable(Exception):
+    """The panel answered, but the answer can't be read: it got the request."""
+
+
 def _http(method: str, url: str, body: bytes | None, timeout: float) -> dict[str, Any]:
-    from backend.uefn_plugins.plugin_host.events import local_secret_headers
+    from backend.uefn_plugins.plugin_host.events import UNREADABLE, UNREADABLE_ANSWER, local_secret_headers
 
     req = urllib.request.Request(url, data=body, method=method, headers=local_secret_headers())
     if body is not None:
@@ -64,6 +68,8 @@ def _http(method: str, url: str, body: bytes | None, timeout: float) -> dict[str
     except (TimeoutError, OSError) as exc:
         timed_out = isinstance(exc, (TimeoutError, socket.timeout))
         raise _Unreachable(str(exc), timed_out=timed_out) from exc
+    except UNREADABLE_ANSWER as exc:
+        raise _Unreadable(f"The panel is open, but {UNREADABLE}") from exc
     return json.loads(raw) if raw else {}
 
 
@@ -110,6 +116,8 @@ def _panel_rpc(method: str, params: dict[str, Any] | None, timeout: float, holde
         # timed_out: the app took the request but answered late, so it may have acted on it
         # (run_workflow must not then start the same run itself).
         return {"error": "panel not open", "timed_out": True} if exc.timed_out else {"error": "panel not open"}
+    except _Unreadable as exc:
+        return {"error": str(exc), "timed_out": True}  # it may have acted on the request too
 
     while resp.get("pending"):
         request_id = str(resp.get("request_id") or "")
@@ -126,6 +134,8 @@ def _panel_rpc(method: str, params: dict[str, Any] | None, timeout: float, holde
                 resp = {"pending": True, "request_id": request_id}
                 continue
             return {"error": "panel not open"}
+        except _Unreadable as exc:
+            return {"error": str(exc), "timed_out": True}
 
     result = resp.get("result")
     return result if isinstance(result, dict) else resp

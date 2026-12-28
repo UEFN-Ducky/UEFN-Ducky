@@ -16,7 +16,7 @@ class _PanelTerminalManager:
     def _call(self, method: str, args: dict, timeout: float = 30.0) -> dict:
         import urllib.request
 
-        from backend.uefn_plugins.plugin_host.events import local_secret_headers
+        from backend.uefn_plugins.plugin_host.events import UNREADABLE, UNREADABLE_ANSWER, local_secret_headers
 
         request = urllib.request.Request(
             f"http://127.0.0.1:{PANEL_LISTENER_PORT - 1}/__panel_api/{method}",
@@ -29,6 +29,8 @@ class _PanelTerminalManager:
                 payload = json.loads(response.read().decode("utf-8"))
         except (OSError, ValueError) as exc:
             return {"ok": False, "error": f"Ducky window terminal unavailable: {exc}"}
+        except UNREADABLE_ANSWER:
+            return {"ok": False, "error": f"Ducky's window got this, but {UNREADABLE}. It may have run: check the terminal before you send it again."}
         if not isinstance(payload, dict):
             return {"ok": False, "error": "Invalid Ducky window terminal response"}
         result = payload.get("result", payload)

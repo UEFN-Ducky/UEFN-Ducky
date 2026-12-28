@@ -1,14 +1,14 @@
 // The build form's secrets: tick saved ones by name, add one (its value is sent once and leaves
 // the form), remove one. A value never comes back from the backend.
 import { useEffect, useId, useState } from "react";
-import type { SandboxRefusal, SandboxReply } from "../../types/panel";
+import type { SandboxRefusal, SandboxAnswer } from "../../types/panel";
 import styles from "./BuildSecretsField.module.css";
 
 /** The calls this component makes; its adapter stands in sandboxApi.ts (`sandbox_build_secrets`). */
 export interface BuildSecretsFieldApi {
-  list(): Promise<SandboxReply<{ secrets: string[] }>>;
-  add(name: string, value: string): Promise<SandboxReply<{ secrets: string[] }>>;
-  remove(name: string): Promise<SandboxReply<{ secrets: string[] }>>;
+  list(): Promise<SandboxAnswer<{ secrets: string[] }>>;
+  add(name: string, value: string): Promise<SandboxAnswer<{ secrets: string[] }>>;
+  remove(name: string): Promise<SandboxAnswer<{ secrets: string[] }>>;
 }
 
 export interface BuildSecretsFieldProps {
@@ -49,7 +49,7 @@ export default function BuildSecretsField({ api, value, onChange }: BuildSecrets
     };
   }, [api]);
 
-  const run = async (call: () => Promise<SandboxReply<{ secrets: string[] }>>): Promise<boolean> => {
+  const run = async (call: () => Promise<SandboxAnswer<{ secrets: string[] }>>): Promise<boolean> => {
     setBusy(true);
     setRefusal(null);
     const reply = await call().catch(failed);

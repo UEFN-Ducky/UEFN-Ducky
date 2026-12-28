@@ -57,7 +57,8 @@ const CALL_TIMEOUT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// A run of an [`HTTP_AGENTS`] agent reaches `origin/mcp/<run>` itself, no relay process.
 /// Anything else keeps its stdio block: another agent, a config with no run (an IDE's
-/// outlives every run and its token), or no `/mcp` served (`origin` None).
+/// outlives every run and its token), or no HTTP that gets through (`origin` None:
+/// `mcp::server::http_origin`).
 /// Python's runner asks for it through `POST /mcp/run` (`mcp::server`).
 pub fn http_block(uefn: &Map<String, Value>, origin: Option<&str>) -> Option<Value> {
     let env = uefn.get("env").and_then(Value::as_object)?;
@@ -75,8 +76,7 @@ pub fn http_block(uefn: &Map<String, Value>, origin: Option<&str>) -> Option<Val
 /// `{"mcpServers": servers}` for one run: `uefn` stamped, `extra` added, then the agent
 /// host's `host_env` on `uefn`'s env last; an HTTP-capable run gets `/mcp/<run>` instead.
 pub fn config(servers: Map<String, Value>, conv_id: &str, identity: Option<&Map<String, Value>>, extra: Map<String, Value>, host_env: &Map<String, Value>) -> Value {
-    let origin = crate::plugins::ORIGIN.get().filter(|_| crate::mcp::server::serving());
-    config_at(origin.map(String::as_str), servers, conv_id, identity, extra, host_env)
+    config_at(crate::mcp::server::http_origin(), servers, conv_id, identity, extra, host_env)
 }
 
 fn config_at(origin: Option<&str>, mut servers: Map<String, Value>, conv_id: &str, identity: Option<&Map<String, Value>>, extra: Map<String, Value>, host_env: &Map<String, Value>) -> Value {

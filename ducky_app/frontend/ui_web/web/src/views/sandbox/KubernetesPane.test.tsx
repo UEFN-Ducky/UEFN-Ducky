@@ -247,6 +247,19 @@ it("start review shows the memory commitment, what works and what doesn't", asyn
   await waitFor(() => expect(api.action).toHaveBeenCalledWith("cluster_start", {}, 1));
 });
 
+it("whose cluster it is stays in the same line, cut to one line, while none, a starting and a running one shows", async () => {
+  const owner = `For the chat “${"Shop website ".repeat(20).trim()}”`;
+  for (const ov of [base(), base({ starting: true }), base({ mode: "cluster", cluster: cluster() })]) {
+    render(<KubernetesPane api={fakeApi(ov)} owner={owner} />);
+    const line = await screen.findByTestId("kube-owner");
+    expect(line.textContent).toBe(owner);
+    expect(line.title).toBe(owner);
+    expect(line.style.textOverflow).toBe("ellipsis");
+    expect(line.style.whiteSpace).toBe("nowrap");
+    cleanup();
+  }
+});
+
 it("no machine: start is blocked with the fix", async () => {
   render(<KubernetesPane api={fakeApi(base({ machine: "none", machine_fix: "Turn on Ducky's Linux VM in Settings" }))} />);
   expect((await screen.findByTestId("kube-start-block")).textContent).toMatch(/Linux VM/);
@@ -561,6 +574,58 @@ it("a start that fails later says why and can be tried again; a closed page asks
     unmount();
     await wait(START_POLL_MS * 3);
     expect(panel.sandbox_job).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("a start an agent began shows as starting, offers no second one and is followed until it runs", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const coming = { ok: true, state: "starting", cluster: null, workloads: [], generation: 1 };
+    panel.sandbox_kube_action.mockReset();
+    panel.sandbox_kube_overview.mockReset().mockResolvedValue(coming);
+    render(<KubernetesPane api={panelKubeApi("c1")} helmApi={{ part: "helm" } as never} optionsApi={{ part: "options" } as never} />);
+    const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    await wait(0);
+    expect(startingText()).toBe(STARTING_TEXT);
+    expect(screen.queryByTestId("kube-start-block")).toBeNull();
+    expect((screen.getByRole("button", { name: "Start a real cluster…" }) as HTMLButtonElement).disabled).toBe(true);
+
+    panel.sandbox_kube_overview.mockResolvedValue({ ...coming, cluster: "ducky-c1" });
+    await wait(START_POLL_MS);
+    expect(screen.getByText("ducky-c1: starting")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Start|Remove/ })).toBeNull();
+    // Neither part asks a cluster that is only half made: its answer was a red error.
+    expect(screen.queryByTestId("helm-card") ?? screen.queryByTestId("cluster-options")).toBeNull();
+
+    panel.sandbox_kube_overview.mockResolvedValue({ ...RUNNING, generation: 2 });
+    await wait(START_POLL_MS);
+    expect(screen.getByText("ducky-c1: running")).toBeTruthy();
+    expect(startingText()).toBeUndefined();
+    expect(screen.getByTestId("helm-card") && screen.getByTestId("cluster-options")).toBeTruthy();
+    const asked = panel.sandbox_kube_overview.mock.calls.length;
+    await wait(START_POLL_MS * 3);
+    expect(panel.sandbox_kube_overview).toHaveBeenCalledTimes(asked);
+    expect(panel.sandbox_kube_action).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("a page open on no cluster sees one an agent starts; a look that fails meanwhile shows nothing", async () => {
+  vi.useFakeTimers();
+  try {
+    const { wait } = await startSlowly();
+    expect(startingText()).toBeUndefined();
+    panel.sandbox_kube_overview.mockRejectedValueOnce(new Error("Failed to fetch"));
+    await wait(START_POLL_MS);
+    expect(screen.queryByRole("alert")).toBeNull();
+    panel.sandbox_kube_overview.mockResolvedValue({ ok: true, state: "starting", cluster: null, workloads: [], generation: 2 });
+    await wait(START_POLL_MS);
+    expect(startingText()).toBe(STARTING_TEXT);
+    expect(panel.sandbox_kube_action).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }

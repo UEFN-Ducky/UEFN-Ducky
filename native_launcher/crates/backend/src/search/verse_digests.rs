@@ -7,13 +7,15 @@
 //! the same. Add the memo if digest calls show up in a profile.
 #![allow(clippy::disallowed_methods)] // the file work runs inside spawn_blocking
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::store::pyjson::{pystr, truthy};
 use crate::tools::core::{arg_bool, arg_int, arg_str, error, text, tool_json, REPOS};
@@ -56,30 +58,97 @@ pub fn tools() -> HashMap<&'static str, Run> {
 // ------------------------------------------------------------------ the index
 
 /// `DeclEntry`: one declaration, its 1-based line and the modules around it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Decl {
-    pub name: String,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decl<'a> {
+    pub name: &'a str,
     pub kind: &'static str,
     pub line: usize,
-    pub module: String,
-    pub parents: String,
+    pub module: &'a str,
+    pub parents: &'a str,
 }
 
-/// `DigestFile`: a digest's lines (with their `\n`) and its declarations.
+const KINDS: [&str; 7] = ["class", "module", "interface", "enum", "struct", "function", "extension_function"];
+
+/// A [`Decl`] as it is kept: a digest has up to 40,000 of them.
+struct Row {
+    /// Where its name stands in the digest's text.
+    name: u32,
+    name_len: u32,
+    line: u32,
+    /// Into `Parsed::texts`.
+    module: u32,
+    parents: u32,
+    /// Into [`KINDS`].
+    kind: u8,
+}
+
+/// `DigestFile`: a digest's text (every line ends with `\n`), where its lines start, and its
+/// declarations. Whichever islands hold an equal file share one of these.
+pub struct Parsed {
+    text: String,
+    starts: Vec<u32>,
+    rows: Vec<Row>,
+    /// The different module paths and parents.
+    texts: Vec<Box<str>>,
+    /// Every declaration, by its lower-case name; equal names in the order they appear.
+    by_name: Vec<u32>,
+}
+
+impl Parsed {
+    fn decl(&self, i: usize) -> Decl<'_> {
+        let row = &self.rows[i];
+        let name = row.name as usize;
+        Decl {
+            name: &self.text[name..name + row.name_len as usize],
+            kind: KINDS[row.kind as usize],
+            line: row.line as usize,
+            module: &self.texts[row.module as usize],
+            parents: &self.texts[row.parents as usize],
+        }
+    }
+    pub fn decls(&self) -> impl Iterator<Item = Decl<'_>> {
+        (0..self.rows.len()).map(|i| self.decl(i))
+    }
+    /// The declarations with this lower-case name.
+    fn named(&self, lower: &str) -> &[u32] {
+        let name = |i: &u32| self.decl(*i as usize).name.to_lowercase();
+        let from = self.by_name.partition_point(|i| name(i).as_str() < lower);
+        let count = self.by_name[from..].iter().take_while(|i| name(i) == lower).count();
+        &self.by_name[from..from + count]
+    }
+    fn line_count(&self) -> usize {
+        self.starts.len()
+    }
+    /// The lines `range` as one text, line ends and all.
+    fn between(&self, range: Range<usize>) -> &str {
+        let at = |line: usize| self.starts.get(line).map_or(self.text.len(), |at| *at as usize);
+        &self.text[at(range.start)..at(range.end)]
+    }
+    fn line(&self, i: usize) -> &str {
+        self.between(i..i + 1)
+    }
+    /// About what it takes in memory.
+    fn bytes(&self) -> usize {
+        let texts: usize = self.texts.iter().map(|text| text.len() + 32).sum();
+        self.text.capacity() + 4 * (self.starts.capacity() + self.by_name.capacity()) + self.rows.capacity() * std::mem::size_of::<Row>() + texts
+    }
+}
+
+/// One island's digest: where it is, and what it holds.
 pub struct Digest {
     pub path: String,
     pub mtime: f64,
-    pub lines: Vec<String>,
-    pub decls: Vec<Decl>,
-    /// lower-case name → indices into `decls`, names in the order they first appear.
-    pub by_name: Vec<(String, Vec<usize>)>,
-    at: HashMap<String, usize>,
+    parsed: Arc<Parsed>,
+}
+
+impl Deref for Digest {
+    type Target = Parsed;
+    fn deref(&self) -> &Parsed {
+        &self.parsed
+    }
 }
 
 impl Digest {
-    fn named(&self, lower: &str) -> &[usize] {
-        self.at.get(lower).map_or(&[][..], |&i| self.by_name[i].1.as_slice())
-    }
     fn file_name(&self) -> String {
         base_name(&self.path)
     }
@@ -93,71 +162,126 @@ fn indent_of(line: &str) -> usize {
     line.chars().count() - line.trim_start().chars().count()
 }
 
-/// Python's text-mode `readlines()`: universal newlines, each line keeps its `\n`.
-pub fn split_lines(raw: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(raw).replace("\r\n", "\n").replace('\r', "\n");
-    text.split_inclusive('\n').map(str::to_string).collect()
+/// Python's text-mode read: universal newlines.
+fn plain_text(raw: &[u8]) -> String {
+    let mut text = String::with_capacity(raw.len());
+    let read = String::from_utf8_lossy(raw);
+    let mut chars = read.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\r' {
+            text.push(c);
+        } else if chars.peek() != Some(&'\n') {
+            text.push('\n');
+        }
+    }
+    text.shrink_to_fit();
+    text
 }
 
 /// `_build_index`.
-pub fn build_index(path: &str, mtime: f64, lines: Vec<String>) -> Digest {
-    let mut decls: Vec<Decl> = Vec::new();
-    let mut stack: Vec<(usize, String)> = Vec::new();
-    let push = |decls: &mut Vec<Decl>, stack: &mut Vec<(usize, String)>, indent: usize, name: &str, kind: &'static str, line: usize, parents: String| {
-        while stack.last().is_some_and(|(i, _)| *i >= indent) {
+fn parse(text: String) -> Parsed {
+    let mut starts: Vec<u32> = Vec::new();
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        starts.push(end as u32); // a digest has a few MB
+        end += line.len();
+    }
+    starts.shrink_to_fit();
+    let mut texts: Vec<Box<str>> = Vec::new();
+    let mut known: HashMap<Box<str>, u32> = HashMap::new();
+    let mut kept = |text: String| {
+        *known.entry(text.into_boxed_str()).or_insert_with_key(|text| {
+            texts.push(text.clone());
+            texts.len() as u32 - 1
+        })
+    };
+    let mut rows: Vec<Row> = Vec::new();
+    let mut stack: Vec<(usize, &str)> = Vec::new();
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let mut parents = String::new();
+        let (indent, name, kind) = if let Some(m) = DECL.captures(line) {
+            let kind = m.get(3).map_or("", |kind| kind.as_str());
+            if kind == "class" {
+                parents = CLASS_PARENT.captures(line).map(|p| p[3].trim().to_string()).unwrap_or_default();
+            }
+            (m[1].chars().count(), m.get(2), kind)
+        } else if let Some(m) = EXT_METHOD.captures(line) {
+            (indent_of(line), m.get(1), "extension_function")
+        } else if let Some(m) = QUAL_FUNC.captures(line) {
+            (indent_of(line), m.get(1), "function")
+        } else if let Some(m) = FUNC.captures(line).filter(|m| !KEYWORDS.contains(&&m[2]) && FUNC_SIG_TAIL.is_match(line)) {
+            (indent_of(line), m.get(2), "function")
+        } else {
+            continue;
+        };
+        let (Some(name), Some(kind_at)) = (name, KINDS.iter().position(|k| *k == kind)) else { continue };
+        while stack.last().is_some_and(|(at, _)| *at >= indent) {
             stack.pop();
         }
-        let module = stack.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(".");
-        decls.push(Decl { name: name.to_string(), kind, line, module, parents });
+        let module = stack.iter().map(|(_, name)| *name).collect::<Vec<_>>().join(".");
+        rows.push(Row {
+            name: starts[i] + name.start() as u32,
+            name_len: name.len() as u32,
+            line: i as u32 + 1,
+            module: kept(module),
+            parents: kept(parents),
+            kind: kind_at as u8,
+        });
         if kind == "module" {
-            stack.push((indent, name.to_string()));
-        }
-    };
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(m) = DECL.captures(line) {
-            let kind: &'static str = match &m[3] {
-                "class" => "class",
-                "module" => "module",
-                "interface" => "interface",
-                "enum" => "enum",
-                _ => "struct",
-            };
-            let parents = if kind == "class" { CLASS_PARENT.captures(line).map(|p| p[3].trim().to_string()).unwrap_or_default() } else { String::new() };
-            push(&mut decls, &mut stack, m[1].chars().count(), &m[2], kind, i + 1, parents);
-            continue;
-        }
-        let found = if let Some(em) = EXT_METHOD.captures(line) {
-            Some((em[1].to_string(), "extension_function"))
-        } else if let Some(qm) = QUAL_FUNC.captures(line) {
-            Some((qm[1].to_string(), "function"))
-        } else {
-            FUNC.captures(line).filter(|fm| !KEYWORDS.contains(&&fm[2]) && FUNC_SIG_TAIL.is_match(line)).map(|fm| (fm[2].to_string(), "function"))
-        };
-        if let Some((name, kind)) = found {
-            push(&mut decls, &mut stack, indent_of(line), &name, kind, i + 1, String::new());
+            stack.push((indent, name.as_str()));
         }
     }
-    let (mut by_name, mut at): (Vec<(String, Vec<usize>)>, HashMap<String, usize>) = (Vec::new(), HashMap::new());
-    for (idx, d) in decls.iter().enumerate() {
-        let key = d.name.to_lowercase();
-        match at.get(&key) {
-            Some(&slot) => by_name[slot].1.push(idx),
-            None => {
-                at.insert(key.clone(), by_name.len());
-                by_name.push((key, vec![idx]));
-            }
-        }
-    }
-    Digest { path: path.to_string(), mtime, lines, decls, by_name, at }
+    rows.shrink_to_fit();
+    let mut by_name: Vec<u32> = (0..rows.len() as u32).collect();
+    // Stable: equal names stay in the order they appear.
+    by_name.sort_by_cached_key(|i| {
+        let row = &rows[*i as usize];
+        text[row.name as usize..(row.name + row.name_len) as usize].to_lowercase()
+    });
+    Parsed { text, starts, rows, texts, by_name }
 }
 
-/// Parsed digests, least recently used first. Each holds its whole file as lines plus its
-/// declarations, and every island has its own copies: until Dec 10 2026 every island an
-/// agent looked up stayed for the whole run.
-/// ponytail: a scan of at most [`DIGESTS_KEPT`] entries.
-static CACHE: LazyLock<Mutex<Vec<(String, Arc<Digest>)>>> = LazyLock::new(Mutex::default);
-/// Two islands' digests (Verse, UnrealEngine, Fortnite and each island's own).
+/// One island's parsed digest, and the hash of its file.
+struct Kept {
+    digest: Arc<Digest>,
+    hash: [u8; 32],
+}
+
+/// Parsed digests, least recently used first. Every island has its own files, but three of
+/// the four are equal in all of them: an equal file is parsed and held once.
+/// ponytail: a scan of at most [`PATHS_KEPT`] entries.
+static CACHE: LazyLock<Mutex<Vec<Kept>>> = LazyLock::new(Mutex::default);
+/// Different files kept: Verse, UnrealEngine, Fortnite and the newest islands' own.
 const DIGESTS_KEPT: usize = 12;
+/// And together at most this much (some islands' own digest has 7 MB).
+const DIGESTS_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PATHS_KEPT: usize = 512;
+
+/// Drop what is over the limits, the least recently used first; the newest always stays.
+fn trim(kept: &mut Vec<Kept>, max_bytes: usize) {
+    let (mut files, mut bytes) = (HashSet::new(), 0);
+    let mut keep = vec![false; kept.len()];
+    for (at, entry) in kept.iter().enumerate().rev().take(PATHS_KEPT) {
+        if !files.contains(&entry.hash) {
+            let size = entry.digest.bytes();
+            if !files.is_empty() && (files.len() >= DIGESTS_KEPT || bytes + size > max_bytes) {
+                break;
+            }
+            files.insert(entry.hash);
+            bytes += size;
+        }
+        keep[at] = true;
+    }
+    let mut keep = keep.into_iter();
+    kept.retain(|_| keep.next().unwrap_or(false));
+}
+
+/// The memory the kept digests take, for `ducky_memory_report`.
+pub fn kept_bytes() -> usize {
+    let Ok(kept) = CACHE.lock() else { return 0 };
+    let mut seen = HashSet::new();
+    kept.iter().filter(|entry| seen.insert(entry.hash)).map(|entry| entry.digest.bytes()).sum()
+}
 
 fn mtime_of(path: &Path) -> Option<f64> {
     Some(std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs_f64())
@@ -172,20 +296,24 @@ fn load_digest(path: &str) -> Option<Arc<Digest>> {
     let mtime = mtime_of(p)?;
     {
         let mut kept = CACHE.lock().ok()?;
-        if let Some(at) = kept.iter().position(|(key, d)| key == path && d.mtime == mtime) {
+        if let Some(at) = kept.iter().position(|entry| entry.digest.path == path && entry.digest.mtime == mtime) {
             let hit = kept.remove(at);
-            let found = Arc::clone(&hit.1);
+            let found = Arc::clone(&hit.digest);
             kept.push(hit);
             return Some(found);
         }
     }
-    let built = Arc::new(build_index(path, mtime, split_lines(&std::fs::read(p).ok()?)));
+    let raw = std::fs::read(p).ok()?;
+    let hash: [u8; 32] = Sha256::digest(&raw).into();
+    let equal = CACHE.lock().ok()?.iter().find(|entry| entry.hash == hash).map(|entry| Arc::clone(&entry.digest.parsed));
+    let parsed = equal.unwrap_or_else(|| Arc::new(parse(plain_text(&raw))));
+    drop(raw);
+    let digest = Arc::new(Digest { path: path.to_string(), mtime, parsed });
     let mut kept = CACHE.lock().ok()?;
-    kept.retain(|(key, _)| key != path);
-    kept.push((path.to_string(), Arc::clone(&built)));
-    let over = kept.len().saturating_sub(DIGESTS_KEPT);
-    kept.drain(..over);
-    Some(built)
+    kept.retain(|entry| entry.digest.path != path);
+    kept.push(Kept { digest: Arc::clone(&digest), hash });
+    trim(&mut kept, DIGESTS_MAX_BYTES);
+    Some(digest)
 }
 
 // ------------------------------------------------------------------ where digests are
@@ -336,13 +464,13 @@ pub fn digests_listing(place: &Place) -> Value {
         .iter()
         .map(|d| {
             let mut counts = Map::new();
-            for decl in &d.decls {
+            for decl in d.decls() {
                 let n = counts.get(decl.kind).and_then(Value::as_i64).unwrap_or(0);
                 counts.insert(decl.kind.to_string(), json!(n + 1));
             }
             let name = d.file_name();
             json!({"path": d.path, "name": name, "mtime": d.mtime, "mtime_iso": local_iso(d.mtime), "purpose": purpose_for(&name),
-                   "decl_counts": counts, "decl_total": d.decls.len()})
+                   "decl_counts": counts, "decl_total": d.rows.len()})
         })
         .collect();
     let count = items.len();
@@ -359,14 +487,14 @@ pub fn search(place: &Place, query: &str, max_results: i64) -> Result<Value, Str
     for d in load_all(place) {
         let digest = d.file_name();
         let (mut cursor, mut next) = (String::new(), 0);
-        for (i, line) in d.lines.iter().enumerate() {
+        for (i, line) in d.text.split_inclusive('\n').enumerate() {
             let lineno = i + 1;
-            while next < d.decls.len() && d.decls[next].line <= lineno {
-                let decl = &d.decls[next];
+            while next < d.rows.len() && d.rows[next].line as usize <= lineno {
+                let decl = d.decl(next);
                 if decl.kind == "module" {
-                    cursor = if decl.module.is_empty() { decl.name.clone() } else { format!("{}.{}", decl.module, decl.name) };
+                    cursor = qualified(&decl);
                 } else if !decl.module.is_empty() {
-                    cursor = decl.module.clone();
+                    cursor = decl.module.to_string();
                 }
                 next += 1;
             }
@@ -406,12 +534,12 @@ pub fn api(place: &Place, name: &str, max_chars: i64) -> Result<Value, String> {
     let (mut blocks, mut total) = (Vec::new(), 0usize);
     for d in &digests {
         for &idx in d.named(&lower) {
-            let decl = &d.decls[idx];
+            let decl = d.decl(idx as usize);
             let i = decl.line - 1;
-            let indent = indent_of(&d.lines[i]);
+            let indent = indent_of(d.line(i));
             let mut start = i;
             while start > 0 {
-                let prev = d.lines[start - 1].trim();
+                let prev = d.line(start - 1).trim();
                 if prev.starts_with('#') || prev.starts_with('@') {
                     start -= 1;
                 } else {
@@ -420,15 +548,15 @@ pub fn api(place: &Place, name: &str, max_chars: i64) -> Result<Value, String> {
             }
             let mut end = i + 1;
             if !matches!(decl.kind, "extension_function" | "function") {
-                while end < d.lines.len() {
-                    let next = &d.lines[end];
+                while end < d.line_count() {
+                    let next = d.line(end);
                     if !next.trim().is_empty() && indent_of(next) <= indent {
                         break;
                     }
                     end += 1;
                 }
             }
-            let mut body = d.lines[start..end].concat().trim_end().to_string();
+            let mut body = d.between(start..end).trim_end().to_string();
             if total + body.chars().count() > max {
                 body = chars_take(&body, max.saturating_sub(total)) + "\n# ... (truncated)";
             }
@@ -447,12 +575,14 @@ pub fn api(place: &Place, name: &str, max_chars: i64) -> Result<Value, String> {
     let mut suggestions: Vec<String> = Vec::new();
     if lower.chars().count() >= 3 {
         for d in &digests {
-            for (key, idxs) in &d.by_name {
-                if lower.contains(key.as_str()) && key.chars().count() >= 3 || key.contains(&lower) {
-                    let nm = &d.decls[idxs[0]].name;
-                    if !suggestions.contains(nm) {
-                        suggestions.push(nm.clone());
-                    }
+            let mut seen: HashSet<String> = HashSet::new();
+            for decl in d.decls() {
+                let key = decl.name.to_lowercase();
+                if !(lower.contains(&key) && key.chars().count() >= 3 || key.contains(&lower)) || !seen.insert(key) {
+                    continue; // not near, or a name (in any case) this digest had before
+                }
+                if !suggestions.iter().any(|have| have == decl.name) {
+                    suggestions.push(decl.name.to_string());
                 }
             }
         }
@@ -475,7 +605,7 @@ pub fn api(place: &Place, name: &str, max_chars: i64) -> Result<Value, String> {
 
 fn qualified(decl: &Decl) -> String {
     if decl.module.is_empty() {
-        decl.name.clone()
+        decl.name.to_string()
     } else {
         format!("{}.{}", decl.module, decl.name)
     }
@@ -486,7 +616,7 @@ pub fn modules(place: &Place) -> Value {
         .iter()
         .flat_map(|d| {
             let digest = d.file_name();
-            d.decls.iter().filter(|x| x.kind == "module").map(move |x| json!({"module": qualified(x), "line": x.line, "digest": digest})).collect::<Vec<_>>()
+            d.decls().filter(|x| x.kind == "module").map(move |x| json!({"module": qualified(&x), "line": x.line, "digest": digest})).collect::<Vec<_>>()
         })
         .collect();
     let count = rows.len();
@@ -502,7 +632,7 @@ pub fn types(place: &Place, kind: &str, digest: &str, name_filter: &str, offset:
         if !digest.is_empty() && !base.to_lowercase().contains(&digest) {
             continue;
         }
-        for decl in d.decls.iter().filter(|x| (kind.is_empty() || x.kind == kind) && (filt.is_empty() || x.name.to_lowercase().contains(&filt))) {
+        for decl in d.decls().filter(|x| (kind.is_empty() || x.kind == kind) && (filt.is_empty() || x.name.to_lowercase().contains(&filt))) {
             rows.push(json!({"name": decl.name, "kind": decl.kind, "module": decl.module, "parents": decl.parents, "line": decl.line, "digest": base, "path": d.path}));
         }
     }
@@ -525,7 +655,7 @@ pub fn devices(place: &Place) -> Value {
     let mut paths = Vec::new();
     for d in load_all(place) {
         paths.push(d.path.clone());
-        for decl in d.decls.iter().filter(|x| x.kind == "class") {
+        for decl in d.decls().filter(|x| x.kind == "class") {
             let parents = decl.parents.to_lowercase();
             if decl.name.to_lowercase().ends_with("_device") || parents.contains("device") {
                 details.push((decl.name.to_lowercase(), json!({"name": decl.name, "module": decl.module, "parents": decl.parents, "line": decl.line, "digest": d.file_name()})));
@@ -653,14 +783,14 @@ mod tests {
         "    Red\n",
     );
 
-    fn digest() -> Digest {
-        build_index("Fortnite.digest.verse", 1.0, split_lines(DIGEST.as_bytes()))
+    fn digest() -> Parsed {
+        parse(plain_text(DIGEST.as_bytes()))
     }
 
     #[test]
     fn declarations_and_their_modules() {
         let d = digest();
-        let seen: Vec<(&str, &str, usize, &str, &str)> = d.decls.iter().map(|x| (x.name.as_str(), x.kind, x.line, x.module.as_str(), x.parents.as_str())).collect();
+        let seen: Vec<(&str, &str, usize, &str, &str)> = d.decls().map(|x| (x.name, x.kind, x.line, x.module, x.parents)).collect();
         assert_eq!(
             seen,
             vec![
@@ -676,6 +806,14 @@ mod tests {
                 ("color", "enum", 16, "", ""),
             ]
         );
+    }
+
+    #[test]
+    fn names_are_found_in_any_case_and_in_their_order() {
+        let d = parse(plain_text(b"b := class:\nThing := class:\na := class:\nthing := struct:\nTHING(X:int):void\nz\xc3\xa4 := 1\n"));
+        let lines = |lower: &str| d.named(lower).iter().map(|i| d.decl(*i as usize).line).collect::<Vec<_>>();
+        assert_eq!((lines("thing"), lines("a"), lines("b")), (vec![2, 4, 5], vec![3], vec![1]));
+        assert!(lines("").is_empty() && lines("thin").is_empty() && lines("zz").is_empty());
     }
 
     #[test]
@@ -717,8 +855,8 @@ mod tests {
             .map(|n| {
                 let island = dir.join(format!("island{n}"));
                 std::fs::create_dir_all(&island).expect("a temp dir");
-                let path = island.join("Fortnite.digest.verse");
-                std::fs::write(&path, DIGEST).expect("written");
+                let path = island.join("Assets.digest.verse");
+                std::fs::write(&path, format!("{DIGEST}# island {n}\n")).expect("written");
                 path.to_string_lossy().into_owned()
             })
             .collect();
@@ -729,8 +867,7 @@ mod tests {
         // (Other tests load digests at the same time: they only push out more of the oldest.)
         assert!(load_digest(&paths[2]).is_some());
         assert!(load_digest(&paths[DIGESTS_KEPT + 2]).is_some());
-        let kept: Vec<String> = CACHE.lock().expect("the cache").iter().map(|(key, _)| key.clone()).collect();
-        assert!(kept.len() <= DIGESTS_KEPT);
+        let kept: Vec<String> = CACHE.lock().expect("the cache").iter().map(|entry| entry.digest.path.clone()).collect();
         assert!(kept.contains(&paths[2]));
         assert!(!kept.contains(&paths[0]) && !kept.contains(&paths[1]) && !kept.contains(&paths[3]));
         let _ = std::fs::remove_dir_all(&dir);
@@ -738,7 +875,56 @@ mod tests {
 
     #[test]
     fn lines_keep_python_newlines() {
-        assert_eq!(split_lines(b"a\r\nb\rc"), vec!["a\n", "b\n", "c"]);
+        let d = parse(plain_text(b"a\r\nb\rc"));
+        assert_eq!((0..d.line_count()).map(|i| d.line(i)).collect::<Vec<_>>(), ["a\n", "b\n", "c"]);
+        assert_eq!((d.between(1..3), d.between(3..3)), ("b\nc", ""));
+        assert_eq!(parse(String::new()).line_count(), 0);
+    }
+
+    #[test]
+    fn equal_files_of_many_islands_are_held_once() {
+        let dir = std::env::temp_dir().join(format!("ducky-digest-equal-{}", std::process::id()));
+        let text = format!("{DIGEST}# equal in every island\n");
+        let digests: Vec<Arc<Digest>> = (0..64)
+            .map(|n| {
+                let island = dir.join(format!("island{n}"));
+                std::fs::create_dir_all(&island).expect("a temp dir");
+                let path = island.join("Fortnite.digest.verse");
+                std::fs::write(&path, &text).expect("written");
+                load_digest(&path.to_string_lossy()).expect("loaded")
+            })
+            .collect();
+        let shared = digests.windows(2).filter(|pair| Arc::ptr_eq(&pair[0].parsed, &pair[1].parsed)).count();
+        // Another test may push the file out in between: then it is parsed once more.
+        assert!(shared >= 60, "{shared} of 63 shared");
+        assert!(digests[0].path != digests[63].path && digests[0].file_name() == digests[63].file_name());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_kept_digests_stay_under_their_bytes() {
+        let entry = |n: u8, lines: usize| {
+            let parsed = Arc::new(parse(format!("thing_{n}<public> := class:\n").repeat(lines)));
+            Kept { digest: Arc::new(Digest { path: format!("{n}"), mtime: 0.0, parsed }), hash: [n; 32] }
+        };
+        let one = entry(0, 1000).digest.bytes();
+        let mut kept: Vec<Kept> = (0..6).map(|n| entry(n, 1000)).collect();
+        trim(&mut kept, 3 * one + one / 2);
+        assert_eq!(kept.iter().map(|entry| entry.digest.path.as_str()).collect::<Vec<_>>(), ["3", "4", "5"]);
+        kept.push(entry(9, 9000));
+        trim(&mut kept, one);
+        assert_eq!(kept.len(), 1, "one over the limit alone still answers");
+    }
+
+    #[test]
+    fn a_digest_takes_less_than_half_of_a_text_per_line() {
+        let text: String = (0..20_000).map(|n| format!("        Property{n}<public>:?float = external {{}}\n        SetValue{n}<public>(Value:float):void = external {{}}\n")).collect();
+        // What it was: a String per line (24 bytes, its text, about 16 of the heap's own), four per
+        // declaration, and the lower-case name twice.
+        let before: usize = text.split_inclusive('\n').map(|line| 40 + line.len()).sum::<usize>()
+            + parse(text.clone()).decls().map(|d| 3 * 24 + 16 + 40 + 2 * (40 + d.name.len()) + 48 + d.module.len()).sum::<usize>();
+        let now = parse(text).bytes();
+        assert!(now * 2 < before, "{now} of {before}");
     }
 
     #[test]

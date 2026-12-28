@@ -25,7 +25,8 @@ fn ducky_app_version(init: &std::path::Path) -> String {
 }
 
 /// The resource script: Ducky's icon (the one PyInstaller puts in UEFN-Ducky.exe) and a
-/// version block whose FileDescription Windows shows as the app's name.
+/// version block whose FileDescription Windows shows as the app's name. The manifest (24) asks
+/// for Windows' segment heap: the old one breaks up under many small texts and keeps the pages.
 fn resource_script(icon: &std::path::Path, version: &str, exe: &str) -> String {
     let mut parts: Vec<u32> = version.split('.').map(|p| p.trim().parse().unwrap_or(0)).collect();
     parts.resize(4, 0);
@@ -33,6 +34,13 @@ fn resource_script(icon: &std::path::Path, version: &str, exe: &str) -> String {
     let icon = icon.to_string_lossy().replace('\\', "/");
     format!(
         r#"1 ICON "{icon}"
+1 24
+BEGIN
+  "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>"
+  "<application xmlns='urn:schemas-microsoft-com:asm.v3'><windowsSettings>"
+  "<heapType xmlns='http://schemas.microsoft.com/SMI/2020/WindowsSettings'>SegmentHeap</heapType>"
+  "</windowsSettings></application></assembly>"
+END
 1 VERSIONINFO
 FILEVERSION {nums}
 PRODUCTVERSION {nums}

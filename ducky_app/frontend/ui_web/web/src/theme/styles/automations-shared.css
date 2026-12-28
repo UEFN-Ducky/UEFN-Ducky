@@ -638,7 +638,8 @@
 .aw-outline-row .aw-node-icon .plugin-contrib-emoji { font-size: 14px; }
 
 /* Several workflows picked in the list (Ctrl / Shift + click). */
-.aw-list-row.is-picked { background: color-mix(in srgb, var(--accent) 16%, transparent); box-shadow: inset 2px 0 0 var(--accent); }
+.aw-list-row.is-picked { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.aw-list-row.is-picked > .aw-list-name { font-weight: 600; }
 .aw-list-row.is-picked:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 
 /* A run as it happens: the current step glows yellow and its wire runs thick and bright,
@@ -776,8 +777,7 @@
 .aw-list-row > .aw-list-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; -webkit-mask-image: none; mask-image: none; }
 .aw-tree-folder--editing { padding-top: 2px; padding-bottom: 2px; }
 /* Hover: the fill and a faint line above and below; selected (open or Ctrl/Shift-picked)
-   is the trees' selected color, no side bar. */
-.aw-list-row.is-picked { box-shadow: none; }
+   is the trees' selected color. */
 .aw-list-row:hover, .aw-tree-folder:not(.aw-tree-folder--editing):hover, .aw-section-head:hover { background: var(--tab-hover); color: var(--fg); box-shadow: inset 0 1px 0 var(--border), inset 0 -1px 0 var(--border); }
 .aw-section-head:hover .aw-section-toggle { color: var(--fg); }
 .aw-list-row.is-active,

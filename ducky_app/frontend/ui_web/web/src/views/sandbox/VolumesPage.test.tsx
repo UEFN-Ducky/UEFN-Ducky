@@ -463,8 +463,8 @@ it("sorts by name, size and last use, and filters by use", async () => {
 it("a used volume can't be ticked; the ticked ones go after one list of names, each with a fresh generation", async () => {
   const api = fakeApi(inv({ volumes: three() }));
   let gen = 3;
-  api.inventory.mockImplementation(async () => ({ ok: true, generation: gen, ...inv({ volumes: three() }) }));
-  api.remove.mockImplementation(async () => ({ ok: true, generation: ++gen }));
+  vi.mocked(api.inventory).mockImplementation(async () => ({ ok: true, generation: gen, ...inv({ volumes: three() }) }));
+  vi.mocked(api.remove).mockImplementation(async () => ({ ok: true, generation: ++gen }));
   show(api);
   await card("a-live");
   expect((screen.getByLabelText("Tick a-live") as HTMLInputElement).disabled).toBe(true);
@@ -477,7 +477,7 @@ it("a used volume can't be ticked; the ticked ones go after one list of names, e
   expect(api.remove).not.toHaveBeenCalled();
   fireEvent.click(bar.getByRole("button", { name: "Delete 2 volumes" }));
   expect(await screen.findByText("Deleted: b-cache, c-old.")).toBeTruthy();
-  expect(api.remove.mock.calls).toEqual([["v-b", "b", 3], ["v-c", "c", 4]]);
+  expect(vi.mocked(api.remove).mock.calls).toEqual([["v-b", "b", 3], ["v-c", "c", 4]]);
 });
 
 it("a volume that came into use while others were deleted is kept, and the answer says so", async () => {
@@ -488,7 +488,7 @@ it("a volume that came into use while others were deleted is kept, and the answe
   fireEvent.click(screen.getByLabelText("Tick c-old"));
   fireEvent.click(screen.getByRole("button", { name: "Delete ticked" }));
   const [b, c, a] = three();
-  api.inventory.mockResolvedValue({ ok: true, generation: 4, ...inv({ volumes: [b, { ...c, references: ["shop"] }, a] }) });
+  vi.mocked(api.inventory).mockResolvedValue({ ok: true, generation: 4, ...inv({ volumes: [b, { ...c, references: ["shop"] }, a] }) });
   fireEvent.click(screen.getByRole("button", { name: "Delete 2 volumes" }));
   expect(await screen.findByText("Deleted: b-cache. c-old changed meanwhile. The rest were kept.")).toBeTruthy();
   expect(api.remove).toHaveBeenCalledTimes(1);

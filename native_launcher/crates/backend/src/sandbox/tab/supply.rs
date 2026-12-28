@@ -450,11 +450,13 @@ mod tests {
         let id = slow["job"]["job_id"].as_u64().unwrap();
         go.send(()).unwrap();
         // Its failure stays on the job the tab polls.
+        let began = std::time::Instant::now();
         let failed = loop {
             let now = ops.status(id, &owner).unwrap();
             if now.state != JobState::Running {
                 break now;
             }
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "the job still ran after 30 s");
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(failed.state, JobState::Failed("VM operation not available: run".into()));

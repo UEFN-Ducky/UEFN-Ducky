@@ -2,7 +2,8 @@
 // memory) apart from a real isolated cluster that Ducky runs in its own machine.
 // Nothing starts on its own: a cluster starts only after the person reviews its
 // memory, what works and what doesn't. Ducky never uses the host's kube context.
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
+import { chatTitleFor, subscribeChatTitles } from "../../hooks/agentBackgroundActivity";
 import { getApi } from "../../hooks/usePanelApi";
 import type {
   SandboxBudget,
@@ -13,7 +14,7 @@ import type {
 } from "../../types/panel";
 import ClusterOptions, { type ClusterOptionsApi } from "./ClusterOptions";
 import HelmCard, { type HelmCardApi } from "./HelmCard";
-import { followStart } from "./clusterStart";
+import { followStart, START_POLL_MS, STARTING_TEXT } from "./clusterStart";
 import type { SandboxPageProps } from "./pageContract";
 import { plainCluster } from "./plainName";
 import { failedCall } from "./sandboxApi";
@@ -132,6 +133,8 @@ export interface KubeOverview {
   machine: "ready" | "none";
   machine_fix?: string;
   cluster: KubeCluster | null;
+  /** A start goes on now, whoever began it: the page looks again until it ends. */
+  starting?: boolean;
   /** What a real cluster commits before any workload runs. */
   required: { memory_mb: number; cpus: number };
   budget: SandboxBudget;
@@ -237,7 +240,7 @@ interface KubePanelMethods {
 }
 
 /** Why the Clusters page has no cluster or actions: no chat owns what it would show. */
-export const NO_KUBE_CHAT = "Pick a row or open the Sandbox tab from a chat: a cluster belongs to one chat.";
+export const NO_KUBE_CHAT = "A cluster belongs to one chat. Open the chat that uses it, then open the Sandbox tab from there.";
 
 const disconnected = { ok: false as const, code: "disconnected" as const, error: "Ducky's backend is not answering" };
 
@@ -246,7 +249,7 @@ type WireEvent = { type?: string | null; reason?: string | null; message?: strin
 /** `sandbox_kube_overview` as the backend answers it: the chat's cluster and what runs in it. */
 export interface KubeWire {
   ok: boolean;
-  /** none | stopped | running | unsupported | unreachable */
+  /** none | stopped | starting | running | unsupported | unreachable */
   state?: string;
   cluster?: string | null;
   reason?: string;
@@ -317,17 +320,19 @@ export function withPodUse(ov: KubeOverview, pods: readonly PodUse[]): KubeOverv
 export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview }> {
   if (!w.ok) return { ok: false, code: w.code ?? "unavailable", error: w.error ?? "The cluster didn't answer.", fix: w.fix } as SandboxReply<{ overview: KubeOverview }>;
   const running = w.state === "running";
+  const starting = w.state === "starting";
   const cluster: KubeCluster | null = w.cluster
-    ? { id: w.cluster, name: w.cluster, state: running ? "running" : "stopped", owned: true, ...CLUSTER_SIZE, meter: null, discards: ["Everything in it: workloads, services and loaded images"] }
+    ? { id: w.cluster, name: w.cluster, state: running ? "running" : starting ? "starting" : "stopped", owned: true, ...CLUSTER_SIZE, meter: null, discards: ["Everything in it: workloads, services and loaded images"] }
     : null;
   const overview: KubeOverview = {
     mode: cluster ? "cluster" : "files",
     machine: w.state === "unsupported" ? "none" : "ready",
     machine_fix: w.reason,
     cluster,
+    starting,
     required: CLUSTER_SIZE,
     budget: { kind: "clusters", auto: true, ...CLUSTER_SIZE },
-    supports: w.supports ?? KUBE_RUNS[running ? "running" : cluster ? "stopped" : "idle"],
+    supports: starting ? [] : w.supports ?? KUBE_RUNS[running ? "running" : cluster ? "stopped" : "idle"],
     unsupported: [],
     workloads: (w.workloads ?? []).map((wl) => ({
       id: `${wl.namespace}/${wl.kind}/${wl.name}`,
@@ -391,11 +396,28 @@ export interface KubernetesPaneProps {
   /** The Helm card's and the cluster options' calls for this cluster's chat; each shows with its own. */
   helmApi?: HelmCardApi;
   optionsApi?: ClusterOptionsApi;
+  /** Whose cluster this is, in words (`forChat`); the question before a start says it too. */
+  owner?: string;
+  /** The chat's name stands above the pane already: only the question says it. */
+  ownerShown?: boolean;
+}
+
+/** Whose cluster it is. A chat without a known title is never named by its id. */
+export const forChat = (title: string, lastOpen: boolean): string =>
+  title ? `For the chat “${title}”` : lastOpen ? "For the chat you last had open" : "For a chat that has no title yet";
+
+/** One line whatever the title's length; the tip has all of it. */
+function Owner({ text }: { text: string }) {
+  return (
+    <p className={styles.muted} title={text} data-testid="kube-owner" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+      {text}
+    </p>
+  );
 }
 
 type Refusal = { code: SandboxErrorCode; error: string; fix?: string };
 
-export function KubernetesPane({ api, project, narrow = false, onNavigate, captureFocus, helmApi, optionsApi }: KubernetesPaneProps) {
+export function KubernetesPane({ api, project, narrow = false, onNavigate, captureFocus, helmApi, optionsApi, owner, ownerShown = false }: KubernetesPaneProps) {
   const [ov, setOv] = useState<KubeOverview | null>(null);
   const [gen, setGen] = useState(0);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
@@ -429,6 +451,29 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
       live = false;
     };
   }, [api, project, reload]);
+
+  // A start this page didn't begin (an agent's): looked at again until it has ended.
+  useEffect(() => {
+    if (!ov?.starting) return;
+    const again = setInterval(() => document.hidden || setReload((n) => n + 1), START_POLL_MS);
+    return () => clearInterval(again);
+  }, [ov?.starting]);
+
+  // No cluster yet: one an agent starts while the page is open shows too. Asked quietly, so an
+  // answer without news changes nothing on the page.
+  const idle = !!ov && !ov.cluster && !ov.starting && ov.machine !== "none" && busy === null;
+  useEffect(() => {
+    if (!idle) return;
+    let live = true;
+    const look = setInterval(() => {
+      if (document.hidden) return;
+      api.overview(project).then((r) => live && r.ok && (r.overview.starting || r.overview.cluster) && setReload((n) => n + 1), () => undefined);
+    }, START_POLL_MS);
+    return () => {
+      live = false;
+      clearInterval(look);
+    };
+  }, [idle, api, project]);
 
   // The page closed, or shows another chat's cluster: the start goes on, nobody asks after it here.
   useEffect(() => {
@@ -506,6 +551,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   const foreign = cluster !== null && !cluster.owned;
   const real = ov.mode === "cluster" && cluster !== null && !foreign;
   const can = (a: KubeAction) => (ov.supports ?? []).includes(a) && !foreign;
+  const startText = starting || (ov.starting ? STARTING_TEXT : "");
   const startBlock =
     ov.machine === "none"
       ? ov.machine_fix ?? "No machine here can hold a cluster."
@@ -537,18 +583,20 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
       )}
 
       {refusal && <RefusalNote r={refusal} />}
-      {starting && (
+      {startText && (
         <p role="status" className={styles.muted} data-testid="kube-starting">
-          {starting}
+          {startText}
         </p>
       )}
+
+      {owner && !ownerShown && <Owner text={owner} />}
 
       {!real && !foreign && (
         <div className={styles.block}>
           <button type="button" disabled={startBlock !== null || busy !== null} onClick={() => openConfirm("start")}>
             Start a real cluster…
           </button>
-          {startBlock && (
+          {startBlock && !startText && (
             <p className={styles.muted} data-testid="kube-start-block">
               {startBlock}
             </p>
@@ -579,10 +627,12 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
         </div>
       )}
 
-      {!foreign && optionsApi && <ClusterOptions api={optionsApi} said={refusal?.error} onChanged={() => setReload((n) => n + 1)} />}
+      {/* Both parts ask the cluster itself, which can't answer while it is made. */}
+      {!foreign && !ov.starting && optionsApi && <ClusterOptions api={optionsApi} said={refusal?.error} onChanged={() => setReload((n) => n + 1)} />}
 
       {confirm === "start" && (
         <div role="dialog" aria-label="Start a real cluster" className={styles.dialog}>
+          {owner && <Owner text={owner} />}
           <p>
             Commits <strong>{mb(ov.required.memory_mb)}</strong> and <strong>{ov.required.cpus} cores</strong> from the
             Clusters budget ({mb(ov.budget.memory_mb)}) while it runs. Compose stacks don't need it.
@@ -722,7 +772,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
         />
       )}
 
-      {real && helmApi && <HelmCard api={helmApi} said={refusal?.error} />}
+      {real && !ov.starting && helmApi && <HelmCard api={helmApi} said={refusal?.error} />}
 
       {logs && (
         <div className={styles.block} aria-label={`Logs for ${logs.pod}`}>
@@ -1032,26 +1082,47 @@ export interface ClusterPartApis {
   optionsApi?(chatId: string): ClusterOptionsApi;
 }
 
-function ChatCluster({ chatId, narrow, captureFocus, helmApi, optionsApi }: ClusterPartApis & { chatId: string; narrow?: boolean; captureFocus?(): () => void }) {
+/** What the page knows of the chats' names. */
+interface ChatNames {
+  /** Titles by chat id, from the Sandbox tab's rows. */
+  chatTitles?: Readonly<Record<string, string>>;
+  /** The chat last shown in Ducky. */
+  openChatId?: string;
+}
+
+/** `named`: several chats are listed, each under its own name. */
+function ChatCluster({ chatId, narrow, captureFocus, helmApi, optionsApi, chatTitles, openChatId, named = false }: ClusterPartApis & ChatNames & { chatId: string; narrow?: boolean; named?: boolean; captureFocus?(): () => void }) {
+  // A chat without a row yet: its title from the chat list Ducky's header keeps.
+  const listed = useSyncExternalStore(subscribeChatTitles, () => chatTitleFor(chatId));
+  const known = (chatTitles?.[chatId] || listed).trim();
+  const title = known === chatId ? "" : known;
   const api = useMemo(() => panelKubeApi(chatId), [chatId]);
   const helm = useMemo(() => helmApi?.(chatId), [helmApi, chatId]);
   const options = useMemo(() => optionsApi?.(chatId), [optionsApi, chatId]);
-  return <KubernetesPane api={api} narrow={narrow} captureFocus={captureFocus} helmApi={helm} optionsApi={options} />;
+  const pane = <KubernetesPane api={api} narrow={narrow} captureFocus={captureFocus} helmApi={helm} optionsApi={options} owner={forChat(title, chatId === openChatId)} ownerShown={named} />;
+  if (!named) return pane;
+  const heading = title || "A chat that has no title yet";
+  return (
+    <section aria-label={heading}>
+      <h4>{heading}</h4>
+      {pane}
+    </section>
+  );
 }
 
 /** The "clusters" slot's page: the shell imports this lazily when the tab opens. One pane per chat:
- *  the selected row's or the tab's chat, else each chat that has a cluster or Kubernetes rows. */
-export default function ClustersPage({ narrow, captureFocus, chatId = "", chatIds = [], helmApi, optionsApi }: SandboxPageProps & ClusterPartApis & { chatId?: string; chatIds?: readonly string[] }) {
+ *  the selected row's or the tab's chat, else each chat that has a cluster or Kubernetes rows, else
+ *  the open chat (its first start has no row while Ducky's Linux VM is set up). */
+export default function ClustersPage({ narrow, captureFocus, chatId = "", chatIds = [], ...parts }: SandboxPageProps & ClusterPartApis & ChatNames & { chatId?: string; chatIds?: readonly string[] }) {
   const chats = chatId ? [chatId] : [...new Set(chatIds.filter(Boolean))];
   if (!chats.length) return <section className={styles.pane} aria-label="Kubernetes"><p className={styles.muted} role="status">{NO_KUBE_CHAT}</p></section>;
-  if (chats.length === 1) return <ChatCluster chatId={chats[0]} narrow={narrow} captureFocus={captureFocus} helmApi={helmApi} optionsApi={optionsApi} />;
+  const { helmApi, optionsApi, chatTitles, openChatId } = parts;
+  // Keyed by chat: a question open for one chat never stays open for the next one.
   return (
     <>
       {chats.map((c) => (
-        <section key={c} aria-label={`Chat ${c}`}>
-          <h4>Chat {c}</h4>
-          <ChatCluster chatId={c} narrow={narrow} captureFocus={captureFocus} helmApi={helmApi} optionsApi={optionsApi} />
-        </section>
+        <ChatCluster key={c} chatId={c} named={chats.length > 1} narrow={narrow} captureFocus={captureFocus}
+          helmApi={helmApi} optionsApi={optionsApi} chatTitles={chatTitles} openChatId={openChatId} />
       ))}
     </>
   );

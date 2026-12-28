@@ -4,6 +4,9 @@ arguments, and none lets a caller pick whose sandbox it acts on."""
 from __future__ import annotations
 
 import json
+import re
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import backend.tools.core.sandbox_tools
@@ -59,6 +62,43 @@ def test_a_cluster_stop_keeps_it_unless_remove_is_said(monkeypatch) -> None:
     assert sent == [("k8s_stop", {"remove": False}), ("k8s_stop", {"remove": True})]
     said = json.loads(CONTRACT.read_text(encoding="utf-8"))["sandbox_k8s_stop"]["description"]
     assert " ".join((tools.sandbox_k8s_stop.__doc__ or "").split()) == " ".join(said.split())
+
+
+def test_a_cut_call_and_a_closed_window_give_different_sentences(monkeypatch) -> None:
+    from frontend.ui_web.agent_turns import push
+
+    tools = backend.tools.core.sandbox_tools
+    monkeypatch.setattr(push, "_in_bridge_process", lambda: True)
+
+    def said(exc: Exception) -> str:
+        def answer(*_a, **_k):
+            raise exc
+
+        monkeypatch.setattr(urllib.request, "urlopen", answer)
+        out = tools._forward("clone", conv_id="chat-1", repo="a/b")
+        assert out["ok"] is False
+        return out["error"]
+
+    def http(code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("http://127.0.0.1", code, "no", {}, None)
+
+    for cut in (http(504), TimeoutError("timed out")):
+        text = said(cut)
+        assert "Is Ducky open?" not in text
+        assert "sandbox_clone took longer" in text and "sandbox_output" in text and "sandbox_job_status" in text
+    assert "Is Ducky open?" in said(urllib.error.URLError(ConnectionRefusedError(10061, "refused")))
+    assert "Is Ducky open?" not in said(http(403))
+
+
+def test_a_caller_waits_as_long_as_each_tool_may_take() -> None:
+    catalog = Path(__file__).resolve().parents[4] / "native_launcher/crates/backend/src/mcp/catalog.rs"
+    rows = catalog.read_text(encoding="utf-8").split("pub const SANDBOX_TOOLS", 1)[1].split("\n];", 1)[0]
+    limits = re.findall(r'SandboxTool \{ name: "sandbox_(\w+)".*?timeout_s: ([\d_]+)', rows, re.S)
+    assert len(limits) > 30
+    waits = backend.tools.core.sandbox_tools._TIMEOUTS
+    short = {name: limit for name, limit in limits if waits.get(name, 180.0) <= float(limit)}
+    assert not short, short
+    assert waits["output"] > 1800.0  # sandbox_output(wait_for=...) waits up to that
 
 
 def test_sandbox_run_takes_image_and_trace() -> None:

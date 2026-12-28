@@ -10,11 +10,13 @@ import { ToolExecutionCard } from "./ToolExecutionCard";
 import { SpeakMessageButton } from "../voice/VoiceControls";
 import { formatThoughtSeconds, ThoughtText } from "./ThoughtText";
 import { ToolViewStrip } from "./tool-cards/ToolInlineView";
+import { SiteIcons, WebAsks, webCallsOf, WebRoundBody } from "./tool-cards/WebLookup";
 import type { ActivityItem } from "../utils/chatMessageGroups";
 import type { ChatTab, LinkedAgent, MessageAuthorDto } from "../types/panel";
 import { ShowMeButtons } from "./ShowMeButtons";
 import { toolRowText } from "../utils/agentActivity";
 import { useNow } from "../utils/sharedClock";
+import { webRound } from "../utils/webLookup";
 
 interface AgentActivityGroupProps {
   items: ActivityItem[];
@@ -149,17 +151,21 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
   const targetInside = !!target && items.some((i) => i.kind === "tool" && toolActivityId(i.intent.tool) === target.toolId);
   useEffect(() => { if (targetInside) setOpen(true); }, [target, targetInside, setOpen]);
   const lead = items[0]?.kind === "thinking" ? items[0] : null;
-  // A thought of only markup ("**") says nothing.
-  const said = lead && /[\p{L}\p{N}]/u.test(lead.text) ? firstSentence(lead.text) : "";
+  // A thought of only markup ("**") says nothing, nor does one before the answer to the
+  // person's message: only the answer itself speaks there.
+  const said = lead && !lead.quiet && /[\p{L}\p{N}]/u.test(lead.text) ? firstSentence(lead.text) : "";
   const toolCount = items.reduce((n, i) => n + (i.kind === "tool" ? 1 : 0), 0);
   // A lone thought that is only what was said has nothing more to open.
   const foldable = live || toolCount > 0 || items.length > 1 || (lead ? lead.text.replace(/\s+/g, " ").trim() !== said : true);
-  const label = activityGroupLabel(items, live, focusText, liveThinking, liveElapsedMs);
+  // Searches and pages only: one quiet line with the sites' icons, no box when it opens.
+  const webCalls = useMemo(() => webCallsOf(items), [items]);
+  const web = useMemo(() => (webCalls ? webRound(webCalls) : null), [webCalls]);
+  const label = web?.label ?? activityGroupLabel(items, live, focusText, liveThinking, liveElapsedMs);
   const stats = useMemo(() => groupStats(items), [items]);
   const speaker = speakerParts(author);
 
   return (
-    <div className={`agent-activity-group${live ? " agent-activity-group--live" : ""}`}>
+    <div className={`agent-activity-group${live ? " agent-activity-group--live" : ""}${lead?.quiet ? " agent-activity-group--quiet" : ""}`}>
       {said ? (
         <div className="agent-activity-group-said">
           {speaker.name ? (
@@ -202,19 +208,33 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
                 {speaker.name}
               </span>
             ) : null}
-            <span className="agent-activity-group-label" title={label}>{label}</span>
-            {stats ? <span className="agent-activity-group-stats">{stats}</span> : null}
+            {web ? <SiteIcons sites={web.sites} /> : null}
+            <span className={`agent-activity-group-label${web ? " web-round-label" : ""}`} title={label}>{label}</span>
+            {web?.facts ? <span className="web-round-facts" title={web.facts}>{web.facts}</span> : null}
+            {stats && !web ? <span className="agent-activity-group-stats">{stats}</span> : null}
             {live ? <span className="agent-activity-group-pulse" aria-hidden="true" /> : null}
           </button>
         </div>
       ) : null}
-      {!open && liveThinking && liveThinking !== lead ? (
+      {!open && liveThinking && liveThinking !== lead && !liveThinking.quiet ? (
         <div className="agent-activity-group-live-thought" onClick={() => setOpen(true)}>
           <ThoughtText text={liveThinking.text} />
         </div>
       ) : null}
       {!open ? <ToolViewStrip items={items} /> : null}
-      {open && foldable ? (
+      {!open && web ? <WebAsks steps={web.steps} /> : null}
+      {open && webCalls ? (
+        <div className="web-round-body">
+          {items.map((item) =>
+            item.kind === "thinking" && /[\p{L}\p{N}]/u.test(item.text) && item.text.replace(/\s+/g, " ").trim() !== said ? (
+              <div key={item.id} className="agent-activity-step-thought">
+                <ThoughtText text={item.text} />
+              </div>
+            ) : null,
+          )}
+          <WebRoundBody calls={webCalls} convId={convId} />
+        </div>
+      ) : open && foldable ? (
         <div className="agent-activity-group-body">
           {items.map((item) =>
             item.kind === "thinking" ? (

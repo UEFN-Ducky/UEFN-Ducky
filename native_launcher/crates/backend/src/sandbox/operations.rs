@@ -882,10 +882,8 @@ mod tests {
             self.s.lock().unwrap()
         }
         fn wait_entered(&self, n: u32) {
-            let mut s = self.s();
-            while s.entered < n {
-                s = self.cv.wait(s).unwrap();
-            }
+            let (s, late) = self.cv.wait_timeout_while(self.s(), Duration::from_secs(30), |s| s.entered < n).unwrap();
+            assert!(!late.timed_out(), "{} of {n} jobs began in 30 s", s.entered);
         }
         fn unblock(&self) {
             self.s().block = false;
@@ -988,10 +986,12 @@ mod tests {
     }
 
     fn id_of(ops: &Operations, key: &str) -> u64 {
+        let began = std::time::Instant::now();
         loop {
-            if let Some(j) = ops.list("chat-1").into_iter().find(|j| j.key.0 == key) {
+            if let Some(j) = ops.list_all().into_iter().find(|j| j.key.0 == key) {
                 return j.id;
             }
+            assert!(began.elapsed() < Duration::from_secs(30), "no job {key} in 30 s");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1037,11 +1037,13 @@ mod tests {
         assert_eq!(job.state, JobState::Running, "answered before the work ends");
         assert_eq!(ops.list_all().iter().map(|j| j.id).collect::<Vec<_>>(), [job.id]);
         go.send(()).unwrap();
+        let began = std::time::Instant::now();
         let done = loop {
             let now = ops.status(job.id, &job.owner).unwrap();
             if now.state != JobState::Running {
                 break now;
             }
+            assert!(began.elapsed() < Duration::from_secs(30), "the job still ran after 30 s");
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(done.state, JobState::Failed("port 8080 is in use".into()));
@@ -1383,14 +1385,16 @@ mod tests {
         use crate::sandbox::events::{store, Reader};
         let engine = TestEngine::with(|s| s.block = true);
         let ops = open(&engine, &Arc::new(MemJournal::default()), 2);
+        // A chat of its own: the event store is the app's one, and the other tests' jobs of `owner()`
+        // filled the page before this one's end came.
+        let o = OwnerKey::new("chat-why-cancel", "box-why-cancel");
         let run = {
-            let ops = ops.clone();
-            std::thread::spawn(move || ops.start(run_req("up/t/shop/why-cancel@0", "why-cancel")).unwrap())
+            let (ops, owner) = (ops.clone(), o.clone());
+            std::thread::spawn(move || ops.start(Request { owner, ..run_req("up/t/shop/why-cancel@0", "why-cancel") }).unwrap())
         };
         engine.wait_entered(1);
-        ops.cancel(id_of(&ops, "up/t/shop/why-cancel@0"), &owner()).unwrap();
+        ops.cancel(id_of(&ops, "up/t/shop/why-cancel@0"), &o).unwrap();
         assert_eq!(run.join().unwrap().state, JobState::Cancelled);
-        let o = owner();
         let page = store().page(Reader::Ui, &o.chat, &o.sandbox, 0, 100).unwrap();
         let rows: Vec<_> = page.events.iter().filter(|e| e.draft.service == "why-cancel").collect();
         assert_eq!(rows.len(), 2, "one start and one end");

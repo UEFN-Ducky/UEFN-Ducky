@@ -417,9 +417,11 @@ async fn sandbox_setup(args: Value, who: Value) -> Value {
 fn run_fields(args: &Value) -> Value {
     let expect = given(args, "expect_minutes", json!(0)).as_f64().unwrap_or(0.0).max(0.0);
     json!({
-        "command": arg_str(args, "command"), "shell": given(args, "shell", json!("bash")), "timeout_s": given(args, "timeout_s", json!(600.0)),
+        // No name stays no name: `run_shell` picks what runs behind these walls.
+        "command": arg_str(args, "command"), "shell": arg_str(args, "shell"), "timeout_s": given(args, "timeout_s", json!(600.0)),
         "expect_minutes": expect, "background": arg_bool(args, "background"),
         "image": arg_str(args, "image"), "trace": arg_bool(args, "trace"),
+        "may_wait": true,
     })
 }
 
@@ -431,9 +433,7 @@ async fn sandbox_run(args: Value, who: Value) -> Value {
         return refused(&args, why);
     }
     let background = arg_bool(&args, "background");
-    let mut fields = run_fields(&args);
-    fields["may_wait"] = json!(true);
-    let out = forward(&who, "run", fields).await;
+    let out = forward(&who, "run", run_fields(&args)).await;
     reply(&args, &if background { out } else { early_return_hint(out) })
 }
 
@@ -1687,7 +1687,8 @@ fn cluster_choice(args: &Value) -> Option<Value> {
 
 /// `sandbox_k8s_start(version="", nodes=0)`: the choice is saved first (one that would make an
 /// existing cluster again is the person's, so it is refused), then a `cluster-start` job through `project_services::submit` (the tab's
-/// path); a PC that can't run clusters answers `cluster::refusal`'s sentence unchanged.
+/// path); a PC that can't run clusters answers `cluster::refusal`'s sentence unchanged. While a
+/// start is under way the call only hears how far it is: no second card for that.
 async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
     let (_, owner) = match cluster_owner(&args, &who) {
         Ok(it) => it,
@@ -1697,6 +1698,29 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
         return no;
     }
     let choice = cluster_choice(&args);
+    if choice.is_none() {
+        if let Some(said) = start_under_way(&owner).await {
+            return reply(&args, &said);
+        }
+    }
+    // An agent's own call waits for the card as long as the person takes. Any other caller comes
+    // through the panel's `sandbox_call`, where a silent wait looks like a dead one.
+    let agent = who["run_id"].as_str().is_some_and(|run| !run.is_empty());
+    let cap = if agent { CLUSTER_START_CAP } else { CLUSTER_PAGE_CAP };
+    let work = allowed_start(who, owner.clone(), choice, cap);
+    if agent {
+        return reply(&args, &work.await);
+    }
+    let said = answered_within(&cluster::cluster_name(&owner), cap, work).await;
+    let said = match said {
+        Some(said) => said,
+        None => start_under_way(&owner).await.unwrap_or_else(waits_for_allow),
+    };
+    reply(&args, &said)
+}
+
+/// The Allow card, the choice saved, then the start: what `sandbox_k8s_start` answers.
+async fn allowed_start(who: Value, owner: super::vm::OwnerKey, choice: Option<Value>, cap: Duration) -> Value {
     let mut detail = cluster::cluster_name(&owner);
     if let Some(set) = &choice {
         let said = |key: &str, word: &str| set.get(key).map(|v| format!("\n{word}: {}", pystr(v))).unwrap_or_default();
@@ -1704,22 +1728,84 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
     }
     let why = approved(&who, "Start this sandbox's Kubernetes cluster", &detail).await;
     if !why.is_empty() {
-        return refused(&args, why);
+        return json!({"ok": false, "error": why});
     }
     if let Some(set) = choice {
-        let out = super::cluster_options::agent(set, who.clone()).await;
+        let out = super::cluster_options::agent(set, who).await;
         if out["ok"] != true {
-            return reply(&args, &out);
+            return out;
         }
     }
-    reply(&args, &start_cluster_job(owner, CLUSTER_START_CAP).await)
+    start_cluster_job(owner, cap).await
+}
+
+/// The clusters a call of [`answered_within`] is still asking or starting for.
+static CLUSTERS_ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A cluster's place in [`CLUSTERS_ASKED`], given back when its call ends (or panics).
+struct Asked(String);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        CLUSTERS_ASKED.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != &self.0);
+    }
+}
+
+/// `work` for the cluster `name`, heard for `cap`; None when it takes longer, or when an earlier
+/// call's work for it goes on (this one's is dropped unstarted, so no second card). Work that
+/// outlives its caller goes on, and its no is the next call's answer.
+async fn answered_within(name: &str, cap: Duration, work: impl std::future::Future<Output = Value> + Send + 'static) -> Option<Value> {
+    let held = {
+        let mut asked = CLUSTERS_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.iter().any(|c| c == name) {
+            return None;
+        }
+        asked.push(name.to_string());
+        Asked(name.to_string())
+    };
+    let (tell, heard) = tokio::sync::oneshot::channel();
+    let of = format!("cluster {name}");
+    tokio::spawn(async move {
+        let _held = held;
+        if let Err(answer) = tell.send(work.await) {
+            if answer["ok"] != true {
+                STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(Ended { chat: of, key: "start".into(), at: std::time::Instant::now(), answer });
+            }
+        }
+    });
+    match tokio::time::timeout(cap, heard).await {
+        Ok(answer) => Some(answer.unwrap_or_else(|_| agent_reads::failed("The cluster's start stopped unexpectedly.", "internal"))),
+        Err(_) => None,
+    }
+}
+
+/// What a caller hears whose start still waits for the person.
+fn waits_for_allow() -> Value {
+    json!({
+        "ok": true, "state": "waiting_for_allow",
+        "note": "Nothing has started yet: the Allow card for this cluster is still open in its chat. The cluster starts by itself once the person allows it. Call sandbox_k8s_start again to hear how far it is.",
+    })
+}
+
+/// `owner`'s start that goes on now, or the failure of one nobody heard; None: neither. Starts
+/// nothing.
+async fn start_under_way(owner: &super::vm::OwnerKey) -> Option<Value> {
+    let (name, chat) = (cluster::cluster_name(owner), owner.chat.clone());
+    let look = move || {
+        let of = format!("cluster {name}");
+        if STACKS_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(&of) {
+            return Some(with_vm_step(cluster_on_its_way(&super::project_services::operations().list(&chat), &name), cluster::vm_step()));
+        }
+        take_ended(&of, "start")
+    };
+    tokio::task::spawn_blocking(look).await.ok().flatten()
 }
 
 /// How long `sandbox_k8s_start` holds its call. A first start makes the clusters' own VM and
 /// downloads Kubernetes: 289 s on a Windows PC, over 20 minutes on a Linux one, where the caller
 /// heard nothing until its own limit cut it off.
 const CLUSTER_START_CAP: Duration = Duration::from_secs(90);
-/// The same for the Clusters page, whose calls end after 30 s.
+/// The same for the Clusters page and `sandbox_call`, which say soon how far it is.
 const CLUSTER_PAGE_CAP: Duration = Duration::from_secs(20);
 /// The longest a cluster start waits for Ducky's Linux VM to be set up for the first time.
 const CLUSTER_VM_WAIT: Duration = Duration::from_secs(45 * 60);
@@ -1877,6 +1963,18 @@ async fn stop_cluster(owner: super::vm::OwnerKey, sandbox: std::path::PathBuf) -
         .await
         .unwrap_or_else(|_| Err("the volume list stopped unexpectedly".into()));
     cluster::MACHINE.stop_cluster(&owner, retained).await
+}
+
+/// The Clusters page's overview `seen` of `chat`, while a start of its cluster goes on (an agent's
+/// too): `starting`, never `none`, `stopped` or kubectl's error about a cluster half made. Reads
+/// only: a failure nobody heard stays for the next start's answer.
+pub(crate) fn overview_while_starting(chat: &str, seen: Value) -> Value {
+    let Ok((_, owner)) = cluster_owner(&json!({}), &json!({"conv_id": chat})) else { return seen };
+    let of = format!("cluster {}", cluster::cluster_name(&owner));
+    if seen["state"] == "running" || !STACKS_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(&of) {
+        return seen;
+    }
+    json!({"ok": true, "state": "starting", "cluster": seen["cluster"], "workloads": [], "claims": []})
 }
 
 /// The Clusters page's actions (`KubernetesPane.tsx`), in the order it shows them.
@@ -2539,13 +2637,14 @@ mod tests {
         let fields = super::run_fields(&json!({"command": "cat /etc/os-release", "image": "busybox", "trace": true}));
         assert_eq!((&fields["image"], &fields["trace"], &fields["command"]), (&json!("busybox"), &json!(true), &json!("cat /etc/os-release")));
         let plain = super::run_fields(&json!({"command": "ls"}));
-        assert_eq!((&plain["image"], &plain["trace"], &plain["shell"], &plain["background"]), (&json!(""), &json!(false), &json!("bash"), &json!(false)));
+        assert_eq!((&plain["image"], &plain["trace"], &plain["shell"], &plain["background"]), (&json!(""), &json!(false), &json!(""), &json!(false)));
+        assert_eq!(super::run_fields(&json!({"command": "ls", "shell": "bash"}))["shell"], "bash", "asked for by name");
         // The tool sends exactly these; nothing is built beside them.
         let tools = include_str!("tools.rs");
         assert!(body(tools, "async fn sandbox_run(").contains("forward(&who, \"run\", run_fields(&args))"));
         // Every field the dispatcher's `run` reads is one the tool sends: none can drift away.
         let dispatch = include_str!("dispatch.rs");
-        let run = body(dispatch, "fn run<'a>(");
+        let run = [body(dispatch, "fn run<'a>("), body(dispatch, "async fn run_now(")].concat();
         let read: Vec<&str> = run.split("args, \"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
         assert!(read.contains(&"image") && read.contains(&"trace") && read.contains(&"command"), "{read:?}");
         for name in read {
@@ -2553,7 +2652,7 @@ mod tests {
         }
         // With an image the command goes to the image run and never falls through to a host shell.
         let image = run.find("return Box::pin(super::image_run(api, conv_id, args))").expect("the image run");
-        assert!(image < run.find("super::run_command(").expect("the host run"));
+        assert!(image < run.find("run_now(api, conv_id, args)").expect("the host run"));
     }
 
     #[test]
@@ -3087,7 +3186,13 @@ mod tests {
                 answer
             })
         };
-        let ended = |who: &str| while super::STACKS_IN_FLIGHT.lock().unwrap().iter().any(|c| c == who) { std::thread::sleep(Duration::from_millis(10)) };
+        let ended = |who: &str| {
+            let began = std::time::Instant::now();
+            while super::STACKS_IN_FLIGHT.lock().unwrap().iter().any(|c| c == who) {
+                assert!(began.elapsed() < Duration::from_secs(30), "{who} still ran after 30 s");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         let (good, bad) = (format!("cluster {}", crate::api::uuid4()), format!("cluster {}", crate::api::uuid4()));
         for who in [&good, &bad] {
             let answer = json!({"ok": *who == good, "n": 1});
@@ -3098,6 +3203,63 @@ mod tests {
         // A failure nobody heard is told; a start that worked is asked again, as the cluster may be stopped by now.
         assert_eq!(start(&bad, 5_000, json!({"ok": true, "n": 3}))["n"], 1);
         assert_eq!(start(&good, 5_000, json!({"ok": true, "n": 3}))["n"], 3);
+    }
+
+    /// Dec 27 2026: over `sandbox_call` every start was cut at 30 s while its card waited, each
+    /// call opened one more card, and 47 minutes of them never said why there was no cluster.
+    #[tokio::test]
+    async fn a_short_cluster_start_says_it_waits_for_the_person_and_asks_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        assert!(super::CLUSTER_PAGE_CAP < crate::guard::CALL_LIMIT, "the answer comes before the cut");
+        assert_eq!(super::waits_for_allow()["state"], "waiting_for_allow");
+        let owner = crate::sandbox::vm::OwnerKey::new(crate::api::uuid4(), "");
+        let name = super::cluster::cluster_name(&owner);
+        let cards = Arc::new(AtomicUsize::new(0));
+        let (answer, card) = tokio::sync::oneshot::channel::<serde_json::Value>();
+        let asks = |card: tokio::sync::oneshot::Receiver<serde_json::Value>| {
+            let cards = cards.clone();
+            async move {
+                cards.fetch_add(1, Ordering::SeqCst);
+                card.await.unwrap()
+            }
+        };
+        let short = Duration::from_millis(30);
+        assert_eq!(super::answered_within(&name, short, asks(card)).await, None, "the card is open");
+        let (_unused, second) = tokio::sync::oneshot::channel();
+        assert_eq!(super::answered_within(&name, short, asks(second)).await, None);
+        assert_eq!(cards.load(Ordering::SeqCst), 1, "one card, however often it is called");
+        assert_eq!(super::start_under_way(&owner).await, None, "nothing runs before the person allows it");
+        // The person answers after the caller left: the next call hears it, once.
+        answer.send(json!({"ok": false, "error": "no"})).unwrap();
+        let began = std::time::Instant::now();
+        while super::CLUSTERS_ASKED.lock().unwrap().contains(&name) {
+            assert!(began.elapsed() < Duration::from_secs(30), "{name} was still asked after 30 s");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(super::start_under_way(&owner).await.unwrap()["error"], "no");
+        assert_eq!(super::start_under_way(&owner).await, None);
+        // Answered in time: the caller hears it itself.
+        assert_eq!(super::answered_within(&name, Duration::from_secs(5), async { json!({"ok": true, "n": 1}) }).await.unwrap()["n"], 1);
+        // A start that runs is told without a card.
+        super::STACKS_IN_FLIGHT.lock().unwrap().push(format!("cluster {name}"));
+        let _place = super::InFlight(format!("cluster {name}"));
+        let who = json!({"conv_id": owner.chat});
+        let on_its_way = super::start_under_way(&owner).await.unwrap();
+        assert_eq!(on_its_way["state"], "setting_up", "{on_its_way}");
+        // The Clusters page sees it too, whoever started it.
+        let page = |chat: &str, seen| super::overview_while_starting(chat, seen);
+        assert_eq!(page(&owner.chat, json!({"ok": true, "state": "none", "cluster": null}))["state"], "starting");
+        let half_made = page(&owner.chat, json!({"ok": false, "state": "unreachable", "error": "refused", "cluster": name}));
+        assert_eq!((&half_made["ok"], &half_made["state"], &half_made["cluster"], &half_made["error"]), (&json!(true), &json!("starting"), &json!(name), &json!(null)));
+        assert_eq!(page(&owner.chat, json!({"ok": true, "state": "running"}))["state"], "running");
+        assert_eq!(page(&crate::api::uuid4(), json!({"ok": true, "state": "none"}))["state"], "none", "another chat");
+        if crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Cluster).is_none() {
+            let mine = super::agent_actions::owner(&super::changer(&json!({}), &who).unwrap());
+            assert_eq!(mine, owner, "the same cluster as the tool's");
+            assert_eq!(said(super::tools()["sandbox_k8s_start"](json!({}), who).await)["state"], "setting_up");
+        }
     }
 
     #[test]

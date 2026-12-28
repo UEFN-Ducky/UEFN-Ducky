@@ -60,6 +60,17 @@ fn press() {
     }
 }
 
+/// What the page shows where the button is, for a press nobody heard of.
+fn at_the_button() -> Value {
+    eval(&format!(
+        r#"(()=>{{const b={BUTTON};if(!b)return 'no button';const r=b.getBoundingClientRect(),
+top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+return {{button:b.outerHTML.slice(0,600),disabled:b.disabled,at:[r.x,r.y,r.width,r.height],page:[innerWidth,innerHeight],
+hit:!!top&&b.contains(top),top:top?top.outerHTML.slice(0,300):'',url:location.href,
+add:String(window.chrome&&chrome.webstorePrivate&&chrome.webstorePrivate.beginInstallWithManifest3).slice(0,80)}}}})()"#
+    ))
+}
+
 /// Not a check of ours: it prints what the engine gives the store's page.
 #[test]
 #[ignore = "starts a real WebView2 and opens the Chrome Web Store"]
@@ -86,7 +97,8 @@ fn live_store_page_button_adds_and_removes() {
 
     person_presses(false);
     press();
-    let asked = wait_for(Duration::from_secs(90), || Some(questions()).filter(|q| !q.is_empty())).expect("a question");
+    let asked = wait_for(Duration::from_secs(90), || Some(questions()).filter(|q| !q.is_empty()));
+    let asked = asked.unwrap_or_else(|| panic!("no question, WebView2 {}: {:#}", shield::engine(), at_the_button()));
     assert!(asked[0].contains("uBlock Origin Lite"), "{asked:?}");
     assert_eq!(extensions::is_on("", ID), None, "the person said no");
     wait_for(Duration::from_secs(3), || None::<()>); // the store takes the no first

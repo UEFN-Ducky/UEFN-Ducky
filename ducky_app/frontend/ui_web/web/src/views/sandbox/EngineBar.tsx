@@ -296,6 +296,12 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
               Check this PC
             </button>
           )}
+        {/* The first start sets the VM up; without it nothing in the tab could. */}
+        {!linux && !vm && actions.start && (
+          <button type="button" disabled={busy} onClick={() => run(actions.start)}>
+            {busy ? "Starting…" : "Start"}
+          </button>
+        )}
         {!linux && vm && (
           <>
             {vm.state !== "setting_up" && vm.state !== "stopping" && actions.removeVm && (

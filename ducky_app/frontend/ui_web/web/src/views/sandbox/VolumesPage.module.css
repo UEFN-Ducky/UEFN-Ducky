@@ -42,6 +42,23 @@
   font-weight: 600;
 }
 
+/* The name opens the volume's files: a plain name, not the browser's grey button. */
+button.name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+button.name:hover {
+  text-decoration: underline;
+}
+
 .muted {
   color: var(--muted);
   font-size: 12px;

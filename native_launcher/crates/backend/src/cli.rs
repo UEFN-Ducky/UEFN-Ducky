@@ -24,6 +24,9 @@
 //!
 //! `mcp`: the MCP server on stdin/stdout, for an IDE's agent.
 //!
+//! `read-pdf`: one PDF from the web, the file on stdin and its text as JSON on stdout, with
+//! little memory and time (`tools_web::pdf` starts it). No port, no database, no file.
+//!
 //! `sandbox <command> …`: the person's command line for sandboxes (`sandbox::cli`), and
 //! `sandbox-connect <chat>`: what `ssh` starts to reach a Linux sandbox (`sandbox::ssh_door`).
 //! Both ask the running Ducky and start no server of their own.
@@ -54,6 +57,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::terminals::plain_keys::{self, COMMAND as PLAIN_KEYS};
+use crate::tools_web::pdf::{self, WORD as READ_PDF};
 
 /// `heap-profile` builds: every allocation goes through dhat, so `serve` can report who made it.
 /// Here rather than in a `main.rs`: both binaries (`Ducky-Backend`, the launcher's `--backend`) get it.
@@ -62,7 +66,7 @@ use crate::terminals::plain_keys::{self, COMMAND as PLAIN_KEYS};
 static HEAP: dhat::Alloc = dhat::Alloc;
 
 /// The first word of each command this answers, `--backend`'s own arguments aside.
-pub const COMMANDS: [&str; 10] = ["mcp", "bridge", "migrate", PLAIN_KEYS, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, SANDBOX];
+pub const COMMANDS: [&str; 11] = ["mcp", "bridge", "migrate", PLAIN_KEYS, READ_PDF, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, SANDBOX];
 
 /// The person's command line for sandboxes; its words follow (`sandbox list`).
 pub const SANDBOX: &str = "sandbox";
@@ -900,6 +904,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
     if first.is_some_and(is_sandbox_word) {
         return ExitCode::from(dispatch_sandbox(&args, sandbox_handler));
+    }
+    if first == Some(READ_PDF) {
+        return ExitCode::from(pdf::child());
     }
     if first == Some("migrate") {
         let (ok, line) = crate::store::migrate::cli(&args[1..]);

@@ -8,6 +8,7 @@ import { requestShowChatComposer } from "../../navigation/openChatComposer";
 import { listHostTours, redoTour } from "../../walkthrough";
 import { AppSection } from "./AppSection";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
+import MemoryUse, { type MemoryUseApi } from "./MemoryUse";
 import { PcMemoryWarningsSwitch, StartWithWindowsSwitch } from "./PcSwitches";
 import { SettingsToggleRow } from "./SettingsToggleRow";
 
@@ -38,6 +39,25 @@ function PowerIcon() {
     </svg>
   );
 }
+
+function MemoryIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+      <rect x="3" y="7" width="18" height="10" rx="2" />
+      <path d="M7 17v3M12 17v3M17 17v3M8 11v2M12 11v2M16 11v2" />
+    </svg>
+  );
+}
+
+const memoryApi: MemoryUseApi = {
+  look: async () => (await getApi()?.ducky_health_snapshot?.("memory"))?.memory ?? null,
+  stop: async (chatId) => {
+    const api = getApi();
+    // The turn first, or the agent opens its next program while they close.
+    await api?.cancel_agent(chatId);
+    return (await api?.ducky_self_care_run?.("stop_chat", chatId)) ?? { ok: false };
+  },
+};
 
 function TourIcon() {
   return (
@@ -126,6 +146,17 @@ export function AddToUefnTab() {
       <AppSection />
       <StartWithWindowsSwitch />
       <PcMemoryWarningsSwitch />
+
+      <hr className="general-tab-divider" />
+
+      <section className="general-tab-section">
+        <GeneralSectionHeader
+          icon={<MemoryIcon />}
+          title="Memory"
+          description="Who uses this PC's memory: Ducky itself, each chat with its programs, and the Linux VM. UEFN and your other programs are not in it."
+        />
+        <MemoryUse api={memoryApi} />
+      </section>
 
       <hr className="general-tab-divider" />
 

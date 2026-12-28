@@ -103,6 +103,11 @@ impl ContentCache {
     }
 }
 
+/// What [`CACHE`] holds, for the memory report.
+pub fn held() -> usize {
+    CACHE.0.lock().unwrap_or_else(PoisonError::into_inner).0.iter().map(|(path, text, _)| path.capacity() + text.capacity()).sum()
+}
+
 pub fn get_cached(path: &str) -> Option<String> {
     CACHE.get(path)
 }

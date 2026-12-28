@@ -31,13 +31,14 @@ def test_round_trip_keeps_master_key_in_keychain(mac, monkeypatch) -> None:
     with pytest.raises(OSError):
         sec.unprotect_bytes(blob, b"adk:2")
     assert list(store) == [("UEFN-Ducky", "master-key")]
-    assert not (mac / "master.key").exists()
+    assert list(mac.glob("master.key*")) == []  # no key file, and the note is Linux's alone
     monkeypatch.setattr(sec, "_master_key", None)  # a new process reads it back from the Keychain
     assert sec.unprotect_bytes(blob, b"adk:1") == b"payload"
 
 
-def test_locked_keychain_falls_back_to_key_file(mac, monkeypatch) -> None:
-    _fake_keyring(monkeypatch, None, broken=True)
+@pytest.mark.parametrize("why", ["broken", "locked"])
+def test_locked_keychain_falls_back_to_key_file(mac, monkeypatch, why) -> None:
+    _fake_keyring(monkeypatch, None, **{why: True})
     blob = sec.seal(b"secret")
     assert len((mac / "master.key").read_bytes()) == 32
     assert sec.unseal(blob) == b"secret"

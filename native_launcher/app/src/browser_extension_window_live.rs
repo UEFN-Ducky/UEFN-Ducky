@@ -134,6 +134,9 @@ fn live_extension_window_link_opens_as_a_page_tab() {
     let pc = Pc::new();
     let id = with_extension(&pc);
     open_popup(&pc, &id);
+    // Not on the first of its two loads: that one still has the browser's own `tabs.create`.
+    let here = pc.url("/here");
+    ends_with_title(POPUP, &format!("DONE {here} {here} 800x600 in no tab"));
     click(POPUP);
     let event = wait_for(Duration::from_secs(20), || opened(POPUP)).unwrap_or_else(|| panic!("nothing opened: {:?}", sent()));
     assert_eq!(event["url"], json!(pc.url("/linked")));

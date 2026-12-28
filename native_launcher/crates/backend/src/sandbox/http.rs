@@ -130,7 +130,7 @@ async fn request(port: u16, open: u16, method: &str, path: &str, body: Option<&V
         match response.chunk().await {
             Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
             Ok(None) => break,
-            Err(error) => return fail(format!("Nothing answered on port {port}: {error}")),
+            Err(error) => return fail(format!("The program on port {port} answered HTTP {status}, but {}", crate::mcp::unreadable(&error))),
         }
     }
     let truncated = raw.len() > HTTP_MAX;
@@ -186,6 +186,15 @@ mod tests {
         assert_eq!(target(app, app, "/api"), (format!("http://127.0.0.1:{app}/api"), format!("127.0.0.1:{app}")));
         let out = request(app, app, "GET", "x", None, &Map::new(), 5.0).await;
         assert_eq!(out["text"], format!("127.0.0.1:{app}"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_damaged_answer_is_not_nothing_answered() {
+        let app = host_echo().await;
+        let open = crate::mcp::antivirus_stand_in::before(([127, 0, 0, 1], app).into()).await.port();
+        let out = request(app, open, "GET", "/", None, &Map::new(), 5.0).await;
+        let said = out["error"].as_str().unwrap();
+        assert!(said.contains("answered HTTP 200") && said.contains("arrived damaged") && !said.contains("Nothing answered"), "{said}");
     }
 
     #[tokio::test]
