@@ -67,6 +67,7 @@ pub mod wsl;
 // One file per feature: `tab` answers the panel, `agent` an agent's tool.
 pub mod all_logs;
 pub mod autostart;
+pub mod backup_schedule;
 pub mod bake;
 pub mod base_update;
 pub mod build_checks;
@@ -2317,6 +2318,7 @@ async fn start_what_was_left_on(api: Arc<Api>) {
     let _ = blocking(vm::snapshot::settle_at_start).await;
     cli::listen(&api);
     cleanup_schedule::start();
+    backup_schedule::start();
     autostart::start();
     stack_jobs::start_clock();
     notices::watch_containers();
@@ -4056,7 +4058,7 @@ mod tests {
     fn start_up_goes_on_with_what_was_left_on_and_waits_for_none_of_it() {
         assert!(body_of("fn connect_hooks(api: &Arc<Api>) {").contains("rt.spawn(start_what_was_left_on(Arc::clone(api)));"), "on its own task");
         let body = body_of("async fn start_what_was_left_on(api: Arc<Api>) {");
-        for start in ["blocking(vm::snapshot::settle_at_start)", "notices::watch_containers();", "publish::follow_containers();", "cli::listen(&api);", "cleanup_schedule::start();", "autostart::start();", "stack_jobs::start_clock();", "blocking(file_sync::resume)", "models::resume().await;", "engine_door::at_start().await;", "ssh_door::at_start().await;"] {
+        for start in ["blocking(vm::snapshot::settle_at_start)", "notices::watch_containers();", "publish::follow_containers();", "cli::listen(&api);", "cleanup_schedule::start();", "backup_schedule::start();", "autostart::start();", "stack_jobs::start_clock();", "blocking(file_sync::resume)", "models::resume().await;", "engine_door::at_start().await;", "ssh_door::at_start().await;"] {
             assert!(body.contains(start), "start_up must call {start}");
         }
     }

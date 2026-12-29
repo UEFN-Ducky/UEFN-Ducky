@@ -305,6 +305,108 @@ pub struct VmFacts {
     pub backups: Vec<BackupFact>,
 }
 
+/// A chat's own machine as this process read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnFact {
+    pub chat: String,
+    /// Its data root ([`crate::sandbox::vm::Machine::root`]).
+    pub root: std::path::PathBuf,
+    pub state: Result<Option<VmState>, String>,
+}
+
+impl OwnFact {
+    /// For the removal: its folder, its name when it could be read, its volumes.
+    fn own(&self) -> crate::sandbox::vm::uninstall::Own {
+        let vm = self.state.as_ref().ok().cloned().flatten();
+        crate::sandbox::vm::uninstall::Own { chat: self.chat.clone(), root: self.root.clone(), volumes: vm.as_ref().map(|vm| vm.volumes.clone()).unwrap_or_default(), machine: vm.map(|vm| vm.name) }
+    }
+}
+
+/// Every chat's own machine on this PC, chosen now or left by an earlier run: their folders say
+/// it. Read like the shared one ([`read_vm_facts`]); starts nothing.
+fn read_own_machines(facts: &VmFacts) -> Vec<OwnFact> {
+    crate::sandbox::vm::engine::own_machines_in(&facts.app_data).iter().filter_map(|machine| read_own(facts, machine)).collect()
+}
+
+fn read_own(facts: &VmFacts, machine: &crate::sandbox::vm::Machine) -> Option<OwnFact> {
+    use crate::sandbox::vm::uninstall::{self, Os};
+    let root = machine.root(&facts.app_data);
+    let state = match facts.os {
+        Os::Windows => {
+            let read = podman_vm(facts.podman.as_deref(), &uninstall::windows_machine_env(&root), kept_name(&uninstall::windows_data(&root).join("machine-name")));
+            with_note(read, &root, |name| wsl_disks(name, &registered_distros()))
+        }
+        Os::MacOs | Os::Linux => {
+            let env = vec![("LIMA_HOME".to_string(), facts.lima_home.to_string_lossy().into_owned())];
+            let limactl = crate::sandbox::vm::macos::limactl_in(&facts.tools_root);
+            let name = crate::sandbox::vm::engine::machine_name(&root);
+            with_note(lima_vm(&limactl, &env, &facts.lima_home, &name), &root, |name| lima_disks(&facts.lima_home.join(name)))
+        }
+    };
+    Some(OwnFact { chat: machine.chat()?.to_string(), root, state })
+}
+
+/// What became of a chat's own machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnRemoval {
+    /// It is gone, and these saved volumes with it.
+    Gone(Vec<String>),
+    /// It stays: the volumes that are known to be in it, and why.
+    Kept(Vec<String>, String),
+}
+
+/// May `fact`'s machine go? Without the person's yes only when it is known to hold no saved
+/// volume; one that could not be read stays either way.
+fn own_may_go(fact: &OwnFact, yes: bool) -> Result<(), OwnRemoval> {
+    match &fact.state {
+        Err(why) => Err(OwnRemoval::Kept(Vec::new(), format!("Ducky could not look into it: {why}"))),
+        Ok(Some(vm)) if !yes && !vm.volumes.is_empty() => Err(OwnRemoval::Kept(vm.volumes.clone(), "it holds saved data".into())),
+        Ok(Some(vm)) if !yes && !vm.running && !vm.noted && !vm.no_disk => Err(OwnRemoval::Kept(Vec::new(), "it is off and may hold saved data (Ducky doesn't start it to check)".into())),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Removes one chat's own machine with its folder. `retire` stops it and keeps this Ducky from
+/// using it again; it runs only once the machine may go. Blocks for minutes at worst.
+pub fn remove_own_machine(machine: &crate::sandbox::vm::Machine, yes: bool, retire: impl FnOnce() -> Result<(), String>) -> OwnRemoval {
+    use crate::sandbox::vm::uninstall;
+    let facts = places();
+    let Some(fact) = read_own(&facts, machine) else { return OwnRemoval::Kept(Vec::new(), "the shared machine is removed in Settings".into()) };
+    if let Err(kept) = own_may_go(&fact, yes) {
+        return kept;
+    }
+    let kept = |why: String| OwnRemoval::Kept(fact.own().volumes, why);
+    if let Err(why) = retire() {
+        return kept(why);
+    }
+    // A set-up that stopped half-way leaves a distro Podman doesn't list.
+    let forgotten = forgotten_own(&facts, std::slice::from_ref(&fact));
+    if !forgotten.is_empty() {
+        if let Err(why) = clear_leftover_distros(&forgotten, &registered_distros(), std::slice::from_ref(&fact.root), unregister_distro) {
+            return kept(why);
+        }
+    }
+    let (w, own) = (vm_removal_of(&facts, &[]).0, fact.own());
+    match uninstall::remove_own(&w, &own, uninstall::run_program, |dir| std::fs::remove_dir_all(dir)) {
+        Ok(removed) if removed.ok() => OwnRemoval::Gone(own.volumes),
+        Ok(removed) => kept(removed.failed.join("; ")),
+        Err(why) => kept(why),
+    }
+}
+
+/// The kept names in `own` that Podman no longer knows (Windows).
+fn forgotten_own(facts: &VmFacts, own: &[OwnFact]) -> Vec<String> {
+    use crate::sandbox::vm::uninstall::{windows_data, Os};
+    if facts.os != Os::Windows {
+        return Vec::new();
+    }
+    own.iter().filter(|fact| matches!(fact.state, Ok(None))).filter_map(|fact| kept_name(&windows_data(&fact.root).join("machine-name")).ok().flatten()).collect()
+}
+
+fn unregister_distro(name: &str) -> Result<(), String> {
+    read_program(&crate::sandbox::wsl::wsl_exe(), &["--unregister", name], &[], READ_LIMIT).map(drop)
+}
+
 /// Ducky's volume backups folder under app data (`sandbox::panel`'s `backups_dir`: one folder
 /// per chat, a `<id>.manifest.json` beside each archive). The removal keeps it.
 pub const BACKUPS_DIR: &str = "sandbox-backups";
@@ -362,11 +464,18 @@ pub fn read_backups(root: &std::path::Path, wanted: &[String]) -> Vec<BackupFact
 /// as holding unrecovered data (it isn't started to check). A running or noted machine's
 /// `ducky-vol-*` volume is unrecovered unless a verified, protected backup of it lies outside
 /// what the removal deletes ([`uncovered`]).
+///
+/// The chats' own machines are part of it, by the same rules: they are read here, from the
+/// folders under `facts.app_data`.
 pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, crate::sandbox::vm::uninstall::Blockers) {
+    vm_removal_of(facts, &read_own_machines(facts))
+}
+
+fn vm_removal_of(facts: &VmFacts, own: &[OwnFact]) -> (crate::sandbox::vm::uninstall::Where, crate::sandbox::vm::uninstall::Blockers) {
     use crate::sandbox::vm::uninstall::{Blockers, Where};
     let mut blockers = Blockers::default();
     let mut volumes: Vec<String> = Vec::new();
-    let mut name_of = |fact: &Result<Option<VmState>, String>, holds_data: bool| -> Option<String> {
+    let mut name_of = |fact: &Result<Option<VmState>, String>, holds_data: bool, chat: Option<&str>| -> Option<String> {
         let vm = match fact {
             Err(why) => {
                 blockers.identity_unsure = true;
@@ -376,18 +485,22 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
             Ok(None) => return None,
             Ok(Some(vm)) => vm,
         };
+        let called = chat.map_or_else(|| vm.name.clone(), |chat| format!("{}, the own machine of sandbox {chat}", vm.name));
         if vm.running && vm.containers > 0 {
-            blockers.live.push(format!("{} running in {}", vm.containers, vm.name));
+            blockers.live.push(format!("{} running in {called}", vm.containers));
         }
         if vm.running || vm.noted {
             volumes.extend(vm.volumes.iter().cloned());
         } else if holds_data && !vm.no_disk {
-            blockers.unrecovered.push(format!("data in the stopped {} (Ducky doesn't start it to check)", vm.name));
+            blockers.unrecovered.push(format!("data in the stopped {called} (Ducky doesn't start it to check)"));
         }
         Some(vm.name.clone())
     };
-    let machine = name_of(&facts.machine, true);
-    let k8s_machine = name_of(&facts.k8s_machine, false);
+    let machine = name_of(&facts.machine, true, None);
+    let k8s_machine = name_of(&facts.k8s_machine, false, None);
+    for one in own {
+        name_of(&one.state, true, Some(&one.chat));
+    }
     let w = Where {
         os: facts.os,
         tools_root: facts.tools_root.clone(),
@@ -396,6 +509,7 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
         lima_home: facts.lima_home.clone(),
         machine,
         k8s_machine,
+        own: own.iter().map(OwnFact::own).collect(),
         // ponytail: S6.17's verified Linux IDs aren't kept where a fresh process can read
         // them, so nothing is removed by ID here; read them once S6.17 persists them.
         owned: Vec::new(),
@@ -403,7 +517,12 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
         keep: vec![facts.app_data.join("ducky.db"), facts.app_data.join("vm").join("backups"), facts.app_data.join(BACKUPS_DIR)],
     };
     let removed: Vec<std::path::PathBuf> = w.engine_folders().into_iter().chain([w.tools_root.clone(), w.lima_home.clone()]).collect();
-    blockers.unrecovered.extend(uncovered(&volumes, &facts.backups, &facts.app_data.join(BACKUPS_DIR), &removed));
+    let theirs: Vec<String> = w.own.iter().flat_map(|own| own.volumes.iter().cloned()).collect();
+    let mut backups = facts.backups.clone();
+    if !theirs.is_empty() {
+        backups.extend(read_backups(&facts.app_data.join(BACKUPS_DIR), &theirs));
+    }
+    blockers.unrecovered.extend(uncovered(&volumes, &backups, &facts.app_data.join(BACKUPS_DIR), &removed));
     (w, blockers)
 }
 
@@ -414,7 +533,8 @@ pub fn removed_volumes(facts: &VmFacts, removed: &crate::sandbox::vm::uninstall:
     if !removed.ok() {
         return Vec::new();
     }
-    [&facts.machine, &facts.k8s_machine].into_iter().filter_map(|m| m.as_ref().ok().cloned().flatten()).flat_map(|vm| vm.volumes).collect()
+    let known = [&facts.machine, &facts.k8s_machine].into_iter().filter_map(|m| m.as_ref().ok().cloned().flatten()).flat_map(|vm| vm.volumes);
+    known.chain(removed.own_volumes.iter().cloned()).collect()
 }
 
 /// After a removal: forget [`removed_volumes`] in the volume index (`containers::volumes_path`).
@@ -687,21 +807,10 @@ fn with_note(mut fact: Result<Option<VmState>, String>, app_data: &std::path::Pa
 /// machine name is made); a fact it couldn't read is that field's `Err`.
 pub fn read_vm_facts() -> VmFacts {
     use crate::sandbox::vm::uninstall::Os;
-    let app_data = crate::app_data_dir();
-    let tools_root = crate::sandbox::paths::tools_root();
-    let lima_home = crate::sandbox::vm::macos::lima_home();
-    let os = if cfg!(windows) {
-        Os::Windows
-    } else if cfg!(target_os = "macos") {
-        Os::MacOs
-    } else {
-        Os::Linux
-    };
+    let VmFacts { os, tools_root, podman, app_data, lima_home, .. } = places();
     let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
-    let mut podman = None;
     let (machine, k8s_machine) = match os {
         Os::Windows => {
-            podman = crate::sandbox::vm::uninstall::windows_podman(&app_data, &tools_root);
             // The profile `uninstall::plan` removes it with (`windows::machine_env`).
             let env = crate::sandbox::vm::uninstall::windows_machine_env(&app_data);
             let k8s = app_data.join("vm").join("k8s");
@@ -730,6 +839,21 @@ pub fn read_vm_facts() -> VmFacts {
     VmFacts { os, tools_root, podman, app_data, lima_home, machine, k8s_machine, backups }
 }
 
+/// Where Ducky's machines are on this PC, with none of them read. Two or three small files.
+fn places() -> VmFacts {
+    use crate::sandbox::vm::uninstall::{windows_podman, Os};
+    let (app_data, tools_root) = (crate::app_data_dir(), crate::sandbox::paths::tools_root());
+    let os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::MacOs
+    } else {
+        Os::Linux
+    };
+    let podman = if os == Os::Windows { windows_podman(&app_data, &tools_root) } else { None };
+    VmFacts { os, tools_root, podman, app_data, lima_home: crate::sandbox::vm::macos::lima_home(), machine: Ok(None), k8s_machine: Ok(None), backups: Vec::new() }
+}
+
 /// How long the removal waits for a machine that is stopping: Ducky was closed a moment ago.
 const STOPPING_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
 
@@ -747,10 +871,16 @@ fn remove_vm(_call: &SandboxCall) -> u8 {
     }
     // On Windows "gone" is also no `podman-<machine>` distro left registered (a set-up that
     // stopped half-way leaves one Podman no longer lists).
-    let forgotten = forgotten_machines(&facts);
+    let own = read_own_machines(&facts);
+    for one in &own {
+        if let Err(why) = &one.state {
+            println!("Ducky couldn't read the own machine of sandbox {}: {why}", one.chat);
+        }
+    }
+    let mut forgotten = forgotten_machines(&facts);
+    forgotten.extend(forgotten_own(&facts, &own));
     let registered = if forgotten.is_empty() { Vec::new() } else { registered_distros() };
-    let unregister = |name: &str| read_program(&crate::sandbox::wsl::wsl_exe(), &["--unregister", name], &[], READ_LIMIT).map(drop);
-    let (got, lines) = remove_vm_with(&facts, &forgotten, &registered, unregister, uninstall::run_program, |dir| {
+    let (got, lines) = remove_vm_with(&facts, &forgotten, &registered, unregister_distro, uninstall::run_program, |dir| {
         // The machines are gone by now; these files are in the folders that go next.
         no_stop.clear();
         std::fs::remove_dir_all(dir)
@@ -1288,6 +1418,57 @@ mod tests {
         at_stop::write(&dir, name, &words(&[vol])).unwrap();
         assert_eq!(with_note(vm(name, true, 0, &[]), &dir, |_| panic!("no look")), vm(name, true, 0, &[]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn own_fact(chat: &str, state: Result<Option<VmState>, String>) -> OwnFact {
+        OwnFact { chat: chat.into(), root: PathBuf::from("C:/D/machines").join(chat), state }
+    }
+
+    #[test]
+    fn a_removal_of_everything_asks_every_chats_own_machine_too() {
+        let shared = win_facts(vm("uefn-ducky-1a2b3c4d", true, 0, &[]), Ok(None));
+        // An empty one goes with the shared one, its folder too.
+        let (w, blockers) = vm_removal_of(&shared, &[own_fact("chat-a", vm("uefn-ducky-9f9f9f9f", true, 0, &[])), own_fact("chat-b", Ok(None))]);
+        assert_eq!(uninstall::refusal(&blockers), None);
+        let steps = uninstall::plan(&w).unwrap();
+        for chat in ["chat-a", "chat-b"] {
+            assert!(steps.contains(&uninstall::Step::RemoveDir(PathBuf::from("C:/D/machines").join(chat))), "{chat}");
+        }
+        // Saved data, work and an unknown one each keep everything, by the chat's name.
+        for (state, word) in [
+            (vm("uefn-ducky-9f9f9f9f", true, 0, &["ducky-vol-chat-a.shop.db"]), "ducky-vol-chat-a.shop.db"),
+            (vm("uefn-ducky-9f9f9f9f", false, 0, &[]), "sandbox chat-a"),
+            (vm("uefn-ducky-9f9f9f9f", true, 2, &[]), "2 running in uefn-ducky-9f9f9f9f, the own machine of sandbox chat-a"),
+            (Err("no answer".into()), "can't confirm"),
+        ] {
+            let (_, blockers) = vm_removal_of(&shared, &[own_fact("chat-a", state)]);
+            assert!(uninstall::refusal(&blockers).is_some_and(|why| why.contains(word)), "{word}: {blockers:?}");
+        }
+        // Its volumes leave the index with it.
+        let removed = uninstall::Removed { own_volumes: words(&["ducky-vol-chat-a.shop.db"]), ..Default::default() };
+        assert_eq!(removed_volumes(&shared, &removed), words(&["ducky-vol-chat-a.shop.db"]));
+        // A distro Podman forgot is found by the name in the machine's own folder.
+        assert!(forgotten_own(&shared, &[own_fact("chat-b", Ok(None))]).is_empty(), "no name kept");
+    }
+
+    #[test]
+    fn an_own_machine_with_saved_data_goes_only_with_a_yes() {
+        let name = "ducky-aaaaaaaaaaaa";
+        let noted = |volumes: &[&str]| Ok(Some(VmState { name: name.into(), running: false, containers: 0, volumes: words(volumes), no_disk: false, noted: true }));
+        for empty in [vm(name, true, 1, &[]), noted(&[]), Ok(None)] {
+            assert_eq!(own_may_go(&own_fact("chat-a", empty), false), Ok(()));
+        }
+        for held in [vm(name, true, 0, &["ducky-vol-chat-a.shop.db"]), noted(&["ducky-vol-chat-a.shop.db"])] {
+            let fact = own_fact("chat-a", held);
+            assert!(matches!(own_may_go(&fact, false), Err(OwnRemoval::Kept(volumes, _)) if volumes == words(&["ducky-vol-chat-a.shop.db"])));
+            assert_eq!(own_may_go(&fact, true), Ok(()));
+        }
+        // Off, and nobody listed what it holds: it may hold data.
+        let unknown = own_fact("chat-a", vm(name, false, 0, &[]));
+        assert!(matches!(own_may_go(&unknown, false), Err(OwnRemoval::Kept(volumes, why)) if volumes.is_empty() && why.contains("may hold")));
+        assert_eq!(own_may_go(&unknown, true), Ok(()));
+        // Unread: not even with a yes.
+        assert!(own_may_go(&own_fact("chat-a", Err("timed out".into())), true).is_err());
     }
 
     #[test]

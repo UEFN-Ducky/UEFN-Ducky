@@ -62,6 +62,18 @@ fn resolve(row: Setting, auto_mb: u64, auto_cpus: u32) -> Resolved {
     }
 }
 
+/// What a chat's own machine takes to begin with; it is given back when the machine stops.
+const OWN_MACHINE_MB: u64 = 2048;
+
+/// May one more machine start on a PC with `free_mb` of memory free? 0 is not known, and refused
+/// by nobody.
+pub fn room_for_one_more(free_mb: u64) -> Result<(), String> {
+    if free_mb == 0 || free_mb >= OWN_MACHINE_MB {
+        return Ok(());
+    }
+    Err(format!("This PC has {:.1} GB of memory free, and a Linux machine of its own needs {} GB to start.", free_mb as f64 / 1024.0, OWN_MACHINE_MB / 1024))
+}
+
 /// Who holds the budget in a machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
@@ -203,6 +215,13 @@ mod tests {
         let w = fake(CGROUPFS);
         assert_eq!(Applier::default().on_start(&w, b), Ok(Held::Watchdog));
         assert!(w.ran.borrow().is_empty());
+    }
+
+    #[test]
+    fn one_more_machine_needs_two_free_gigabytes() {
+        assert_eq!(room_for_one_more(2048), Ok(()));
+        assert_eq!(room_for_one_more(0), Ok(()), "the OS doesn't say");
+        assert_eq!(room_for_one_more(1536), Err("This PC has 1.5 GB of memory free, and a Linux machine of its own needs 2 GB to start.".into()));
     }
 
     #[test]

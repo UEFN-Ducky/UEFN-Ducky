@@ -1300,6 +1300,19 @@ pub fn vm_of(machine: &Machine) -> Arc<Vm> {
     Arc::clone(own_vms().entry(chat.clone()).or_insert_with(|| Vm::new(machine.clone(), engine::engine_of(machine))))
 }
 
+/// `machine` is about to be removed: it is stopped and nobody gets it from here on. A stop that
+/// fails leaves everything as it was.
+pub(crate) fn retire(machine: &Machine) -> VmResult<()> {
+    let Machine::Own(chat) = machine else { return Err(VmError::BadRequest { reason: "the shared machine is removed in Settings".into() }) };
+    let engine = engine::engine_of(machine);
+    if !matches!(engine.known_state(), engine::MachineState::Stopped | engine::MachineState::NotSetUp | engine::MachineState::Cannot { .. }) {
+        engine.stop_for_person()?;
+    }
+    own_vms().remove(chat);
+    engine::forget(machine);
+    Ok(())
+}
+
 /// Every machine of this Ducky that was set up or is in use, the shared one first: for lists,
 /// clean-up and what stops at the close. Runs no program and wakes none.
 pub fn every_vm() -> Vec<(Machine, Arc<Vm>)> {

@@ -926,6 +926,10 @@ pub trait Driver: Send + Sync {
     fn has_machine(&self) -> bool {
         true
     }
+    /// Asked before a machine that is off is started or made: does the PC have room for it?
+    fn room(&self) -> VmResult<()> {
+        Ok(())
+    }
     /// Ducky's Podman or Lima folder exists. A file check: never runs a program.
     fn set_up_before(&self) -> bool;
     /// A running machine shows this Ducky's sandboxes folder at `/ducky/data`. False sends it
@@ -1586,6 +1590,15 @@ impl Driver for PodmanDriver {
         upgrade::remove_old(&self.paths.tools_root, "podman", record, &self.clients_of_others(), true);
     }
 
+    /// The shared machine is what every sandbox needs: only one more is refused.
+    fn room(&self) -> VmResult<()> {
+        if self.which == Machine::Shared {
+            return Ok(());
+        }
+        let free_mb = crate::proc::memory().1 / (1024 * 1024);
+        super::budget::room_for_one_more(free_mb).map_err(|reason| VmError::Refused { reason, fix: "Close a program or stop another machine, then try again.".into() })
+    }
+
     fn set_up_before(&self) -> bool {
         match self.os {
             // `windows.rs`'s marker that its machine was made: a stat, no process.
@@ -2099,6 +2112,12 @@ impl VmEngine {
                 w = self.work.lock().unwrap_or_else(|p| p.into_inner());
                 continue;
             }
+            if !ran_one && !moved && matches!(state, MachineState::Stopped | MachineState::NotSetUp) {
+                if let Err(err) = self.driver.room() {
+                    self.finish(&mut w, Err(err.clone()));
+                    return Err(err);
+                }
+            }
             let job = match state {
                 // Started by the other client only: the folder, the firewall and the engine's
                 // repairs come with a start.
@@ -2588,6 +2607,13 @@ pub(super) fn is_current(machine: &Machine, engine: &Arc<VmEngine>) -> bool {
     }
 }
 
+/// `machine` was removed: its engine is no longer handed out and its idle watch ends.
+pub(super) fn forget(machine: &Machine) {
+    if let Machine::Own(chat) = machine {
+        own_engines().remove(chat);
+    }
+}
+
 /// The engines this run has made, the shared one first. Makes none.
 pub fn every_started() -> Vec<(Machine, Arc<VmEngine>)> {
     let shared = started().map(|engine| (Machine::Shared, Arc::clone(engine)));
@@ -2909,6 +2935,27 @@ pub(crate) mod tests {
         assert!(here(one.clone()).user.lock().unwrap().is_some() && here(two).user.lock().unwrap().is_none());
         drop(here(one.clone()).user.lock().unwrap().take());
         let _ = std::fs::remove_dir_all(&one);
+    }
+
+    #[test]
+    fn a_pc_without_room_starts_no_further_machine_and_keeps_the_one_that_runs() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        fake.no_room.store(true, Ordering::SeqCst);
+        for made in [false, true] {
+            *fake.state.lock().unwrap() = (made, false);
+            assert!(matches!(e.ensure_ready(), Err(VmError::Refused { reason, .. }) if reason == "too little memory"), "{made}");
+        }
+        assert_eq!((fake.set_up.load(Ordering::SeqCst), fake.starts.load(Ordering::SeqCst)), (0, 0));
+        // One that runs is used as it is; with room again the next try starts it.
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        *fake.state.lock().unwrap() = (true, false);
+        fake.no_room.store(false, Ordering::SeqCst);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        // The shared machine is never asked.
+        assert_eq!(PodmanDriver::for_this_ducky().room(), Ok(()));
     }
 
     #[test]
@@ -3296,6 +3343,8 @@ pub(crate) mod tests {
         pub silent: std::sync::atomic::AtomicBool,
         /// The machine is on and its engine refuses, until a start.
         pub refuses: std::sync::atomic::AtomicBool,
+        /// The PC has too little memory for this machine.
+        pub no_room: std::sync::atomic::AtomicBool,
     }
 
     /// The fake machine as `upgrade::switch` drives it.
@@ -3420,6 +3469,9 @@ pub(crate) mod tests {
         }
         fn has_machine(&self) -> bool {
             self.0.has_machine()
+        }
+        fn room(&self) -> VmResult<()> {
+            if self.0.no_room.load(Ordering::SeqCst) { Err(VmError::Refused { reason: "too little memory".into(), fix: "f".into() }) } else { Ok(()) }
         }
         fn mounted_here(&self) -> bool {
             !self.0.unmounted.swap(false, Ordering::SeqCst)
