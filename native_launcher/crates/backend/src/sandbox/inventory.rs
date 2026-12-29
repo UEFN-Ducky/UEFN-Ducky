@@ -432,10 +432,11 @@ pub fn clusters_changed() {
     }
 }
 
+/// Marked first: a refresh that shares a listing begun before the change leaves the mark, so the
+/// next read lists again. Without it that older answer passed for the new one.
 fn relist_services(inv: &Inventory) {
-    if inv.refresh("service").is_none() {
-        inv.invalidate(Some("service"));
-    }
+    inv.invalidate(Some("service"));
+    inv.refresh("service");
 }
 
 /// Every name of an image row (`detail.names` from `parse_images`), else its one `name`.
@@ -891,12 +892,13 @@ impl Inventory {
         self.snapshot(kind)
     }
 
-    /// A change was made to `kind` (or every kind for `None`): the next tick lists it again.
+    /// A change was made to `kind` (or every kind for `None`): the next tick lists it again. Also
+    /// when it was marked before: a listing already under way must not clear this change's mark.
     pub fn invalidate(&self, kind: Option<&str>) {
         let mut s = self.lock();
         let issued = s.issued;
         for (k, shelf) in s.shelves.iter_mut() {
-            if kind.is_none_or(|want| want == k) && shelf.dirty_since.is_none() {
+            if kind.is_none_or(|want| want == k) {
                 shelf.dirty_since = Some(issued);
             }
         }
@@ -1194,6 +1196,27 @@ pub(crate) mod tests {
         probe.rows.lock().unwrap().pop();
         relist_services(&inv);
         assert_eq!(inv.snapshot("service").unwrap().rows.len(), 1, "no wait for the next tick");
+    }
+
+    #[test]
+    fn a_listing_begun_before_a_change_never_passes_for_the_one_after_it() {
+        let (inv, probe, _) = setup(EngineState::Ready, 1);
+        inv.refresh("service");
+        // Marked by something earlier, and a listing under way for it, when a stack's start ends.
+        inv.invalidate(Some("service"));
+        probe.delay_ms.store(300, Ordering::SeqCst);
+        let asked = probe.calls();
+        let early = { let inv = inv.clone(); std::thread::spawn(move || inv.refresh("service")) };
+        assert!(wait_until(|| probe.calls() > asked));
+        relist_services(&inv);
+        early.join().unwrap();
+        assert_eq!(probe.calls(), asked + 1, "the listing under way is shared");
+        assert!(inv.snapshot("service").unwrap().stale, "but its answer is older than the change");
+        // So the next read lists again, and that answer counts.
+        probe.delay_ms.store(0, Ordering::SeqCst);
+        crate::sandbox::tools::services_fresh(&inv);
+        assert_eq!(probe.calls(), asked + 2);
+        assert!(!inv.snapshot("service").unwrap().stale);
     }
 
     #[test]

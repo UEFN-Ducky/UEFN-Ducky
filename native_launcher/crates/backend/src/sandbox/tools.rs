@@ -1337,6 +1337,12 @@ fn stack_call_with(me: &agent_reads::Caller, sandbox: &std::path::Path, download
         Err(why) => return down(why),
     };
     let Some(feed) = scoped_feed() else { return agent_reads::unsupported() };
+    // A check pins its revision to the chat's containers and the apply compares them, both by the
+    // list of now: pinned to an older one, the next refresh made the apply answer `preview_stale`
+    // though nobody had changed anything (a slow Mac, right after the stack's first start).
+    if let Some(inv) = inventory::shared().filter(|_| download) {
+        services_fresh(&inv);
+    }
     let cap_mb = super::resource_control::budgets().containers.memory_mb;
     let images = StackImages { owner: agent_actions::owner(me), chat: me.chat.clone() };
     let out = super::containers::with_live(&me.chat, &me.project, sandbox, |live| {
@@ -3613,6 +3619,8 @@ mod tests {
         let tools = include_str!("tools.rs");
         let call = &tools[tools.find("pub(crate) fn stack_call(").unwrap()..tools.find("async fn stack_tool(").unwrap()];
         assert!(call.contains("super::inventory::services_changed();"));
+        // And a start looks at the list of now before it checks or applies.
+        assert!(call.find("services_fresh(&inv);").unwrap() < call.find("f(&ctx, live)").unwrap());
     }
 
     #[test]
