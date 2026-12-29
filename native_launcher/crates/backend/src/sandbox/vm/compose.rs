@@ -78,6 +78,11 @@ pub const MANIFESTS: [Manifest; 4] = [
 const MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Where a guest keeps its copy (a Linux VM's own disk: the PC's tools folder is not mounted there).
 const GUEST_BINARY: &str = "$HOME/.local/share/uefn-ducky/docker-compose-2.40.3";
+/// How often a connection into the guest that dropped is made again, and the wait before it.
+const GUEST_TRIES: usize = 3;
+const GUEST_PAUSE: Duration = Duration::from_secs(2);
+/// In [`silent`]'s sentence.
+pub(super) const SILENT: &str = "ended without a word";
 /// Inherited variables that would point compose somewhere else; Ducky sets its own or none.
 const FOREIGN: [&str; 2] = ["DOCKER_HOST", "DOCKER_CONTEXT"];
 
@@ -350,6 +355,12 @@ pub fn config(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[S
 
 // ---- Probing this PC ----
 
+/// Why a run failed that said nothing: its connection into the guest dropped, or the guest's
+/// kernel ended it. An empty reason told nobody anything ("The compose file didn't resolve: ").
+pub(super) fn silent(program: &str, status: std::process::ExitStatus) -> String {
+    format!("{program} {SILENT} ({status})")
+}
+
 async fn run(program: &Path, args: &[String], env: &[(String, String)], stdin: Option<&Path>, seconds: u64) -> Result<String, String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).envs(env.iter().cloned()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -366,7 +377,10 @@ async fn run(program: &Path, args: &[String], env: &[(String, String)], stdin: O
     let shown = program.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     match tokio::time::timeout(Duration::from_secs(seconds), command.output()).await {
         Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(Ok(out)) => Err(format!("{shown}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        Ok(Ok(out)) => Err(match String::from_utf8_lossy(&out.stderr).trim() {
+            "" => silent(&shown, out.status),
+            words => format!("{shown}: {words}"),
+        }),
         Ok(Err(error)) => Err(format!("{shown}: {error}")),
         Err(_) => Err(format!("{shown} took longer than {seconds} s")),
     }
@@ -377,27 +391,61 @@ async fn in_guest(guest: &Guest, argv: &[&str], stdin: Option<&Path>, seconds: u
     run(&program, &args, &env, stdin, seconds).await
 }
 
+/// `ask` again while `again` says its failure is worth it, [`GUEST_TRIES`] times in all.
+async fn once_more<T, Fut>(pause: Duration, again: impl Fn(&str) -> bool, mut ask: impl FnMut() -> Fut) -> Result<T, String>
+where
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut tries = 1;
+    loop {
+        match ask().await {
+            Err(why) if tries < GUEST_TRIES && again(&why) => tracing::warn!(target: "sandbox", "compose in the VM, try {tries}: {why}"),
+            out => return out,
+        }
+        tries += 1;
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// The guest's rootless API socket, from its own `podman info`.
 async fn guest_socket(guest: &Guest) -> Result<String, String> {
-    host_from_info(&in_guest(guest, &["podman", "info", "--format", "json"], None, 60).await?)
+    let info = once_more(GUEST_PAUSE, |why| why.contains(SILENT), || in_guest(guest, &["podman", "info", "--format", "json"], None, 60)).await?;
+    host_from_info(&info)
 }
 
-/// Copy the hash-checked Linux binary into the guest once (its disk, not a PC mount).
+/// Copy the hash-checked Linux binary into the guest once (its disk, not a PC mount). A copy
+/// there that is not whole is replaced.
 async fn install_in_guest(guest: &Guest) -> Result<(), String> {
-    let check = format!(r#"[ -x "{GUEST_BINARY}" ]"#);
-    if in_guest(guest, &["sh", "-c", check.as_str()], None, 60).await.is_ok() {
+    let spec = pinned_for(Os::Linux)?;
+    let bytes = |path: PathBuf| async move { tokio::fs::metadata(path).await.map(|meta| meta.len().to_string()) };
+    // This PC's copy can be gone while the guest's is there: then it only has to be runnable.
+    let whole = bytes(binary_in(&compose_root(), spec)).await.unwrap_or_default();
+    let check = guest_check();
+    if in_guest(guest, &["sh", "-c", check.as_str(), "compose", whole.as_str()], None, 60).await.is_ok() {
         return Ok(());
     }
-    let local = ensure_compose(pinned_for(Os::Linux)?).await?;
+    let local = ensure_compose(spec).await?;
+    let whole = bytes(local.clone()).await.map_err(|error| format!("docker-compose: {error}"))?;
     let install = guest_install();
-    in_guest(guest, &["sh", "-c", install.as_str()], Some(&local), 300).await.map(|_| ())
+    let argv = ["sh", "-c", install.as_str(), "compose", whole.as_str()];
+    once_more(GUEST_PAUSE, |_| true, || in_guest(guest, &argv, Some(&local), 300)).await.map(|_| ())
 }
 
-/// The guest's install of the binary on stdin: each shell writes its own `.part` (`$$`), then
-/// moves it over the binary. Several Ducky processes share one VM; with one `$f.part` for all,
-/// one moved it away while another still wrote it, and that one's `chmod` failed.
+/// Is the guest's copy runnable, and `$1` bytes long (empty: any length)?
+fn guest_check() -> String {
+    format!(r#"f="{GUEST_BINARY}"; [ -x "$f" ] && {{ [ -z "$1" ] || [ "$(wc -c < "$f")" -eq "$1" ]; }}"#)
+}
+
+/// The guest's install of the binary on stdin, `$1` bytes long: each shell writes its own `.part`
+/// (`$$`), then moves it over the binary. Several Ducky processes share one VM; with one
+/// `$f.part` for all, one moved it away while another still wrote it, and that one's `chmod`
+/// failed. The size is counted before the move: a connection that drops ends `cat` like the end
+/// of the file, and half a binary stayed in the VM for good (Dec 2026, every stack on that Mac
+/// failed without a word).
 fn guest_install() -> String {
-    format!(r#"f="{GUEST_BINARY}"; p="$f.$$.part"; mkdir -p "${{f%/*}}" && cat > "$p" && chmod 755 "$p" && mv -f "$p" "$f" || {{ rm -f "$p"; exit 1; }}"#)
+    format!(
+        r#"f="{GUEST_BINARY}"; p="$f.$$.part"; mkdir -p "${{f%/*}}" && cat > "$p" && {{ [ "$(wc -c < "$p")" -eq "$1" ] || {{ echo "only a part of docker-compose arrived" >&2; false; }}; }} && chmod 755 "$p" && mv -f "$p" "$f" || {{ rm -f "$p"; exit 1; }}"#
+    )
 }
 
 /// Windows: the machine's pipe when it answers, else inside the machine.
@@ -639,7 +687,7 @@ mod tests {
         std::fs::write(&payload, vec![b'x'; 4 << 20]).unwrap();
         let installs: Vec<_> = (0..2)
             .map(|_| {
-                std::process::Command::new("sh").args(["-c", &guest_install()]).env("HOME", &home).stdin(std::fs::File::open(&payload).unwrap()).spawn().unwrap()
+                std::process::Command::new("sh").args(["-c", &guest_install(), "compose", &(4 << 20).to_string()]).env("HOME", &home).stdin(std::fs::File::open(&payload).unwrap()).spawn().unwrap()
             })
             .collect();
         for mut install in installs {
@@ -652,6 +700,63 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).collect();
         assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A connection that dropped while the binary was copied: the guest's `cat` saw the end of the
+    /// file, half a binary was made runnable and stayed, and every stack failed from then on.
+    #[cfg(unix)]
+    #[test]
+    fn half_a_binary_is_never_installed_and_one_that_is_there_is_replaced() {
+        let home = std::env::temp_dir().join(format!("ducky-compose-half-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (half, all) = (home.join("half"), home.join("all"));
+        std::fs::write(&half, vec![b'x'; 1000]).unwrap();
+        std::fs::write(&all, vec![b'x'; 4000]).unwrap();
+        let sh = |script: String, size: &str, stdin: &Path| std::process::Command::new("sh").args(["-c", &script, "compose", size]).env("HOME", &home).stdin(std::fs::File::open(stdin).unwrap()).output().unwrap();
+        let there = |size: &str| sh(guest_check(), size, &half).status.success();
+        let dir = home.join(".local/share/uefn-ducky");
+        let binary = dir.join(GUEST_BINARY.rsplit('/').next().unwrap());
+
+        assert!(!there("4000") && !there(""), "nothing there yet");
+        let refused = sh(guest_install(), "4000", &half);
+        assert!(!refused.status.success());
+        assert_eq!(String::from_utf8_lossy(&refused.stderr).trim(), "only a part of docker-compose arrived");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "neither the binary nor its part");
+
+        // What an older Ducky left: runnable, but only half of it.
+        assert!(sh(guest_install(), "1000", &half).status.success());
+        assert!(!there("4000"), "it is copied again");
+        assert!(there(""), "with no copy on this PC nobody can say");
+        assert!(sh(guest_install(), "4000", &all).status.success());
+        assert!(there("4000"));
+        assert_eq!(std::fs::metadata(&binary).unwrap().len(), 4000);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_made_again_and_a_real_answer_is_not_asked_twice() {
+        let asked = std::cell::Cell::new(0);
+        let nth = |good: usize, why: &'static str| {
+            asked.set(asked.get() + 1);
+            std::future::ready(if asked.get() == good { Ok(good) } else { Err(why.to_string()) })
+        };
+        let dropped = |why: &str| why.contains(SILENT);
+        assert_eq!(once_more(Duration::ZERO, dropped, || nth(3, "limactl ended without a word (exit status: 255)")).await, Ok(3));
+        asked.set(0);
+        assert_eq!(once_more(Duration::ZERO, dropped, || nth(2, "limactl: no such machine")).await, Err("limactl: no such machine".to_string()));
+        asked.set(0);
+        assert!(once_more(Duration::ZERO, |_| true, || nth(9, "only a part arrived")).await.is_err());
+        assert_eq!(asked.get(), GUEST_TRIES);
+    }
+
+    /// `sandbox_stack_up` answered "limactl: " and nobody could tell why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_that_says_nothing_still_gets_a_reason() {
+        let sh = |script: &'static str| async move { run(Path::new("sh"), &strings(&["-c", script]), &[], None, 20).await.unwrap_err() };
+        assert_eq!(sh("exit 7").await, "sh ended without a word (exit status: 7)");
+        assert!(sh("kill -9 $$").await.starts_with("sh ended without a word (signal: 9"));
+        assert_eq!(sh("echo no such machine >&2; exit 1").await, "sh: no such machine");
     }
 
     #[test]
