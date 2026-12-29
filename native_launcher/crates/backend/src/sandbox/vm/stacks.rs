@@ -1990,6 +1990,12 @@ fn fresh_runner(chat: &str) -> Result<Live, String> {
     runner_for(chat, true)
 }
 
+/// A chat's own machine that isn't made yet is only off: a stack or a container wakes it, and
+/// there is nothing to set up in the Sandbox tab.
+fn shown(state: MachineState, which: &super::Machine) -> MachineState {
+    if state == MachineState::NotSetUp && *which != super::Machine::Shared { MachineState::Stopped } else { state }
+}
+
 fn runner_for(chat: &str, fresh: bool) -> Result<Live, String> {
     let sandbox = super::super::paths::sandbox_dir_in_place(chat)?;
     let which = super::machine_of(chat);
@@ -2008,7 +2014,7 @@ fn runner_for(chat: &str, fresh: bool) -> Result<Live, String> {
     };
     let facts = Facts {
         os,
-        state,
+        state: shown(state, &which),
         level,
         vm_box,
         compose_root: compose::compose_root(),
@@ -2109,6 +2115,9 @@ mod production_tests {
         for (state, says) in [(MachineState::Stopped, VM_STOPPED), (MachineState::NotSetUp, VM_NOT_SET_UP)] {
             assert_eq!(pick(&facts(EngineOs::Windows, state, native(), &ready), lima).unwrap_err(), says);
         }
+        let own = crate::sandbox::vm::Machine::own("chat-a").unwrap();
+        assert_eq!((shown(MachineState::NotSetUp, &own), shown(MachineState::Ready, &own)), (MachineState::Stopped, MachineState::Ready));
+        assert_eq!(shown(MachineState::NotSetUp, &crate::sandbox::vm::Machine::Shared), MachineState::NotSetUp);
         for unclear in [MachineState::Unknown, MachineState::EngineDown] {
             assert!(pick(&facts(EngineOs::Windows, unclear, native(), &empty), lima).unwrap_err().contains("is not answering right now"), "never 'stopped'");
         }

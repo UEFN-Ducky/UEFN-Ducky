@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use super::panel::refusal;
 use super::vm::engine::{self, Driver, Os};
-use super::vm::{self, Commands, EngineState, Health, JobSpec, Machine, OperationKey, OwnerKey, Vm};
+use super::vm::{self, Commands, EngineState, JobSpec, Machine, OperationKey, OwnerKey, Vm};
 use crate::api::Api;
 use crate::cli::OwnRemoval;
 
@@ -148,7 +148,8 @@ fn look(from: &Machine, chat: &str) -> Result<Look, String> {
         return Ok(Look::Holds(Vec::new()));
     }
     let machine = vm::vm_of(from);
-    match machine.state() {
+    // The engine's own word: one that isn't there has nothing, and is not just asleep (`Vm::state`).
+    match machine.engine().state() {
         EngineState::Absent => Ok(Look::Holds(Vec::new())),
         EngineState::Ready => {
             let pods = vm::kube_play::pod_owners(&vm::kube_play::runtime_dir());

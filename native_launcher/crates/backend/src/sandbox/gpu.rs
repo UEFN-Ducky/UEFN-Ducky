@@ -234,11 +234,7 @@ fn ssh(which: &vm::Machine, root: bool, script: &str, limit: Duration) -> Result
 
 impl Machine for Ducky {
     fn look(&self) -> Look {
-        // A chat's own machine that isn't made yet is made when it wakes: no reason to refuse.
-        let state = || match vm::production_of(&self.0).map(|engine| engine.state()) {
-            Some(EngineState::Absent) if self.0 != vm::Machine::Shared => Some(EngineState::Sleeping),
-            state => state,
-        };
+        let state = || vm::production_of(&self.0).map(|engine| engine.state());
         look_with(Os::current(), state, || ssh(&self.0, false, &look_script(), LOOK_LIMIT))
     }
 

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use backend::sandbox::vm::engine::{self, Machine, Os, Paths};
 use serde_json::{json, Value};
 
+use crate::busy;
 use crate::next_containers::{container, engine_paths, podman, run_in, start, BUSYBOX, CALL, READY, UP};
 use crate::services::{answers, free_port, get, unique, wait_until, Fixture, Reply, Sandbox};
 use crate::support::{self, Transcript};
@@ -48,7 +49,8 @@ fn stop_own(fx: &Fixture, sb: &Sandbox) {
     assert!(ran.ok(), "{}", ran.text());
 }
 
-/// The person's switch, on. The look needs the shared machine awake: one run wakes it.
+/// The person's switch, on. The look needs the shared machine awake: one run wakes it. The first
+/// run after the switch makes the new machine: past a job's wait it is told to come back.
 #[track_caller]
 fn give_own(sb: &Sandbox) {
     run_in(sb, BUSYBOX, "true").ok();
@@ -57,6 +59,7 @@ fn give_own(sb: &Sandbox) {
         (!matches!(reply.value["code"].as_str(), Some("conflict" | "asleep"))).then_some(reply)
     })
     .done();
+    busy::again_while_busy(|| run_in(sb, BUSYBOX, "true"), |reply| reply.text.contains(engine::TRY_AGAIN)).ok();
 }
 
 /// The machine of `sb`'s deleted chat as the page lists it to `eye`.
