@@ -1,5 +1,6 @@
 # The full suite on Linux on every push to main, beside windows-tests: pytest (ducky_app)
-# under a virtual X display, with every shell the terminal supports, and the panel's vitest.
+# under a virtual X display, with every shell the terminal supports, every Rust test, and the
+# panel's vitest.
 # No retry: a test that fails here is fixed, never re-run until it passes.
 #
 # Sandbox walls (walls-plan, walls, walls-summary) run only when a run picks them
@@ -217,6 +218,36 @@ jobs:
         env:
           DUCKY_PARITY_REQUIRED: "1" # a "backend not built" skip fails here
         run: xvfb-run -a python -m pytest ducky_app/tests/parity -q -rfEs -n auto -p no:cacheprovider
+
+  # Every Rust test of the workspace, as the Windows release tests run them (publish_app.run_cargo_tests).
+  # The walls rows below run single filters of the same tests, so what the rest says about Linux
+  # is said only here.
+  linux-rust:
+    name: linux-rust (cargo test)
+    if: ${{ inputs.arch != 'arm64' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0" # nobody debugs here: less to link, and less memory for it
+    steps:
+      - uses: actions/checkout@v5
+      # The start-up test starts the real plugin host: it needs Ducky's Python packages.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.17"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb pkg-config libwayland-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev \
+            bubblewrap slirp4netns uidmap
+          python -m pip install -r requirements.txt
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }
+      # --no-fail-fast: one run names every failing test, not only the first crate's.
+      - name: cargo test
+        run: xvfb-run -a cargo test --no-fail-fast --locked --workspace --manifest-path native_launcher/Cargo.toml
 
   # The panel's own tests: Node and jsdom only, the same on every Ubuntu.
   linux-web:
