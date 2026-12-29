@@ -43,6 +43,7 @@ pub const LOG: &str = "logs/kit-setup.log";
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_COMMANDS: usize = 40;
 const SETUP_SECONDS: f64 = 3600.0;
+const OWN_CHECK_SECONDS: f64 = 60.0;
 const FIELDS: [&str; 13] = ["version", "runtimes", "stack", "ports", "allow", "allow_setup", "block", "env", "keys", "limits", "note", "setup", "start"];
 /// For whoever writes a kit; every view carries it.
 pub const FOR_AUTHORS: &str = "A set-up command runs once. A start command runs at each start of the sandbox and can run twice: write it so that a second run does no harm.";
@@ -458,13 +459,25 @@ struct Sandbox {
     boxed: bool,
 }
 
-/// `command` in the project's folder. A Linux box has `python3` only: `python` means it there.
+/// `command` in the project's folder. A Linux box and a Mac have `python3` only: `python` means it there.
 fn line(boxed: bool, windows: bool, folder: &str, command: &str) -> (&'static str, String) {
     if windows && !boxed {
         return ("powershell", if folder.is_empty() { command.into() } else { format!("Set-Location {folder}; {command}") });
     }
-    let python = if boxed && command.starts_with("python ") { "command -v python >/dev/null || python() { python3 \"$@\"; }; " } else { "" };
+    let python = if command.starts_with("python ") { "command -v python >/dev/null || python() { python3 \"$@\"; }; " } else { "" };
     ("bash", if folder.is_empty() { format!("{python}{command}") } else { format!("cd {folder} && {{ {python}{command}; }}") })
+}
+
+/// The command that proves this PC's own `runtime` works. It has to run: macOS keeps stand-ins for
+/// `git`, `java` and `python3` that are there without the program.
+fn own_check(runtime: &str) -> String {
+    match runtime {
+        "go" => "go version".into(),
+        "java" => "java -version".into(),
+        "python" => "python3 --version".into(),
+        "rust" => "cargo --version".into(),
+        name => format!("{name} --version"),
+    }
 }
 
 impl Sandbox {
@@ -477,6 +490,11 @@ impl Sandbox {
         })
         .await;
     }
+}
+
+/// `text` as a whole sentence, so another one can follow it.
+fn ended(text: &str) -> String {
+    if text.ends_with(['.', '!', '?']) { text.into() } else { format!("{text}.") }
 }
 
 /// The last line something said.
@@ -493,7 +511,18 @@ impl Runner for Sandbox {
     async fn runtime(&self, name: &str) -> Result<(), String> {
         let said = super::setup(&self.chat, name).await?;
         self.log(&format!("set up {name}"), &said).await;
-        if said["ok"] == true { Ok(()) } else { Err(last_words(&said)) }
+        if said["ok"] == true {
+            return Ok(());
+        }
+        let why = last_words(&said);
+        if self.boxed || cfg!(windows) {
+            return Err(why);
+        }
+        // Ducky has no build of it for this system: the PC's own does, as for every other run here.
+        let check = own_check(name);
+        let own = super::run_command(&self.api, &self.chat, &check, "bash", OWN_CHECK_SECONDS, false, false).await?;
+        self.log(&check, &own).await;
+        if own["exit_code"] == 0 { Ok(()) } else { Err(format!("{} This PC has no {name} of its own either: install it, then try again.", ended(&why))) }
     }
 
     async fn run(&self, command: &str) -> Result<(), String> {
@@ -945,6 +974,15 @@ mod tests {
         assert_eq!(line(true, true, "shop", "npm ci"), ("bash", "cd shop && { npm ci; }".into()));
         assert_eq!(line(false, false, "", "npm ci"), ("bash", "npm ci".into()));
         assert!(line(true, true, "", "python -m venv .venv").1.contains("python3"));
+        assert!(line(false, false, "shop", "python app.py").1.contains("python3"), "a Mac has no python");
+        assert_eq!(line(false, true, "", "python app.py").1, "python app.py");
+    }
+
+    #[test]
+    fn a_pcs_own_runtime_is_asked_for_its_version() {
+        let asks = ["node", "python", "rust", "go", "java", "uv"].map(own_check);
+        assert_eq!(asks, ["node --version", "python3 --version", "cargo --version", "go version", "java -version", "uv --version"]);
+        assert_eq!((ended("no build for macos"), ended("It is off.")), ("no build for macos.".to_string(), "It is off.".to_string()));
     }
 
     #[cfg(unix)]

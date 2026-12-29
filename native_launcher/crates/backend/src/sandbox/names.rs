@@ -5,6 +5,9 @@
 //! themselves; other programs may not, so the port number stays and keeps working. No hosts file
 //! and no admin rights. A host Ducky did not name is refused, so a website that points its own
 //! name at 127.0.0.1 (DNS rebinding) reaches nothing.
+//!
+//! On a Mac, Safari asks the system for the name, and macOS knows `*.localhost` from version 26 on:
+//! before that the link comes with a sentence ([`browser_hint`]).
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream as StdStream};
@@ -23,7 +26,8 @@ use crate::api::Api;
 
 type Fields = Map<String, Value>;
 
-/// The browser's own port, else this one, which the link then shows.
+/// The browser's own port, else this one, which the link then shows. Linux and macOS give the first
+/// one on 127.0.0.1 to an administrator only; it is never taken on every address instead.
 const PORTS: [u16; 2] = [80, 7680];
 const MAX_HEAD: usize = 64 * 1024;
 const HEAD_WAIT: Duration = Duration::from_secs(15);
@@ -201,6 +205,33 @@ pub fn name_for(chat: &str, project: &str, service: &str) -> Option<String> {
     Some(link(&host, port))
 }
 
+#[cfg(any(target_os = "macos", test))]
+const NOT_IN_SAFARI: &str = "Safari opens this name from macOS 26 on. On this Mac use Chrome or Firefox, or 127.0.0.1 with the port number.";
+
+/// What `sw_vers -productVersion` says about names in Safari: None from macOS 26 on, and when the
+/// version can't be read.
+#[cfg(any(target_os = "macos", test))]
+fn hint_for(version: &str) -> Option<&'static str> {
+    let major: u32 = version.trim().split('.').next()?.parse().ok()?;
+    (major < 26).then_some(NOT_IN_SAFARI)
+}
+
+/// The sentence beside a link by name where this PC's own browser can't open it. Asked once; it may
+/// start a program, so call it from sync code.
+pub fn browser_hint() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        static HINT: LazyLock<Option<&'static str>> = LazyLock::new(|| {
+            #[allow(clippy::disallowed_methods)] // sync code only, once
+            let said = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").stdin(std::process::Stdio::null()).output().ok()?;
+            hint_for(&String::from_utf8_lossy(&said.stdout))
+        });
+        *HINT
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Every running, published service with its link; `chat` "" = every chat's.
 fn listed(chat: &str) -> Value {
     let rows: Vec<Value> = inventory::services()
@@ -208,7 +239,11 @@ fn listed(chat: &str) -> Value {
         .filter(|s| s.running && !s.ports.is_empty() && (chat.is_empty() || s.owner == chat))
         .map(|s| json!({"chat_id": s.owner, "project": s.project, "service": s.service, "ports": s.ports, "url": name_for(&s.owner, &s.project, &s.service)}))
         .collect();
-    json!({"ok": true, "names": rows})
+    let mut out = json!({"ok": true, "names": rows});
+    if let Some(hint) = browser_hint().filter(|_| !rows.is_empty()) {
+        out["note"] = hint.into();
+    }
+    out
 }
 
 async fn list(chat: String) -> Value {
@@ -299,6 +334,19 @@ mod tests {
         }
         assert_eq!(host_of(b"GET / HTTP/1.1\r\nHost: a.localhost\r\nhost: b"), None, "two hosts");
         assert_eq!(host_of(b"GET / HTTP/1.1\r\nAccept: */*"), None);
+    }
+
+    #[test]
+    fn an_older_mac_is_told_that_safari_cant_open_a_name() {
+        for old in ["15.7.1\n", "14.4", "13"] {
+            assert!(hint_for(old).unwrap().contains("port number"), "{old}");
+        }
+        for fine in ["26.0\n", "27.1", "", "unknown"] {
+            assert_eq!(hint_for(fine), None, "{fine}");
+        }
+        if !cfg!(target_os = "macos") {
+            assert_eq!(browser_hint(), None);
+        }
     }
 
     #[test]

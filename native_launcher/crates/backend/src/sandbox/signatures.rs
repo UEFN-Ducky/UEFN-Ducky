@@ -31,8 +31,10 @@ use crate::api::Api;
 
 type Fields = Map<String, Value>;
 
-/// cosign v3.1.7 for linux/amd64, by its own manifest digest (Windows on ARM and Macs come later).
-const COSIGN: &str = "ghcr.io/sigstore/cosign/cosign@sha256:31127244718217cd2d148c59cdc48a4710c9f597134663975243809cb9d873f4";
+/// cosign v3.1.7 by each platform's own manifest digest, for the processor Ducky's VM runs.
+const COSIGN: &str = if cfg!(target_arch = "aarch64") { COSIGN_ARM64 } else { COSIGN_AMD64 };
+const COSIGN_AMD64: &str = "ghcr.io/sigstore/cosign/cosign@sha256:31127244718217cd2d148c59cdc48a4710c9f597134663975243809cb9d873f4";
+const COSIGN_ARM64: &str = "ghcr.io/sigstore/cosign/cosign@sha256:85cf981c24c77bd19aeb6512e358fe5ad1abfb22b6fb5bf8acee06ec567b41bb";
 const PULL_TIMEOUT: Duration = Duration::from_secs(300);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Podman ends the check itself at [`COSIGN_SECONDS`]; the job's own limit comes after it.
@@ -984,6 +986,18 @@ mod tests {
         let keyed = vm(|call| if call[0] == "download" { exits(0, r#"{"verificationMaterial": {"publicKey": {"hint": "x"}}}"#) } else { fails(12, "Error: no matching signatures") });
         let verdict = look_at(&keyed, &scratch("keyed"));
         assert_eq!((verdict.state, verdict.why.as_str()), (State::Unknown, KEYED));
+    }
+
+    #[test]
+    fn the_checker_is_the_one_for_the_vms_processor() {
+        let want = if super::super::registry::host_platform() == "linux/arm64" { COSIGN_ARM64 } else { COSIGN_AMD64 };
+        assert_eq!(COSIGN, want);
+        assert_ne!(COSIGN_ARM64, COSIGN_AMD64);
+        for pin in [COSIGN_ARM64, COSIGN_AMD64] {
+            let r = Reference::parse(pin);
+            assert_eq!((r.scope().as_str(), r.tag.is_none()), ("ghcr.io/sigstore/cosign/cosign", true), "never a tag");
+            assert_eq!(r.digest.unwrap().len(), "sha256:".len() + 64);
+        }
     }
 
     #[test]

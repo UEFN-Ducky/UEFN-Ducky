@@ -393,15 +393,18 @@ fn routes_text() -> String {
 }
 
 /// The private ranges in a route listing (its first column). Default routes and a VPN's two
-/// halves of the whole internet name no range of their own; macOS shortens `192.168.1/24`.
+/// halves of the whole internet name no range of their own. macOS leaves out the zeros at the end
+/// (`10.89/16`), and the size too where it is the address class's own: `10` is 10.0.0.0/8 and
+/// `192.168.1` is 192.168.1.0/24.
 fn parse_routes(text: &str) -> Vec<Range> {
     let mut out: Vec<Range> = Vec::new();
     for word in text.lines().filter_map(|line| line.split_whitespace().next()) {
-        let (ip, bits) = word.split_once('/').unwrap_or((word, "32"));
-        let dots = ip.matches('.').count();
+        let dots = word.split('/').next().unwrap_or_default().matches('.').count();
         if dots > 3 {
             continue;
         }
+        let whole = ["8", "16", "24", "32"][dots];
+        let (ip, bits) = word.split_once('/').unwrap_or((word, whole));
         let Some(range) = Range::parse(&format!("{ip}{}/{bits}", ".0".repeat(3 - dots))) else { continue };
         if range.bits >= 4 && PRIVATE.iter().any(|p| p.overlaps(&range)) && !out.contains(&range) {
             out.push(range);
@@ -1157,6 +1160,18 @@ mod tests {
         assert_eq!(parse_routes(windows).iter().map(Range::to_string).collect::<Vec<_>>(), ["10.89.0.0/16", "192.168.86.231/32"]);
         assert_eq!(parse_routes("default via 192.168.1.1 dev wlan0\n10.89.0.0/16 dev tun0\n").len(), 1);
         assert_eq!(parse_routes("Destination Gateway\ndefault 192.168.1.1\n192.168.1/24 link#6\n10.89/16 utun3\n").iter().map(Range::to_string).collect::<Vec<_>>(), ["192.168.1.0/24", "10.89.0.0/16"]);
+    }
+
+    #[test]
+    fn a_macs_short_routes_keep_their_whole_range() {
+        let mac = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            192.168.1.1        UGScg                 en0\n10                 10.8.0.1           UGSc                utun4\n127                127.0.0.1          UCS                   lo0\n169.254            link#6             UCS                   en0      !\n172.20             10.8.0.1           UGSc                utun4\n172.24/14          10.8.0.1           UGSc                utun4\n192.168.1          link#6             UCS                   en0      !\n192.168.1.1/32     link#6             UCS                   en0      !\n192.168.1.20       a4:5e:60:c1:2:3    UHLWI                 lo0\n";
+        let ranges = parse_routes(mac);
+        assert_eq!(
+            ranges.iter().map(Range::to_string).collect::<Vec<_>>(),
+            ["10.0.0.0/8", "172.20.0.0/16", "172.24.0.0/14", "192.168.1.0/24", "192.168.1.1/32", "192.168.1.20/32"]
+        );
+        // A VPN that routes all of 10.x: no new network lands in it.
+        assert_eq!(free_range(None, &ranges, 24).unwrap().to_string(), "172.16.0.0/24");
     }
 
     #[test]
