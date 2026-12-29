@@ -629,6 +629,22 @@ fn a_stack_port_is_never_one_the_vm_dials_out_from() {
 
 static RUNS: AtomicU32 = AtomicU32::new(0);
 
+/// A run's name, also its chat's id. It starts with what no other run has, as a real chat's id
+/// does: Ducky names a chat's images by its first eight characters. With `ducky-fx` there for
+/// all of them, two cases side by side shared `ducky-ducky-fx/staging-2`, and one build found the
+/// other's image under its own name.
+fn run_name(pid: u32, run: u32, nanos: u32) -> String {
+    let own = (nanos ^ pid.rotate_left(16)).wrapping_add(run.wrapping_mul(0x9e37_79b1));
+    format!("{own:08x}-fx-{run}-{nanos:x}")
+}
+
+#[test]
+fn two_runs_never_share_the_start_of_their_names() {
+    let starts: BTreeSet<String> = (0..500).map(|run| run_name(7360, run, 9)[..8].to_string()).collect();
+    assert_eq!(starts.len(), 500, "also at one moment");
+    assert!(!run_name(1, 0, 0).starts_with("ducky"));
+}
+
 /// One run of the project: its own namespace, localhost port and folder. Dropping it (a
 /// passing test, a failed assert, an early return) cleans up its folder and nothing else.
 pub struct Run {
@@ -641,7 +657,7 @@ pub struct Run {
 impl Run {
     pub fn new() -> Run {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let ns = format!("ducky-fx-{}-{}-{nanos:x}", std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed));
+        let ns = run_name(std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed), nanos);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("desktop-fixture").join(&ns);
         std::fs::create_dir_all(root.join("data")).unwrap();
         std::fs::write(root.join(OWNER_FILE), &ns).unwrap();
