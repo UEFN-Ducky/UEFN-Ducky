@@ -83,7 +83,7 @@ pinned by digest and land in Ducky's Linux VM instead. Everything here comes str
 publisher to the user's PC; Ducky passes none of it on.
 
 ### Node.js
-- **Version:** 24.21.0, 22.24.0 and 26.15.1 (Windows and Linux, x64 and arm64)
+- **Version:** 24.21.0, 22.24.0 and 26.15.1 (Windows, macOS and Linux, x64 and arm64)
 - **License:** MIT (Node's `LICENSE`); the same `LICENSE` file in the download lists the
   licences of the parts Node bundles
 - **Source:** https://nodejs.org · https://github.com/nodejs/node/tree/v24.21.0 ·
@@ -131,14 +131,14 @@ publisher to the user's PC; Ducky passes none of it on.
 - Downloaded on first use; not part of the installer.
 
 ### Go
-- **Version:** 1.27.5 and 1.26.12 (Windows and Linux, x64 and arm64)
+- **Version:** 1.27.5 and 1.26.12 (Windows, macOS and Linux, x64 and arm64)
 - **License:** BSD-3-Clause (Go's `LICENSE`, © The Go Authors)
 - **Source:** https://go.dev/dl/ · https://github.com/golang/go/tree/go1.27.5 ·
   https://github.com/golang/go/tree/go1.26.12
 - Downloaded on first use; not part of the installer.
 
 ### Java (Eclipse Temurin JDK)
-- **Version:** 25.0.5.1+2, 21.0.13.1+2 and 17.0.21.1+2 (Windows x64; Linux x64 and arm64)
+- **Version:** 25.0.5.1+2, 21.0.13.1+2 and 17.0.21.1+2 (Windows x64; macOS and Linux, x64 and arm64)
 - **License:** GPL-2.0 with the Classpath Exception (OpenJDK's `LICENSE`)
 - **Source:** https://adoptium.net · binaries from
   https://github.com/adoptium/temurin25-binaries, https://github.com/adoptium/temurin21-binaries
@@ -148,8 +148,8 @@ publisher to the user's PC; Ducky passes none of it on.
 - Downloaded on first use; not part of the installer.
 
 ### .NET SDK
-- **Version:** 10.0.405 and 11.0.101 (Windows and Linux, x64 and arm64)
-- **License:** on Linux MIT. On Windows Microsoft distributes it under the **.NET Library
+- **Version:** 10.0.405 and 11.0.101 (Windows, macOS and Linux, x64 and arm64)
+- **License:** on macOS and Linux MIT. On Windows Microsoft distributes it under the **.NET Library
   License** (https://dotnet.microsoft.com/dotnet_library_license.htm): it covers `coreclr.dll`,
   `Microsoft.DiaSymReader.Native.*.dll` and some WPF files; `D3DCompiler_47_cor3.dll` is under
   the Windows SDK License (https://learn.microsoft.com/legal/windows-sdk/license) and the
@@ -163,7 +163,7 @@ publisher to the user's PC; Ducky passes none of it on.
 - Downloaded on first use; not part of the installer.
 
 ### Bun
-- **Version:** 1.5.0 and 1.4.5 (Windows and Linux, x64 and arm64)
+- **Version:** 1.5.0 and 1.4.5 (Windows, macOS and Linux, x64 and arm64)
 - **License:** MIT for Bun itself. It statically links JavaScriptCore and WebKit (LGPL-2) and
   TinyCC (LGPL-2.1); Bun's `LICENSE.md` lists these and every other linked part, and says how
   to relink Bun with a changed WebKit (https://github.com/oven-sh/webkit)
@@ -172,7 +172,7 @@ publisher to the user's PC; Ducky passes none of it on.
 - Downloaded on first use; not part of the installer.
 
 ### Deno
-- **Version:** 2.9.10 and 2.8.3 (Windows and Linux, x64 and arm64)
+- **Version:** 2.9.10 and 2.8.3 (Windows, macOS and Linux, x64 and arm64)
 - **License:** MIT (Deno's `LICENSE.md`, © the Deno authors)
 - **Source:** https://github.com/denoland/deno/tree/v2.9.10 ·
   https://github.com/denoland/deno/tree/v2.8.3
