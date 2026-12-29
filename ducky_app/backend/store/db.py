@@ -84,6 +84,10 @@ _owned_lock = threading.Lock()  # guards _idle
 # Connections handed back by threads that ended (filled from a finalizer, so lock-free).
 _returned: deque[tuple[str, sqlite3.Connection]] = deque()
 _idle: list[tuple[str, sqlite3.Connection]] = []  # (key, conn), free for the next new thread
+# Every connection until it is closed. An error raised while a thread opened another database
+# keeps that thread's connections in its traceback; the garbage collector then finds both at
+# once and drops the connections unclosed instead of handing them back.
+_open_conns: set[sqlite3.Connection] = set()
 
 
 class _ThreadConns(dict):
@@ -612,6 +616,7 @@ def connect(root: Path | None = None) -> sqlite3.Connection:
             except BaseException:
                 conn.close()  # never leave a corrupt file held open (restore must rename it)
                 raise
+    _open_conns.add(conn)
     cache[key] = conn
     return conn
 
@@ -624,6 +629,7 @@ def _reusable(conn: sqlite3.Connection) -> bool:
 
 
 def _close_quietly(conn: sqlite3.Connection) -> None:
+    _open_conns.discard(conn)
     try:
         conn.close()
     except Exception:
@@ -732,10 +738,7 @@ def close_thread_connections() -> None:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:
             pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _close_quietly(conn)
 
 
 def reset_for_tests() -> None:

@@ -504,6 +504,33 @@ def test_a_pooled_thread_keeps_no_database_of_an_earlier_test(tmp_path: Path) ->
         assert not _is_open(first) and not _is_open(beside)
 
 
+def test_an_error_kept_from_a_finished_thread_loses_none_of_its_connections(tmp_path: Path, monkeypatch) -> None:
+    """The traceback of a refused open held the thread's other connections. The garbage
+    collector dropped them unclosed, inside whichever test ran by then."""
+    kept: list[BaseException] = []
+
+    def refuse(path: Path) -> None:
+        if path.parent.name == "refused":
+            raise db.StoreError("refused")
+
+    def work() -> None:
+        db.connect(tmp_path / "good")
+        try:
+            db.connect(tmp_path / "refused")
+        except db.StoreError as exc:
+            exc.args = (exc,)  # a cycle: only the garbage collector frees it
+            kept.append(exc)
+
+    db.connect(tmp_path / "good")
+    monkeypatch.setattr(db, "_refuse_network_path", refuse)
+    db._returned.clear()
+    _run_in_thread(work)
+    assert not db._returned, "the error still holds the thread's connections"
+    kept.clear()
+    gc.collect()
+    assert [_is_open(conn) for _, conn in db._returned] == [True]
+
+
 def test_short_lived_threads_reuse_a_configured_connection(monkeypatch) -> None:
     """pywebview runs every JS call on a new thread (~60 a minute while idle);
     each one opened ducky.db again and re-ran the PRAGMA setup."""
