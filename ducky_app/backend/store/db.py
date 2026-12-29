@@ -576,6 +576,10 @@ def connect(root: Path | None = None) -> sqlite3.Connection:
         conn = cache.get(key)
         if conn is not None:
             return conn
+    # Only reset_for_tests forgets an opened path. A pooled thread outlives many tests and
+    # kept a connection to every one's database: 1,500 open files after 40 minutes.
+    for old in [k for k in cache if k not in _migrated]:
+        _close_quietly(cache.pop(old))
     conn = _reclaim_finished(key if key in _migrated else None)
     if conn is not None:
         cache[key] = conn
