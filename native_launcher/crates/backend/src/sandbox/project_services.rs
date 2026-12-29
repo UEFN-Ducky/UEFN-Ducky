@@ -2192,7 +2192,7 @@ mod tests {
         ] {
             let step = jobs_recorded(&svc_job(args, cwd, &[]), &shop(), &no_image_steps, None).unwrap().remove(0);
             let words = plain(&step.args);
-            assert_eq!(step.args, start(words.clone()), "{args:?}: the one way every build starts");
+            assert_eq!(step.args, start(&crate::sandbox::vm::Machine::Shared, words.clone()), "{args:?}: the one way every build starts");
             if Os::current() == Os::Windows {
                 assert!(words.last().unwrap().starts_with(MACHINE_ROOT), "{args:?}: a folder of the machine, not of the PC: {words:?}");
             }

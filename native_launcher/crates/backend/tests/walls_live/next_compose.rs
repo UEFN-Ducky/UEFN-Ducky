@@ -194,6 +194,13 @@ fn a_compose_page_project_of_the_older_compose_keeps_its_data() {
         db.iter().any(|c| c.ends_with(COMPOSE_VERSION)).then_some(())
     });
     assert!(order(port, "order-42").contains(&first), "the page's volume was made new");
+
+    // The update still makes `web` again after `db`: nothing it wanted to start outlives a clear.
+    let cleared = sb.call("sandbox_clear", json!({}), UP).ok();
+    assert!(cleared.value["containers_failed"].is_null(), "{}", cleared.text);
+    std::thread::sleep(Duration::from_secs(10));
+    let left = made_by(&fx, &["--all", "--filter", &chat]);
+    assert!(left.is_empty(), "started after the clear: {left:?}");
 }
 
 /// Three copies that are healthy only after some seconds, and two jobs of the new `jobs` part.

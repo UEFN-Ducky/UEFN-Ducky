@@ -1276,8 +1276,11 @@ impl Health for ByOwner {
 impl Storage for ByOwner {
     fn inventory(&self) -> VmResult<InventorySnapshot> {
         let mut all = vm().inventory()?;
-        // What another machine can't tell is missing here, as it is from a listing of its own.
-        all.resources.extend(every_vm().into_iter().filter(|(machine, _)| *machine != Machine::Shared).filter_map(|(_, vm)| vm.inventory().ok()).flat_map(|own| own.resources));
+        // Ducky's own records, which a machine that sleeps has too. One that can't be read fails the
+        // whole look: what is missing here counts as gone.
+        for (_, own) in every_vm().into_iter().filter(|(machine, _)| *machine != Machine::Shared) {
+            all.resources.extend(own.inventory()?.resources);
+        }
         Ok(all)
     }
     fn delete(&self, op: &OperationKey, owner: &OwnerKey, name: &str, expected: Generation) -> VmResult<()> {
@@ -1386,7 +1389,7 @@ fn says(name: &str, chat: &str) -> bool {
     let volume = super::volumes::engine_name(&super::volumes::VolumeKey { chat: chat.into(), project: String::new(), name: String::new() });
     let image = build::image_name(&OwnerKey::new(chat, ""), "");
     name == guest::box_name(chat)
-        || super::agent_feed::plain(chat, name) != name
+        || super::tools::agent_feed::plain(chat, name) != name
         || name.starts_with(&volume[..volume.len() - 1])
         || name.strip_prefix("localhost/").unwrap_or(name).starts_with(&image)
 }

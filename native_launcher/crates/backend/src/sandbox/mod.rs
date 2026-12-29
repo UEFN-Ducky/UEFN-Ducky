@@ -1656,6 +1656,9 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     // Its stacks and Kubernetes-file pods run in the VM, not in the folder: they go too.
     let cid = conv_id.to_string();
     let containers = blocking(move || {
+        // What still starts a container ends first, and nothing new begins until they are gone.
+        let jobs = tools::agent_actions::operations();
+        let _ending = jobs.as_ref().map(|jobs| jobs.end_chat(&cid, Duration::from_secs(30)));
         let mut containers = clear_containers(&cid);
         if containers["removed"].as_array().is_some_and(|r| !r.is_empty()) {
             let left = settle_cleared(&cid);

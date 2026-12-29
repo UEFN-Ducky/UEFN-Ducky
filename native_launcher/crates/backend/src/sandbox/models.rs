@@ -833,7 +833,7 @@ fn parse_head(head: &str) -> (u16, String) {
 }
 
 async fn piped(args: Vec<String>) -> Result<(tokio::process::Child, tokio::process::ChildStdin, tokio::process::ChildStdout), String> {
-    let podman = tokio::task::spawn_blocking(super::vm::box_podman).await.map_err(|e| e.to_string())??;
+    let podman = tokio::task::spawn_blocking(|| super::vm::box_podman("")).await.map_err(|e| e.to_string())??;
     let mut command = tokio::process::Command::from(podman.command(&args));
     command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|e| e.to_string())?;

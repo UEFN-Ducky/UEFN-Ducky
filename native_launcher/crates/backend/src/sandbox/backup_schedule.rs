@@ -485,7 +485,11 @@ fn work(turn: Turn, only: Option<VolumeKey>) {
                 .map_err(|no| no["error"].as_str().unwrap_or("The disk is nearly full.").to_string())
         },
         at: &|key| *self::turn() = Some(Some(key.clone())),
-        awake: &|key| has_awake(&key.chat),
+        // One that woke since this look began is the next look's: nothing holds it up here.
+        awake: &|key| {
+            let machine = super::vm::machine_of(&key.chat);
+            ready.iter().any(|(there, vm)| *there == machine && vm.state() == EngineState::Ready)
+        },
     };
     stand_back();
     match run(&path(), &pc, only.as_ref()) {

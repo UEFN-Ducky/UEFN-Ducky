@@ -405,6 +405,7 @@ pub fn op_failed(e: &OpError) -> Value {
         OpError::NotOwner | OpError::NotFound => failed("No such job in this chat's sandbox.", "not_found"),
         OpError::KeyReused => failed(&e.to_string(), "key_reused"),
         OpError::Journal(_) => failed(&e.to_string(), "journal"),
+        OpError::Cleared => failed(&e.to_string(), "conflict"),
     }
 }
 
