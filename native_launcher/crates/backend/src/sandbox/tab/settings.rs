@@ -369,7 +369,8 @@ fn os_pc() -> &'static str {
 }
 
 /// Whether a Linux choice would run in Ducky's VM (`level_for` answering `Vm`): the walls
-/// aren't switched off and the VM is installed with its image. Never wakes the VM.
+/// aren't switched off and the VM is installed with its image. Never wakes the VM. The shared
+/// machine says it for the PC: a chat's own one is set up by its first job.
 // ponytail: mirrors mod.rs's private `vm_req`; call it once it is public.
 fn vm_ready() -> bool {
     use crate::sandbox::vm::{self, EngineState};

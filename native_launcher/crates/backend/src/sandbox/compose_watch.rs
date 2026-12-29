@@ -417,7 +417,10 @@ trait Hands: Send + Sync {
     fn service(&self, chat: &str, stack: &str, service: &str, verb: Verb) -> Result<(), String>;
 }
 
-struct Live;
+/// The engine of one watched chat.
+struct Live {
+    chat: String,
+}
 
 fn tail(text: &str) -> String {
     let text = text.trim();
@@ -427,7 +430,7 @@ fn tail(text: &str) -> String {
 
 impl Hands for Live {
     fn podman(&self, args: &[String]) -> Result<String, String> {
-        let engine = vm::production().ok_or("Ducky's Linux VM isn't set up on this PC.")?;
+        let engine = vm::production_for(&self.chat).ok_or("Ducky's Linux VM isn't set up on this PC.")?;
         if engine.state() != EngineState::Ready {
             return Err("Ducky's Linux VM isn't running; start the project, then save again.".into());
         }
@@ -818,7 +821,7 @@ fn load(stacks: &'static Stacks, stack: &Stack) -> Result<Arc<Watch>, String> {
         log: Mutex::default(),
         problem: Mutex::default(),
         off: AtomicBool::new(false),
-        hands: Arc::new(Live),
+        hands: Arc::new(Live { chat: chat.clone() }),
         now: Box::new(move || stacks.get(&chat, &name).map(|stack| stack.digest)),
     }))
 }

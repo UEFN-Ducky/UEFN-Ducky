@@ -315,6 +315,7 @@ impl Engine for DuckysEngine {
     type Stream = EngineStream;
 
     async fn open(&self) -> Result<(EngineStream, Option<Hold>), String> {
+        // The person's distro is no chat's: it talks to the shared machine.
         let vm = engine::global();
         let hold: Hold = Box::new(vm.hold());
         let ready = Arc::clone(vm);

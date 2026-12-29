@@ -27,7 +27,7 @@ use super::registry::Runner;
 use super::tools::{agent_actions, agent_reads};
 use super::vm::caps::{limit_flags, CapsLevel};
 use super::vm::{self, run_image};
-use super::{builds, containers, paths, platform_notice, registry, scan};
+use super::{builds, containers, inventory, paths, platform_notice, registry, scan};
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
@@ -415,16 +415,19 @@ fn with_rows(mut out: Value, rows: &[Package]) -> Value {
     out
 }
 
-/// Lists `image` in Ducky's VM, awake and held up until it is done, and saves it to `dest`.
-fn list_live(image: &str, dest: Option<&Path>, allowed: impl FnOnce() -> Result<(), Value>) -> Result<(Value, List), Value> {
-    let engine = vm::production();
+/// Lists `image` in the machine that has it, awake and held up until it is done, and saves it to
+/// `dest`. `chat`: who asks; "" is the person's tab.
+fn list_live(image: &str, chat: &str, dest: Option<&Path>, allowed: impl FnOnce() -> Result<(), Value>) -> Result<(Value, List), Value> {
+    let (name, which) = inventory::find_image(image, chat);
+    let engine = vm::production_of(&which);
     let engine = run_image::ensure_ready(engine.as_deref()).map_err(|why| refusal("disconnected", why, None))?;
     let _held = engine.hold();
     engine.wake().map_err(|error| refusal("disconnected", error.to_string(), None))?;
     allowed()?;
-    let machine = vm::engine::global();
-    let ssh = (!machine.os().lima()).then(|| machine.machine().to_string());
-    let list = list(&registry::podman_runner(), ssh.as_deref(), vm::caps_for_run(), scan::scanner(), image)?;
+    let machine = vm::vm_of(&which);
+    let ssh = (!machine.engine().os().lima()).then(|| machine.engine().machine().to_string());
+    let level = vm::caps_for_run(which.chat().unwrap_or_default());
+    let list = list(&registry::podman_runner(which), ssh.as_deref(), level, scan::scanner(), &name)?;
     let mut out = summary(image, &list);
     if let Some(dest) = dest {
         write_whole(dest, &list.document)?;
@@ -479,7 +482,7 @@ pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
         Err(refused) => return refused,
     };
     answer_within(&RUNNING, &format!("\n{image}\n{save_to}"), WAIT, move || {
-        list_live(&image, dest.as_deref(), || Ok(())).map_or_else(|refused| refused, |(out, list)| with_rows(out, &list.rows))
+        list_live(&image, "", dest.as_deref(), || Ok(())).map_or_else(|refused| refused, |(out, list)| with_rows(out, &list.rows))
     })
     .await
 }
@@ -505,7 +508,7 @@ pub async fn agent(args: Value, who: Value) -> Value {
         };
         // The store only, and a private image only with this project's grant.
         let allowed = || registry::shared().peek(&owner, &full).map(drop).map_err(|why| refusal("not_found", run_image::unresolved_message(&image, &why), None));
-        list_live(&full, dest.as_deref(), allowed).map_or_else(|refused| refused, |(out, _)| out)
+        list_live(&full, &me.chat, dest.as_deref(), allowed).map_or_else(|refused| refused, |(out, _)| out)
     })
     .await
 }

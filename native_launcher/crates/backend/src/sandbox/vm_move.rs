@@ -1009,7 +1009,7 @@ mod live {
     use crate::sandbox::image_archive::{self, PodmanStore};
     use crate::sandbox::registry::{self, Reference};
     use crate::sandbox::vm::run_image::unresolved_message;
-    use crate::sandbox::vm::{paths::machine_path, stacks, OwnerKey};
+    use crate::sandbox::vm::{machine_of, paths::machine_path, stacks, OwnerKey};
     use crate::sandbox::{builds, containers, env_store, panel, paths};
 
     struct Here {
@@ -1051,7 +1051,7 @@ mod live {
         }
 
         fn size(&self, full: &str) -> Option<u64> {
-            registry::shared().image_info(full)?["size"].as_u64()
+            registry::shared().image_info(&self.owner, full)?["size"].as_u64()
         }
     }
 
@@ -1129,9 +1129,10 @@ mod live {
     fn export(project: &str, target: &str) -> Result<Value, String> {
         let dest = file::destination(target, &paths::root())?;
         let plan = plan_of(project)?;
-        let Some(io) = panel::podman_io() else { return Ok(no_engine()) };
+        let machine = machine_of(&plan.chat);
+        let Some(io) = panel::podman_io(&machine) else { return Ok(no_engine()) };
         Ok(start("export", move |say, cancel| {
-            let images = PodmanStore::this_ducky(cancel);
+            let images = PodmanStore::of(&machine, cancel);
             let place = file::Place { io: &io, images: &images, staging: &staging(), free: &image_archive::disk_free, now: now() };
             let pack = file::pack(&place, &plan, &dest, say, cancel)?;
             let mut out = pack.to_json();
@@ -1152,11 +1153,12 @@ mod live {
         // Read before the job starts, so a wrong file is refused at once.
         let path = PathBuf::from(target);
         file::open(&path)?;
-        let Some(io) = panel::podman_io() else { return Ok(no_engine()) };
+        let machine = machine_of(&chat);
+        let Some(io) = panel::podman_io(&machine) else { return Ok(no_engine()) };
         let volumes = containers::live_volumes()?;
         let root = paths::sandbox_dir(&chat, true)?;
         Ok(start("import", move |say, cancel| {
-            let images = PodmanStore::this_ducky(cancel);
+            let images = PodmanStore::of(&machine, cancel);
             let place = file::Place { io: &io, images: &images, staging: &staging(), free: &image_archive::disk_free, now: now() };
             let mut out = file::unpack(&place, volumes, &chat, &name, &root, &path, say, cancel)?;
             if let Err(why) = record_images(&chat, &out.images) {

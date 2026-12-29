@@ -985,8 +985,33 @@ fn take_in(store: &Store, images: Option<&dyn ImageStore>, src: &Path, id: &str,
 
 // ── the tab and the agent ───────────────────────────────────────────────────
 
-fn engine() -> Option<Box<dyn super::vm::Engine>> {
-    super::vm::production()
+/// The engine of `chat`'s machine. "" is the shared one, where every template's image is kept:
+/// they are for all chats.
+fn engine(chat: &str) -> Option<Box<dyn super::vm::Engine>> {
+    super::vm::production_for(chat)
+}
+
+/// A template just saved out of a sandbox with a machine of its own: its image goes to the shared
+/// one too. It would go with that machine otherwise, and no other sandbox could start from it.
+fn on_the_shelf(t: Template, chat: &str) -> Result<Template, Value> {
+    let machine = super::vm::machine_of(chat);
+    if machine == super::vm::Machine::Shared || t.image_id.is_empty() {
+        return Ok(t);
+    }
+    match image_archive::carry(&t.image(), &machine, &super::vm::Machine::Shared) {
+        Ok(()) => Ok(t),
+        Err(why) => {
+            let _ = Store::this_ducky().remove(engine(chat).as_deref().map(|e| e as &dyn Commands), &t);
+            Err(failed(format!("The template's image could not be taken out of this sandbox's own machine: {why}")))
+        }
+    }
+}
+
+/// The other way: a sandbox with a machine of its own starts from the template `name`.
+fn off_the_shelf(name: &str, chat: &str) -> Result<(), Value> {
+    let machine = super::vm::machine_of(chat);
+    let Some(t) = Store::this_ducky().find(name).filter(|t| machine != super::vm::Machine::Shared && !t.image_id.is_empty()) else { return Ok(()) };
+    image_archive::carry(&t.image(), &super::vm::Machine::Shared, &machine).map_err(|why| failed(format!("The template's image could not be put into this sandbox's own machine: {why}")))
 }
 
 /// The rules in force for `chat`: the person's, and its template's on top. A rule that can't be
@@ -1059,7 +1084,8 @@ pub async fn use_in(chat: &str, name: &str, again: bool) -> Value {
     let (cid, wanted) = (chat.to_string(), name.to_string());
     let copied = super::blocking(move || {
         let sandbox = paths::sandbox_dir(&cid, true).map_err(bad)?;
-        let engine = engine();
+        off_the_shelf(&wanted, &cid)?;
+        let engine = engine(&cid);
         let set_os = |os: &str| {
             let boxed = matches!(walls::level::level_for(&cid), walls::level::Level::Vm);
             if boxed && super::vm::os_for(&walls::level::chosen_os(&cid)).id == os { Ok(()) } else { walls::level::choose_os(&cid, os) }
@@ -1124,10 +1150,10 @@ pub async fn tab(api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
             }
             json!({"ok": true, "templates": rows, "default": default, "not_in_it": NOT_IN_IT})
         }
-        "check" => super::blocking(move || said(ask_from(&chat, &args).and_then(|ask| check(engine().as_deref().map(|e| e as &dyn Commands), &ask)))).await.unwrap_or_else(failed),
+        "check" => super::blocking(move || said(ask_from(&chat, &args).and_then(|ask| check(engine(&chat).as_deref().map(|e| e as &dyn Commands), &ask)))).await.unwrap_or_else(failed),
         "save" => super::tab_job(
             format!("tab-template-save:{chat}"),
-            Box::new(move || said(ask_from(&chat, &args).and_then(|ask| save(&Store::this_ducky(), engine().as_deref().map(|e| e as &dyn Commands), &ask)).map(|t| json!({"ok": true, "template": t, "not_in_it": NOT_IN_IT})))),
+            Box::new(move || said(ask_from(&chat, &args).and_then(|ask| save(&Store::this_ducky(), engine(&chat).as_deref().map(|e| e as &dyn Commands), &ask)).and_then(|t| on_the_shelf(t, &chat)).map(|t| json!({"ok": true, "template": t, "not_in_it": NOT_IN_IT})))),
         ),
         "use" => {
             let (again, handle) = (args["again"] == true, tokio::runtime::Handle::current());
@@ -1152,7 +1178,7 @@ pub async fn tab(api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
                 format!("tab-template-export:{name}"),
                 Box::new(move || {
                     let (go_on, on) = (AtomicBool::new(false), awake());
-                    let images = image_archive::PodmanStore::this_ducky(&go_on);
+                    let images = image_archive::PodmanStore::of(&super::vm::Machine::Shared, &go_on);
                     said(export(&Store::this_ducky(), on.then_some(&images as &dyn ImageStore), &name, &to))
                 }),
             )
@@ -1163,19 +1189,19 @@ pub async fn tab(api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
                 format!("tab-template-import:{}", from.display()),
                 Box::new(move || {
                     let (go_on, on) = (AtomicBool::new(false), awake());
-                    let images = image_archive::PodmanStore::this_ducky(&go_on);
+                    let images = image_archive::PodmanStore::of(&super::vm::Machine::Shared, &go_on);
                     said(import(&Store::this_ducky(), on.then_some(&images as &dyn ImageStore), &from).map(|t| json!({"ok": true, "template": t})))
                 }),
             )
         }
-        "delete" => super::blocking(move || said(delete(&Store::this_ducky(), engine().as_deref().map(|e| e as &dyn Commands), &name).map(|()| json!({"ok": true})))).await.unwrap_or_else(failed),
+        "delete" => super::blocking(move || said(delete(&Store::this_ducky(), engine("").as_deref().map(|e| e as &dyn Commands), &name).map(|()| json!({"ok": true})))).await.unwrap_or_else(failed),
         other => bad(format!("unknown templates action '{other}'")),
     }
 }
 
 /// The VM is up for an image to go in or out; false when this PC has none.
 fn awake() -> bool {
-    engine().is_some_and(|engine| engine.wake().is_ok())
+    engine("").is_some_and(|engine| engine.wake().is_ok())
 }
 
 /// An agent's call; `who` says which chat asks. `list` and `use` (its own sandbox) only:

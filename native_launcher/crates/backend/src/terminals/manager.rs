@@ -206,14 +206,15 @@ pub const NO_VM: &str = "Ducky's Linux VM is not connected yet; container shells
 
 /// The container side as its owner connects it: the chats' container rows (`rows::container_rows`),
 /// Podman and its environment (S6.1), which shell a container has (`Some("bash")`, `Some("sh")`,
-/// `None` = none) and a hold that keeps the machine up (S6.11).
+/// `None` = none) and a hold that keeps the machine up (S6.11). Each is asked with the container:
+/// it may be in a sandbox's own machine.
 #[derive(Clone, Copy)]
 pub struct ContainerLink {
     pub rows: fn() -> Vec<crate::sandbox::vm::logs::ContainerRow>,
     /// Podman's program and first arguments (`limactl shell <vm> podman` on macOS), and its environment.
-    pub podman: fn() -> Result<(Vec<String>, Vec<(String, String)>), String>,
+    pub podman: fn(container: &str) -> Result<(Vec<String>, Vec<(String, String)>), String>,
     pub shell_of: fn(container: &str) -> Result<Option<&'static str>, String>,
-    pub hold: fn() -> Option<Box<dyn std::any::Any + Send>>,
+    pub hold: fn(container: &str) -> Option<Box<dyn std::any::Any + Send>>,
 }
 
 static CONTAINERS: OnceLock<ContainerLink> = OnceLock::new();
@@ -1270,9 +1271,9 @@ impl Manager {
                 }
                 let chosen = options.clone();
                 let probe = tokio::task::spawn_blocking(move || {
-                    let (podman, env) = (link.podman)()?;
+                    let (podman, env) = (link.podman)(&container)?;
                     let shell = (link.shell_of)(&container)?.ok_or_else(|| NO_SHELL.to_string())?;
-                    Ok::<_, String>((container_argv(&podman, &container, shell, &chosen), env))
+                    Ok::<_, String>((container_argv(&podman, &container, shell, &chosen), env, (link.hold)(&container)))
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
@@ -1281,7 +1282,7 @@ impl Manager {
                     Err(why) if why == NO_SHELL => return json!({"ok": false, "error": why, "reason": "no_shell"}),
                     Err(why) => return json!({"ok": false, "error": why}),
                     // Ducky's tools folder, never a sandbox folder: S3.3 would wall podman off its pipe.
-                    Ok((argv, env)) => self.spawn_argv(api, &argv, &crate::sandbox::paths::tools_root().to_string_lossy(), &title, &env, (link.hold)()).await,
+                    Ok((argv, env, hold)) => self.spawn_argv(api, &argv, &crate::sandbox::paths::tools_root().to_string_lossy(), &title, &env, hold).await,
                 }
             }
         };

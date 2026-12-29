@@ -127,7 +127,7 @@ pub fn command(program: impl AsRef<Path>, args: &[String], cwd: &Path, host_path
     route(vm, || wrapper::command(program, args, cwd), || {
         let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false)?;
         let argv = box_argv(&owner, &sandbox, cwd, &program.to_string_lossy(), args, host_paths, VM_BOX.get())?;
-        Ok(by_own_podman(&crate::sandbox::vm::box_podman()?, &argv))
+        Ok(by_own_podman(&crate::sandbox::vm::box_podman(&owner)?, &argv))
     })
 }
 

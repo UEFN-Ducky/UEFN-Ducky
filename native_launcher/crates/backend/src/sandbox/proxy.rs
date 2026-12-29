@@ -14,7 +14,7 @@
 
 #![allow(clippy::disallowed_methods)] // files, programs and the credential store: only inside spawn_blocking
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -26,6 +26,7 @@ use serde_json::{json, Map, Value};
 
 use super::panel::{refusal, unsupported};
 use super::registry::{OsVault, Secret, Vault};
+use super::vm::Machine;
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
@@ -746,21 +747,30 @@ fn conf_script() -> String {
     )
 }
 
-/// Ducky's VM is up (asked fresh, never woken).
-pub(super) fn vm_is_up() -> bool {
+/// The machines that are up, the shared one first (asked fresh, none woken): this PC's proxy,
+/// certificates and mirrors go into each.
+pub(super) fn machines_up() -> Vec<Machine> {
     use super::vm::Health as _;
-    super::vm::production().is_some() && matches!(super::vm::engine::global().state(), super::vm::EngineState::Ready)
+    super::vm::every_vm().into_iter().filter(|(_, vm)| matches!(vm.state(), super::vm::EngineState::Ready)).map(|(machine, _)| machine).collect()
 }
 
-/// A shell script in the VM with `stdin` as its input: what may hold a secret goes there, never
+/// `put` into each machine that is up. Ok(false): none is, and the next start does it. One that
+/// fails keeps the others from nothing; its reason is the answer.
+pub(super) fn into_each(put: impl Fn(&Machine) -> Result<(), String>) -> Result<bool, String> {
+    let up = machines_up();
+    let failed: Vec<String> = up.iter().filter_map(|machine| put(machine).err()).collect();
+    failed.into_iter().next().map_or(Ok(!up.is_empty()), Err)
+}
+
+/// A shell script in `machine` with `stdin` as its input: what may hold a secret goes there, never
 /// into an argument. Blocks. Ok(stdout), or the end of what it said.
-pub(super) fn vm_sh(root: bool, script: &str, stdin: Vec<u8>, limit: Duration) -> Result<String, String> {
+pub(super) fn vm_sh(machine: &Machine, root: bool, script: &str, stdin: Vec<u8>, limit: Duration) -> Result<String, String> {
     use std::io::{Read as _, Write as _};
     use std::process::Stdio;
 
     use super::vm::engine;
-    let vm = engine::global();
-    let paths = engine::Paths::this_ducky();
+    let vm = engine::engine_of(machine);
+    let paths = engine::Paths::of(machine);
     let mut args: Vec<String> = Vec::new();
     let cmd = if vm.os().lima() {
         args.extend(["shell".into(), vm.machine().to_string()]);
@@ -816,41 +826,59 @@ pub(super) fn vm_sh(root: bool, script: &str, stdin: Vec<u8>, limit: Duration) -
     Err(said.chars().skip(said.chars().count().saturating_sub(600)).collect())
 }
 
-/// What this run last put into the VM, so a check before each pull costs nothing.
-static APPLIED: Mutex<Option<String>> = Mutex::new(None);
+/// What this run last put into each machine, so a check before each pull costs nothing.
+static APPLIED: Mutex<BTreeMap<Machine, String>> = Mutex::new(BTreeMap::new());
 
-/// The VM's proxy as it is wanted now. Ok(false): the VM is off, and its next start does it.
-/// Call before a pull or a build: a proxy that changed since (a VPN) is put in first.
-pub async fn vm_in_step() -> Result<bool, String> {
+fn in_step(machine: &Machine, conf: &str) -> bool {
+    APPLIED.lock().unwrap_or_else(|e| e.into_inner()).get(machine).is_some_and(|there| there == conf)
+}
+
+fn put_conf(machine: &Machine, conf: &str) -> Result<(), String> {
+    vm_sh(machine, false, &conf_script(), conf.as_bytes().to_vec(), Duration::from_secs(60))?;
+    APPLIED.lock().unwrap_or_else(|e| e.into_inner()).insert(machine.clone(), conf.to_string());
+    Ok(())
+}
+
+/// The proxy in `machine` as it is wanted now. Ok(false): it is off, and its next start does it.
+/// Call before a pull or a build in it: a proxy that changed since (a VPN) is put in first.
+pub async fn vm_in_step(machine: Machine) -> Result<bool, String> {
     let conf = vm_conf(&wanted().await);
-    if APPLIED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(conf.as_str()) {
+    if in_step(&machine, &conf) {
         return Ok(true);
     }
     tokio::task::spawn_blocking(move || {
-        if !vm_is_up() {
+        if !super::vm::production_of(&machine).is_some_and(|engine| matches!(engine.state(), super::vm::EngineState::Ready)) {
             return Ok(false);
         }
-        vm_sh(false, &conf_script(), conf.clone().into_bytes(), Duration::from_secs(60))?;
-        *APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(conf);
-        Ok(true)
+        put_conf(&machine, &conf).map(|()| true)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-/// After each start of the VM: proxy, certificates and mirrors go in (it may be a new machine).
-/// What did not work, in words; the VM is usable all the same.
-pub async fn at_vm_start() -> Vec<String> {
-    *APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+/// [`vm_in_step`] for every machine that is up: the settings just changed.
+async fn all_in_step() -> Result<bool, String> {
+    let conf = vm_conf(&wanted().await);
+    tokio::task::spawn_blocking(move || into_each(|machine| if in_step(machine, &conf) { Ok(()) } else { put_conf(machine, &conf) })).await.map_err(|error| error.to_string())?
+}
+
+/// After each start of `machine`: proxy, certificates and mirrors go in (it may be a new one).
+/// What did not work, in words; the machine is usable all the same.
+pub async fn at_vm_start(machine: Machine) -> Vec<String> {
+    APPLIED.lock().unwrap_or_else(|e| e.into_inner()).remove(&machine);
     let mut failed = Vec::new();
+    let put = |put: fn(&Machine) -> Result<(), String>| {
+        let machine = machine.clone();
+        async move { tokio::task::spawn_blocking(move || put(&machine)).await.unwrap_or_else(|error| Err(error.to_string())) }
+    };
     // Certificates first: a proxy or a mirror may need one.
-    if let Err(why) = super::certs::apply_to_vm().await {
+    if let Err(why) = put(super::certs::put_into).await {
         failed.push(format!("Company certificates are not in the Linux VM: {why}"));
     }
-    if let Err(why) = vm_in_step().await {
+    if let Err(why) = vm_in_step(machine.clone()).await {
         failed.push(format!("The proxy is not set in the Linux VM: {why}"));
     }
-    if let Err(why) = super::mirrors::apply_to_vm().await {
+    if let Err(why) = put(super::mirrors::put_into).await {
         failed.push(format!("Registry mirrors are not set in the Linux VM: {why}"));
     }
     failed
@@ -863,10 +891,10 @@ pub fn podman_flags() -> Vec<String> {
 }
 
 /// The Test button for the VM: `curl` in it, with the variables on stdin.
-fn vm_test(wanted: &Wanted) -> Result<(), String> {
+fn vm_test(machine: &Machine, wanted: &Wanted) -> Result<(), String> {
     let exports: String = wanted.pick.proxy.iter().flat_map(|proxy| variables(proxy, &wanted.skip)).map(|(name, value)| format!("export {name}={}\n", super::vm::names::sh_quote(&value))).collect();
     let script = format!("eval \"$(cat)\"; curl -sS -f -m 20 -o /dev/null {TEST_URL} 2>&1");
-    vm_sh(false, &script, exports.into_bytes(), Duration::from_secs(40)).map(drop)
+    vm_sh(machine, false, &script, exports.into_bytes(), Duration::from_secs(40)).map(drop)
 }
 
 // ---------------------------------------------------------------- the tab
@@ -917,10 +945,11 @@ async fn test(place: Place) -> Value {
             let wanted = wanted().await;
             let via = wanted.pick.sentence(&[]);
             let ran = tokio::task::spawn_blocking(move || {
-                if !vm_is_up() {
+                // The settings are one for all machines: any that is up answers for them.
+                let Some(machine) = machines_up().into_iter().next() else {
                     return Err("The Linux VM is off. Start it, then test again.".to_string());
-                }
-                vm_test(&wanted).map_err(|said| wanted.pick.proxy.as_ref().map_or(said.clone(), |proxy| proxy.scrub(&said)))
+                };
+                vm_test(&machine, &wanted).map_err(|said| wanted.pick.proxy.as_ref().map_or(said.clone(), |proxy| proxy.scrub(&said)))
             });
             (ran.await.unwrap_or_else(|error| Err(error.to_string())), via)
         }
@@ -939,7 +968,7 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
         "get" => answer_state().await,
         "save" => match tokio::task::spawn_blocking(move || save(&values)).await {
             Ok(Ok(())) => {
-                let applied = vm_in_step().await;
+                let applied = all_in_step().await;
                 let mut out = answer_state().await;
                 match applied {
                     Ok(true) => {}

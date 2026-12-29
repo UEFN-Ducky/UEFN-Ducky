@@ -64,7 +64,8 @@ pub fn operations() -> &'static Operations {
         let row = CONTAINERS.get().copied().unwrap_or(Row { memory_gb: 0.0, cores: 0 });
         // The VM, never the bare engine: only the VM runs jobs (`podman`, `service …`,
         // `cluster-start`); the engine's own `run` answers "VM operation not available: run".
-        let engine: Arc<dyn Engine> = super::vm::vm().clone();
+        // Each job goes to the machine of its owner's chat.
+        let engine: Arc<dyn Engine> = Arc::new(super::vm::ByOwner);
         let journal: Arc<dyn Journal> = match FileJournal::new(journal_path()) {
             Ok(journal) => Arc::new(journal),
             Err(e) => {
@@ -282,10 +283,11 @@ fn compose_payload(model: &Value, root: &Path, joined: &[String], owner: &OwnerK
     payload_with(model, root, joined, owner, |given, checked| {
         use super::vm::Commands as _;
         // While the machine sleeps no caps level is decided: the services would come up without caps.
-        super::vm::vm().wake().map_err(|error| error.to_string())?;
+        let machine = super::vm::machine_of(&owner.chat);
+        super::vm::vm_of(&machine).wake().map_err(|error| error.to_string())?;
         let cap_mb = super::resource_control::budgets().containers.memory_mb;
         let file = root.join(if file.is_empty() { "compose.yaml" } else { file });
-        super::vm::stacks::ready_model(&owner.chat, &owner.sandbox, &file, &with_model_links(given, source), checked, super::vm::caps_level(), cap_mb).map(|(ready, _)| ready)
+        super::vm::stacks::ready_model(&owner.chat, &owner.sandbox, &file, &with_model_links(given, source), checked, super::vm::caps_level(&machine), cap_mb).map(|(ready, _)| ready)
     })
 }
 
@@ -527,7 +529,7 @@ pub fn checks() -> &'static dyn Checks {
 /// never a Ready record.
 pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, String> {
     // A unit test never writes this install's index; `jobs_recorded` takes a test's own.
-    let recording = (!cfg!(test)).then(Recording::this_ducky);
+    let recording = (!cfg!(test)).then(|| Recording::of(&super::vm::machine_of(&owner.chat)));
     let ledgered;
     let job = if cfg!(test) { job } else {
         ledgered = with_ledger_copy(job, owner);
@@ -588,7 +590,8 @@ fn same_walls(owner: &OwnerKey, verb: &str, svc: &str, copy: Option<&String>) ->
 /// (`containers::start_live`), or refused with the reason. None: it is on no open network, and
 /// the usual step starts it. Else the one step left, which finds it running.
 fn off_the_open_network(job: &JobSpec, owner: &OwnerKey, verb: &str, svc: &str) -> Result<Option<Vec<JobSpec>>, String> {
-    let engine: &dyn Engine = &**super::vm::vm();
+    let vm = super::vm::vm_of(&super::vm::machine_of(&owner.chat));
+    let engine: &dyn Engine = &*vm;
     engine.wake().map_err(|error| error.to_string())?;
     let container = own_container(owner, svc);
     if !super::containers::on_open_network(engine, &owner.chat, &container)? {
@@ -615,7 +618,7 @@ fn behind_gate(copy: &str, flags: &[String]) -> bool {
 pub(crate) fn pull_images(owner: &OwnerKey, images: &[String]) -> Result<(), String> {
     use super::vm::run_image::{image_ok, ready_image, RULES};
     use super::vm::Commands as _;
-    super::vm::vm().wake().map_err(|error| error.to_string())?;
+    super::vm::vm_of(&super::vm::machine_of(&owner.chat)).wake().map_err(|error| error.to_string())?;
     let built = super::builds::history(&owner.chat);
     for image in images {
         image_ok(image)?;
@@ -793,7 +796,8 @@ fn one_platform(platforms: &[String], host: &str) -> Vec<String> {
 /// from its keys and from the project's network rule.
 fn ready_build(build: &ServiceBuild, owner: &OwnerKey, built: &dyn Fn(&str) -> Option<String>) -> Result<Held, String> {
     use super::vm::build::{bases_of, builder, option_args, seen_by_build, ssh, stage_for, staged_args, Call};
-    let engine: &dyn Engine = &**super::vm::vm();
+    let vm = super::vm::vm_of(&super::vm::machine_of(&owner.chat));
+    let engine: &dyn Engine = &*vm;
     let sandbox = super::paths::sandbox_dir(&owner.chat, false)?;
     super::builds::links_stay_inside(&build.context, &owner.chat)?;
     let text = match &build.inline {
@@ -815,7 +819,7 @@ fn ready_build(build: &ServiceBuild, owner: &OwnerKey, built: &dyn Fn(&str) -> O
         let (_, host) = builder(engine, owner);
         options.platforms = one_platform(&options.platforms, &host);
         if !options.platforms.is_empty() {
-            super::emulation::ensure(&options.platforms, &host)?;
+            super::emulation::ensure(&engine.which(), &options.platforms, &host)?;
         }
         let lists = super::builds::fetch_more(registry::shared(), owner, &bases, &hist, &options, &host)?;
         options.contexts.extend(lists);
@@ -1012,13 +1016,14 @@ fn jobs_held(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, reco
         Some(marker) => marked_args(args, marker),
         None => args,
     };
-    // Every build ends in `start`: inside the VM, on the bridge its rules hold.
+    // Every build ends in `start`: inside the chat's machine, on the bridge its rules hold.
+    let which = super::vm::machine_of(&owner.chat);
     let build = || -> Result<JobSpec, String> {
         let Some(folder) = job.cwd.as_deref() else {
             return Err(format!("{verb} {svc}: a build needs the project folder as the job's cwd"));
         };
         let args = build_args(&image_name(owner, svc), held.dockerfile.as_deref(), &in_vm(Path::new(folder))?, no_cache);
-        Ok(podman(start(marked(recorded(before_folder(args, held.network.clone())), held))))
+        Ok(podman(start(&which, marked(recorded(before_folder(args, held.network.clone())), held))))
     };
     // A `build:` service of the checked copy: built into its image, with its other tags.
     let one = |name: &str, held: &Held| -> Result<Vec<JobSpec>, String> {
@@ -1030,7 +1035,7 @@ fn jobs_held(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, reco
         let args = build_args(&b.image, dockerfile.as_deref(), &in_vm(&b.context)?, b.no_cache || (no_cache && name == svc));
         let args = before_folder(args, b.flags.into_iter().chain(held.network.iter().cloned()).collect());
         let tags = b.options.tags.iter().map(|tag| podman(vec!["tag".into(), b.image.clone(), image_name(owner, tag)]));
-        Ok(std::iter::once(podman(start(marked(recorded(args), held)))).chain(tags).collect())
+        Ok(std::iter::once(podman(start(&which, marked(recorded(args), held)))).chain(tags).collect())
     };
     // Before `up` reads it, and after the ones it builds on.
     let built = || -> Result<Vec<JobSpec>, String> {
@@ -1385,13 +1390,14 @@ impl inspect::Engine for PodmanInspect {
     }
 }
 
-/// The Inspect pane's engine: the VM's own Podman client and profile (`engine::podman`), its
-/// machine as the engine id, and its health read (never wakes it). Building this runs nothing.
-pub fn inspect_engine() -> PodmanInspect {
-    let vm = engine::global();
+/// The Inspect pane's engine for `which` machine: its own Podman client and profile
+/// (`engine::podman`), its name as the engine id, and its health read (never wakes it). Building
+/// this runs nothing.
+pub fn inspect_engine(which: &super::vm::Machine) -> PodmanInspect {
+    let vm = engine::engine_of(which);
     let (os, machine) = (vm.os(), vm.machine().to_string());
-    let cmd = engine::podman(os, &engine::Paths::this_ducky(), &machine);
-    let health = Arc::clone(vm);
+    let cmd = engine::podman(os, &engine::Paths::of(which), &machine);
+    let health = Arc::clone(&vm);
     PodmanInspect {
         podman: Box::new(CommandPodman(Box::new(move |args: &[&str]| cmd.command(&route(os, &machine, args))))),
         engine_id: vm.machine().to_string(),
@@ -1521,7 +1527,7 @@ mod tests {
         assert_eq!(said.to_string(), "VM operation not available: run");
         let source = include_str!("project_services.rs");
         let body = &source[source.find("pub fn operations()").unwrap()..source.find("fn install(make").unwrap()];
-        assert!(body.contains("= super::vm::vm().clone();"), "the VM runs jobs (vm.rs `impl Commands for Vm`)");
+        assert!(body.contains("= Arc::new(super::vm::ByOwner);"), "the VM of the job's chat runs it (vm.rs `impl Commands for ByOwner`)");
         assert!(!body.contains("= engine::global()"), "the bare engine's `run` is the Unavailable default");
     }
 
@@ -2424,9 +2430,9 @@ mod tests {
         let held = Held { marker: Some(next_marker(&shop())), ..Held::default() };
         let payload = keyed_payload(json!({}));
         let jobs = jobs_held(&svc_job(&["up", "api", &payload], None, &[]), &shop(), &no_image_steps, None, &held).unwrap();
-        let stop = crate::sandbox::vm::build::stop_job(&jobs[0]).expect("the build has its stop");
+        let stop = crate::sandbox::vm::build::stop_job(&crate::sandbox::vm::Machine::Shared, &jobs[0]).expect("the build has its stop");
         assert!(stop.args.last().unwrap().contains(held.marker.as_deref().unwrap()));
-        assert!(crate::sandbox::vm::build::stop_job(&jobs[1]).is_none(), "compose is no build");
+        assert!(crate::sandbox::vm::build::stop_job(&crate::sandbox::vm::Machine::Shared, &jobs[1]).is_none(), "compose is no build");
         assert_ne!(next_marker(&shop()), next_marker(&shop()));
     }
 

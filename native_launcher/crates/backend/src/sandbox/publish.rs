@@ -333,17 +333,18 @@ fn listening(text: &str) -> BTreeSet<u16> {
         .collect()
 }
 
-fn podman(args: &[&str]) -> Result<String, String> {
+/// `podman <args>` in the machine that has the container `id`.
+fn podman(id: &str, args: &[&str]) -> Result<String, String> {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    vm::podman_quiet_output(&args).map(|out| String::from_utf8_lossy(&out).into_owned())
+    vm::podman_quiet_output(&vm::machine_with(id), &args).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Ask the container (blocking). A sleeping machine stays asleep.
 fn look_at(id: &str) -> Result<Look, String> {
-    let mut look = inspected(&podman(&["inspect", "--type", "container", id])?).ok_or("Podman's answer about this container was unreadable.")?;
+    let mut look = inspected(&podman(id, &["inspect", "--type", "container", id])?).ok_or("Podman's answer about this container was unreadable.")?;
     if look.running {
         // An image without `cat` can't answer: its named ports still show.
-        look.listens = podman(&["exec", id, "cat", "/proc/net/tcp", "/proc/net/tcp6"]).ok().map(|text| listening(&text));
+        look.listens = podman(id, &["exec", id, "cat", "/proc/net/tcp", "/proc/net/tcp6"]).ok().map(|text| listening(&text));
     }
     Ok(look)
 }
@@ -386,6 +387,7 @@ fn ensure_helper(id: &str, podman: &dyn Fn(&[&str]) -> Result<String, String>) -
 
 /// One connection to a port inside the helper's network.
 struct Exec {
+    machine: vm::Machine,
     helper: String,
 }
 
@@ -397,8 +399,8 @@ impl Exec {
 
 impl Spawner for Exec {
     fn open(&self, port: u16) -> Opening {
-        let args = self.args(port);
-        Box::pin(async move { relay::podman_pipe(&args) })
+        let (machine, args) = (self.machine.clone(), self.args(port));
+        Box::pin(async move { relay::podman_pipe(&machine, &args) })
     }
 }
 
@@ -406,7 +408,7 @@ impl Spawner for Exec {
 type WayIn = Arc<dyn Fn(&str) -> Result<Arc<dyn Spawner>, String> + Send + Sync>;
 
 fn helper_way() -> WayIn {
-    Arc::new(|id: &str| -> Result<Arc<dyn Spawner>, String> { Ok(Arc::new(Exec { helper: ensure_helper(id, &podman)? })) })
+    Arc::new(|id: &str| -> Result<Arc<dyn Spawner>, String> { Ok(Arc::new(Exec { machine: vm::machine_with(id), helper: ensure_helper(id, &|args| podman(id, args))? })) })
 }
 
 /// A port opened after its container was made.
@@ -714,9 +716,9 @@ async fn close_here(row: &Row, port: u16) -> Result<(), Value> {
     };
     DOORS.close(&(row.id.clone(), port));
     if last {
-        let helper = helper_name(&row.id);
+        let (id, helper) = (row.id.clone(), helper_name(&row.id));
         // Best effort: a helper left behind ends with its container.
-        let _ = blocking(move || podman(&["rm", "--force", "--time", "0", &helper?])).await;
+        let _ = blocking(move || podman(&id, &["rm", "--force", "--time", "0", &helper?])).await;
     }
     Ok(())
 }
@@ -726,7 +728,7 @@ fn while_running_on(id: String, net: Net) -> Still {
     Arc::new(move |looks| {
         local_ip() == Some(net.ip)
             && listed().iter().any(|row| row.id == id && row.state == "running")
-            && (looks % ASK_PODMAN != 0 || podman(&["inspect", "--type", "container", &id]).ok().and_then(|text| inspected(&text)).is_some_and(|look| look.running))
+            && (looks % ASK_PODMAN != 0 || podman(&id, &["inspect", "--type", "container", &id]).ok().and_then(|text| inspected(&text)).is_some_and(|look| look.running))
             && (looks % ASK_NETWORK != 0 || home_network().is_ok_and(|now| now == net && usable(&now).is_ok()))
     })
 }
@@ -1024,7 +1026,7 @@ mod tests {
             assert_eq!(args[at[0] + 1], "container:4f1c");
         }
         assert!(!args.iter().any(|arg| arg.contains("host")), "{args:?}");
-        assert_eq!(Exec { helper: "h".into() }.args(8080), relay::connect_args("h", 8080));
+        assert_eq!(Exec { machine: vm::Machine::Shared, helper: "h".into() }.args(8080), relay::connect_args("h", 8080));
         for bad in ["", "-v", "a b", "../x"] {
             assert!(helper_name(bad).is_err(), "{bad:?}");
         }

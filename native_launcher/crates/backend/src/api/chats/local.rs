@@ -84,12 +84,14 @@ pub async fn delete_local_chats(api: Arc<Api>, args: Fields) -> Result<Value, St
     // need not be on this PC.
     let account = account::current(api.repos.store().await.map_err(failed)?).await.map_err(failed)?.id;
     let chats = api.repos.chats().await.map_err(failed)?;
-    let rows = match chats.remove(account, named(&args).unwrap_or_default()).await {
+    let asked = named(&args).unwrap_or_default();
+    let machines = super::stop::machine_titles(&api, &asked).await;
+    let rows = match chats.remove(account, asked).await {
         Ok(rows) => rows,
         Err(error) => return Ok(json!({"ok": false, "error": or(error.0, "Couldn't delete them."), "deleted": []})),
     };
     let ids: Vec<String> = rows.iter().map(|(conv_id, _)| conv_id.clone()).collect();
-    super::stop::forget_deleted(&api, &ids).await;
+    super::stop::forget_deleted(&api, &ids, machines).await;
     let gone: Vec<PathBuf> = rows.iter().flat_map(|(conv_id, project)| folders(&api, conv_id, project)).collect();
     let cleared = tokio::task::spawn_blocking(move || gone.into_iter().filter_map(|folder| remove_chat_files(vec![folder]).err()).collect::<Vec<_>>());
     for left in cleared.await.unwrap_or_default() {

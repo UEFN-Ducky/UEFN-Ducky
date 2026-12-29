@@ -114,7 +114,7 @@ fn live(args: &Fields) -> Result<(PodmanFiles, Place, String), Value> {
         return Err(refusal("not_found", format!("No container row '{row}'."), None));
     }
     let project = Some(text(args, "project")).filter(|p| !p.is_empty()).unwrap_or_else(|| chat.clone());
-    let files = PodmanFiles::live();
+    let files = PodmanFiles::live(&super::vm::machine_of(&chat));
     let index = Index::load(&resources::index_path()).map_err(|e| refusal("unknown", e, None))?;
     let caller = index.owner(&files.engine_id(), &chat, &project, 0).map_err(|e| refusal("forbidden", e, None))?;
     let work = paths::sandbox_dir(&chat, false).map_err(|e| refusal("invalid", e, None))?.join("work");
@@ -168,11 +168,10 @@ fn push_args(os: Os, machine: &str, id: &str, dir: &str) -> Vec<String> {
 }
 
 impl PodmanFiles {
-    fn live() -> Self {
-        let vm = engine::global();
-        let (os, machine) = (vm.os(), vm.machine().to_string());
-        let cmd = engine::podman(os, &engine::Paths::this_ducky(), &machine);
-        PodmanFiles { inspect: project_services::inspect_engine(), os, machine, cmd }
+    fn live(which: &super::vm::Machine) -> Self {
+        let vm = super::vm::vm_of(which);
+        let (os, machine) = (vm.engine().os(), vm.engine().machine().to_string());
+        PodmanFiles { inspect: project_services::inspect_engine(which), os, machine, cmd: vm.podman() }
     }
 
     fn ready(&self) -> Result<(), String> {

@@ -121,6 +121,7 @@ async fn answer(args: Value, most: usize) -> Value {
         return later;
     }
     let query = args["query"].as_str().unwrap_or_default().to_string();
+    // The shared machine's: a search is about no chat's containers.
     tokio::task::spawn_blocking(move || search(vm::production().as_deref(), &query, most)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
 

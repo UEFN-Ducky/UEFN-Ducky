@@ -131,9 +131,9 @@ struct Podman {
 }
 
 impl Podman {
-    /// Only an engine that already runs: a look at a volume never wakes the VM.
-    fn started() -> Option<Podman> {
-        super::panel::podman_io().map(|io| Podman { io })
+    /// `chat`'s machine, only while its engine already runs: a look at a volume never wakes the VM.
+    fn started(chat: &str) -> Option<Podman> {
+        super::panel::podman_io(&super::vm::machine_of(chat)).map(|io| Podman { io })
     }
 
     fn text(&self, args: &[&str], seconds: u64) -> Result<String, String> {
@@ -1015,10 +1015,10 @@ fn work(name: &str, args: &Fields, chat: &str, rt: &tokio::runtime::Handle, job:
         _ => Some(PathBuf::new()),
     };
     let Some(file) = file else { return Ok(nothing()) };
-    let engine = Podman::started().ok_or_else(off)?;
+    let engine = Podman::started(chat).ok_or_else(off)?;
     // Before anyone is stopped: the first helper on this PC makes Ducky's image, minutes.
     if name != "sandbox_volume_export" && !engine.image_ready() {
-        make_image()?;
+        make_image(chat)?;
     }
     if v.size.is_none() && name != "sandbox_volume_files" {
         super::storage::measure_sizes_into(store);
@@ -1040,9 +1040,9 @@ fn off() -> Value {
     refusal("disconnected", "Ducky's Linux VM isn't running; nothing ran.".into(), Some("Start the VM in the Sandbox tab, then try again."))
 }
 
-fn make_image() -> Result<(), Value> {
+fn make_image(chat: &str) -> Result<(), Value> {
     use super::vm::image::{ensure_box_image, BoxImage};
-    let engine = super::vm::production().ok_or_else(off)?;
+    let engine = super::vm::production_for(chat).ok_or_else(off)?;
     match ensure_box_image(engine.as_ref()) {
         Ok(BoxImage::Ready(_)) => Ok(()),
         Ok(BoxImage::SettingUp) => Err(refusal("setting_up", "Ducky's helper image is still being made; nothing ran.".into(), Some("Try again in a few minutes."))),
@@ -1056,11 +1056,11 @@ fn answer(name: &'static str, args: Fields, rt: tokio::runtime::Handle) -> Value
     let Some(chat) = super::containers::volume_owner(&id) else {
         return refusal("not_found", "That volume isn't in the Sandbox tab any more; nothing ran.".into(), Some("Look at the Volumes page again."));
     };
-    let Some(engine) = Podman::started() else { return off() };
+    let Some(engine) = Podman::started(&chat) else { return off() };
     if name == "sandbox_volume_files" && text("action") != "copy_out" {
         // The first look on this PC makes the helper's image, longer than a page call lives.
         if !text("path").is_empty() && !engine.image_ready() {
-            let _ = super::tab_job("tab-volume-helper".into(), Box::new(|| make_image().map_or_else(|no| no, |()| json!({"ok": true}))));
+            let _ = super::tab_job("tab-volume-helper".into(), Box::new(move || make_image(&chat).map_or_else(|no| no, |()| json!({"ok": true}))));
             return refusal("setting_up", "Ducky is making the small helper it looks into volumes with (a few minutes, only the first time).".into(), Some("Open Files again when it is done."));
         }
         let store = match super::containers::live_volumes() {

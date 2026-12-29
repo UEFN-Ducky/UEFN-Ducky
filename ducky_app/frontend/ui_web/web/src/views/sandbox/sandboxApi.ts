@@ -35,7 +35,7 @@ import type { SetBudget, SetLimits } from "./LimitsPopover";
 import type { LocationDialogApi } from "./LocationDialog";
 import type { LogSaveReply, LogSaveRequest, LogsReply, LogsRequest } from "./LogsPane";
 import type { MoveDialogApi } from "./MoveDialog";
-import type { OsPickerApi } from "./OsPicker";
+import type { OsPickerApi, OwnMachineApi } from "./OsPicker";
 import { logRow, plainCluster, plainImage, plainName } from "./plainName";
 import type { PortsCardApi } from "./PortsCard";
 import type { ProxyCardApi } from "./ProxyCard";
@@ -613,6 +613,13 @@ export function makeRunImageApi(env: RunImageEnv): RunImageApi {
 export const makeOsPickerApi = (chatId: string): OsPickerApi => ({
   get: () => panelCall("sandbox_os_get", chatId),
   set: (os) => panelCall("sandbox_os_set", os, chatId),
+});
+
+/** The Own machine switch's calls for one chat; `remove` names the deleted chat whose machine is left. */
+export const makeOwnMachineApi = (chatId: string): OwnMachineApi => ({
+  get: () => panelCall("sandbox_own_machine", "get", chatId),
+  set: (own) => panelCall("sandbox_own_machine", "set", chatId, own),
+  remove: (left) => panelCall("sandbox_own_machine", "remove", left),
 });
 
 export const checkApi: CheckApi = {

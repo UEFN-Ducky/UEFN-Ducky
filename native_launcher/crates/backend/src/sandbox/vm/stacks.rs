@@ -304,6 +304,8 @@ pub trait Runner {
 
 /// The real runner for one sandbox: S7.5's route and Ducky's environment.
 pub struct Live {
+    /// The machine the chat's stacks run in.
+    pub machine: super::Machine,
     pub route: Route,
     pub base_env: Vec<(String, String)>,
     pub isolation: Isolation,
@@ -343,13 +345,13 @@ impl Runner for Live {
     }
     fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String> {
         // Every start of a stack comes through here, whoever asks: its secrets' files with it.
-        with_files(&InVm, production().ok(), args, stdin, || {
+        with_files(&InVm(self.machine.clone()), production().ok(), args, stdin, || {
             let invocation = compose::compose(&self.route, &self.base_env, "", args);
             run_blocking(&mut std_command(&invocation), stdin.map_or(Input::Nothing, |bytes| Input::Bytes(bytes.to_vec())), seconds)
         })
     }
     fn volume_create(&self, name: &str, chat: &str, stack: &str) -> Result<(), String> {
-        super::podman_quiet(&volume_create_args(name, chat, stack))
+        super::podman_quiet(&self.machine, &volume_create_args(name, chat, stack))
     }
 }
 
@@ -403,8 +405,8 @@ trait StackFiles {
     fn remove(&self, folder: &str) -> Result<(), String>;
 }
 
-/// Ducky's VM and this PC's credential store.
-struct InVm;
+/// The stack's machine and this PC's credential store.
+struct InVm(super::Machine);
 
 /// `$1` folder, `$2` file, `$3` bytes; the value on stdin. The folder is the VM user's alone, so
 /// nobody else in the VM gets to a file; in a container that mounts one its service can read it,
@@ -422,11 +424,11 @@ chmod 444 "$t" && mv -f "$t" "$d/$2""#;
 /// `$1` folder.
 const REMOVE_FILES: &str = r#"rm -rf "/dev/shm/$1""#;
 
-/// Runs `script` in the VM. ssh joins its arguments for the remote shell, so Windows sends one
-/// quoted command; `limactl shell` quotes them itself.
+/// Runs `script` in `which` machine. ssh joins its arguments for the remote shell, so Windows
+/// sends one quoted command; `limactl shell` quotes them itself.
 #[allow(clippy::disallowed_methods)] // blocking by design: callers use spawn_blocking
-fn in_vm(script: &str, args: &[&str], stdin: &[u8]) -> Result<(), String> {
-    let (os, paths) = (EngineOs::current(), super::engine::Paths::this_ducky());
+fn in_vm(which: &super::Machine, script: &str, args: &[&str], stdin: &[u8]) -> Result<(), String> {
+    let (os, paths) = (EngineOs::current(), super::engine::Paths::of(which));
     let machine = super::engine::machine_for(os, &paths);
     let mut podman = super::engine::podman(os, &paths, &machine);
     let argv: Vec<String> = ["sh", "-c", script, "ducky"].iter().chain(args).map(|arg| arg.to_string()).collect();
@@ -468,15 +470,20 @@ fn in_vm(script: &str, args: &[&str], stdin: &[u8]) -> Result<(), String> {
 
 impl StackFiles for InVm {
     fn secret(&self, reference: &str) -> Result<Secret, String> {
-        super::build::secrets::Saved::this_ducky().get(reference)
+        saved_secret(reference)
     }
     fn put(&self, folder: &str, file: &str, value: &Secret) -> Result<(), String> {
         let bytes = value.expose().as_bytes();
-        in_vm(PUT_FILE, &[folder, file, &bytes.len().to_string()], bytes)
+        in_vm(&self.0, PUT_FILE, &[folder, file, &bytes.len().to_string()], bytes)
     }
     fn remove(&self, folder: &str) -> Result<(), String> {
-        in_vm(REMOVE_FILES, &[folder], &[])
+        in_vm(&self.0, REMOVE_FILES, &[folder], &[])
     }
+}
+
+/// The secrets are this PC's, whichever machine a stack is in.
+fn saved_secret(reference: &str) -> Result<Secret, String> {
+    super::build::secrets::Saved::this_ducky().get(reference)
 }
 
 /// The store's own words list every project's secrets, so they stay out of this sentence.
@@ -593,7 +600,8 @@ fn with_files(files: &dyn StackFiles, stacks: Option<&Stacks>, args: &[String], 
 /// active): mounts its secrets and configs and writes them, as a start of `project` does.
 pub fn stage_files(project: &str, model: &mut Value) -> Result<(), String> {
     name_files(model, project);
-    write_files(&InVm, project, model)
+    // The project's name says whose it is.
+    write_files(&InVm(super::machine_with(project)), project, model)
 }
 
 // ---------------------------------------------------------------- private state
@@ -959,15 +967,17 @@ trait Allows {
     }
     /// Is a secret saved under `reference`? Its value stays in the store.
     fn secret(&self, reference: &str) -> Result<(), String> {
-        InVm.secret(reference).map(drop)
+        saved_secret(reference).map(drop)
     }
-    /// Addresses for the stack's own networks `names`, when the person chose a range.
+    /// Addresses for the stack's own networks `names`, when the person chose a range. The names
+    /// start with the stack's project, which says whose it is.
     fn subnets(&self, names: &[String]) -> Result<BTreeMap<String, String>, String> {
         if cfg!(test) {
             return Ok(BTreeMap::new());
         }
         let book = networks::Ledger::new(super::super::paths::root().join("networks.json")).book()?;
-        let engine = super::production().ok_or_else(|| super::NO_ENGINE.to_string())?;
+        let machine = super::machine_with(names.first().map_or("", String::as_str));
+        let engine = super::production_of(&machine).ok_or_else(|| super::NO_ENGINE.to_string())?;
         networks::stack_subnets(engine.as_ref(), &book, names)
     }
 }
@@ -1812,14 +1822,14 @@ fn runner_after_download<T>(runner: impl Fn() -> Result<T, String>, download: im
 /// The Compose preview's answer while docker-compose is on its way (the page asks again).
 pub const FETCHING_COMPOSE: &str = "Ducky is getting docker-compose for its VM (the first time only, about a minute). Preview again shortly.";
 
-/// The preview's first-time set-up: running, done once (this process), and the reason the
-/// last one failed (said once).
+/// The preview's first-time set-up: running, the machine it was done for last (each has its own
+/// copy of the binary), and the reason the last one failed (said once).
 struct Fetch {
     running: bool,
-    ready: bool,
+    ready: Option<super::Machine>,
     failed: Option<String>,
 }
-static FETCH: std::sync::Mutex<Fetch> = std::sync::Mutex::new(Fetch { running: false, ready: false, failed: None });
+static FETCH: std::sync::Mutex<Fetch> = std::sync::Mutex::new(Fetch { running: false, ready: None, failed: None });
 
 /// [`live_runner`] for the Sandbox tab's Compose preview: never wakes the VM and never waits
 /// on a first set-up (a panel call ends at 30 s). The first time, docker-compose is downloaded
@@ -1829,18 +1839,19 @@ static FETCH: std::sync::Mutex<Fetch> = std::sync::Mutex::new(Fetch { running: f
 /// failed set-up is the next answer, with its own reason. A VM that isn't up answers at once.
 /// Blocking.
 pub fn live_runner_fetching(chat: &str) -> Result<Live, String> {
-    if super::engine::started().is_none() {
+    let machine = super::machine_of(chat);
+    if super::engine::started_of(&machine).is_none() {
         return Err(NO_VM.to_string());
     }
     let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
-    if fetch.ready {
+    if fetch.ready.as_ref() == Some(&machine) {
         drop(fetch);
         let found = live_runner(chat);
         if !matches!(&found, Err(why) if why == NO_COMPOSE) {
             return found;
         }
         fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
-        fetch.ready = false;
+        fetch.ready = None;
     }
     if let Some(failed) = fetch.failed.take() {
         return Err(failed);
@@ -1849,10 +1860,10 @@ pub fn live_runner_fetching(chat: &str) -> Result<Live, String> {
         fetch.running = true;
         let chat = chat.to_string();
         std::thread::spawn(move || {
-            let _held = held_up();
+            let _held = held_up(&machine);
             let got = runner_after_download(|| fresh_runner(&chat).map(|_| ()), |linux| block_on(compose::ensure_pinned(linux))?);
             let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
-            *fetch = Fetch { running: false, ready: got.is_ok(), failed: got.err() };
+            *fetch = Fetch { running: false, ready: got.is_ok().then_some(machine), failed: got.err() };
         });
     }
     Err(FETCHING_COMPOSE.to_string())
@@ -1870,19 +1881,20 @@ pub fn vm_away(error: &str) -> bool {
 /// call that starts a stack to "start a container or stack" first, and its pick refused a PC
 /// without the binary before the download could run. Blocking.
 pub fn live_runner_downloading(chat: &str) -> Result<Live, String> {
+    let machine = super::machine_of(chat);
     let on_vm = walls::level::level_for(chat) == walls::level::Level::Vm;
     let ready = || box_ready(on_vm, || start_chat_box(chat), Instant::now() + BOX_WAIT, BOX_LOOK);
     let woken = || {
-        wake_vm()?;
-        let held = held_up();
+        wake_vm(&machine)?;
+        let held = held_up(&machine);
         ready().map(|()| held)
     };
     starting_runner(woken, || fresh_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
 }
 
-/// Keeps this run's VM up while it lives, and starts none.
-fn held_up() -> Option<super::idle::Hold> {
-    super::engine::started().map(|engine| engine.hold())
+/// Keeps `machine` up while it lives, and starts none.
+fn held_up(machine: &super::Machine) -> Option<super::idle::Hold> {
+    super::engine::started_of(machine).map(|engine| engine.hold())
 }
 
 /// How long `sandbox_stack_up` waits for its sandbox's box: its own `up` bound.
@@ -1922,14 +1934,14 @@ fn starting_runner<T, H>(wake: impl FnOnce() -> Result<H, String>, runner: impl 
     runner_after_download(runner, download)
 }
 
-/// Wake Ducky's VM for a stack, the way a job is woken (`Vm::wake`: a start or a stop in
+/// Wake `machine` for a stack, the way a job is woken (`Vm::wake`: a start or a stop in
 /// flight is waited for, the PC's addresses are blocked before anything runs). A PC whose VM
 /// was never set up is not set up by a stack: that stays the Sandbox tab's.
-fn wake_vm() -> Result<(), String> {
-    if super::production().is_none() {
+fn wake_vm(machine: &super::Machine) -> Result<(), String> {
+    if super::production_of(machine).is_none() {
         return Err(VM_NOT_SET_UP.into());
     }
-    super::vm().wake().map_err(|refused| match refused {
+    super::vm_of(machine).wake().map_err(|refused| match refused {
         super::VmError::Refused { reason, fix } => format!("{reason} {fix}"),
         other => other.to_string(),
     })
@@ -1980,10 +1992,11 @@ fn fresh_runner(chat: &str) -> Result<Live, String> {
 
 fn runner_for(chat: &str, fresh: bool) -> Result<Live, String> {
     let sandbox = super::super::paths::sandbox_dir_in_place(chat)?;
-    let engine = super::engine::started().ok_or(NO_VM)?;
+    let which = super::machine_of(chat);
+    let engine = super::engine::started_of(&which).ok_or(NO_VM)?;
     // Before the first look: the looks and compose's way into the VM can take minutes.
     let held = engine.hold();
-    let (os, machine, paths) = (engine.os(), engine.machine().to_string(), super::engine::Paths::this_ducky());
+    let (os, machine, paths) = (engine.os(), engine.machine().to_string(), super::engine::Paths::of(&which));
     // The sandbox's own choice (a Linux box runs in the VM); the PC's level when it has none.
     let level = walls::level::level_for(chat);
     // macOS and Linux resolve in the Lima machine itself, never in a box.
@@ -2013,7 +2026,7 @@ fn runner_for(chat: &str, fresh: bool) -> Result<Live, String> {
             block_on(async move { compose::route_lima(&lima, &home, &machine, fresh).await })?
         }
     }?;
-    Ok(Live { route, base_env: std::env::vars().collect(), isolation: picked.isolation, sandbox, pc_binary: picked.pc_binary, linux_binary: picked.linux_binary, _held: held })
+    Ok(Live { machine: which, route, base_env: std::env::vars().collect(), isolation: picked.isolation, sandbox, pc_binary: picked.pc_binary, linux_binary: picked.linux_binary, _held: held })
 }
 
 /// `sandbox_clear`'s stacks: [`clear`] with the app's store and `chat`'s live runner. `volumes`
@@ -2126,7 +2139,7 @@ mod production_tests {
         // live_runner reads the started engine only: no engine in this run is the plain answer.
         let source = include_str!("stacks.rs");
         let body = &source[source.find("pub fn live_runner(").unwrap()..source.find("pub fn clear_live(").unwrap()];
-        assert!(body.contains("engine::started()") && !body.contains("engine::global()") && !body.contains("ensure_ready") && !body.contains("ensure_compose"));
+        assert!(body.contains("engine::started_of(&which)") && !body.contains("engine::global()") && !body.contains("ensure_ready") && !body.contains("ensure_compose"));
     }
 
     /// Right after an update of Ducky: a stack still goes down with the compose that is there,
@@ -2206,6 +2219,7 @@ mod production_tests {
         // Only stack up wakes: the looking runner (status, logs, down, clear, the preview) never does.
         let source = include_str!("stacks.rs");
         let code = &source[..source.find("\nmod production_tests {").unwrap()];
+        assert!(code.contains("wake_vm(&machine)?"), "the chat's own machine");
         assert_eq!(code.matches("wake_vm").count() - code.matches("[`wake_vm`]").count(), 2, "its definition and stack up's one call");
         let looking = &code[code.find("pub fn live_runner(").unwrap()..code.find("pub fn clear_live(").unwrap()];
         assert!(!looking.contains("wake") && !looking.contains("vm()"), "a read never wakes the VM");
@@ -2245,9 +2259,9 @@ mod production_tests {
         let look = part("pub fn live_runner(", "pub fn clear_live(");
         assert!(look.find("let held = engine.hold();").unwrap() < look.find("look_for_box(").unwrap() && look.contains("_held: held"), "{look}");
         let up = part("pub fn live_runner_downloading(", "const BOX_WAIT");
-        assert!(up.find("wake_vm()?").unwrap() < up.find("= held_up()").unwrap() && up.find("= held_up()").unwrap() < up.find("ready().map").unwrap(), "{up}");
+        assert!(up.find("wake_vm(&machine)?").unwrap() < up.find("= held_up(").unwrap() && up.find("= held_up(").unwrap() < up.find("ready().map").unwrap(), "{up}");
         let preview = part("pub fn live_runner_fetching(", "pub fn vm_away(");
-        assert!(preview.find("let _held = held_up();").unwrap() < preview.find("runner_after_download(").unwrap(), "{preview}");
+        assert!(preview.find("let _held = held_up(&machine);").unwrap() < preview.find("runner_after_download(").unwrap(), "{preview}");
     }
 
     #[test]
@@ -2274,7 +2288,7 @@ mod production_tests {
         // Stack up runs it after the wake, before the look.
         let source = include_str!("stacks.rs");
         let up = &source[source.find("pub fn live_runner_downloading(").unwrap()..source.find("const BOX_WAIT").unwrap()];
-        assert!(up.find("wake_vm()?").unwrap() < up.find("ready().map").unwrap() && up.contains("start_chat_box(chat)"), "{up}");
+        assert!(up.find("wake_vm(&machine)?").unwrap() < up.find("ready().map").unwrap() && up.contains("start_chat_box(chat)"), "{up}");
     }
 
     #[test]
@@ -2289,7 +2303,7 @@ mod production_tests {
         let on_call = &body[..body.find("std::thread::spawn(").unwrap()];
         assert_eq!(on_call.matches("live_runner(chat)").count(), 1, "{body}");
         assert!(on_call.find("if fetch.ready").unwrap() < on_call.find("live_runner(chat)").unwrap() && body.contains("ready: got.is_ok()"), "{body}");
-        assert!(body.contains("engine::started().is_none()"), "a VM that isn't up answers at once");
+        assert!(body.contains("engine::started_of(&machine).is_none()"), "a VM that isn't up answers at once");
         assert!(include_str!("../tab/compose.rs").contains("error == stacks::FETCHING_COMPOSE"));
         assert!(vm_away(NO_VM) && vm_away(VM_STOPPED) && !vm_away(NO_COMPOSE));
         assert!(include_str!("../tab/compose.rs").contains("stacks::live_runner_fetching(&chat)"));

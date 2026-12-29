@@ -145,7 +145,7 @@ fn run_live() {
         &projects,
         &|project| {
             let out = start_live(project);
-            holds.borrow_mut().extend(vm::engine::started().map(|engine| engine.hold()));
+            holds.borrow_mut().extend(vm::engine::started_of(&vm::machine_of(&project.chat)).map(|engine| engine.hold()));
             out
         },
         &report,

@@ -804,16 +804,16 @@ impl Watched {
 }
 
 impl DiskWatch {
-    fn begin(tag: &str) -> Result<DiskWatch, String> {
+    fn begin(machine: super::vm::Machine, tag: &str) -> Result<DiskWatch, String> {
         let mut watch = DiskWatch { held: None, build: Default::default() };
         if cfg!(test) {
             return Ok(watch);
         }
-        if let Some(Err(why)) = super::vm::on_own_thread(super::proxy::vm_in_step()) {
+        if let Some(Err(why)) = super::vm::on_own_thread(super::proxy::vm_in_step(machine.clone())) {
             tracing::warn!(target: "sandbox_vm", %why, "the VM's proxy is not this PC's of now");
         }
         let build = Arc::clone(&watch.build);
-        let stop = move |text: &str| build.stop(super::vm::production().as_deref(), text);
+        let stop = move |text: &str| build.stop(super::vm::production_of(&machine).as_deref(), text);
         // Nothing to tidy: a cancelled build takes its own staging tag away.
         let held = super::health_watch::big_job("build", tag, Box::new(stop), Box::new(|| {}));
         watch.held = Some(held.map_err(|no| format!("{} {}", no["error"].as_str().unwrap_or_default(), no["fix"].as_str().unwrap_or_default()))?);
@@ -1023,7 +1023,7 @@ pub fn image_build_by(
     bases_ok(&bases)?;
     let engine = engine.ok_or(NO_VM)?;
     // Refused before anything is recorded when a disk is nearly full.
-    let running = DiskWatch::begin(&req.tag)?;
+    let running = DiskWatch::begin(engine.which(), &req.tag)?;
     let in_vm = |path: &Path| vm_build::seen_by_build(path).ok_or_else(|| format!("Ducky's Linux VM can't see '{}'.", path.display()));
     let context = in_vm(&req.context)?;
     let checked = if net_rules::rules_for(&owner.chat)?.is_open() { None } else { Some(CheckedFile::write(&dockerfile_text)?) };

@@ -248,10 +248,9 @@ impl Vm {
         ready(&self.engine)?;
         if !was_ready {
             self.boots.fetch_add(1, Ordering::SeqCst);
-            // Only the real engine: a test's has nobody to ask. The proxy's settings know the
-            // shared machine alone.
-            if self.reblock.is_some() && self.which == Machine::Shared {
-                for why in on_own_thread(super::proxy::at_vm_start()).unwrap_or_default() {
+            // Only the real engine: a test's has nobody to ask.
+            if self.reblock.is_some() {
+                for why in on_own_thread(super::proxy::at_vm_start(self.which.clone())).unwrap_or_default() {
                     tracing::warn!(target: "sandbox_vm", %why, "the VM runs without one of its settings");
                 }
             }
@@ -1175,7 +1174,7 @@ impl Vm {
             if !matches!(&last, Ok(r) if r.exit_code == 0) {
                 // Only the client on this side is gone: the build itself goes on in the VM.
                 if matches!(last, Err(VmError::Cancelled(_) | VmError::TimedOut { .. })) {
-                    if let Some(stop) = build::stop_job(step) {
+                    if let Some(stop) = build::stop_job(&self.which, step) {
                         let _ = self.podman_job(&stop, &Cancel::default());
                     }
                 }
@@ -1225,6 +1224,10 @@ impl Commands for Vm {
         self.wake_for_job(&Cancel::default())
     }
 
+    fn which(&self) -> Machine {
+        self.which.clone()
+    }
+
     /// The idle stop's hold (`engine::VmEngine::hold`).
     fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
         Some(Box::new(self.engine.hold()))
@@ -1238,6 +1241,53 @@ impl Commands for Vm {
 impl Capacity for Vm {}
 impl Recovery for Vm {}
 impl Installer for Vm {}
+
+/// Every machine as one engine, for the job journal (`project_services::operations`): each job
+/// runs in the machine of its owner's chat.
+pub struct ByOwner;
+
+impl ByOwner {
+    fn of(owner: &OwnerKey, job: &JobSpec) -> Arc<Vm> {
+        // The cluster is one for all chats, whatever machine theirs is.
+        let cluster = job.program == "service" && job.args.first().is_some_and(|verb| verb == "cluster-start");
+        vm_of(&if cluster { Machine::Shared } else { machine_of(&owner.chat) })
+    }
+}
+
+impl Commands for ByOwner {
+    fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        Self::of(owner, job).run(op, owner, job)
+    }
+    fn run_awake(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        Self::of(owner, job).run_awake(op, owner, job)
+    }
+    /// The key names one job; the machine that has it ends it.
+    fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
+        let mut answers = every_vm().into_iter().map(|(_, vm)| vm.cancel(op, reason));
+        answers.find(|answer| !matches!(answer, Err(VmError::NotFound { .. }))).unwrap_or_else(|| Err(VmError::NotFound { name: format!("operation {}", op.0) }))
+    }
+}
+impl Health for ByOwner {
+    /// The shared machine's word: a job asks its own machine.
+    fn state(&self) -> EngineState {
+        vm().state()
+    }
+}
+impl Storage for ByOwner {
+    fn inventory(&self) -> VmResult<InventorySnapshot> {
+        let mut all = vm().inventory()?;
+        // What another machine can't tell is missing here, as it is from a listing of its own.
+        all.resources.extend(every_vm().into_iter().filter(|(machine, _)| *machine != Machine::Shared).filter_map(|(_, vm)| vm.inventory().ok()).flat_map(|own| own.resources));
+        Ok(all)
+    }
+    fn delete(&self, op: &OperationKey, owner: &OwnerKey, name: &str, expected: Generation) -> VmResult<()> {
+        vm_of(&machine_of(&owner.chat)).delete(op, owner, name, expected)
+    }
+}
+impl Capacity for ByOwner {}
+impl Services for ByOwner {}
+impl Recovery for ByOwner {}
+impl Installer for ByOwner {}
 
 /// How long a job waits for the machine to wake (a stop in flight, then the start) before it
 /// is told to try again. A wake took 52 to 75 s on a Windows PC and about 170 s on an Intel Mac
@@ -1313,6 +1363,34 @@ pub(crate) fn retire(machine: &Machine) -> VmResult<()> {
     Ok(())
 }
 
+/// The chats whose containers are in a machine of their own now. One folder list; none on most PCs.
+pub fn own_chats() -> Vec<String> {
+    engine::kept_machines().iter().filter_map(Machine::chat).filter(|chat| machine_of(chat) != Machine::Shared).map(String::from).collect()
+}
+
+/// The machine that holds `name`, a container, pod, network, volume or image of Ducky's, for a call
+/// that has no chat: every name says whose it is (`agent_feed::plain`), and the listing knows a
+/// container that was given a name or an id of its own. Runs no program.
+pub fn machine_with(name: &str) -> Machine {
+    let own = own_chats();
+    if own.is_empty() {
+        return Machine::Shared;
+    }
+    let owner = own.into_iter().find(|chat| says(name, chat)).or_else(|| super::inventory::owner_of(name));
+    owner.map_or(Machine::Shared, |chat| machine_of(&chat))
+}
+
+/// `name` itself says it is `chat`'s.
+fn says(name: &str, chat: &str) -> bool {
+    // `ducky-vol-<chat>..`: up to the first dot it is the chat's.
+    let volume = super::volumes::engine_name(&super::volumes::VolumeKey { chat: chat.into(), project: String::new(), name: String::new() });
+    let image = build::image_name(&OwnerKey::new(chat, ""), "");
+    name == guest::box_name(chat)
+        || super::agent_feed::plain(chat, name) != name
+        || name.starts_with(&volume[..volume.len() - 1])
+        || name.strip_prefix("localhost/").unwrap_or(name).starts_with(&image)
+}
+
 /// Every machine of this Ducky that was set up or is in use, the shared one first: for lists,
 /// clean-up and what stops at the close. Runs no program and wakes none.
 pub fn every_vm() -> Vec<(Machine, Arc<Vm>)> {
@@ -1324,6 +1402,18 @@ pub fn every_vm() -> Vec<(Machine, Arc<Vm>)> {
     engine::kept_machines().into_iter().filter(there).map(|machine| (machine.clone(), vm_of(&machine))).collect()
 }
 
+/// The person's stop button: the shared machine, and every own one this run has used. One that
+/// can't be stopped keeps none of the others running; the first reason is answered.
+pub fn stop_every_for_person() -> Result<(), String> {
+    let own = engine::every_started().into_iter().filter(|(machine, _)| *machine != Machine::Shared).map(|(_, engine)| engine);
+    let every: Vec<Arc<VmEngine>> = std::iter::once(Arc::clone(engine::global())).chain(own).collect();
+    let mut stopped = Ok(());
+    for engine in every {
+        stopped = stopped.and(engine.stop_for_person().map(drop).map_err(|error| error.to_string()));
+    }
+    stopped
+}
+
 /// The VM when this run made its engine or an earlier run set it up; None on a PC that
 /// never used the VM. On Linux the engine is the PC's own Podman, so it is there whenever
 /// `podman` is on PATH (None without it). Runs no program.
@@ -1331,7 +1421,8 @@ fn connected() -> Option<&'static Arc<Vm>> {
     VM.get().or_else(|| (engine::started().is_some() || engine::PodmanDriver::for_this_ducky().set_up_before()).then(vm))
 }
 
-/// The engine Ducky uses, for reads and leases. None until the VM is set up on this PC.
+/// The shared machine's engine, for reads and leases. None until the VM is set up on this PC. For
+/// what a chat runs ask [`production_for`].
 pub fn production() -> Option<Box<dyn Engine>> {
     connected().map(|vm| Box::new(Arc::clone(vm)) as Box<dyn Engine>)
 }
@@ -1342,6 +1433,19 @@ pub fn production_of(machine: &Machine) -> Option<Box<dyn Engine>> {
     match machine {
         Machine::Shared => production(),
         own => Some(Box::new(vm_of(own))),
+    }
+}
+
+/// [`production_of`] the machine `chat`'s containers are in.
+pub fn production_for(chat: &str) -> Option<Box<dyn Engine>> {
+    production_of(&machine_of(chat))
+}
+
+/// Ducky's own Podman client for `machine`; None until it was set up here.
+pub fn podman_of(machine: &Machine) -> Option<engine::EngineCmd> {
+    match machine {
+        Machine::Shared => connected().map(|vm| vm.podman()),
+        own => Some(vm_of(own).podman()),
     }
 }
 
@@ -1491,22 +1595,32 @@ fn decide_caps(vm: &Arc<Vm>) -> CapsLevel {
     let boot = vm.boot_key();
     let level = decide_caps_with(vm.as_ref(), &vm.caps_cache, &boot, caps_host(vm.os));
     vm.remember_caps(&boot, level);
-    // The watchdog looks at the shared machine.
+    // The watchdog has one word for all: the shared machine's. An own machine is made from the same
+    // image on the same PC; one that holds less asks for its own (`caps_level`).
     if vm.which == Machine::Shared && super::resource_control::caps_level() != level {
         super::resource_control::set_caps_level(level);
     }
     level
 }
 
-/// The caps level for a container run about to start: wakes the machine as the run itself
+/// The machine `chat` runs in, for work that may start it: the shared one only once it was set up
+/// on this PC, a chat's own always (its first job sets it up).
+fn connected_for(chat: &str) -> Option<Arc<Vm>> {
+    match machine_of(chat) {
+        Machine::Shared => connected().cloned(),
+        own => Some(vm_of(&own)),
+    }
+}
+
+/// The caps level for a container run of `chat` about to start: wakes its machine as the run itself
 /// would, so the level is decided before the run's arguments are built. A machine that can't
 /// start answers what is known (`Watched`); the run then says why itself.
-pub fn caps_for_run() -> CapsLevel {
-    let Some(vm) = connected() else { return CapsLevel::Watched };
+pub fn caps_for_run(chat: &str) -> CapsLevel {
+    let Some(vm) = connected_for(chat) else { return CapsLevel::Watched };
     if vm.ready_blocking().is_err() {
         return vm.caps_level();
     }
-    decide_caps(vm)
+    decide_caps(&vm)
 }
 
 /// [`start_box`] with everything passed in. `None` engine: the fix.
@@ -1522,17 +1636,17 @@ pub fn start_box_with(engine: Option<&dyn Commands>, cache: &CapsCache, conv_id:
     guest::ensure_box(engine, &spec)
 }
 
-/// Ducky's own Podman client for the boxes (its path, machine connection and profile), for a
-/// sandbox terminal's `podman exec`.
-pub fn box_podman() -> Result<engine::EngineCmd, String> {
-    connected().map(|vm| vm.podman()).ok_or_else(|| NO_ENGINE.to_string())
+/// Ducky's own Podman client for `chat`'s machine (its path, machine connection and profile), for
+/// a sandbox terminal's `podman exec`.
+pub fn box_podman(chat: &str) -> Result<engine::EngineCmd, String> {
+    podman_of(&machine_of(chat)).ok_or_else(|| NO_ENGINE.to_string())
 }
 
 /// Make sure `conv_id`'s box runs (`ducky-<chat id>`), for a terminal or git about to run in
 /// `sandbox`: the shape of `walls::git_command::VmBox`. Wakes the machine; a status read
 /// never calls this. A second terminal reuses the running box (`ensure_box` keeps it).
 pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
-    let vm = connected().ok_or_else(|| NO_ENGINE.to_string())?;
+    let vm = connected_for(conv_id).ok_or_else(|| NO_ENGINE.to_string())?;
     match vm.ready_blocking() {
         Ok(()) => {}
         // Setup or start still running past its patience: the box's "setting up" answer.
@@ -1549,7 +1663,7 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
         os: os_for(&super::walls::level::chosen_os(conv_id)),
     };
     // Decided here once per boot (start_box_with then reads it from the cache) and kept for caps_level().
-    decide_caps(vm);
+    decide_caps(&vm);
     let began = Instant::now();
     let started = start_box_with(Some(vm.as_ref()), &vm.caps_cache, conv_id, sandbox, &inputs);
     if started != Ok(BoxReady::SettingUp) {
@@ -1619,16 +1733,21 @@ fn setup_in_box_at(
 /// unknown runtime) come back unchanged and nothing runs. Blocks (it may start the machine
 /// and the box, and the install takes minutes): call it off the async thread.
 pub fn setup_in_box(conv_id: &str, sandbox: &Path, runtime: &str) -> Result<Value, String> {
-    let engine = connected().map(|vm| vm.as_ref() as &dyn Commands);
+    let vm = connected_for(conv_id);
+    let engine = vm.as_ref().map(|vm| vm.as_ref() as &dyn Commands);
     setup_in_box_at(engine, conv_id, sandbox, shell::packages_kind(conv_id), runtime, || start_box(conv_id, sandbox))
 }
 
-/// The caps level for this boot of the machine (what boxes, runs and stacks get). On a machine
+/// The caps level for this boot of `machine` (what its boxes, runs and stacks get). On a machine
 /// that is up it is decided now when nothing has decided it yet (one `podman info` per boot);
 /// `Watched` while the machine is not up. Never wakes or starts the machine.
-pub fn caps_level() -> CapsLevel {
-    let Some(vm) = VM.get() else { return CapsLevel::Watched };
-    if vm.engine.state() == EngineState::Ready { decide_caps(vm) } else { vm.caps_level() }
+pub fn caps_level(machine: &Machine) -> CapsLevel {
+    let vm = match machine {
+        Machine::Shared => VM.get().cloned(),
+        own => Some(vm_of(own)),
+    };
+    let Some(vm) = vm else { return CapsLevel::Watched };
+    if vm.engine.state() == EngineState::Ready { decide_caps(&vm) } else { vm.caps_level() }
 }
 
 /// `podman <args>` on a machine that is already up; anything else answers a sentence and
@@ -1653,16 +1772,21 @@ fn quiet_podman(engine: Option<&dyn Engine>, args: &[String]) -> Result<Vec<u8>,
     Ok(ran.stdout)
 }
 
-/// `resource_control::Sources.podman`: `podman <args>` in the VM. Blocks; a sleeping or
-/// absent machine answers a sentence and stays asleep.
-pub fn podman_quiet(args: &[String]) -> Result<(), String> {
-    podman_quiet_output(args).map(drop)
+/// `resource_control::Sources.podman`: `podman <args>` on one container, named last, in the
+/// machine that has it. Blocks; a sleeping or absent machine answers a sentence and stays asleep.
+pub fn podman_quiet_named(args: &[String]) -> Result<(), String> {
+    podman_quiet(&machine_with(args.last().map_or("", String::as_str)), args)
+}
+
+/// `podman <args>` in `machine` when it is up. Blocks; one that sleeps stays asleep.
+pub fn podman_quiet(machine: &Machine, args: &[String]) -> Result<(), String> {
+    podman_quiet_output(machine, args).map(drop)
 }
 
 /// [`podman_quiet`] that answers podman's stdout (`podman top` for the process list).
 /// Same rule: only a ready machine runs it; nothing wakes or starts.
-pub fn podman_quiet_output(args: &[String]) -> Result<Vec<u8>, String> {
-    let engine = production();
+pub fn podman_quiet_output(machine: &Machine, args: &[String]) -> Result<Vec<u8>, String> {
+    let engine = production_of(machine);
     quiet_podman(engine.as_deref(), args)
 }
 
@@ -1700,10 +1824,10 @@ fn set_caps(said: &str) -> Option<(String, String)> {
     Some((or_max(memory, memory.to_string()), or_max(nano, format!("{} 100000", nano / 10_000))))
 }
 
-/// `resource_control::Sources.cgroup`: `container`'s (`memory.max`, `cpu.max`). Same rule:
-/// never wakes a sleeping machine.
+/// `resource_control::Sources.cgroup`: `container`'s (`memory.max`, `cpu.max`), from the machine
+/// that has it. Same rule: never wakes a sleeping machine.
 pub fn cgroup_caps(container: &str) -> Result<(String, String), String> {
-    let engine = production();
+    let engine = production_of(&machine_with(container));
     cgroup_caps_with(engine.as_deref(), container)
 }
 
@@ -1792,7 +1916,7 @@ pub fn box_or_why(cwd: &Path) -> Result<Option<apps::VmBox>, String> {
         return Ok(None);
     }
     let sandbox = super::paths::sandbox_dir(&owner, false)?;
-    let podman = connected().map(|vm| vm.podman());
+    let podman = podman_of(&machine_of(&owner));
     box_from(&level, &sandbox, start_box(&owner, &sandbox), podman)
 }
 
@@ -1967,13 +2091,23 @@ fn orphan_rows(ps: &str, born: u64, settled: &HashSet<String>) -> Result<Vec<Orp
     Ok(found)
 }
 
-/// [`orphans`] with everything passed in. Only a ready engine is asked (one `podman ps`);
-/// any other state answers an empty listing that says why, and runs nothing.
+/// [`orphans_in`] one machine.
 pub fn orphans_with(engine: Option<&dyn Engine>, book: &RecoveryBook, born: u64, now: u64) -> RecoveryState {
+    orphans_in(&[engine], book, born, now)
+}
+
+/// [`orphans`] with everything passed in. Only ready engines are asked (one `podman ps` each);
+/// with none, an empty listing that says why the first has nothing to say, and nothing runs.
+fn orphans_in(engines: &[Option<&dyn Engine>], book: &RecoveryBook, born: u64, now: u64) -> RecoveryState {
     let mut book = book.0.lock().unwrap_or_else(|p| p.into_inner());
     // `--pod`: a pod's containers carry `PodName` only when asked (`rows::PS_ALL`).
     let ps: Vec<String> = ["ps", "--pod", "--format", "json"].map(String::from).to_vec();
-    let found = quiet_podman(engine, &ps).and_then(|out| orphan_rows(&String::from_utf8_lossy(&out), born, &book.settled));
+    let look = |engine: &Option<&dyn Engine>| quiet_podman(*engine, &ps).and_then(|out| orphan_rows(&String::from_utf8_lossy(&out), born, &book.settled));
+    let (seen, silent): (Vec<_>, Vec<_>) = engines.iter().map(look).partition(Result::is_ok);
+    let found = match silent.into_iter().next() {
+        Some(Err(why)) if seen.is_empty() => Err(why),
+        _ => Ok(seen.into_iter().flatten().flatten().collect::<Vec<Orphan>>()),
+    };
     match found {
         Err(note) => RecoveryState { orphans: Vec::new(), generation: book.generation, note, at: now },
         Ok(orphans) => {
@@ -1990,15 +2124,32 @@ pub fn orphans_with(engine: Option<&dyn Engine>, book: &RecoveryBook, born: u64,
 /// was closed over a running machine). Asks only a machine that is already up: with the
 /// engine off the listing is empty and says so. It never sets up, starts or wakes the VM.
 pub fn orphans() -> RecoveryState {
-    let engine = production();
-    orphans_with(engine.as_deref(), recovery_book(), born(), unix_now())
+    let every = every_vm();
+    let engines: Vec<Option<&dyn Engine>> = every.iter().map(|(_, vm)| Some(vm as &dyn Engine)).collect();
+    // None was ever set up here: say that.
+    let engines = if engines.is_empty() { vec![None] } else { engines };
+    orphans_in(&engines, recovery_book(), born(), unix_now())
 }
 
-/// [`recover`] with everything passed in; `exists` says whether a chat is still there.
+/// [`recover_in`] one machine.
+pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &dyn Fn(&str) -> bool, action: &str, generation: u64, now: u64) -> Result<Recovered, String> {
+    recover_in(&[engine], &|_| engine, book, exists, action, generation, now)
+}
+
+/// [`recover`] with everything passed in: `engines` are all there are, `engine_for` the one a
+/// chat's containers are in; `exists` says whether a chat is still there.
 /// Acts only on the rows the last listing recorded, which all carry Ducky's exact owner
 /// label. The only engine calls are `podman stop` and `podman pod stop`: nothing is
 /// removed, so containers, their data and every volume stay.
-pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &dyn Fn(&str) -> bool, action: &str, generation: u64, now: u64) -> Result<Recovered, String> {
+fn recover_in<'e>(
+    engines: &[Option<&'e dyn Engine>],
+    engine_for: &dyn Fn(&str) -> Option<&'e dyn Engine>,
+    book: &RecoveryBook,
+    exists: &dyn Fn(&str) -> bool,
+    action: &str,
+    generation: u64,
+    now: u64,
+) -> Result<Recovered, String> {
     if !RECOVERY_ACTIONS.contains(&action) {
         return Err(format!("'{action}' is not a recovery action (adopt, stop_all or forget); nothing changed."));
     }
@@ -2007,7 +2158,7 @@ pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &d
     if generation != book.generation {
         return Err("The rows left running changed since the Recovery view loaded; nothing changed. Look again, then retry.".into());
     }
-    if action == "stop_all" && engine.map(|e| e.state()) != Some(EngineState::Ready) {
+    if action == "stop_all" && !engines.iter().flatten().any(|engine| engine.state() == EngineState::Ready) {
         return Err("Ducky's Linux VM isn't running, so nothing in it is running either; nothing changed.".into());
     }
     let records = std::mem::take(&mut book.records);
@@ -2024,7 +2175,7 @@ pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &d
                 if args.iter().any(|a| a.is_empty() || a.starts_with('-')) {
                     Err("that is not a container name.".to_string())
                 } else {
-                    quiet_podman(engine, &args).map(drop)
+                    quiet_podman(engine_for(&orphan.conv_id), &args).map(drop)
                 }
             }
             _ => Ok(()), // adopt (the chat exists) and forget: the record goes, the engine is untouched
@@ -2058,9 +2209,14 @@ pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &d
 /// `forget` drops the records and touches nothing in the engine. A stale `generation` or
 /// any other action is refused and changes nothing. Blocks while `stop_all` stops rows.
 pub fn recover(action: &str, generation: u64) -> Result<Recovered, String> {
-    let engine = production();
+    let every = every_vm();
+    let engines: Vec<Option<&dyn Engine>> = every.iter().map(|(_, vm)| Some(vm as &dyn Engine)).collect();
+    let engine_for = |chat: &str| {
+        let machine = machine_of(chat);
+        every.iter().find(|(there, _)| *there == machine).map(|(_, vm)| vm as &dyn Engine)
+    };
     let exists = |chat: &str| super::paths::sandbox_dir_in_place(chat).is_ok_and(|dir| dir.is_dir());
-    recover_with(engine.as_deref(), recovery_book(), &exists, action, generation, unix_now())
+    recover_in(&engines, &engine_for, recovery_book(), &exists, action, generation, unix_now())
 }
 
 /// In-memory engine with fixed responses for ready, sleeping, stale and refused.
@@ -2699,7 +2855,7 @@ mod tests {
         // The two callers read the machine's level, never the monitor's start value.
         let source = include_str!("mod.rs");
         let run = &source[source.find("fn image_run_now(").expect("image_run_now")..];
-        assert!(run[..run.find("\n}\n").unwrap()].contains("level: vm::caps_for_run()"));
+        assert!(run[..run.find("\n}\n").unwrap()].contains("level: vm::caps_for_run(conv_id)"));
         // A machine whose Podman can't hold a cap stays watched: no flag, Ducky's watchdog holds it.
         let silent = Podman::new("");
         assert_eq!(decide_caps_with(&silent, &CapsCache::default(), "b1", Host::Windows), CapsLevel::Watched);
@@ -3167,7 +3323,7 @@ mod tests {
         assert!(fed(&["build", "--isolation=oci", "."]));
         assert!(fed(&["machine", "ssh", "m", "X=1 'podman' 'build' '--isolation=oci' '.'"]));
         // As this PC really starts one, and a build nobody watches.
-        let real = build::start(vec!["build".into(), ".".into()]);
+        let real = build::start(&Machine::Shared, vec!["build".into(), ".".into()]);
         assert!(build_feed(&real, Some(watched().1)).is_some(), "{real:?}");
         assert!(build_feed(&real, None).is_none());
     }
@@ -3694,6 +3850,15 @@ mod tests {
         cancel.set(CancelReason::ByCaller);
         assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
         assert_eq!(client.cut.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_name_says_whose_it_is() {
+        for name in ["ducky-chat-a", "ducky-vol-chat-a.shop.db", "localhost/ducky-chat-a/api:dev", "ducky-chat-a/api:dev"] {
+            assert!(says(name, "chat-a"), "{name}");
+            assert!(!says(name, "chat-b"), "{name}");
+        }
+        assert!(!says("docker.io/library/alpine:3.20", "chat-a") && !says("", "chat-a"));
     }
 
     #[test]

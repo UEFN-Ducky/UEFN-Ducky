@@ -51,7 +51,10 @@ pub async fn answer(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
                     "sandbox_build_history" => build_history_answer(&args, &rows, &history),
                     "sandbox_build_watch" => build_watch_answer(&args, &rows, &history),
                     // Reads the engine's state only: no VM answers `disconnected`.
-                    _ => cancel_build(&args, &rows, &history, vm::production().map(|engine| move |chat: &str, id: u64| builds::cancel(engine.as_ref(), chat, id))),
+                    _ => {
+                        let stop = |chat: &str, id: u64| builds::cancel(vm::production_for(chat).ok_or(builds::NO_VM)?.as_ref(), chat, id);
+                        cancel_build(&args, &rows, &history, (!vm::every_vm().is_empty()).then_some(stop))
+                    }
                 }
             })
             .await
@@ -304,7 +307,7 @@ fn start_build(chat: String, request: Value) -> Value {
     let image = vm::build::image_name(&owner, &pick(&Fields::from_iter([("request".to_string(), request.clone())]), "tag"));
     let asked = chat.clone();
     let work = move || {
-        let engine = vm::production();
+        let engine = vm::production_for(&asked);
         let to_box = |path: &std::path::Path| vm::paths::client_path(&path.to_string_lossy());
         // As an agent's build: permitted, then pulled when missing (the build itself never pulls).
         let bases = |bases: &[String]| {

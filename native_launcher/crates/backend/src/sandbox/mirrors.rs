@@ -17,7 +17,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::panel::{refusal, unsupported};
-use super::proxy::{vm_is_up, vm_sh, Found, Place};
+use super::proxy::{into_each, machines_up, vm_sh, Found, Place};
 use super::registry::{OsVault, Secret, Vault};
 use crate::api::Api;
 
@@ -120,18 +120,16 @@ fn registries_conf(mirrors: &[Mirror]) -> String {
         .collect()
 }
 
-/// The mirrors into the VM. Podman reads the file at each pull. Ok(false): the VM is off, and its
-/// next start does it (`proxy::at_vm_start`).
+/// The mirrors into `machine`, which is up. Podman reads the file at each pull. Blocks.
+pub(super) fn put_into(machine: &super::vm::Machine) -> Result<(), String> {
+    let script = format!("set -e; umask 022; mkdir -p /etc/containers/registries.conf.d; cat > {VM_FILE}.new; if [ -s {VM_FILE}.new ]; then mv -f {VM_FILE}.new {VM_FILE}; else rm -f {VM_FILE}.new {VM_FILE}; fi");
+    vm_sh(machine, true, &script, registries_conf(&load()).into_bytes(), Duration::from_secs(60)).map(drop)
+}
+
+/// [`put_into`] every machine that is up. Ok(false): none is, and the next start does it
+/// (`proxy::at_vm_start`).
 pub async fn apply_to_vm() -> Result<bool, String> {
-    tokio::task::spawn_blocking(|| {
-        if !vm_is_up() {
-            return Ok(false);
-        }
-        let script = format!("set -e; umask 022; mkdir -p /etc/containers/registries.conf.d; cat > {VM_FILE}.new; if [ -s {VM_FILE}.new ]; then mv -f {VM_FILE}.new {VM_FILE}; else rm -f {VM_FILE}.new {VM_FILE}; fi");
-        vm_sh(true, &script, registries_conf(&load()).into_bytes(), Duration::from_secs(60)).map(|_| true)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tokio::task::spawn_blocking(|| into_each(put_into)).await.map_err(|error| error.to_string())?
 }
 
 // ---------------------------------------------------------------- for the pull
@@ -250,7 +248,9 @@ fn list() -> Value {
 fn try_mirror(mirror: &Mirror) -> Option<String> {
     let scheme = if mirror.plain { "http" } else { "https" };
     // Any answer will do (401 is a registry's usual one): only the way there is tried.
-    let said = vm_sh(false, &format!("curl -sS -m 10 -o /dev/null {scheme}://{}/v2/ 2>&1", mirror.host()), Vec::new(), Duration::from_secs(30)).err()?;
+    // Any machine that is up: all have the same way out.
+    let machine = machines_up().into_iter().next()?;
+    let said = vm_sh(&machine, false, &format!("curl -sS -m 10 -o /dev/null {scheme}://{}/v2/ 2>&1", mirror.host()), Vec::new(), Duration::from_secs(30)).err()?;
     let known = explain_with(Some(mirror), &mirror.registry, &format!("{} {said}", mirror.host()));
     Some(match known {
         Some(known) => format!("{} {}", known["error"].as_str().unwrap_or_default(), known["fix"].as_str().unwrap_or_default()),

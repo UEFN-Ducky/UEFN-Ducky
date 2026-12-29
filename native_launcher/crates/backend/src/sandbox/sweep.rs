@@ -108,7 +108,7 @@ struct Facts<'a> {
     chat_idle_s: f64,
     holders: Result<bool, &'a str>,
     launched_apps: bool,
-    /// It runs in Ducky's Linux VM, which sleeps now: its box can't go with it.
+    /// It runs in a Linux VM of Ducky's, which sleeps now: its box can't go with it.
     box_asleep: bool,
 }
 
@@ -149,7 +149,7 @@ fn stays(seen: &Seen, id: &str) -> Option<Stay> {
         chat_idle_s: paths::now() - seen.worked.get(id).copied().unwrap_or_default(),
         holders: seen.holders.as_ref().map(|chats| chats.contains(id)).map_err(String::as_str),
         launched_apps: !super::launches(&paths::events(&dir)).is_empty(),
-        box_asleep: level_for(id) == Level::Vm && super::vm_asleep(vm::production().as_deref()),
+        box_asleep: level_for(id) == Level::Vm && super::vm_asleep(vm::production_for(id).as_deref()),
     };
     why_it_stays(&seen.rules, &facts)
 }

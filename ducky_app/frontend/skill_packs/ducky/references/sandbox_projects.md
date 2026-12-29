@@ -65,6 +65,8 @@ each service's state and `web -> http://127.0.0.1:8080`; open that in the Browse
   `sandbox_stack_watch(name="shop", on=false)` when you are done.
 - **Two chats' stacks on one network:** the person joins them on the Networks page; each chat can
   then reach the other's services.
+- **A Linux machine of its own:** the person can give this sandbox one (its Details, Own machine), at
+  most 3, off by default; `sandbox_open` then says `own_machine: true`. The cluster stays shared.
 
 **Kubernetes files without a cluster:** `sandbox_kube_apply(file)` runs Deployments, Pods and
 Services as containers: one copy of each pod, no load balancing, no Ingress or Helm.

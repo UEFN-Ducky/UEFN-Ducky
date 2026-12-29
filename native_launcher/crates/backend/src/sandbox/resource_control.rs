@@ -351,7 +351,7 @@ pub const DEFAULT_SOURCES: Sources = Sources {
     watched: live_watched,
     limit_rows: live_limit_rows,
     keep: keep_cap,
-    podman: super::vm::podman_quiet,
+    podman: super::vm::podman_quiet_named,
     cgroup: super::vm::cgroup_caps,
     services: live_services,
 };
@@ -1365,7 +1365,7 @@ mod tests {
     #[test]
     fn the_default_sources_are_all_real() {
         let d = DEFAULT_SOURCES;
-        let podman: fn(&[String]) -> Result<(), String> = crate::sandbox::vm::podman_quiet;
+        let podman: fn(&[String]) -> Result<(), String> = crate::sandbox::vm::podman_quiet_named;
         let cgroup: fn(&str) -> Result<(String, String), String> = crate::sandbox::vm::cgroup_caps;
         assert_eq!(d.podman as usize, podman as usize);
         assert_eq!(d.cgroup as usize, cgroup as usize);

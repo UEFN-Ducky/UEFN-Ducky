@@ -144,6 +144,8 @@ trait Pc {
     fn settle(&self);
 }
 
+/// The shared machine: on Windows all distros are one VM, so its cache is everybody's, and the idle
+/// watch of that machine alone comes here (`idle::watch`).
 struct ThisPc;
 
 impl Pc for ThisPc {
@@ -152,7 +154,7 @@ impl Pc for ThisPc {
     }
 
     fn sh(&self, root: bool, script: &str, limit: Duration) -> Result<String, String> {
-        crate::sandbox::proxy::vm_sh(root, script, Vec::new(), limit)
+        crate::sandbox::proxy::vm_sh(&super::Machine::Shared, root, script, Vec::new(), limit)
     }
 
     fn quiet_s(&self) -> Option<u64> {

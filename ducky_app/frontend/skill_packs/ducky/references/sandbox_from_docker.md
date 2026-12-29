@@ -55,7 +55,8 @@ A readme with `docker compose up`: put the repo in the sandbox (`sandbox_clone(r
 - **Folders come from the sandbox.** A container never sees the person's own folders; a repo is
   cloned into the sandbox first. The person can allow one more folder, read only.
 - **One VM for everything, and it sleeps.** It stops when idle and starts with the next run; the
-  first run of the day takes a little longer.
+  first run of the day takes a little longer. The person can give a sandbox a Linux machine of its
+  own (its Details, Own machine): off by default, at most 3, and the cluster stays shared.
 - **No engine socket.** `/var/run/docker.sock` is not there: tools that start containers of their
   own need another way. The person can let their own tools on this PC use the engine; a container
   never can.

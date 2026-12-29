@@ -537,12 +537,12 @@ fn cutover_answer(vols: &[Volume], args: &Fields, current: u64, apply: impl FnOn
     }
 }
 
-/// Podman in Ducky's VM as `backup::VolumeIo`; `None` when no engine runs (nothing woken).
-pub(crate) fn podman_io() -> Option<backup::PodmanIo> {
+/// Podman in `machine` as `backup::VolumeIo`; `None` when its engine doesn't run (nothing woken).
+pub(crate) fn podman_io(machine: &crate::sandbox::vm::Machine) -> Option<backup::PodmanIo> {
     use crate::sandbox::vm::engine::{self, Paths};
-    let e = engine::started()?;
-    let (os, machine) = (e.os(), e.machine().to_string());
-    Some(backup::PodmanIo { podman: Box::new(move |args: &[&str]| engine::podman(os, &Paths::this_ducky(), &machine).command(args)) })
+    let e = engine::started_of(machine)?;
+    let (os, name, which) = (e.os(), e.machine().to_string(), machine.clone());
+    Some(backup::PodmanIo { podman: Box::new(move |args: &[&str]| engine::podman(os, &Paths::of(&which), &name).command(args)) })
 }
 
 fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
@@ -568,7 +568,11 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
                 cutover_answer(&vols, args, volumes_generation(&vols), |v, copy| ctx.volumes.cut_over(&v.engine, copy, v.generation))
             });
         }
-        let Some(io) = podman_io() else { return no_engine() };
+        if crate::sandbox::vm::engine::every_started().is_empty() {
+            return no_engine();
+        }
+        // The page lists the volumes of every machine; each call goes to the one that has it.
+        let io = backup::MachineIo(podman_io);
         if name == "sandbox_backup" {
             let row = pick(args, "row_id");
             // A volume nobody has looked at yet has no size: measured now, so the room check counts it.
@@ -906,11 +910,8 @@ impl VolumeEngine for PodmanVolumes {
     }
 
     fn remove(&self, engine_name: &str) -> Result<(), String> {
-        use crate::sandbox::vm::engine::{self, Paths};
-        let e = engine::started().ok_or("the container engine is not running; nothing was deleted")?;
-        let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&["volume", "rm", engine_name]);
-        let ran = engine::run_limited(cmd, std::time::Duration::from_secs(60)).map_err(|error| error.to_string())?;
-        if ran.ok { Ok(()) } else { Err(format!("podman volume rm failed: {}", ran.stderr.trim())) }
+        let machine = crate::sandbox::vm::machine_with(engine_name);
+        crate::sandbox::volumes::podman_text(&machine, &["volume", "rm", engine_name], 60).map(drop).map_err(|why| format!("{why}; nothing was deleted"))
     }
 }
 
@@ -921,16 +922,20 @@ impl VolumeEngine for PodmanVolumes {
 const LISTING_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl PodmanVolumes {
-    /// The engine's `ducky-vol-*` volumes, read as the VM removal reads them.
+    /// The `ducky-vol-*` volumes of every machine that is up, read as the VM removal reads them.
+    /// The page's limit is shared: they are asked at once.
     fn listing(&self) -> Result<Vec<EngineVolume>, String> {
-        use crate::sandbox::vm::engine::{self, Paths};
-        let e = engine::started().ok_or("the container engine is not running")?;
-        let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&["volume", "ls", "--format", "json"]);
-        let ran = engine::run_limited(cmd, LISTING_LIMIT).map_err(|error| error.to_string())?;
-        if !ran.ok {
-            return Err(format!("podman volume ls failed: {}", ran.stderr.trim()));
+        use crate::sandbox::vm;
+        let one = |machine: vm::Machine| crate::sandbox::volumes::podman_text(&machine, &["volume", "ls", "--format", "json"], LISTING_LIMIT.as_secs()).and_then(|said| crate::sandbox::volumes::engine_volumes(&said));
+        let mut answers: Vec<_> = std::thread::scope(|all| {
+            let asked: Vec<_> = vm::engine::every_started().into_iter().filter(|(_, e)| !e.stopping()).map(|(machine, _)| all.spawn(move || one(machine))).collect();
+            asked.into_iter().filter_map(|asked| asked.join().ok()).collect()
+        });
+        // One that sleeps fails its call; what the others said counts.
+        if !answers.iter().any(Result::is_ok) {
+            return answers.pop().unwrap_or_else(|| Err("the container engine is not running".into()));
         }
-        crate::sandbox::volumes::engine_volumes(&ran.stdout)
+        Ok(answers.into_iter().flatten().flatten().collect())
     }
 }
 

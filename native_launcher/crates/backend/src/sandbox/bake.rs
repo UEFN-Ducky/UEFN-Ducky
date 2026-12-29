@@ -2027,7 +2027,7 @@ impl Drop for Ends {
 
 /// One build through the normal path, as `sandbox_image_build` does it. Blocking.
 fn build_now(me: &agent_reads::Caller, item: &Item) -> Said<Value> {
-    let engine = super::vm::production();
+    let engine = super::vm::production_for(&me.chat);
     let to_box = |path: &Path| super::vm::paths::client_path(&path.to_string_lossy());
     let owner = agent_actions::owner(me);
     let named = item.args["contexts"].as_object();
@@ -2054,7 +2054,7 @@ fn planned(chat: &str, ask: &Ask) -> Result<Plan, Value> {
 
 /// Runs the plan; after `wait` it answers with how far it is and goes on.
 fn start(me: agent_reads::Caller, plan: Plan, wait: Option<Duration>) -> Value {
-    if super::vm::production().is_none() {
+    if super::vm::production_for(&me.chat).is_none() {
         return refusal("disconnected", builds::NO_VM.into(), None);
     }
     let bake = match Bake::begin(&me.chat, &plan.items) {

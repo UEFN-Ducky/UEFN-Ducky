@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use super::vm::engine::{self, EngineCmd, Os, Paths};
+use super::vm::engine::{self, EngineCmd, Machine, Os, Paths};
 use super::{platform_notice, slow_vm, wsl};
 
 /// The first use downloads one package.
@@ -87,16 +87,16 @@ pub enum Ready {
     Installed,
 }
 
-/// Before a build for `platforms` (`linux/amd64`, `linux/arm64`) on a VM that runs `host`:
+/// Before a build for `platforms` (`linux/amd64`, `linux/arm64`) in `machine`, which runs `host`:
 /// None when nothing of it is emulated, else how the emulator came to be there. An error is
 /// the sentence for the person; the build must not start then.
-pub fn ensure(platforms: &[String], host: &str) -> Result<Option<Ready>, String> {
+pub fn ensure(machine: &Machine, platforms: &[String], host: &str) -> Result<Option<Ready>, String> {
     if platforms.iter().any(|p| p != host) {
         if let Some((why, fix)) = slow_vm::refuses(slow_vm::Heavy::OtherPlatform) {
             return Err(format!("{why}. {fix}"));
         }
     }
-    ensure_with(platforms, host, &run_in_vm)
+    ensure_with(platforms, host, &|script| run_in_vm(machine, script))
 }
 
 /// Runs a shell script as root in the VM: its stdout, or why it failed.
@@ -170,9 +170,9 @@ fn root_call(os: Os, paths: &Paths, machine: &str, script: &str) -> (EngineCmd, 
     (cmd, words(&["machine", "ssh", machine, "sudo", "sh", "-c", &wsl::quote(script)]))
 }
 
-fn run_in_vm(script: &str) -> Result<String, String> {
-    let vm = engine::global();
-    let (cmd, args) = root_call(vm.os(), &Paths::this_ducky(), vm.machine(), script);
+fn run_in_vm(machine: &Machine, script: &str) -> Result<String, String> {
+    let vm = engine::engine_of(machine);
+    let (cmd, args) = root_call(vm.os(), &Paths::of(machine), vm.machine(), script);
     let ran = engine::run_limited(cmd.command(&args), LIMIT).map_err(|error| error.to_string())?;
     if !ran.ok {
         let last = ran.stderr.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("no reason given");

@@ -292,7 +292,7 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
         let size = size_of(&cid);
         let env = paths::sandbox_env(&sandbox, &Map::new());
         let profile: Map<String, Value> = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP"].iter().map(|key| (key.to_string(), json!(env[*key]))).collect();
-        Ok::<_, String>(with_images(json!({
+        Ok::<_, String>(with_images(&cid, json!({
             "ok": true, "path": sandbox.to_string_lossy(), "work": sandbox.join("work").to_string_lossy(),
             "downloads": sandbox.join("downloads").to_string_lossy(), "profile": profile, "size_mb": mb(size),
             "size_warning": size > paths::SIZE_WARN_BYTES, "runtimes": runtimes::installed(), "programs": [],
@@ -328,7 +328,7 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
     }
     // Beside the answer: the caps level may ask a running machine once.
     let cid = conv_id.to_string();
-    tokio::task::spawn_blocking(move || crate::api::usage_events::sandbox_walls(&cid, &level, vm::caps_level()));
+    tokio::task::spawn_blocking(move || crate::api::usage_events::sandbox_walls(&cid, &level, vm::caps_level(&vm::machine_of(&cid))));
     Ok(out)
 }
 
@@ -1080,8 +1080,8 @@ async fn wake_chat(api: &Arc<Api>, conv: &str, id: &str, body: &str) {
 }
 
 /// `images` and `images_why` on an open or status answer. Reads state only: never wakes the VM.
-fn with_images(mut out: Value) -> Value {
-    containers::add_images(&mut out, vm::production().as_deref());
+fn with_images(conv_id: &str, mut out: Value) -> Value {
+    containers::add_images(&mut out, vm::production_for(conv_id).as_deref());
     // What this version leaves out, each with its one sentence: said, never a failure.
     out["not_in_this_version"] = vm::ALL_LATER.into_iter().filter_map(vm::not_in_this_version).collect();
     out
@@ -1165,8 +1165,8 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
 fn image_run_now(conv_id: &str, args: &Fields, container: Option<String>) -> Result<Value, String> {
     let work = paths::sandbox_dir(conv_id, true)?.join("work");
     let room = resource_control::budgets().containers;
-    let caps = vm::run_image::Caps { level: vm::caps_for_run(), memory_mb: room.memory_mb.min(containers::DEFAULT_MEMORY_MB), cpus: f64::from(room.cpus) };
-    let out = containers::run_named(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared(), container);
+    let caps = vm::run_image::Caps { level: vm::caps_for_run(conv_id), memory_mb: room.memory_mb.min(containers::DEFAULT_MEMORY_MB), cpus: f64::from(room.cpus) };
+    let out = containers::run_named(conv_id, &work, args, caps, vm::production_for(conv_id).as_deref(), registry::shared(), container);
     // The run pulled its image (and made a container): the Images and rows lists look again.
     inventory::image_ran_by(&text(args, "image"), conv_id);
     Ok(out)
@@ -1193,7 +1193,7 @@ pub(crate) async fn stop_background(api: &Arc<Api>, conv_id: &str, session_id: &
     if let Some(container) = container {
         let owner = vm::OwnerKey::new(conv_id, conv_id);
         let name = container.clone();
-        let gone = blocking(move || vm::production().is_some_and(|engine| vm::run_image::stop(engine.as_ref(), &owner, &name))).await.unwrap_or(false);
+        let gone = blocking(move || vm::production_for(&owner.chat).is_some_and(|engine| vm::run_image::stop(engine.as_ref(), &owner, &name))).await.unwrap_or(false);
         if gone {
             ended_by_stop(session_id);
         }
@@ -1242,8 +1242,8 @@ pub(crate) async fn stop_background_images(only: Option<&str>) -> Vec<String> {
     }
     waits.extend(targets.iter().map(|(id, _, _)| id.clone()));
     let gone = blocking(move || {
-        let Some(engine) = vm::production() else { return Vec::new() };
-        targets.into_iter().filter(|(_, conv, name)| vm::run_image::remove(engine.as_ref(), &vm::OwnerKey::new(conv, conv), name)).map(|(id, _, _)| id).collect::<Vec<_>>()
+        let removed = |conv: &str, name: &str| vm::production_for(conv).is_some_and(|engine| vm::run_image::remove(engine.as_ref(), &vm::OwnerKey::new(conv, conv), name));
+        targets.into_iter().filter(|(_, conv, name)| removed(conv, name)).map(|(id, _, _)| id).collect::<Vec<_>>()
     })
     .await
     .unwrap_or_default();
@@ -1691,7 +1691,7 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     // Last, once the teardown ended its apps and its box too: the tab's next read has none of them.
     let cid = conv_id.to_string();
     let (gone, kept) = blocking(move || {
-        let (inv, asleep) = (inventory::shared(), vm_asleep(vm::production().as_deref()));
+        let (inv, asleep) = (inventory::shared(), vm_asleep(vm::production_for(&cid).as_deref()));
         let gone = rows_gone(inv.as_deref(), &before, &app_rows_of(&cid), asleep);
         (gone, containers_kept(inv.as_deref(), &cid, asleep))
     })
@@ -1760,7 +1760,7 @@ fn containers_kept(inv: Option<&inventory::Inventory>, conv_id: &str, asleep: bo
 /// its rule) and the pods its Kubernetes files started (`vm::kube_play::clear`), only this
 /// chat's. No VM running: none of them runs and nothing is asked. Blocking.
 fn clear_containers(conv_id: &str) -> Value {
-    let Some(engine) = vm::production() else { return json!({"removed": [], "failed": []}) };
+    let Some(engine) = vm::production_for(conv_id) else { return json!({"removed": [], "failed": []}) };
     let (mut removed, mut failed) = (Vec::<Value>::new(), Vec::<Value>::new());
     let root = paths::sandbox_dir(conv_id, false).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -1891,7 +1891,7 @@ async fn status(conv_id: &str) -> Result<Value, String> {
             "ok": true, "exists": true, "path": sandbox.to_string_lossy(), "size_mb": mb(size), "size_warning": size > paths::SIZE_WARN_BYTES,
             "programs": progs, "events": events, "pictures": pictures[from..],
         });
-        Ok(with_local_servers(with_walls(with_images(out), &level), local_servers::allowed(&cid)))
+        Ok(with_local_servers(with_walls(with_images(&cid, out), &level), local_servers::allowed(&cid)))
     })
     .await?
 }
@@ -2249,22 +2249,23 @@ pub(crate) fn connect_for_check() {
 /// here starts the VM: with none started, a container shell answers `NO_VM`.
 fn container_link() -> crate::terminals::manager::ContainerLink {
     use crate::terminals::manager::{ContainerLink, NO_VM};
-    use vm::engine::{self, Paths};
-    fn podman_cmd() -> Result<engine::EngineCmd, String> {
-        let e = engine::started().ok_or(NO_VM)?;
-        Ok(engine::podman(e.os(), &Paths::this_ducky(), e.machine()))
+    use vm::engine;
+    // Only a machine this run has started: `podman_of` alone would make one's engine.
+    fn podman_cmd(container: &str) -> Result<engine::EngineCmd, String> {
+        let machine = vm::machine_with(container);
+        engine::started_of(&machine).and_then(|_| vm::podman_of(&machine)).ok_or_else(|| NO_VM.to_string())
     }
     ContainerLink {
         rows: || inventory::shared().map(|inv| rows::container_rows(&inv)).unwrap_or_default(),
-        podman: || {
-            let cmd = podman_cmd()?;
+        podman: |container| {
+            let cmd = podman_cmd(container)?;
             let argv = std::iter::once(cmd.program.to_string_lossy().into_owned()).chain(cmd.first_args).collect();
             Ok((argv, cmd.env))
         },
         // bash when the image has it, else sh; neither (a distroless image) is `None`.
         #[allow(clippy::disallowed_methods)] // the terminal manager calls it in spawn_blocking
         shell_of: |container| {
-            let out = podman_cmd()?.command(&["exec", container, "sh", "-c", "command -v bash || command -v sh"]).output().map_err(|e| e.to_string())?;
+            let out = podman_cmd(container)?.command(&["exec", container, "sh", "-c", "command -v bash || command -v sh"]).output().map_err(|e| e.to_string())?;
             let found = String::from_utf8_lossy(&out.stdout);
             Ok(match found.lines().next().map(str::trim) {
                 Some(path) if path.ends_with("/bash") => Some("bash"),
@@ -2272,7 +2273,7 @@ fn container_link() -> crate::terminals::manager::ContainerLink {
                 _ => None,
             })
         },
-        hold: || engine::started().map(|e| Box::new(e.hold()) as Box<dyn std::any::Any + Send>),
+        hold: |container| engine::started_of(&vm::machine_with(container)).map(|e| Box::new(e.hold()) as Box<dyn std::any::Any + Send>),
     }
 }
 
@@ -2336,7 +2337,13 @@ const CLUSTER_REMOVE: &str = "Remove a cluster from its Kubernetes page.";
 /// remove and VM start / stop. The row and its owner come from the inventory, never from the
 /// caller's text.
 fn row_actions(name: &'static str, args: Fields) -> Value {
-    row_actions_with(name, &args, inventory::shared().as_deref(), vm::production().as_deref(), &tab_job)
+    // An image is removed where it is; the rest reads its engine by the row's chat below, and only
+    // asks here whether any machine is set up.
+    let engine = match name {
+        "sandbox_image_remove" => vm::production_of(&inventory::find_image(&text(&args, "id"), "").1),
+        _ => vm::every_vm().first().and_then(|(machine, _)| vm::production_of(machine)),
+    };
+    row_actions_with(name, &args, inventory::shared().as_deref(), engine.as_deref(), &tab_job)
 }
 
 /// Slow work a tab action hands off: its job key and the work. Production runs it as a
@@ -2415,7 +2422,8 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
         Ok(click) => click,
         Err(error) => return refuse("forbidden", error),
     };
-    // Start is how the VM first comes up: it needs neither the inventory nor a running engine.
+    // Start is how the VM first comes up: it needs neither the inventory nor a running engine. The
+    // button is the shared machine's; a sandbox's own one comes up with its first job.
     if name == "sandbox_vm_start" {
         let answer = actions::vm_start(&actions::START, &click, actions::START_ANSWER, || vm::vm().set_up_blocking());
         return if answer["ok"] == true { with_told(answer, vm::vm().what_is_down()) } else { answer };
@@ -2431,10 +2439,8 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let current = rows::generation(Some(inv));
     let op = tab_op(name, &action, &target, inv);
     match name {
-        // The person's stop: whatever this run did with the machine, its failure said.
-        "sandbox_vm_stop" => actions::vm_stop(inv, &click, actions::STOP_ANSWER, || {
-            vm::engine::global().stop_for_person().map(|_| ()).map_err(|error| error.to_string())
-        }),
+        // The person's stop, of every machine: whatever this run did with one, its failure said.
+        "sandbox_vm_stop" => actions::vm_stop(inv, &click, actions::STOP_ANSWER, vm::stop_every_for_person),
         "sandbox_image_remove" => {
             // ponytail: an image row with no chat runs under the tab's own owner key.
             let owner = inv.snapshot("image").and_then(|s| s.rows.into_iter().find(|r| r.id == target || r.name == target)).map(|r| r.owner_chat).filter(|o| !o.is_empty()).unwrap_or_else(|| "sandbox-tab".into());
@@ -2494,7 +2500,7 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 // Checked here, run as a job: the start's own engine and rows are read again there.
                 let key = op.0.clone();
                 return defer(key, Box::new(move || {
-                    let (Some(inv), Some(engine)) = (inventory::shared(), vm::production()) else {
+                    let (Some(inv), Some(engine)) = (inventory::shared(), vm::production_for(&row.owner_chat)) else {
                         return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
                     };
                     let Ok(click) = wsl::LocalClick::from_panel(true) else { return json!({"ok": false, "code": "forbidden"}) };
@@ -2511,7 +2517,7 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             // ponytail: no reader of the verified private compose / kube file on main yet, so a
             // stack or pod row answers `unsupported` from `start_job` / `remove_jobs`.
             defer(op.0.clone(), Box::new(move || {
-                let (Some(inv), Some(engine)) = (inventory::shared(), vm::production()) else {
+                let (Some(inv), Some(engine)) = (inventory::shared(), vm::production_for(&row.owner_chat)) else {
                     return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
                 };
                 let Ok(click) = wsl::LocalClick::from_panel(true) else { return json!({"ok": false, "code": "forbidden"}) };
@@ -2566,7 +2572,7 @@ fn pod_action(args: &Fields, id: &str, action: &str, key: String, defer: Defer, 
     }
     let (chat, pod, action) = (chat.to_string(), pod.to_string(), action.to_string());
     defer(key, Box::new(move || {
-        let Some(engine) = vm::production() else {
+        let Some(engine) = vm::production_for(&chat) else {
             return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
         };
         if action != "stop" {
@@ -2820,7 +2826,8 @@ fn stop_image_run(engine: Option<&dyn vm::Engine>, owner_chat: &str, name: &str,
     json!({"ok": true, "stopped": true, "removed": true, "container": name, "note": IMAGE_RUN_ONE_SHOT})
 }
 
-/// The VM's readiness from its engine's state, never waking it. No engine yet: not installed.
+/// The VM's readiness from its engine's state, never waking it. No engine yet: not installed. The
+/// question is whether this PC has the VM at all, so the shared machine answers for every chat.
 fn vm_req() -> walls::VmReq {
     vm::req_from(vm::production().map(|engine| engine.state()))
 }
@@ -3454,7 +3461,7 @@ mod tests {
         let image = body_of("async fn image_run(");
         assert!(image.find("policy::refusal(").unwrap() < image.find("blocking(").unwrap(), "refused first: {image}");
         assert!(image.contains("BACKGROUND"), "background keeps the BACKGROUND list");
-        assert!(body_of("fn image_run_now(").contains("containers::run_named(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared(), container)"));
+        assert!(body_of("fn image_run_now(").contains("containers::run_named(conv_id, &work, args, caps, vm::production_for(conv_id).as_deref(), registry::shared(), container)"));
         for head in ["async fn open_sandbox(", "async fn status("] {
             assert!(body_of(head).contains("with_images("), "{head} says whether images run");
         }
@@ -3793,9 +3800,9 @@ mod tests {
         // The rows come from the one inventory, and no started VM is NO_VM, never a start.
         assert!(body_of("fn container_link(").contains("rows::container_rows(&inv)"));
         if vm::engine::started().is_none() {
-            assert_eq!((link.podman)().unwrap_err(), crate::terminals::manager::NO_VM);
+            assert_eq!((link.podman)("c").unwrap_err(), crate::terminals::manager::NO_VM);
             assert_eq!((link.shell_of)("c").unwrap_err(), crate::terminals::manager::NO_VM);
-            assert!((link.hold)().is_none());
+            assert!((link.hold)("c").is_none());
         }
     }
 

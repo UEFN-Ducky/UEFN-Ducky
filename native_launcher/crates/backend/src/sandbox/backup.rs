@@ -625,10 +625,10 @@ impl Crew for LiveCrew {
     }
     fn stop(&self, user: &User) -> Result<(), String> {
         let grace = super::containers::STOP_GRACE_S.to_string();
-        volumes::podman_text(&["stop", "--time", &grace, &user.container], 60).map(|_| ())
+        volumes::podman_text(&super::vm::machine_with(&user.container), &["stop", "--time", &grace, &user.container], 60).map(|_| ())
     }
     fn start(&self, user: &User) -> Result<(), String> {
-        volumes::podman_text(&["start", &user.container], 60).map(|_| ())
+        volumes::podman_text(&super::vm::machine_with(&user.container), &["start", &user.container], 60).map(|_| ())
     }
 }
 
@@ -727,7 +727,7 @@ fn restore_live(id: &str, manifest_path: &Path, v: &volumes::Volume) -> Value {
         Ok(store) => store,
         Err(error) => return refusal("unknown", error, None),
     };
-    let Some(io) = super::panel::podman_io() else {
+    let Some(io) = super::panel::podman_io(&super::vm::machine_of(&v.key.chat)) else {
         return refusal("disconnected", "The container engine is not running; nothing was restored.".into(), Some("Start it in the Sandbox tab, then try again."));
     };
     let Some(_restoring) = Restoring::begin(&v.engine) else {
@@ -787,6 +787,40 @@ pub fn undo(mappings: &mut BTreeMap<String, String>, cut: &Cutover, apply: impl 
 /// (the wiring owner passes the VM's `EngineCmd::command`).
 pub struct PodmanIo {
     pub podman: Box<dyn Fn(&[&str]) -> Command + Send + Sync>,
+}
+
+/// [`VolumeIo`] of whichever machine has the volume, by its name: for work that goes over the
+/// volumes of many chats. `make` gives the one for a machine; None: its engine doesn't run.
+pub struct MachineIo<F>(pub F);
+
+impl<F: Fn(&super::vm::Machine) -> Option<PodmanIo>> MachineIo<F> {
+    fn of(&self, engine: &str) -> Result<PodmanIo, String> {
+        (self.0)(&super::vm::machine_with(engine)).ok_or_else(|| "the container engine is not running".to_string())
+    }
+}
+
+impl<F: Fn(&super::vm::Machine) -> Option<PodmanIo>> VolumeIo for MachineIo<F> {
+    fn writers(&self, engine: &str) -> Result<Vec<String>, String> {
+        self.of(engine)?.writers(engine)
+    }
+    fn exists(&self, engine: &str) -> Result<bool, String> {
+        self.of(engine)?.exists(engine)
+    }
+    fn export(&self, engine: &str, out: &mut dyn Write) -> Result<(), String> {
+        self.of(engine)?.export(engine, out)
+    }
+    fn create(&self, engine: &str) -> Result<(), String> {
+        self.of(engine)?.create(engine)
+    }
+    fn import(&self, engine: &str, input: &mut dyn Read) -> Result<(), String> {
+        self.of(engine)?.import(engine, input)
+    }
+    fn remove(&self, engine: &str) -> Result<(), String> {
+        self.of(engine)?.remove(engine)
+    }
+    fn empty(&self, engine: &str) -> Result<(), String> {
+        self.of(engine)?.empty(engine)
+    }
 }
 
 fn finish(child: std::process::Child, what: &str) -> Result<(), String> {
@@ -875,8 +909,9 @@ impl VolumeIo for PodmanIo {
     fn empty(&self, engine: &str) -> Result<(), String> {
         use super::vm::engine::{self as vm_engine, Os, Paths};
         let script = empty_script(engine)?;
-        let e = vm_engine::started().ok_or("the container engine is not running")?;
-        let mut cmd = vm_engine::podman(e.os(), &Paths::this_ducky(), e.machine());
+        let machine = super::vm::machine_with(engine);
+        let e = vm_engine::started_of(&machine).ok_or("the container engine is not running")?;
+        let mut cmd = vm_engine::podman(e.os(), &Paths::of(&machine), e.machine());
         let args: Vec<String> = if matches!(e.os(), Os::Windows) {
             // `podman machine` calls name the machine themselves; ssh joins its arguments into one
             // command line, so the script travels quoted.

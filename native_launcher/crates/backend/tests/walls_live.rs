@@ -167,7 +167,7 @@ pub const MANIFEST: &[Group] = &[
     group("next_network::", next_containers::PCS, "Ducky's Linux VM; a cluster and a distro of the case's own", "network rules, the home network, devices, a linked distro, builds and pods", 8, "opens the rule again, unregisters its distros, clears its chats' sandboxes, then its DataRoot"),
     group("next_use::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a project's budget, 20,000 synced files, a small model", 3, "takes back the budget, ends the sync, removes the model, clears its chats' sandboxes, then its DataRoot"),
     group("next_backup::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a volume's backup and its restore", 1, "clears its chats' sandboxes, then its DataRoot"),
-    group("next_own_machine::", next_containers::PCS, "Ducky's Linux VM and a second one of the case's own", "a machine of its own beside the shared one", 1, "removes the second VM, clears its chats' sandboxes, then its DataRoot"),
+    group("next_own_machine::", next_containers::PCS, "Ducky's Linux VM and a second one of the case's own", "a machine of its own beside the shared one", 3, "removes the second VM, clears its chats' sandboxes, then its DataRoot"),
     group("next_compose::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a stack and a page project of an older Compose taken over, copies waited for, a job, refused keys", 4, "clears its chats' sandboxes, then its DataRoot"),
 ];
 

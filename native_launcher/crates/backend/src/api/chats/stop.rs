@@ -3,12 +3,14 @@
 //! they opened closes, running commands and all. A deleted chat's "Allow everything" and
 //! its sandbox go too (`delete_conversation`, `delete_local_chats`).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use super::Api;
 use crate::agent::turn::agents::stop_agent;
 use crate::agent::turn::state::RUNS;
-use crate::sandbox::paths;
+use crate::sandbox::vm::engine::{kept_machines, Machine};
+use crate::sandbox::{own_machine, paths};
 use crate::sandbox::teardown::{self, Why};
 use crate::store::now;
 use crate::terminals::manager::MANAGER;
@@ -77,9 +79,27 @@ async fn clear_sandbox(conv_id: &str) -> serde_json::Value {
     ended
 }
 
+/// The chats of `ids` that have a Linux machine of their own.
+fn with_machines(ids: &[String], kept: &[Machine]) -> Vec<String> {
+    ids.iter().filter(|id| kept.iter().any(|machine| machine.chat() == Some(id.as_str()))).cloned().collect()
+}
+
+/// The chats of `conv_ids` with a Linux machine of their own, and their titles: a machine that
+/// stays is listed by its chat's title. Asked while the chats' rows are still there.
+pub(super) async fn machine_titles(api: &Api, conv_ids: &[String]) -> HashMap<String, String> {
+    let ids = conv_ids.to_vec();
+    let own = tokio::task::spawn_blocking(move || with_machines(&ids, &kept_machines())).await.unwrap_or_default();
+    if own.is_empty() {
+        return HashMap::new();
+    }
+    let titles = crate::agent::plans::team::chat_titles(api).await;
+    own.into_iter().map(|id| (id.clone(), titles.get(&id).cloned().unwrap_or_default())).collect()
+}
+
 /// What a deleted chat leaves outside its own rows: its remembered approvals (its "Allow
-/// everything" must not outlive it), its mail and its sandbox. A failure never fails the delete.
-pub(super) async fn forget_deleted(api: &Api, conv_ids: &[String]) {
+/// everything" must not outlive it), its mail, its sandbox and its own Linux machine (`machines`,
+/// from [`machine_titles`]). A failure never fails the delete.
+pub(super) async fn forget_deleted(api: &Api, conv_ids: &[String], machines: HashMap<String, String>) {
     if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
         let _ = mail.forget(conv_ids).await;
     }
@@ -94,6 +114,11 @@ pub(super) async fn forget_deleted(api: &Api, conv_ids: &[String]) {
     .await;
     for id in conv_ids {
         clear_sandbox(id).await;
+        // After the sandbox ended in it. Not waited for: a machine takes minutes to go.
+        if let Some(title) = machines.get(id) {
+            let (id, title) = (id.clone(), title.clone());
+            tokio::task::spawn_blocking(move || own_machine::chat_deleted(&id, &title));
+        }
     }
 }
 
@@ -106,6 +131,22 @@ mod tests {
         let ids = ["seat", "", " lead ", "seat"].map(String::from);
         assert_eq!(unique(&ids), vec!["lead".to_string(), "seat".to_string()]);
         assert!(unique(&[String::new()]).is_empty());
+    }
+
+    #[test]
+    fn only_a_deleted_chat_s_own_machine_goes_with_it() {
+        let ids = ["chat-a", "chat-b"].map(String::from);
+        let kept = [Machine::Shared, Machine::Own("chat-b".into()), Machine::Own("chat-c".into())];
+        assert_eq!(with_machines(&ids, &kept), ["chat-b"]);
+        assert!(with_machines(&ids, &[Machine::Shared]).is_empty());
+    }
+
+    #[test]
+    fn titles_are_read_before_the_rows_go() {
+        for (source, rows) in [(include_str!("moves.rs"), "conv_delete("), (include_str!("local.rs"), "chats.remove(")] {
+            let at = |what: &str| source.find(what).unwrap_or_else(|| panic!("no {what}"));
+            assert!(at("machine_titles(&api") < at(rows) && at(rows) < at("forget_deleted(&api"), "{rows}");
+        }
     }
 
     #[tokio::test]

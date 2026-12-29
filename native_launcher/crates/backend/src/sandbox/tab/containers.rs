@@ -86,7 +86,7 @@ pub async fn answer(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
             // `podman top` runs only on a ready machine; a sleeping one stays asleep.
             tokio::task::spawn_blocking(move || {
                 processes_answer(&rows, stale, &asking_chat(&args), &arg(&args, "row_id"), &arg(&args, "cursor"), |container| {
-                    top_reply(crate::sandbox::vm::podman_quiet_output(&["top", container, "pid", "comm"].map(String::from)))
+                    top_reply(crate::sandbox::vm::podman_quiet_output(&crate::sandbox::vm::machine_with(container), &["top", container, "pid", "comm"].map(String::from)))
                 })
             })
             .await
@@ -176,9 +176,13 @@ fn name_rows(out: &mut Value, titles: &std::collections::HashMap<String, String>
 async fn logs_answer(inv: Option<Arc<Inventory>>, args: &Fields) -> Value {
     use crate::sandbox::logs;
     let Some(inv) = inv else { return unsupported("sandbox_logs") };
-    let engine = crate::sandbox::vm::production();
+    let row = arg(args, "row_id");
+    // `stack:<chat>/<project>` and `pod:<chat>/<pod>` name their chat themselves.
+    let in_id = || row.split_once(':').and_then(|(_, rest)| rest.split_once('/')).map(|(chat, _)| chat.to_string());
+    let chat = Some(arg(args, "chat_id")).filter(|c| !c.is_empty()).or_else(|| find_row(&inv, &row).map(|row| row.owner_chat)).or_else(in_id).unwrap_or_default();
+    let engine = crate::sandbox::vm::production_for(&chat);
     let limit = limit(args, logs::PANEL_LIMIT_DEFAULT).min(logs::PANEL_LIMIT_MAX);
-    logs::panel_logs_within(&inv, engine.as_deref(), &arg(args, "chat_id"), &arg(args, "row_id"), &arg(args, "cursor"), limit, &arg(args, "since"), &arg(args, "until")).await
+    logs::panel_logs_within(&inv, engine.as_deref(), &arg(args, "chat_id"), &row, &arg(args, "cursor"), limit, &arg(args, "since"), &arg(args, "until")).await
 }
 
 // ── the Stats page: its range and a cluster's pods (S8.33) ─────────────────────────
@@ -424,8 +428,8 @@ fn row_preview_answer(rows: &[Row], row_id: &str) -> Value {
     json!({"ok": true, "preview": {"row_id": row.id, "url": url, "picture": null}, "name": row.name, "image": detail["image"], "state": row.state, "ports": ports})
 }
 
-/// The Inspect pane (`sandbox_inspect`, `sandbox_files`, `sandbox_copy_out`) on the shared
-/// engine. The owner is the asking chat (`chat_id`), else the row's own chat.
+/// The Inspect pane (`sandbox_inspect`, `sandbox_files`, `sandbox_copy_out`) on the
+/// engine of the row's chat. The owner is the asking chat (`chat_id`), else the row's own chat.
 fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     use crate::sandbox::{inspect, paths, project_services, resources};
     let row_id = arg(args, "row_id");
@@ -441,7 +445,7 @@ fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
         return refusal("not_found", format!("No container row '{row_id}'."), None);
     }
     let project = Some(arg(args, "project")).filter(|p| !p.is_empty()).unwrap_or_else(|| chat.clone());
-    let engine = project_services::inspect_engine();
+    let engine = project_services::inspect_engine(&crate::sandbox::vm::machine_of(&chat));
     let index = match resources::Index::load(&resources::index_path()) {
         Ok(index) => index,
         Err(error) => return refusal("unknown", error, None),
@@ -796,7 +800,7 @@ mod tests {
         let page = processes_answer(&rows, false, "chat-a", "web", "", |name| top_reply(Ok(format!("PID COMMAND\n7 {name}\n").into_bytes())));
         assert_eq!(page["items"], json!([{"pid": 7, "name": "ducky-web"}]), "{page}");
         let source = include_str!("containers.rs");
-        assert!(source.contains(&["podman_quiet_output(&[\"top\", container, \"pid\", \"comm\"]"].concat()), "production reads podman top");
+        assert!(source.contains(&["machine_with(container), &[\"top\", container, \"pid\", \"comm\"]"].concat()), "production reads podman top");
     }
 
     #[test]
@@ -808,8 +812,8 @@ mod tests {
     }
 
     #[test]
-    fn inspect_uses_the_shared_engine() {
-        assert!(body_of("inspect_answer").contains("project_services::inspect_engine()"));
+    fn inspect_uses_the_engine_of_the_rows_chat() {
+        assert!(body_of("inspect_answer").contains("project_services::inspect_engine(&crate::sandbox::vm::machine_of(&chat))"));
         assert!(body_of("inspect_answer").contains("\"sandbox_files\" => inspect::files("), "a clicked file is read, not listed as a folder");
         for name in ["sandbox_inspect", "sandbox_files", "sandbox_copy_out"] {
             assert!(SERVED.contains(&name), "{name}");

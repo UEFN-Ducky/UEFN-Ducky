@@ -708,7 +708,7 @@ fn build(chat: &str, root: &Path, plan: &Plan, engine: &dyn Engine) -> Result<St
 /// Everything after the yes. Blocking; the last word is what the job says it did.
 fn open_now(chat: &str, project: &str, plan: &Plan, say: &dyn Fn(&str)) -> Result<String, String> {
     let root = paths::sandbox_dir(chat, false)?;
-    let engine = super::vm::production().ok_or(containers::NO_ENGINE)?;
+    let engine = super::vm::production_for(chat).ok_or(containers::NO_ENGINE)?;
     let engine = engine.as_ref();
     say("Waking the sandbox VM");
     engine.wake().map_err(|e| e.to_string())?;

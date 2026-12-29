@@ -413,9 +413,9 @@ fn start_over(api: &Arc<Api>, rt: &tokio::runtime::Handle, keep: Keep) -> Value 
             Err(error) => left.push(error),
         }
     }
-    if engine::started().is_some() {
-        // A failed stop is no reason to go on asking: the removal ends the machine itself.
-        let _ = engine::global().stop_for_person();
+    if !engine::every_started().is_empty() {
+        // A failed stop is no reason to go on asking: the removal ends the machines itself.
+        let _ = super::vm::stop_every_for_person();
     }
     let removed = match uninstall::remove_everything(&w, &blockers, uninstall::run_program, |dir| std::fs::remove_dir_all(dir)) {
         Ok(removed) => removed,

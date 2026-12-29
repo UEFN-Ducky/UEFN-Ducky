@@ -1436,11 +1436,11 @@ fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Run `f` with the production context: Ducky's VM engine, the shared registry, this PC's
+/// Run `f` with the production context: the engine of `chat`'s machine, the shared registry, this PC's
 /// loopback ports and the saved-container and volume files. No VM: `Err(NO_ENGINE)` and
 /// nothing starts. `root` is the chat's sandbox folder.
 pub fn with_live<R>(chat: &str, project: &str, root: &Path, f: impl FnOnce(&Ctx) -> R) -> Result<R, String> {
-    with_engine(super::vm::production(), chat, project, root, f)
+    with_engine(super::vm::production_for(chat), chat, project, root, f)
 }
 
 fn with_engine<R>(engine: Option<Box<dyn Engine>>, chat: &str, project: &str, root: &Path, f: impl FnOnce(&Ctx) -> R) -> Result<R, String> {
@@ -1457,7 +1457,7 @@ fn with_engine<R>(engine: Option<Box<dyn Engine>>, chat: &str, project: &str, ro
         volumes: live_volumes()?,
         saved: live_saved()?,
         // The level the VM decided; `Watched` (no cap flags) while nothing is decided.
-        level: super::vm::caps_level(),
+        level: super::vm::caps_level(&engine.which()),
         chat,
         project,
         root,
@@ -1479,7 +1479,7 @@ pub fn service_container(owner: &OwnerKey, service: &str) -> String {
 /// the level. `rebuild` creates the new container before the old one goes, then renames it.
 pub fn service_steps(owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
     let image = own_image(owner, image, &super::builds::history(&owner.chat))?;
-    steps_with(super::registry::shared(), super::vm::caps_level(), owner, project, verb, service, &image)
+    steps_with(super::registry::shared(), super::vm::caps_level(&super::vm::machine_of(&owner.chat)), owner, project, verb, service, &image)
 }
 
 /// The image a service create or rebuild names, as [`run_name`] reads it: this chat's own

@@ -131,7 +131,7 @@ fn live(chat: &str, row: &str, path: &Path, target: &str, replace: bool) -> Valu
     if let Some(paused) = super::container_life::refuse_paused_now(row) {
         return paused;
     }
-    let engine = project_services::inspect_engine();
+    let engine = project_services::inspect_engine(&super::vm::machine_of(chat));
     let index = match resources::Index::load(&resources::index_path()) {
         Ok(index) => index,
         Err(error) => return refusal("unknown", error, None),

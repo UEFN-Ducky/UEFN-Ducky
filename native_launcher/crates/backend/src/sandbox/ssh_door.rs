@@ -308,7 +308,7 @@ type Up = Option<Box<dyn std::any::Any + Send>>;
 /// The box started and its server ready; the client and what keeps the VM up. Blocking.
 fn prepare(chat: &str) -> Result<(EngineCmd, String, Up), String> {
     let root = paths::sandbox_dir(chat, false)?;
-    let engine = super::vm::production().ok_or(super::containers::NO_ENGINE)?;
+    let engine = super::vm::production_for(chat).ok_or(super::containers::NO_ENGINE)?;
     engine.wake().map_err(|e| e.to_string())?;
     let up = engine.hold();
     let until = std::time::Instant::now() + Duration::from_secs(10 * 60);
@@ -319,7 +319,7 @@ fn prepare(chat: &str) -> Result<(EngineCmd, String, Up), String> {
             guest::BoxReady::SettingUp => return Err(shell::SETTING_UP.into()),
         }
     };
-    let podman = super::vm::box_podman()?;
+    let podman = super::vm::box_podman(chat)?;
     let folder = own_folder();
     let key = own_key(&folder)?;
     let mut args = words(&["exec", "-u", "0", &container, "sh", "-c", PREPARE, "sh"]);

@@ -163,10 +163,19 @@ fn clash(seats: &Seats, name: &str, chat: &str, members: &[Member]) -> Result<()
     }
 }
 
+/// A shared network is inside one machine: a chat with a machine of its own can't be on it.
+fn may_share(machine: &super::Machine) -> Result<(), String> {
+    match machine {
+        super::Machine::Shared => Ok(()),
+        super::Machine::Own(_) => Err("This sandbox has a Linux machine of its own, and a shared network reaches only the sandboxes in the shared machine. Nothing was joined.".into()),
+    }
+}
+
 /// `sandbox_network_join(name)`: create the network if missing, connect `members` by service
 /// name, remember the name in the manifest. Call only after the Allow card said yes.
 pub fn join<E: Commands + ?Sized>(engine: &E, ledger: &Ledger, me: &Chat, name: &str, members: &[Member]) -> Result<Value, String> {
     net_name_ok(name)?;
+    may_share(&engine.which())?;
     let chat = me.owner.chat.as_str();
     let seats = ledger.read();
     let mine = seats.iter().filter(|(_, chats)| chats.contains_key(chat)).count();
@@ -840,6 +849,7 @@ pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Map<String, Value>) 
         let ledger = Ledger::new(paths::root().join(LEDGER_FILE));
         let rows: Vec<Row> = crate::sandbox::inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
         let options = args.get("options").unwrap_or(&Value::Null);
+        // The networks sandboxes share are in the shared machine only ([`may_share`]).
         let out = match super::production() {
             Some(engine) => edit(engine.as_ref(), engine.state() == super::EngineState::Ready, &ledger, &rows, &pc_ranges, &action, &network, options),
             None => edit(&NoVm, false, &ledger, &rows, &pc_ranges, &action, &network, options),
@@ -1027,6 +1037,13 @@ mod tests {
         // A later stack gets these from its model (stacks.rs `attach_networks`), not a second join.
         let stacks = include_str!("stacks.rs");
         assert!(stacks.contains("let joined = networks::verified(&networks::Ledger::beside(ctx.sandbox), &me);") && stacks.contains("attach_networks(&mut checked, &joined)"));
+    }
+
+    #[test]
+    fn a_chat_with_its_own_machine_joins_no_shared_network() {
+        assert_eq!(may_share(&super::super::Machine::Shared), Ok(()));
+        let why = may_share(&super::super::Machine::Own("chat-a".into())).unwrap_err();
+        assert!(why.contains("machine of its own") && why.contains("Nothing was joined"), "{why}");
     }
 
     #[test]

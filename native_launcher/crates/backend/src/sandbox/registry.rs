@@ -14,7 +14,7 @@
 
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use super::vm::names::{with_registry, REGISTRIES_CONF};
 use super::vm::run_image::{Resolved, Resolver, Unresolved};
-use super::vm::OwnerKey;
+use super::vm::{Machine, OwnerKey};
 
 pub const ENV: &str = "CONTAINERS_REGISTRIES_CONF";
 const FILE: &str = "registries.conf";
@@ -282,8 +282,13 @@ pub enum Policy {
     Refresh,
 }
 
+/// The client of a chat's own machine; None: the chat is in the shared one.
+type OwnClient = fn(&str) -> Option<&'static dyn Client>;
+
 pub struct Registry {
     client: Box<dyn Client>,
+    /// An image is pulled into the machine it runs in. None (tests): there is one machine.
+    own: Option<OwnClient>,
     vault: Box<dyn Vault>,
     /// The project a chat belongs to: grants are per project.
     project: Box<dyn Fn(&OwnerKey) -> Option<String> + Send + Sync>,
@@ -307,7 +312,12 @@ impl Registry {
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        Self { client, vault, project, policy: Policy::IfMissing, platform: host_platform(), private: Mutex::new(private), private_file }
+        Self { client, own: None, vault, project, policy: Policy::IfMissing, platform: host_platform(), private: Mutex::new(private), private_file }
+    }
+
+    /// The client of the machine `owner`'s containers are in.
+    fn client(&self, owner: &OwnerKey) -> &dyn Client {
+        self.own.and_then(|own| own(&owner.chat)).unwrap_or(&*self.client)
     }
 
     /// The person connected `registry/repository` for `project` (Images page only).
@@ -329,7 +339,7 @@ impl Registry {
     /// client reads a remote digest by pulling (`PodmanClient::manifest`), so a preview pulled.
     pub fn peek(&self, owner: &OwnerKey, image: &str) -> Result<Resolved, Unresolved> {
         let r = Reference::parse(image);
-        let id = self.client.cached(&r, r.digest.as_deref()).ok_or(Unresolved::NotCached)?;
+        let id = self.client(owner).cached(&r, r.digest.as_deref()).ok_or(Unresolved::NotCached)?;
         if r.is_local() {
             return Ok(Resolved { id, cached: true });
         }
@@ -338,9 +348,10 @@ impl Registry {
         Ok(Resolved { id, cached: true })
     }
 
-    /// What the VM's store says about `image` (id, platform, size, layers), asking no registry.
-    pub fn image_info(&self, image: &str) -> Option<Value> {
-        self.client.info(&Reference::parse(image))
+    /// What the store of `owner`'s machine says about `image` (id, platform, size, layers), asking
+    /// no registry.
+    pub fn image_info(&self, owner: &OwnerKey, image: &str) -> Option<Value> {
+        self.client(owner).info(&Reference::parse(image))
     }
 
     /// `docker.io/library/alpine:3 for linux/amd64 → sha256:…`
@@ -448,7 +459,7 @@ impl Registry {
             Ok(auth) => (auth, None),
             Err(why) => (None, Some(why)),
         };
-        let got = self.client.gather(&r, platforms, auth.as_ref(), timeout).map_err(|e| match e {
+        let got = self.client(owner).gather(&r, platforms, auth.as_ref(), timeout).map_err(|e| match e {
             PullError::NotFound => Unresolved::Failed(format!("{} has no image for {}.", r.source(), platforms.join(" or "))),
             e => self.explain(&r, e, auth.is_some(), store_off.as_deref()),
         })?;
@@ -497,7 +508,7 @@ impl Registry {
         }
         let registry = &r.registry;
         let auth = self.grant(owner, &r.scope()).map_err(|why| off(&why))?.ok_or_else(|| format!("Connect {registry} in the Sandbox tab's Images page first: this project has no login for it."))?;
-        self.client.push(&format!("localhost/{name}"), &r, &auth, timeout).map_err(|error| match error {
+        self.client(owner).push(&format!("localhost/{name}"), &r, &auth, timeout).map_err(|error| match error {
             PullError::Denied => format!("{registry} refused the push to {}: the login may not write there.", r.scope()),
             PullError::Expired => format!("Access to {registry} expired. Reconnect {registry} in the Sandbox tab's Images page."),
             PullError::RateLimited { retry_after } => format!("{registry} is limiting requests right now; try again in {} s.", retry_after.as_secs().max(1)),
@@ -514,7 +525,7 @@ impl Registry {
             Ok(auth) => (auth, None),
             Err(why) => (None, Some(why)),
         };
-        let m = self.client.manifest(r, &self.platform, auth.as_ref()).map_err(|e| self.explain(r, e, auth.is_some(), store_off.as_deref()))?;
+        let m = self.client(owner).manifest(r, &self.platform, auth.as_ref()).map_err(|e| self.explain(r, e, auth.is_some(), store_off.as_deref()))?;
         if m.platform != self.platform {
             return Err(Unresolved::Failed(format!(
                 "{} has no {} build (the registry offered {}); Ducky doesn't run another architecture.",
@@ -548,15 +559,33 @@ pub fn shared() -> &'static Registry {
     static SHARED: OnceLock<Registry> = OnceLock::new();
     SHARED.get_or_init(|| {
         let root = crate::app_data_dir().join("sandbox").join("registry");
-        let auth = auth_dir(&crate::app_data_dir());
         remove_old_auth(&super::paths::root());
-        Registry::new(
-            Box::new(PodmanClient::new(auth, podman_runner(), Box::new(engine_ready))),
+        let mut registry = Registry::new(
+            Box::new(client_in(Machine::Shared)),
             Box::new(OsVault::new(root.join("grants"))),
             Box::new(|owner: &OwnerKey| (!owner.sandbox.is_empty()).then(|| owner.sandbox.clone())),
             Some(root.join("private.json")),
-        )
+        );
+        registry.own = Some(own_client);
+        registry
     })
+}
+
+fn client_in(machine: Machine) -> PodmanClient {
+    let looked = machine.clone();
+    PodmanClient::new(auth_dir(&crate::app_data_dir()), podman_runner(machine), Box::new(move || engine_ready(&looked)))
+}
+
+/// [`OwnClient`] of this PC, made once per machine.
+// ponytail: a few hundred bytes stay for each chat that had a machine of its own in this run.
+fn own_client(chat: &str) -> Option<&'static dyn Client> {
+    static OWN: Mutex<BTreeMap<Machine, &'static PodmanClient>> = Mutex::new(BTreeMap::new());
+    let machine = super::vm::machine_of(chat);
+    if machine == Machine::Shared {
+        return None;
+    }
+    let mut own = OWN.lock().unwrap_or_else(|p| p.into_inner());
+    Some(*own.entry(machine.clone()).or_insert_with(|| Box::leak(Box::new(client_in(machine)))))
 }
 
 // ---------------------------------------------------------------- Podman as the client
@@ -882,23 +911,23 @@ fn scrub(text: &str, auth: Option<&Secret>) -> String {
     out
 }
 
-fn engine_ready() -> bool {
+fn engine_ready(machine: &Machine) -> bool {
     use super::vm::Health as _;
-    matches!(super::vm::engine::global().state(), super::vm::EngineState::Ready)
+    matches!(super::vm::engine::engine_of(machine).state(), super::vm::EngineState::Ready)
 }
 
-/// Ducky's Podman for this PC (`project_services::inspect_engine`'s command), with a deadline.
+/// Ducky's Podman for `machine` (`project_services::inspect_engine`'s command), with a deadline.
 // On macOS and Linux Podman runs inside Lima (`limactl shell`): the auth file's bytes go into
 // the guest over stdin.
-pub(crate) fn podman_runner() -> Runner {
-    Box::new(|args: &[String], timeout: Duration| {
+pub(crate) fn podman_runner(machine: Machine) -> Runner {
+    Box::new(move |args: &[String], timeout: Duration| {
         if args.first().is_some_and(|verb| verb == "pull") {
-            return watched_pull(args, timeout);
+            return watched_pull(&machine, args, timeout);
         }
         use std::io::{Read as _, Write as _};
         use std::process::Stdio;
-        let vm = super::vm::engine::global();
-        let (cmd, args, file) = super::vm::engine::podman_with_host_file(vm.os(), &super::vm::engine::Paths::this_ducky(), vm.machine(), args, "--authfile")
+        let vm = super::vm::engine::engine_of(&machine);
+        let (cmd, args, file) = super::vm::engine::podman_with_host_file(vm.os(), &super::vm::engine::Paths::of(&machine), vm.machine(), args, "--authfile")
             .map_err(|e| format!("Ducky couldn't read the registry login file: {e}"))?;
         let stdin = if file.is_some() { Stdio::piped() } else { Stdio::null() };
         let mut child = cmd.command(&args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
@@ -944,13 +973,13 @@ fn sentence(no: &Value) -> String {
 /// `podman pull …`, looked after while it runs: the VM's proxy is this PC's of now, a nearly full
 /// disk stops it, one that went silent is tried once more, and a failure on the internet says
 /// which one it was. An error is the sentence to show; Podman's other failures are its own answer.
-fn watched_pull(args: &[String], timeout: Duration) -> Result<(bool, String, String), String> {
+fn watched_pull(machine: &Machine, args: &[String], timeout: Duration) -> Result<(bool, String, String), String> {
     use super::health_watch::{self as watch, Cause};
     use super::vm::engine;
     use std::sync::atomic::AtomicBool;
     let image = args.last().cloned().unwrap_or_default();
     let registry = Reference::parse(&image).registry;
-    if let Some(Err(why)) = super::vm::on_own_thread(super::proxy::vm_in_step()) {
+    if let Some(Err(why)) = super::vm::on_own_thread(super::proxy::vm_in_step(machine.clone())) {
         tracing::warn!(target: "sandbox_vm", %why, "the VM's proxy is not this PC's of now");
     }
     let (stop, told) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(Mutex::new(String::new())));
@@ -963,14 +992,14 @@ fn watched_pull(args: &[String], timeout: Duration) -> Result<(bool, String, Str
     };
     // Nothing to tidy: Podman drops the layers of a pull that was cut off.
     let running = watch::big_job("pull", &image, Box::new(end), Box::new(|| {})).map_err(|no| sentence(&no))?;
-    let vm = engine::global();
+    let vm = engine::engine_of(machine);
     let deadline = Instant::now() + timeout;
     let mut again = false;
     loop {
-        let (cmd, call, file) = engine::podman_with_host_file(vm.os(), &engine::Paths::this_ducky(), vm.machine(), args, "--authfile")
+        let (cmd, call, file) = engine::podman_with_host_file(vm.os(), &engine::Paths::of(machine), vm.machine(), args, "--authfile")
             .map_err(|e| format!("Ducky couldn't read the registry login file: {e}"))?;
         let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
-        let ran = watch::once_more(&format!("The download of {image}"), || watch::run_download(cmd.command(&call), file.clone(), left(), &stop, &|| running.beat()));
+        let ran = watch::once_more(&format!("The download of {image}"), || watch::run_download(machine, cmd.command(&call), file.clone(), left(), &stop, &|| running.beat()));
         if running.stopped() {
             return Err(told.lock().unwrap_or_else(|p| p.into_inner()).clone());
         }
@@ -980,7 +1009,7 @@ fn watched_pull(args: &[String], timeout: Duration) -> Result<(bool, String, Str
             return Ok((true, ran.stdout, ran.stderr));
         }
         // A VM that is not up fails the dial too: that is not the internet, and the caller says so.
-        if !engine_ready() {
+        if !engine_ready(machine) {
             return Ok((false, ran.stdout, ran.stderr));
         }
         if let Some(no) = super::mirrors::explain(&registry, &ran.stderr) {
@@ -1023,14 +1052,14 @@ impl Resolver for Registry {
         if r.is_local() {
             // Podman's own words with the answer: a build that just answered Ok and then reads
             // as missing must say why (S9.24 rerun).
-            let id = self.client.built(&r, r.digest.as_deref()).map_err(|why| {
+            let id = self.client(owner).built(&r, r.digest.as_deref()).map_err(|why| {
                 let said = if why.is_empty() { String::new() } else { format!(" ({why})") };
                 tracing::warn!("local image lookup missed {image}{said}");
                 Unresolved::Failed(format!("{image} isn't on this PC: build it first.{said}"))
             })?;
             return Ok(Resolved { id, cached: true });
         }
-        let cached = self.client.cached_for_use(&r, r.digest.as_deref());
+        let cached = self.client(owner).cached_for_use(&r, r.digest.as_deref());
         let (digest, hit) = match (self.policy, cached) {
             (Policy::Offline, None) => return Err(Unresolved::NotCached),
             (Policy::Offline | Policy::IfMissing, Some(digest)) => (digest, true),
@@ -1058,7 +1087,7 @@ impl Resolver for Registry {
             Err(why) => (None, Some(why)),
         };
         let got = self
-            .client
+            .client(owner)
             .pull(&r, &resolved.id, &self.platform, auth.as_ref(), timeout)
             .map_err(|e| self.explain(&r, e, auth.is_some(), store_off.as_deref()))?;
         if got != resolved.id {
@@ -1256,8 +1285,8 @@ mod tests {
         assert_eq!(sentence(&json!({"error": "No internet."})), "No internet.");
         // Every real pull goes through the watch, and only a pull.
         let source = include_str!("registry.rs");
-        let runner = &source[source.find("pub(crate) fn podman_runner()").unwrap()..];
-        assert!(runner.find("return watched_pull(args, timeout);").unwrap() < runner.find("cmd.command(&args)").unwrap());
+        let runner = &source[source.find("pub(crate) fn podman_runner(").unwrap()..];
+        assert!(runner.find("return watched_pull(&machine, args, timeout);").unwrap() < runner.find("cmd.command(&args)").unwrap());
     }
 
     #[test]
@@ -1719,7 +1748,17 @@ mod tests {
         let image = "localhost/ducky-ducky-fx/app:current";
         assert_eq!(reg.peek(&chat("a1"), image), Ok(Resolved { id: "sha256:4f1c0ffee".into(), cached: true }));
         let info = json!({"id": "sha256:4f1c0ffee", "platform": "linux/amd64", "size": 5_242_880, "layers": ["sha256:aa", "sha256:bb"]});
-        assert_eq!(reg.image_info(image), Some(info));
+        assert_eq!(reg.image_info(&chat("a1"), image), Some(info));
+    }
+
+    /// An image pulled into the shared machine is not in a chat's own one, and the other way round.
+    #[test]
+    fn a_chat_with_a_machine_of_its_own_asks_that_ones_podman() {
+        static OWN: std::sync::LazyLock<PodmanClient> = std::sync::LazyLock::new(|| PodmanClient::new(std::env::temp_dir(), Box::new(|_: &[String], _: Duration| Ok((true, "sha256:own\n".into(), String::new()))), Box::new(|| true)));
+        let mut reg = local_registry(Box::new(|_: &[String], _: Duration| Ok((true, "sha256:shared\n".into(), String::new()))));
+        reg.own = Some(|chat| (chat == "a-own").then_some(&*OWN as &dyn Client));
+        let id = |who: &str| reg.resolve(&chat(who), "localhost/ducky-x/app:1").unwrap().id;
+        assert_eq!((id("a1").as_str(), id("a-own").as_str()), ("sha256:shared", "sha256:own"));
     }
 
     #[test]
