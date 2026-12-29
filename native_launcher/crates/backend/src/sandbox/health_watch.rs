@@ -608,7 +608,7 @@ pub fn run_download(which: &vm::Machine, mut cmd: Command, input: Option<Vec<u8>
             break Err(Ended::Said("The download was stopped.".into()));
         }
         if began.elapsed() >= limit {
-            break Err(Ended::Said(format!("The download took longer than {} minutes.", limit.as_secs() / 60)));
+            break Err(Ended::Said(format!("The download took longer than {} minutes.", limit.as_secs().div_ceil(60))));
         }
         if quiet.over(said, received, Instant::now()) {
             break Err(Ended::Silent);

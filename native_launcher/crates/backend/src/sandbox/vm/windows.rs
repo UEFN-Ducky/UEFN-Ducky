@@ -22,6 +22,11 @@ pub const MEMORY_MB: u32 = 2048;
 pub const DISK_GB: u32 = 20;
 /// S1.3: the first `init --now` took 150 s.
 const INIT_SECONDS: u64 = 600;
+/// An `init` downloads Linux first (hundreds of MB, from nothing at each try): it may take this
+/// long while its files grow ([`init_run`]).
+pub(super) const FIRST_INIT_SECONDS: u64 = 60 * 60;
+/// An `init` whose files stay the same this long hangs.
+const INIT_STILL: Duration = Duration::from_secs(INIT_SECONDS);
 /// Files in [`data_dir`]: this install's machine name / the machine exists / drives hidden.
 const NAME: &str = "machine-name";
 const READY: &str = "machine-ready";
@@ -677,6 +682,33 @@ pub async fn started<F: std::future::Future<Output = Result<(), String>>>(said: 
         Ok(_) => Ok(()),
         Err(error) if error.contains("already running") => keep_on().await,
         Err(error) => Err(error),
+    }
+}
+
+/// `init`, a `machine init` whose Podman keeps its files in `data`: a slow connection gets its time,
+/// one that got no further for [`INIT_STILL`] is ended.
+pub(super) async fn init_run(init: impl std::future::Future<Output = Result<String, String>>, data: &Path) -> Result<String, String> {
+    let data = data.to_path_buf();
+    let size = move || paths::dir_size(&data, 100_000);
+    let ran = while_it_moves(init, size, Duration::from_secs(5), INIT_STILL).await;
+    ran.unwrap_or_else(|| Err(format!("podman machine init got no further for {} minutes", INIT_STILL.as_secs() / 60)))
+}
+
+/// What `work` answers; None when `size`, read every `look`, stayed the same for `still`.
+async fn while_it_moves<T>(work: impl std::future::Future<Output = T>, size: impl Fn() -> u64 + Clone + Send + 'static, look: Duration, still: Duration) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    let (mut last, mut moved) = (0, std::time::Instant::now());
+    loop {
+        if let Ok(done) = tokio::time::timeout(look, &mut work).await {
+            return Some(done);
+        }
+        let now = tokio::task::spawn_blocking(size.clone()).await.unwrap_or(last);
+        if now != last {
+            (last, moved) = (now, std::time::Instant::now());
+        }
+        if moved.elapsed() >= still {
+            return None;
+        }
     }
 }
 
@@ -1341,7 +1373,7 @@ pub async fn ensure_ready() -> Value {
     let up = if made {
         podman.start().await
     } else {
-        let init = podman.run(&init_args(&podman.name, &options()), INIT_SECONDS).await;
+        let init = init_run(podman.run(&init_args(&podman.name, &options()), FIRST_INIT_SECONDS), &data).await;
         up_after_init(init, async { podman.run(&podman.machine("inspect"), 60).await.is_ok() }, podman.start_again()).await
     };
     drop(hiding);
@@ -1522,6 +1554,29 @@ mod tests {
         let both = up_after_init(init(), async { true }, start(Err("still down".into()))).await.unwrap_err();
         assert!(both.starts_with("still down") && both.contains("ssh never came up"), "{both}");
         assert_eq!(starts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_of_linux_goes_on_and_a_hanging_one_ends() {
+        let ms = Duration::from_millis;
+        let dir = scratch();
+        let file = dir.join("blob");
+        // Longer than `still` in all, and never `still` without a new byte.
+        let slow = async {
+            for i in 1..=20usize {
+                tokio::fs::write(&file, vec![0u8; i]).await.unwrap();
+                tokio::time::sleep(ms(100)).await;
+            }
+            "made"
+        };
+        let at = dir.clone();
+        let size = move || paths::dir_size(&at, 100);
+        assert_eq!(while_it_moves(slow, size.clone(), ms(20), ms(1000)).await, Some("made"));
+        let began = std::time::Instant::now();
+        assert_eq!(while_it_moves(std::future::pending::<()>(), size, ms(20), ms(200)).await, None);
+        assert!(began.elapsed() < Duration::from_secs(20));
+        assert!(FIRST_INIT_SECONDS > INIT_STILL.as_secs() && super::super::engine::SETUP_LIMIT > Duration::from_secs(FIRST_INIT_SECONDS), "the set-up outlasts its download");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

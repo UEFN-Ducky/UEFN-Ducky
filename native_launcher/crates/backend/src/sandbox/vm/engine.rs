@@ -42,8 +42,9 @@ fn start_limit(os: Os) -> Duration {
         Os::MacOs | Os::Linux => LIMA_START_LIMIT,
     }
 }
-/// Time limit of setting the machine up (download, init).
-pub const SETUP_LIMIT: Duration = Duration::from_secs(900);
+/// Time limit of setting the machine up on Windows: its `init` with the download of Linux
+/// (`windows::FIRST_INIT_SECONDS`), then 15 minutes for everything else.
+pub const SETUP_LIMIT: Duration = Duration::from_secs(75 * 60);
 /// macOS and Linux set-up: the Lima download, then `limactl start`'s own 1800 s (its first
 /// start downloads the guest image and installs Podman in it), then what a slow Mac still needs
 /// for that installation (`macos::finishes_by_itself`).
@@ -3904,7 +3905,7 @@ pub(crate) mod tests {
         let windows = include_str!("windows.rs");
         let code = &windows[..windows.find("\nmod tests {").unwrap()];
         let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("let up = if made { podman.start().await } else { let init = podman.run(&init_args("));
+        assert!(flat.contains("let up = if made { podman.start().await } else { let init = init_run(podman.run(&init_args("));
         assert_eq!(code.matches("&init_args(").count(), 1);
         // Its name comes from the data root, which no option moves.
         assert_eq!(MachineOptions::this_ducky().data_dir, MachineOptions::default().data_dir);

@@ -35,7 +35,7 @@ type Fields = Map<String, Value>;
 const COSIGN: &str = if cfg!(target_arch = "aarch64") { COSIGN_ARM64 } else { COSIGN_AMD64 };
 const COSIGN_AMD64: &str = "ghcr.io/sigstore/cosign/cosign@sha256:31127244718217cd2d148c59cdc48a4710c9f597134663975243809cb9d873f4";
 const COSIGN_ARM64: &str = "ghcr.io/sigstore/cosign/cosign@sha256:85cf981c24c77bd19aeb6512e358fe5ad1abfb22b6fb5bf8acee06ec567b41bb";
-const PULL_TIMEOUT: Duration = Duration::from_secs(300);
+const PULL_TIMEOUT: Duration = super::builds::BASE_PULL_TIMEOUT;
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Podman ends the check itself at [`COSIGN_SECONDS`]; the job's own limit comes after it.
 const COSIGN_SECONDS: &str = "90";
