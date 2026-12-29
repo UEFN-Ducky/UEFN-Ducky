@@ -572,6 +572,16 @@ const LEAK_RUNS: usize = 200;
 /// First and last this many settled samples are compared.
 const LEAK_WINDOW: usize = 10;
 const LEAK_GROWTH: u64 = 32 * MIB;
+/// The backend is asked what its memory is after every this many runs.
+const LEAK_ASK_EVERY: usize = 5;
+/// A climb of this much in every quarter of the run is a leak: of memory in use, and of memory
+/// outside the heap.
+const IN_USE_CLIMB: u64 = MIB / 2;
+const OUTSIDE_CLIMB: u64 = MIB;
+/// Stores that fill up to a limit of their own, in MB: judged by it, not by a climb. The events
+/// kept for the windows (4,000 of them, `api/push.rs`) filled for the first 1,280 runs and were
+/// taken for a leak on an Intel Mac; over 1,600 runs the rest stays flat (Dec 2026).
+const LIMITED_STORES: [(&str, f64); 2] = [("the database (pages and statements)", 40.0), ("events for the windows", 16.0)];
 const TERMINALS: usize = 50;
 const RELAY_REQUESTS: usize = 200;
 const CYCLES: usize = 30;
@@ -603,9 +613,9 @@ fn median_u64(samples: &[u64]) -> u64 {
 }
 
 /// Private memory over a run: the last [`LEAK_WINDOW`] samples' median at most
-/// [`LEAK_GROWTH`] above the first's, and no climb in every quarter of the run.
+/// [`LEAK_GROWTH`] above the first's. What the allocator keeps free counts here only.
 pub fn judge_memory(series: &[u64]) -> Result<String, String> {
-    if series.len() < LEAK_WINDOW * 2 || series.len() < 8 {
+    if series.len() < LEAK_WINDOW * 2 {
         return Err(format!("only {} memory samples", series.len()));
     }
     let (first, last) = (median_u64(&series[..LEAK_WINDOW]), median_u64(&series[series.len() - LEAK_WINDOW..]));
@@ -613,12 +623,38 @@ pub fn judge_memory(series: &[u64]) -> Result<String, String> {
     if growth > LEAK_GROWTH {
         return Err(format!("private memory grew {} MiB ({} -> {} MiB; budget {} MiB)", growth / MIB, first / MIB, last / MIB, LEAK_GROWTH / MIB));
     }
+    Ok(format!("private memory {} -> {} MiB over {} samples", first / MIB, last / MIB, series.len()))
+}
+
+/// `what` over a run: no climb of `climb` in every quarter of it.
+pub fn judge_climb(what: &str, series: &[u64], climb: u64) -> Result<String, String> {
+    if series.len() < LEAK_WINDOW * 2 {
+        return Err(format!("only {} samples of {what}", series.len()));
+    }
     let q = series.len() / 4;
     let quarters: Vec<u64> = (0..4).map(|i| median_u64(&series[i * q..(i + 1) * q])).collect();
-    if quarters.windows(2).all(|w| w[1] >= w[0] + MIB) {
-        return Err(format!("private memory climbs every quarter: {:?} MiB", quarters.iter().map(|m| m / MIB).collect::<Vec<_>>()));
+    let shown = format!("{:?} KiB", quarters.iter().map(|m| m / 1024).collect::<Vec<_>>());
+    if quarters.windows(2).all(|w| w[1] >= w[0] + climb) {
+        return Err(format!("{what} climbs every quarter: {shown}"));
     }
-    Ok(format!("private memory {} -> {} MiB over {} samples", first / MIB, last / MIB, series.len()))
+    Ok(format!("{what} by quarter: {shown}"))
+}
+
+/// `ducky_memory_report`'s backend part as bytes: in use without the [`LIMITED_STORES`], and
+/// what is not the heap's (the allocator's free part is in neither).
+pub fn split_memory(backend: &Value) -> Result<(u64, u64), String> {
+    let mb = |value: &Value| value.as_f64().ok_or_else(|| format!("no number in {backend}"));
+    let mut used = mb(&backend["heap"]["used_mb"])?;
+    for (store, limit) in LIMITED_STORES {
+        let row = backend["stores"].as_array().into_iter().flatten().find(|row| row["name"] == store);
+        let held = row.map_or(Ok(0.0), |row| mb(&row["mb"]))?;
+        if held > limit {
+            return Err(format!("{store}: {held} MB, its limit is {limit} MB"));
+        }
+        used -= held;
+    }
+    let outside = mb(&backend["process"]["private_mb"])? - mb(&backend["heap"]["committed_mb"])?;
+    Ok([used, outside].map(|mb| (mb.max(0.0) * MIB as f64) as u64).into())
 }
 
 /// Threads and handles (open files) back at the warm-up level, give or take the pools.
@@ -794,8 +830,8 @@ fn leak_fixture(case: &str) -> Option<(MutexGuard<'static, ()>, Fixture)> {
     Some((one, fx))
 }
 
-/// 20 warm-ups, then 200 walled `echo hi` in one sandbox: the backend's private memory
-/// grows at most 32 MiB and not steadily; threads and handles return to the warm-up level.
+/// 20 warm-ups, then 200 walled `echo hi` in one sandbox: the backend's private memory grows at
+/// most 32 MiB, what it uses doesn't climb; threads and handles return to the warm-up level.
 #[test]
 #[ignore]
 fn leak_walled_commands_return_to_baseline() {
@@ -813,11 +849,18 @@ fn leak_walled_commands_return_to_baseline() {
     std::thread::sleep(SETTLE);
     let warm = sample(pid);
     let (mut memory, mut spins) = (Vec::with_capacity(LEAK_RUNS), Vec::with_capacity(LEAK_RUNS));
+    let (mut in_use, mut outside) = (Vec::new(), Vec::new());
     for i in 0..LEAK_RUNS {
         run(i);
         std::thread::sleep(Duration::from_millis(200)); // settled: the run's own work is done
         memory.push(sample(pid).private);
         spins.push(spin().unwrap());
+        if i % LEAK_ASK_EVERY == 0 {
+            let told = sb.call("ducky_memory_report", json!({}), LEAK_CALL).ok();
+            let (used, rest) = split_memory(&told.value["backend"]).unwrap_or_else(|why| panic!("{case}: {why}"));
+            in_use.push(used);
+            outside.push(rest);
+        }
     }
     std::thread::sleep(SETTLE);
     let end = sample(pid);
@@ -837,6 +880,10 @@ fn leak_walled_commands_return_to_baseline() {
     match host_busy(&spins) {
         Some(why) => eprintln!("speed: {case}: unmeasured (memory only): {why}"),
         None => eprintln!("speed: {case}: {}", judge_memory(&memory).unwrap_or_else(|why| panic!("{case}: {why}"))),
+    }
+    // Counted by the backend itself, so a busy host changes nothing here.
+    for (what, series, climb) in [("memory in use", &in_use, IN_USE_CLIMB), ("memory outside the heap", &outside, OUTSIDE_CLIMB)] {
+        eprintln!("speed: {case}: {}", judge_climb(what, series, climb).unwrap_or_else(|why| panic!("{case}: {why}")));
     }
 }
 
@@ -1094,9 +1141,23 @@ mod math {
         let mut grown = flat.clone();
         grown[LEAK_RUNS / 2..].iter_mut().for_each(|m| *m += 40 * MIB);
         assert!(judge_memory(&grown).unwrap_err().contains("grew 40 MiB"));
-        let climbing: Vec<u64> = (0..LEAK_RUNS as u64).map(|i| 100 * MIB + i * 64 * 1024).collect(); // +12.5 MiB, steadily
-        assert!(judge_memory(&climbing).unwrap_err().contains("climbs every quarter"));
         assert!(judge_memory(&flat[..5]).is_err(), "too few samples is no verdict");
+        // 12 KiB a run, asked after every fifth: 0.6 MiB a quarter.
+        let asked = |kib: u64| (0..(LEAK_RUNS / LEAK_ASK_EVERY) as u64).map(|i| 100 * MIB + i * LEAK_ASK_EVERY as u64 * kib * 1024).collect::<Vec<_>>();
+        assert!(judge_climb("memory in use", &asked(12), IN_USE_CLIMB).unwrap_err().contains("memory in use climbs every quarter"));
+        assert!(judge_climb("memory in use", &asked(0), IN_USE_CLIMB).is_ok());
+        // A store that filled up and stays: the last quarters are level.
+        let filled: Vec<u64> = asked(40).into_iter().map(|bytes| bytes.min(103 * MIB)).collect();
+        assert!(judge_climb("memory in use", &filled, IN_USE_CLIMB).is_ok());
+        assert!(judge_climb("memory in use", &asked(12)[..5], IN_USE_CLIMB).is_err(), "too few samples is no verdict");
+    }
+
+    #[test]
+    fn a_store_with_a_limit_is_judged_by_it_and_the_rest_is_in_use() {
+        let told = |events: f64| json!({"heap": {"used_mb": 20.0, "committed_mb": 26.0}, "process": {"private_mb": 37.0}, "stores": [{"name": "events for the windows", "mb": events}, {"name": "the database (pages and statements)", "mb": 2.0}]});
+        assert_eq!(split_memory(&told(6.0)), Ok((12 * MIB, 11 * MIB)));
+        assert!(split_memory(&told(17.0)).unwrap_err().contains("events for the windows: 17 MB, its limit is 16 MB"));
+        assert!(split_memory(&json!({"heap": null})).unwrap_err().contains("no number"), "no answer is no verdict");
     }
 
     #[test]

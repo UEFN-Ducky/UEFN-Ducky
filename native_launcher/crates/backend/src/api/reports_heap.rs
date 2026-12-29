@@ -21,15 +21,28 @@ fn mb(bytes: usize) -> f64 {
     (bytes as f64 / MB * 10.0).round() / 10.0
 }
 
+/// What an object of `entries` entries takes beside its texts and values: a list of them, and a
+/// hash table of their places. Both have room for 3, 7, 14, 28 … entries, so an object of four
+/// takes as much as one of seven.
+fn object(entries: usize) -> usize {
+    let slots = match entries {
+        0 => return 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        more => (more * 8 / 7).next_power_of_two(),
+    };
+    let room = if slots <= 8 { slots - 1 } else { slots / 8 * 7 };
+    // An entry with its hash; a place and its control byte, and the 16 more that a table ends with.
+    room * size_of::<(usize, String, Value)>() + slots * (size_of::<usize>() + 1) + 16
+}
+
 /// About how many bytes of heap `value` holds: its texts, and 100-odd bytes for each entry of
 /// an object, which is why a parsed answer takes several times its JSON text.
 pub fn held(value: &Value) -> usize {
-    /// An entry's hash and its place in the index, beside its key and value.
-    const ENTRY: usize = 17;
     match value {
         Value::String(text) => text.capacity(),
         Value::Array(items) => items.capacity() * size_of::<Value>() + items.iter().map(held).sum::<usize>(),
-        Value::Object(map) => map.iter().map(|(key, item)| size_of::<Value>() + size_of::<String>() + ENTRY + key.capacity() + held(item)).sum(),
+        Value::Object(map) => object(map.len()) + map.iter().map(|(key, item)| key.capacity() + held(item)).sum::<usize>(),
         _ => 0,
     }
 }
@@ -71,7 +84,58 @@ fn heaps() -> Option<(usize, usize)> {
     (used > 0).then_some((used, committed))
 }
 
-#[cfg(not(windows))]
+/// glibc's count over all its arenas and the blocks it mapped on their own.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn heaps() -> Option<(usize, usize)> {
+    /// `struct mallinfo2` (malloc.h).
+    #[repr(C)]
+    struct Info {
+        arenas: usize,
+        _free_chunks: usize,
+        _fast_chunks: usize,
+        _mapped_blocks: usize,
+        mapped: usize,
+        _unused: usize,
+        _fast: usize,
+        used: usize,
+        _free: usize,
+        _top: usize,
+    }
+    type MallInfo2 = unsafe extern "C" fn() -> Info;
+    // Asked by name: a glibc before 2.33 doesn't have it, and linking it would require that one.
+    // SAFETY: the name ends in a zero; an unknown one gives null.
+    let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr()) };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: the documented signature of that function.
+    let ask: MallInfo2 = unsafe { std::mem::transmute(found) };
+    // SAFETY: it reads the allocator's own counters under its locks; any thread may call it.
+    let told = unsafe { ask() };
+    Some((told.used + told.mapped, told.arenas + told.mapped))
+}
+
+/// The sum over every malloc zone.
+#[cfg(target_os = "macos")]
+fn heaps() -> Option<(usize, usize)> {
+    /// `malloc_statistics_t` (malloc/malloc.h).
+    #[repr(C)]
+    struct Statistics {
+        _blocks: u32,
+        used: usize,
+        _most: usize,
+        held: usize,
+    }
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut Statistics);
+    }
+    let mut told = Statistics { _blocks: 0, used: 0, _most: 0, held: 0 };
+    // SAFETY: no zone means all of them; the struct is the one it fills.
+    unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut told) };
+    (told.used > 0).then_some((told.used, told.held.max(told.used)))
+}
+
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 fn heaps() -> Option<(usize, usize)> {
     None
 }
@@ -118,7 +182,7 @@ fn report(heap: Option<(usize, usize)>, stores: &[(&'static str, usize)]) -> Val
 /// `{heap: {used_mb, free_mb, committed_mb, unnamed_mb} | null, stores: [{name, mb}]}`. Blocking.
 pub fn read(api: Option<&Api>) -> Value {
     // Windows still counts as committed what the heap already gave back: 301 MB in a process
-    // of 107 (Dec 27 2026). It can never hold more than the process does.
+    // of 107 (Dec 27 2026), and glibc what a trim did. It can never hold more than the process does.
     let private = crate::proc::table().get(&i64::from(std::process::id())).map_or(usize::MAX, |row| row.private as usize);
     report(heaps().map(|(used, committed)| (used, committed.min(private).max(used))), &stores(api))
 }
@@ -134,6 +198,9 @@ mod tests {
         let text = "x".repeat(1_000_000);
         let one = held(&json!({ "path": text }));
         assert!((1_000_000..1_000_400).contains(&one), "{one}");
+        // Room for seven from the fourth on, for fourteen from the eighth on.
+        assert!(object(3) < object(4) && object(4) == object(7) && object(7) < object(8) && object(8) == object(14) && object(14) < object(15));
+        assert_eq!(object(7), 7 * (8 + size_of::<String>() + size_of::<Value>()) + 8 * 9 + 16);
         // Many small entries weigh far more than their text.
         let small = json!((0..1000).map(|n| json!({"a": n, "b": n})).collect::<Vec<_>>());
         assert!(held(&small) > 3 * small.to_string().len(), "{} for {}", held(&small), small.to_string().len());
@@ -157,8 +224,7 @@ mod tests {
         assert!(row["mb"].as_f64().unwrap_or(0.0) >= 8.0, "{out}");
         let sizes: Vec<f64> = out["stores"].as_array().unwrap().iter().filter_map(|row| row["mb"].as_f64()).collect();
         assert!(sizes.is_sorted_by(|a, b| a >= b), "{sizes:?}");
-        if cfg!(windows) {
-            assert!(before.is_some() && out["heap"]["used_mb"].as_f64().unwrap() >= 8.0, "{out}");
-        }
+        let (Some((used, held)), Some(now)) = (before, out["heap"]["used_mb"].as_f64()) else { panic!("no word about the heap: {out}") };
+        assert!(0 < used && used <= held && now >= 8.0, "{used} of {held} before, {out}");
     }
 }
