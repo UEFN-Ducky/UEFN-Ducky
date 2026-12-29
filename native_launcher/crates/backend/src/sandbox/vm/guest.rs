@@ -37,6 +37,9 @@ pub const CAPS_LABEL: &str = "ducky.caps";
 pub const NO_CAPS: &str = "The sandbox box could not be made: this PC's Linux VM can't hold a cap per container.";
 
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// `podman run` of a new box. `--userns=keep-id` copies the whole image the first time a box
+/// starts from it: over 2 minutes for Fedora on a slow Mac, longer for a big template.
+const MAKE_TIMEOUT: Duration = Duration::from_secs(900);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `ducky-<chat id>`: one box per sandbox.
@@ -208,7 +211,7 @@ fn ensure_box_with(engine: &dyn Commands, spec: &BoxSpec, extra: &[String], temp
         }
     }
     let args = run_args(spec, extra, &image);
-    let made = podman(engine, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let made = podman_within(engine, &args.iter().map(String::as_str).collect::<Vec<_>>(), MAKE_TIMEOUT)?;
     // S1.10: rootless crun under cgroupfs refuses any limit. Said once, never retried in a loop.
     if made.exit_code == 126 && String::from_utf8_lossy(&made.stderr).contains("cannot set limits without cgroups") {
         return Err(NO_CAPS.into());
@@ -259,13 +262,17 @@ pub fn remove_box(engine: &dyn Commands, conv_id: &str) -> Result<(), String> {
 }
 
 fn podman(engine: &dyn Commands, args: &[&str]) -> Result<JobResult, String> {
+    podman_within(engine, args, TIMEOUT)
+}
+
+fn podman_within(engine: &dyn Commands, args: &[&str], timeout: Duration) -> Result<JobResult, String> {
     let op = OperationKey(format!("box:{}", SEQ.fetch_add(1, Ordering::Relaxed)));
     let job = JobSpec {
         program: "podman".into(),
         args: args.iter().map(|a| a.to_string()).collect(),
         cwd: None,
         env: Vec::new(),
-        timeout: TIMEOUT,
+        timeout,
     };
     engine.run(&op, &OwnerKey::new("ducky", "box"), &job).map_err(|e| e.to_string())
 }
@@ -295,11 +302,13 @@ mod tests {
         /// While set, `start` is refused as "container state improper" and `.State.Status` says
         /// this; `unpause` and `stop` clear it.
         busy: Mutex<Option<&'static str>>,
+        /// The time each job in `jobs` was given.
+        limits: Mutex<Vec<Duration>>,
     }
 
     impl Podman {
         fn new(state: Option<(bool, String, String, String)>) -> Self {
-            Self { state: Mutex::new(state), jobs: Mutex::new(Vec::new()), refuse_caps: false, busy: Mutex::new(None) }
+            Self { state: Mutex::new(state), jobs: Mutex::new(Vec::new()), refuse_caps: false, busy: Mutex::new(None), limits: Mutex::new(Vec::new()) }
         }
         fn verbs(&self) -> Vec<String> {
             self.jobs.lock().unwrap().iter().map(|j| j[0].clone()).collect()
@@ -316,6 +325,7 @@ mod tests {
                 return done(0, String::new()); // the image is built; image.rs covers building it
             }
             self.jobs.lock().unwrap().push(job.args.clone());
+            self.limits.lock().unwrap().push(job.timeout);
             let mut busy = self.busy.lock().unwrap();
             match a[0] {
                 "container" if a.contains(&"{{.State.Status}}") => done(0, format!("{}\n", busy.unwrap_or("exited"))),
@@ -610,6 +620,17 @@ mod tests {
         let podman = Podman::new(None);
         assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
         assert_eq!(podman.verbs(), ["container", "run"]);
+    }
+
+    #[test]
+    fn a_new_box_gets_the_time_to_copy_a_big_image() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let podman = Podman::new(None);
+        assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
+        assert_eq!(podman.verbs(), ["container", "run"]);
+        assert_eq!(*podman.limits.lock().unwrap(), [TIMEOUT, MAKE_TIMEOUT], "only making it is slow");
+        assert!(MAKE_TIMEOUT >= Duration::from_secs(10 * 60));
     }
 
     #[test]
