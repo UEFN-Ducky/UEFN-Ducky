@@ -1990,8 +1990,8 @@ fn fresh_runner(chat: &str) -> Result<Live, String> {
     runner_for(chat, true)
 }
 
-/// A chat's own machine that isn't made yet is only off: a stack or a container wakes it, and
-/// there is nothing to set up in the Sandbox tab.
+/// A chat's own machine that isn't made yet is only off: its first stack or container makes it,
+/// and there is nothing to set up in the Sandbox tab.
 fn shown(state: MachineState, which: &super::Machine) -> MachineState {
     if state == MachineState::NotSetUp && *which != super::Machine::Shared { MachineState::Stopped } else { state }
 }
