@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use super::panel::refusal;
 use super::vm::engine::{self, Driver, Os};
-use super::vm::{self, Commands, EngineState, JobSpec, Machine, OperationKey, OwnerKey, Vm};
+use super::vm::{self, Commands, EngineState, Health, JobSpec, Machine, OperationKey, OwnerKey, Vm};
 use crate::api::Api;
 use crate::cli::OwnRemoval;
 
