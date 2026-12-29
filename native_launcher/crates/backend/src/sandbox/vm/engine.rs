@@ -4318,11 +4318,11 @@ pub(crate) mod tests {
         assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
         drop(call);
         assert!(e.stop_if_idle(later(3600) + Duration::from_secs(601)), "an idle time after the call it stops");
-        // Every stack tool goes through `stack_call` (and its `stack_call_with`), and it takes the hold.
+        // Every stack tool goes through `stack_call` (and its `stack_call_with`), and its runner has
+        // the hold (stacks.rs `the_vm_stays_up_while_compose_is_on_its_way_into_it`) until it returns.
         let tools = include_str!("../tools.rs");
         let call = &tools[tools.find("fn stack_call_with(").unwrap()..tools.find("async fn stack_tool(").unwrap()];
-        let (held, ran) = (call.find("engine.hold()").expect("stack_call holds the VM"), call.find("f(&ctx").unwrap());
-        assert!(held < ran);
+        assert!(call.find("stacks::live_runner(&me.chat)").unwrap() < call.find("f(&ctx").unwrap() && call.contains("runner: &runner"));
     }
 
     #[test]

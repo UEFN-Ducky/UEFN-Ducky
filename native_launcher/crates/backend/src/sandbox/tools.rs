@@ -1335,9 +1335,6 @@ fn stack_call_with(me: &agent_reads::Caller, sandbox: &std::path::Path, download
         Ok(runner) => runner,
         Err(why) => return down(why),
     };
-    // The VM stays up for the whole call: while `down` stops a stack its containers are no
-    // longer "running", so nothing else held it and the idle stop cut the call (S6.11).
-    let _held = super::vm::engine::started().map(|engine| engine.hold());
     let Some(feed) = scoped_feed() else { return agent_reads::unsupported() };
     let cap_mb = super::resource_control::budgets().containers.memory_mb;
     let images = StackImages { owner: agent_actions::owner(me), chat: me.chat.clone() };
