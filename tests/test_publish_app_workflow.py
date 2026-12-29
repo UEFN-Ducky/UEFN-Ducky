@@ -602,6 +602,18 @@ def test_no_gate_job_may_fail_softly():
         assert builds.release_result([{"name": f"{shown} / walls summary", "conclusion": "failure"}])[0] == "failed"
 
 
+def test_the_linux_gate_runs_every_rust_test():
+    """The walls rows run single filters: without this job a unit test that fails on Linux alone
+    is seen by nobody (the Windows release tests run the workspace on Windows)."""
+    import yaml
+
+    job = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))["jobs"]["linux-rust"]
+    run = job["steps"][-1]["run"]
+    assert "cargo test --no-fail-fast" in run and "--workspace" in run and " -- " not in run  # no filter
+    assert "requirements.txt" in str(job["steps"])  # the start-up test starts the real plugin host
+    assert not job.get("continue-on-error") and not any(s.get("continue-on-error") for s in job["steps"])
+
+
 def test_the_linux_gate_runs_native_walls_on_both_arches_with_tools():
     """S9.5 in the release: x86_64 and aarch64 native cases with report_level escape and the
     leak set (tools on x64, where the runner has KVM), and the AppArmor userns check (Missing,
