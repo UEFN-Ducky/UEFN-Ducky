@@ -71,7 +71,7 @@ pub fn route(level: &Level, vm_engine: bool) -> Result<Route, String> {
 /// on a PC with native walls), the PC's level when no chat is known (`""`). Blocks like
 /// `level()`: call from `spawn_blocking`.
 pub fn this_route(conv_id: &str) -> Result<Route, String> {
-    route_of(conv_id, walls::level::level_for, super::vm::production().is_some())
+    route_of(conv_id, walls::level::level_for, super::vm::production_for(conv_id).is_some())
 }
 
 /// [`route`] for the level `level_of` answers for `conv_id`.

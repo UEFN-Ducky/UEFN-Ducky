@@ -281,7 +281,8 @@ fn vm_ready() -> bool {
 
 /// The VM's readiness from one read of its state, and whether that read is only "no clear
 /// answer" from a VM that was set up here. [`VmReq`] alone can't say that: there it reads as a
-/// VM that isn't installed. Never wakes the machine.
+/// VM that isn't installed. Never wakes the machine. The level is the PC's, so the shared machine
+/// answers for it.
 fn look_at_vm() -> (VmReq, bool) {
     use crate::sandbox::vm::{self, engine::Driver};
     // Not connected: the VM never counts ([`connect_vm`]).

@@ -311,6 +311,7 @@ fn later_line(id: &str) -> Option<Result<String, Failed>> {
 }
 
 /// One step on this PC. `None`: its owner has no public call on main yet (the honest fail).
+/// The check is about the PC, so its steps run in the shared machine.
 fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
     if let Some(line) = later_line(id) {
         return Some(line);

@@ -1583,7 +1583,7 @@ fn helper_name(spec: &Spec) -> String {
 /// Every container made with the copy, the helper left out, each with 'is running'. None:
 /// the engine didn't answer.
 fn users_of(spec: &Spec) -> Option<Vec<(String, bool)>> {
-    let io = super::panel::podman_io()?;
+    let io = super::panel::podman_io(&vm::machine_of(&spec.chat))?;
     let filter = format!("volume={}", spec.volume);
     let out = (io.podman)(&["ps", "-a", "--filter", &filter, "--format", "{{.Names}} {{.State}}"]).stdin(Stdio::null()).output().ok().filter(|out| out.status.success())?;
     let helper = helper_name(spec);
@@ -1592,13 +1592,14 @@ fn users_of(spec: &Spec) -> Option<Vec<(String, bool)>> {
 }
 
 fn connect(spec: &Spec) -> Result<PodmanVm, String> {
-    let engine = vm::vm();
+    let machine = vm::machine_of(&spec.chat);
+    let engine = vm::vm_of(&machine);
     engine.wake().map_err(|error| error.to_string())?;
-    let image = match vm::image::ensure_box_image(&**engine)? {
+    let image = match vm::image::ensure_box_image(&*engine)? {
         vm::image::BoxImage::Ready(tag) => tag,
         vm::image::BoxImage::SettingUp => return Err("The Linux VM is still being set up.".into()),
     };
-    let io = super::panel::podman_io().ok_or("The Linux VM isn't running.")?;
+    let io = super::panel::podman_io(&machine).ok_or("The Linux VM isn't running.")?;
     Ok(PodmanVm { podman: io.podman, helper: helper_name(spec), volume: spec.volume.clone(), image, chat: spec.chat.clone() })
 }
 
@@ -1615,7 +1616,7 @@ fn run(sync: &Arc<Synced>) {
     // The helper goes with the thread (another Ducky's stays); the volume and both folders
     // are kept. It goes before `ended`: a removal then deletes the volume.
     if ended.is_ok() {
-        if let Some(io) = super::panel::podman_io() {
+        if let Some(io) = super::panel::podman_io(&vm::machine_of(&spec.chat)) {
             let _ = (io.podman)(&["rm", "-f", "-t", "0", "--ignore", &helper_name(spec)]).stdin(Stdio::null()).output();
         }
     }
@@ -1693,7 +1694,7 @@ fn follow(sync: &Arc<Synced>) -> Result<(), String> {
         if wanted || dirty && (used || !filled) && Instant::now() >= not_before {
             sync.change(|state| state.copying = true);
             let done = {
-                let _awake = vm::vm().engine().hold();
+                let _awake = vm::vm_of(&vm::machine_of(&spec.chat)).engine().hold();
                 match remote.take().map_or_else(|| connect(spec), Ok) {
                     Ok(vm) => {
                         helper_up = true;
@@ -1960,12 +1961,12 @@ struct Removal;
 
 impl VolumeEngine for Removal {
     fn available(&self) -> bool {
-        super::panel::podman_io().is_some()
+        !vm::engine::every_started().is_empty()
     }
 
     fn remove(&self, engine_name: &str) -> Result<(), String> {
         use super::backup::VolumeIo;
-        super::panel::podman_io().ok_or("The Linux VM isn't running.")?.remove(engine_name)
+        super::panel::podman_io(&vm::machine_with(engine_name)).ok_or("The Linux VM isn't running.")?.remove(engine_name)
     }
 }
 

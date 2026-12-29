@@ -997,10 +997,10 @@ fn args(items: &[&str]) -> Vec<String> {
 }
 
 impl<'c> PodmanStore<'c> {
-    /// The store over this Ducky's machine, built per call like `project_services::inspect_engine`.
-    pub fn this_ducky(cancel: &'c AtomicBool) -> Self {
-        let vm = engine::global();
-        let cmd = engine::podman(vm.os(), &engine::Paths::this_ducky(), vm.machine());
+    /// The store in `machine`, built per call like `project_services::inspect_engine`.
+    pub fn of(machine: &engine::Machine, cancel: &'c AtomicBool) -> Self {
+        let vm = engine::engine_of(machine);
+        let cmd = engine::podman(vm.os(), &engine::Paths::of(machine), vm.machine());
         Self { runner: Box::new(CommandRunner(cmd)), cancel }
     }
 }
@@ -1076,6 +1076,31 @@ impl ImageStore for PodmanStore<'_> {
     }
 }
 
+/// Puts the image `name` of `from` into `to` as well: for what every chat shares (the cluster, the
+/// saved templates) and a chat with a machine of its own. Wakes both. Blocks.
+pub fn carry(name: &str, from: &engine::Machine, to: &engine::Machine) -> Result<(), String> {
+    use super::vm::Commands as _;
+    let (here, there) = (super::vm::vm_of(from), super::vm::vm_of(to));
+    here.wake().and_then(|()| there.wake()).map_err(|e| e.to_string())?;
+    let _held = (here.hold(), there.hold());
+    let go_on = AtomicBool::new(false);
+    carry_between(&PodmanStore::of(from, &go_on), &PodmanStore::of(to, &go_on), name, &staging_dir())
+}
+
+/// [`carry`]; the same image already there is left alone.
+fn carry_between(from: &PodmanStore, to: &PodmanStore, name: &str, staging: &Path) -> Result<(), String> {
+    let id = |store: &PodmanStore| store.runner.run(&args(&["image", "inspect", "--format", "{{.Id}}", &local(name)]), None, None).map(|id| id.trim().to_string());
+    let wanted = id(from)?;
+    if id(to).is_ok_and(|there| there == wanted) {
+        return Ok(());
+    }
+    fs::create_dir_all(staging).map_err(|e| format!("Could not make the staging folder: {e}"))?;
+    let temp = Temp::new(staging, "carry");
+    from.save(name, &temp.0)?;
+    let mut feed = |w: &mut dyn Write| File::open(&temp.0).and_then(|mut file| io::copy(&mut file, w)).map(drop);
+    to.runner.run(&args(&["load"]), Some(&mut feed), None).map(drop)
+}
+
 /// Where imports and exports stage: Ducky's app data, outside every chat's sandbox.
 pub fn staging_dir() -> PathBuf {
     crate::app_data_dir().join("sandbox-image-staging")
@@ -1130,7 +1155,7 @@ fn df_space(out: &str) -> (u64, u64) {
 ///   must not exist; `--private-grant` marks an image that came through a registry grant,
 ///   which is refused unless `--allow-private` is also given.
 pub fn run_transfer(owner: &OwnerKey, args: &[String], cancel: &AtomicBool) -> Result<Value, String> {
-    transfer(&PodmanStore::this_ducky(cancel), owner, args, &staging_dir(), &disk_free, cancel)
+    transfer(&PodmanStore::of(&super::vm::machine_of(&owner.chat), cancel), owner, args, &staging_dir(), &disk_free, cancel)
 }
 
 fn transfer(store: &dyn ImageStore, owner: &OwnerKey, args: &[String], staging: &Path, free: &dyn Fn(&Path) -> u64, cancel: &AtomicBool) -> Result<Value, String> {
@@ -1177,6 +1202,44 @@ mod tests {
     use serde_json::json;
     use std::cell::RefCell;
     use std::io::Write;
+
+    /// A machine with one image or none; what was loaded into it.
+    struct OneImage(Option<&'static str>, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl Runner for OneImage {
+        fn run(&self, args: &[String], feed: Option<Feed>, sink: Option<&mut dyn Write>) -> Result<String, String> {
+            match args[0].as_str() {
+                "image" => self.0.map(|id| format!("{id}\n")).ok_or_else(|| "no such image".into()),
+                "save" => sink.unwrap().write_all(b"the archive").map(|()| String::new()).map_err(|e| e.to_string()),
+                "load" => {
+                    let mut got = Vec::new();
+                    feed.unwrap()(&mut got).unwrap();
+                    self.1.lock().unwrap().push(got);
+                    Ok(String::new())
+                }
+                // `manifest exists`: it is no list.
+                _ => Err(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_is_carried_to_another_machine_once() {
+        let (staging, go_on) = (std::env::temp_dir().join(format!("ducky-carry-{}", crate::api::uuid4())), AtomicBool::new(false));
+        let carried = |from: Option<&'static str>, to: Option<&'static str>| {
+            let loaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let store = |image| PodmanStore { runner: Box::new(OneImage(image, loaded.clone())), cancel: &go_on };
+            let done = carry_between(&store(from), &store(to), "ducky-1a2b3c4d/api:1", &staging);
+            let loaded = loaded.lock().unwrap().clone();
+            (done.is_ok(), loaded)
+        };
+        assert_eq!(carried(Some("aaa"), None), (true, vec![b"the archive".to_vec()]));
+        assert_eq!(carried(Some("aaa"), Some("old")).1.len(), 1, "built again under the same name");
+        assert_eq!(carried(Some("aaa"), Some("aaa")), (true, Vec::new()), "it is there already");
+        assert_eq!(carried(None, None), (false, Vec::new()));
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "the file between them is gone");
+        let _ = fs::remove_dir_all(&staging);
+    }
 
     fn owner() -> OwnerKey {
         OwnerKey::new("b2e65e88-ecd9", "box")

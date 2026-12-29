@@ -326,7 +326,9 @@ fn check(engine: Option<&dyn Engine>, resolver: &dyn Resolver, kept: &Path, imag
         return Verdict::unknown(&known, ASLEEP);
     }
     let _held = engine.hold();
-    let checker = Checker { engine, resolver, owner: OwnerKey::new("ducky-signatures", "") };
+    // The checker's image is fetched into the machine that runs it: the owner's.
+    let owner = OwnerKey::new(engine.which().chat().unwrap_or("ducky-signatures"), "");
+    let checker = Checker { engine, resolver, owner };
     let digests = match checker.digests(&r, &known) {
         Ok(digests) => digests,
         Err(why) => return Verdict::unknown(&known, why),
@@ -641,7 +643,7 @@ pub fn allowed(chat: &str, image: &str, digest: &str) -> Result<(), String> {
     let mut book = read_book(&rules_file())?;
     let Some(rules) = book.remove(chat) else { return Ok(()) };
     let verdict = || {
-        let engine = super::vm::production();
+        let engine = super::vm::production_for(chat);
         check(engine.as_deref(), super::registry::shared(), &kept_file(), image, digest, true)
     };
     let tag_digest = |name: &str| store_digest(chat, name);
@@ -769,11 +771,12 @@ fn rules_answer(rules: &Path, args: &Fields, look: &dyn Fn(&str) -> Verdict) -> 
     after.unwrap_or_else(|why| refusal("unknown", why, None))
 }
 
-/// One image's verdict for the tab or an agent: queued, and a sleeping VM stays asleep.
-fn look(image: &str) -> Verdict {
+/// One image's verdict for the tab (`chat` "") or a chat: queued, and a sleeping VM stays asleep.
+fn look(chat: &str, image: &str) -> Verdict {
     let _turn = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
-    let engine = super::vm::production();
-    check(engine.as_deref(), super::registry::shared(), &kept_file(), image, "", false)
+    let (name, machine) = super::inventory::find_image(image, chat);
+    let engine = super::vm::production_of(&machine);
+    check(engine.as_deref(), super::registry::shared(), &kept_file(), &name, "", false)
 }
 
 /// The tab's calls; `name` is the panel method.
@@ -782,8 +785,8 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
         return later;
     }
     tokio::task::spawn_blocking(move || match name {
-        "sandbox_image_signature" => look(said(&args, "image")).json(None),
-        "sandbox_signature_rules" => rules_answer(&rules_file(), &args, &look),
+        "sandbox_image_signature" => look("", said(&args, "image")).json(None),
+        "sandbox_signature_rules" => rules_answer(&rules_file(), &args, &|image| look(said(&args, "chat_id"), image)),
         "sandbox_allowed_images" => images_answer(&rules_file(), &args),
         _ => super::panel::unsupported(name),
     })
@@ -815,11 +818,11 @@ pub async fn agent(args: Value, who: Value) -> Value {
         };
         let ask = |action: &str| Fields::from_iter([("action".to_string(), json!(action)), ("image".to_string(), json!(image)), ("chat_id".to_string(), json!(me.chat))]);
         if !image.is_empty() {
-            return rules_answer(&rules_file(), &ask("check"), &look);
+            return rules_answer(&rules_file(), &ask("check"), &|image| look(&me.chat, image));
         }
         let mut out = images_answer(&rules_file(), &ask("list"));
         if out["ok"] == true {
-            out["signers"] = rules_answer(&rules_file(), &ask("list"), &look)["rules"].take();
+            out["signers"] = rules_answer(&rules_file(), &ask("list"), &|image| look(&me.chat, image))["rules"].take();
         }
         out
     })

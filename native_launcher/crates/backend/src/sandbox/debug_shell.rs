@@ -22,7 +22,7 @@ use super::panel::{refusal, unsupported};
 use super::rows;
 use super::vm::caps::{limit_flags, CapsLevel};
 use super::vm::image::{box_image, ensure_box_image, BoxImage};
-use super::vm::{self, Commands, JobResult, JobSpec, OperationKey, OwnerKey};
+use super::vm::{self, Commands, JobResult, JobSpec, Machine, OperationKey, OwnerKey};
 use crate::api::Api;
 use crate::terminals::manager::{shell_title, MANAGER, NO_VM, START_IT_FIRST};
 
@@ -131,17 +131,18 @@ fn last_words(out: &JobResult) -> String {
     said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("Podman gave no reason.").to_string()
 }
 
-/// Makes Ducky's image as a tab job: longer than a call from the page lives.
-fn make_image() -> Value {
-    let work = || {
-        let Some(engine) = vm::production() else { return failed(NO_VM) };
+/// Makes Ducky's image in `machine` as a tab job: longer than a call from the page lives.
+fn make_image(machine: Machine) -> Value {
+    let job = format!("tab-debug-helper{}", machine.chat().map(|chat| format!("-{chat}")).unwrap_or_default());
+    let work = move || {
+        let Some(engine) = vm::production_of(&machine) else { return failed(NO_VM) };
         match ensure_box_image(engine.as_ref()) {
             Ok(BoxImage::Ready(_)) => json!({"ok": true}),
             Ok(BoxImage::SettingUp) => refusal("setting_up", "Ducky's image is still being made.".into(), None),
             Err(why) => failed(why),
         }
     };
-    let _ = super::tab_job("tab-debug-helper".into(), Box::new(work));
+    let _ = super::tab_job(job, Box::new(work));
     refusal("setting_up", "Ducky is making the image with the debug tools (a few minutes, only the first time).".into(), Some("Try again when it is done."))
 }
 
@@ -158,21 +159,22 @@ fn user_of(engine: &dyn Commands, id: &str, level: CapsLevel, image: &str) -> Re
 fn image_ready(engine: &dyn Commands) -> Result<String, Value> {
     let image = box_image();
     let there = podman(engine, &["image", "exists", &image].map(String::from), STEP).map_err(failed)?;
-    if there.exit_code == 0 { Ok(image) } else { Err(make_image()) }
+    if there.exit_code == 0 { Ok(image) } else { Err(make_image(engine.which())) }
 }
 
 /// Goes with the terminal: a closed one leaves its helper running in the VM otherwise.
 struct Ends {
+    machine: Machine,
     helper: String,
     hold: Option<Box<dyn Any + Send>>,
 }
 
 impl Drop for Ends {
     fn drop(&mut self) {
-        let (helper, hold) = (std::mem::take(&mut self.helper), self.hold.take());
+        let (machine, helper, hold) = (self.machine.clone(), std::mem::take(&mut self.helper), self.hold.take());
         // Off this thread: it may be an async one. The VM stays up until the helper is gone.
         std::thread::spawn(move || {
-            let _ = vm::podman_quiet(&["rm", "-f", "-t", "0", "--ignore", &helper].map(String::from));
+            let _ = vm::podman_quiet(&machine, &["rm", "-f", "-t", "0", "--ignore", &helper].map(String::from));
             drop(hold);
         });
     }
@@ -186,19 +188,19 @@ struct Open {
 
 /// Everything before the terminal itself. Blocking.
 fn prepare(row: &Row) -> Result<Open, Value> {
-    use vm::engine::{self, Paths};
     joinable(row)?;
-    let engine = vm::production().ok_or_else(|| failed(NO_VM))?;
+    let machine = inventory::machine_of(row);
+    let engine = vm::production_of(&machine).ok_or_else(|| failed(NO_VM))?;
     let image = image_ready(engine.as_ref())?;
-    let level = vm::caps_level();
+    let level = vm::caps_level(&machine);
     let user = user_of(engine.as_ref(), &row.id, level, &image)?;
-    let started = engine::started().ok_or_else(|| failed(NO_VM))?;
-    let client = engine::podman(started.os(), &Paths::this_ducky(), started.machine());
+    let started = vm::engine::started_of(&machine).ok_or_else(|| failed(NO_VM))?;
+    let client = vm::podman_of(&machine).ok_or_else(|| failed(NO_VM))?;
     let helper = format!("ducky-debug-{}", crate::api::uuid4());
     let mut argv = vec![client.program.to_string_lossy().into_owned()];
     argv.extend(client.first_args);
     argv.extend(shell_args(&row.id, &user, level, &image, &helper));
-    Ok(Open { argv, env: client.env, ends: Ends { helper, hold: Some(Box::new(started.hold())) } })
+    Ok(Open { argv, env: client.env, ends: Ends { machine, helper, hold: Some(Box::new(started.hold())) } })
 }
 
 /// The tab's calls; `name` is the panel method. `sandbox_debug_shell(row_id)` answers what
@@ -241,10 +243,11 @@ pub async fn agent(args: Value, who: Value) -> Value {
         Err(no) => return no,
     };
     tokio::task::spawn_blocking(move || {
-        let Some(engine) = vm::production() else { return failed(NO_VM) };
+        let machine = inventory::machine_of(&row);
+        let Some(engine) = vm::production_of(&machine) else { return failed(NO_VM) };
         let ready = joinable(&row).and_then(|()| image_ready(engine.as_ref()));
         match ready {
-            Ok(image) => run_one(engine.as_ref(), &row.id, vm::caps_level(), &image, &command).unwrap_or_else(|no| no),
+            Ok(image) => run_one(engine.as_ref(), &row.id, vm::caps_level(&machine), &image, &command).unwrap_or_else(|no| no),
             Err(no) => no,
         }
     })

@@ -92,7 +92,7 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
         answer["worktrees_removed"] = json!(gitops::remove_worktrees(conv_id).await);
     }
     if todo.vm_box && why == Why::Unused {
-        if vm_is_up().await {
+        if vm_is_up(conv_id).await {
             answer["box_removed"] = json!(remove_box(conv_id).await == Ok(true));
             answer["networks_left"] = leave_networks(conv_id).await;
         }
@@ -145,9 +145,10 @@ async fn forget_made(conv_id: &str) {
     .await;
 }
 
-/// The VM answers without being started. Never set up: it does not.
-async fn vm_is_up() -> bool {
-    tokio::task::spawn_blocking(|| !super::vm_asleep(super::vm::production().as_deref())).await.unwrap_or(false)
+/// The chat's machine answers without being started. Never set up: it does not.
+async fn vm_is_up(conv_id: &str) -> bool {
+    let cid = conv_id.to_string();
+    tokio::task::spawn_blocking(move || !super::vm_asleep(super::vm::production_for(&cid).as_deref())).await.unwrap_or(false)
 }
 
 /// Everything Ducky saved for a chat's sandbox outside its folder ([`forget_made`]), the
@@ -193,8 +194,7 @@ async fn close_terminals_in(api: &Arc<Api>, conv_id: &str) -> Vec<String> {
 #[cfg(test)]
 pub(crate) static TEST_BOXES: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// The chat's box in Ducky's Linux VM; `Ok(false)` when there is no VM engine on this PC,
-/// or its machine was never made (no box can be in it, and asking would set the VM up).
+/// The chat's box in its machine; `Ok(false)` when there is no VM engine on this PC, or the machine was never made (no box can be in it, and asking would set the VM up).
 async fn remove_box(conv_id: &str) -> Result<bool, String> {
     #[cfg(test)]
     if TEST_BOXES.lock().unwrap_or_else(|p| p.into_inner()).remove(conv_id) {
@@ -203,10 +203,11 @@ async fn remove_box(conv_id: &str) -> Result<bool, String> {
     let cid = conv_id.to_string();
     tokio::task::spawn_blocking(move || {
         use super::vm::engine::{Driver, PodmanDriver};
-        if !PodmanDriver::for_this_ducky().set_up_before() {
+        let machine = super::vm::machine_of(&cid);
+        if !PodmanDriver::for_machine(&machine).set_up_before() {
             return Ok(false);
         }
-        match super::vm::production() {
+        match super::vm::production_of(&machine) {
             Some(engine) => super::vm::guest::remove_box(engine.as_ref(), &cid).map(|()| true),
             None => Ok(false),
         }
@@ -220,14 +221,15 @@ async fn remove_box(conv_id: &str) -> Result<bool, String> {
 async fn leave_networks(conv_id: &str) -> Value {
     let Ok(sandbox) = paths::sandbox_dir(conv_id, false) else { return json!([]) };
     let cid = conv_id.to_string();
-    let engine = || {
+    let machine = super::vm::machine_of(conv_id);
+    let engine = move || {
         use super::vm::engine::{Driver, PodmanDriver};
-        PodmanDriver::for_this_ducky().set_up_before().then(super::vm::production).flatten()
+        PodmanDriver::for_machine(&machine).set_up_before().then(|| super::vm::production_of(&machine)).flatten()
     };
     tokio::task::spawn_blocking(move || leave_networks_in(&sandbox, &cid, engine)).await.unwrap_or_else(|error| json!({"error": error.to_string()}))
 }
 
-fn leave_networks_in(sandbox: &Path, conv_id: &str, engine: impl FnOnce() -> Option<Box<dyn super::vm::Engine>>) -> Value {
+pub(super) fn leave_networks_in(sandbox: &Path, conv_id: &str, engine: impl FnOnce() -> Option<Box<dyn super::vm::Engine>>) -> Value {
     use super::vm::networks::{self, Chat, Ledger};
     let ledger = Ledger::beside(sandbox);
     let owner = super::vm::OwnerKey::new(conv_id, "network");
@@ -269,7 +271,7 @@ mod tests {
         let chat = &source[source.find("async fn chat_with(").unwrap()..];
         let unused = &chat[chat.find("if todo.vm_box && why == Why::Unused {").unwrap()..chat.find("} else if todo.vm_box {").unwrap()];
         assert!(!unused.contains("clear_chat_clusters") && !unused.contains("forget_choices"), "{unused}");
-        let (up, asked) = (unused.find("if vm_is_up().await {").unwrap(), unused.find("remove_box(").unwrap());
+        let (up, asked) = (unused.find("if vm_is_up(conv_id).await {").unwrap(), unused.find("remove_box(").unwrap());
         assert!(up < asked && asked < unused.find("leave_networks(").unwrap(), "a sleeping VM is asked nothing: {unused}");
         let made = &source[source.find("async fn forget_made(").unwrap()..];
         assert!(!made[..made.find("\n}\n").unwrap()].contains("env_store"));
@@ -411,7 +413,7 @@ mod tests {
         let source = include_str!("teardown.rs");
         let body = &source[source.find("async fn remove_box(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let (made, asked) = (body.find("if !PodmanDriver::for_this_ducky().set_up_before() {").unwrap(), body.find("super::vm::production()").unwrap());
+        let (made, asked) = (body.find("if !PodmanDriver::for_machine(&machine).set_up_before() {").unwrap(), body.find("super::vm::production_of(&machine)").unwrap());
         assert!(made < asked, "the file check comes before anything that can wake the VM");
     }
 

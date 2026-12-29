@@ -325,6 +325,12 @@ pub const HOST_CHAIN: &str = "DUCKY-HOST";
 pub const INSTALL_IPTABLES: &str = "command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 || dnf -y install --best iptables-nft";
 /// `nft` for the home-network block (`windows::lan_script`), and the kernel parts its rules need.
 pub const INSTALL_NFT: &str = "command -v nft >/dev/null 2>&1 || dnf -y install --best nftables";
+/// How long a program of the guest's user may take to end when the machine stops. Podman's
+/// network helper (`pasta`) sometimes ignores the stop signal, and Fedora then waits 45 s before
+/// it ends it: a machine that switches itself off stayed on that much longer (seen live). A
+/// container keeps its own stop time: Podman sets it on the container's scope. Written once, on a
+/// machine made before this too; a failure is no reason to refuse the firewall below it.
+pub const STOP_LIMIT: &str = r#"f=/etc/systemd/user.conf.d/50-ducky.conf; grep -qsx 'DefaultTimeoutStopSec=15s' $f || { mkdir -p ${f%/*} && printf '[Manager]\nDefaultTimeoutStopSec=15s\n' > $f && systemctl reload 'user@*.service'; } || true"#;
 /// One apply at a time in the guest: every process that finds the VM ready re-applies the
 /// block, and two at once flushed each other's chain between a refill and its read-back
 /// (`ip6tables: Bad rule (does a matching rule exist in that chain?)`).
@@ -355,7 +361,7 @@ pub fn host_block_rules(addresses: &[std::net::IpAddr]) -> String {
 pub fn host_block_rules_for(vm_type: &str, addresses: &[std::net::IpAddr]) -> String {
     // The guest image's provisioning installs iptables-nft; a VM made before that (or whose
     // install failed) gets it here. No iptables after this, no rules: the apply fails.
-    let mut lines = vec!["set -e".to_string(), INSTALL_IPTABLES.to_string(), ONE_APPLY.to_string(), INSTALL_NFT.to_string(), super::windows::LAN_MODULES_SCRIPT.to_string(), super::windows::bridge_default_script()];
+    let mut lines = vec!["set -e".to_string(), INSTALL_IPTABLES.to_string(), ONE_APPLY.to_string(), INSTALL_NFT.to_string(), super::windows::LAN_MODULES_SCRIPT.to_string(), super::windows::bridge_default_script(), STOP_LIMIT.to_string()];
     for table in ["iptables", "ip6tables"] {
         lines.push(format!("{table} -N {HOST_CHAIN} 2>/dev/null || true"));
         lines.push(format!("{table} -F {HOST_CHAIN}"));
@@ -658,6 +664,28 @@ mod tests {
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines[..2], ["set -e", INSTALL_IPTABLES]);
         assert!(!INSTALL_IPTABLES.contains("|| true"));
+    }
+
+    #[test]
+    #[cfg(unix)] // a real shell
+    fn a_program_that_ignores_the_stop_holds_the_machine_for_seconds_only() {
+        for vm in [VZ, QEMU] {
+            assert!(host_block_rules_for(vm, &[]).contains(STOP_LIMIT), "every start, so a machine made earlier gets it too");
+        }
+        let dir = std::env::temp_dir().join(format!("ducky-stop-limit-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).display().to_string();
+        let run = |systemctl: &str| {
+            let script = STOP_LIMIT.replace("/etc/systemd", &at("systemd"));
+            let script = format!("set -e\nsystemctl() {{ echo \"$@\" >> {}; {systemctl}; }}\n{script}\necho went on\n", at("asked"));
+            let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "went on\n", "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run("false"); // a systemd that can't reload: the next start of the machine reads it
+        run("true");
+        assert_eq!(std::fs::read_to_string(dir.join("systemd/user.conf.d/50-ducky.conf")).unwrap(), "[Manager]\nDefaultTimeoutStopSec=15s\n");
+        assert_eq!(std::fs::read_to_string(dir.join("asked")).unwrap(), "reload user@*.service\n", "asked once, not on every start");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

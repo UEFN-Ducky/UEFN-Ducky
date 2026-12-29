@@ -203,6 +203,11 @@ pub trait Commands {
     fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
         None
     }
+    /// Which of Ducky's machines this engine runs in, for what lies beside it (its Podman client,
+    /// its caps, a build of the same image under way).
+    fn which(&self) -> super::Machine {
+        super::Machine::Shared
+    }
 }
 
 /// Health: read-only, never wakes a sleeping engine.
@@ -271,6 +276,9 @@ impl<T: Commands + ?Sized> Commands for std::sync::Arc<T> {
     }
     fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
         (**self).hold()
+    }
+    fn which(&self) -> super::Machine {
+        (**self).which()
     }
 }
 impl<T: Health + ?Sized> Health for std::sync::Arc<T> {

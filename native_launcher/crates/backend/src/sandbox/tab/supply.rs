@@ -95,7 +95,7 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
     // The store only (`Registry::peek`): asking the registry pulls the image.
     match reg.peek(&owner, &image) {
         Ok(resolved) => {
-            preview["image"] = reg.image_info(&image).unwrap_or(Value::Null);
+            preview["image"] = reg.image_info(&owner, &image).unwrap_or(Value::Null);
             stored_platform(&mut preview, &reg.platform);
             preview["cached"] = resolved.cached.into();
             preview["describe"] = reg.describe(&image, &resolved).into();

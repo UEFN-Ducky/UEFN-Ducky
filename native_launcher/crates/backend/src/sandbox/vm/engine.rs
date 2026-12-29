@@ -2591,7 +2591,8 @@ pub fn engine_of(machine: &Machine) -> Arc<VmEngine> {
     }
     let driver = PodmanDriver::for_machine(machine);
     let engine = VmEngine::new(driver.os, driver.machine.clone(), Box::new(driver), PATIENCE, super::idle::setting());
-    // The shared inventory lists the shared machine: another one's start and stop say nothing about it.
+    // The inventory's one state word is the shared machine's; it looks at this one itself with each
+    // listing (`inventory::Machines`).
     let _ = engine.inventory_source.set(Box::new(|| None));
     own.insert(chat.clone(), Box::leak(Box::new(OwnEngine { engine: Arc::clone(&engine), look: super::pod_stats::Look::new() })));
     drop(own);
@@ -2620,9 +2621,18 @@ pub fn every_started() -> Vec<(Machine, Arc<VmEngine>)> {
     shared.into_iter().chain(own_engines().iter().map(|(chat, own)| (Machine::Own(chat.clone()), Arc::clone(&own.engine)))).collect()
 }
 
-/// The engine when this run made one (never makes it).
+/// The shared machine's engine when this run made one (never makes it). For what a chat runs ask
+/// [`started_of`].
 pub fn started() -> Option<&'static Arc<VmEngine>> {
     GLOBAL.get()
+}
+
+/// [`started`] for one machine.
+pub fn started_of(machine: &Machine) -> Option<Arc<VmEngine>> {
+    match machine {
+        Machine::Shared => started().cloned(),
+        Machine::Own(chat) => own_engines().get(chat).map(|own| Arc::clone(&own.engine)),
+    }
 }
 
 pub const NO_UPDATE: &str = "The sandbox VM already runs on the newest engine this Ducky has.";

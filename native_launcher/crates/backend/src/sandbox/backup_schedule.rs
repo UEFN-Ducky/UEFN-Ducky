@@ -30,7 +30,7 @@ use super::health_watch::{self, Running};
 use super::notices;
 use super::panel::{arg, refusal};
 use super::tab::data::{all_backups, backup_id, backups_dir, new_backup_id};
-use super::vm::EngineState;
+use super::vm::{EngineState, Health as _};
 use super::volumes::{User, Volume, VolumeKey};
 use crate::api::Api;
 
@@ -262,6 +262,8 @@ struct Pc<'a> {
     hold: Hold<'a>,
     /// Says which volume is at work.
     at: &'a dyn Fn(&VolumeKey),
+    /// The machine with this volume runs. One that sleeps is left asleep, its volumes for later.
+    awake: &'a dyn Fn(&VolumeKey) -> bool,
 }
 
 /// How one volume's turn ended.
@@ -273,10 +275,10 @@ struct Done {
     gave_up: bool,
 }
 
-/// One look: every due volume in turn, or only `only`, due or not. The VM is awake.
+/// One look: every due volume in a machine that is awake, in turn, or only `only`, due or not.
 fn run(path: &Path, pc: &Pc, only: Option<&VolumeKey>) -> Result<Vec<Done>, String> {
     let before = load(path)?;
-    for e in before.volumes.iter().filter(|e| !e.down.is_empty()) {
+    for e in before.volumes.iter().filter(|e| !e.down.is_empty() && (pc.awake)(&e.key)) {
         // Ducky ended while they were stopped. Tried once: one that is gone never starts.
         if let Err(why) = start_again(path, pc, &e.key, &e.down) {
             tracing::warn!(%why, "stopped for a backup and still down");
@@ -302,7 +304,7 @@ fn run(path: &Path, pc: &Pc, only: Option<&VolumeKey>) -> Result<Vec<Done>, Stri
     for key in saved.volumes.iter().filter(due).map(|e| &e.key) {
         // The one before it may have taken an hour: what counts is the rule of now.
         let Some(e) = load(path)?.entry(key).filter(|e| e.rule.every != Every::Off).cloned() else { continue };
-        let Some(v) = (pc.find)(key) else { continue };
+        let Some(v) = (pc.find)(key).filter(|_| (pc.awake)(key)) else { continue };
         (pc.at)(key);
         let began = Instant::now();
         let out = make(path, pc, &v, &e.rule);
@@ -412,8 +414,14 @@ fn remove(manifest: &Path) {
 
 // ---------------------------------------------------------------- this PC
 
+/// Any machine is; which volume can be copied is asked again for each ([`has_awake`]).
 fn awake() -> bool {
-    super::vm::production().is_some_and(|engine| engine.state() == EngineState::Ready)
+    super::vm::every_vm().iter().any(|(_, vm)| vm.state() == EngineState::Ready)
+}
+
+/// The machine that has `chat`'s volumes is awake.
+fn has_awake(chat: &str) -> bool {
+    super::vm::production_for(chat).is_some_and(|engine| engine.state() == EngineState::Ready)
 }
 
 /// This thread, and what it starts, only take what the PC has left over.
@@ -433,10 +441,9 @@ fn stand_back() {
 }
 
 /// Podman at idle priority: on Windows a program doesn't take its starter's thread priority.
-fn quiet_podman(os: super::vm::engine::Os, machine: &str, args: &[&str]) -> std::process::Command {
-    use super::vm::engine::{self, Paths};
+fn quiet_podman(podman: &super::vm::engine::EngineCmd, args: &[&str]) -> std::process::Command {
     #[allow(unused_mut)]
-    let mut cmd = engine::podman(os, &Paths::this_ducky(), machine).command(args);
+    let mut cmd = podman.command(args);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000 | 0x0000_0040); // CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS
     cmd
@@ -445,12 +452,19 @@ fn quiet_podman(os: super::vm::engine::Os, machine: &str, args: &[&str]) -> std:
 /// [`run`] on this PC, on a thread of its own that ends with it.
 fn work(turn: Turn, only: Option<VolumeKey>) {
     let Ok(store) = containers::live_volumes() else { return };
-    let Some(engine) = super::vm::engine::started() else { return };
-    let _awake = engine.hold();
-    let (os, machine) = (engine.os(), engine.machine().to_string());
+    // Every machine that is awake stays so until the last copy is made.
+    let ready: Vec<_> = super::vm::every_vm().into_iter().filter(|(_, vm)| vm.state() == EngineState::Ready).collect();
+    if ready.is_empty() {
+        return;
+    }
+    let _awake: Vec<_> = ready.iter().map(|(_, vm)| vm.engine().hold()).collect();
+    let io = backup::MachineIo(|machine: &super::vm::Machine| {
+        let podman = ready.iter().find(|(there, _)| there == machine)?.1.podman();
+        Some(backup::PodmanIo { podman: Box::new(move |args: &[&str]| quiet_podman(&podman, args)) })
+    });
     let find = |key: &VolumeKey| store.list(&key.chat).into_iter().find(|v| v.key == *key);
     let pc = Pc {
-        io: &backup::PodmanIo { podman: Box::new(move |args: &[&str]| quiet_podman(os, &machine, args)) },
+        io: &io,
         crew: &backup::LiveCrew,
         find: &find,
         // One nobody has looked at yet is measured, so the room for it is known.
@@ -471,6 +485,11 @@ fn work(turn: Turn, only: Option<VolumeKey>) {
                 .map_err(|no| no["error"].as_str().unwrap_or("The disk is nearly full.").to_string())
         },
         at: &|key| *self::turn() = Some(Some(key.clone())),
+        // One that woke since this look began is the next look's: nothing holds it up here.
+        awake: &|key| {
+            let machine = super::vm::machine_of(&key.chat);
+            ready.iter().any(|(there, vm)| *there == machine && vm.state() == EngineState::Ready)
+        },
     };
     stand_back();
     match run(&path(), &pc, only.as_ref()) {
@@ -565,7 +584,8 @@ struct Page<'a> {
     volumes: &'a [Volume],
     now: u64,
     next_day: NextDay<'a>,
-    awake: bool,
+    /// The machine of this chat's volumes runs.
+    awake: &'a dyn Fn(&str) -> bool,
     /// Backs this volume up in the background, or says why not.
     begin: &'a dyn Fn(&VolumeKey) -> Result<(), Value>,
 }
@@ -582,7 +602,7 @@ fn answer(path: &Path, args: &Fields, page: &Page) -> Value {
         Ok(saved) => saved,
         Err(why) => return refusal("unavailable", why, Some("Try again.")),
     };
-    let one = |v: &Volume, saved: &Saved| shown(v, saved.entry(&v.key), page.now, page.next_day, page.awake);
+    let one = |v: &Volume, saved: &Saved| shown(v, saved.entry(&v.key), page.now, page.next_day, (page.awake)(&v.key.chat));
     if action == "get" && id.is_empty() {
         let all: Vec<Value> = page.volumes.iter().filter(|v| saved.entry(&v.key).is_some()).map(|v| one(v, &saved)).collect();
         return json!({"ok": true, "schedules": all});
@@ -629,7 +649,7 @@ fn answer(path: &Path, args: &Fields, page: &Page) -> Value {
 }
 
 fn begin(key: &VolumeKey) -> Result<(), Value> {
-    if !awake() {
+    if !has_awake(&key.chat) {
         return Err(refusal("disconnected", "The Linux machine is asleep; nothing ran.".into(), Some("The backup is made when it runs next, or start it in the Sandbox tab.")));
     }
     let turn = Turn::take(Some(key.clone())).ok_or_else(|| refusal("busy", "Another scheduled backup runs now.".into(), Some("Try again when it is done.")))?;
@@ -644,7 +664,7 @@ pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
             Ok(store) => store.chats().iter().flat_map(|chat| store.list(chat)).collect(),
             Err(why) => return refusal("unavailable", why, Some("Try again.")),
         };
-        answer(&path(), &args, &Page { volumes: &volumes, now: now_secs(), next_day: &next_midnight, awake: awake(), begin: &begin })
+        answer(&path(), &args, &Page { volumes: &volumes, now: now_secs(), next_day: &next_midnight, awake: &has_awake, begin: &begin })
     })
     .await
     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
@@ -678,6 +698,7 @@ mod tests {
         up: RefCell<Vec<User>>,
         said: RefCell<Vec<String>>,
         bad_start: Cell<bool>,
+        awake: Cell<bool>,
     }
 
     impl VolumeIo for Fake {
@@ -743,6 +764,7 @@ mod tests {
                 up: RefCell::default(),
                 said: RefCell::default(),
                 bad_start: Cell::new(false),
+                awake: Cell::new(true),
             }
         }
 
@@ -760,7 +782,7 @@ mod tests {
 
         fn ask(&self, args: Value) -> Value {
             let volumes = self.volumes();
-            answer(&self.file(), args.as_object().unwrap(), &Page { volumes: &volumes, now: self.now.get(), next_day: &utc, awake: true, begin: &|_| Ok(()) })
+            answer(&self.file(), args.as_object().unwrap(), &Page { volumes: &volumes, now: self.now.get(), next_day: &utc, awake: &|_| true, begin: &|_| Ok(()) })
         }
 
         fn set(&self, rule: Value) -> Value {
@@ -786,6 +808,7 @@ mod tests {
                 next_day: &utc,
                 hold: &|_, _| Ok(None),
                 at: &|_| {},
+                awake: &|_| self.awake.get(),
             };
             run(&self.file(), &pc, only).unwrap()
         }
@@ -1002,7 +1025,7 @@ mod tests {
         let pc = Fake::new("asleep");
         pc.set(json!({"every": "day"}));
         let volumes = pc.volumes();
-        let page = Page { volumes: &volumes, now: T0 + 3 * DAY, next_day: &utc, awake: false, begin: &|_| Err(refusal("disconnected", "asleep".into(), None)) };
+        let page = Page { volumes: &volumes, now: T0 + 3 * DAY, next_day: &utc, awake: &|_| false, begin: &|_| Err(refusal("disconnected", "asleep".into(), None)) };
         let ask = |action: &str| answer(&pc.file(), json!({"action": action, "volume_id": volumes[0].engine}).as_object().unwrap(), &page);
         let state = ask("get")["schedule"].clone();
         assert_eq!((&state["awake"], &state["due_since"]), (&json!(false), &json!(T0 + DAY)));
@@ -1013,6 +1036,18 @@ mod tests {
         for wakes in ["ensure_ready", "ensure_started", "vm_start"] {
             assert!(!source.contains(wakes), "{wakes}");
         }
+    }
+
+    /// Another machine is awake, this volume's sleeps: no copy, and no try is used up.
+    #[test]
+    fn a_volume_in_a_machine_that_sleeps_waits_for_it() {
+        let pc = Fake::new("other-asleep");
+        pc.set(json!({"every": "day"}));
+        pc.awake.set(false);
+        assert_eq!(pc.look(T0 + DAY), 0);
+        assert!(pc.said.borrow().is_empty() && pc.state()["failed"].is_null());
+        pc.awake.set(true);
+        assert_eq!(pc.look(T0 + DAY + HOUR), 1);
     }
 
     #[test]

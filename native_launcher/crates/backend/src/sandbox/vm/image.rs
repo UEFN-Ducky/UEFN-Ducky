@@ -105,6 +105,8 @@ pub fn recipe_for(os: &BoxOs) -> String {
 
 /// The build running in this process, and its answer once it ended.
 struct Flight {
+    /// The machine it is made in: another one doesn't have it.
+    which: super::Machine,
     tag: String,
     answer: Mutex<Option<Result<BoxImage, String>>>,
     ended: Condvar,
@@ -216,7 +218,7 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
         }
         let mut slot = FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
         let Some(flight) = slot.clone() else {
-            let flight = Arc::new(Flight { tag: tag.clone(), answer: Mutex::new(None), ended: Condvar::new() });
+            let flight = Arc::new(Flight { which: engine.which(), tag: tag.clone(), answer: Mutex::new(None), ended: Condvar::new() });
             *slot = Some(Arc::clone(&flight));
             drop(slot);
             let landing = Landing(flight);
@@ -234,10 +236,10 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
         while answer.is_none() {
             answer = flight.ended.wait(answer).unwrap_or_else(|p| p.into_inner());
         }
-        if flight.tag == tag {
+        if flight.tag == tag && flight.which == engine.which() {
             return answer.clone().unwrap_or(Ok(BoxImage::SettingUp));
         }
-        // Another OS's build ended: this one's turn.
+        // Another OS's build ended, or one in another machine: this one's turn.
     }
 }
 

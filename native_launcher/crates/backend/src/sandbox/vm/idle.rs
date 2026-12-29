@@ -203,19 +203,22 @@ pub fn watch(engine: Arc<VmEngine>, machine: Machine) {
                 return;
             }
             let shared = machine == Machine::Shared;
+            // One repair looks at every machine: the shared one's watch asks for it, where it is used.
+            let speaks = shared || engine::started().is_none();
             if let Some(gap) = before.gap(health_watch::Mark::now(), wait) {
                 clock.slept(gap.counted);
-                if shared {
+                if speaks {
                     health_watch::woke(gap);
                 }
             }
             if way_out.changed(health_watch::way_out()) {
-                if shared {
-                    health_watch::network_changed();
-                } else {
+                if !shared {
                     // The new network needs a moment, as in `health_watch`.
                     std::thread::sleep(NETWORK_SETTLES);
                     super::vm_of(&machine).block_pc_again();
+                }
+                if speaks {
+                    health_watch::network_changed();
                 }
             }
             if !engine.stop_if_idle(Instant::now()) && clock.used() && shared {

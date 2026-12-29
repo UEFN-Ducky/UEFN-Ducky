@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use super::vm::{self, EngineState};
+use super::vm::{self, EngineState, Machine};
 
 /// The timer's one refresh interval while someone watches and no events arrive.
 pub const INTERVAL_MS: u64 = 5_000;
@@ -125,13 +125,12 @@ pub type ClusterList = fn() -> Vec<(String, vm::OwnerKey, bool)>;
 pub struct PodmanProbe {
     pub engine: Arc<dyn vm::Engine>,
     pub owner: vm::OwnerKey,
-    seq: std::sync::atomic::AtomicU64,
     clusters: Option<ClusterList>,
 }
 
 impl PodmanProbe {
     pub fn new(engine: Arc<dyn vm::Engine>, owner: vm::OwnerKey) -> Self {
-        Self { engine, owner, seq: std::sync::atomic::AtomicU64::new(0), clusters: None }
+        Self { engine, owner, clusters: None }
     }
 
     /// List `cluster` rows from the cluster owner's registry.
@@ -169,7 +168,9 @@ impl Probe for PodmanProbe {
             "cluster" => return Ok(self.clusters.map(cluster_rows).unwrap_or_default()),
             _ => return Ok(Vec::new()),
         };
-        let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // One count for all: a machine answers a key it had before with the old listing.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let job = vm::JobSpec {
             program: "podman".into(),
             args: args.iter().map(|a| a.to_string()).collect(),
@@ -198,6 +199,155 @@ impl Probe for PodmanProbe {
             })
         }
     }
+}
+
+// ---------------------------------------------------------------- several machines
+
+/// Between an image's id and the chat whose own machine has it: two machines can have the same
+/// image, and a row's id names one row.
+const IN: char = '@';
+
+/// An image row's id as the engine knows it, and the machine that has it.
+pub fn image_place(id: &str) -> (&str, Machine) {
+    match id.rsplit_once(IN).and_then(|(id, chat)| Some((id, Machine::own(chat)?))) {
+        Some(place) => place,
+        // `name@sha256:…` too: a digest is no chat.
+        None => (id, Machine::Shared),
+    }
+}
+
+/// The other way round: the row id of the image `id` in `machine`.
+pub fn image_id(id: &str, machine: &Machine) -> String {
+    machine.chat().map_or_else(|| id.to_string(), |chat| format!("{id}{IN}{chat}"))
+}
+
+/// What a call means by `image`, a row's id or a name: the engine's word for it and the machine it
+/// is in. A chat that asks (`chat`) means its own machine, whatever id it gives. For the person's
+/// tab ("") a name is looked for in the last listing, the shared machine first.
+pub fn find_image(image: &str, chat: &str) -> (String, Machine) {
+    let (id, machine) = image_place(image);
+    if machine != Machine::Shared && (chat.is_empty() || machine.chat() == Some(chat)) {
+        return (id.to_string(), machine);
+    }
+    if !chat.is_empty() {
+        return (image.to_string(), vm::machine_of(chat));
+    }
+    let rows = SHARED.get().and_then(|inv| inv.snapshot("image")).map(|snap| snap.rows).unwrap_or_default();
+    (image.to_string(), machine_named(&rows, image))
+}
+
+fn machine_named(rows: &[Row], image: &str) -> Machine {
+    let mut found: Vec<Machine> = rows.iter().filter(|row| image_names(row).iter().any(|name| name == image)).map(machine_of).collect();
+    if found.is_empty() || found.contains(&Machine::Shared) { Machine::Shared } else { found.swap_remove(0) }
+}
+
+/// The machine a row's container, image or cluster is in.
+pub fn machine_of(row: &Row) -> Machine {
+    match row.kind.as_str() {
+        "image" => image_place(&row.id).1,
+        // The one cluster engine is in the shared machine.
+        "cluster" => Machine::Shared,
+        _ => vm::machine_of(&row.owner_chat),
+    }
+}
+
+/// The machines to list, the shared one first when it is there.
+type EveryProbe = Box<dyn Fn() -> Vec<(Machine, Arc<dyn Probe>)> + Send + Sync>;
+
+/// Every machine as one [`Probe`], so all readers have one list. A machine that is off keeps the
+/// rows it had, as stopped; one is never asked for another's sake.
+struct Machines {
+    every: EveryProbe,
+    /// What each machine listed last, by kind.
+    kept: Mutex<BTreeMap<(Machine, String), Vec<Row>>>,
+}
+
+impl Machines {
+    fn new(every: EveryProbe) -> Self {
+        Self { every, kept: Mutex::default() }
+    }
+}
+
+/// The rows of `machine` as the one list shows them.
+fn placed(mut rows: Vec<Row>, machine: &Machine) -> Vec<Row> {
+    let Some(chat) = machine.chat() else { return rows };
+    for row in rows.iter_mut().filter(|row| row.kind == "image") {
+        row.id = image_id(&row.id, machine);
+        // Whatever is in a chat's own machine is that chat's.
+        if row.owner_chat.is_empty() {
+            row.owner_chat = chat.to_string();
+            let mut detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap_or_default();
+            detail["conv_id"] = serde_json::json!(chat);
+            row.detail = detail.to_string();
+        }
+    }
+    rows
+}
+
+impl Probe for Machines {
+    /// Awake when any is: one machine that sleeps hides nothing of another.
+    fn state(&self) -> EngineState {
+        let states: Vec<EngineState> = (self.every)().iter().map(|(_, probe)| probe.state()).collect();
+        let is = |wanted: EngineState| states.iter().find(|state| **state == wanted).cloned();
+        is(EngineState::Ready).or_else(|| is(EngineState::Starting)).or_else(|| states.first().cloned()).unwrap_or(EngineState::Absent)
+    }
+
+    fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+        let every = (self.every)();
+        let kept = |machine: &Machine| {
+            let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+            kept.get(&(machine.clone(), kind.to_string())).cloned().unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for (machine, probe) in &every {
+            let listed = awake(&probe.state()).then(|| probe.list(kind));
+            match listed {
+                Some(Ok(rows)) => {
+                    let rows = placed(rows, machine);
+                    self.kept.lock().unwrap_or_else(|p| p.into_inner()).insert((machine.clone(), kind.to_string()), rows.clone());
+                    out.extend(rows);
+                }
+                // The shared machine's trouble is the list's, as with one machine.
+                Some(Err(why)) if *machine == Machine::Shared && awake(&probe.state()) => return Err(why),
+                // Not everybody's: the others are listed all the same.
+                Some(Err(why)) if awake(&probe.state()) => {
+                    tracing::warn!(target: "sandbox_vm", ?machine, %why, "a sandbox's own machine was not listed");
+                    out.extend(kept(machine));
+                }
+                // It is off, so nothing in it runs.
+                _ => out.extend(kept(machine).into_iter().map(|mut row| {
+                    if matches!(row.state.as_str(), "running" | "paused" | "restarting") {
+                        row.state = "exited".into();
+                    }
+                    row
+                })),
+            }
+        }
+        // A machine that was removed is forgotten with its rows.
+        self.kept.lock().unwrap_or_else(|p| p.into_inner()).retain(|(machine, _), _| every.iter().any(|(there, _)| there == machine));
+        Ok(out)
+    }
+}
+
+/// This Ducky's machines, each with its own Podman; the clusters are the shared one's.
+fn every_probe() -> Vec<(Machine, Arc<dyn Probe>)> {
+    vm::every_vm()
+        .into_iter()
+        // One its chat no longer uses is on its way out and holds nothing of anybody.
+        .filter(|(machine, _)| machine.chat().is_none_or(|chat| vm::machine_of(chat) == *machine))
+        .map(|(machine, vm)| {
+            // The install-wide owner `vm::guest` uses for its own podman calls.
+            let probe = PodmanProbe::new(Arc::new(vm), vm::OwnerKey::new("ducky", "box"));
+            let probe = if machine == Machine::Shared { probe.with_clusters(vm::cluster::list) } else { probe };
+            (machine, Arc::new(probe) as Arc<dyn Probe>)
+        })
+        .collect()
+}
+
+/// The chat whose container is `name` (its name or id), as last listed. Asks no engine.
+pub fn owner_of(name: &str) -> Option<String> {
+    let rows = SHARED.get()?.snapshot("service")?.rows;
+    rows.into_iter().find(|row| !name.is_empty() && (row.name == name || row.id == name)).map(|row| row.owner_chat).filter(|chat| !chat.is_empty())
 }
 
 /// Images a chat built, ran or pulled, by the name it gave, newest last. Podman knows of no chat
@@ -322,20 +472,18 @@ fn with_runners(rows: Vec<Row>, ran: &[(String, String)]) -> Vec<Row> {
 
 static SHARED: std::sync::OnceLock<Arc<Inventory>> = std::sync::OnceLock::new();
 
-/// The one inventory production reads (logs, rows, overview, the container shell). Built on
-/// the first call from `vm::production()`. No engine on this PC: None, and a later call tries
-/// again. Building starts nothing: no engine call, no thread, no timer.
+/// The one inventory production reads (logs, rows, overview, the container shell), over every
+/// machine. Built on the first call with an engine. No engine on this PC: None, and a later call
+/// tries again. Building starts nothing: no engine call, no thread, no timer.
 pub fn shared() -> Option<Arc<Inventory>> {
-    shared_in(&SHARED, vm::production)
+    shared_in(&SHARED, || (!vm::every_vm().is_empty()).then(|| Arc::new(Machines::new(Box::new(every_probe))) as Arc<dyn Probe>))
 }
 
-fn shared_in(slot: &std::sync::OnceLock<Arc<Inventory>>, engine: impl FnOnce() -> Option<Box<dyn vm::Engine>>) -> Option<Arc<Inventory>> {
+fn shared_in(slot: &std::sync::OnceLock<Arc<Inventory>>, probe: impl FnOnce() -> Option<Arc<dyn Probe>>) -> Option<Arc<Inventory>> {
     if let Some(inv) = slot.get() {
         return Some(inv.clone());
     }
-    let engine: Arc<dyn vm::Engine> = Arc::from(engine()?);
-    // The install-wide owner `vm::guest` uses for its own podman calls.
-    let probe = Arc::new(PodmanProbe::new(engine, vm::OwnerKey::new("ducky", "box")).with_clusters(vm::cluster::list));
+    let probe = probe()?;
     Some(
         slot.get_or_init(|| {
             let inv = Inventory::new(probe, KINDS, system_clock());
@@ -1435,7 +1583,7 @@ pub(crate) mod tests {
         let built = AtomicUsize::new(0);
         let make = || {
             built.fetch_add(1, Ordering::SeqCst);
-            Some(Box::new(vm::FakeEngine::ready()) as Box<dyn vm::Engine>)
+            Some(FakeProbe::new(EngineState::Ready, 0) as Arc<dyn Probe>)
         };
         let a = shared_in(&slot, make).unwrap();
         let b = shared_in(&slot, make).unwrap();
@@ -1456,10 +1604,60 @@ pub(crate) mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 2, "a later call tries again");
         assert!(slot.get().is_none(), "nothing built");
         // Built with an engine: nothing was asked of it (no listing, no state read yet).
-        let inv = shared_in(&slot, || Some(Box::new(vm::FakeEngine::sleeping()) as Box<dyn vm::Engine>)).unwrap();
+        let inv = shared_in(&slot, || Some(FakeProbe::new(EngineState::Sleeping, 0) as Arc<dyn Probe>)).unwrap();
         let snap = inv.snapshot("service").unwrap();
         assert!(!snap.known && snap.revision == 0 && snap.last_seen_ms.is_none());
         assert!(inv.lock().sizer.is_some(), "the shared inventory measures volume sizes on its timer");
+    }
+
+    /// The shared machine and chat-a's own, as one list.
+    fn two_machines() -> (Machines, Arc<FakeProbe>, Arc<FakeProbe>) {
+        let row = |id: &str, kind: &str, name: &str, chat: &str, state: &str| Row { id: id.into(), kind: kind.into(), name: name.into(), owner_chat: chat.into(), state: state.into(), detail: "{}".into() };
+        let shared = FakeProbe::listing(vec![row("s1", "service", "api", "chat-b", "running"), row("abc", "image", "alpine", "", "")]);
+        let own = FakeProbe::listing(vec![row("o1", "service", "web", "chat-a", "running"), row("abc", "image", "alpine", "", "")]);
+        let every: Vec<(Machine, Arc<dyn Probe>)> = vec![(Machine::Shared, shared.clone()), (Machine::own("chat-a").unwrap(), own.clone())];
+        (Machines::new(Box::new(move || every.clone())), shared, own)
+    }
+
+    #[test]
+    fn all_machines_are_one_list_and_a_row_says_which_has_it() {
+        let (all, _, _) = two_machines();
+        let names = |kind: &str| all.list(kind).unwrap().into_iter().map(|r| (r.id, r.owner_chat)).collect::<Vec<_>>();
+        let pairs = |list: &[(&str, &str)]| list.iter().map(|(id, chat)| (id.to_string(), chat.to_string())).collect::<Vec<_>>();
+        assert_eq!(names("service"), pairs(&[("s1", "chat-b"), ("o1", "chat-a")]));
+        // The same image in both: two rows with two ids, and the own machine's is its chat's.
+        assert_eq!(names("image"), pairs(&[("abc", ""), ("abc@chat-a", "chat-a")]));
+        let own = Machine::own("chat-a").unwrap();
+        assert_eq!(image_place("abc@chat-a"), ("abc", own.clone()));
+        assert_eq!(all.list("image").unwrap().iter().map(machine_of).collect::<Vec<_>>(), [Machine::Shared, own]);
+        for plain in ["abc", "sha256:abc", "docker.io/library/alpine@sha256:77"] {
+            assert_eq!(image_place(plain), (plain, Machine::Shared));
+        }
+    }
+
+    #[test]
+    fn a_machine_that_sleeps_hides_nothing_of_the_other() {
+        let (all, shared, own) = two_machines();
+        all.list("service").unwrap();
+        *shared.engine.lock().unwrap() = EngineState::Sleeping;
+        assert_eq!(all.state(), EngineState::Ready, "one is awake");
+        let asked = shared.calls();
+        let rows = all.list("service").unwrap();
+        assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.state.as_str())).collect::<Vec<_>>(), [("api", "exited"), ("web", "running")]);
+        assert_eq!(shared.calls(), asked, "never asked while it sleeps");
+        *own.engine.lock().unwrap() = EngineState::Sleeping;
+        assert_eq!(all.state(), EngineState::Sleeping);
+    }
+
+    #[test]
+    fn an_own_machine_in_trouble_keeps_its_rows_and_only_the_shared_ones_is_an_error() {
+        let (all, shared, own) = two_machines();
+        all.list("service").unwrap();
+        *own.fail.lock().unwrap() = Some("timed out".into());
+        let rows = all.list("service").unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["api", "web"]);
+        *shared.fail.lock().unwrap() = Some("timed out".into());
+        assert_eq!(all.list("service"), Err("timed out".to_string()));
     }
 
     #[test]

@@ -32,8 +32,6 @@ const LEFT: &str = "left.json";
 /// Each takes memory while it runs and disk for good.
 const MOST: usize = 3;
 
-pub const ONLY_YOU: &str = "Only the person can give a sandbox a machine of its own or take it back; nothing was changed.";
-const WHERE: &str = "Ask the person to open the Sandbox tab, this sandbox's Details, Own machine.";
 /// What the switch gives. On Windows never more than WSL does.
 const ON_WINDOWS: &str = "Its own containers, disk and users. WSL shares one kernel between all Linux machines on this PC, so the kernel is not its own. The Kubernetes cluster stays shared.";
 const ON_LIMA: &str = "Its own Linux with its own kernel, containers, disk and users. The Kubernetes cluster stays shared.";
@@ -199,6 +197,12 @@ fn set(chat: &str, own: bool) -> Value {
     if let Err(no) = may_switch(&app_data, chat, own, look(&from, chat)) {
         return no;
     }
+    if own {
+        // While it is still the shared machine's: a stack in its own could not reach them.
+        if let Ok(sandbox) = super::paths::sandbox_dir(chat, false) {
+            super::teardown::leave_networks_in(&sandbox, chat, vm::production);
+        }
+    }
     if let Err(why) = choose_in(&app_data, chat, own) {
         return refusal("unknown", why, None);
     }
@@ -251,10 +255,19 @@ fn remove_now(chat: &str, yes: bool) -> OwnRemoval {
 /// `chat` was deleted: its machine goes with it, unless it holds saved data or nobody can tell.
 /// Then it stays under the chat's `title` and is listed until the person removes it. Blocks.
 pub fn chat_deleted(chat: &str, title: &str) {
-    if let OwnRemoval::Kept(volumes, why) = remove_now(chat, false) {
-        if let Err(error) = leave_in(&crate::app_data_dir(), chat, title, &volumes, &why) {
-            tracing::warn!(%error, chat, "a deleted chat's machine stays and could not be noted");
+    let app_data = crate::app_data_dir();
+    if !Machine::own(chat).is_some_and(|machine| machine.root(&app_data).is_dir()) {
+        return;
+    }
+    let note = |volumes: &[String], why: &str| {
+        if let Err(error) = leave_in(&app_data, chat, title, volumes, why) {
+            tracing::warn!(%error, chat, "a deleted chat's machine could not be noted");
         }
+    };
+    // First, so a Ducky that ends before the removal does still lists it. The note goes with the folder.
+    note(&[], "Ducky has not finished removing it");
+    if let OwnRemoval::Kept(volumes, why) = remove_now(chat, false) {
+        note(&volumes, &why);
     }
 }
 
@@ -293,22 +306,13 @@ pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
 
-/// An agent reads the choice of its own sandbox `chat`. Anything else is the person's: never an
-/// Allow card, so "Allow everything" can't answer it.
-pub async fn agent(args: Value, chat: String) -> Value {
-    if !matches!(args["action"].as_str(), None | Some("" | "get")) {
-        return refusal("forbidden", ONLY_YOU.into(), Some(WHERE));
+/// `own_machine: true` on an agent's `sandbox_open` answer when the person chose one. Agents only
+/// read it: there is no agent call that switches.
+pub fn with_choice(mut out: Value, own: bool) -> Value {
+    if own && out["ok"] == true {
+        out["own_machine"] = json!(true);
     }
-    tokio::task::spawn_blocking(move || {
-        let mut out = shown_in(&crate::app_data_dir(), &chat, Os::current());
-        // Other chats' machines are not its business.
-        if let Some(out) = out.as_object_mut() {
-            out.remove("left");
-        }
-        out
-    })
-    .await
-    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+    out
 }
 
 #[cfg(test)]
@@ -419,16 +423,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    #[tokio::test]
-    async fn an_agent_reads_the_choice_and_changes_nothing() {
-        let chat = format!("agent-{}", crate::api::uuid4());
-        for action in ["set", "remove"] {
-            let out = agent(json!({"action": action, "own": true}), chat.clone()).await;
-            assert_eq!((out["code"].as_str(), out["error"].as_str()), (Some("forbidden"), Some(ONLY_YOU)), "{action}");
+    /// The files under `sandbox/` that may name the shared machine themselves, and why.
+    const SHARED_BY_NATURE: &[(&str, &str)] = &[
+        ("check.rs", "the set-up check is about the PC"),
+        ("engine_door.rs", "the person's own tools name no chat"),
+        ("health_watch.rs", "the engine card and the address block of the shared machine"),
+        ("hub_search.rs", "a search names no chat"),
+        ("mod.rs", "the engine's Start button and the walls level of the PC"),
+        ("models.rs", "one set of local models for all chats"),
+        ("overview.rs", "the engine bar and its updates"),
+        ("own_distro.rs", "the person's distro is no chat's"),
+        ("own_machine.rs", "what a chat has in the shared machine it leaves"),
+        ("place.rs", "where the shared machine's disk is"),
+        ("reset.rs", "a reset is the shared machine's"),
+        ("tab/settings.rs", "whether this PC has the VM"),
+        ("tools.rs", "the one cluster is in the shared machine"),
+        ("vm.rs", "defines them"),
+        ("vm/cluster.rs", "the one cluster is in the shared machine"),
+        ("vm/engine.rs", "defines them"),
+        ("vm/idle.rs", "the shared machine's watch"),
+        ("vm/memory_back.rs", "the shared machine is one of those it asks"),
+        ("vm/networks.rs", "sandboxes share networks in the shared machine only"),
+        ("vm/snapshot.rs", "a copy of the shared machine's disk"),
+        ("vm_disk.rs", "the size of the shared machine's disk"),
+        ("walls/level.rs", "the walls level is the PC's"),
+    ];
+    const SHARED_CALLS: [&str; 8] =
+        ["vm::vm()", "super::vm()", "vm::production()", "super::production()", "engine::global()", "engine::started()", "Paths::this_ducky()", "for_this_ducky()"];
+
+    /// The shared machine's calls in a source's shipped lines: (line, call).
+    fn shared_calls(source: &str) -> Vec<(usize, &'static str)> {
+        let shipped = source.lines().take_while(|line| !matches!(line.trim_end(), "mod tests {" | "mod production_tests {"));
+        let code = shipped.enumerate().filter(|(_, line)| !line.trim_start().starts_with("//"));
+        code.filter_map(|(at, line)| Some((at + 1, SHARED_CALLS.into_iter().find(|call| line.contains(call))?))).collect()
+    }
+
+    #[test]
+    fn a_shared_call_is_found_in_shipped_code_only() {
+        let source = "// vm::vm()\nfn a() {\n    vm::production();\n}\nmod tests {\n    vm::vm();\n}\n";
+        assert_eq!(shared_calls(source), [(3, "vm::production()")]);
+        assert!(shared_calls("vm::production_for(chat); vm::vm_of(&machine);").is_empty());
+    }
+
+    #[test]
+    fn a_call_that_knows_its_chat_asks_for_the_chats_machine() {
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
         }
-        assert!(!chosen(&chat));
-        let out = agent(json!({}), chat).await;
-        assert_eq!((out["ok"].clone(), out["own"].clone()), (json!(true), json!(false)));
-        assert!(out.get("left").is_none(), "nothing of other chats");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("sandbox");
+        let (mut files, mut wrong, mut used) = (Vec::new(), Vec::new(), BTreeSet::new());
+        walk(&root, &mut files);
+        for file in files {
+            let name = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            for (line, call) in shared_calls(&std::fs::read_to_string(&file).unwrap()) {
+                if SHARED_BY_NATURE.iter().any(|(allowed, _)| *allowed == name) {
+                    used.insert(name.clone());
+                } else {
+                    wrong.push(format!("{name}:{line} {call}"));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "these ask the shared machine, and a chat may have its own. With a chat: vm::machine_of(chat), vm::production_for(chat). With a machine: vm::vm_of, vm::production_of, engine::Paths::of. For all: vm::every_vm(). Shared by nature: add the file and its reason to SHARED_BY_NATURE. {wrong:#?}"
+        );
+        let stale: Vec<&str> = SHARED_BY_NATURE.iter().map(|(name, _)| *name).filter(|name| !used.contains(*name)).collect();
+        assert!(stale.is_empty(), "no longer name the shared machine; take them off SHARED_BY_NATURE: {stale:?}");
+    }
+
+    #[test]
+    fn an_agent_reads_the_choice_where_it_opens_its_sandbox() {
+        assert_eq!(with_choice(json!({"ok": true}), true), json!({"ok": true, "own_machine": true}));
+        assert_eq!(with_choice(json!({"ok": true}), false), json!({"ok": true}));
+        assert_eq!(with_choice(json!({"ok": false}), true), json!({"ok": false}));
+        assert!(!crate::tools::CONTRACT.contains_key("sandbox_own_machine"), "the switch is the person's");
     }
 }

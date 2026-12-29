@@ -20,7 +20,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -152,6 +152,8 @@ pub enum OpError {
     NotFound,
     /// The job could not be journaled, so it was not started.
     Journal(String),
+    /// The chat's sandbox is being cleared ([`Operations::end_chat`]).
+    Cleared,
 }
 
 impl std::fmt::Display for OpError {
@@ -161,6 +163,7 @@ impl std::fmt::Display for OpError {
             OpError::NotOwner => write!(f, "not the owner of this job"),
             OpError::NotFound => write!(f, "no such job"),
             OpError::Journal(e) => write!(f, "could not record the job, so it was not started: {e}"),
+            OpError::Cleared => write!(f, "this sandbox is being cleared, so nothing new starts in it"),
         }
     }
 }
@@ -302,6 +305,23 @@ struct Inner {
     next: u64,
     keep_per_chat: usize,
     max_bytes: usize,
+    /// The chats being cleared, one entry for each [`Ending`].
+    ending: Vec<String>,
+}
+
+/// While it lives no new job of the chat begins ([`Operations::end_chat`]).
+pub struct Ending<'a> {
+    ops: &'a Operations,
+    chat: String,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        let mut g = self.ops.lock();
+        if let Some(at) = g.ending.iter().position(|chat| *chat == self.chat) {
+            g.ending.swap_remove(at);
+        }
+    }
 }
 
 enum Admitted {
@@ -329,6 +349,7 @@ impl Operations {
             next: 1,
             keep_per_chat: KEEP_PER_CHAT,
             max_bytes: MAX_RESULT_BYTES,
+            ending: Vec::new(),
         };
         for rec in journal.load().unwrap_or_default().iter().filter_map(|l| decode(l)) {
             inner.next = inner.next.max(rec.id + 1);
@@ -423,6 +444,25 @@ impl Operations {
         Ok(job)
     }
 
+    /// `chat`'s sandbox is being cleared: cancels its jobs and waits for their end, at most `limit`.
+    /// While the answer lives no new one begins: an update of several services starts each as a job
+    /// of its own, and one that began after the removal left its container running. Blocks.
+    pub fn end_chat(&self, chat: &str, limit: Duration) -> Ending<'_> {
+        self.lock().ending.push(chat.to_string());
+        let (ending, until) = (Ending { ops: self, chat: chat.to_string() }, Instant::now() + limit);
+        loop {
+            let live: Vec<Job> = self.list(chat).into_iter().filter(|job| job.state.is_live()).collect();
+            if live.is_empty() || Instant::now() >= until {
+                return ending;
+            }
+            // Asked again each second: a run that was only beginning did not hear the first one.
+            for job in live {
+                let _ = self.cancel(job.id, &job.owner);
+            }
+            drop(self.turn.wait_timeout(self.lock(), Duration::from_secs(1)));
+        }
+    }
+
     /// Look at the engine again for an interrupted or uncertain job. Never runs anything.
     pub fn refresh(&self, id: u64, owner: &OwnerKey) -> Result<Job, OpError> {
         owned(&self.lock(), id, owner)?;
@@ -458,6 +498,7 @@ impl Operations {
     fn admit(&self, req: Request) -> Result<Admitted, OpError> {
         let fp = fingerprint(&req);
         let mut g = self.lock();
+        let cleared = g.ending.contains(&req.owner.chat);
         if let Some(&id) = g.by_key.get(&req.key) {
             let rec = g.jobs.get_mut(&id).expect("indexed");
             if rec.fp != fp {
@@ -471,12 +512,18 @@ impl Operations {
                 if !(rec.state == JobState::Interrupted && rec.kind == Kind::Run) {
                     return Ok(Admitted::Existing(rec.snapshot()));
                 }
+                if cleared {
+                    return Err(OpError::Cleared);
+                }
                 rec.state = JobState::Queued;
                 rec.cancel = false;
                 self.write(rec);
                 super::notices::job_started(&rec.owner.chat, &rec.owner.sandbox);
                 return Ok(Admitted::Go(id));
             }
+        }
+        if cleared {
+            return Err(OpError::Cleared);
         }
         let id = g.next;
         let rec = Rec {
@@ -1186,6 +1233,28 @@ mod tests {
         assert!(matches!(ops.status(id, &owner()).unwrap().state, JobState::Failed(_)));
         assert_eq!(engine.s().resources, vec![res("web", 2)]);
         assert!(engine.s().deletes.is_empty());
+    }
+
+    #[test]
+    fn a_clear_ends_the_chats_jobs_and_lets_no_new_one_begin() {
+        let engine = TestEngine::with(|s| s.block = true);
+        let ops = open(&engine, &Arc::new(MemJournal::default()), 2);
+        let web = {
+            let ops = ops.clone();
+            std::thread::spawn(move || ops.start(run_req("t/web", "web")).unwrap())
+        };
+        engine.wait_entered(1);
+        let ending = ops.end_chat("chat-1", Duration::from_secs(30));
+        assert_eq!(web.join().unwrap().state, JobState::Cancelled);
+        // The next service of the same update.
+        assert_eq!(ops.start(run_req("t/api", "api")), Err(OpError::Cleared));
+        assert_eq!(ops.start(run_req("t/web", "web")).unwrap().state, JobState::Cancelled, "what ended still answers");
+        engine.unblock();
+        let other = OwnerKey::new("chat-2", "box-2");
+        assert_eq!(ops.start(Request { owner: other, ..run_req("o/web", "web") }).unwrap().state, JobState::Succeeded);
+        drop(ending);
+        assert_eq!(ops.start(run_req("t/api", "api")).unwrap().state, JobState::Succeeded);
+        assert_released(&ops);
     }
 
     #[test]

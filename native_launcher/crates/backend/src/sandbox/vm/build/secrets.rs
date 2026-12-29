@@ -241,7 +241,7 @@ pub fn stage(engine: &dyn Engine, options: &Options, more: Vec<(String, Secret)>
     let mut files = files(options, &Saved::this_ducky(), &ssh::Keys::this_ducky())?;
     files.extend(more);
     engine.wake().map_err(|e| e.to_string())?;
-    let guest: Arc<dyn Guest> = Arc::new(Machine);
+    let guest: Arc<dyn Guest> = Arc::new(Machine(engine.which()));
     // A unit test's build never reaches this PC's own VM.
     #[cfg(test)]
     let guest: Arc<dyn Guest> = {
@@ -295,13 +295,13 @@ echo "ducky-folder=$d""#;
 /// `$1` folder.
 const REMOVE: &str = r#"rm -rf "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$1" "/dev/shm/$1""#;
 
-/// Ducky's own VM.
-struct Machine;
+/// The machine the build runs in.
+struct Machine(crate::sandbox::vm::Machine);
 
 impl Guest for Machine {
     fn put(&self, folder: &str, file: &str, value: &Secret) -> Result<String, String> {
         let bytes = value.expose().as_bytes();
-        let said = in_vm(PUT, &[folder, file, &bytes.len().to_string()], bytes)?;
+        let said = in_vm(&self.0, PUT, &[folder, file, &bytes.len().to_string()], bytes)?;
         said.lines()
             .find_map(|line| line.trim().strip_prefix("ducky-folder="))
             .filter(|path| path.starts_with('/'))
@@ -310,7 +310,7 @@ impl Guest for Machine {
     }
 
     fn remove(&self, folder: &str) -> Result<(), String> {
-        in_vm(REMOVE, &[folder], &[]).map(drop)
+        in_vm(&self.0, REMOVE, &[folder], &[]).map(drop)
     }
 }
 
@@ -358,10 +358,10 @@ fn listen(pipe: Option<impl Read + Send + 'static>) -> (Arc<Mutex<Vec<u8>>>, std
     (said, ended)
 }
 
-/// Runs `script` in Ducky's VM with `stdin`; what it printed, or its last error line.
+/// Runs `script` in `which` machine with `stdin`; what it printed, or its last error line.
 #[allow(clippy::disallowed_methods)] // sync: a build runs on a blocking thread
-fn in_vm(script: &str, args: &[&str], stdin: &[u8]) -> Result<String, String> {
-    let (os, paths) = (Os::current(), Paths::this_ducky());
+fn in_vm(which: &crate::sandbox::vm::Machine, script: &str, args: &[&str], stdin: &[u8]) -> Result<String, String> {
+    let (os, paths) = (Os::current(), Paths::of(which));
     let machine = engine::machine_for(os, &paths);
     let mut cmd = engine::podman(os, &paths, &machine);
     if os.lima() {

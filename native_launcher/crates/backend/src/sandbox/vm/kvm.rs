@@ -311,7 +311,7 @@ mod tests {
         // A made-up login reaches Docker Hub and is turned down there (not "file not accessible").
         {
             use crate::sandbox::registry::{Client as _, PodmanClient, PullError, Reference, Secret};
-            let client = PodmanClient::new(data.join("auth"), crate::sandbox::registry::podman_runner(), Box::new(|| true));
+            let client = PodmanClient::new(data.join("auth"), crate::sandbox::registry::podman_runner(super::super::Machine::Shared), Box::new(|| true));
             let r = Reference::parse("docker.io/library/busybox:1.36");
             let public = client.manifest(&r, "linux/amd64", None).unwrap_or_else(|e| panic!("public pull: {e:?}"));
             eprintln!("public pull: {} {}", public.digest, public.platform);

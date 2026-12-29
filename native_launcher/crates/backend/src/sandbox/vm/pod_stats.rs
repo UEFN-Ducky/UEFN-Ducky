@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::engine::{self, MachineState, Os, Paths};
+use super::engine::{self, MachineState, Os};
 
 pub const ARGS: [&str; 4] = ["stats", "--no-stream", "--format", "{{json .}}"];
 const LIMIT: Duration = Duration::from_secs(20);
@@ -44,12 +44,13 @@ pub fn parse(text: &str) -> Vec<Sample> {
     text.lines().filter_map(|line| serde_json::from_str(line.trim()).ok()).collect()
 }
 
-/// True only when this run already made the engine and its machine is up. Never makes,
-/// sets up or starts anything. A check that read Ready in the last few seconds stands: the
-/// look itself is two or three programs (seconds each, far more in a busy VM), and a page that
-/// looked again on every load ran past the 30 s its call gets.
+/// True only when this run already made an engine and its machine is up, a chat's own one too.
+/// Never makes, sets up or starts anything. A check that read Ready in the last few seconds
+/// stands: the look itself is two or three programs (seconds each, far more in a busy VM), and a
+/// page that looked again on every load ran past the 30 s its call gets.
 pub fn machine_ready() -> bool {
-    engine::started().is_some_and(|e| e.ready_lately() || e.known_state() == MachineState::Ready)
+    let every = engine::every_started();
+    every.iter().any(|(_, e)| e.ready_lately()) || every.iter().any(|(_, e)| e.known_state() == MachineState::Ready)
 }
 
 /// A look that may take long, answered within a limit: the look goes on on its own thread and
@@ -108,11 +109,14 @@ pub const PAGE_LOOK: Duration = Duration::from_secs(8);
 /// answer; the look itself goes on and the next load has it. False before any look ended.
 pub fn machine_ready_for_page() -> bool {
     static LOOK: Look = Look::new();
-    let Some(e) = engine::started() else { return false };
-    if e.ready_lately() {
+    let every = engine::every_started();
+    if every.is_empty() {
+        return false;
+    }
+    if every.iter().any(|(_, e)| e.ready_lately()) {
         return true;
     }
-    LOOK.within(PAGE_LOOK, move || e.known_state() == MachineState::Ready).unwrap_or(false)
+    LOOK.within(PAGE_LOOK, move || every.iter().any(|(_, e)| e.known_state() == MachineState::Ready)).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -163,30 +167,30 @@ mod look_tests {
     }
 }
 
-/// The one `podman stats` call; None when the engine was never made or the call failed.
-/// Callers check [`machine_ready`] first. A read that worked also looks at the machine's
+/// The one `podman stats` call in each machine that is up; None when none is or every call failed.
+/// Callers check [`machine_ready`] first. A read that worked also looks at the shared machine's
 /// memory now and then ([`look_at_memory`]), so the budgets are held under what it has.
 pub fn read() -> Option<String> {
-    let e = engine::started()?;
     let asked = |cmd| engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout);
-    let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&ARGS);
+    let up: Vec<_> = super::every_vm().into_iter().filter(|(_, vm)| vm.engine().ready_lately() || vm.engine().known_state() == MachineState::Ready).collect();
     // A cluster's nodes run in a machine of their own, which only its own Podman can count.
     let nodes = super::cluster::MACHINE.podman_command(&ARGS);
-    let (out, nodes) = std::thread::scope(|both| {
-        let nodes = nodes.map(|cmd| both.spawn(move || asked(cmd)));
-        (asked(cmd), nodes.and_then(|look| look.join().ok().flatten()))
+    let answers = std::thread::scope(|all| {
+        let looks: Vec<_> = up.iter().map(|(_, vm)| vm.podman().command(&ARGS)).chain(nodes).map(|cmd| all.spawn(move || asked(cmd))).collect();
+        looks.into_iter().map(|look| look.join().ok().flatten()).collect::<Vec<_>>()
     });
-    let out = with_nodes(out?, nodes.as_deref());
+    let (machines, nodes) = answers.split_at(up.len());
+    let first = machines.iter().flatten().next()?.clone();
+    let out = machines.iter().flatten().skip(1).chain(nodes.iter().flatten()).fold(first, |out, more| with_nodes(out, Some(more.as_str())));
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let info = || {
-        let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&MEM_TOTAL_ARGS);
-        engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout)
-    };
-    look_at_memory(&LAST, std::time::Instant::now(), info, crate::sandbox::resource_control::set_vm_memory);
+    // The budgets are the shared machine's: its size is what the person set.
+    if let Some((_, vm)) = up.iter().find(|(machine, _)| *machine == super::Machine::Shared) {
+        look_at_memory(&LAST, std::time::Instant::now(), || asked(vm.podman().command(&MEM_TOTAL_ARGS)), crate::sandbox::resource_control::set_vm_memory);
+    }
     Some(out)
 }
 
-/// Both machines' samples as one text, a sample a line. An answer that is one array (Podman
+/// Two machines' samples as one text, a sample a line. An answer that is one array (Podman
 /// versions differ) can't take a line more.
 fn with_nodes(mut out: String, nodes: Option<&str>) -> String {
     if let Some(nodes) = nodes.filter(|_| !out.trim_start().starts_with('[')) {

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use super::stop::{forget_deleted, stop_archived, stop_before_delete};
+use super::stop::{forget_deleted, machine_titles, stop_archived, stop_before_delete};
 use super::teams::Teams;
 use super::{failed, is_archive, normalise, pystr, sidebar, text, truthy, Api, Fields, Folder, Sidebar, ARCHIVE, ONE_LIST};
 use crate::store::pyjson::repr;
@@ -420,10 +420,11 @@ pub async fn delete_conversation(api: Arc<Api>, args: Fields) -> Result<Value, S
     let doomed = [vec![conv_id.clone()], sidebar.descendants(&conv_id).await?].concat();
     // Stopped before the files go: the stop reads the chat.
     stop_before_delete(&api, &doomed).await;
+    let machines = machine_titles(&api, &doomed).await;
     for id in doomed.iter().rev() {
         sidebar.chats.conv_delete(sidebar.who.id.clone(), id.clone()).await.map_err(failed)?;
     }
-    forget_deleted(&api, &doomed).await;
+    forget_deleted(&api, &doomed, machines).await;
     let folders = doomed.iter().filter(|id| safe_id(id)).map(|id| chat_folder(api.repos.data_dir(), ONE_LIST, id)).collect();
     tokio::task::spawn_blocking(move || remove_chat_files(folders)).await.map_err(|stopped| stopped.to_string())??;
     api.publish(vec![removed(&doomed, &[])]);

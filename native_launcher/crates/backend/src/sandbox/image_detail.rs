@@ -83,7 +83,8 @@ async fn live(chat: Option<String>, action: String, image: String, tag: String) 
     }
     tokio::task::spawn_blocking(move || {
         let Some(inv) = inventory::shared() else { return no_engine() };
-        let engine = vm::production();
+        let machine = place_of(chat.as_deref(), &image);
+        let engine = vm::production_of(&machine);
         let owner = OwnerKey::new("ducky", "box");
         if action.is_empty() {
             detail(&inv, engine.as_deref(), &owner, &KEPT, chat.as_deref(), &image)
@@ -93,6 +94,12 @@ async fn live(chat: Option<String>, action: String, image: String, tag: String) 
     })
     .await
     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+}
+
+/// The machine whose image `wanted` is: an agent's chat has all of its own in one; the page names
+/// a row by its id, which says it.
+fn place_of(chat: Option<&str>, wanted: &str) -> vm::Machine {
+    chat.map_or_else(|| inventory::image_place(wanted).1, vm::machine_of)
 }
 
 fn no_engine() -> Value {
@@ -138,8 +145,10 @@ impl Image {
     }
 }
 
-/// A run or build answers `sha256:<hex>`; the engine lists the bare hex.
+/// A run or build answers `sha256:<hex>`; the engine lists the bare hex. A row of a chat's own
+/// machine has the chat behind it ([`inventory::image_place`]).
 fn bare(id: &str) -> &str {
+    let (id, _) = inventory::image_place(id);
     id.strip_prefix("sha256:").unwrap_or(id)
 }
 
@@ -177,16 +186,18 @@ fn not_yours(name: &str) -> Value {
     refusal("forbidden", format!("{name} is not one of this chat's images; nothing was changed."), None)
 }
 
-fn rows_of(inv: &Inventory, kind: &str) -> Vec<Row> {
-    inv.snapshot(kind).map(|s| s.rows).unwrap_or_default()
+/// The rows of `machine` in a listing: a name in another one is another image.
+fn rows_in(listed: Option<inventory::Snapshot>, machine: &vm::Machine) -> Vec<Row> {
+    listed.map(|s| s.rows).unwrap_or_default().into_iter().filter(|row| inventory::machine_of(row) == *machine).collect()
 }
 
 // ── what it is made of ──────────────────────────────────────────────────────
 
 fn detail(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerKey, kept: &Kept, chat: Option<&str>, wanted: &str) -> Value {
-    let image = match find_image(&rows_of(inv, "image"), wanted) {
+    let machine = place_of(chat, wanted);
+    let image = match find_image(&rows_in(inv.snapshot("image"), &machine), wanted) {
         // A run or pull since the last listing: look once more before saying no.
-        Err(no) if no["code"] == "not_found" => find_image(&inv.refresh("image").map(|s| s.rows).unwrap_or_default(), wanted),
+        Err(no) if no["code"] == "not_found" => find_image(&rows_in(inv.refresh("image"), &machine), wanted),
         found => found,
     };
     let image = match image.and_then(|image| may_read(&image, chat).map(|()| image)) {
@@ -205,13 +216,13 @@ fn detail(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerKey, kept: 
     };
     let platform = out["platform"].as_str().unwrap_or_default();
     out["foreign"] = json!(!platform.is_empty() && platform != host_platform());
-    out["id"] = json!(image.id);
+    out["id"] = json!(inventory::image_id(&image.id, &machine));
     out["name"] = json!(image.title());
     out["tags"] = json!(image.tags());
     out["created"] = json!(image.created);
     out["conv_id"] = json!(image.owner);
     out["own"] = json!(image.names.iter().any(|name| is_box_image(name)));
-    out["used_by"] = json!(users(&rows_of(inv, "service"), &image));
+    out["used_by"] = json!(users(&rows_in(inv.snapshot("service"), &machine), &image));
     // What Ducky's own build of it was made from; null for an image from elsewhere.
     out["built"] = json!(super::build_insight::note_of(&image.id).map(|note| note.text()));
     json!({"ok": true, "image": out})
@@ -484,7 +495,8 @@ fn change_tag(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerKey, ch
         other => return refusal("invalid", format!("'{other}' is not something to do with a tag: add or remove."), None),
     };
     // Now, not a cached listing: a name given away since would be taken from its new image.
-    let rows = inv.refresh("image").map(|s| s.rows).unwrap_or_else(|| rows_of(inv, "image"));
+    let machine = place_of(chat, wanted);
+    let rows = rows_in(inv.refresh("image").or_else(|| inv.snapshot("image")), &machine);
     let image = match find_image(&rows, wanted) {
         Ok(image) => image,
         Err(no) => return no,
@@ -501,11 +513,14 @@ fn change_tag(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerKey, ch
     if ducky_keeps(&name) || (adds && name.starts_with("localhost/ducky-")) {
         return refusal("invalid", format!("{name} is a name Ducky keeps for its own images."), Some("Pick another name."));
     }
-    let done = if adds {
+    let mut done = if adds {
         add_tag(engine, owner, &rows, &image, &name, chat, confirmed)
     } else {
-        remove_tag(engine, owner, &rows_of(inv, "service"), &image, &name, chat, confirmed)
+        remove_tag(engine, owner, &rows_in(inv.snapshot("service"), &machine), &image, &name, chat, confirmed)
     };
+    if done["ok"] == true {
+        done["id"] = json!(inventory::image_id(&image.id, &machine));
+    }
     // The page reads the engine again now, not a listing marked stale.
     if done["ok"] == true && inv.refresh("image").is_none() {
         inv.invalidate(Some("image"));

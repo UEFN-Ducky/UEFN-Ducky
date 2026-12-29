@@ -503,6 +503,13 @@ struct Disk {
     chosen: Option<PathBuf>,
 }
 
+/// Lima's names of the sandboxes' own machines. They are in the same Lima home as the shared one
+/// and go along with a move; on Windows each has its own disk in Ducky's data folder and stays.
+fn own_names() -> Vec<String> {
+    let own = engine::kept_machines().into_iter().filter(|machine| *machine != engine::Machine::Shared);
+    own.map(|machine| engine::machine_for(Os::current(), &engine::Paths::of(&machine))).collect()
+}
+
 impl Disk {
     /// None when this Ducky has no VM yet. Never asks [`folder`]: that one asks here.
     fn this() -> Option<Disk> {
@@ -539,7 +546,8 @@ impl Disk {
             return Vec::new();
         }
         let names = std::fs::read_dir(self.source()).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok());
-        let mut others: Vec<String> = names.filter(|name| *name != self.machine && super::vm::uninstall::is_duckys_machine(name)).collect();
+        let own = own_names();
+        let mut others: Vec<String> = names.filter(|name| *name != self.machine && !own.contains(name) && super::vm::uninstall::is_duckys_machine(name)).collect();
         others.sort();
         others
     }
@@ -980,7 +988,7 @@ fn hold_stopped(machine: &str) -> Result<std::fs::File, String> {
     Err("The sandbox VM is starting. Try again in a minute.".into())
 }
 
-/// Stops only Ducky's machine (Linux: its cluster's too) and keeps it stopped.
+/// Stops only Ducky's machine (Linux: its cluster's and the sandboxes' own too) and keeps it stopped.
 fn stop_vm(pc: &dyn Pc, disk: &Disk) -> Result<std::fs::File, String> {
     if let Err(error) = engine::global().stop_for_person() {
         // A machine that was stopped already may answer its stop with an error.
@@ -990,7 +998,17 @@ fn stop_vm(pc: &dyn Pc, disk: &Disk) -> Result<std::fs::File, String> {
     }
     let held = hold_stopped(&disk.machine)?;
     if disk.lima {
-        let ours = [disk.machine.as_str(), "ducky-k8s"];
+        // ponytail: an own machine isn't held down like the shared one; a job that starts it while
+        // the copy is made is caught as "something was written".
+        for (_, own) in super::vm::every_vm().into_iter().filter(|(machine, _)| *machine != engine::Machine::Shared) {
+            if let Err(error) = own.engine().stop_for_person() {
+                if own.engine().machine_state() != engine::MachineState::Stopped {
+                    return Err(error.to_string());
+                }
+            }
+        }
+        let own = own_names();
+        let ours: Vec<&str> = [disk.machine.as_str(), "ducky-k8s"].into_iter().chain(own.iter().map(String::as_str)).collect();
         let others = std::fs::read_dir(&disk.home).into_iter().flatten().flatten().filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name().to_string_lossy().into_owned());
         if let Some(other) = others.into_iter().find(|name| !name.starts_with(['_', '.']) && !ours.contains(&name.as_str())) {
             return Err(format!("Another Ducky's VM ({other}) is in {}. Remove it first.", disk.home.display()));
@@ -1294,7 +1312,9 @@ fn copy_all(pc: &dyn Pc, book: &Book, disk: Option<&Disk>, roots: &[PathBuf], jo
 /// The copied Lima machines mount the new sandboxes folder: the path stands in `lima.yaml`.
 fn remount(lima: &Path, old: &Path, new: &Path, disk: &Disk) -> Result<(), String> {
     let quoted = |path: &Path| Value::String(text(path)).to_string();
-    for file in [lima.join(&disk.machine).join("lima.yaml"), lima.join(format!("{}.yaml", disk.machine)), lima.join("ducky-k8s").join("lima.yaml")] {
+    let own = own_names();
+    let ours = std::iter::once(&disk.machine).chain(&own).flat_map(|name| [lima.join(name).join("lima.yaml"), lima.join(format!("{name}.yaml"))]);
+    for file in ours.chain([lima.join("ducky-k8s").join("lima.yaml")]) {
         let Ok(yaml) = std::fs::read_to_string(&file) else { continue };
         // Lima keeps the template's text, so the path is quoted as `macos::render_as` wrote it.
         let now = yaml.replace(&quoted(old), &quoted(new));

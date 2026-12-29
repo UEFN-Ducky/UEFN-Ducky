@@ -365,7 +365,7 @@ fn listed() -> BTreeMap<String, BTreeMap<String, bool>> {
     chats
 }
 
-// ── the gate, in this Ducky's VM ─────────────────────────────────────────────
+// ── the gate, in the chat's machine ─────────────────────────────────────────
 
 /// The engine as the plain port `gate` needs.
 struct Live(Box<dyn Engine>);
@@ -374,15 +374,18 @@ impl Commands for Live {
     fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
         self.0.run(op, owner, job)
     }
+    fn which(&self) -> vm::Machine {
+        self.0.which()
+    }
 }
 
-fn engine() -> Result<Live, String> {
-    vm::production().map(Live).ok_or_else(|| vm::NO_ENGINE.to_string())
+fn engine(chat: &str) -> Result<Live, String> {
+    vm::production_for(chat).map(Live).ok_or_else(|| vm::NO_ENGINE.to_string())
 }
 
-/// The engine when it is up: a look at the tab never wakes it.
-fn awake() -> Option<Live> {
-    vm::production().filter(|e| e.state() == EngineState::Ready).map(Live)
+/// A machine's engine when it is up: a look at the tab never wakes it.
+fn awake(machine: &vm::Machine) -> Option<Live> {
+    vm::production_of(machine).filter(|e| e.state() == EngineState::Ready).map(Live)
 }
 
 fn ledger() -> Ledger {
@@ -391,7 +394,7 @@ fn ledger() -> Ledger {
 
 fn way(engine: &Live, chat: &str, rules: &Rules) -> Result<gate::Way, String> {
     let place = gate::Place { within: networks::Range::parse(&ledger().book()?.range), pc: networks::pc_ranges };
-    gate::ready(engine, chat, rules, vm::caps_level(), &place)
+    gate::ready(engine, chat, rules, vm::caps_level(&engine.which()), &place)
 }
 
 /// Names refused before a gate was asked (a pull, a build's `ADD`): chat, then name to how
@@ -413,7 +416,7 @@ fn note_refused(chat: &str, host: &str) {
 /// Empty without a gate or while the VM sleeps.
 pub fn tried(chat: &str) -> Vec<gate::Try> {
     let args = ["logs", "--timestamps", "--tail", "5000", &gate::gate_name(chat)].map(String::from);
-    vm::podman_quiet_output(&args).map(|out| gate::tries(&String::from_utf8_lossy(&out))).unwrap_or_default()
+    vm::podman_quiet_output(&vm::machine_of(chat), &args).map(|out| gate::tries(&String::from_utf8_lossy(&out))).unwrap_or_default()
 }
 
 /// Blocked names, the most tried first: `{name, count, last}`. The gate's name lookup and its
@@ -433,13 +436,13 @@ fn blocked(tries: &[gate::Try], refused: &BTreeMap<String, (u64, String)>, rules
     rows.into_iter().take(50).map(|(name, (count, last))| json!({"name": name, "count": count, "last": last})).collect()
 }
 
-/// What runs in the VM now and on which networks: `podman ps`' lines and the networks.
+/// What runs in one machine now and on which networks: `podman ps`' lines and the networks.
 struct Now(Result<(String, Vec<Value>), String>);
 
 impl Now {
     fn read(engine: &Live) -> Now {
         let args = ["ps", "--format", "{{.Names}}|{{.Networks}}"].map(String::from);
-        Now(vm::podman_quiet_output(&args).and_then(|ps| Ok((String::from_utf8_lossy(&ps).into_owned(), networks::vm_networks(engine)?))))
+        Now(vm::podman_quiet_output(&engine.which(), &args).and_then(|ps| Ok((String::from_utf8_lossy(&ps).into_owned(), networks::vm_networks(engine)?))))
     }
 
     /// Which of `chat`'s running containers have to be made again before the rule holds for them.
@@ -458,21 +461,27 @@ fn running(chats: &BTreeMap<String, BTreeMap<String, bool>>, chat: &str) -> BTre
     chats.get(chat).into_iter().flatten().filter(|(_, up)| **up).map(|(name, _)| name.clone()).collect()
 }
 
-/// What only the VM knows about each listed project; a sleeping VM runs nothing.
+/// What only its machine knows about each listed project; a sleeping one runs nothing.
 fn fill(out: &mut Value, chats: &BTreeMap<String, BTreeMap<String, bool>>) {
     if out.get("projects").is_none() {
         return;
     }
-    let now = awake().map(|engine| Now::read(&engine));
+    let mut machines: Vec<(vm::Machine, Option<Now>)> = Vec::new();
     for project in out.get_mut("projects").and_then(Value::as_array_mut).into_iter().flatten() {
         let chat = project["chat_id"].as_str().unwrap_or_default().to_string();
+        let machine = vm::machine_of(&chat);
+        if !machines.iter().any(|(known, _)| *known == machine) {
+            let now = awake(&machine).map(|engine| Now::read(&engine));
+            machines.push((machine.clone(), now));
+        }
+        let now = machines.iter().find(|(known, _)| *known == machine).and_then(|(_, now)| now.as_ref());
         // What holds, not only what the person typed: a template or a kit may be on top.
         let rules = rules_for(&chat).unwrap_or(Rules { mode: Mode::Closed, ..Rules::default() });
         project["in_force"] = rules.words().into();
         project["gate"] = (!rules.is_open() && rules.mode != Mode::Closed).into();
         let running = running(chats, &chat);
         project["running"] = running.len().into();
-        project["again"] = json!(now.as_ref().map(|now| now.made_before(&chat, &rules, &running)).unwrap_or_default());
+        project["again"] = json!(now.map(|now| now.made_before(&chat, &rules, &running)).unwrap_or_default());
         let refused = REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&chat).cloned().unwrap_or_default();
         let tries = if project["gate"] == true && now.is_some() { tried(&chat) } else { Vec::new() };
         project["blocked"] = blocked(&tries, &refused, &rules);
@@ -483,7 +492,7 @@ fn fill(out: &mut Value, chats: &BTreeMap<String, BTreeMap<String, bool>>) {
 /// names the containers that have to be made again. A sleeping VM gets it at the next start.
 fn put_in_place(out: &mut Value, chats: &BTreeMap<String, BTreeMap<String, bool>>) {
     let chat = out["project"]["chat_id"].as_str().unwrap_or_default().to_string();
-    let Some(engine) = awake() else { return };
+    let Some(engine) = awake(&vm::machine_of(&chat)) else { return };
     let done = rules_for(&chat).and_then(|rules| if rules.is_open() { gate::tidy(&engine, &chat) } else { way(&engine, &chat, &rules).map(drop) });
     if let Err(why) = done {
         out["warning"] = format!("The rule is saved, and no container of this project starts until it is in place. {why}").into();
@@ -547,7 +556,7 @@ pub fn flags(chat: &str, _project: &str) -> Result<Vec<String>, String> {
     if let Some(name) = networks::open_shared(&ledger(), chat)?.first() {
         return Err(format!("Nothing was started: this project has a network rule and is on the shared network {name}, which has internet. It has to leave that first."));
     }
-    Ok(vec!["--network".into(), way(&engine()?, chat, &rules)?.network])
+    Ok(vec!["--network".into(), way(&engine(chat)?, chat, &rules)?.network])
 }
 
 /// Before a container that already exists starts again (after a stop, or after the VM slept):
@@ -557,7 +566,7 @@ pub fn before_start(chat: &str, container: &str) -> Result<(), String> {
     if rules.is_open() {
         return Ok(());
     }
-    let engine = engine()?;
+    let engine = engine(chat)?;
     way(&engine, chat, &rules)?;
     gate::fits(&engine, chat, &rules, container)
 }
@@ -587,7 +596,7 @@ pub fn for_build(chat: &str, _project: &str) -> BuildNetwork {
         Ok(rules) if rules.mode != Mode::Closed => rules,
         _ => return BuildNetwork::None,
     };
-    engine()
+    engine(chat)
         .and_then(|engine| way(&engine, chat, &rules).and_then(|way| gate::build_helper(&engine, chat, &way)))
         .map_or(BuildNetwork::None, BuildNetwork::Helper)
 }
@@ -595,7 +604,7 @@ pub fn for_build(chat: &str, _project: &str) -> BuildNetwork {
 /// The name server for a build in a [`BuildNetwork::Helper`] (`podman build --dns`).
 pub fn build_dns(chat: &str) -> Option<String> {
     let rules = rules_for(chat).ok().filter(|rules| !rules.is_open() && rules.mode != Mode::Closed)?;
-    way(&engine().ok()?, chat, &rules).ok()?.gate
+    way(&engine(chat).ok()?, chat, &rules).ok()?.gate
 }
 
 /// May this project reach `host`? No rule means yes; the error is the sentence to show. A refusal

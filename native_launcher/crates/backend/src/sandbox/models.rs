@@ -833,7 +833,7 @@ fn parse_head(head: &str) -> (u16, String) {
 }
 
 async fn piped(args: Vec<String>) -> Result<(tokio::process::Child, tokio::process::ChildStdin, tokio::process::ChildStdout), String> {
-    let podman = tokio::task::spawn_blocking(super::vm::box_podman).await.map_err(|e| e.to_string())??;
+    let podman = tokio::task::spawn_blocking(|| super::vm::box_podman("")).await.map_err(|e| e.to_string())??;
     let mut command = tokio::process::Command::from(podman.command(&args));
     command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|e| e.to_string())?;
@@ -1147,7 +1147,7 @@ fn ensure_door(engine: &dyn Engine, resolver: &dyn Resolver, link: &Link, rows: 
         let label = format!("{}=door", super::vm::engine::RUN_LABEL);
         let mut args = strings(&["run", "-d", "--name", &name, "--label", &label, "--restart=no", "--network", &name, "--network-alias", DOOR_HOST]);
         args.extend(walls());
-        args.extend(limit_flags(super::vm::caps_level(), 128, 1.0, 128));
+        args.extend(limit_flags(super::vm::caps_level(&super::vm::Machine::Shared), 128, 1.0, 128));
         args.extend(strings(&["--entrypoint", "perl", IMAGE, "-e", DOOR]));
         must(engine, args, STEP)?;
     }
@@ -1379,7 +1379,7 @@ fn memory_now(desk: &Desk) -> HashMap<String, u64> {
     };
     live.into_iter()
         .filter_map(|(id, container)| {
-            let out = super::vm::podman_quiet_output(&strings(&["exec", &container, "cat", "/sys/fs/cgroup/memory.current"])).ok()?;
+            let out = super::vm::podman_quiet_output(&super::vm::Machine::Shared, &strings(&["exec", &container, "cat", "/sys/fs/cgroup/memory.current"])).ok()?;
             Some((id, String::from_utf8_lossy(&out).trim().parse::<u64>().ok()? >> 20))
         })
         .collect()
@@ -1434,7 +1434,8 @@ async fn start(desk: &'static Arc<Desk>, api: &Api, name: &str, context: Option<
         let engine = super::vm::production();
         let gpu = super::gpu::flags("", GPU_PROJECT).unwrap_or_default();
         // Decided after the wake it does itself, so the memory cap is a real flag.
-        let level = super::vm::caps_for_run();
+        // The models are no chat's: one set for all, in the shared machine.
+        let level = super::vm::caps_for_run("");
         let room = Room { cpus, level, gpu, agreed: terms::NVIDIA.agreed_in(&terms::file()) };
         start_reserved(desk, ensure_ready(engine.as_deref()), super::registry::shared(), &named, &model, context, &room)
     });

@@ -278,10 +278,30 @@ fn answer(kept: &Kept, stale: bool) -> Value {
     json!({"ok": true, "checked": kept.at, "stale": stale, "items": kept.items})
 }
 
-/// Checks `built` in Ducky's VM. `wake`: the person asked, so a sleeping VM may start.
-/// None = the VM is not up and nobody asked to start it.
+/// Checks `built`, each image in the machine its chat builds in. `wake`: the person asked, so a
+/// sleeping machine may start. None = one of them is not up and nobody asked to start it.
 fn check_live(built: &[Built], wake: bool) -> Result<Option<Vec<Item>>, Value> {
-    let engine = vm::production();
+    let mut by_machine: Vec<(vm::Machine, Vec<Built>)> = Vec::new();
+    for image in built {
+        let machine = vm::machine_of(&image.chat);
+        match by_machine.iter_mut().find(|(known, _)| *known == machine) {
+            Some((_, images)) => images.push(image.clone()),
+            None => by_machine.push((machine, vec![image.clone()])),
+        }
+    }
+    let mut items = Vec::new();
+    for (machine, images) in by_machine {
+        match check_in(&machine, &images, wake)? {
+            Some(found) => items.extend(found),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(items))
+}
+
+/// [`check_live`] for the images of one machine.
+fn check_in(machine: &vm::Machine, built: &[Built], wake: bool) -> Result<Option<Vec<Item>>, Value> {
+    let engine = vm::production_of(machine);
     let engine = match run_image::ensure_ready(engine.as_deref()) {
         Ok(engine) => engine,
         Err(_) if !wake => return Ok(None),
@@ -295,7 +315,7 @@ fn check_live(built: &[Built], wake: bool) -> Result<Option<Vec<Item>>, Value> {
         engine.wake().map_err(|error| refusal("disconnected", error.to_string(), None))?;
     }
     let auth = no_login().map_err(|why| refusal("unknown", why, None))?;
-    Ok(Some(check(&podman_runner(), &auth, &host_platform(), built)))
+    Ok(Some(check(&podman_runner(machine.clone()), &auth, &host_platform(), built)))
 }
 
 fn updates(refresh: bool) -> Value {

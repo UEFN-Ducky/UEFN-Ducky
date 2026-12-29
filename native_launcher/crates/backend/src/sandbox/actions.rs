@@ -168,10 +168,13 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     let wanted = id.strip_prefix("sha256:").unwrap_or(id);
     let is = |r: &&super::inventory::Row| r.id.strip_prefix("sha256:").unwrap_or(&r.id) == wanted || r.name == id;
     let listed = |rows: &[super::inventory::Row]| rows.iter().any(|r| is(&r));
-    let mut images = inv.snapshot("image").map(|s| s.rows).unwrap_or_default();
+    // `engine` is the machine the id names: a name or a user in another one is another image's.
+    let (_, machine) = super::inventory::image_place(id);
+    let here = |rows: Vec<super::inventory::Row>| rows.into_iter().filter(|r| super::inventory::machine_of(r) == machine).collect::<Vec<_>>();
+    let mut images = here(inv.snapshot("image").map(|s| s.rows).unwrap_or_default());
     if !listed(&images) {
         // A run or pull since the last listing: look once more before saying no.
-        images = inv.refresh("image").map(|s| s.rows).unwrap_or(images);
+        images = inv.refresh("image").map(|s| here(s.rows)).unwrap_or(images);
     }
     let Some(image) = images.iter().find(is) else {
         return fail("not_found", "Ducky doesn't list that image: refresh the Images page.");
@@ -185,13 +188,14 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     let names = super::inventory::image_names(image);
     // Every container as the engine has it now (services and `sandbox_run` image runs alike):
     // a cached listing missed a run started since, and a refused name left the others half gone.
-    let services = inv.refresh("service").or_else(|| inv.snapshot("service")).map(|s| s.rows).unwrap_or_default();
+    let services = here(inv.refresh("service").or_else(|| inv.snapshot("service")).map(|s| s.rows).unwrap_or_default());
+    let engine_id = super::inventory::image_place(&image.id).0;
     let users: Vec<&str> = services
         .iter()
         .filter(|r| {
             let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
             let used = detail["image"].as_str().unwrap_or_default();
-            names.iter().any(|name| image_matches(used, name, &image.id))
+            names.iter().any(|name| image_matches(used, name, engine_id))
         })
         .map(|r| r.name.as_str())
         .collect();
@@ -203,7 +207,7 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     }
     // The engine refuses to remove by id an image with several names: each name goes, and
     // the last one takes the image with it.
-    let jobs: Vec<JobSpec> = if names.len() > 1 { names.iter().map(|name| rmi_job(name)).collect() } else { vec![rmi_job(&image.id)] };
+    let jobs: Vec<JobSpec> = if names.len() > 1 { names.iter().map(|name| rmi_job(name)).collect() } else { vec![rmi_job(engine_id)] };
     let done = ready(engine).and_then(|engine| jobs.iter().enumerate().try_for_each(|(i, job)| exec(engine, owner, op, i, job).map(|_| ())));
     if done.is_ok() {
         let id = image.id.clone();

@@ -432,7 +432,7 @@ fn live(ask: &Ask, id: &str, stopped: &dyn Fn() -> bool) -> Result<Value, Value>
         }
     };
     own_image(&stack, &model["services"][&ask.service]["image"]).map_err(invalid)?;
-    let plan = plan(&stack, &model, &ask.service, &ask.command, super::vm::caps_level(), id).map_err(invalid)?;
+    let plan = plan(&stack, &model, &ask.service, &ask.command, super::vm::caps_level(&super::vm::machine_of(&ask.chat)), id).map_err(invalid)?;
     let down = not_running(&stack, &needs);
     let first = (ask.start_needed && !needs.is_empty()).then(|| needs_up(&stack, &needs));
     let mut out = start(&stack, &ask.service, id, plan, first, stopped)?;
@@ -446,7 +446,7 @@ fn live(ask: &Ask, id: &str, stopped: &dyn Fn() -> bool) -> Result<Value, Value>
 /// VM and mounted from there, as a start of the stack does it.
 fn staged(stack: &Stack, mut model: Value) -> Result<Value, String> {
     if ["secrets", "configs"].iter().any(|top| model[*top].as_object().is_some_and(|all| !all.is_empty())) {
-        super::vm::vm().wake().map_err(|why| why.to_string())?;
+        super::vm::vm_of(&super::vm::machine_of(&stack.chat)).wake().map_err(|why| why.to_string())?;
         stacks::stage_files(&stack.project, &mut model)?;
     }
     Ok(model)
@@ -468,9 +468,9 @@ fn own_image(stack: &Stack, image: &Value) -> Result<(), String> {
     }
 }
 
-/// [`carry_out`] on Ducky's VM, inside the containers budget.
+/// [`carry_out`] in the chat's machine, inside the containers budget.
 fn start(stack: &Stack, service: &str, id: &str, mut plan: Plan, first: Option<Vec<String>>, stopped: &dyn Fn() -> bool) -> Result<Value, Value> {
-    if super::vm::production().is_none() {
+    if super::vm::production_for(&stack.chat).is_none() {
         return Err(refusal("disconnected", containers::NO_ENGINE.into(), None));
     }
     let budget = resource_control::budgets().containers.memory_mb;
@@ -480,7 +480,7 @@ fn start(stack: &Stack, service: &str, id: &str, mut plan: Plan, first: Option<V
     // The project's network rule holds a job as it holds the stack's services.
     stacks::behind_rule(stack).map_err(|why| refusal("forbidden", why, None))?;
     allow(&mut plan, &extras::flags(&stack.chat, &stack.name).map_err(|why| refusal("forbidden", why, None))?);
-    let vm = super::vm::vm();
+    let vm = super::vm::vm_of(&super::vm::machine_of(&stack.chat));
     let ready = |owner: &OwnerKey, images: &[String]| -> Result<(), String> {
         // The chat's own builds are local; nothing pulls them. The rest by the rules of a run:
         // an allowed image, from a registry the project may reach.
@@ -488,8 +488,8 @@ fn start(stack: &Stack, service: &str, id: &str, mut plan: Plan, first: Option<V
         super::project_services::pull_images(owner, &pull)
     };
     // The idle stop never ends the VM between the steps.
-    let _held = Commands::hold(&**vm);
-    let world = World { ops: super::project_services::operations(), engine: &**vm, ready: &ready };
+    let _held = Commands::hold(&*vm);
+    let world = World { ops: super::project_services::operations(), engine: &*vm, ready: &ready };
     let out = carry_out(&world, stack, service, id, plan, first, stopped);
     inventory::services_changed();
     Ok(out)
@@ -836,7 +836,7 @@ fn run_clocked(row: &Clocked) -> Value {
         own_image(&stack, &row.job.model["services"][&row.job.name]["image"]).map_err(invalid)?;
         let id = short_id();
         let model = staged(&stack, row.job.model.clone()).map_err(invalid)?;
-        let plan = plan(&stack, &model, &row.job.name, &[], super::vm::caps_level(), &id).map_err(invalid)?;
+        let plan = plan(&stack, &model, &row.job.name, &[], super::vm::caps_level(&super::vm::machine_of(&row.chat)), &id).map_err(invalid)?;
         start(&stack, &row.job.name, &id, plan, None, &|| false)
     };
     go().unwrap_or_else(|refused| json!({"state": "failed", "error": refused["error"]}))

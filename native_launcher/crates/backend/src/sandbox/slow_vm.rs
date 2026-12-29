@@ -163,7 +163,7 @@ async fn turn(api: &Api, on: bool) -> Result<(), Value> {
         .map_err(|why| refusal("unknown", format!("The choice could not be saved: {why}"), None))?;
     set_on(on);
     if was_slow && !on {
-        let stopped = tokio::task::spawn_blocking(|| super::vm::engine::global().stop_for_person().map(drop).map_err(|error| error.to_string()))
+        let stopped = tokio::task::spawn_blocking(super::vm::stop_every_for_person)
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
         if let Err(why) = stopped {

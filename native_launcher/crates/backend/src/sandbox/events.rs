@@ -558,7 +558,9 @@ async fn collect(api: &Arc<Api>) -> Diagnostics {
     };
     let (engine_log, rows) = tokio::task::spawn_blocking(|| {
         let args = ["events", "--stream=false", "--since", "24h", "--format", "json"].map(String::from);
-        let log = super::vm::podman_quiet_output(&args).map(|out| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default();
+        // Every machine that is up, one after the other; each line is an event of its own.
+        let logs = super::vm::every_vm().into_iter().filter_map(|(machine, _)| super::vm::podman_quiet_output(&machine, &args).ok());
+        let log: String = logs.map(|out| String::from_utf8_lossy(&out).into_owned()).collect();
         let rows = super::inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).map(|r| (r.kind, r.state)).collect()).unwrap_or_default();
         (log, rows)
     })

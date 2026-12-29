@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::panel::{refusal, unsupported};
-use super::proxy::{vm_is_up, vm_sh, RESTART_ENGINE};
+use super::proxy::{into_each, vm_sh, RESTART_ENGINE};
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
@@ -332,23 +332,21 @@ fn vm_script() -> String {
     )
 }
 
-/// The switched-on certificates into the VM (or out of it). Ok(false): the VM is off, and its
-/// next start does it (`proxy::at_vm_start`).
+/// The switched-on certificates into `machine` (or out of it). It is up. Blocks.
+pub(super) fn put_into(machine: &super::vm::Machine) -> Result<(), String> {
+    let pems: String = in_use(&folder(), pc_extra).iter().map(Cert::pem).collect();
+    let said = vm_sh(machine, true, &vm_script(), pems.into_bytes(), Duration::from_secs(120))?;
+    if said.contains("ducky-certs-changed") {
+        // Podman reads the list once, at its start.
+        vm_sh(machine, false, RESTART_ENGINE, Vec::new(), Duration::from_secs(60))?;
+    }
+    Ok(())
+}
+
+/// [`put_into`] every machine that is up. Ok(false): none is, and the next start does it
+/// (`proxy::at_vm_start`).
 pub async fn apply_to_vm() -> Result<bool, String> {
-    tokio::task::spawn_blocking(|| {
-        if !vm_is_up() {
-            return Ok(false);
-        }
-        let pems: String = in_use(&folder(), pc_extra).iter().map(Cert::pem).collect();
-        let said = vm_sh(true, &vm_script(), pems.into_bytes(), Duration::from_secs(120))?;
-        if said.contains("ducky-certs-changed") {
-            // Podman reads the list once, at its start.
-            vm_sh(false, RESTART_ENGINE, Vec::new(), Duration::from_secs(60))?;
-        }
-        Ok(true)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tokio::task::spawn_blocking(|| into_each(put_into)).await.map_err(|error| error.to_string())?
 }
 
 fn variables(file: &str) -> Vec<(String, String)> {

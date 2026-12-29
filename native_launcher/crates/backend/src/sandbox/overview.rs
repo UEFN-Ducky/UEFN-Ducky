@@ -62,6 +62,7 @@ pub fn overview(inv: &Inventory) -> Value {
         ("engine".to_string(), json!(engine)),
         ("counts".to_string(), Value::Object(counts)),
         ("apps".to_string(), apps),
+        // The engine bar and its updates are the shared machine's.
         ("vm".to_string(), vm_info(&inv.engine(), running, super::vm::engine::started().and_then(|engine| engine.upgrade()))),
         ("stale".to_string(), json!(snaps.iter().any(|s| s.stale))),
         ("last_seen_ms".to_string(), json!(snaps.iter().filter_map(|s| s.last_seen_ms).min())),

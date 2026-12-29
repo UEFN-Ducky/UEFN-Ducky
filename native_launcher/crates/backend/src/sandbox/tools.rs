@@ -352,6 +352,7 @@ fn joined(program: &str, rest: &[Value]) -> String {
 async fn sandbox_open(args: Value, who: Value) -> Value {
     // The project says which template a new sandbox starts from (`templates::for_open`).
     let out = forward(&who, "open", json!({"project": who["project_root"].as_str().unwrap_or_default()})).await;
+    let out = super::own_machine::with_choice(out, super::own_machine::chosen(&chat(&who)));
     reply(&args, &super::launchers::answer_with_open_ports(&chat(&who), out).await)
 }
 
@@ -554,7 +555,7 @@ async fn sandbox_inspect_service(args: Value, who: Value) -> Value {
     let name = row.as_ref().map_or(asked, |row| row.name.clone());
     let mut out = agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inspect_service(feed, me, &name));
     if let Some(row) = row.filter(|_| out["ok"] == true) {
-        let lines = tokio::task::spawn_blocking(move || super::vm::production().map(|engine| agent_feed::last_lines(engine.as_ref(), &row.owner_chat, &row.name)).unwrap_or_default());
+        let lines = tokio::task::spawn_blocking(move || super::vm::production_for(&row.owner_chat).map(|engine| agent_feed::last_lines(engine.as_ref(), &row.owner_chat, &row.name)).unwrap_or_default());
         out["log_excerpt"] = json!(agent_reads::excerpt(&lines.await.unwrap_or_default()));
     }
     reply(&args, &out)
@@ -1138,7 +1139,7 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
         Ok(req) => req,
         Err(why) => return refused(&args, why),
     };
-    if super::vm::production().is_none() {
+    if super::vm::production_for(&me.chat).is_none() {
         return reply(&args, &disconnected());
     }
     let why = approved(&who, &builds::allow_card(&arg_str(&args, "context")), &build_detail(&args, &req.tag)).await;
@@ -1153,7 +1154,7 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
 
 /// The build itself, for `me` (`args`: `sandbox_image_build`'s own). Blocking.
 fn image_build_now(me: &agent_reads::Caller, args: &Value) -> Result<Value, String> {
-    let engine = super::vm::production();
+    let engine = super::vm::production_for(&me.chat);
     // The context and Containerfile are read by Podman's client, which packs and sends them.
     let to_box = |p: &std::path::Path| super::vm::paths::client_path(&p.to_string_lossy());
     let owner = agent_actions::owner(me);
@@ -1202,7 +1203,7 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
         Ok(dir) => dir,
         Err(why) => return refused(&args, why),
     };
-    if super::vm::production().is_none() {
+    if super::vm::production_for(&me.chat).is_none() {
         return reply(&args, &disconnected());
     }
     // Before the card: nobody is asked to allow what the rule refuses. Reading the rule may
@@ -1220,7 +1221,7 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
     }
     let (chat, played) = (me.chat.clone(), file.clone());
     let out = tokio::task::spawn_blocking(move || {
-        let engine = super::vm::production().ok_or_else(|| builds::NO_VM.to_string())?;
+        let engine = super::vm::production_for(&me.chat).ok_or_else(|| builds::NO_VM.to_string())?;
         // Again: the person may have set a rule while the card waited.
         if let Some(why) = kube_network_refusal(apply, &me.project, || super::net_rules::for_build(&me.chat, &me.project)) {
             return Err(why);
@@ -1282,7 +1283,7 @@ impl StackImages {
     /// Each image as a run names it, resolved; `pull` pulls the ones not there. The missing ones.
     fn each(&self, images: &[String], pull: bool) -> Result<Vec<String>, String> {
         use super::vm::run_image::{image_ok, unresolved_message, Resolver, RULES};
-        if let Some(engine) = super::vm::production() {
+        if let Some(engine) = super::vm::production_for(&self.chat) {
             engine.wake().map_err(|error| error.to_string())?;
         }
         let (resolver, hist) = (super::registry::shared(), builds::history(&self.chat));
@@ -1348,7 +1349,7 @@ fn stack_call_with(me: &agent_reads::Caller, sandbox: &std::path::Path, download
             stacks: store,
             runner: &runner,
             images: &images,
-            caps: super::vm::caps_level(),
+            caps: super::vm::caps_level(&super::vm::machine_of(&me.chat)),
             cap_mb,
             now_ms: agent_reads::now_ms(),
         };
@@ -1571,7 +1572,7 @@ impl volume_attach::Targets for LiveTargets<'_, '_> {
 
     /// The backup's own writer check: running containers that mount the engine volume.
     fn running(&self, engine: &str) -> Result<Vec<String>, String> {
-        let io = super::panel::podman_io().ok_or("the container engine is not running")?;
+        let io = super::panel::podman_io(&super::vm::machine_of(&self.stack.me.chat)).ok_or("the container engine is not running")?;
         super::backup::VolumeIo::writers(&io, engine)
     }
 
@@ -1888,7 +1889,8 @@ fn once_the_vm_is_up(limit: Duration, pause: Duration, mut wake: impl FnMut() ->
 /// The start itself, through `project_services::submit`. Blocks until the cluster runs.
 fn start_cluster_now(owner: super::vm::OwnerKey) -> Result<Value, String> {
     use super::project_services::{self as ps, Change, Input, Verb};
-    // Before the VM: a PC that can't run a cluster sets nothing up for one.
+    // Before the VM: a PC that can't run a cluster sets nothing up for one. Every cluster is in the
+    // shared machine, whatever machine its chat has.
     ps::checks().cluster()?;
     once_the_vm_is_up(CLUSTER_VM_WAIT, Duration::from_secs(5), || super::vm::vm().wake())?;
     let resource = cluster::cluster_name(&owner);
@@ -1944,9 +1946,24 @@ async fn sandbox_k8s(args: Value, who: Value) -> Value {
 async fn sandbox_k8s_load(args: Value, who: Value) -> Value {
     let tag = Some(arg_str(&args, "tag")).filter(|t| !t.is_empty()).unwrap_or_else(|| arg_str(&args, "image"));
     match on_my_cluster(&args, &who, &format!("Load the image {tag} into this sandbox's cluster")).await {
-        Ok((owner, _)) => reply(&args, &cluster::MACHINE.load_image(&owner, &tag).await),
+        Ok((owner, _)) => match image_beside_the_cluster(&owner, &tag).await {
+            Ok(()) => reply(&args, &cluster::MACHINE.load_image(&owner, &tag).await),
+            Err(why) => refused(&args, why),
+        },
         Err(no) => reply(&args, &no),
     }
+}
+
+/// Every cluster is in the shared machine: an image built in a sandbox's own one goes there first.
+async fn image_beside_the_cluster(owner: &super::vm::OwnerKey, tag: &str) -> Result<(), String> {
+    // A tag that isn't one is refused by the load itself.
+    let Ok(image) = cluster::image_for(owner, tag) else { return Ok(()) };
+    let chat = owner.chat.clone();
+    let carried = tokio::task::spawn_blocking(move || match super::vm::machine_of(&chat) {
+        super::vm::Machine::Shared => Ok(()),
+        own => super::image_archive::carry(&image, &own, &super::vm::Machine::Shared),
+    });
+    carried.await.unwrap_or_else(|e| Err(e.to_string())).map_err(|why| format!("{tag} could not be taken from this sandbox's own machine to the cluster's: {why}"))
 }
 
 /// `sandbox_k8s_stop(remove=false)`: stops this chat's cluster and keeps its work
@@ -2601,7 +2618,7 @@ mod tests {
             let text = body(tools, head);
             let gate = text.find("later(").or_else(|| text.find("refusal_here(")).or_else(|| text.find("not_in_this_version(")).unwrap_or_else(|| panic!("{head} is not gated"));
             assert!(text.find(caller).unwrap() < gate, "{head}: the caller is checked first");
-            for after in ["sandbox_dir(", "approved(", "spawn_blocking(", "has_cluster(", "production()"] {
+            for after in ["sandbox_dir(", "approved(", "spawn_blocking(", "has_cluster(", "production_for("] {
                 assert!(gate < text.find(after).unwrap_or(usize::MAX), "{head}: the gate comes before {after}");
             }
         }

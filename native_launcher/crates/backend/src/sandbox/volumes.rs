@@ -293,13 +293,14 @@ pub struct User {
 pub fn users(volume: &str) -> Result<Vec<User>, String> {
     let v = super::containers::live_volumes()?.by_engine(volume).ok_or_else(|| format!("{volume} is not a volume Ducky knows"))?;
     let filter = format!("volume={volume}");
-    let names = podman_text(&["ps", "--all", "--filter", &filter, "--format", "{{.Names}}"], 30)?;
+    let machine = super::vm::machine_of(&v.key.chat);
+    let names = podman_text(&machine, &["ps", "--all", "--filter", &filter, "--format", "{{.Names}}"], 30)?;
     let names: Vec<&str> = names.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
     if names.is_empty() {
         return Ok(Vec::new());
     }
     let inspect: Vec<&str> = ["container", "inspect"].into_iter().chain(names).collect();
-    users_of(&v, &podman_text(&inspect, 30)?)
+    users_of(&v, &podman_text(&machine, &inspect, 30)?)
 }
 
 /// [`users`] from a `podman container inspect` answer. A container is known when it carries the
@@ -339,11 +340,11 @@ fn users_of(v: &Volume, inspected: &str) -> Result<Vec<User>, String> {
     Ok(out)
 }
 
-/// Podman's answer in Ducky's VM, only while its engine runs (nothing is woken).
-pub(crate) fn podman_text(args: &[&str], seconds: u64) -> Result<String, String> {
+/// Podman's answer in `machine`, only while its engine runs (nothing is woken).
+pub(crate) fn podman_text(machine: &super::vm::Machine, args: &[&str], seconds: u64) -> Result<String, String> {
     use super::vm::engine::{self, Paths};
-    let e = engine::started().ok_or("the container engine is not running")?;
-    let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(args);
+    let e = engine::started_of(machine).ok_or("the container engine is not running")?;
+    let cmd = engine::podman(e.os(), &Paths::of(machine), e.machine()).command(args);
     let ran = engine::run_limited(cmd, std::time::Duration::from_secs(seconds)).map_err(|error| error.to_string())?;
     if ran.ok { Ok(ran.stdout) } else { Err(format!("podman {} failed: {}", args.first().unwrap_or(&""), ran.stderr.trim())) }
 }
@@ -358,11 +359,12 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Map<String, Value>) -
             Ok(store) => store,
             Err(error) => return refusal("unknown", error, None),
         };
-        if super::vm::engine::started().is_none() {
+        if super::vm::engine::every_started().is_empty() {
             return refusal("disconnected", "The container engine is not running; nothing was made.".into(), Some("Start it in the Sandbox tab, then try again."));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        create_answer(store, &args, &|podman| podman_text(podman, 60).map(|_| ()), now)
+        // The new volume's name comes last, and says whose it is.
+        create_answer(store, &args, &|podman| podman_text(&super::vm::machine_with(podman.last().unwrap_or(&"")), podman, 60).map(|_| ()), now)
     })
     .await
     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))

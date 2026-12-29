@@ -109,6 +109,7 @@ import {
   makeInitProjectApi,
   makeInspectApi,
   makeOsPickerApi,
+  makeOwnMachineApi,
   makeRunImageApi,
   makeScanApi,
   makeSignatureApi,
@@ -1821,6 +1822,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const paneBusy = !!paneRow && (busy === paneRow.id || busy === "bulk");
   const osChat = env.chatId();
   const osApi = useMemo(() => makeOsPickerApi(osChat), [osChat]);
+  const ownApi = useMemo(() => makeOwnMachineApi(osChat), [osChat]);
   const pane = selection && paneHome === page ? (
     <section className="sandbox-tab__pane" aria-label={target ? `Details for ${paneName}` : "Missing item"}
       onKeyDown={(e) => {
@@ -1881,7 +1883,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
         <div role="tabpanel" id="sandbox-tab-panel" aria-labelledby={`sandbox-tab-${tab}`} className="sandbox-tab__pane-body">
           {/* A container or a cluster has its own system: this one is the sandbox's, for its apps and terminals. */}
           {osChat && (!paneRow || paneRow.kind === "app" || paneRow.kind === "terminal") ? (
-            <OsPicker key={osChat} api={osApi}
+            <OsPicker key={osChat} api={osApi} own={ownApi}
               setUpVm={overview?.os === "windows" ? () => unwrap(panelCall("walls_enable_wsl")) : undefined} />
           ) : null}
           {detail?.(target, tab, detailSignal.signal) ?? (

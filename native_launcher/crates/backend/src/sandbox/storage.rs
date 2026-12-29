@@ -186,6 +186,14 @@ pub trait Disk {
     fn items(&self, limit: usize) -> VmResult<Vec<Item>>;
     fn usage(&self) -> Usage;
     fn remove(&self, item: &Item) -> VmResult<()>;
+    /// The engine `item` is in, by the name the resource index has for it.
+    fn engine_of(&self, _item: &Item) -> String {
+        self.engine_id()
+    }
+    /// An item with this id could be listed now: not one of a machine that sleeps.
+    fn covers(&self, _id: &str) -> bool {
+        true
+    }
 }
 
 fn sum(values: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
@@ -293,7 +301,7 @@ fn retain_reason(item: &Item, index: &Index, engine: &str, ducky_machine: bool, 
         Piece::Backup => return Some("backup".into()),
         _ => {}
     }
-    if let Some(why) = protect.get(&item.id).or_else(|| protect.get(&item.name)) {
+    if let Some(why) = protect.get(&item.id).or_else(|| protect.get(super::inventory::image_place(&item.id).0)).or_else(|| protect.get(&item.name)) {
         return Some(why.clone());
     }
     if !item.users.is_empty() {
@@ -310,7 +318,8 @@ fn retain_reason(item: &Item, index: &Index, engine: &str, ducky_machine: bool, 
             if !ours {
                 return Some("not made by Ducky".into());
             }
-            if rec.state != State::Ready || rec.id.as_deref() != Some(item.id.as_str()) {
+            // The record has the engine's own id, without the machine a row's id names.
+            if rec.state != State::Ready || rec.id.as_deref() != Some(super::inventory::image_place(&item.id).0) {
                 return Some("ownership uncertain".into());
             }
             let users: Vec<&str> = index
@@ -404,7 +413,7 @@ pub fn preview_cleanup(disk: &dyn Disk, index: &Index, protect: &BTreeMap<String
     let mut going = Vec::new();
     let mut staying = Vec::new();
     for item in &items {
-        let why = if complete { retain_reason(item, index, &engine, disk.ducky_machine(), protect) } else { Some("inventory incomplete".into()) };
+        let why = if complete { retain_reason(item, index, &disk.engine_of(item), disk.ducky_machine(), protect) } else { Some("inventory incomplete".into()) };
         match why {
             Some(why) => {
                 retained.push((item.name.clone(), why));
@@ -500,7 +509,7 @@ pub fn apply_cleanup(actor: Actor, preview_id: &str, disk: &dyn Disk, index: &In
             out.skipped.push((name.clone(), "changed since the preview".into()));
             continue;
         }
-        if let Some(why) = retain_reason(item, index, &preview.engine, disk.ducky_machine(), protect) {
+        if let Some(why) = retain_reason(item, index, &disk.engine_of(item), disk.ducky_machine(), protect) {
             out.skipped.push((name.clone(), why));
             continue;
         }
@@ -838,6 +847,66 @@ impl Disk for PodmanDisk {
     }
 }
 
+/// The disks of several machines as one [`Disk`]: one page, one cleanup. What a chat's own machine
+/// has is told apart by its ids ([`super::inventory::image_id`]); its layers are its own too, since
+/// the same layer in two machines is there twice.
+pub struct Together(pub Vec<(super::vm::Machine, PodmanDisk)>);
+
+impl Together {
+    fn with(&self, id: &str) -> Option<&(super::vm::Machine, PodmanDisk)> {
+        let (_, machine) = super::inventory::image_place(id);
+        self.0.iter().find(|(there, _)| *there == machine)
+    }
+
+    /// All of the machines' figures, or None when one is not known.
+    fn total(&self, each: &[Usage], figure: fn(&Usage) -> Option<u64>) -> Option<u64> {
+        sum(each.iter().map(figure))
+    }
+}
+
+impl Disk for Together {
+    fn engine_id(&self) -> String {
+        self.0.iter().map(|(_, disk)| disk.engine_id()).collect::<Vec<_>>().join(" ")
+    }
+    fn state(&self) -> EngineState {
+        // Each was up when this was made; one that went to sleep since makes its listing fail.
+        self.0.iter().map(|(_, disk)| disk.state()).find(|state| *state != EngineState::Ready).unwrap_or(if self.0.is_empty() { EngineState::Sleeping } else { EngineState::Ready })
+    }
+    fn ducky_machine(&self) -> bool {
+        self.0.iter().all(|(_, disk)| disk.ducky_machine())
+    }
+    fn items(&self, limit: usize) -> VmResult<Vec<Item>> {
+        let mut out = Vec::new();
+        for (machine, disk) in &self.0 {
+            let mut items = disk.items(limit)?;
+            if let Some(chat) = machine.chat() {
+                for item in &mut items {
+                    item.id = super::inventory::image_id(&item.id, machine);
+                    item.layers.iter_mut().for_each(|(digest, _)| *digest = format!("{chat}:{digest}"));
+                }
+            }
+            out.extend(items);
+        }
+        out.truncate(limit);
+        Ok(out)
+    }
+    fn usage(&self) -> Usage {
+        let each: Vec<Usage> = self.0.iter().map(|(_, disk)| disk.usage()).collect();
+        Usage { allocation: self.total(&each, |u| u.allocation), host: self.total(&each, |u| u.host), store: self.total(&each, |u| u.store), volumes: self.total(&each, |u| u.volumes) }
+    }
+    fn remove(&self, item: &Item) -> VmResult<()> {
+        let (id, _) = super::inventory::image_place(&item.id);
+        let (_, disk) = self.with(&item.id).ok_or_else(|| bad(format!("the machine with {} is not running", item.name)))?;
+        disk.remove(&Item { id: id.to_string(), ..item.clone() })
+    }
+    fn engine_of(&self, item: &Item) -> String {
+        self.with(&item.id).map(|(_, disk)| disk.engine_id()).unwrap_or_default()
+    }
+    fn covers(&self, id: &str) -> bool {
+        self.with(id).is_some()
+    }
+}
+
 /// What disk files under `root` take on the host: files with one of `extensions` or named
 /// one of `names`. None when the folder or every such file is missing (unknown, not 0).
 pub(super) fn disk_files_bytes(root: &Path, extensions: &[&str], names: &[&str]) -> Option<u64> {
@@ -887,27 +956,37 @@ fn production_disk_from(
     Some(PodmanDisk { podman, engine_id, state: Box::new(move || engine.state()), ducky_machine, machine_disk, confirm, histories: Arc::clone(&HISTORIES) })
 }
 
-/// The Storage page's disk: Ducky's Podman, only while its engine is already running.
-/// None when there is no engine on this PC or it is asleep; it is never started or woken
+/// The Storage page's disk: Ducky's Podman in every machine that is already running.
+/// None when there is no engine on this PC or all are asleep; none is ever started or woken
 /// for cleanup (`vm::podman_quiet_output` refuses anything but a ready machine).
-pub fn production_disk() -> Option<PodmanDisk> {
-    let engine: Arc<dyn super::vm::Engine> = Arc::from(super::vm::production()?);
-    let driver = super::vm::engine::PodmanDriver::for_this_ducky();
-    let podman: Podman = Box::new(|args: &[&str]| super::vm::podman_quiet_output(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+pub fn production_disk() -> Option<Together> {
+    let up: Vec<_> = super::vm::every_vm().into_iter().filter_map(|(machine, vm)| Some((machine.clone(), disk_of(&machine, Arc::new(vm))?))).collect();
+    (!up.is_empty()).then_some(Together(up))
+}
+
+fn disk_of(machine: &super::vm::Machine, engine: Arc<dyn super::vm::Engine>) -> Option<PodmanDisk> {
+    let driver = super::vm::engine::PodmanDriver::for_machine(machine);
+    let which = machine.clone();
+    let podman: Podman = Box::new(move |args: &[&str]| super::vm::podman_quiet_output(&which, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
     // Windows keeps the machine's `*.vhdx` under its private folder, macOS and Linux their Lima
     // disks under `LIMA_HOME/<machine>`. Every OS's machine is Ducky's own.
     let lima = driver.os.lima();
     let root = if lima { driver.paths.lima_home.join(&driver.machine) } else { super::vm::engine::windows_data(&driver.paths) };
     let names: &'static [&'static str] = if lima { super::vm_disk::LIMA_DISKS } else { &[] };
     // The ceiling is what `df` says inside the machine; one that doesn't answer stays unknown.
-    let inside = super::vm::engine::PodmanDriver::for_this_ducky();
+    let inside = super::vm::engine::PodmanDriver::for_machine(machine);
     // The disk's file where the machine has it now: a move takes it out of `root`.
     let machine_disk = Box::new(move || {
         let seen = super::vm_disk::measure(&inside);
         (seen.size, seen.file.or_else(|| disk_files_bytes(&root, &["vhdx"], names)))
     });
     let confirm = Recording { index: super::resources::index_path(), engine_id: driver.machine.clone() };
-    production_disk_from(Some(engine), podman, driver.machine, true, machine_disk, Some(confirm))
+    let mut disk = production_disk_from(Some(engine), podman, driver.machine, true, machine_disk, Some(confirm))?;
+    if *machine != super::vm::Machine::Shared {
+        // The kept histories are the shared machine's: a listing drops what it doesn't have.
+        disk.histories = Histories::default();
+    }
+    Some(disk)
 }
 
 // ---------------------------------------------------------------- volume sizes
@@ -979,9 +1058,11 @@ pub fn measure_sizes_into(store: &super::volumes::Volumes) {
     }
 }
 
-fn measured_into(disk: &PodmanDisk, store: &super::volumes::Volumes) {
-    if let Err(why) = record_volume_sizes(&*disk.podman, store) {
-        tracing::debug!(%why, "volume sizes were not measured");
+fn measured_into(disk: &Together, store: &super::volumes::Volumes) {
+    for (_, disk) in &disk.0 {
+        if let Err(why) = record_volume_sizes(&*disk.podman, store) {
+            tracing::debug!(%why, "volume sizes were not measured");
+        }
     }
 }
 

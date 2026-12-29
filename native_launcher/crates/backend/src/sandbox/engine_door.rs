@@ -648,7 +648,7 @@ fn joined(mut child: tokio::process::Child, up: Option<Box<dyn std::any::Any + S
 #[allow(clippy::disallowed_methods)] // spawn_blocking
 fn dial_args() -> Result<Vec<String>, String> {
     let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-    let info = super::vm::podman_quiet_output(&words(&["info", "--format", "json"]))?;
+    let info = super::vm::podman_quiet_output(&super::vm::Machine::Shared, &words(&["info", "--format", "json"]))?;
     let socket = super::vm::compose::host_from_info(&String::from_utf8_lossy(&info))?;
     Ok(words(&["--url", &socket, "system", "dial-stdio"]))
 }
@@ -657,10 +657,11 @@ impl Behind for Vm {
     fn dial(&self) -> Later<'_, Result<Stream, String>> {
         Box::pin(async {
             let (client, up) = tokio::task::spawn_blocking(|| {
+                // The person's own tools have no chat: what they start is in the shared machine.
                 let engine = super::vm::production().ok_or(super::containers::NO_ENGINE)?;
                 engine.wake().map_err(|e| e.to_string())?;
                 let up = engine.hold();
-                let client = if cfg!(windows) { None } else { Some((super::vm::box_podman()?, dial_args()?)) };
+                let client = if cfg!(windows) { None } else { Some((super::vm::box_podman("")?, dial_args()?)) };
                 Ok::<_, String>((client, up))
             })
             .await
@@ -1435,7 +1436,7 @@ fn sandbox_folder(source: &str) -> Option<String> {
 }
 
 fn memory_cap() -> Option<u64> {
-    let held = !matches!(super::vm::caps_level(), super::vm::caps::CapsLevel::Watched);
+    let held = !matches!(super::vm::caps_level(&super::vm::Machine::Shared), super::vm::caps::CapsLevel::Watched);
     held.then(|| super::resource_control::budgets().containers.memory_mb)
 }
 

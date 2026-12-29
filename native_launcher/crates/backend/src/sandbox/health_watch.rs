@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use super::notices::{self, Notice};
 use super::panel::{refusal, unsupported};
 use super::vm::engine::{self, Os, Paths};
-use super::vm::{EngineState, Health as _};
+use super::vm::{self, EngineState, Health as _};
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
@@ -342,24 +342,26 @@ pub fn quiet_for() -> Option<Duration> {
     BIG.quiet_for()
 }
 
-/// This PC's disk under Ducky's data, and the VM's while it runs.
+/// This PC's disk under Ducky's data, and that of every machine that runs.
 #[derive(Default)]
 struct RealDisks {
-    vm: Mutex<Option<(Instant, Option<u64>)>>,
+    vms: Mutex<Option<(Instant, Vec<Place>)>>,
 }
 
 /// How old a figure of the VM's disk may be: each read is a call into the VM.
 const VM_DISK_FRESH: Duration = Duration::from_secs(10);
 
 impl RealDisks {
-    fn vm_free(&self) -> Option<u64> {
-        let mut kept = lock(&self.vm);
-        if let Some((_, free)) = kept.filter(|(at, _)| at.elapsed() < VM_DISK_FRESH) {
-            return free;
+    fn vms_free(&self) -> Vec<Place> {
+        let mut kept = lock(&self.vms);
+        if let Some((_, places)) = kept.as_ref().filter(|(at, _)| at.elapsed() < VM_DISK_FRESH) {
+            return places.clone();
         }
-        let free = in_podman(&["info", "--format", "json"], Duration::from_secs(20)).and_then(|said| vm_free_from(&said));
-        *kept = Some((Instant::now(), free));
-        free
+        let free = |which: &vm::Machine| in_podman(which, &["info", "--format", "json"], Duration::from_secs(20)).and_then(|said| vm_free_from(&said));
+        let named = |which: vm::Machine| free(&which).map(|free| Place { name: if which == vm::Machine::Shared { "the Linux VM's disk" } else { "the disk of a sandbox's own Linux machine" }.into(), free });
+        let places: Vec<Place> = started_machines().into_iter().filter_map(named).collect();
+        *kept = Some((Instant::now(), places.clone()));
+        places
     }
 }
 
@@ -407,12 +409,22 @@ pub fn pc_place() -> Option<Place> {
 
 impl Disks for RealDisks {
     fn free(&self) -> Vec<Place> {
-        let vm = self.vm_free().map(|free| Place { name: "the Linux VM's disk".into(), free });
-        pc_place().into_iter().chain(vm).collect()
+        pc_place().into_iter().chain(self.vms_free()).collect()
     }
 
     fn can_go(&self) -> Vec<(String, u64)> {
-        in_podman(&["system", "df", "--format", "json"], Duration::from_secs(20)).map(|said| can_go_from(&said)).unwrap_or_default()
+        let mut all: Vec<(String, u64)> = Vec::new();
+        for which in started_machines() {
+            let said = in_podman(&which, &["system", "df", "--format", "json"], Duration::from_secs(20)).unwrap_or_default();
+            for (name, bytes) in can_go_from(&said) {
+                match all.iter_mut().find(|(known, _)| *known == name) {
+                    Some((_, sum)) => *sum += bytes,
+                    None => all.push((name, bytes)),
+                }
+            }
+        }
+        all.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        all
     }
 }
 
@@ -474,8 +486,11 @@ fn stop_order(ps: &str) -> Vec<String> {
 
 /// `podman stop` (the program's own end, 60 s for its last writes), one after the other.
 fn stop_databases() {
-    let order = in_podman(&["ps", "--format", "json"], Duration::from_secs(20)).map(|ps| stop_order(&ps)).unwrap_or_default();
-    let stopped: Vec<String> = order.into_iter().filter(|name| in_podman(&["stop", "--time", "60", name], Duration::from_secs(90)).is_some()).collect();
+    let mut stopped: Vec<String> = Vec::new();
+    for which in started_machines() {
+        let order = in_podman(&which, &["ps", "--format", "json"], Duration::from_secs(20)).map(|ps| stop_order(&ps)).unwrap_or_default();
+        stopped.extend(order.into_iter().filter(|name| in_podman(&which, &["stop", "--time", "60", name], Duration::from_secs(90)).is_some()));
+    }
     if !stopped.is_empty() {
         found("disk", &format!("The disk is full. Stopped in order, with their data kept: {}. Free some space, then start them again.", stopped.join(", ")), true);
     }
@@ -549,9 +564,9 @@ pub fn once_more<T>(what: &str, mut attempt: impl FnMut() -> Result<T, Ended>) -
 }
 
 /// One try of a download program: its output, ended when it goes silent, when `stop` is set
-/// or past `limit`. `input` is its stdin (a login's file, on Lima). `on_words` runs whenever it
-/// said something.
-pub fn run_download(mut cmd: Command, input: Option<Vec<u8>>, limit: Duration, stop: &AtomicBool, on_words: &dyn Fn()) -> Result<engine::Ran, Ended> {
+/// or past `limit`. `which` is the machine it downloads into. `input` is its stdin (a login's file,
+/// on Lima). `on_words` runs whenever it said something.
+pub fn run_download(which: &vm::Machine, mut cmd: Command, input: Option<Vec<u8>>, limit: Duration, stop: &AtomicBool, on_words: &dyn Fn()) -> Result<engine::Ran, Ended> {
     let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
     engine::no_window(&mut cmd).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| Ended::Said(format!("the download did not start: {e}")))?;
@@ -576,6 +591,7 @@ pub fn run_download(mut cmd: Command, input: Option<Vec<u8>>, limit: Duration, s
     let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let (began, mut heard) = (Instant::now(), 0);
+    let received = || received(which);
     let mut quiet = Quiet::new(began, received());
     let ended = loop {
         match child.try_wait() {
@@ -607,9 +623,9 @@ pub fn run_download(mut cmd: Command, input: Option<Vec<u8>>, limit: Duration, s
     ended.map(|ok| engine::Ran { ok, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
-/// Bytes the VM has received over its network, loopback left out.
-fn received() -> Option<u64> {
-    in_machine(false, "cat /proc/net/dev", Duration::from_secs(10)).and_then(|said| received_from(&said))
+/// Bytes the machine has received over its network, loopback left out.
+fn received(which: &vm::Machine) -> Option<u64> {
+    in_machine(which, false, "cat /proc/net/dev", Duration::from_secs(10)).and_then(|said| received_from(&said))
 }
 
 fn received_from(dev: &str) -> Option<u64> {
@@ -624,18 +640,23 @@ fn received_from(dev: &str) -> Option<u64> {
 
 // ---------------------------------------------------------------- calls into the VM
 
-/// `podman <args>` in Ducky's VM: its stdout, None when it failed or didn't answer in time.
-/// Only on an engine this run made; a stopped machine fails the call and stays stopped.
-fn in_podman(args: &[&str], limit: Duration) -> Option<String> {
-    let e = engine::started()?;
-    let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine());
+/// The machines this run has used, the shared one first.
+fn started_machines() -> Vec<vm::Machine> {
+    engine::every_started().into_iter().map(|(which, _)| which).collect()
+}
+
+/// `podman <args>` in one of Ducky's machines: its stdout, None when it failed or didn't answer in
+/// time. Only on an engine this run made; a stopped machine fails the call and stays stopped.
+fn in_podman(which: &vm::Machine, args: &[&str], limit: Duration) -> Option<String> {
+    let e = engine::started_of(which)?;
+    let cmd = engine::podman(e.os(), &Paths::of(which), e.machine());
     engine::run_limited(cmd.command(args), limit).ok().filter(|ran| ran.ok).map(|ran| ran.stdout)
 }
 
 /// A shell script in Ducky's own machine, never in another distro.
-fn in_machine(root: bool, script: &str, limit: Duration) -> Option<String> {
-    let e = engine::started()?;
-    let paths = Paths::this_ducky();
+fn in_machine(which: &vm::Machine, root: bool, script: &str, limit: Duration) -> Option<String> {
+    let e = engine::started_of(which)?;
+    let paths = Paths::of(which);
     let (cmd, args) = match e.os() {
         Os::Windows => {
             let mut cmd = engine::podman(Os::Windows, &paths, e.machine());
@@ -888,8 +909,11 @@ fn repair_soon(after: &'static str, block_again: bool) {
             if block_again {
                 block_pc_again();
             }
-            for f in repair(&Ours, after, cfg!(windows)) {
-                found("repair", format!("{} {}", f.text, f.fix).trim(), !f.fix.is_empty());
+            for which in started_machines() {
+                let whose = if which == vm::Machine::Shared { "" } else { "A sandbox's own Linux machine: " };
+                for f in repair(&Ours(which), after, cfg!(windows)) {
+                    found("repair", format!("{whose}{} {}", f.text, f.fix).trim(), !f.fix.is_empty());
+                }
             }
             if !before.is_empty() {
                 std::thread::sleep(SILENT);
@@ -901,9 +925,10 @@ fn repair_soon(after: &'static str, block_again: bool) {
     });
 }
 
-/// Block the PC's addresses, as they are now, from a VM that answers.
+/// Block the PC's addresses, as they are now, from the shared machine when it answers. A chat's own
+/// machine has it done by its idle watch (`idle::watch`).
 fn block_pc_again() {
-    let Some(e) = engine::started().filter(|_| Ours.answers()) else { return };
+    let Some(e) = engine::started().filter(|_| Ours(vm::Machine::Shared).answers()) else { return };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     let said = match e.os() {
         Os::Windows => rt.block_on(super::vm::windows::block_host_again()),
@@ -912,15 +937,15 @@ fn block_pc_again() {
     super::vm::record_safety(&said);
 }
 
-/// Ducky's own VM and this PC.
-struct Ours;
+/// One of Ducky's machines and this PC.
+struct Ours(vm::Machine);
 
 /// How long a VM that is on may take for the smallest question.
 const ANSWER: Duration = Duration::from_secs(20);
 
 impl Machine for Ours {
     fn on(&self) -> bool {
-        let Some(e) = engine::started() else { return false };
+        let Some(e) = engine::started_of(&self.0) else { return false };
         match e.os() {
             Os::Windows => {
                 let mut cmd = Command::new(super::wsl::wsl_exe());
@@ -929,34 +954,34 @@ impl Machine for Ours {
                 engine::run_limited(cmd, ANSWER).is_ok_and(|ran| ran.stdout.lines().any(|line| line.trim().trim_matches('\u{feff}') == ours))
             }
             Os::Linux | Os::MacOs => {
-                let cmd = engine::limactl(&Paths::this_ducky()).command(&["list", "--format", "{{.Status}}", e.machine()]);
+                let cmd = engine::limactl(&Paths::of(&self.0)).command(&["list", "--format", "{{.Status}}", e.machine()]);
                 engine::run_limited(cmd, ANSWER).is_ok_and(|ran| ran.stdout.trim() == "Running")
             }
         }
     }
 
     fn answers(&self) -> bool {
-        in_podman(&["version"], ANSWER).is_some()
+        in_podman(&self.0, &["version"], ANSWER).is_some()
     }
 
     fn clock_off(&self) -> Option<i64> {
-        in_machine(false, "date +%s", ANSWER)?.trim().parse::<i64>().ok().map(|vm| vm - unix_now())
+        in_machine(&self.0, false, "date +%s", ANSWER)?.trim().parse::<i64>().ok().map(|vm| vm - unix_now())
     }
 
     fn set_clock(&self) -> bool {
-        in_machine(true, &format!("date -u -s @{}", unix_now()), ANSWER).is_some() && self.clock_off().is_some_and(|off| off.abs() <= CLOCK_SLACK)
+        in_machine(&self.0, true, &format!("date -u -s @{}", unix_now()), ANSWER).is_some() && self.clock_off().is_some_and(|off| off.abs() <= CLOCK_SLACK)
     }
 
     fn names(&self) -> bool {
-        in_machine(false, &format!("getent hosts {A_NAME}"), ANSWER).is_some()
+        in_machine(&self.0, false, &format!("getent hosts {A_NAME}"), ANSWER).is_some()
     }
 
     fn forget_names(&self) {
-        let _ = in_machine(true, "resolvectl flush-caches 2>/dev/null; true", ANSWER);
+        let _ = in_machine(&self.0, true, "resolvectl flush-caches 2>/dev/null; true", ANSWER);
     }
 
     fn dead_ports(&self) -> Vec<(String, u16)> {
-        let ps = in_podman(&["ps", "--format", "json"], ANSWER).unwrap_or_default();
+        let ps = in_podman(&self.0, &["ps", "--format", "json"], ANSWER).unwrap_or_default();
         let dead = |port: u16| TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(1)).is_err();
         ports_from(&ps).into_iter().filter(|(_, port)| dead(*port)).collect()
     }
@@ -970,20 +995,20 @@ impl Machine for Ours {
     }
 }
 
-/// How far a running VM's clock is off, when it matters: seconds, below zero is behind.
+/// How far the shared machine's clock is off while it runs, when it matters: seconds, below zero is
+/// behind. This and the two below are for the set-up check, which is the shared machine's.
 pub fn vm_clock_off() -> Option<i64> {
-    engine::started()?;
-    Ours.clock_off().filter(|off| off.abs() > CLOCK_SLACK)
+    Ours(vm::Machine::Shared).clock_off().filter(|off| off.abs() > CLOCK_SLACK)
 }
 
 /// Set the VM's clock to this PC's; read back.
 pub fn set_vm_clock() -> bool {
-    Ours.set_clock()
+    Ours(vm::Machine::Shared).set_clock()
 }
 
 /// `podman <args>` for the check's own repairs ([`super::check`]).
 pub(super) fn podman(args: &[&str]) -> Option<String> {
-    in_podman(args, ANSWER)
+    in_podman(&vm::Machine::Shared, args, ANSWER)
 }
 
 /// Each running container's TCP ports on this PC.
@@ -1087,11 +1112,13 @@ fn health() -> Value {
         (false, _) => json!({"ok": false, "text": "No internet. What is on this PC still runs.", "fix": way_back(Cause::NoNetwork)}),
         (true, false) => json!({"ok": false, "text": "The internet is there, but names aren't found. What is on this PC still runs.", "fix": way_back(Cause::NoNames)}),
     };
+    // The card is the shared machine's; an own one's state is in its sandbox's Details.
+    let ours = Ours(vm::Machine::Shared);
     let word = match engine::started() {
         None => "not_started",
         // Its own stop reads as asleep: not a machine that went silent.
         Some(e) if e.stopping() => "stopping",
-        Some(e) => shown(&e.state(), || Ours.on(), || Ours.answers()),
+        Some(e) => shown(&e.state(), || ours.on(), || ours.answers()),
     };
     let mut vm = json!({"state": word});
     if word == "not_responding" {

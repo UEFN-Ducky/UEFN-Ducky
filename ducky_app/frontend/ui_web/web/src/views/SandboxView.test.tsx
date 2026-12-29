@@ -25,6 +25,7 @@ const api = vi.hoisted(() => ({
   sandbox_compose_files: vi.fn(async (): Promise<Reply> => ({ ok: true, files: [], truncated: false })),
   sandbox_os_get: vi.fn(),
   sandbox_os_set: vi.fn(),
+  sandbox_own_machine: vi.fn(),
   sandbox_kube_overview: vi.fn(async (): Promise<Reply> => ({ ok: true, state: "none", cluster: null, workloads: [] })),
   sandbox_kube_action: vi.fn(async () => ({ ok: true })),
   sandbox_service_action: vi.fn(async () => ({ ok: true })),
@@ -71,7 +72,7 @@ import {
   toActivityJob,
 } from "./SandboxView";
 import {
-  NO_CHAT_FOR_BUILD, NO_STACK_CONTAINERS, containersApi, filesApi, imagesApi, makeBuildsApi, makeGpuApi, networkApi, placeApi, stackLogs, stacksApi, systemApi,
+  NO_CHAT_FOR_BUILD, NO_STACK_CONTAINERS, containersApi, filesApi, imagesApi, makeBuildsApi, makeGpuApi, makeOwnMachineApi, networkApi, placeApi, stackLogs, stacksApi, systemApi,
 } from "./sandbox/sandboxApi";
 import { ImagesShell } from "./sandbox/shellPages";
 import { totalsText } from "./sandbox/StatsPane";
@@ -130,6 +131,7 @@ const OS_INFO = {
 beforeEach(() => {
   api.sandbox_os_get.mockResolvedValue(OS_INFO);
   api.sandbox_os_set.mockResolvedValue({ ok: true, os: "ubuntu" });
+  api.sandbox_own_machine.mockImplementation(async (_action: string, _chat: string, own = false) => ({ ok: true, own, text: "Its own containers.", left: [] }));
   api.sandbox_logs.mockResolvedValue({ ok: true, generation: 7, items: [], next_cursor: null });
   api.sandbox_overview.mockResolvedValue(SANDBOX_FIXTURES.success.overview);
   api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: ROWS, next_cursor: null });
@@ -963,6 +965,21 @@ it("no chat shows no picker", async () => {
   expect(await screen.findByRole("region", { name: "Details for loose" })).toBeTruthy();
   expect(screen.queryByLabelText("Operating system")).toBeNull();
   expect(api.sandbox_os_get).not.toHaveBeenCalled();
+});
+
+it("the pane's Own machine switch asks and sets for the row's chat", async () => {
+  render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "app-1" }} />);
+  const own = await screen.findByRole("switch", { name: "Own machine" });
+  expect(api.sandbox_own_machine).toHaveBeenCalledWith("get", "c1");
+  expect((own as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(own);
+  await waitFor(() => expect(api.sandbox_own_machine).toHaveBeenCalledWith("set", "c1", true));
+  await waitFor(() => expect((own as HTMLInputElement).checked).toBe(true));
+});
+
+it("a machine a deleted chat left is removed by that chat's id", async () => {
+  await makeOwnMachineApi("c1").remove("gone-1");
+  expect(api.sandbox_own_machine).toHaveBeenCalledWith("remove", "gone-1");
 });
 
 // ── Not in this version: the tab shows the backend's sentence instead of a control that refuses ──

@@ -219,6 +219,7 @@ fn reading(state: Option<EngineState>, look: impl FnOnce() -> Reading, kept: &Pa
     (last(kept).unwrap_or_default(), false)
 }
 
+/// The shared machine's disk: this whole module is about that one. An own machine's goes with it.
 fn read_now() -> (Reading, bool) {
     let state = super::vm::production().map(|engine| engine.state());
     reading(state, || measure(&PodmanDriver::for_this_ducky()), &kept_path())
@@ -242,7 +243,7 @@ fn read_answer() -> Value {
 
 /// The running containers' names. Empty when the machine doesn't run or can't say.
 fn running_containers() -> Vec<String> {
-    let said = super::vm::podman_quiet_output(&["ps", "--format", "{{.Names}}"].map(String::from)).unwrap_or_default();
+    let said = super::vm::podman_quiet_output(&super::vm::Machine::Shared, &["ps", "--format", "{{.Names}}"].map(String::from)).unwrap_or_default();
     String::from_utf8_lossy(&said).lines().map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect()
 }
 
@@ -419,7 +420,7 @@ impl Machine for Live {
     fn contents(&self) -> Result<Vec<String>, String> {
         let mut all = Vec::new();
         for (kind, args) in [("volume", &["volume", "ls", "--quiet"][..]), ("image", &["image", "ls", "--quiet", "--no-trunc"][..])] {
-            let said = super::vm::podman_quiet_output(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())?;
+            let said = super::vm::podman_quiet_output(&super::vm::Machine::Shared, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>())?;
             all.extend(String::from_utf8_lossy(&said).lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| format!("{kind} {l}")));
         }
         Ok(all)
@@ -539,7 +540,7 @@ fn start_again(names: &[String]) -> Option<String> {
         return None;
     }
     step("Starting the containers");
-    let failed: Vec<&str> = names.iter().filter(|name| super::vm::podman_quiet(&["start".to_string(), name.to_string()]).is_err()).map(String::as_str).collect();
+    let failed: Vec<&str> = names.iter().filter(|name| super::vm::podman_quiet(&super::vm::Machine::Shared, &["start".to_string(), name.to_string()]).is_err()).map(String::as_str).collect();
     (!failed.is_empty()).then(|| format!("Not started again: {}.", failed.join(", ")))
 }
 

@@ -37,8 +37,9 @@ pub struct WallsLink {
     pub wrap: fn(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<walls::Wrap, String>,
     /// `Vm` mode: make sure the chat's box runs (`vm::guest::ensure_box` with its spec, S6.5).
     pub vm_box: fn(conv_id: &str, sandbox: &Path) -> Result<crate::sandbox::vm::guest::BoxReady, String>,
-    /// `Vm` mode: Ducky's own Podman client for the box (`vm::box_podman`), never the PC's.
-    pub vm_podman: fn() -> Result<crate::sandbox::vm::engine::EngineCmd, String>,
+    /// `Vm` mode: Ducky's own Podman client for the box, in the chat's machine (`vm::box_podman`),
+    /// never the PC's.
+    pub vm_podman: fn(conv_id: &str) -> Result<crate::sandbox::vm::engine::EngineCmd, String>,
 }
 
 /// One sandbox's level (OS6): a sandbox that chose a Linux box gets `level_for(owner)`; with no
@@ -71,7 +72,7 @@ fn vm_start(label: &str, caller: &[(String, String)], workdir: &Path, link: Opti
         Ok(sandbox) => sandbox,
         Err(why) => return Some(Err(why)),
     };
-    Some(crate::sandbox::vm::shell::terminal(&owner, &sandbox, workdir, label, caller, || (link.vm_box)(&owner, &sandbox), link.vm_podman))
+    Some(crate::sandbox::vm::shell::terminal(&owner, &sandbox, workdir, label, caller, || (link.vm_box)(&owner, &sandbox), || (link.vm_podman)(&owner)))
 }
 
 static WALLS: OnceLock<WallsLink> = OnceLock::new();
@@ -92,7 +93,7 @@ pub(crate) fn connect_walls_off() {
     fn no_box(_: &str, _: &Path) -> Result<crate::sandbox::vm::guest::BoxReady, String> {
         Err(walls::wrapper::NO_RULES.to_string())
     }
-    fn no_podman() -> Result<crate::sandbox::vm::engine::EngineCmd, String> {
+    fn no_podman(_: &str) -> Result<crate::sandbox::vm::engine::EngineCmd, String> {
         Err(walls::wrapper::NO_RULES.to_string())
     }
     connect_walls(WallsLink { level: || walls::Level::Off, wrap: never, vm_box: no_box, vm_podman: no_podman });
@@ -206,14 +207,15 @@ pub const NO_VM: &str = "Ducky's Linux VM is not connected yet; container shells
 
 /// The container side as its owner connects it: the chats' container rows (`rows::container_rows`),
 /// Podman and its environment (S6.1), which shell a container has (`Some("bash")`, `Some("sh")`,
-/// `None` = none) and a hold that keeps the machine up (S6.11).
+/// `None` = none) and a hold that keeps the machine up (S6.11). Each is asked with the container:
+/// it may be in a sandbox's own machine.
 #[derive(Clone, Copy)]
 pub struct ContainerLink {
     pub rows: fn() -> Vec<crate::sandbox::vm::logs::ContainerRow>,
     /// Podman's program and first arguments (`limactl shell <vm> podman` on macOS), and its environment.
-    pub podman: fn() -> Result<(Vec<String>, Vec<(String, String)>), String>,
+    pub podman: fn(container: &str) -> Result<(Vec<String>, Vec<(String, String)>), String>,
     pub shell_of: fn(container: &str) -> Result<Option<&'static str>, String>,
-    pub hold: fn() -> Option<Box<dyn std::any::Any + Send>>,
+    pub hold: fn(container: &str) -> Option<Box<dyn std::any::Any + Send>>,
 }
 
 static CONTAINERS: OnceLock<ContainerLink> = OnceLock::new();
@@ -1270,9 +1272,9 @@ impl Manager {
                 }
                 let chosen = options.clone();
                 let probe = tokio::task::spawn_blocking(move || {
-                    let (podman, env) = (link.podman)()?;
+                    let (podman, env) = (link.podman)(&container)?;
                     let shell = (link.shell_of)(&container)?.ok_or_else(|| NO_SHELL.to_string())?;
-                    Ok::<_, String>((container_argv(&podman, &container, shell, &chosen), env))
+                    Ok::<_, String>((container_argv(&podman, &container, shell, &chosen), env, (link.hold)(&container)))
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()));
@@ -1281,7 +1283,7 @@ impl Manager {
                     Err(why) if why == NO_SHELL => return json!({"ok": false, "error": why, "reason": "no_shell"}),
                     Err(why) => return json!({"ok": false, "error": why}),
                     // Ducky's tools folder, never a sandbox folder: S3.3 would wall podman off its pipe.
-                    Ok((argv, env)) => self.spawn_argv(api, &argv, &crate::sandbox::paths::tools_root().to_string_lossy(), &title, &env, (link.hold)()).await,
+                    Ok((argv, env, hold)) => self.spawn_argv(api, &argv, &crate::sandbox::paths::tools_root().to_string_lossy(), &title, &env, hold).await,
                 }
             }
         };
@@ -2283,12 +2285,12 @@ mod tests {
         Ok(crate::sandbox::vm::guest::BoxReady::Ready(format!("ducky-{conv}")))
     }
 
-    fn no_podman() -> Result<crate::sandbox::vm::engine::EngineCmd, String> {
+    fn no_podman(_: &str) -> Result<crate::sandbox::vm::engine::EngineCmd, String> {
         panic!("no podman outside Vm mode")
     }
 
-    fn duckys_podman() -> Result<crate::sandbox::vm::engine::EngineCmd, String> {
-        Ok(crate::sandbox::vm::engine::EngineCmd { program: PathBuf::from("/ducky/tools/podman"), first_args: Vec::new(), env: vec![("CONTAINER_CONNECTION".into(), "m".into())] })
+    fn duckys_podman(conv: &str) -> Result<crate::sandbox::vm::engine::EngineCmd, String> {
+        Ok(crate::sandbox::vm::engine::EngineCmd { program: PathBuf::from("/ducky/tools/podman"), first_args: Vec::new(), env: vec![("CONTAINER_CONNECTION".into(), format!("m-{conv}"))] })
     }
 
     // ---- S8.16: sandbox_shell ----
@@ -2522,7 +2524,7 @@ mod tests {
         let sbx = SandboxWork::new();
         let owner = crate::sandbox::paths::owner_of(&sbx.1);
         let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false).unwrap();
-        let (argv, _) = crate::sandbox::vm::shell::terminal(&owner, &sandbox, &sbx.1, "bash", &[], || Ok(crate::sandbox::vm::guest::BoxReady::Ready(format!("ducky-{owner}"))), duckys_podman).unwrap();
+        let (argv, _) = crate::sandbox::vm::shell::terminal(&owner, &sandbox, &sbx.1, "bash", &[], || Ok(crate::sandbox::vm::guest::BoxReady::Ready(format!("ducky-{owner}"))), || duckys_podman(&owner)).unwrap();
         assert_eq!(argv[..2], words(&["/ducky/tools/podman", "exec"]));
         assert_eq!(argv[argv.len() - 3..], [format!("ducky-{owner}"), "bash".into(), "-l".into()]);
     }
@@ -2534,7 +2536,7 @@ mod tests {
         let link = WallsLink { level: vm, wrap: link_wrap, vm_box: box_ready, vm_podman: duckys_podman };
         let (argv, client) = super::vm_start("bash", &[], &sbx.1, Some(link)).expect("a VM sandbox terminal").unwrap();
         assert_eq!(argv[..5], words(&["/ducky/tools/podman", "exec", "-it", "-w", "/sandbox/work"]));
-        assert_eq!(client, vec![("CONTAINER_CONNECTION".to_string(), "m".to_string())]);
+        assert_eq!(client, vec![("CONTAINER_CONNECTION".to_string(), format!("m-{owner}"))], "the machine of the sandbox's own chat");
         assert_eq!(argv[argv.len() - 3..], [format!("ducky-{owner}"), "bash".into(), "-l".into()]);
         // Outside a sandbox, or not in Vm mode: the usual start.
         assert!(super::vm_start("bash", &[], &std::env::temp_dir(), Some(link)).is_none());

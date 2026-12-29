@@ -269,27 +269,27 @@ pub fn stop_args(os: super::engine::Os, machine: &str, marker: &str) -> Vec<Stri
 /// the build anyway (S9.24: the step's layer was later served from cache and the staging
 /// tag set). Kill its steps in the VM, then drop a staging tag that still landed.
 fn stop_in_vm(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, staging: &str) {
-    let (os, machine) = this_machine();
+    let (os, machine) = named(&engine.which());
     let job = JobSpec { program: "podman".into(), args: stop_args(os, &machine, &marker(owner, spec.build)), cwd: None, env: Vec::new(), timeout: QUICK };
     let _ = engine.run(&OperationKey(format!("{}-stop", spec.op.0)), owner, &job);
     let _ = quick(engine, owner, &["untag", staging, staging]);
 }
 
-/// The job that ends the marked build `step` runs, inside the VM ([`stop_args`]); None for a step
-/// that is no such build. For a build that is one step of a longer job.
-pub fn stop_job(step: &JobSpec) -> Option<JobSpec> {
+/// The job that ends the marked build `step` runs in `which` machine ([`stop_args`]); None for a
+/// step that is no such build. For a build that is one step of a longer job.
+pub fn stop_job(which: &super::Machine, step: &JobSpec) -> Option<JobSpec> {
     let marker = step.args.iter().find_map(|arg| {
         let (_, rest) = arg.split_once("--add-host=ducky-build-")?;
         rest.split(':').next().map(|end| format!("ducky-build-{end}"))
     })?;
-    let (os, machine) = this_machine();
+    let (os, machine) = named(which);
     Some(JobSpec { program: "podman".into(), args: stop_args(os, &machine, &marker), cwd: None, env: Vec::new(), timeout: QUICK })
 }
 
-/// This PC's system, and its machine's name where `podman machine ssh` needs one (Windows).
-fn this_machine() -> (super::engine::Os, String) {
+/// This PC's system, and `which` machine's name where `podman machine ssh` needs one (Windows).
+fn named(which: &super::Machine) -> (super::engine::Os, String) {
     let os = super::engine::Os::current();
-    let machine = if os == super::engine::Os::Windows { super::engine::machine_for(os, &super::engine::Paths::this_ducky()) } else { String::new() };
+    let machine = if os == super::engine::Os::Windows { super::engine::machine_for(os, &super::engine::Paths::of(which)) } else { String::new() };
     (os, machine)
 }
 
@@ -299,10 +299,10 @@ fn this_machine() -> (super::engine::Os, String) {
 const ISOLATION: &str = "--isolation=oci";
 
 /// The podman job of every build Ducky starts, `sandbox_image_build`'s and a stack service's:
-/// `args` (`build …`) with its isolation, started inside the VM. A VM that can't run it fails
-/// the build; there is no other way to fall back to.
-pub fn start(args: Vec<String>) -> Vec<String> {
-    let (os, machine) = this_machine();
+/// `args` (`build …`) with its isolation, started inside `which` machine. One that can't run it
+/// fails the build; there is no other way to fall back to.
+pub fn start(which: &super::Machine, args: Vec<String>) -> Vec<String> {
+    let (os, machine) = named(which);
     // A test compares the plain command; the words themselves are certs.rs's and proxy.rs's.
     let house = if cfg!(test) { Vec::new() } else { [crate::sandbox::proxy::podman_flags(), crate::sandbox::certs::build_flags()].concat() };
     start_on(os, &machine, with_house_words(args, house))
@@ -838,9 +838,9 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// This Ducky's index and machine. Runs nothing.
-    pub fn this_ducky() -> Self {
-        Self { index: resources::index_path(), engine_id: super::engine::PodmanDriver::for_this_ducky().machine }
+    /// This Ducky's index, for what is built in `machine`. Runs nothing.
+    pub fn of(machine: &super::Machine) -> Self {
+        Self { index: resources::index_path(), engine_id: super::engine::PodmanDriver::for_machine(machine).machine }
     }
 }
 
@@ -964,15 +964,15 @@ pub fn staged_args(staged: Option<&secrets::Staged>) -> Vec<String> {
 }
 
 /// Runs the build in the VM, then verifies and promotes it. Never panics on engine errors.
-/// Recorded in this Ducky's resources index (`Recording::this_ducky`). What the build needs in
+/// Recorded in this Ducky's resources index ([`Recording::of`]). What the build needs in
 /// the VM is made first: the emulator, and its files ([`stage_for`]), which go again however the
 /// build ends.
 pub fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, call: &Call) -> Run {
     // A unit test's build never writes this install's index; `build_with` takes a test's own.
-    let recording = (!cfg!(test)).then(Recording::this_ducky);
+    let recording = (!cfg!(test)).then(|| Recording::of(&engine.which()));
     let refused = |error: String| Run { error: Some(error), ..Run::default() };
     if !call.host.is_empty() && spec.options.platforms.iter().any(|platform| platform != call.host) {
-        let ready = engine.wake().map_err(|error| error.to_string()).and_then(|()| crate::sandbox::emulation::ensure(&spec.options.platforms, call.host));
+        let ready = engine.wake().map_err(|error| error.to_string()).and_then(|()| crate::sandbox::emulation::ensure(&engine.which(), &spec.options.platforms, call.host));
         if let Err(why) = ready {
             return refused(why);
         }
@@ -1059,7 +1059,7 @@ fn run_masked(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Opt
         if !may_run(&spec.op, op) {
             return Err(VmError::Cancelled(CancelReason::ByCaller));
         }
-        let job = JobSpec { program: "podman".into(), args: start(args), cwd: None, env: Vec::new(), timeout };
+        let job = JobSpec { program: "podman".into(), args: start(&engine.which(), args), cwd: None, env: Vec::new(), timeout };
         let done = feeding(call.feed.clone(), || engine.run(op, owner, &job));
         if let Some(feed) = &call.feed {
             feed.close(done.as_ref().ok());
@@ -1812,8 +1812,9 @@ mod tests {
 
     #[test]
     fn a_builds_step_has_a_stop_of_its_own() {
-        let step = |args: Vec<String>| JobSpec { program: "podman".into(), args: start(args), cwd: None, env: Vec::new(), timeout: QUICK };
+        let step = |args: Vec<String>| JobSpec { program: "podman".into(), args: start(&super::super::Machine::Shared, args), cwd: None, env: Vec::new(), timeout: QUICK };
         let marked = step(marked_args(build_args("i", None, "/ducky/data/c/work", false), "ducky-build-b2e65e88-7"));
+        let stop_job = |step: &JobSpec| super::stop_job(&super::super::Machine::Shared, step);
         assert!(stop_job(&marked).unwrap().args.last().unwrap().starts_with("m=ducky-build-b2e65e88-7;"));
         assert!(stop_job(&step(build_args("i", None, "/ducky/data/c/work", false))).is_none());
     }

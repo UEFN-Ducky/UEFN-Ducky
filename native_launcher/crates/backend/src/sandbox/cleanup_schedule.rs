@@ -167,10 +167,11 @@ fn candidates(preview: &Preview, unused: &BTreeMap<String, u64>, now: u64) -> Ve
         .collect()
 }
 
-/// Dates what is unused now and forgets what is used again or gone.
-fn observe(unused: &mut BTreeMap<String, u64>, preview: &Preview, now: u64) {
+/// Dates what is unused now and forgets what is used again or gone. What is in a machine that
+/// sleeps (`disk` doesn't cover it) keeps its date.
+fn observe(unused: &mut BTreeMap<String, u64>, preview: &Preview, disk: &dyn Disk, now: u64) {
     let offered: BTreeSet<&String> = preview.remove.iter().map(|(id, _, _)| id).collect();
-    unused.retain(|id, _| offered.contains(id));
+    unused.retain(|id, _| offered.contains(id) || !disk.covers(id));
     for id in offered {
         unused.entry(id.clone()).or_insert(now);
     }
@@ -229,7 +230,7 @@ fn run(path: &Path, disk: &dyn Disk, index: &Index, busy: &dyn Fn() -> bool, now
     }
     let templates = super::templates::protect();
     let preview = storage::preview_cleanup(disk, index, &templates)?;
-    let saved = update(path, |s| observe(&mut s.unused, &preview, now))?;
+    let saved = update(path, |s| observe(&mut s.unused, &preview, disk, now))?;
     if saved.last.as_ref().is_some_and(|last| now.saturating_sub(last.at) < DAY) {
         return Ok(None);
     }
@@ -331,7 +332,7 @@ fn would_go(path: &Path, disk: Option<&dyn Disk>, index: &Index, rule: &Rule, no
         return Ok(json!({"ok": true, "awake": false, "count": 0, "items": [], "total_mb": 0, "unmeasured": 0}));
     };
     let preview = storage::preview_cleanup(disk, index, &super::templates::protect())?;
-    let saved = update(path, |s| observe(&mut s.unused, &preview, now))?;
+    let saved = update(path, |s| observe(&mut s.unused, &preview, disk, now))?;
     let going = due(candidates(&preview, &saved.unused, now), rule, || used_bytes(disk))?;
     let items: Vec<Value> = going
         .iter()

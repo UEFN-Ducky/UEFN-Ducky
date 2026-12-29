@@ -19,7 +19,7 @@ use super::builds::{self, Record};
 use super::logs::{self, Line, Part, Span};
 use super::panel::{refusal, unsupported};
 use super::vm::logs::ContainerRow;
-use super::vm::Engine;
+use super::vm::{self, Engine, Machine};
 use super::{inventory, paths, platform_notice, programs, rows, text};
 use crate::api::Api;
 
@@ -45,12 +45,15 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
         "sandbox_all_logs" => {
             let limit = args.get("limit").and_then(Value::as_u64).map_or(logs::PANEL_LIMIT_DEFAULT, |n| n as usize);
             let containers = inv.as_deref().map(rows::container_rows).unwrap_or_default();
-            let listed = tokio::task::spawn_blocking(move || sources(containers, &asking)).await;
-            let listed = match listed {
+            let listed = tokio::task::spawn_blocking(move || {
+                let listed = sources(containers, &asking);
+                (engines_for(&listed), listed)
+            });
+            let (engines, listed) = match listed.await {
                 Ok(listed) => listed,
                 Err(error) => return refusal("unknown", error.to_string(), None),
             };
-            read(super::vm::production(), listed, &text(&args, "cursor"), limit, args.get("filter").unwrap_or(&Value::Null)).await
+            read(engines, listed, &text(&args, "cursor"), limit, args.get("filter").unwrap_or(&Value::Null)).await
         }
         _ => unsupported(name),
     }
@@ -165,24 +168,42 @@ fn read_build(record: &Record, seen: usize, span: Span) -> Part {
     Part { lines, next: all.len().to_string(), restarted: false, running: record.result == "running" }
 }
 
+/// The engines of the machines the sources are in, each once.
+type Engines = Vec<(Machine, Box<dyn Engine>)>;
+
+fn engines_for(listed: &[Source]) -> Engines {
+    let mut engines = Engines::new();
+    for source in listed {
+        let machine = vm::machine_of(&source.chat);
+        if !engines.iter().any(|(known, _)| *known == machine) {
+            engines.extend(vm::production_of(&machine).map(|engine| (machine, engine)));
+        }
+    }
+    engines
+}
+
 /// Reads the containers among `picked`, a few at a time. Blocks.
-fn read_containers(engine: Option<&dyn Engine>, picked: &[Source], places: &BTreeMap<String, String>, limit: usize, span: Span) -> Vec<(usize, Result<Part, String>)> {
-    let jobs: Vec<(usize, &ContainerRow, Option<&str>)> = picked
+fn read_containers(engines: &Engines, picked: &[Source], places: &BTreeMap<String, String>, limit: usize, span: Span) -> Vec<(usize, Result<Part, String>)> {
+    let engine_of = |chat: &str| {
+        let machine = vm::machine_of(chat);
+        engines.iter().find(|(there, _)| *there == machine).map(|(_, engine)| engine.as_ref())
+    };
+    let jobs: Vec<(usize, &ContainerRow, Option<&str>, Option<&dyn Engine>)> = picked
         .iter()
         .enumerate()
         .filter_map(|(i, source)| match &source.log {
-            Log::Container(row) => Some((i, row, places.get(&source.id).map(String::as_str))),
+            Log::Container(row) => Some((i, row, places.get(&source.id).map(String::as_str), engine_of(&source.chat))),
             _ => None,
         })
-        .filter(|(_, row, place)| row.running || !place.is_some_and(|p| p.ends_with(ENDED)))
+        .filter(|(_, row, place, _)| row.running || !place.is_some_and(|p| p.ends_with(ENDED)))
         .collect();
     let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..READERS.min(jobs.len()) {
             scope.spawn(|| {
-                while let Some((i, row, place)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some((i, row, place, engine)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let place = place.map(|p| p.trim_end_matches(ENDED));
-                    let mut part = logs::read_row(engine, row, place, limit, span);
+                    let mut part = logs::read_row(*engine, row, place, limit, span);
                     if let (Ok(part), false) = (&mut part, row.running) {
                         part.next.push(ENDED);
                     }
@@ -203,7 +224,7 @@ fn merge(mut lines: Vec<(usize, Line)>, held: usize) -> Vec<(usize, Line)> {
 }
 
 /// The whole call over `listed`, what the caller may see.
-async fn read(engine: Option<Box<dyn Engine>>, listed: Vec<Source>, cursor: &str, limit: usize, filter: &Value) -> Value {
+async fn read(engines: Engines, listed: Vec<Source>, cursor: &str, limit: usize, filter: &Value) -> Value {
     let word = |key: &str| filter[key].as_str().unwrap_or_default().to_string();
     let span = match Span::checked(&word("since"), &word("until"), paths::now()) {
         Ok(span) => span,
@@ -215,7 +236,7 @@ async fn read(engine: Option<Box<dyn Engine>>, listed: Vec<Source>, cursor: &str
     let picked: Vec<Source> = listed.iter().filter(|s| wanted.is_none_or(|ids| ids.iter().any(|id| *id == *s.id))).cloned().collect();
 
     let (sent, at) = (picked.clone(), places.clone());
-    let read = tokio::task::spawn_blocking(move || read_containers(engine.as_deref(), &sent, &at, limit, span)).await;
+    let read = tokio::task::spawn_blocking(move || read_containers(&engines, &sent, &at, limit, span)).await;
     let mut parts = match read {
         Ok(parts) => parts,
         Err(error) => return refusal("unknown", error.to_string(), None),
@@ -303,9 +324,10 @@ mod tests {
         build_source(chat, Record { job: format!("image-build-{chat}-1"), target: "ducky-0a1b2c3d/api:1".into(), started, seconds: 1.0, result: "succeeded".into(), stages, ..Default::default() })
     }
 
-    fn engine() -> (Option<Box<dyn Engine>>, Arc<Mutex<Vec<String>>>) {
+    fn engine() -> (Engines, Arc<Mutex<Vec<String>>>) {
         let ran = Arc::new(Mutex::new(Vec::new()));
-        (Some(Box::new(Logs(SHOP, ran.clone()))), ran)
+        let logs: Box<dyn Engine> = Box::new(Logs(SHOP, ran.clone()));
+        (vec![(Machine::Shared, logs)], ran)
     }
 
     fn texts(out: &Value) -> Vec<String> {
@@ -356,7 +378,7 @@ mod tests {
             assert!(ran.lock().unwrap().is_empty());
         }
         // No machine: the list still comes, each container with its reason.
-        let asleep = read(None, listed, "", 500, &Value::Null).await;
+        let asleep = read(Engines::new(), listed, "", 500, &Value::Null).await;
         assert_eq!((asleep["ok"].clone(), asleep["sources"][0]["error"].clone()), (json!(true), json!(super::super::vm::logs::STOPPED)));
         assert_eq!(texts(&asleep).len(), 2, "the build's lines need no machine");
     }

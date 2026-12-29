@@ -114,12 +114,12 @@ pub trait Spawner: Send + Sync {
     fn open(&self, port: u16) -> Opening;
 }
 
-/// `podman <args>` as one connection's byte streams: Ducky's own Podman, or the one on PATH
-/// while no engine is connected. It ends with the connection.
-pub(super) fn podman_pipe(args: &[String]) -> std::io::Result<Pipe> {
-    let command = match super::vm::box_podman() {
-        Ok(podman) => podman.command(args),
-        Err(_) => {
+/// `podman <args>` in `machine` as one connection's byte streams: Ducky's own Podman, or the one on
+/// PATH while no engine is connected. It ends with the connection.
+pub(super) fn podman_pipe(machine: &super::vm::Machine, args: &[String]) -> std::io::Result<Pipe> {
+    let command = match super::vm::podman_of(machine) {
+        Some(podman) => podman.command(args),
+        None => {
             let mut command = std::process::Command::new("podman");
             super::vm::engine::no_window(command.args(args));
             command
@@ -167,8 +167,8 @@ impl Vm {
 
 impl Spawner for Vm {
     fn open(&self, port: u16) -> Opening {
-        let args = self.args(port);
-        Box::pin(async move { podman_pipe(&args) })
+        let (machine, args) = (super::vm::machine_of(&self.conv_id), self.args(port));
+        Box::pin(async move { podman_pipe(&machine, &args) })
     }
 }
 

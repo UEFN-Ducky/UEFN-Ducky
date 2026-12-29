@@ -24,6 +24,7 @@ use super::events::{self, Draft, Event, Kind, Reason};
 use super::inventory::Row;
 use super::operations::{Job, JobState};
 use super::panel::{refusal, unsupported, utc_ms};
+use super::vm::Machine;
 use crate::api::Api;
 use crate::notify;
 
@@ -608,27 +609,27 @@ fn end_event(service: &str, container: &str, said: &str) -> Draft {
     }
 }
 
-fn podman(args: &[&str]) -> Result<Vec<u8>, String> {
-    super::vm::podman_quiet_output(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+fn podman(machine: &Machine, args: &[&str]) -> Result<Vec<u8>, String> {
+    super::vm::podman_quiet_output(machine, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
 }
 
-/// The containers chats own, without Ducky's own and one-shot runs. Never wakes the VM.
-fn listing() -> Result<Vec<Row>, String> {
-    let text = podman(&super::rows::PS_ALL)?;
+/// The containers chats own in one machine, without Ducky's own and one-shot runs. Never wakes it.
+fn listing(machine: &Machine) -> Result<Vec<Row>, String> {
+    let text = podman(machine, &super::rows::PS_ALL)?;
     let rows = super::rows::parse_ps(&String::from_utf8_lossy(&text))?;
     let rows = super::rows::with_stack_owners(rows, &super::vm::stacks::project_owners());
     Ok(rows.into_iter().filter(|r| !r.owner_chat.is_empty() && !super::rows::ducky_own(r) && !super::vm::run_image::is_run_name(&r.name)).collect())
 }
 
 /// The cause an ended container's last lines name, as its event's `detail`.
-fn cause_of(row: &Row) -> Option<Value> {
-    let engine = super::vm::production()?;
+fn cause_of(machine: &Machine, row: &Row) -> Option<Value> {
+    let engine = super::vm::production_of(machine)?;
     let owner = super::vm::OwnerKey::new("ducky", "monitor");
     let output = super::vm::logs::read(Some(engine.as_ref()), &owner, &row.name, "", 0.0).ok()?.text;
     if sudo_is_blocked(&output) {
         return Some(json!({"message": "sudo is blocked in a sandbox", "sudo": true}));
     }
-    let has_crlf = |script: &str| script.starts_with('/') && podman(&["cp", &format!("{}:{script}", row.name), "-"]).is_ok_and(|tar| first_line_is_crlf(&tar));
+    let has_crlf = |script: &str| script.starts_with('/') && podman(machine, &["cp", &format!("{}:{script}", row.name), "-"]).is_ok_and(|tar| first_line_is_crlf(&tar));
     let file = windows_line_endings(&output, &has_crlf)?;
     Some(json!({"message": format!("{file} has Windows line endings"), "crlf": file}))
 }
@@ -639,7 +640,7 @@ fn first_line_is_crlf(tar: &[u8]) -> bool {
     file.iter().position(|b| *b == b'\n').is_some_and(|end| end > 0 && file[end - 1] == b'\r')
 }
 
-fn record(row: &Row, change: &Change) {
+fn record(machine: &Machine, row: &Row, change: &Change) {
     let (chat, project, service) = place_of(row);
     let store = events::store();
     match change {
@@ -647,17 +648,17 @@ fn record(row: &Row, change: &Change) {
             store.append(&chat, &project, Draft { service, kind: Kind::Health, ok: Some(*ok), ..Draft::default() });
         }
         Change::Ended => {
-            let Ok(said) = podman(&["container", "inspect", "--format", "{{json .State}} | {{.HostConfig.Memory}}", &row.name]) else { return };
+            let Ok(said) = podman(machine, &["container", "inspect", "--format", "{{json .State}} | {{.HostConfig.Memory}}", &row.name]) else { return };
             let mut draft = end_event(&service, &row.name, &String::from_utf8_lossy(&said));
             if draft.exit_code != Some(0) && !draft.oom_confirmed {
-                if let Some(cause) = cause_of(row) {
+                if let Some(cause) = cause_of(machine, row) {
                     draft.detail = cause;
                 }
             }
             store.append(&chat, &project, draft);
         }
         Change::Restarted(was, now) => {
-            let cause = cause_of(row).unwrap_or_default();
+            let cause = cause_of(machine, row).unwrap_or_default();
             // One event per restart since the last look, so the count is right.
             for n in now.saturating_sub(10).max(*was) + 1..=*now {
                 let draft = Draft { service: service.clone(), kind: Kind::Exit, action: RESTARTED.into(), span: Some(format!("restart:{}:{n}", row.id)), detail: cause.clone(), ..Draft::default() };
@@ -670,7 +671,7 @@ fn record(row: &Row, change: &Change) {
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
 /// Look after the running containers from now on. One thread, however often it is asked for;
-/// it ends once nothing runs. The VM is never woken or kept awake by it (`podman ps` is a
+/// it ends once nothing runs in any machine. None is ever woken or kept awake by it (`podman ps` is a
 /// listing, `vm::is_listing`).
 pub fn watch_containers() {
     if cfg!(test) || WATCHING.swap(true, Ordering::SeqCst) {
@@ -684,17 +685,18 @@ pub fn watch_containers() {
 
 #[allow(clippy::disallowed_methods)] // its own thread: the sleep holds nothing up
 fn look_until_idle() {
-    let (mut watch, mut idle) = (Watch::default(), 0);
+    let (mut watches, mut idle) = (HashMap::<Machine, Watch>::new(), 0);
     while idle < IDLE_LOOKS {
-        match listing() {
-            Ok(rows) => {
-                for (row, change) in watch.step(&rows, now_ms() / 1000) {
-                    record(&row, &change);
-                }
-                idle = if rows.iter().any(|r| r.state == "running" || r.state == "restarting") { 0 } else { idle + 1 };
+        let mut busy = false;
+        for (machine, _) in super::vm::every_vm() {
+            // One that sleeps keeps what was seen in it.
+            let Ok(rows) = listing(&machine) else { continue };
+            for (row, change) in watches.entry(machine.clone()).or_default().step(&rows, now_ms() / 1000) {
+                record(&machine, &row, &change);
             }
-            Err(_) => idle += 1,
+            busy |= rows.iter().any(|r| r.state == "running" || r.state == "restarting");
         }
+        idle = if busy { 0 } else { idle + 1 };
         std::thread::sleep(LOOK_EVERY);
     }
     WATCHING.store(false, Ordering::SeqCst);

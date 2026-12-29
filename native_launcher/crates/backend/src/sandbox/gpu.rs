@@ -212,11 +212,12 @@ trait Machine {
     fn running(&self, chat: &str) -> Result<String, String>;
 }
 
-struct Ducky;
+/// The machine of the chat that asks: its containers get the GPU from the CDI file in there.
+struct Ducky(vm::Machine);
 
 /// `podman machine ssh` refuses a stopped machine, so one that falls asleep stays asleep.
-fn ssh(root: bool, script: &str, limit: Duration) -> Result<String, String> {
-    let paths = engine::Paths::this_ducky();
+fn ssh(which: &vm::Machine, root: bool, script: &str, limit: Duration) -> Result<String, String> {
+    let paths = engine::Paths::of(which);
     let machine = engine::machine_for(Os::Windows, &paths);
     let mut podman = engine::podman(Os::Windows, &paths, &machine);
     // `podman machine …` calls take no connection (`windows::call_env`).
@@ -233,23 +234,28 @@ fn ssh(root: bool, script: &str, limit: Duration) -> Result<String, String> {
 
 impl Machine for Ducky {
     fn look(&self) -> Look {
-        look_with(Os::current(), || vm::production().map(|engine| engine.state()), || ssh(false, &look_script(), LOOK_LIMIT))
+        // A chat's own machine that isn't made yet is made when it wakes: no reason to refuse.
+        let state = || match vm::production_of(&self.0).map(|engine| engine.state()) {
+            Some(EngineState::Absent) if self.0 != vm::Machine::Shared => Some(EngineState::Sleeping),
+            state => state,
+        };
+        look_with(Os::current(), state, || ssh(&self.0, false, &look_script(), LOOK_LIMIT))
     }
 
     fn wake(&self) -> Result<(), String> {
-        vm::production().ok_or_else(|| NO_VM.to_string())?.wake().map_err(|error| error.to_string())
+        vm::production_of(&self.0).ok_or_else(|| NO_VM.to_string())?.wake().map_err(|error| error.to_string())
     }
 
     fn root(&self, script: &str) -> Result<String, String> {
         // The idle stop waits for the install.
-        let engine = vm::production();
+        let engine = vm::production_of(&self.0);
         let _hold = engine.as_ref().and_then(|engine| engine.hold());
-        ssh(true, script, SET_UP_LIMIT)
+        ssh(&self.0, true, script, SET_UP_LIMIT)
     }
 
     fn running(&self, chat: &str) -> Result<String, String> {
         let args = ["ps", "--format", "json", "--filter", &format!("label={}={chat}", vm::guest::CHAT_LABEL)].map(String::from);
-        vm::podman_quiet_output(&args).map(|out| String::from_utf8_lossy(&out).into_owned())
+        vm::podman_quiet_output(&self.0, &args).map(|out| String::from_utf8_lossy(&out).into_owned())
     }
 }
 
@@ -434,7 +440,12 @@ pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     // Podman and the saved choice block: off the async threads.
-    tokio::task::spawn_blocking(move || answer(&file(), &args, &Ducky, now)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+    let work = move || {
+        let said = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim();
+        let machine = Ducky(vm::machine_of(key_of(said("chat_id"), said("project"))));
+        answer(&file(), &args, &machine, now)
+    };
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
 
 /// An agent's call: never a switch and never an Allow card, so "Allow everything" can't answer it.

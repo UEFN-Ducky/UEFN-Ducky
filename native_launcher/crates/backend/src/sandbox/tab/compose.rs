@@ -662,7 +662,7 @@ fn network_live(join: bool, args: &Fields, inv: Option<&Inventory>) -> Value {
             Member { container: r.name.clone(), service }
         })
         .collect();
-    let Some(engine) = vm::production() else { return no_engine() };
+    let Some(engine) = vm::production_for(&chat) else { return no_engine() };
     let sandbox = match paths::sandbox_dir(&chat, false) {
         Ok(dir) => dir,
         Err(error) => return refusal("invalid", error, None),

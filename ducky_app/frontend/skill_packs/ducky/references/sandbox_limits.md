@@ -61,6 +61,9 @@ Example: test run slow? `sandbox_stats(seconds=20)` says `shop/api` is at 96% of
   needs the project's rule to be open.
 - **GPU:** on Windows with an NVIDIA card, once the person allows it for the project. Linux runs
   the containers in a VM without a GPU.
+- **A Linux machine of its own:** off by default; the person can give a sandbox one (its Details, Own
+  machine), at most 3 on this PC. The cluster stays shared, and shared networks and local models
+  don't reach into it.
 - **The slow VM:** a Linux PC without KVM can run containers without the processor's help, several
   times slower. Give steps more time, prefer small images, skip the cluster.
 - **Mac and Windows on ARM:** nearly everything works there too. Off on a Mac: the graphics card in

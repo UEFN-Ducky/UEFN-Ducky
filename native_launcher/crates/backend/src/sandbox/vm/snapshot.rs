@@ -521,7 +521,7 @@ impl Machine for Real {
 
     fn running(&self) -> Vec<String> {
         // Only a VM that is up is asked; nothing is woken.
-        let said = super::podman_quiet_output(&["ps", "--format", "{{.Names}}"].map(String::from)).unwrap_or_default();
+        let said = super::podman_quiet_output(&super::Machine::Shared, &["ps", "--format", "{{.Names}}"].map(String::from)).unwrap_or_default();
         String::from_utf8_lossy(&said).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
     }
 

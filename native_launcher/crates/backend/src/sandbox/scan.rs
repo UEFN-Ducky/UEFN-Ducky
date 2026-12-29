@@ -61,7 +61,7 @@ const SEVERITIES: [&str; 6] = ["critical", "high", "medium", "low", "negligible"
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    start(args.get("image").and_then(Value::as_str).unwrap_or_default().trim()).await
+    start(args.get("image").and_then(Value::as_str).unwrap_or_default().trim(), "").await
 }
 
 /// An agent's call; `who` says which chat asks. It scans its own chat's images only.
@@ -74,7 +74,7 @@ pub async fn agent(args: Value, who: Value) -> Value {
     if !mine {
         return refusal("not_found", format!("This chat has no image {image:?}."), Some("Name an image this chat built or ran; sandbox_inventory lists them."));
     }
-    for_agent(start(&image).await)
+    for_agent(start(&image, &me.chat).await)
 }
 
 /// The scanner's image, pinned by digest; empty = none chosen yet.
@@ -90,7 +90,7 @@ fn has_image(inv: &inventory::Inventory, chat: &str, image: &str) -> bool {
 }
 
 fn owns(rows: &[inventory::Row], chat: &str, image: &str) -> bool {
-    !image.is_empty() && rows.iter().any(|r| r.owner_chat == chat && inventory::image_names(r).iter().any(|name| vm::control::image_matches(image, name, &r.id)))
+    !image.is_empty() && rows.iter().any(|r| r.owner_chat == chat && inventory::image_names(r).iter().any(|name| vm::control::image_matches(image, name, inventory::image_place(&r.id).0)))
 }
 
 /// The summary and the first findings, marked as data: package names come out of the image.
@@ -110,21 +110,25 @@ fn image_ok(image: &str) -> bool {
     image.len() <= 255 && image.starts_with(|c: char| c.is_ascii_alphanumeric()) && image.chars().all(|c| c.is_ascii_alphanumeric() || "._/:@-".contains(c))
 }
 
-async fn start(image: &str) -> Value {
+/// `chat`: who asks; "" is the person's tab.
+async fn start(image: &str, chat: &str) -> Value {
     if let Some(later) = platform_notice::later_here("scan") {
         return later;
     }
     if !image_ok(image) {
         return refusal("invalid", format!("Not an image name: {image:?}"), None);
     }
-    let name = image.to_string();
-    let done = as_job(image, WAIT, move |key| {
-        let Some(engine) = vm::production() else {
+    let (name, which) = inventory::find_image(image, chat);
+    // Two machines can each have an image of that name: a job for each.
+    let key = inventory::image_id(&name, &which);
+    let done = as_job(&key, WAIT, move |key| {
+        let Some(engine) = vm::production_of(&which) else {
             return refusal("disconnected", "No container engine is set up on this PC yet.".into(), Some("Open the Sandbox tab's Linux setup."));
         };
-        let machine = vm::engine::global();
-        let guest = Guest { os: machine.os(), machine: machine.machine().to_string() };
-        let mut out = Scan { engine: engine.as_ref(), guest: &guest, level: &vm::caps_for_run, kept: &KEPT, step: &|now| step(key, now) }.run(&name);
+        let machine = vm::vm_of(&which);
+        let guest = Guest { os: machine.engine().os(), machine: machine.engine().machine().to_string() };
+        let level = || vm::caps_for_run(which.chat().unwrap_or_default());
+        let mut out = Scan { engine: engine.as_ref(), guest: &guest, level: &level, kept: &KEPT, step: &|now| step(key, now) }.run(&name);
         // The Activity page reads every kept job again and again: the job carries no findings.
         if let Some(out) = out.as_object_mut() {
             out.remove("findings");

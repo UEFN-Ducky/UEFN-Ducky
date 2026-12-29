@@ -113,7 +113,7 @@ pub fn container_log(conv_id: &str, kind: &str, name: &str, service: &str, since
 }
 
 /// The whole call. `rows` and `engine` come from the container side; until it is wired
-/// (`vm::production()` is None) a container read answers that the VM is stopped.
+/// (`vm::production_for` is None) a container read answers that the VM is stopped.
 #[allow(clippy::too_many_arguments)]
 pub async fn sandbox_logs_with(conv_id: &str, name: &str, kind: &str, service: &str, offset: i64, since: &str, rows: &[ContainerRow], engine: Option<&dyn Engine>) -> Value {
     if name.is_empty() {
@@ -144,7 +144,7 @@ pub async fn sandbox_logs_with(conv_id: &str, name: &str, kind: &str, service: &
 /// `sandbox_logs(conv_id, name, kind, service="", offset=-1, since="")` for a checked chat,
 /// its containers found through `inv`'s chat rows (never the VM: a stopped one stays stopped).
 pub async fn sandbox_logs(inv: &Inventory, conv_id: &str, args: &Fields) -> Value {
-    let engine = super::vm::production();
+    let engine = super::vm::production_for(conv_id);
     sandbox_logs_with(conv_id, &text(args, "name"), &text(args, "kind"), &text(args, "service"), number(args, "offset", -1.0) as i64, &text(args, "since"), &container_rows(inv), engine.as_deref()).await
 }
 
@@ -767,9 +767,9 @@ async fn save_source(inv: Option<&Inventory>, asking: &str, row_id: &str, option
     }
     match target {
         Target::Container(row) => {
-            let engine = super::vm::production();
+            let engine = super::vm::production_for(&row.conv_id);
             let engine = awake(engine.as_deref()).map_err(read)?;
-            let podman = super::vm::box_podman().map_err(read)?;
+            let podman = super::vm::box_podman(&row.conv_id).map_err(read)?;
             let name = if row.service.is_empty() { row.name.clone() } else { format!("{}-{}", row.name, row.service) };
             Ok((Source::Container { podman, container: row.container, span, hold: engine.hold() }, name))
         }
