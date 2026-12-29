@@ -62,7 +62,7 @@ fn labels(value: Option<&Value>, at: &str) -> Result<(), String> {
     }
 }
 
-/// `docker-compose config` (2.40.3) writes `"ipam": {}` into every network it defines, the
+/// `docker-compose config` (2.40.3 and 5.8.1) writes `"ipam": {}` into every network it defines, the
 /// default one included, for a file that says nothing about addresses. Exactly that passes.
 /// Anything inside it (a driver, a subnet, a gateway, options) was written by the person and
 /// is refused by name: Ducky's networks get their addresses from the engine.
@@ -448,8 +448,9 @@ mod tests {
         })
     }
 
-    /// What `docker-compose.exe` 2.40.3 (the pinned build) printed on Dec 14 2026 for
+    /// What `docker-compose.exe` 2.40.3 printed on Dec 14 2026 for
     /// `-p <name> -f compose.yaml config --format json`, byte for byte but for the spacing.
+    /// 5.8.1 prints the same but for `create_host_path` ([`RESOLVED_V5`]).
     /// `min`: one service with `image` and `command`. `net`: a named network and a volume.
     const RESOLVED_MIN: &str = r#"{"name":"min","networks":{"default":{"name":"min_default","ipam":{}}},"services":{"web":{"command":["sleep","600"],"entrypoint":null,"image":"busybox","networks":{"default":null}}}}"#;
     const RESOLVED_NET: &str = r#"{"name":"net","networks":{"back":{"name":"net_back","ipam":{}},"default":{"name":"net_default","ipam":{}}},"services":{"db":{"command":null,"entrypoint":null,"image":"busybox","networks":{"default":null},"volumes":[{"type":"volume","source":"data","target":"/data","volume":{}}]},"web":{"command":null,"entrypoint":null,"image":"busybox","networks":{"back":null}}},"volumes":{"data":{"name":"net_data"}}}"#;
@@ -460,6 +461,70 @@ mod tests {
     const RESOLVED_HOST_NETWORK: &str = r#"{"name":"hostnet","services":{"web":{"command":null,"entrypoint":null,"image":"busybox","network_mode":"host"}}}"#;
     const RESOLVED_PRIVILEGED: &str = r#"{"name":"priv","networks":{"default":{"name":"priv_default","ipam":{}}},"services":{"web":{"command":null,"entrypoint":null,"image":"busybox","networks":{"default":null},"privileged":true}}}"#;
     const RESOLVED_BIND_ETC: &str = r#"{"name":"bind","networks":{"default":{"name":"bind_default","ipam":{}}},"services":{"web":{"command":null,"entrypoint":null,"image":"busybox","networks":{"default":null},"volumes":[{"type":"bind","source":"/etc","target":"/host-etc","bind":{"create_host_path":true}}]}}}"#;
+
+    /// What Compose 5.8.1 (the pinned build) printed on Dec 29 2026 for a file whose binds make
+    /// their folder (left out), don't (`false`) and say nothing, beside a policy that stands in
+    /// `restart` too, a name kept off a network, and a pull window.
+    const RESOLVED_V5: &str = r#"{"name":"five","networks":{"default":{"name":"five_default","ipam":{}}},"services":{"cache":{"command":null,"deploy":{"resources":{},"restart_policy":{"condition":"any"},"placement":{}},"entrypoint":null,"image":"redis:7","networks":{"default":null},"pull_policy":"refresh","pull_refresh_after":"24h","restart":"always"},"web":{"command":null,"entrypoint":null,"image":"nginx:1","networks":{"default":{"aliases":["front"],"use_service_name_alias":false}},"volumes":[{"type":"bind","source":"SANDBOX/work","target":"/a","bind":{}},{"type":"bind","source":"SANDBOX/work","target":"/b","bind":{"create_host_path":false}},{"type":"bind","source":"SANDBOX/work","target":"/c"}]}}}"#;
+
+    fn five(root: &Path) -> Value {
+        resolved(&RESOLVED_V5.replace("SANDBOX", &root.to_string_lossy().replace('\\', "/")))
+    }
+
+    #[test]
+    fn the_real_resolved_model_of_compose_5_passes() {
+        let root = sandbox("five");
+        let (checked, notes) = with(&five(&root), &root);
+        let web = &checked["services"]["web"];
+        let made: Vec<Option<bool>> = web["volumes"].as_array().unwrap().iter().map(|v| v["bind"]["create_host_path"].as_bool()).collect();
+        assert_eq!(made, [Some(true), Some(false), None], "written out, so an older Compose reads the same");
+        assert_eq!(web["networks"]["default"], json!({"aliases": ["front"], "use_service_name_alias": false}));
+        let cache = &checked["services"]["cache"];
+        assert!(cache["restart"] == "on-failure:10" && cache.get("pull_refresh_after").is_none(), "{cache}");
+        assert!(notes.iter().any(|n| n.starts_with("cache: pull_refresh_after not used")) && !notes.iter().any(|n| n.contains("its own restart")), "{notes:?}");
+        // Without its folders, which are the machine's paths by now.
+        let mut again = checked.clone();
+        again["services"]["web"].as_object_mut().unwrap().remove("volumes");
+        assert_eq!(with(&again, &root).0, again, "a second check changes nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_to_a_service_without_its_name_gives_it_the_name() {
+        let root = sandbox("five-link");
+        let mut model = five(&root);
+        model["services"]["cache"]["links"] = json!(["web"]);
+        let (checked, _) = with(&model, &root);
+        assert_eq!(checked["services"]["web"]["networks"]["default"]["aliases"], json!(["front", "web"]));
+        model["services"]["web"]["networks"]["default"]["use_service_name_alias"] = json!("no");
+        assert_eq!(refused(&model, &root), "networks.use_service_name_alias not allowed: only true or false");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What 2.40.3 itself refused and 5.8.1 passes on: each is stopped here, by its name.
+    #[test]
+    fn the_new_keys_of_compose_5_are_refused_by_name() {
+        let root = sandbox("five-keys");
+        let step = json!([{"command": ["sh", "-c", "true"], "entrypoint": null, "image": "x:1", "networks": {"default": null}}]);
+        for (key, value, instead) in [("umask", json!(23), "set it in the command"), ("umask", json!(0), "set it in the command"), ("pre_start", step, "make the step a service"), ("use_api_socket", json!(true), "the engine itself")] {
+            let said = web_refused(&root, json!({key: value}));
+            assert!(said.starts_with(&format!("compose key not allowed: {key} (")) && said.contains(instead), "{said}");
+        }
+        // One nobody here has heard of, wherever it stands.
+        assert_eq!(web_refused(&root, json!({"brand_new": 1})), "compose key not allowed: brand_new");
+        assert_eq!(web_refused(&root, json!({"networks": {"default": {"brand_new": 1}}})), "compose key not allowed: networks.brand_new");
+        let mut model = five(&root);
+        model["services"]["web"]["volumes"][0]["bind"]["recursive"] = json!("enabled");
+        assert_eq!(refused(&model, &root), "compose key not allowed: volumes.bind.recursive");
+        let mut model = five(&root);
+        model["networks"]["default"]["ipam"] = json!({"options": {"a": "b"}});
+        assert_eq!(refused(&model, &root), "compose key not allowed: networks.default.ipam.options");
+        // Jobs nobody read never pass, and a model with them is never handed on.
+        let mut model = five(&root);
+        model["jobs"] = json!({"backup": {"triggers": {"schedule": [{"cron": "0 3 * * *"}]}, "image": "x:1"}});
+        assert_eq!(refused(&model, &root), "compose key not allowed: jobs");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn resolved(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
@@ -791,7 +856,7 @@ mod tests {
     #[test]
     fn the_api_socket_is_refused() {
         let root = sandbox("apisocket");
-        assert_eq!(web_refused(&root, json!({"use_api_socket": true})), "compose key not allowed: use_api_socket");
+        assert!(web_refused(&root, json!({"use_api_socket": true})).starts_with("compose key not allowed: use_api_socket ("));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -830,7 +895,7 @@ mod tests {
         assert_eq!(model, json!({"services": {"web": {}, "db": {}}}));
     }
 
-    /// What the pinned Compose (2.40.3) printed on Dec 24 2026 for a file with these keys.
+    /// What Compose 2.40.3 printed on Dec 24 2026 for a file with these keys.
     const RESOLVED_NAMES: &str = r#"{"name":"names","networks":{"back":{"name":"my-app-net","driver":"bridge","ipam":{},"attachable":true,"enable_ipv4":true,"enable_ipv6":false}},"services":{"api":{"command":null,"entrypoint":null,"image":"busybox","network_mode":"bridge"},"db":{"command":null,"entrypoint":null,"image":"busybox","networks":{"back":null}},"alone":{"command":null,"entrypoint":null,"image":"busybox","network_mode":"none"},"side":{"command":null,"depends_on":{"db":{"condition":"service_started","restart":true,"required":true}},"entrypoint":null,"image":"busybox","network_mode":"service:db"},"web":{"command":null,"depends_on":{"db":{"condition":"service_started","restart":true,"required":true}},"entrypoint":null,"image":"busybox","labels":{"a":"b"},"links":["db:database"],"networks":{"back":{"aliases":["w"],"gw_priority":1,"interface_name":"eth7","mac_address":"02:42:ac:11:00:03","priority":100}},"volumes":[{"type":"tmpfs","target":"/c","tmpfs":{"size":"1000","mode":1023}},{"type":"volume","source":"orders","target":"/d","volume":{"nocopy":true,"subpath":"a/b"}}]}},"volumes":{"orders":{"name":"my-orders"}},"x-common":{"labels":{"a":"b"}}}"#;
 
     #[test]
@@ -959,7 +1024,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Docker's secrets example as the pinned Compose (2.40.3) printed it on Dec 24 2026, with
+    /// Docker's secrets example as Compose 2.40.3 printed it on Dec 24 2026, with
     /// one saved secret and two configs added; the files' folder is the sandbox's.
     fn secrets_example(root: &Path) -> Value {
         let file = |name: &str| root.join("work").join(name).to_string_lossy().into_owned();

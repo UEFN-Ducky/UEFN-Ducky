@@ -1,9 +1,12 @@
 //! Jobs by a clock a file names at its top (`jobs`).
 //!
-//! The pinned Compose (2.40.3) refuses a file with that key, so [`resolve`] hands it a copy
-//! without it: each job stands there as a service, so its variables, paths and volumes are
-//! read exactly like a service's. The answer has them back under `jobs`, and [`check`] judges
-//! each one with every check a service gets, then takes the key out.
+//! The pinned Compose (5.8.1) knows the key, but gives its times to an extension of Docker's
+//! engine that Podman doesn't have, and refuses `service:` and a job without `triggers`. Ducky
+//! keeps the times itself (`stack_jobs`), so [`resolve`] hands Compose a copy without the key:
+//! each job stands there as a service, so its variables, paths and volumes are read exactly
+//! like a service's. A job of an included file comes back as Compose read it ([`included`]).
+//! The answer has them all under `jobs`, and [`check`] judges each one with every check a
+//! service gets, then takes the key out: no start ever hands Compose a job.
 //!
 //! The schedule is read as Docker writes it: `cron`, `timezone` (UTC without one, `local` for
 //! this PC's clock), `missed_fires` (`one`: once after a missed time). `service: api` runs
@@ -70,7 +73,10 @@ fn resolve_edited(run: Resolve, file: &Path, project: &str, service: Option<&str
     let parse = |text: String| serde_json::from_str::<Value>(&text).map_err(|error| error.to_string());
     // A file this reader can't take (a syntax error, a tag of Compose's own) gets Compose's answer.
     let Some(mut doc) = std::fs::read_to_string(file).ok().and_then(|text| read_yaml(&text)) else {
-        return run(file, project).and_then(parse).map(|model| (model, Vec::new()));
+        let mut model = run(file, project).and_then(parse)?;
+        let jobs = included(&mut model)?;
+        put_back(&mut model, jobs)?;
+        return Ok((model, Vec::new()));
     };
     let models = doc.get("models").filter(|m| m.is_object()).cloned();
     let needs = service.map(|name| always_there(&mut doc, name)).transpose()?;
@@ -82,19 +88,51 @@ fn resolve_edited(run: Resolve, file: &Path, project: &str, service: Option<&str
         // The copy's name means nothing to the person: the answer names their file.
         run(&copy.0, project).map_err(|why| why.replace(&name_of(&copy.0), &name_of(file))).and_then(parse)?
     };
-    if let Some(jobs) = jobs {
-        let mut back = Map::new();
-        for (name, mut about) in jobs {
-            let service = model.get_mut("services").and_then(Value::as_object_mut).and_then(|all| all.remove(&name));
-            about["service"] = service.ok_or_else(|| format!("the job {name} was not resolved"))?;
-            back.insert(name, about);
-        }
-        model["jobs"] = Value::Object(back);
+    let mut back = included(&mut model)?;
+    for (name, mut about) in jobs.unwrap_or_default() {
+        let service = model.get_mut("services").and_then(Value::as_object_mut).and_then(|all| all.remove(&name));
+        about["service"] = service.ok_or_else(|| format!("the job {name} was not resolved"))?;
+        back.insert(name, about);
     }
+    put_back(&mut model, back)?;
     if let Some(models) = models {
         model["models"] = models;
     }
     Ok((model, needs.unwrap_or_default()))
+}
+
+/// The jobs Compose itself answered (those of an included file), taken out of its answer and
+/// written as [`jobs_to_services`] and its caller write the file's own.
+fn included(model: &mut Value) -> Result<Map<String, Value>, String> {
+    let jobs = match model.as_object_mut().and_then(|top| top.remove("jobs")) {
+        None | Some(Value::Null) => return Ok(Map::new()),
+        Some(Value::Object(jobs)) => jobs,
+        Some(_) => return Err("compose key not allowed: jobs".into()),
+    };
+    let mut out = Map::new();
+    for (name, def) in jobs {
+        let Value::Object(mut def) = def else { return Err(format!("job {name} has no settings")) };
+        let (times, manual) = triggers(&name, def.remove("triggers").as_ref())?;
+        let needed = needs(&Value::Object(def.clone()));
+        // `deploy` holds its limits; the rest is a service's alone.
+        def.retain(|key, _| key == "deploy" || !NOT_FOR_A_JOB.contains(&key.as_str()));
+        out.insert(name, json!({"times": times, "manual": manual, "needs": needed, "service": def}));
+    }
+    Ok(out)
+}
+
+fn put_back(model: &mut Value, jobs: Map<String, Value>) -> Result<(), String> {
+    if jobs.len() > MOST_JOBS {
+        return Err(too_many(jobs.len()));
+    }
+    if !jobs.is_empty() {
+        model["jobs"] = Value::Object(jobs);
+    }
+    Ok(())
+}
+
+fn too_many(jobs: usize) -> String {
+    format!("too many jobs: {jobs} (at most {MOST_JOBS})")
 }
 
 fn read_yaml(text: &str) -> Option<Value> {
@@ -143,7 +181,13 @@ fn always_there(doc: &mut Value, name: &str) -> Result<Vec<String>, String> {
     if doc.pointer("/jobs").and_then(|jobs| jobs.get(name)).is_some() {
         return Ok(Vec::new());
     }
-    let service = doc.get_mut("services").and_then(|all| all.get_mut(name)).and_then(Value::as_object_mut).ok_or_else(|| format!("the compose file has no service '{name}'"))?;
+    let has_more = doc.get("include").is_some_and(|files| !files.is_null());
+    let service = match doc.get_mut("services").and_then(|all| all.get_mut(name)).and_then(Value::as_object_mut) {
+        Some(service) => service,
+        // It may be a job of an included file: Compose's answer says.
+        None if has_more => return Ok(Vec::new()),
+        None => return Err(format!("the compose file has no service '{name}'")),
+    };
     let needed = needs(&Value::Object(service.clone()));
     service.remove("profiles");
     service.remove("depends_on");
@@ -158,7 +202,7 @@ fn jobs_to_services(doc: &mut Value) -> Result<Option<Map<String, Value>>, Strin
         Some(_) => return Err("jobs must be a list of names, each with its settings".into()),
     };
     if jobs.len() > MOST_JOBS {
-        return Err(format!("too many jobs: {} (at most {MOST_JOBS})", jobs.len()));
+        return Err(too_many(jobs.len()));
     }
     let services = doc.get("services").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut out = Map::new();
@@ -213,7 +257,7 @@ fn when(job: &str, value: &Value) -> Result<When, String> {
     let local = match word("timezone").to_ascii_lowercase().as_str() {
         "" | "utc" | "etc/utc" => false,
         "local" => true,
-        _ => return Err(format!("{at}timezone '{}' is not known here: leave it out for UTC, or write local for this PC's clock", word("timezone"))),
+        _ => return Err(format!("{at}timezone '{}' is not supported here: leave it out for UTC, or write local for this PC's clock", word("timezone"))),
     };
     if !matches!(word("concurrency"), "" | "forbid") {
         return Err(format!("{at}concurrency can only be forbid: a job never runs twice at the same time"));
@@ -439,6 +483,55 @@ mod tests {
         assert_eq!(checked(&model, &ctx(&root)).unwrap_err(), "compose key not allowed: jobs.bad.privileged");
         // A `jobs` nobody read is never passed on.
         assert_eq!(checked(&json!({"jobs": {"x": {"image": "a"}}}), &ctx(&root)).unwrap_err(), "compose key not allowed: jobs");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What Compose 5.8.1 printed for a file that includes one with a job, but for its folder.
+    fn with_included(root: &Path, job: Value) -> String {
+        let mut model = json!({"name": "shop", "networks": {"default": {"name": "shop_default", "ipam": {}}}, "services": {
+            "a": {"command": null, "entrypoint": null, "image": "x:1", "networks": {"default": null}}, "b": {"command": null, "entrypoint": null, "image": "y:1", "networks": {"default": null}}},
+            "jobs": {"seed": {"triggers": {"manual": true, "schedule": [{"cron": "0 3 * * *", "concurrency": "forbid", "missed_fires": "one"}]}, "command": ["./seed", "--all"], "entrypoint": null, "image": "x:1", "networks": {"default": null},
+                "volumes": [{"type": "bind", "source": root.to_string_lossy(), "target": "/c", "bind": {}}], "depends_on": {"a": {"condition": "service_started", "required": true}}}}});
+        for (key, value) in job.as_object().unwrap() {
+            model["jobs"]["seed"][key] = value.clone();
+        }
+        model.to_string()
+    }
+
+    #[test]
+    fn a_job_of_an_included_file_is_checked_like_the_files_own() {
+        let (root, file) = folder("include", "include: [more.yaml]\nservices:\n  b: {image: 'y:1'}\n");
+        let answer = |job: Value| resolve(&|_, _| Ok(with_included(&root, job.clone())), &file, "shop");
+        let model = answer(json!({"healthcheck": {"disable": true}, "ports": [{"target": 80}]})).unwrap();
+        let seed = checked(&model, &ctx(&root)).unwrap().remove(0);
+        assert_eq!((seed.name.as_str(), seed.manual, seed.needs.as_slice()), ("seed", true, ["a".to_string()].as_slice()));
+        assert_eq!(seed.times, vec![When { cron: "0 3 * * *".into(), local: false, missed_one: true }]);
+        assert_eq!(seed.binds.len(), 1, "looked at again before a run");
+        let service = &seed.model["services"]["seed"];
+        assert!(service["command"][0] == "./seed" && ["ports", "healthcheck", "depends_on", "triggers"].iter().all(|key| service.get(*key).is_none()), "{service}");
+        // Compose gets no job, and the notes name this one.
+        let (out, notes) = check_with(&model, &ctx(&root)).unwrap();
+        assert!(out.get("jobs").is_none() && notes.iter().any(|n| n.starts_with("Job seed: every day 03:00 UTC")), "{notes:?}");
+        // The walls and the times are the file's own jobs'.
+        for (bad, says) in [(json!({"use_api_socket": true}), "compose key not allowed: jobs.seed.use_api_socket"), (json!({"privileged": true}), "compose key not allowed: jobs.seed.privileged"), (json!({"umask": 23}), "compose key not allowed: jobs.seed.umask")] {
+            let why = checked(&answer(bad).unwrap(), &ctx(&root)).unwrap_err();
+            assert!(why.starts_with(says), "{why}");
+        }
+        let zone = json!({"triggers": {"schedule": [{"cron": "0 3 * * *", "timezone": "Europe/Paris"}]}});
+        assert!(answer(zone).unwrap_err().contains("timezone 'Europe/Paris' is not supported here"));
+        // Beside a job of the file itself, neither takes the other's place.
+        std::fs::write(&file, "include: [more.yaml]\nservices:\n  b: {image: 'y:1'}\njobs:\n  own: {image: 'y:1'}\n").unwrap();
+        let both = resolve(&|_, _| {
+            let mut model: Value = serde_json::from_str(&with_included(&root, json!({}))).unwrap();
+            model["services"]["own"] = json!({"image": "y:1"});
+            Ok(model.to_string())
+        }, &file, "shop").unwrap();
+        let mut names: Vec<String> = checked(&both, &ctx(&root)).unwrap().into_iter().map(|job| job.name).collect();
+        names.sort();
+        assert_eq!(names, ["own", "seed"]);
+        // Asked for by its name, it is found though the file itself doesn't have it.
+        let (asked, _) = resolve_service(&|_, _| Ok(with_included(&root, json!({}))), &file, "shop", "seed").unwrap_or_else(|why| panic!("{why}"));
+        assert!(asked["jobs"].get("seed").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

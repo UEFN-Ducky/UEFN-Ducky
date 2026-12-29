@@ -1,4 +1,4 @@
-//! `docker-compose` v2 for stacks (S7.5): the open-source binary talking to Podman's
+//! `docker-compose` v5 for stacks (S7.5): the open-source binary talking to Podman's
 //! Docker-compatible API. It downloads itself on first stack use, pinned and hash-checked.
 //!
 //! - Windows: the PC's `docker-compose.exe` at the machine's named pipe. When the pipe does not
@@ -20,9 +20,12 @@ use serde_json::Value;
 use super::super::runtimes::{Arch, Kind, Manifest, Os, Target};
 use super::super::{fetch, paths};
 
-pub const COMPOSE_VERSION: &str = "2.40.3";
+pub const COMPOSE_VERSION: &str = "5.8.1";
+/// The release an older Ducky pinned. What it downloaded still stops, lists and restarts stacks
+/// until this Ducky has its own ([`usable_in`]); a new start always gets [`COMPOSE_VERSION`].
+const BEFORE: &str = "2.40.3";
 
-/// docker/compose v2.40.3 release assets, checked against the release's `checksums.txt`.
+/// docker/compose v5.8.1 release assets, checked against the release's `checksums.txt`.
 pub const MANIFESTS: [Manifest; 4] = [
     Manifest {
         name: "compose",
@@ -30,9 +33,9 @@ pub const MANIFESTS: [Manifest; 4] = [
         os: Os::Windows,
         arch: Arch::X64,
         kind: Kind::File,
-        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-windows-x86_64.exe",
-        sha256: "4c864dd7f879dd40366e087e68a8a02cbcf018be0128867b13369898e67e1532",
-        folder: "compose-2.40.3-windows-x64",
+        url: "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe",
+        sha256: "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988",
+        folder: "compose-5.8.1-windows-x64",
         strip: "",
         check: "docker-compose.exe",
     },
@@ -42,9 +45,9 @@ pub const MANIFESTS: [Manifest; 4] = [
         os: Os::Windows,
         arch: Arch::Arm64,
         kind: Kind::File,
-        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-windows-aarch64.exe",
-        sha256: "881a70b6d6e9ea1637746b0d5dbdaf83032b2f7952d4ee4b69f8f38b816909d1",
-        folder: "compose-2.40.3-windows-arm64",
+        url: "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-aarch64.exe",
+        sha256: "b20430bda14878cee26410c1aadd6e0282a44c26f81bad540d7c8c101b4b9139",
+        folder: "compose-5.8.1-windows-arm64",
         strip: "",
         check: "docker-compose.exe",
     },
@@ -54,9 +57,9 @@ pub const MANIFESTS: [Manifest; 4] = [
         os: Os::Linux,
         arch: Arch::X64,
         kind: Kind::File,
-        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64",
-        sha256: "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372",
-        folder: "compose-2.40.3-linux-x64",
+        url: "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64",
+        sha256: "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359",
+        folder: "compose-5.8.1-linux-x64",
         strip: "",
         check: "docker-compose",
     },
@@ -66,18 +69,24 @@ pub const MANIFESTS: [Manifest; 4] = [
         os: Os::Linux,
         arch: Arch::Arm64,
         kind: Kind::File,
-        url: "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64",
-        sha256: "d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137",
-        folder: "compose-2.40.3-linux-arm64",
+        url: "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-aarch64",
+        sha256: "e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce",
+        folder: "compose-5.8.1-linux-arm64",
         strip: "",
         check: "docker-compose",
     },
 ];
 
-/// Compose is about 70 MB; anything far bigger is not it.
+/// Compose is about 35 MB; anything far bigger is not it.
 const MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// Where a guest keeps its copy (a Linux VM's own disk: the PC's tools folder is not mounted there).
-const GUEST_BINARY: &str = "$HOME/.local/share/uefn-ducky/docker-compose-2.40.3";
+/// The version is in the name: two Duckys of different versions on one VM each keep their own.
+const GUEST_BINARY: &str = "$HOME/.local/share/uefn-ducky/docker-compose-5.8.1";
+const GUEST_BEFORE: &str = "$HOME/.local/share/uefn-ducky/docker-compose-2.40.3";
+/// Compose loads projects and includes from git and registries by itself, on unless told so.
+/// Ducky refuses such a file before Compose sees it (`compose_preview::before_compose`); this
+/// holds the program itself to it too.
+pub(super) const LOCAL_ONLY: [(&str, &str); 2] = [("COMPOSE_EXPERIMENTAL_GIT_REMOTE", "false"), ("COMPOSE_EXPERIMENTAL_OCI_REMOTE", "false")];
 /// How often a connection into the guest that dropped is made again, and the wait before it.
 const GUEST_TRIES: usize = 3;
 const GUEST_PAUSE: Duration = Duration::from_secs(2);
@@ -106,12 +115,21 @@ pub const PROVIDER_ENV: &str = "PODMAN_COMPOSE_PROVIDER";
 
 pub fn provider() -> (String, String) {
     let os = if cfg!(windows) { Os::Windows } else { Os::Linux };
-    let path = pinned_for(os).map(|spec| binary_in(&compose_root(), spec)).unwrap_or_else(|_| compose_root().join("docker-compose"));
+    let root = compose_root();
+    let path = pinned_for(os).map(|spec| usable_in(&root, spec).unwrap_or_else(|| binary_in(&root, spec))).unwrap_or_else(|_| root.join("docker-compose"));
     (PROVIDER_ENV.into(), path.to_string_lossy().into_owned())
 }
 
 pub fn binary_in(root: &Path, spec: &Manifest) -> PathBuf {
     root.join(spec.folder).join(spec.check)
+}
+
+/// `spec`'s binary under `root`, or while that is not downloaded yet the one of the release
+/// before it: right after an update of Ducky, and without a network, a stack still goes down.
+#[allow(clippy::disallowed_methods)] // two stats
+pub fn usable_in(root: &Path, spec: &Manifest) -> Option<PathBuf> {
+    let before = root.join(spec.folder.replace(COMPOSE_VERSION, BEFORE)).join(spec.check);
+    [binary_in(root, spec), before].into_iter().find(|path| path.is_file())
 }
 
 /// The binary for `spec`, downloaded (hash-checked) on first use.
@@ -314,7 +332,9 @@ fn no_window(command: &mut tokio::process::Command) {
 }
 
 fn build(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[String], with_api: bool) -> Invocation {
-    let mut env: Vec<(String, String)> = base_env.iter().filter(|(key, _)| !FOREIGN.iter().any(|foreign| key.eq_ignore_ascii_case(foreign))).cloned().collect();
+    let ours = |key: &str| FOREIGN.iter().chain(LOCAL_ONLY.iter().map(|(name, _)| name)).any(|name| key.eq_ignore_ascii_case(name));
+    let mut env: Vec<(String, String)> = base_env.iter().filter(|(key, _)| !ours(key)).cloned().collect();
+    env.extend(LOCAL_ONLY.map(|(key, value)| (key.to_string(), value.to_string())));
     match route {
         Route::Pc { binary, docker_host } => {
             if with_api {
@@ -328,8 +348,7 @@ fn build(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[String
             if with_api {
                 argv.extend(["env".to_string(), format!("DOCKER_HOST={docker_host}")]);
             }
-            let script = format!(r#"d=$1; shift; [ -z "$d" ] || cd "$d" || exit 1; exec "{GUEST_BINARY}" "$@""#);
-            argv.extend(["sh".to_string(), "-c".into(), script, "compose".into(), cwd.to_string()]);
+            argv.extend(["sh".to_string(), "-c".into(), guest_script(), "compose".into(), cwd.to_string()]);
             argv.extend(args.iter().cloned());
             let (program, args, pc_env) = guest.shell(argv);
             for (key, value) in pc_env {
@@ -339,6 +358,15 @@ fn build(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[String
             Invocation { program, args, env }
         }
     }
+}
+
+/// Runs the guest's compose in the folder `$1`: this Ducky's, or while only an older Ducky's is
+/// there that one ([`install_in_guest`] decides whether that will do).
+fn guest_script() -> String {
+    let local: String = LOCAL_ONLY.iter().map(|(key, value)| format!(" {key}={value}")).collect();
+    format!(
+        r#"export{local}; d=$1; shift; [ -z "$d" ] || cd "$d" || exit 1; f="{GUEST_BINARY}"; [ -x "$f" ] || [ ! -x "{GUEST_BEFORE}" ] || f="{GUEST_BEFORE}"; exec "$f" "$@""#
+    )
 }
 
 /// `docker-compose <args>` at Podman's API, with Ducky's environment `base_env`. `cwd` is the
@@ -414,14 +442,18 @@ async fn guest_socket(guest: &Guest) -> Result<String, String> {
 }
 
 /// Copy the hash-checked Linux binary into the guest once (its disk, not a PC mount). A copy
-/// there that is not whole is replaced.
-async fn install_in_guest(guest: &Guest) -> Result<(), String> {
+/// there that is not whole is replaced. Not `fresh`: an older Ducky's copy in the guest will do
+/// while this PC has not downloaded the new one.
+async fn install_in_guest(guest: &Guest, fresh: bool) -> Result<(), String> {
     let spec = pinned_for(Os::Linux)?;
     let bytes = |path: PathBuf| async move { tokio::fs::metadata(path).await.map(|meta| meta.len().to_string()) };
     // This PC's copy can be gone while the guest's is there: then it only has to be runnable.
     let whole = bytes(binary_in(&compose_root(), spec)).await.unwrap_or_default();
     let check = guest_check();
     if in_guest(guest, &["sh", "-c", check.as_str(), "compose", whole.as_str()], None, 60).await.is_ok() {
+        return Ok(());
+    }
+    if !fresh && whole.is_empty() && in_guest(guest, &["sh", "-c", guest_has(GUEST_BEFORE).as_str(), "compose", ""], None, 60).await.is_ok() {
         return Ok(());
     }
     let local = ensure_compose(spec).await?;
@@ -433,7 +465,11 @@ async fn install_in_guest(guest: &Guest) -> Result<(), String> {
 
 /// Is the guest's copy runnable, and `$1` bytes long (empty: any length)?
 fn guest_check() -> String {
-    format!(r#"f="{GUEST_BINARY}"; [ -x "$f" ] && {{ [ -z "$1" ] || [ "$(wc -c < "$f")" -eq "$1" ]; }}"#)
+    guest_has(GUEST_BINARY)
+}
+
+fn guest_has(binary: &str) -> String {
+    format!(r#"f="{binary}"; [ -x "$f" ] && {{ [ -z "$1" ] || [ "$(wc -c < "$f")" -eq "$1" ]; }}"#)
 }
 
 /// The guest's install of the binary on stdin, `$1` bytes long: each shell writes its own `.part`
@@ -448,27 +484,37 @@ fn guest_install() -> String {
     )
 }
 
-/// Windows: the machine's pipe when it answers, else inside the machine.
-pub async fn route_windows(podman: &Path, podman_env: &[(String, String)], machine: &str) -> Result<Route, String> {
+/// The PC's own binary for a route: `fresh` is [`COMPOSE_VERSION`] and nothing else.
+async fn on_pc(fresh: bool) -> Result<PathBuf, String> {
+    let spec = pinned_for(Os::Windows)?;
+    match usable_in(&compose_root(), spec).filter(|_| !fresh) {
+        Some(binary) => Ok(binary),
+        None => ensure_compose(spec).await,
+    }
+}
+
+/// Windows: the machine's pipe when it answers, else inside the machine. `fresh`: for a call
+/// that starts something, which never runs an older Ducky's compose.
+pub async fn route_windows(podman: &Path, podman_env: &[(String, String)], machine: &str, fresh: bool) -> Result<Route, String> {
     let inspect = run(podman, &["machine".into(), "inspect".into(), machine.into()], podman_env, None, 60).await?;
     let pipe = pipe_from_machine_inspect(&inspect)?;
     match windows_side(pipe_answers(&pipe).await) {
-        Side::Pc => Ok(Route::Pc { binary: ensure_compose(pinned_for(Os::Windows)?).await?, docker_host: npipe_host(&pipe) }),
+        Side::Pc => Ok(Route::Pc { binary: on_pc(fresh).await?, docker_host: npipe_host(&pipe) }),
         Side::Machine => {
             let guest = Guest::Machine { podman: podman.to_path_buf(), env: podman_env.to_vec(), name: machine.to_string() };
             let docker_host = guest_socket(&guest).await?;
-            install_in_guest(&guest).await?;
+            install_in_guest(&guest, fresh).await?;
             Ok(Route::Guest { guest, docker_host })
         }
     }
 }
 
 /// macOS and Linux: the Linux binary inside Ducky's Lima VM, at the guest's rootless socket.
-/// Never the PC's own Podman socket.
-pub async fn route_lima(limactl: &Path, lima_home: &Path, instance: &str) -> Result<Route, String> {
+/// Never the PC's own Podman socket. `fresh`: see [`route_windows`].
+pub async fn route_lima(limactl: &Path, lima_home: &Path, instance: &str, fresh: bool) -> Result<Route, String> {
     let guest = Guest::Lima { limactl: limactl.to_path_buf(), lima_home: lima_home.to_path_buf(), instance: instance.to_string() };
     let docker_host = guest_socket(&guest).await?;
-    install_in_guest(&guest).await?;
+    install_in_guest(&guest, fresh).await?;
     Ok(Route::Guest { guest, docker_host })
 }
 
@@ -591,7 +637,70 @@ mod tests {
         }
         let folders: std::collections::HashSet<&str> = MANIFESTS.iter().map(|spec| spec.folder).collect();
         assert_eq!(folders.len(), MANIFESTS.len(), "each build has its own folder");
-        assert!(binary_in(Path::new("/tools/compose"), &MANIFESTS[0]).ends_with("compose-2.40.3-windows-x64/docker-compose.exe"));
+        assert!(binary_in(Path::new("/tools/compose"), &MANIFESTS[0]).ends_with("compose-5.8.1-windows-x64/docker-compose.exe"));
+        // Every place that keeps a copy names the version, so no other Ducky's is replaced.
+        assert!(folders.iter().all(|folder| folder.starts_with(&format!("compose-{COMPOSE_VERSION}-"))));
+        assert!(GUEST_BINARY.ends_with(&format!("docker-compose-{COMPOSE_VERSION}")) && GUEST_BEFORE.ends_with(&format!("docker-compose-{BEFORE}")));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_older_duckys_compose_serves_until_the_new_one_is_there() {
+        let root = std::env::temp_dir().join(format!("ducky-compose-before-{}", crate::api::uuid4()));
+        let put = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        };
+        for spec in &MANIFESTS {
+            assert_eq!(usable_in(&root, spec), None);
+            let old = root.join(spec.folder.replace(COMPOSE_VERSION, "2.40.3")).join(spec.check);
+            put(&old);
+            assert_eq!(usable_in(&root, spec), Some(old.clone()));
+            let new = binary_in(&root, spec);
+            put(&new);
+            assert_eq!(usable_in(&root, spec), Some(new));
+            assert!(old.is_file(), "the older Ducky's own copy stays");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The guest's script with both, one and no binary: the new one wins, the old one serves.
+    #[cfg(unix)]
+    #[test]
+    fn the_guest_runs_its_newest_compose() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("ducky-compose-guest-{}", crate::api::uuid4()));
+        let dir = home.join(".local/share/uefn-ducky");
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |version: &str| {
+            let path = dir.join(format!("docker-compose-{version}"));
+            std::fs::write(&path, format!("#!/bin/sh\necho \"{version} $COMPOSE_EXPERIMENTAL_GIT_REMOTE $COMPOSE_EXPERIMENTAL_OCI_REMOTE $*\"\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let ask = || std::process::Command::new("sh").args(["-c", &guest_script(), "compose", "/", "ps", "-a"]).env("HOME", &home).output().unwrap();
+        let none = ask();
+        assert!(!none.status.success() && String::from_utf8_lossy(&none.stderr).contains(COMPOSE_VERSION), "{none:?}");
+        for version in [BEFORE, COMPOSE_VERSION] {
+            put(version);
+            assert_eq!(String::from_utf8_lossy(&ask().stdout), format!("{version} false false ps -a\n"));
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn compose_loads_nothing_from_git_or_a_registry() {
+        let base = vec![("compose_experimental_git_remote".to_string(), "true".to_string())];
+        let pc = Route::Pc { binary: PathBuf::from("dc"), docker_host: "unix:///x.sock".into() };
+        for (key, value) in LOCAL_ONLY {
+            for run in [compose(&pc, &base, "", &strings(&["up"])), config(&pc, &base, "", &strings(&["config"]))] {
+                let set: Vec<&str> = run.env.iter().filter(|(have, _)| have.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str()).collect();
+                assert_eq!(set, [value], "{key}");
+            }
+            for route in [lima(), machine()] {
+                let run = config(&route, &base, "/w", &strings(&["config"]));
+                assert!(run.args.iter().any(|arg| arg.contains(&format!("{key}={value}"))), "{run:?}");
+            }
+        }
     }
 
     #[test]

@@ -24,7 +24,10 @@ const MOUNT_TMPFS: &[&str] = &["size", "mode"];
 const PORT: &[&str] = &["mode", "target", "published", "protocol", "host_ip", "name", "app_protocol"];
 const HEALTH: &[&str] = &["test", "interval", "timeout", "retries", "start_period", "start_interval", "disable"];
 const DEPENDS: &[&str] = &["condition", "required", "restart"];
-const SERVICE_NETWORK: &[&str] = &["aliases"];
+const SERVICE_NETWORK: &[&str] = &["aliases", OWN_NAME];
+/// `false`: the service's own name is no name of it on that network, only its aliases are.
+/// Compose leaves the name out of the list it gives the engine; nothing else changes.
+const OWN_NAME: &str = "use_service_name_alias";
 /// A service network's settings that change nothing on Ducky's networks.
 const NETWORK_UNUSED: &[&str] = &["priority", "gw_priority", "interface_name", "mac_address"];
 const LOGGING: &[&str] = &["driver", "options"];
@@ -33,6 +36,11 @@ const LOGGING: &[&str] = &["driver", "options"];
 const CAPS_RULE: &[&str] = &[
     "mem_reservation", "memswap_limit", "mem_swappiness", "cpu_shares", "cpu_quota", "cpu_period", "cpuset",
     "blkio_config", "oom_score_adj",
+];
+/// Keys the check knows and refuses, each with what to do instead.
+const REFUSED: &[(&str, &str)] = &[
+    ("use_api_socket", "it hands the container the engine itself, and with it every other container; no service gets that"),
+    ("umask", "Ducky's engine has no such setting; set it in the command: sh -c \"umask 0027 && exec my-program\""),
 ];
 /// What every container of Podman has anyway: only these can be given back.
 const DEFAULT_CAPS: &[&str] = &[
@@ -55,6 +63,9 @@ pub fn check(model: &mut Value, ctx: &Ctx, notes: &mut Vec<String>) -> Result<()
     for (name, service) in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flatten() {
         if let Some(service) = service.as_object_mut() {
             take_out(name, service, notes);
+        }
+        if let Some((key, why)) = REFUSED.iter().find(|(key, _)| service.get(*key).is_some_and(|v| !v.is_null())) {
+            return Err(format!("compose key not allowed: {key} ({why})"));
         }
         keys(service, &allowed, "")?;
         labels(service.get("labels"), &format!("services.{name}.labels."))?;
@@ -79,6 +90,9 @@ pub fn check(model: &mut Value, ctx: &Ctx, notes: &mut Vec<String>) -> Result<()
                     }
                 }
                 keys(how, SERVICE_NETWORK, "networks.")?;
+                if how.get(OWN_NAME).is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+                    return Err(format!("networks.{OWN_NAME} not allowed: only true or false"));
+                }
             }
         }
         for port in service.get_mut("ports").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -123,6 +137,11 @@ fn mount(name: &str, volume: &mut Value, ctx: &Ctx, notes: &mut Vec<String>) -> 
     }
     match volume.get("type").and_then(Value::as_str) {
         Some("bind") => {
+            // Compose 5 leaves this out when it is true, 2.40 did when it was false. Written out,
+            // a checked copy says the same to both.
+            if let Some(bind) = volume.get_mut("bind").and_then(Value::as_object_mut) {
+                bind.entry("create_host_path").or_insert(Value::Bool(true));
+            }
             let source = volume.get("source").and_then(Value::as_str).unwrap_or_default().to_string();
             volume["source"] = Value::String(guest(&source, ctx.root, "volume")?);
         }
@@ -192,7 +211,9 @@ fn connect(model: &mut Value, notes: &mut Vec<String>) -> Result<(), String> {
         if shared.is_empty() {
             return Err(format!("link without a common network not allowed: {name} and {to}"));
         }
-        if alias == to {
+        // A service that keeps its name off a network gets it there after all: the link asks for it.
+        let named = |net: &String| services[&to].get("networks").and_then(|nets| nets.get(net)?.get(OWN_NAME)) != Some(&Value::Bool(false));
+        if alias == to && shared.iter().all(named) {
             notes.push(format!("{name}: the link to {to} is its name on the stack's network"));
             continue;
         }
@@ -239,6 +260,9 @@ pub fn drop_dns(model: &mut Value) -> Vec<String> {
 fn take_out(name: &str, service: &mut Map<String, Value>, notes: &mut Vec<String>) {
     if service.remove("container_name").is_some() {
         notes.push(format!("{name}: container_name not used, Ducky names its containers itself"));
+    }
+    if service.remove("pull_refresh_after").is_some() {
+        notes.push(format!("{name}: pull_refresh_after not used, Ducky pulls an image once; pull it again on the Images page"));
     }
     let gone: Vec<&str> = CAPS_RULE.iter().copied().filter(|key| service.remove(*key).is_some()).collect();
     if !gone.is_empty() {
