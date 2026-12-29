@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
+
 from frontend import self_health
 
 
@@ -202,6 +204,10 @@ def test_a_full_pc_that_is_not_ducky_says_so():
     assert "UnrealEditorFortnite.exe" in out[0]["why"] and "not Ducky" in out[0]["why"]
 
 
+# Freeing memory collects what earlier tests left open (a database connection): their
+# leftover, not this action's.
+@pytest.mark.filterwarnings("ignore::ResourceWarning")
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_self_care_actions():
     assert self_health.self_care("collect_garbage")["ok"] is True
     stopped = self_health.self_care("stop_sandbox", "all")
