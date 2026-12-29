@@ -23,8 +23,9 @@ import github_builds as gb
 WORKFLOW = ".github/workflows/macos-tests.yml"
 # macos-tests.yml's walls=big (a test compares the two).
 BIG = ("vm-x64-projects", "vm-x64-data-b", "vm-x64-data-c", "vm-x64-data-a",
-       "vm-x64-next-walls", "vm-x64-next-use", "vm-x64-next-vm", "vm-x64-next-vm-killed", "vm-x64-next-apps",
-       "vm-x64-next-data", "vm-x64-next-round", "vm-x64-next-round-more",
+       "vm-x64-next-walls", "vm-x64-next-use", "vm-x64-next-backup", "vm-x64-next-own-machine",
+       "vm-x64-next-vm", "vm-x64-next-vm-killed", "vm-x64-next-apps", "vm-x64-next-data",
+       "vm-x64-next-round", "vm-x64-next-round-more",
        "vm-x64-files", "vm-x64-soak-cycles", "vm-x64-soak-idle", "vm-x64-images", "vm-x64-cluster")
 # On this runner that row skips its cases and still ends green: nobody tested them on a Mac.
 STANDARD_RUNNER, NOT_ON_STANDARD = "macos-15-intel", ("vm-x64-cluster",)

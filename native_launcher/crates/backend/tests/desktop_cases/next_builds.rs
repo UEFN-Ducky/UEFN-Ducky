@@ -30,8 +30,6 @@ pub const CALL: Duration = Duration::from_secs(120 * SLOWER);
 pub const UP: Duration = Duration::from_secs(30 * 60 * SLOWER);
 /// A service that was started answers within this.
 pub const READY: Duration = Duration::from_secs(5 * 60 * SLOWER);
-/// A VM's own set-up, or its start again.
-const SET_UP: Duration = Duration::from_secs(10 * 60 * SLOWER);
 
 // ---- small helpers -----------------------------------------------------------------------
 
@@ -384,7 +382,7 @@ impl Bench {
         b.work = opened["work"].as_str().map(PathBuf::from).ok_or_else(|| format!("sandbox_open named no work folder: {opened}"))?;
         let up = {
             let start = || panel_call(b.port(), &b.app_data(), "sandbox_vm_start", &json!({}), UP);
-            if own_root { bring_up_vm(start, SET_UP, Duration::from_secs(10)) } else { vm_up_once(start) }
+            if own_root { bring_up_vm(start, VM_UP, Duration::from_secs(10)) } else { vm_up_once(start) }
         };
         let none = match up {
             Err(why) if engine_required() => return Err(format!("{REQUIRE_ENGINE} is set and {why}")),
@@ -425,7 +423,7 @@ impl Bench {
     /// Starts the VM as the Sandbox tab's button does: the end of a backend switches it off.
     pub fn wake(&self) {
         let start = || panel_call(self.port(), &self.app_data(), "sandbox_vm_start", &json!({}), UP);
-        bring_up_vm(start, SET_UP, Duration::from_secs(10)).unwrap_or_else(|why| panic!("{}: {why}", self.case));
+        bring_up_vm(start, VM_UP, Duration::from_secs(10)).unwrap_or_else(|why| panic!("{}: {why}", self.case));
     }
 
     /// One agent tool call; a stack's up or down answered `busy` is called again ([`crate::busy`]).

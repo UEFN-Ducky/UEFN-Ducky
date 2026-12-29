@@ -33,6 +33,9 @@
 //! | `next_vm` | `walls_live/next_vm.rs` | data location, disk size, migrate: on a throwaway VM, only when asked for by name |
 //! | `next_network` | `walls_live/next_network.rs` | network rules, home network, devices, linked distro |
 //! | `next_use` | `walls_live/next_use.rs` | project budget, file sync, a small model |
+//! | `next_backup` | `walls_live/next_backup.rs` | volume backup and restore |
+//! | `next_own_machine` | `walls_live/next_own_machine.rs` | a second VM of its own |
+//! | `next_compose` | `walls_live/next_compose.rs` | Compose stacks |
 
 // A test crate on plain threads: blocking file and process calls are the point.
 #![allow(clippy::disallowed_methods)]
@@ -61,6 +64,12 @@ mod next_vm;
 mod next_network;
 #[path = "walls_live/next_use.rs"]
 mod next_use;
+#[path = "walls_live/next_backup.rs"]
+mod next_backup;
+#[path = "walls_live/next_own_machine.rs"]
+mod next_own_machine;
+#[path = "walls_live/next_compose.rs"]
+mod next_compose;
 #[path = "walls_live/vm_teardown.rs"]
 mod vm_teardown;
 #[path = "walls_live/known.rs"]
@@ -157,11 +166,14 @@ pub const MANIFEST: &[Group] = &[
     group("next_vm::", next_containers::PCS, "a throwaway VM of the case's own", "a volume survives a move, a resize, a shrink, a kill and an engine update", 3, "the child's DataRoot with its VM"),
     group("next_network::", next_containers::PCS, "Ducky's Linux VM; a cluster and a distro of the case's own", "network rules, the home network, devices, a linked distro, builds and pods", 8, "opens the rule again, unregisters its distros, clears its chats' sandboxes, then its DataRoot"),
     group("next_use::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a project's budget, 20,000 synced files, a small model", 3, "takes back the budget, ends the sync, removes the model, clears its chats' sandboxes, then its DataRoot"),
+    group("next_backup::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a volume's backup and its restore", 1, "clears its chats' sandboxes, then its DataRoot"),
+    group("next_own_machine::", next_containers::PCS, "Ducky's Linux VM and a second one of the case's own", "a machine of its own beside the shared one", 1, "removes the second VM, clears its chats' sandboxes, then its DataRoot"),
+    group("next_compose::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "Compose stacks", 1, "clears its chats' sandboxes, then its DataRoot"),
 ];
 
 /// Ignored entries that are not live cases: children and helpers other cases start, and the
-/// VM set-up a fresh CI machine runs first (it checks nothing and does nothing unasked).
-pub const HELPERS: &[&str] = &["launch", "support_sleeper", "::probe_child", "::hog_name", "::hog_child", "::loop_child", "::setup_vm_on_a_fresh_machine"];
+/// VM set-up and the slow VM's switch a fresh CI machine runs first (they do nothing unasked).
+pub const HELPERS: &[&str] = &["launch", "support_sleeper", "::probe_child", "::hog_name", "::hog_child", "::loop_child", "::setup_vm_on_a_fresh_machine", "::turn_on_the_slow_vm"];
 
 /// The words the CI workflows pass (each alone on macOS): each must select a live case.
 pub const CI_WORDS: &[&str] = &["report_level", "escape", "tools", "review", "images", "vm", "stacks", "kube", "k8s", "watchdog", "refused_or_vm", "speed", "sockets"];

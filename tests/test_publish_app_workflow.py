@@ -467,18 +467,18 @@ def test_a_mac_release_runs_one_job_a_chip_and_the_big_rows_are_the_rest(tmp_pat
         return {(target, w) for target in ("native", "sets", "desktop", "lib") for w in row[target].split()}
 
     every, release, big = plan("all"), plan("release"), plan("big")
-    assert "release-x64" not in every and len(every) == 21
+    assert "release-x64" not in every and len(every) == 23
     assert set(release) == {"release-x64", "release-arm64"}
     assert [plan("release", ARCH=arch).keys() for arch in ("x64", "arm64")] == [{"release-x64"}, {"release-arm64"}]
     # `big` is every VM row a release leaves out, exactly as `all` runs it.
-    assert set(big) == {i for i in every if i.startswith("vm-x64-")} - {"vm-x64-guests"} and len(big) == 17
+    assert set(big) == {i for i in every if i.startswith("vm-x64-")} - {"vm-x64-guests"} and len(big) == 19
     assert all(big[i] == every[i] for i in big)
     # The newer sets run for a sandbox change only: a release has few Macs.
     assert not [w for row in release.values() for _, w in words(row) if w.startswith(("next_", "round_two"))]
     # Alone in their row, without a VM from the set-up step, and no cluster on GitHub's standard Mac.
     assert [i for i in every if every[i]["own_vm"]] == ["vm-x64-next-vm", "vm-x64-next-vm-killed"]
     newer = [i for i in every if "-next-" in i]
-    assert [i for i in every if every[i]["no_cluster"]] == newer and len(newer) == 8
+    assert [i for i in every if every[i]["no_cluster"]] == newer and len(newer) == 10
     larger = plan("big", VM_RUNNER="macos-15-large")
     assert not any(larger[i]["no_cluster"] or larger[i]["skip"] for i in larger)
     # `all` runs lib-x64 only for a release of that chip.
@@ -760,7 +760,7 @@ def test_the_linux_vm_rows_are_the_macs_vm_jobs_on_both_ubuntus():
     rows = re.findall(r'\("([a-z-]+)", "(walls_live|desktop_cases)", "([^"]+)", (True|False), (\d+), (\d+)\)', plan)
     # The newer sets (next_* and round_two) are rows of their own, on 24.04 only.
     newer, rows = [r for r in rows if r[0].startswith("next-")], [r for r in rows if not r[0].startswith("next-")]
-    assert [name for name, *_ in newer] == ["next-vm", "next-walls", "next-apps", "next-round"]
+    assert [name for name, *_ in newer] == ["next-vm", "next-walls", "next-apps", "next-round", "next-backup", "next-own-machine"]
     # The same sets as the Mac's, which has them over more rows.
     assert mac_newer == {w.split("::")[0] for _, _, filters, *_ in newer for w in _words(filters)[0]}
     assert 'in VM + (NEXT if version == "24.04" else [])' in plan
@@ -1113,7 +1113,9 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
         assert names.index(build) < names.index("VM set-up") < names.index(first_set) < names.index("Cleanup")
         assert "--test walls_live --no-run" in by[build]["run"]
         assert setup["id"] == "vm_setup" and setup["if"] == vm_only
-        assert setup["timeout-minutes"] >= 30  # the case waits at most 25 minutes
+        # The case waits at most 25 minutes, and six times that on the slow VM (150).
+        limit = re.fullmatch(r"\$\{\{ matrix\.slow_vm && (\d+) \|\| (\d+) \}\}", str(setup["timeout-minutes"])) if steps is linux else None
+        assert min(int(limit[1]) - 120, int(limit[2])) >= 30 if limit else setup["timeout-minutes"] >= 30
         assert setup["env"] == {"WALLS_LIVE_SETUP_VM": "1"}
         run = setup["run"]
         assert command in run
@@ -1202,7 +1204,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
         assert f'("vm-x64-{job}", ' in select, job
     # Five Macs at once: the two longest of the older rows (160 minutes) take the first slots.
     started = re.findall(r'^    \("vm-x64-([a-z-]+)", ', select, re.M)
-    assert len(started) == 18 and set(started[:2]) == {"projects", "data-b"}
+    assert len(started) == 20 and set(started[:2]) == {"projects", "data-b"}
     # A case that needs a cluster says why it did not run; the reason goes from the plan to the cases.
     switch = by["The VM switch"]
     assert switch["env"] == {"NO_CLUSTER": "${{ matrix.no_cluster }}"} and 'echo "WALLS_LIVE_NO_CLUSTER=$NO_CLUSTER" >> "$GITHUB_ENV"' in switch["run"]
@@ -1439,6 +1441,8 @@ def _live_cases(target: str) -> list[str]:
     main = (folder / f"{target}.rs").read_text(encoding="utf-8")
     cases: list[str] = []
     for path, top in [(f"{target}.rs", ""), *re.findall(r'#\[path = "([^"]+)"\]\nmod (\w+);', main)]:
+        if not (folder / path).is_file():
+            continue  # the compiler's to say: without the file the test program doesn't build
         inside, ends = ([top] if top else []), [""] if top else []
         lists: dict[str, list[str]] = {}  # a macro that makes live cases -> its modules inside the macro
         macro = using = None
@@ -1553,6 +1557,8 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
     cases["walls_live"] = [c for c in cases["walls_live"] if not any(c.endswith(h) if h.startswith("::") else c == h for h in helpers)]
     # The reader above lost nothing: each group of the harness's own list has at least its cases.
     for prefix, samples in re.findall(r'group\("([^"]+)",.*?, (\d+), "', harness):
+        if prefix.startswith("next_") and not (ROOT / f"native_launcher/crates/backend/tests/walls_live/{prefix[:-2]}.rs").is_file():
+            continue
         assert sum(c.startswith(prefix) for c in cases["walls_live"]) >= int(samples), prefix
     for start, least in (("data::live::", 18), ("image::", 11), ("service::", 6), ("soak::", 2), ("next_", 18), ("round_two::", 25)):
         assert sum(c.startswith(start) for c in cases["desktop_cases"]) >= least, start
@@ -1608,6 +1614,69 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
     assert all(ran[system] >= 200 for system in systems), ran
     assert not [c["case"] for c in linux if "next-" in c["case"] and c["runner"] != "ubuntu-24.04"]
     assert [c["case"] for c in linux if c["own_vm"]] == ["vm-next-vm-24.04"]
+
+
+def test_the_slow_arm_row_runs_only_when_a_run_names_it(tmp_path):
+    """GitHub's ARM machines have no /dev/kvm. One row turns Ducky's slow VM on there and runs a few
+    cases on an ARM guest for hours: never in a release, never by walls=all alone."""
+    import json
+    import subprocess
+
+    import yaml
+
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+    def plan(**more: str) -> dict:
+        return _planned("linux-tests.yml", "walls-plan", "plan", {"SELECT": "all", "COMMIT": head, **more}, tmp_path)
+
+    for more in ({}, {"ARCH": "arm64"}, {"SELECT": "vm"}):  # as a release calls it, and a whole VM round
+        said = plan(**more)
+        assert "next-slow-arm" not in json.loads(said["cases"]) and "only when" in json.loads(said["skipped"])["next-slow-arm"], more
+    [row] = json.loads(plan(ONLY="next-slow-arm")["matrix"])["include"]
+    assert (row["runner"], row["needs"], row["timeout"]) == ("ubuntu-24.04-arm", "no-kvm", 360)
+    assert row["slow_vm"] and row["vm"] and not row["own_vm"] and not row["sandbox_check"]
+    # Each word is one case of one of its two test programs, and no speed is measured there.
+    cases = [case for target in row["target"].split() for case in _live_cases(target)]
+    words = row["filters"].split()
+    assert len(words) == 3 and all([case for case in cases if word in case] == [word] for word in words)
+    # Built, set up and run within the row's time, the last case's own limit included.
+    assert row["test_limit"] * len(words) + 60 * 60 <= row["timeout"] * 60
+
+    doc = yaml.safe_load((ROOT / ".github/workflows/linux-tests.yml").read_text(encoding="utf-8"))
+    steps = doc["jobs"]["walls"]["steps"]
+    names, by = [s.get("name") for s in steps], {s.get("name"): s for s in steps}
+    assert names.index("VM build") < names.index("Slow VM") < names.index("VM set-up") < names.index("Tests")
+    switch = by["Slow VM"]
+    assert switch["if"].endswith("&& matrix.slow_vm") and "guests::turn_on_the_slow_vm" in switch["run"]
+    # The same data folder as the cases', and the choice stays known to the set-up and to them.
+    assert 'WALLS_LIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"' in switch["run"] and 'echo "WALLS_LIVE_SLOW_VM=1" >> "$GITHUB_ENV"' in switch["run"]
+    assert '[ ! -e /dev/kvm ] || miss' in by["Runner capabilities"]["run"]
+    assert "printf -- '--test %s ' $TARGET" in by["Test selection is nonempty"]["run"]
+    guests = (ROOT / "native_launcher/crates/backend/tests/walls_live/guests.rs").read_text(encoding="utf-8")
+    body = guests.split("\nfn turn_on_the_slow_vm() {", 1)[1].split("\n}\n", 1)[0]
+    assert body.index("if !on_the_slow_vm()") < body.index('"sandbox_slow_vm"') and 'SLOW_VM_ENV: &str = "WALLS_LIVE_SLOW_VM"' in guests
+
+
+def test_the_three_new_files_have_rows_on_every_system(tmp_path):
+    """next_own_machine makes a second VM: a row of its own."""
+    import json
+    import subprocess
+
+    import yaml
+
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    git_dir = subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=ROOT, text=True).strip()
+    windows = json.loads(yaml.safe_load((ROOT / ".github/workflows/windows-tests.yml").read_text(encoding="utf-8"))["env"]["WALLS_MATRIX"])
+    linux = json.loads(_planned("linux-tests.yml", "walls-plan", "plan", {"SELECT": "all", "COMMIT": head}, tmp_path)["matrix"])["include"]
+    mac = json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
+        "WALLS": "big", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git_dir}, tmp_path)["matrix"])["include"]
+    for rows in ([c["filter"] for c in windows], [c["filters"] for c in linux], [c["sets"] for c in mac]):
+        words = [_words(filters)[0] for filters in rows]
+        assert [w for w in words if "next_own_machine::" in w] == [["next_own_machine::"]]
+        assert [w for w in words if "next_backup::" in w or "next_compose::" in w] == [["next_backup::", "next_compose::"]]
+    harness = (ROOT / "native_launcher/crates/backend/tests/walls_live.rs").read_text(encoding="utf-8")
+    for name in ("next_backup", "next_own_machine", "next_compose"):
+        assert f'#[path = "walls_live/{name}.rs"]\nmod {name};' in harness and f'group("{name}::", ' in harness, name
 
 
 def test_no_busybox_is_built_shipped_or_named():

@@ -306,11 +306,14 @@ jobs:
               ("vm-x64-data-b", "", "data::live::data_co data::live::data_e data::live::data_f data::live::data_i data::live::data_o", False, 350),
               ("vm-x64-data-c", "", "data::live::data_p data::live::data_s data::live::data_u", False, 350),
               ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 350),
-              # The newer sets (next_* and round_two), the cases of Linux' four next-* rows: in more
+              # The newer sets (next_* and round_two), the cases of Linux' next-* rows: in more
               # rows here, since everything takes about three times as long on the VM's one CPU. The
               # next_vm cases make a VM of their own each (own_vm), so one a row.
               ("vm-x64-next-walls", "next_containers:: next_network::", "", False, 350),
               ("vm-x64-next-use", "next_use::", "", False, 300),
+              ("vm-x64-next-backup", "next_backup:: next_compose::", "", False, 350),
+              # Alone: its cases make a second VM beside the row's own.
+              ("vm-x64-next-own-machine", "next_own_machine::", "", False, 350),
               ("vm-x64-next-vm", "next_vm::a_volume_survives_", "", False, 350),
               ("vm-x64-next-vm-killed", "next_vm::a_move_killed_ next_vm::an_older_", "", False, 350),
               ("vm-x64-next-apps", "", "next_apps:: next_builds:: next_supply::", False, 350),
