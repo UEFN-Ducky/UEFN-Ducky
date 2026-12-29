@@ -42,7 +42,9 @@ const IMAGE_VOLUME: &str = "ducky-scan-image";
 const MEMORY_MB: u64 = 2048;
 const CPUS: f64 = 2.0;
 const PIDS: u32 = 512;
-const UPDATE_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// The database's download and its unpacking: a slow connection or PC needs far more than 15
+/// minutes, and one cut off starts again from nothing.
+pub(super) const UPDATE_LIMIT: Duration = Duration::from_secs(60 * 60);
 const SAVE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
 const SHORT: Duration = Duration::from_secs(60);
@@ -264,17 +266,28 @@ fn save_args(guest: &Guest, folder: &str, id: &str) -> Vec<String> {
     }
 }
 
+/// Why a scanner's container failed: the last line it said. Podman ends one at its own time cap
+/// without a word, so `took` says that.
+pub(super) fn last_words(said: &str, took: Duration, limit: Duration) -> String {
+    match said.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        Some(last) => last.to_string(),
+        // The short calls have no container and no cap of its own.
+        None if limit > SHORT && took + GRACE >= limit => format!("it took longer than {} minutes", limit.saturating_sub(GRACE).as_secs().div_ceil(60)),
+        None => "it gave no reason".to_string(),
+    }
+}
+
 /// One podman job's stdout, or the last line it said.
 fn podman(engine: &dyn Engine, args: Vec<String>, timeout: Duration) -> Result<Vec<u8>, String> {
     static JOBS: AtomicU64 = AtomicU64::new(0);
     let key = OperationKey(format!("image-scan-{}", JOBS.fetch_add(1, Ordering::Relaxed)));
     let job = JobSpec { program: "podman".into(), args, cwd: None, env: Vec::new(), timeout };
+    let began = Instant::now();
     let out = engine.run(&key, &OwnerKey::new("ducky", "scan"), &job).map_err(|e| e.to_string())?;
     if out.exit_code == 0 {
         return Ok(out.stdout);
     }
-    let said = String::from_utf8_lossy(&out.stderr);
-    let last = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("it gave no reason");
+    let last = last_words(&String::from_utf8_lossy(&out.stderr), began.elapsed(), timeout);
     Err(format!("{last} (exit {})", out.exit_code))
 }
 
@@ -676,6 +689,14 @@ mod tests {
             _ => said(0, ""),
         });
         assert!(scan(&slow)["error"].as_str().unwrap().contains("timed out"));
+    }
+
+    #[test]
+    fn a_container_ended_at_its_time_cap_says_so() {
+        let limit = UPDATE_LIMIT + GRACE;
+        assert_eq!(last_words("\n", UPDATE_LIMIT, limit), "it took longer than 60 minutes");
+        assert_eq!(last_words("", Duration::from_secs(3), limit), "it gave no reason");
+        assert_eq!(last_words("pulling\nno space left on device\n", UPDATE_LIMIT, limit), "no space left on device");
     }
 
     #[test]
