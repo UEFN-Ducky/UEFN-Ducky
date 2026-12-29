@@ -46,10 +46,12 @@ const PIDS: u32 = 512;
 /// minutes, and one cut off starts again from nothing.
 pub(super) const UPDATE_LIMIT: Duration = Duration::from_secs(60 * 60);
 const SAVE_LIMIT: Duration = Duration::from_secs(10 * 60);
-const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// Reading one image, for a scan or a list of its packages.
+pub(super) const SCAN_LIMIT: Duration = Duration::from_secs(30 * 60);
 const SHORT: Duration = Duration::from_secs(60);
 /// Reading the database's date checks the whole file; on a first scan it also pulls the scanner.
-const STATUS_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// Cut off, it reads as no database, and that is a whole download.
+pub(super) const STATUS_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// A database built longer ago than this is fetched before a scan (a new one comes daily).
 const FRESH_SECS: u64 = 24 * 60 * 60;
 /// The client outlives the container's own time cap by this, so Podman's answer is heard.

@@ -43,10 +43,10 @@ const CPUS: f64 = 2.0;
 const PIDS: u32 = 512;
 const QUICK: Duration = Duration::from_secs(60);
 /// The first one also pulls the scanner.
-const STATUS_LIMIT: Duration = Duration::from_secs(5 * 60);
+const STATUS_LIMIT: Duration = scan::STATUS_LIMIT;
 const UPDATE_LIMIT: Duration = scan::UPDATE_LIMIT;
 const SAVE_LIMIT: Duration = Duration::from_secs(10 * 60);
-const LIST_LIMIT: Duration = Duration::from_secs(10 * 60);
+const LIST_LIMIT: Duration = scan::SCAN_LIMIT;
 /// The client outlives the container's own time cap by this, so Podman's answer is heard.
 const GRACE: Duration = Duration::from_secs(30);
 /// How long one call waits before it answers `running`.
