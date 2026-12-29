@@ -20,7 +20,8 @@ pub(super) const REPO: &str = "ducky-box";
 /// What every image Ducky builds for its boxes carries (`podman images --filter label=…`).
 pub const LABEL: &str = "ducky.box=1";
 const WORKDIR: &str = "/sandbox/work";
-const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
+/// The image's download and its packages: Fedora's took most of 15 minutes on a slow Mac.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a caller looks at another process's build.
 const LOOK: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(3) };
