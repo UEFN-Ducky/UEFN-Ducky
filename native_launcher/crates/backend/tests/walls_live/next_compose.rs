@@ -91,14 +91,20 @@ fn ran(mut cmd: Command, input: &Path) {
     assert!(out.status.success(), "{cmd:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
-/// The stack's containers, each as `<id> <the Compose that made it>`.
-fn containers(fx: &Fixture, project: &str) -> Vec<String> {
-    let filter = format!("label=com.docker.compose.project={project}");
-    let out = podman(fx, &["ps", "--all", "--filter", &filter, "--format", "{{.ID}} {{index .Labels \"com.docker.compose.version\"}}"]);
+/// The containers `podman ps` lists with `which`, each as `<id> <the Compose that made it>`.
+/// Read as JSON: a `ps` template gets the labels as one text, not as a map.
+fn made_by(fx: &Fixture, which: &[&str]) -> Vec<String> {
+    let out = podman(fx, &[&["ps", "--format", "json"][..], which].concat());
     assert!(out.ok(), "{}", out.text());
-    let mut all: Vec<String> = out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let rows: Vec<Value> = serde_json::from_str(out.stdout.trim()).unwrap_or_else(|why| panic!("{why}: {}", out.text()));
+    let mut all: Vec<String> = rows.iter().map(|c| format!("{} {}", c["Id"].as_str().unwrap_or_default(), c["Labels"]["com.docker.compose.version"].as_str().unwrap_or_default())).collect();
     all.sort();
     all
+}
+
+/// The stack's containers.
+fn containers(fx: &Fixture, project: &str) -> Vec<String> {
+    made_by(fx, &["--all", "--filter", &format!("label=com.docker.compose.project={project}")])
 }
 
 /// Leaves `stack` as an older Ducky would: its containers made by the older Compose from the
@@ -184,8 +190,8 @@ fn a_compose_page_project_of_the_older_compose_keeps_its_data() {
     sb.compose_apply(&file);
     let chat = format!("label=ducky.chat={}", sb.chat.conv);
     wait_until("db made again by the new Compose", UP, || {
-        let rows = podman(&fx, &["ps", "--filter", &chat, "--filter", "label=com.docker.compose.service=db", "--format", "{{index .Labels \"com.docker.compose.version\"}}"]);
-        rows.stdout.contains(COMPOSE_VERSION).then_some(())
+        let db = made_by(&fx, &["--filter", &chat, "--filter", "label=com.docker.compose.service=db"]);
+        db.iter().any(|c| c.ends_with(COMPOSE_VERSION)).then_some(())
     });
     assert!(order(port, "order-42").contains(&first), "the page's volume was made new");
 }
