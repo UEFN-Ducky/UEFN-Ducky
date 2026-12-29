@@ -38,6 +38,7 @@ import type { Revision } from "../views/sandbox/RevisionsCard";
 import type { RunImageApi } from "../views/sandbox/RunImage";
 import type { RuntimesList } from "../views/sandbox/RuntimesCard";
 import type { ScanReport } from "../views/sandbox/ScanPane";
+import type { BackupRule, VolumeSchedule } from "../views/sandbox/BackupSchedule";
 import type { CleanupLast, CleanupNow, CleanupRule, StartProject } from "../views/sandbox/ScheduleCard";
 import type { ImageSigner, SignatureAnswer } from "../views/sandbox/SignatureChip";
 import type { SlowVmAnswer } from "../views/sandbox/SlowVmNotice";
@@ -5829,6 +5830,8 @@ export interface PanelApi {
   sandbox_sync?(action: string, folder?: string, chat_id?: string): Promise<SyncAnswer | SyncRemoved>;
   sandbox_project_move?(action: MoveAction, project: string, target?: string): Promise<MoveReply>;
   sandbox_schedule?(action: "get" | "set" | "preview", rule?: CleanupRule | null): Promise<SandboxAnswer<{ rule: CleanupRule; start: CleanupRule; last: CleanupLast | null } | CleanupNow>>;
+  /** `get` with no volume answers every one that ever had a schedule; `try` makes the scheduled backup now. */
+  sandbox_backup_schedule?(action: "get" | "set" | "try", volume_id?: string, rule?: BackupRule | null): Promise<SandboxAnswer<{ schedule: VolumeSchedule } | { schedules: VolumeSchedule[] }>>;
   /** No project = only the list. */
   sandbox_autostart?(project: string, on: boolean): Promise<SandboxAnswer<{ projects: StartProject[] }>>;
   /** `list` answers `projects` and `ready`, `check` whether a name may be reached, a change its project. */
@@ -5836,6 +5839,8 @@ export interface PanelApi {
   /** `on` null only looks. */
   sandbox_slow_vm?(on?: boolean | null): Promise<SlowVmAnswer>;
   sandbox_own_distro?(action: string, distro?: string): Promise<SandboxAnswer<{ distros: OwnDistro[] } | { linked: boolean; line?: string }>>;
+  /** Whether a chat has a Linux machine of its own; only the person sets it. */
+  sandbox_own_machine?(action: "get" | "set" | "remove", chat_id?: string, own?: boolean): Promise<SandboxAnswer<{ own: boolean }>>;
   sandbox_models?(action: string, args?: SandboxArgs): Promise<SandboxAnswer<SandboxModels>>;
   sandbox_vm_migrate?(): Promise<SandboxJobAnswer>;
   sandbox_all_logs?(cursor?: string, limit?: number, filter?: SandboxArgs): Promise<AllLogsReply>;

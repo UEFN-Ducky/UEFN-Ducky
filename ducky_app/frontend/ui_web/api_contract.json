@@ -1563,6 +1563,11 @@
   "row_id",
   "label=''"
  ],
+ "sandbox_backup_schedule": [
+  "action",
+  "volume_id=''",
+  "rule=None"
+ ],
  "sandbox_backups": [
   "row_id",
   "cursor=''",
@@ -1931,6 +1936,11 @@
  "sandbox_own_distro": [
   "action",
   "distro=''"
+ ],
+ "sandbox_own_machine": [
+  "action",
+  "chat_id=''",
+  "own=False"
  ],
  "sandbox_place": [
   "action",

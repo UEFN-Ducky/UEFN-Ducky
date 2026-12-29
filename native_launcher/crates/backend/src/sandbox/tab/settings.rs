@@ -40,6 +40,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_models",
     "sandbox_slow_vm",
     "sandbox_own_distro",
+    "sandbox_own_machine",
     "sandbox_vm_migrate",
 ];
 
@@ -47,7 +48,7 @@ pub const SERVED: &[&str] = &[
 const MIGRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub async fn answer(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    use crate::sandbox::{autostart, check, cleanup_schedule, inventory, models, net_rules, overview, own_distro, slow_vm, wsl};
+    use crate::sandbox::{autostart, check, cleanup_schedule, inventory, models, net_rules, overview, own_distro, own_machine, slow_vm, wsl};
     match name {
         "sandbox_settings_get" | "sandbox_settings_set" => crate::sandbox::settings::tab(api, name, args).await,
         "sandbox_schedule" => cleanup_schedule::tab(api, name, args).await,
@@ -56,6 +57,7 @@ pub async fn answer(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
         "sandbox_models" => models::tab(api, name, args).await,
         "sandbox_slow_vm" => slow_vm::tab(api, name, args).await,
         "sandbox_own_distro" => own_distro::tab(api, name, args).await,
+        "sandbox_own_machine" => own_machine::tab(api, name, args).await,
         // A stop, a start and the checks take minutes; past the wait the overview's `upgrading`
         // and then its result say how it goes.
         "sandbox_vm_migrate" => tokio::task::spawn_blocking(|| {
@@ -516,7 +518,7 @@ mod tests {
     /// `sandbox_vm_migrate` is only read here: a call would switch this PC's engine.
     #[tokio::test]
     async fn each_connected_call_answers_for_itself() {
-        for name in ["sandbox_settings_get", "sandbox_settings_set", "sandbox_schedule", "sandbox_autostart", "sandbox_net_rules", "sandbox_models", "sandbox_slow_vm", "sandbox_own_distro"] {
+        for name in ["sandbox_settings_get", "sandbox_settings_set", "sandbox_schedule", "sandbox_autostart", "sandbox_net_rules", "sandbox_models", "sandbox_slow_vm", "sandbox_own_distro", "sandbox_own_machine"] {
             assert!(SERVED.contains(&name), "{name}");
             // No action a feature knows, no project, no switch and no generation: nothing is saved.
             let args = || fields(&[("action", json!("nope")), ("project", json!("")), ("settings", json!({}))]);

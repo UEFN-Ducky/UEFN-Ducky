@@ -1583,7 +1583,7 @@ mod tests {
             bytes.extend(data);
             let source = crate::sandbox::backup::Source { chat: "moved".into(), project: "moved".into(), name: name.to_string(), engine: "packed".into() };
             let backup = (*kind == PartKind::Volume).then(|| crate::sandbox::backup::Manifest {
-                format: crate::sandbox::backup::FORMAT_VERSION, source, created: 1, archive: "../../out.tar".into(), archive_bytes: data.len() as u64, sha256: hex(data), entries: Vec::new(), protected: false,
+                format: crate::sandbox::backup::FORMAT_VERSION, source, created: 1, archive: "../../out.tar".into(), archive_bytes: data.len() as u64, sha256: hex(data), entries: Vec::new(), protected: false, scheduled: false,
             });
             listed.push(Part { kind: *kind, name: name.to_string(), bytes: data.len() as u64, sha256: hex(data), backup });
         }

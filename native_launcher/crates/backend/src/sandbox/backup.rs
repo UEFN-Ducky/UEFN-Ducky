@@ -96,6 +96,8 @@ pub struct Preflight {
     pub blockers: Vec<String>,
     /// The person asked for a protected backup: its manifest says so ([`Manifest::protected`]).
     pub protected: bool,
+    /// The clock asked for it ([`Manifest::scheduled`]).
+    pub scheduled: bool,
 }
 
 impl Preflight {
@@ -144,6 +146,10 @@ pub struct Manifest {
     /// written before this field read false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub protected: bool,
+    /// Made by the volume's schedule (`backup_schedule`), which removes its own old ones and no
+    /// others. Manifests written before this field read false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +209,7 @@ pub fn preflight(io: &dyn VolumeIo, source: &Source, size_bytes: u64, free_bytes
     if let Some(root) = forbidden.iter().find(|root| inside(destination, root)) {
         blockers.push(format!("the destination is inside {} (VM, worktree or prune path); archives stay outside them", root.display()));
     }
-    Ok(Preflight { source: source.clone(), writers, needed_bytes, free_bytes, destination: destination.to_path_buf(), consistency, blockers, protected: false })
+    Ok(Preflight { source: source.clone(), writers, needed_bytes, free_bytes, destination: destination.to_path_buf(), consistency, blockers, protected: false, scheduled: false })
 }
 
 fn inside(child: &Path, root: &Path) -> bool {
@@ -340,7 +346,7 @@ pub fn export_volume(io: &dyn VolumeIo, pf: &Preflight, id: &str, created: u64, 
     let (bytes, sha256) = (sink.bytes, hex(&sink.hasher.finalize()));
 
     let scan = scan(&mut BufReader::new(File::open(&archive_part).map_err(|e| e.to_string())?), limits).map_err(|e| format!("the export is not a safe archive: {e}"))?;
-    let manifest = Manifest { format: FORMAT_VERSION, source: pf.source.clone(), created, archive: format!("{id}.tar"), archive_bytes: bytes, sha256, entries: scan, protected: pf.protected };
+    let manifest = Manifest { format: FORMAT_VERSION, source: pf.source.clone(), created, archive: format!("{id}.tar"), archive_bytes: bytes, sha256, entries: scan, protected: pf.protected, scheduled: pf.scheduled };
     let text = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let mut mf = private_new(&manifest_part).map_err(|e| explain("cannot create the manifest", e))?;
     mf.write_all(&text).and_then(|_| mf.sync_all()).map_err(|e| explain("cannot write the manifest", e))?;
@@ -533,7 +539,7 @@ pub struct InPlace {
 }
 
 /// `shop/db`, or a lone container's name.
-fn user_name(u: &User) -> String {
+pub(super) fn user_name(u: &User) -> String {
     if u.stack.is_empty() { u.service.clone() } else { format!("{}/{}", u.stack, u.service) }
 }
 
@@ -611,7 +617,7 @@ pub fn restore_in_place(io: &dyn VolumeIo, crew: &dyn Crew, manifest_path: &Path
 }
 
 /// [`Crew`] on Ducky's engine: exactly the containers that hold the volume, by their own names.
-struct LiveCrew;
+pub(super) struct LiveCrew;
 
 impl Crew for LiveCrew {
     fn users(&self, engine: &str) -> Result<Vec<User>, String> {
@@ -626,13 +632,14 @@ impl Crew for LiveCrew {
     }
 }
 
-/// The volumes a restore is running on: a second click waits for no one, it is refused.
+/// The volumes a restore or a scheduled backup is running on: the other one waits for no one,
+/// it is refused.
 static RESTORING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-struct Restoring(String);
+pub(super) struct Restoring(String);
 
 impl Restoring {
-    fn begin(engine: &str) -> Option<Restoring> {
+    pub(super) fn begin(engine: &str) -> Option<Restoring> {
         RESTORING.lock().unwrap_or_else(|p| p.into_inner()).insert(engine.to_string()).then(|| Restoring(engine.to_string()))
     }
 }
@@ -727,7 +734,7 @@ fn restore_live(id: &str, manifest_path: &Path, v: &volumes::Volume) -> Value {
         return refusal("disconnected", "The container engine is not running; nothing was restored.".into(), Some("Start it in the Sandbox tab, then try again."));
     };
     let Some(_restoring) = Restoring::begin(&v.engine) else {
-        return refusal("conflict", format!("{} is being restored already.", v.key.name), None);
+        return refusal("conflict", format!("{} is being restored or backed up already.", v.key.name), Some("Try again when that is done."));
     };
     let started = now_s();
     let volume = Source { chat: v.key.chat.clone(), project: v.key.project.clone(), name: v.key.name.clone(), engine: v.engine.clone() };
