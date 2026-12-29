@@ -2859,6 +2859,10 @@ pub async fn apply_saved_budgets(api: &Arc<Api>) {
         vm_disk::apply_setting(saved.vm_disk_gb);
     }
     let _ = blocking(|| {
+        // Known from the start, also on a PC that never had the machine: without its engine there
+        // `vm::production_for` answers None, and an agent's first run is refused instead of setting
+        // the machine up. Makes nothing and starts no program.
+        vm::vm();
         project_services::operations();
     })
     .await;
@@ -4092,7 +4096,10 @@ mod tests {
     // job journal in app data (no test redirect on Windows) and would rewrite the person's.
     #[test]
     fn apply_saved_budgets_connects_the_agent_tools_runner() {
-        assert!(body_of("pub async fn apply_saved_budgets(api: &Arc<Api>) {").contains("project_services::operations();"));
+        let body = body_of("pub async fn apply_saved_budgets(api: &Arc<Api>) {");
+        assert!(body.contains("project_services::operations();"));
+        // A PC that never had the machine: the first run an agent asks for sets it up.
+        assert!(body.contains("        vm::vm();\n"), "{body}");
         assert!(body_of("fn connect_hooks(api: &Arc<Api>) {").contains("apply_saved_budgets(&api).await"), "start_up runs it");
         // operations() is what connects the agent tools (`agent_actions::operations()` is Some after it).
         let services = include_str!("project_services.rs");

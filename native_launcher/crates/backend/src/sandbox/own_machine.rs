@@ -430,7 +430,7 @@ mod tests {
         ("engine_door.rs", "the person's own tools name no chat"),
         ("health_watch.rs", "the engine card and the address block of the shared machine"),
         ("hub_search.rs", "a search names no chat"),
-        ("mod.rs", "the engine's Start button and the walls level of the PC"),
+        ("mod.rs", "the engine at Ducky's start, its Start button and the walls level of the PC"),
         ("models.rs", "one set of local models for all chats"),
         ("overview.rs", "the engine bar and its updates"),
         ("own_distro.rs", "the person's distro is no chat's"),
