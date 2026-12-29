@@ -51,8 +51,10 @@ const UP_SECONDS: u64 = 900;
 const QUICK_SECONDS: u64 = 120;
 /// How a compose run that was ended at its limit starts its reason.
 const TOO_LONG: &str = "docker-compose took longer than";
-/// In a VM box: the Linux compose binary arrives on stdin, then `config` runs on the box's view.
-const BOX_CONFIG: &str = r#"f=/tmp/ducky-compose; cat > "$f.part" && chmod 755 "$f.part" && mv "$f.part" "$f" && exec "$f" "$@""#;
+/// In a VM box: the Linux compose binary arrives on stdin, `$1` bytes long (empty: not known),
+/// then `config` runs on the box's view. Each run has its own part file, and half a binary (the
+/// connection dropped) never runs: it would end without a word.
+const BOX_CONFIG: &str = r#"f=/tmp/ducky-compose; p="$f.$$.part"; n=$1; shift; cat > "$p" && { [ -z "$n" ] || [ "$(wc -c < "$p")" -eq "$n" ] || { echo "only a part of docker-compose arrived" >&2; false; }; } && chmod 755 "$p" && mv -f "$p" "$f" || { rm -f "$p"; exit 1; }; exec "$f" "$@""#;
 
 /// `^[a-z0-9][a-z0-9-]{0,30}$`
 pub fn stack_name_ok(name: &str) -> bool {
@@ -171,7 +173,8 @@ fn resolve_in(isolation: &Isolation, pc_binary: &Path, linux_binary: &Path, base
             Ok((Resolved::Walled(walled), None))
         }
         Isolation::Box(vm) => {
-            let mut run: Vec<String> = vec!["exec".into(), "-i".into(), "-w".into(), in_box(vm, dir)?, vm.container.clone(), "sh".into(), "-c".into(), BOX_CONFIG.into(), "compose".into()];
+            let bytes = linux_binary.metadata().map(|meta| meta.len().to_string()).unwrap_or_default();
+            let mut run: Vec<String> = vec!["exec".into(), "-i".into(), "-w".into(), in_box(vm, dir)?, vm.container.clone(), "sh".into(), "-c".into(), BOX_CONFIG.into(), "compose".into(), bytes];
             run.extend(args.iter().cloned());
             Ok((Resolved::Plain(apps::podman(vm, &run)), Some(linux_binary.to_path_buf())))
         }
@@ -231,7 +234,11 @@ fn run_blocking(command: &mut Command, input: Input, seconds: u64) -> Result<Str
     };
     let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
-    if status.success() { Ok(stdout) } else { Err(tail_chars(stderr.trim(), 2_000)) }
+    match stderr.trim() {
+        _ if status.success() => Ok(stdout),
+        "" => Err(compose::silent("docker-compose", status)),
+        words => Err(tail_chars(words, 2_000)),
+    }
 }
 
 /// A model the VM box resolved names its host folders the box's way (`/sandbox/…`): written
@@ -309,7 +316,9 @@ impl Live {
 
     fn resolved(&self, (mut resolved, stdin): (Resolved, Option<PathBuf>)) -> Result<String, String> {
         // `resolved` (and the walls' letter it holds) lives until the config run has returned.
-        let out = run_blocking(&mut resolved, stdin.map_or(Input::Nothing, Input::File), CONFIG_SECONDS);
+        let mut ask = || run_blocking(&mut resolved, stdin.clone().map_or(Input::Nothing, Input::File), CONFIG_SECONDS);
+        // Asked again when the connection into the VM dropped: `config` only reads files.
+        let out = ask().or_else(|why| if why.contains(compose::SILENT) { ask() } else { Err(why) });
         drop(resolved);
         match &self.isolation {
             Isolation::Box(vm) => out.and_then(|text| pc_view(vm, &text)),
@@ -2675,7 +2684,8 @@ mod tests {
         assert!(matches!(command, Resolved::Plain(_)));
         let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(&args[..5], &["exec", "-i", "-w", "/sandbox/work", "ducky-c1"]);
-        assert_eq!(&args[9..], &["-p", "ducky-x-shop", "-f", "/sandbox/work/compose.yaml", "config", "--format", "json"], "the box's view of the file");
+        assert_eq!(args[9], "", "the binary's size: no such file here");
+        assert_eq!(&args[10..], &["-p", "ducky-x-shop", "-f", "/sandbox/work/compose.yaml", "config", "--format", "json"], "the box's view of the file");
         assert_eq!(stdin, Some(PathBuf::from("/tools/linux/docker-compose")));
         assert!(!command.get_envs().any(|(k, _)| k == "DOCKER_HOST"));
 
@@ -2686,6 +2696,31 @@ mod tests {
         assert_eq!(&args[..2], &["shell", "ducky"]);
         assert!(!args.iter().any(|a| a.contains("DOCKER_HOST")), "config never gets the API address");
         assert!(!command.get_envs().any(|(k, _)| k == "DOCKER_HOST"));
+    }
+
+    /// The box's `config` with half of the binary (the connection dropped): refused in words, never
+    /// run, and nothing of it stays in the way of the next one.
+    #[cfg(unix)]
+    #[test]
+    fn half_a_compose_never_runs_in_the_box() {
+        let dir = std::env::temp_dir().join(format!("ducky-half-box-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = "#!/bin/sh\necho \"ran $*\"\n";
+        let (all, half) = (dir.join("all"), dir.join("half"));
+        std::fs::write(&all, program).unwrap();
+        std::fs::write(&half, &program[..14]).unwrap();
+        let script = BOX_CONFIG.replace("/tmp/ducky-compose", &dir.join("compose").to_string_lossy());
+        let run = |binary: &Path, size: &str| run_blocking(Command::new("sh").args(["-c", &script, "compose", size, "-p", "shop", "config"]), Input::File(binary.to_path_buf()), 20);
+        let size = program.len().to_string();
+        assert_eq!(run(&half, &size).unwrap_err(), "only a part of docker-compose arrived");
+        assert!(!dir.join("compose").exists());
+        assert_eq!(run(&all, &size).unwrap(), "ran -p shop config\n");
+        assert_eq!(run(&all, "").unwrap(), "ran -p shop config\n", "a size nobody knows is not checked");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no part file stays");
+        // Killed by the system: it says nothing, the answer still has a reason.
+        let why = run_blocking(Command::new("sh").args(["-c", "kill -9 $$"]), Input::Nothing, 20).unwrap_err();
+        assert!(why.starts_with("docker-compose ended without a word (signal: 9"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

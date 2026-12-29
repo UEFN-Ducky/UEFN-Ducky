@@ -120,7 +120,8 @@ def test_the_600th_save_handles_as_little_as_the_10th(tmp_path, monkeypatch) -> 
         assert time.perf_counter() - began < 30
     whole = len(real_dumps(message))
     assert whole > 10_000_000
-    early, late = sorted(times[5:25])[10], sorted(times[-21:])[10]  # the median around the 10th and the 600th
+    # The fastest around the 10th and the 600th: what else runs on the PC only ever makes a save slower.
+    early, late = min(times[5:25]), min(times[-21:])
     print(f"\nreply of {BLOCKS} blocks, {whole / 1e6:.1f} MB: characters handled per save {sizes[9]} -> {sizes[-1]}, "
           f"time {early * 1000:.1f} -> {late * 1000:.1f} ms")
     # A save handles its newest block and one short name per block.
