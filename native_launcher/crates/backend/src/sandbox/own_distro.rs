@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, OnceCell, Semaphore};
 
 use super::panel::refusal;
 use super::vm::{compose, engine, paths as vm_paths, windows};
-use super::wsl;
+use super::{platform_notice, wsl};
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
@@ -770,6 +770,9 @@ async fn unlink(name: &str) -> Value {
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
+    if let Some(off) = platform_notice::later_here("own_distro") {
+        return off;
+    }
     if !cfg!(windows) {
         return refusal("unsupported", wsl::NOT_WINDOWS.into(), None);
     }

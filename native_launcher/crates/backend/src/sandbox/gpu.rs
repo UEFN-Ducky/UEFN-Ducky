@@ -29,7 +29,8 @@ const LOOK_LIMIT: Duration = Duration::from_secs(30);
 const SET_UP_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 const ON_LINUX: &str = "Ducky's containers run in a virtual machine on Linux, and that machine has no GPU, so containers can't use this PC's card.";
-const ON_MAC: &str = "Ducky's containers run in a virtual machine on a Mac, and Apple's virtualization, which runs it, shares no GPU for computing with Linux.";
+/// Also the reason in `platform_notice`.
+pub const ON_MAC: &str = "Ducky's containers run in a virtual machine on a Mac, and Apple's virtualization, which runs it, shares no GPU for computing with Linux.";
 const NO_VM: &str = "Ducky's Linux VM isn't set up on this PC, so there is nothing to look for a GPU in yet.";
 const NO_DXG: &str = "Windows shares no GPU with Ducky's Linux VM.";
 const NO_DXG_FIX: &str = "Install the graphics card's newest Windows driver, update WSL in the Sandbox tab, then look again.";
@@ -428,6 +429,9 @@ fn answer(path: &Path, args: &Fields, machine: &dyn Machine, now: u64) -> Value 
 
 /// The tab's calls: the person's own clicks.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
+    if let Some(off) = super::platform_notice::later_here("gpu") {
+        return off;
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     // Podman and the saved choice block: off the async threads.
     tokio::task::spawn_blocking(move || answer(&file(), &args, &Ducky, now)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
