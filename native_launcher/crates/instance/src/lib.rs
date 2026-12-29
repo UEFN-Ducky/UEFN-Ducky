@@ -126,6 +126,7 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct Fake {
         alive: bool,
@@ -169,17 +170,17 @@ mod tests {
         }
     }
 
+    /// A folder of its own for each test. By the clock alone, two tests that start in the same
+    /// moment shared one, and one of them found the other's panel.pid.
     fn cfg_with_pid(text: Option<&str>) -> (Config, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ducky-instance-test-{}-{}", std::process::id(), rand_suffix()));
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("ducky-instance-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         if let Some(t) = text {
             std::fs::write(dir.join("panel.pid"), t).unwrap();
         }
         (Config { app_data: dir.clone(), ui_port: 4199, home: None }, dir)
-    }
-
-    fn rand_suffix() -> u128 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     }
 
     #[test]
