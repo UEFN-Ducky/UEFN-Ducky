@@ -567,9 +567,9 @@ fn add_env_fixes(given: &mut Map<String, Value>, fixes: &[(&str, &str)]) {
     }
 }
 
-/// Git's variables for this chat's runs; none on a system where they come later.
+/// Git's variables for this chat's runs.
 pub(crate) async fn git_vars(conv_id: &str) -> Vec<(String, String)> {
-    if platform_notice::later_here("git_identity").is_some() { Vec::new() } else { git_identity::for_run(conv_id).await }
+    git_identity::for_run(conv_id).await
 }
 
 /// What the person saved for this chat's programs, added to what a start brings itself (which
@@ -586,9 +586,6 @@ pub(crate) fn add_saved(conv_id: &str, given: &mut Map<String, Value>, git: Vec<
 /// At a run's end: what its new commits hold that runs by itself on the PC, and that they are
 /// unsigned where the repo wants signatures. Each is said once.
 async fn work_hints(conv_id: &str) -> Vec<String> {
-    if platform_notice::later_here("run_files").is_some() {
-        return Vec::new();
-    }
     [run_files::hint(conv_id).await, git_identity::hint(conv_id).await].into_iter().flatten().collect()
 }
 

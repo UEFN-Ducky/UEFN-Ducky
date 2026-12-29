@@ -688,9 +688,6 @@ pub async fn tab(api: Arc<Api>, name: &'static str, args: Map<String, Value>) ->
     if name != "sandbox_restore" {
         return unsupported(name);
     }
-    if let Some(later) = super::platform_notice::later_here("restore") {
-        return later;
-    }
     let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let (id, chat) = (text("backup_id"), text("chat_id"));
     let seen = args.get("generation").and_then(Value::as_u64);

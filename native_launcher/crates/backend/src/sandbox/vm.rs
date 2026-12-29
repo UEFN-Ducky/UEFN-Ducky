@@ -2453,12 +2453,10 @@ mod tests {
         let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "ruby", || panic!("no box for that")).unwrap();
         assert_eq!(answer["ok"], false, "{answer}");
         assert!(client.calls.lock().unwrap().is_empty());
-        if crate::sandbox::platform_notice::later_here("runtimes").is_none() {
-            assert_eq!(answer["image"], "ruby:3");
-            let go = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "go", ready_box).unwrap();
-            assert_eq!((&go["ok"], go["version"].is_string()), (&serde_json::json!(true), true), "{go}");
-            assert_eq!(client.calls.lock().unwrap()[0][..5], ["exec", "-u", "0", "ducky-c1", "sh"]);
-        }
+        assert_eq!(answer["image"], "ruby:3");
+        let go = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "go", ready_box).unwrap();
+        assert_eq!((&go["ok"], go["version"].is_string()), (&serde_json::json!(true), true), "{go}");
+        assert_eq!(client.calls.lock().unwrap()[0][..5], ["exec", "-u", "0", "ducky-c1", "sh"]);
     }
 
     #[test]
