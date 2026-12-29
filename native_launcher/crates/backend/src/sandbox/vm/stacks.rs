@@ -305,6 +305,9 @@ pub struct Live {
     pub pc_binary: PathBuf,
     /// The hash-checked Linux compose (piped into a VM box).
     pub linux_binary: PathBuf,
+    /// The VM stays up while its runner lives: while `down` stops a stack its containers are no
+    /// longer "running", so nothing else held it and the idle stop cut the call (S6.11).
+    _held: super::idle::Hold,
 }
 
 impl Live {
@@ -1777,6 +1780,7 @@ pub fn live_runner_fetching(chat: &str) -> Result<Live, String> {
         fetch.running = true;
         let chat = chat.to_string();
         std::thread::spawn(move || {
+            let _held = held_up();
             let got = runner_after_download(|| live_runner(&chat).map(|_| ()), |linux| block_on(compose::ensure_pinned(linux))?);
             let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
             *fetch = Fetch { running: false, ready: got.is_ok(), failed: got.err() };
@@ -1799,7 +1803,17 @@ pub fn vm_away(error: &str) -> bool {
 pub fn live_runner_downloading(chat: &str) -> Result<Live, String> {
     let on_vm = walls::level::level_for(chat) == walls::level::Level::Vm;
     let ready = || box_ready(on_vm, || start_chat_box(chat), Instant::now() + BOX_WAIT, BOX_LOOK);
-    starting_runner(|| wake_vm().and_then(|()| ready()), || live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+    let woken = || {
+        wake_vm()?;
+        let held = held_up();
+        ready().map(|()| held)
+    };
+    starting_runner(woken, || live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+}
+
+/// Keeps this run's VM up while it lives, and starts none.
+fn held_up() -> Option<super::idle::Hold> {
+    super::engine::started().map(|engine| engine.hold())
 }
 
 /// How long `sandbox_stack_up` waits for its sandbox's box: its own `up` bound.
@@ -1830,9 +1844,12 @@ fn box_ready(on_vm: bool, start: impl Fn() -> Result<super::guest::BoxReady, Str
 }
 
 /// The wake, then [`runner_after_download`]. A wake that fails is the answer, with its
-/// reason; nothing is looked at or downloaded after it.
-fn starting_runner<T>(wake: impl FnOnce() -> Result<(), String>, runner: impl Fn() -> Result<T, String>, download: impl Fn(bool) -> Result<(), String>) -> Result<T, String> {
-    wake()?;
+/// reason; nothing is looked at or downloaded after it. What `wake` gives keeps the VM up until
+/// the runner is there: a first docker-compose is downloaded and copied into the VM, and on a
+/// slow Mac the idle stop came in the middle of it. Half a binary stayed in the VM, or every
+/// call into it "ended without a word" (walls release-x64, Dec 28 2026).
+fn starting_runner<T, H>(wake: impl FnOnce() -> Result<H, String>, runner: impl Fn() -> Result<T, String>, download: impl Fn(bool) -> Result<(), String>) -> Result<T, String> {
+    let _held = wake()?;
     runner_after_download(runner, download)
 }
 
@@ -1885,6 +1902,8 @@ fn look_for_box(state: impl Fn() -> MachineState, look: impl Fn() -> Result<Opti
 pub fn live_runner(chat: &str) -> Result<Live, String> {
     let sandbox = super::super::paths::sandbox_dir_in_place(chat)?;
     let engine = super::engine::started().ok_or(NO_VM)?;
+    // Before the first look: the looks and compose's way into the VM can take minutes.
+    let held = engine.hold();
     let (os, machine, paths) = (engine.os(), engine.machine().to_string(), super::engine::Paths::this_ducky());
     // The sandbox's own choice (a Linux box runs in the VM); the PC's level when it has none.
     let level = walls::level::level_for(chat);
@@ -1914,7 +1933,7 @@ pub fn live_runner(chat: &str) -> Result<Live, String> {
             block_on(async move { compose::route_lima(&lima, &home, &machine).await })?
         }
     }?;
-    Ok(Live { route, base_env: std::env::vars().collect(), isolation: picked.isolation, sandbox, pc_binary: picked.pc_binary, linux_binary: picked.linux_binary })
+    Ok(Live { route, base_env: std::env::vars().collect(), isolation: picked.isolation, sandbox, pc_binary: picked.pc_binary, linux_binary: picked.linux_binary, _held: held })
 }
 
 /// `sandbox_clear`'s stacks: [`clear`] with the app's store and `chat`'s live runner. `volumes`
@@ -2080,7 +2099,7 @@ mod production_tests {
         assert!(woken.is_ok());
         assert_eq!(*order.borrow(), ["wake", "look"]);
         // A wake that fails is the answer: nothing is looked at, nothing fetched.
-        let asleep = starting_runner(|| Err("WSL would not start Try again.".to_string()), || -> Result<Picked, String> { panic!("looked after a failed wake") }, |_| panic!("fetched after a failed wake")).unwrap_err();
+        let asleep = starting_runner(|| Err::<(), _>("WSL would not start Try again.".to_string()), || -> Result<Picked, String> { panic!("looked after a failed wake") }, |_| panic!("fetched after a failed wake")).unwrap_err();
         assert_eq!(asleep, "WSL would not start Try again.");
         // Only stack up wakes: the looking runner (status, logs, down, clear, the preview) never does.
         let source = include_str!("stacks.rs");
@@ -2093,6 +2112,40 @@ mod production_tests {
         assert_eq!(tools.matches("stacks::live_runner_downloading(").count(), 1);
         let up = &tools[tools.find("async fn sandbox_stack_up(").unwrap()..tools.find("async fn sandbox_stack_down(").unwrap()];
         assert!(up.contains("stack_tool(args, who, Some(what), true,"), "{up}");
+    }
+
+    /// A Mac's first stack: the VM's idle time ran out while docker-compose was on its way into it.
+    #[test]
+    fn the_vm_stays_up_while_compose_is_on_its_way_into_it() {
+        let (vm, _fake) = super::super::engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        assert_eq!(vm.ensure_ready(), Ok(()));
+        let idle_stop = |hours: u64| vm.stop_if_idle(Instant::now() + Duration::from_secs(hours * 3600));
+        let looks = std::cell::Cell::new(0);
+        let made = starting_runner(
+            || Ok(vm.hold()),
+            || {
+                assert!(!idle_stop(1), "stopped while the runner was made ready");
+                looks.set(looks.get() + 1);
+                if looks.get() == 1 { Err(NO_COMPOSE.to_string()) } else { Ok(vm.hold()) }
+            },
+            |_| {
+                assert!(!idle_stop(1), "stopped during the download");
+                Ok(())
+            },
+        );
+        assert!(made.is_ok() && !idle_stop(1), "and the runner itself keeps it up");
+        drop(made);
+        assert!(idle_stop(2), "with the runner gone it stops as before");
+        // The app's own calls: the hold is taken before the first look, right after the wake, and
+        // on the preview's thread; every caller of a runner has it with the runner.
+        let source = include_str!("stacks.rs");
+        let part = |from: &str, to: &str| &source[source.find(from).unwrap()..source.find(to).unwrap()];
+        let look = part("pub fn live_runner(", "pub fn clear_live(");
+        assert!(look.find("let held = engine.hold();").unwrap() < look.find("look_for_box(").unwrap() && look.contains("_held: held"), "{look}");
+        let up = part("pub fn live_runner_downloading(", "const BOX_WAIT");
+        assert!(up.find("wake_vm()?").unwrap() < up.find("= held_up()").unwrap() && up.find("= held_up()").unwrap() < up.find("ready().map").unwrap(), "{up}");
+        let preview = part("pub fn live_runner_fetching(", "pub fn vm_away(");
+        assert!(preview.find("let _held = held_up();").unwrap() < preview.find("runner_after_download(").unwrap(), "{preview}");
     }
 
     #[test]
@@ -2119,7 +2172,7 @@ mod production_tests {
         // Stack up runs it after the wake, before the look.
         let source = include_str!("stacks.rs");
         let up = &source[source.find("pub fn live_runner_downloading(").unwrap()..source.find("const BOX_WAIT").unwrap()];
-        assert!(up.contains("wake_vm().and_then(|()| ready())") && up.contains("start_chat_box(chat)"), "{up}");
+        assert!(up.find("wake_vm()?").unwrap() < up.find("ready().map").unwrap() && up.contains("start_chat_box(chat)"), "{up}");
     }
 
     #[test]

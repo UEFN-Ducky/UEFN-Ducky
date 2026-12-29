@@ -492,7 +492,7 @@ mod tests {
         host.start().unwrap();
         let report = memory_report(Some(&host), &json!({"top": 5})).await;
         assert!(report["backend"]["process"].is_object() && report["backend"]["stores"].is_array());
-        assert_eq!(report["backend"]["heap"].is_object(), cfg!(windows));
+        assert!(report["backend"]["heap"]["used_mb"].is_f64(), "{}", report["backend"]);
         assert_eq!(report["plugin_host"]["gc"]["top"][0][0], "dict");
         assert_eq!(report["plugin_host"]["asked"]["top"], 5);
         assert_eq!(memory_report(None, &json!({})).await["plugin_host"]["running"], false);
