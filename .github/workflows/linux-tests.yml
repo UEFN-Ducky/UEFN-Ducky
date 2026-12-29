@@ -789,6 +789,13 @@ jobs:
           [ -n "$reason" ] || reason="cargo test exited $rc without the ready line"
           echo "reason=$reason" >> "$GITHUB_OUTPUT"
           echo "::error::$CASE: VM set-up failed: $reason"
+          # Where the machine itself got to: what it wrote while it started, and Lima's own log.
+          for log in "$HOME"/.ducky-lima/*/serial*.log "$HOME"/.ducky-lima/*/ha.std*.log; do
+            [ -s "$log" ] || continue
+            echo "::group::${log#"$HOME"/} (last 80 lines, written $(date -u -r "$log" +%H:%M:%S))"
+            tail -n 80 "$log" | tr -d '\r' | cut -c 1-400
+            echo "::endgroup::"
+          done
           exit 1
 
       - name: Keep the VM image
