@@ -29,9 +29,7 @@ sandbox/agent_reads.rs::schemas | test: mcp/catalog.rs `the_contract_matches_the
 sandbox/backup.rs::Cutover | old: `volumes::Volumes::cut_over` switches a volume to its restored copy and keeps the rollback volume (panel.rs `cutover_answer`); only project_lifecycle.rs, itself unreached, makes one
 sandbox/backup.rs::VerifiedSnapshot | test: only backup.rs's tests make it; the tab's backup always asks for the writers to be stopped (panel.rs `backup_answer`, `Consistency::WritersStopped`)
 sandbox/backup.rs::cut_over | old: `volumes::Volumes::cut_over` (panel.rs `cutover_answer`, `sandbox_volume_cutover`); only project_lifecycle.rs, itself unreached, calls it
-sandbox/backup.rs::free_bytes | old: a Preflight field only `Preflight::summary` read; panel.rs `backup_answer` answers the blockers' own words
 sandbox/backup.rs::from | old: a `Restored` field nobody reads; panel.rs `restore_answer` answers the copy's name and entry count
-sandbox/backup.rs::needed_bytes | old: a Preflight field only `Preflight::summary` read; panel.rs `backup_answer` answers the blockers' own words
 sandbox/backup.rs::summary | old: `Preflight::summary` (`Backup::summary` is the one in use); panel.rs `backup_answer` answers the blockers' own words
 sandbox/backup.rs::undo | old: switching back is a cutover to the rollback volume (`volumes::Volumes::cut_over`, panel.rs `cutover_answer`); only project_lifecycle.rs, itself unreached, calls it
 sandbox/builds.rs::TOOL | old: the tool's name lives in mcp/catalog.rs and the `tools.rs` table

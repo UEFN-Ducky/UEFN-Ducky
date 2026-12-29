@@ -777,7 +777,7 @@ impl Stacks {
     }
 
     /// Whether the chat's stack `name` is up and was last started by another Compose.
-    fn from_another_compose(&self, chat: &str, name: &str) -> bool {
+    fn last_up_by_another_compose(&self, chat: &str, name: &str) -> bool {
         let ledger = self.lock();
         let key = key(chat, name);
         ledger.up.contains_key(&key) && ledger.compose.get(&key).is_none_or(|version| version != compose::COMPOSE_VERSION)
@@ -1403,7 +1403,7 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str, allows: &dyn Allows) 
     with_attachments(&mut checked, &stack_attachments(ctx.volumes, &ctx.me.chat, name));
     attach_networks(&mut checked, &joined);
     attach_owner(&mut checked, &ctx.me.chat);
-    if ctx.stacks.from_another_compose(&ctx.me.chat, name) {
+    if ctx.stacks.last_up_by_another_compose(&ctx.me.chat, name) {
         notes.push(MAY_BE_MADE_AGAIN.into());
     }
     let watched = cap(ctx.caps, &mut checked, ctx.cap_mb);
@@ -1478,7 +1478,7 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str, allows: &dyn Allo
         }
     }
     // Only a start after an update of Compose asks what runs before it.
-    let before = if ctx.stacks.from_another_compose(&me.chat, name) { containers_of(ctx.runner, project) } else { BTreeMap::new() };
+    let before = if ctx.stacks.last_up_by_another_compose(&me.chat, name) { containers_of(ctx.runner, project) } else { BTreeMap::new() };
     let args: Vec<String> = ["-p", project, "-f", "-", "up", "-d", "--no-build", "--pull", "never", "--remove-orphans"].map(str::to_string).to_vec();
     if let Err(why) = up_once_more(ctx.runner, &args, checked.as_bytes(), std::time::Duration::from_secs(3)) {
         // A new stack that failed half way is recorded nowhere, so no tool could take its
@@ -3000,7 +3000,7 @@ mod tests {
         std::fs::write(root.join("stacks.json"), json!({"up": {(key(CHAT, "shop")): stack}}).to_string()).unwrap();
         w.stacks = Stacks::open(&root).unwrap();
         w.stacks.record_up(w.stacks.get(CHAT, "shop").unwrap()).unwrap();
-        assert!(w.stacks.from_another_compose(CHAT, "shop"), "one service started again is not the whole stack");
+        assert!(w.stacks.last_up_by_another_compose(CHAT, "shop"), "one service started again is not the whole stack");
         let start = || {
             let r = Replaces { inner: runner(), rows: ["{\"ID\":\"a1\",\"Service\":\"web\"}\n{\"ID\":\"b1\",\"Service\":\"db\"}\n{\"ID\":\"c1\",\"Service\":\"gone\"}", "{\"ID\":\"a2\",\"Service\":\"web\"}\n{\"ID\":\"b1\",\"Service\":\"db\"}"] };
             let plain = FakeRunner::default();
@@ -3022,12 +3022,12 @@ mod tests {
         let (first, done, _) = start();
         assert!(!says(&first, "earlier Docker Compose") && !says(&done, "Made again"), "{first} {done}");
         let again = Stacks::open(&w.stacks.root).unwrap();
-        assert!(!again.from_another_compose(CHAT, "shop"), "kept over a restart");
+        assert!(!again.last_up_by_another_compose(CHAT, "shop"), "kept over a restart");
         again.forget(CHAT, "shop").unwrap();
-        assert!(!again.from_another_compose(CHAT, "shop"), "a stack that is down is nobody's");
+        assert!(!again.last_up_by_another_compose(CHAT, "shop"), "a stack that is down is nobody's");
         // One the Compose page starts first is this Compose's too.
         again.record_up(Stack { chat: CHAT.into(), name: "page".into(), project: project_name(CHAT, "page"), digest: String::new(), file: String::new(), services: vec![] }).unwrap();
-        assert!(!again.from_another_compose(CHAT, "page"));
+        assert!(!again.last_up_by_another_compose(CHAT, "page"));
     }
 
     #[test]
