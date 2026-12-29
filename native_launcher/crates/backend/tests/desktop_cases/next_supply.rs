@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::next_builds::*;
 use crate::support::*;
+use crate::this_pc::SLOWER;
 
 /// Released in June 2019 and never changed since; its musl has a known critical hole.
 const OLD_ALPINE: &str = "docker.io/library/alpine:3.10.0";
@@ -19,7 +20,7 @@ const SIGNED: &str = "cgr.dev/chainguard/busybox:latest";
 
 /// Asks until the work behind the answer is done. Any refusal ends the case at once, but for
 /// two that only mean "ask again": the page's 30 s cut, and an image just made that the list
-/// of this chat's images doesn't hold yet (a minute at most).
+/// of this chat's images doesn't hold yet (a minute at most, longer on a slow PC).
 #[track_caller]
 fn finished(what: &str, mut ask: impl FnMut() -> R<Value>) -> Value {
     let began = Instant::now();
@@ -28,7 +29,7 @@ fn finished(what: &str, mut ask: impl FnMut() -> R<Value>) -> Value {
         // Plain words are no report: the gate's "STOP: ..." after three equal refusals.
         Ok(out) if out["text"].is_string() => panic!("{what}: {}", out["text"]),
         Ok(out) => Ok(out),
-        Err(why) if why.contains("timed out after ") || (why.contains("not_found") && began.elapsed() < Duration::from_secs(60)) => Err(why),
+        Err(why) if why.contains("timed out after ") || (why.contains("not_found") && began.elapsed() < Duration::from_secs(60 * SLOWER)) => Err(why),
         Err(why) => panic!("{what}: {why}"),
     })
 }
@@ -74,7 +75,7 @@ fn supply_live_an_old_alpine_has_findings_and_the_scan_no_network() {
     let stop = format!("/tmp/{}.stop", b.run.ns);
     b.undo_in_vm(format!("touch {stop}; sleep 2; rm -f {stop}"));
     let watch = format!(
-        "end=$(( $(date +%s) + 3600 )); while [ ! -e {stop} ] && [ $(date +%s) -lt $end ]; do for c in $(podman ps -aq); do podman inspect --format '{{{{.ImageName}}}}|{{{{.HostConfig.NetworkMode}}}}|{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.RW}}}},{{{{end}}}}' $c; done; sleep 0.2; done 2>/dev/null | sort -u"
+        "end=$(( $(date +%s) + 14400 )); while [ ! -e {stop} ] && [ $(date +%s) -lt $end ]; do for c in $(podman ps -aq); do podman inspect --format '{{{{.ImageName}}}}|{{{{.HostConfig.NetworkMode}}}}|{{{{range .Mounts}}}}{{{{.Name}}}}:{{{{.RW}}}},{{{{end}}}}' $c; done; sleep 0.2; done 2>/dev/null | sort -u"
     );
     let watcher = b.vm_background(&watch).unwrap();
     let found = report(&b, &image, "vulnerabilities");

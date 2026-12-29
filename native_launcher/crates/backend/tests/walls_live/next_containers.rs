@@ -17,25 +17,28 @@ use serde_json::{json, Value};
 use crate::busy;
 use crate::services::{answers, free_port, from_sandbox, get, lan_ip, unique, wait_until, Answer, Fixture, Reply, Sandbox};
 use crate::support::{self, Canary, Host, Transcript};
+use crate::this_pc::{self, SLOWER};
 
 pub const BUSYBOX: &str = "busybox:1.36";
 /// Its `wget` speaks HTTPS and its `nc` has `-z`.
 pub const ALPINE: &str = "alpine:3.20";
 
 /// One call that answers at once.
-pub const CALL: Duration = Duration::from_secs(120);
+pub const CALL: Duration = Duration::from_secs(120 * SLOWER);
 /// A first pull, build or VM wake.
-pub const UP: Duration = Duration::from_secs(15 * 60);
+pub const UP: Duration = Duration::from_secs(15 * 60 * SLOWER);
 /// From a successful call to the thing answering, or being gone.
-pub const READY: Duration = Duration::from_secs(180);
+pub const READY: Duration = Duration::from_secs(180 * SLOWER);
 
-/// The features here come later on a Mac (`platform_notice::later_here`).
-pub const PCS: &[Host] = &[Host::Windows, Host::Linux];
+/// Where the newer sets run. A case about what only one system has (WSL) names its own.
+pub const PCS: &[Host] = &[Host::Windows, Host::Linux, Host::MacOs];
 
 /// The case's fixture, or None (printed) on a host it does not run on.
 pub fn start(label: &str) -> Option<Fixture> {
     support::host_or_skip(PCS)?;
-    Fixture::start(label)
+    let fixture = Fixture::start(label)?;
+    this_pc::keychain(&fixture.root.home());
+    Some(fixture)
 }
 
 /// Ducky's data folder of the fixture's backend.

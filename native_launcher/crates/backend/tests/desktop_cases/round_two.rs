@@ -24,18 +24,20 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::next_builds::{look_again, no_cluster};
 use crate::support::*;
+use crate::this_pc::{self, SLOWER};
 
 type R<T> = Result<T, String>;
 
 /// A call that answers at once.
-const CALL: Duration = Duration::from_secs(120);
+const CALL: Duration = Duration::from_secs(120 * SLOWER);
 /// The first open, pull or build of a run: the VM and the base image may download.
-const UP: Duration = Duration::from_secs(30 * 60);
+const UP: Duration = Duration::from_secs(30 * 60 * SLOWER);
 /// A change to show: a row's new state, a container that answers.
-const SOON: Duration = Duration::from_secs(90);
+const SOON: Duration = Duration::from_secs(90 * SLOWER);
 /// A job: a copy, a build from cached layers, a stack start.
-const JOB: Duration = Duration::from_secs(240);
+const JOB: Duration = Duration::from_secs(240 * SLOWER);
 /// What one case may take once its image is there; a longer one says so.
 const CASE: Duration = Duration::from_secs(5 * 60);
 
@@ -238,6 +240,7 @@ impl Backend {
         for dir in [&home, &roaming, &tmp, &local] {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        this_pc::keychain(&home);
         let mut cmd = Command::new(&exe);
         // No secret of the person who runs the tests reaches the backend.
         for (name, _) in std::env::vars_os() {
@@ -421,7 +424,7 @@ impl Duck {
 
     /// The person's click in the Sandbox tab: the answer, a refusal as `Err`.
     fn click(&self, method: &str, args: Value) -> R<Value> {
-        let answer = panel_call(self.port(), &self.data(), method, &args, CALL)?;
+        let answer = look_again(method, &args, || panel_call(self.port(), &self.data(), method, &args, CALL))?;
         eprintln!("round two: {method} -> {}", answer.to_string().chars().take(500).collect::<String>());
         if answer["ok"] == false {
             return Err(format!("{method} ({}): {}", answer["code"].as_str().unwrap_or("no code"), answer["error"].as_str().unwrap_or("no reason")));
@@ -973,7 +976,9 @@ fn smoke_a_build_shows_its_lines_and_names_the_cache_miss() {
     d.image();
     let me = d.me();
     me.write("tick/input.txt", "one");
-    me.write("tick/Dockerfile", &format!("FROM {}\nRUN echo ready > /ready\nCOPY input.txt /input.txt\nRUN for i in $(seq 1 12); do echo \"tick $i\"; sleep 1; done\n", base()));
+    // A slow PC needs longer for one look: more ticks, so one of them falls into the build.
+    let ticks = 12 * SLOWER;
+    me.write("tick/Dockerfile", &format!("FROM {}\nRUN echo ready > /ready\nCOPY input.txt /input.txt\nRUN for i in $(seq 1 {ticks}); do echo \"tick $i\"; sleep 1; done\n", base()));
     let args = json!({"context": sandbox_rel(&me.work, "tick"), "tag": "tick:1"});
     let building = {
         let (me, args) = (me.clone(), args.clone());
@@ -984,7 +989,7 @@ fn smoke_a_build_shows_its_lines_and_names_the_cache_miss() {
     while !building.is_finished() && !live {
         let seen = d.click("sandbox_build_watch", json!({"job_id": first["id"]})).unwrap_or_else(|why| panic!("{why}"));
         let text = seen.to_string();
-        live = seen["build"]["status"] == "running" && text.contains("tick 1") && !text.contains("tick 12");
+        live = seen["build"]["status"] == "running" && text.contains("tick 1") && !text.contains(&format!("tick {ticks}"));
         std::thread::sleep(Duration::from_millis(500));
     }
     building.join().unwrap().unwrap_or_else(|why| panic!("{why}"));
@@ -1089,7 +1094,7 @@ fn next_a_job_reaches_the_database_and_a_clock_job_runs() {
     d.done("sandbox_stack_jobs", json!({"action": "on", "project": "jobs", "job": "tick", "chat_id": me.conv}));
     // Each look counts one itself; one more than that is the clock's.
     let mut looks = 0;
-    let ran = wait_for("the clock's run", Duration::from_secs(150), || {
+    let ran = wait_for("the clock's run", Duration::from_secs(150 * SLOWER), || {
         looks += 1;
         let now = bump(db)?.1;
         if now > start + looks { Ok(()) } else { Err(format!("{now} after {looks} looks from {start}")) }
@@ -1148,6 +1153,9 @@ fn next_an_override_file_wins_in_preview_and_run() {
 #[test]
 #[ignore = "live: needs Ducky's Linux VM"]
 fn next_a_cluster_of_two_nodes_stops_and_comes_back() {
+    if no_cluster("next_a_cluster_of_two_nodes_stops_and_comes_back") {
+        return;
+    }
     let Some(d) = Duck::start("next_a_cluster_of_two_nodes_stops_and_comes_back", vm_shared) else { return };
     d.image();
     let me = d.me();
@@ -1768,9 +1776,9 @@ fn next_the_engine_door_refuses_privileged() {
 fn next_a_clock_jump_sets_the_vms_clock() {
     use backend::sandbox::vm::{engine, macos};
     const CASE_NAME: &str = "next_a_clock_jump_sets_the_vms_clock";
-    if !cfg!(target_os = "linux") {
+    if cfg!(windows) {
         // Every WSL distro on a PC shares one clock, the person's own too: never turned here.
-        eprintln!("DUCKY-SKIP {CASE_NAME}: only on Linux does Ducky's VM have a clock of its own to turn back");
+        eprintln!("DUCKY-SKIP {CASE_NAME}: on Windows Ducky's VM has no clock of its own to turn back");
         return;
     }
     let Some(d) = Duck::start(CASE_NAME, vm_alone) else { return };
@@ -1785,7 +1793,7 @@ fn next_a_clock_jump_sets_the_vms_clock() {
     let data = d.data();
     let paths = engine::Paths { tools_root: data.join("tools").join("sandbox"), lima_home: macos::lima_home(), app_data: data.clone() };
     let machine = engine::machine_name(&data);
-    let tool = engine::podman(engine::Os::Linux, &paths, &machine);
+    let tool = engine::podman(engine::Os::current(), &paths, &machine);
     let root = |script: &str| {
         let ran = Command::new(&tool.program).envs(tool.env.iter().cloned()).args(["shell", &machine, "sudo", "sh", "-c", script]).stdin(Stdio::null()).output();
         assert!(ran.as_ref().is_ok_and(|r| r.status.success()), "{script}: {ran:?}");

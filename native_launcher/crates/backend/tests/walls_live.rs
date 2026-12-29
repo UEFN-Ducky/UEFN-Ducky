@@ -67,6 +67,8 @@ mod vm_teardown;
 mod known;
 #[path = "walls_live/busy.rs"]
 mod busy;
+#[path = "walls_live/this_pc.rs"]
+mod this_pc;
 
 use std::time::Duration;
 use support::{Host, ANY_HOST};

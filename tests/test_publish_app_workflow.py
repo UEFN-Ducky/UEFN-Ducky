@@ -467,12 +467,20 @@ def test_a_mac_release_runs_one_job_a_chip_and_the_big_rows_are_the_rest(tmp_pat
         return {(target, w) for target in ("native", "sets", "desktop", "lib") for w in row[target].split()}
 
     every, release, big = plan("all"), plan("release"), plan("big")
-    assert "release-x64" not in every and len(every) == 13
+    assert "release-x64" not in every and len(every) == 21
     assert set(release) == {"release-x64", "release-arm64"}
     assert [plan("release", ARCH=arch).keys() for arch in ("x64", "arm64")] == [{"release-x64"}, {"release-arm64"}]
     # `big` is every VM row a release leaves out, exactly as `all` runs it.
-    assert set(big) == {i for i in every if i.startswith("vm-x64-")} - {"vm-x64-guests"} and len(big) == 9
+    assert set(big) == {i for i in every if i.startswith("vm-x64-")} - {"vm-x64-guests"} and len(big) == 17
     assert all(big[i] == every[i] for i in big)
+    # The newer sets run for a sandbox change only: a release has few Macs.
+    assert not [w for row in release.values() for _, w in words(row) if w.startswith(("next_", "round_two"))]
+    # Alone in their row, without a VM from the set-up step, and no cluster on GitHub's standard Mac.
+    assert [i for i in every if every[i]["own_vm"]] == ["vm-x64-next-vm", "vm-x64-next-vm-killed"]
+    newer = [i for i in every if "-next-" in i]
+    assert [i for i in every if every[i]["no_cluster"]] == newer and len(newer) == 8
+    larger = plan("big", VM_RUNNER="macos-15-large")
+    assert not any(larger[i]["no_cluster"] or larger[i]["skip"] for i in larger)
     # `all` runs lib-x64 only for a release of that chip.
     every |= plan("all", ARCH="x64")
     x64, arm = release["release-x64"], release["release-arm64"]
@@ -747,11 +755,14 @@ def test_the_linux_vm_rows_are_the_macs_vm_jobs_on_both_ubuntus():
     assert len(data_cases) >= 18 and data_prefixes
     for case in data_cases:
         assert sum(case.startswith(p) for p in data_prefixes) == 1, case
-    mac_words = sorted([w for w in mac_all if not w.startswith("data::live::")] + ["data_"])
+    mac_newer = {w.split("::")[0] for w in mac_all if w.startswith(("next_", "round_two::"))}
+    mac_words = sorted([w for w in mac_all if not w.startswith(("data::live::", "next_", "round_two::"))] + ["data_"])
     rows = re.findall(r'\("([a-z-]+)", "(walls_live|desktop_cases)", "([^"]+)", (True|False), (\d+), (\d+)\)', plan)
-    # The newer sets (next_* and round_two) are rows of their own, on 24.04 only; the Mac has none.
+    # The newer sets (next_* and round_two) are rows of their own, on 24.04 only.
     newer, rows = [r for r in rows if r[0].startswith("next-")], [r for r in rows if not r[0].startswith("next-")]
     assert [name for name, *_ in newer] == ["next-vm", "next-walls", "next-apps", "next-round"]
+    # The same sets as the Mac's, which has them over more rows.
+    assert mac_newer == {w.split("::")[0] for _, _, filters, *_ in newer for w in _words(filters)[0]}
     assert 'in VM + (NEXT if version == "24.04" else [])' in plan
     assert len(rows) == 7 and mac_words
     assert sorted(w for _, _, filters, *_ in rows for w in _words(filters)[0]) == mac_words
@@ -1092,7 +1103,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     _, linux = steps_of("linux-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
         (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' && matrix.case != 'next-vm-x64' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
-        (mac, "Build", "Test sets", "${{ !cancelled() && steps.build.outcome == 'success' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/debug/Ducky-Backend"),
+        (mac, "Build", "Test sets", "${{ !cancelled() && steps.build.outcome == 'success' && matrix.mode == 'vm' && matrix.skip == '' && !matrix.own_vm }}", "native_launcher/target/debug/Ducky-Backend"),
         (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm && !matrix.own_vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
         names = [s.get("name") for s in steps]
@@ -1111,7 +1122,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
         assert "reason=$(grep -A1 'panicked at' \"$out\" | sed -n 2p" in run  # the product's own words
         assert 'echo "reason=$reason" >> "$GITHUB_OUTPUT"' in run and run.rstrip().endswith("exit 1")
         # Set-up failed: the VM sets are not run.
-        ready = "(matrix.mode != 'vm' || steps.vm_setup.outcome == 'success')" if steps is mac else "steps.vm_setup.outcome != 'failure'"
+        ready = "(matrix.mode != 'vm' || matrix.own_vm || steps.vm_setup.outcome == 'success')" if steps is mac else "steps.vm_setup.outcome != 'failure'"
         assert ready in by[first_set]["if"]
         cleanup = by["Cleanup"]
         assert cleanup["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"
@@ -1189,9 +1200,19 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "SKIP_CASE" not in select and "SKIP_CASE" not in by["Test script"]["run"]  # no single case is left out
     for job in ("guests", "cluster", "files", "data-a", "data-b", "data-c", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
-    # Five Macs at once for ten rows: the two longest (160 minutes) take the first slots.
+    # Five Macs at once: the two longest of the older rows (160 minutes) take the first slots.
     started = re.findall(r'^    \("vm-x64-([a-z-]+)", ', select, re.M)
-    assert len(started) == 10 and set(started[:2]) == {"projects", "data-b"}
+    assert len(started) == 18 and set(started[:2]) == {"projects", "data-b"}
+    # A case that needs a cluster says why it did not run; the reason goes from the plan to the cases.
+    switch = by["The VM switch"]
+    assert switch["env"] == {"NO_CLUSTER": "${{ matrix.no_cluster }}"} and 'echo "WALLS_LIVE_NO_CLUSTER=$NO_CLUSTER" >> "$GITHUB_ENV"' in switch["run"]
+    # Saved keys: the newer rows' own keychain, tried before any case and handed to each test Ducky.
+    keychain, names = by["Keychain"], [s.get("name") for s in mac]
+    assert "startsWith(matrix.id, 'vm-x64-next-')" in keychain["if"] and names.index("Keychain") < names.index("VM set-up")
+    order = [keychain["run"].index(w) for w in ("create-keychain", "unlock-keychain", "default-keychain", "find-generic-password", "WALLS_LIVE_KEYCHAIN=")]
+    assert order == sorted(order) and 'security delete-keychain "$WALLS_LIVE_KEYCHAIN"' in by["Cleanup"]["run"]
+    helper = (ROOT / "native_launcher/crates/backend/tests/walls_live/this_pc.rs").read_text(encoding="utf-8")
+    assert 'KEYCHAIN: &str = "WALLS_LIVE_KEYCHAIN"' in helper
     assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.timeout }}"
     # The CPU override under the name the product's set-up reads.
     product = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/macos.rs").read_text(encoding="utf-8")
@@ -1475,6 +1496,24 @@ def _planned(workflow: str, job: str, step: str, env: dict[str, str], tmp_path: 
     return dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
 
 
+def _mac_options(run: str, words: list[str], cases: bool = False) -> dict[str, str]:
+    """What the Mac's test script passes beside each filter word: its own `options_for`, read here
+    (Windows has no bash for certain). A line this can't read fails."""
+    import fnmatch
+
+    body = run.split("options_for() {", 1)[1].split("\n}\n", 1)[0].splitlines()[1:]
+    out: dict[str, list[str]] = {word: [] for word in words}
+    for line in body:
+        rule = re.fullmatch(r'  case "(\$CASES_MODE:)?\$1" in (?:(\S+)\) ;; \*|(\S+))\) echo "([^"]*)" ;; esac', line)
+        assert rule, line
+        for word in words:
+            said = f"{str(cases).lower()}:{word}" if rule[1] else word
+            hit = any(fnmatch.fnmatchcase(said, pattern) for pattern in (rule[2] or rule[3]).split("|"))
+            if hit != bool(rule[2]):
+                out[word].append(rule[4])
+    return {word: " ".join(said) for word, said in out.items()}
+
+
 # Live cases no release row runs, by the start of their name, with the reason.
 LEFT_OUT = {
     "speed::speed_": "speed budgets: shared runners are too noisy (S9.11, a PC)",
@@ -1489,9 +1528,6 @@ LEFT_OUT_ON = {
     "linux": {"caps::watchdog_shutdown_owned_only": "starts a container, and the memcg-fallback row has no VM: run on a PC (S9.20)"},
     "macos": {
         "caps::watchdog_": "the low-memory fallback: run on a PC (S9.20) and in Linux's memcg-fallback row",
-        # The newer sets: these features come later on a Mac, and its rows are slow already.
-        **{f"{module}::": "a feature that comes later on a Mac (platform_notice::later_here)" for module in (
-            "next_vm", "next_containers", "next_network", "next_use", "next_apps", "next_builds", "next_data", "next_supply", "round_two")},
     },
 }
 # Cases two rows of one runner run on purpose: with native walls, and against Ducky's VM.
@@ -1532,17 +1568,15 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
     linux = json.loads(_planned("linux-tests.yml", "walls-plan", "plan", {"SELECT": "all", "COMMIT": head}, tmp_path)["matrix"])["include"]
     mac = json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
         "WALLS": "all", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git("rev-parse", "--absolute-git-dir")}, tmp_path)["matrix"])["include"]
-    # Every Mac row runs its words one by one, each with the same --skip words.
+    # Every Mac row runs its words one by one, each with the options the script's own function gives it.
     run = next(s for s in yaml.safe_load((ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8"))["jobs"]["walls"]["steps"] if s.get("name") == "Test script")["run"]
-    skip = " ".join(re.findall(r'^newer="(.*)"$', run, re.M))
-    for c in mac:
-        c["sets"], c["desktop"] = f'{c["sets"]} {skip}', f'{c["desktop"]} {skip}'
+    options = _mac_options(run, sorted({w for c in mac for w in (c["sets"] + " " + c["desktop"]).split()}))
     # The runner that has every set of its system; the others repeat a part of them.
     systems = {
         "windows": [(c["case"], c["target"], c["filter"], c["timeout"]) for c in windows if c["arch"] == "x64"],
         "linux": [(c["case"], c["target"], c["filters"], c["timeout"]) for c in linux if c["runner"] == "ubuntu-24.04"],
-        "macos": [(c["id"], target, c[key], c["timeout"]) for c in mac if c["arch"] == "x64"
-                  for target, key in (("walls_live", "sets"), ("desktop_cases", "desktop"))],
+        "macos": [(c["id"], target, f"{word} {options[word]}", c["timeout"]) for c in mac if c["arch"] == "x64"
+                  for target, key in (("walls_live", "sets"), ("desktop_cases", "desktop")) for word in c[key].split()],
     }
     wrong, ran = [], {}
     for system, rows in systems.items():
@@ -1552,7 +1586,7 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
             hits = []
             for row, row_target, filters, _ in rows:
                 words, skips = _words(filters)
-                if row_target == target and any(w in name for w in words) and not any(w in name for w in skips):
+                if row not in hits and row_target == target and any(w in name for w in words) and not any(w in name for w in skips):
                     hits.append(row)
             reasons = [start for start in left_out if name.startswith(start)]
             used.update(reasons)
@@ -1560,14 +1594,18 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
             if len(hits) + len(reasons) != 1 and not (name in TWICE and len(hits) == 2):
                 wrong.append(f"{system}: {name} is in {hits or 'no row'}{', and left out' if reasons else ''}")
         assert used == set(left_out), f"{system}: left out, but no such case: {set(left_out) - used}"
-        # A release waits for its slowest row: the newer ones have less time than the longest older one.
-        assert all(minutes <= 180 for row, _, _, minutes in rows if "next-" in row), system
+        # A release waits for its slowest row: the newer ones have less time than the longest older
+        # one. No release waits for the Mac's: they run before it, up to GitHub's own limit.
+        assert all(minutes <= (350 if system == "macos" else 180) for row, _, _, minutes in rows if "next-" in row), system
     assert not wrong, "\n".join(wrong)
     live = [line for line in run.splitlines() if "-- --ignored" in line]
-    assert len(live) == 2 and all('--ignored "$f" $newer ' in line for line in live)
-    # A Mac run that names its tests itself (`cases`) may still ask for a newer one.
-    assert '[ "$CASES_MODE" != true ] || newer=\n' in run and run.count("newer=") == 2
-    assert ran["windows"] >= 200 and ran["linux"] >= 200 and ran["macos"] >= 100, ran
+    assert len(live) == 2 and all('--ignored "$f" $(options_for "$f") ' in line for line in live)
+    # A Mac run that names its tests itself (`cases`) may ask for a newer one by any word.
+    assert _mac_options(run, ["project_"], cases=True) == {"project_": ""}
+    assert _mac_options(run, ["project_", "next_data::", "data::live::data_a"]) == {
+        "project_": "--skip next_ --skip round_two::", "next_data::": "--test-threads=1",
+        "data::live::data_a": "--skip next_ --skip round_two:: --test-threads=1"}
+    assert all(ran[system] >= 200 for system in systems), ran
     assert not [c["case"] for c in linux if "next-" in c["case"] and c["runner"] != "ubuntu-24.04"]
     assert [c["case"] for c in linux if c["own_vm"]] == ["vm-next-vm-24.04"]
 

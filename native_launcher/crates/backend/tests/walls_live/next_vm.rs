@@ -25,19 +25,21 @@ use serde_json::{json, Value};
 use crate::next_containers::{app_data, container, engine_paths, field, podman, start, BUSYBOX, CALL, PCS, READY, UP};
 use crate::services::{free_port, get, unique, wait_until, Answer, Fixture, Reply, Sandbox};
 use crate::support::{self, Host, Snapshot};
+use crate::this_pc::SLOWER;
 use backend::sandbox::vm_disk::HELD_STEP;
 
 /// Set in the child that holds the throwaway VM.
 const CHILD: &str = "WALLS_LIVE_NEXT_VM_CHILD";
 /// A VM's set-up, its images and a few copies of its disk. On Windows a healthy case takes 3 to
-/// 15 minutes; the row that ran longer lost GitHub's whole PC, and its log with it.
-const CASE: Duration = Duration::from_secs(if cfg!(windows) { 25 } else { 90 } * 60);
+/// 15 minutes; the row that ran longer lost GitHub's whole PC, and its log with it. A Mac's one
+/// processor takes 15 to 18 minutes for the set-up alone, and each case has a row of its own.
+const CASE: Duration = Duration::from_secs(if cfg!(windows) { 25 } else if cfg!(target_os = "macos") { 190 } else { 90 } * 60);
 /// Before [`CASE`] is over the case's own waits end, so it fails with its reason and cleans up.
 const CLEAN_UP: Duration = Duration::from_secs(3 * 60);
 /// A first set-up of the VM, its image too (`guests::setup_vm_on_a_fresh_machine`'s limit).
-const SET_UP: Duration = Duration::from_secs(25 * 60);
+const SET_UP: Duration = Duration::from_secs(25 * 60 * SLOWER);
 /// One move, resize or shrink.
-const CHANGE: Duration = Duration::from_secs(30 * 60);
+const CHANGE: Duration = Duration::from_secs(30 * 60 * SLOWER);
 
 /// `limit`, or what is left of the case's own time.
 fn left(limit: Duration) -> Duration {
@@ -99,7 +101,7 @@ fn on_its_own_vm(case: &str, body: fn(&mut World)) {
     }
     if std::env::var_os(CHILD).is_some() {
         assert!(crate::can::vm_data().is_none(), "{case}: WALLS_LIVE_DATA reached the child: its VM is not this case's to change");
-        // On Linux a move takes the account's whole Lima home along, other VMs included.
+        // On Linux and a Mac a move takes the account's whole Lima home along, other VMs included.
         let others = other_lima_vms();
         if !others.is_empty() {
             return crate::can::unsupported(&format!("next_vm::{case}"), &format!("this account's Lima home holds other VMs ({}), which a move would take along: run it on an account of its own", others.join(", ")));
@@ -140,8 +142,8 @@ struct World {
 }
 
 impl World {
-    /// A new folder to move the data to. On Linux a short one in the home folder: the product
-    /// refuses `/tmp` and paths too long for Lima's sockets.
+    /// A new folder to move the data to. On Linux and a Mac a short one in the home folder: the
+    /// product refuses `/tmp` and paths too long for Lima's sockets.
     fn place(&mut self, name: &str) -> PathBuf {
         let place = match std::env::var_os("HOME").filter(|_| !cfg!(windows)) {
             Some(home) => PathBuf::from(home).join(format!(".dwl{}{name}", std::process::id())),
@@ -196,13 +198,14 @@ fn kill_ducky() -> bool {
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         cmd
     } else {
+        // A Mac's pkill has no `-e` (say what was ended); both end 0 only when there was one.
         let mut cmd = Command::new("pkill");
-        cmd.args(["-KILL", "-e", "-P", &me.to_string(), "-f", "Ducky-Backend"]);
+        cmd.args(["-KILL", "-P", &me.to_string(), "-f", "Ducky-Backend"]);
         cmd
     };
     let run = support::run_with_timeout(&mut kill, CALL).expect("start the kill");
     eprintln!("{}", run.text());
-    run.ok() && !run.stdout.trim().is_empty()
+    run.ok() && (!cfg!(windows) || !run.stdout.trim().is_empty())
 }
 
 /// Whether a `sandbox_vm_start` answer says the VM is on its way: being set up or started, its
@@ -443,9 +446,9 @@ fn a_move_killed_in_the_middle_leaves_the_old_disk_working() {
 #[test]
 #[ignore]
 fn an_older_pinned_engine_migrates_and_keeps_its_volume() {
-    if support::current_host() == Some(Host::Linux) {
+    if support::current_host() != Some(Host::Windows) {
         // `PodmanDriver::upgrade_target`: only Windows has an engine client outside its VM.
-        return crate::can::unsupported("next_vm::an_older_pinned_engine_migrates_and_keeps_its_volume", "Linux has no engine client outside its VM to update");
+        return crate::can::unsupported("next_vm::an_older_pinned_engine_migrates_and_keeps_its_volume", "only Windows has an engine client outside its VM to update");
     }
     on_its_own_vm("an_older_pinned_engine_migrates_and_keeps_its_volume", |world| {
         const OLD: &str = "5.0.0";

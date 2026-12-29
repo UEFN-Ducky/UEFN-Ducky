@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::next_builds::*;
 use crate::support::*;
+use crate::this_pc::SLOWER;
 
 /// Makes the 42 orders when the volume has none, then waits.
 const DB: &str = "import sqlite3, time; c = sqlite3.connect('/data/orders.db'); c.execute('CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, stamp INTEGER)'); n = c.execute('SELECT count(*) FROM orders').fetchone()[0]; t = time.time_ns(); n or c.executemany('INSERT INTO orders VALUES (?, ?)', [(i, t) for i in range(1, 43)]); c.commit(); c.close(); time.sleep(10**8)";
@@ -217,7 +218,7 @@ fn kept_live_cleanup_by_age_takes_an_old_image_and_no_volume() {
     // Asked for the whole list, so an engine that doesn't answer is never "the image is gone".
     let there = |b: &Bench, id: &str| b.podman(&["images", "-a", "-q", "--no-trunc"]).map(|all| all.contains(id.trim_start_matches("sha256:")));
     assert_eq!(there(&b, &old), Ok(true), "the old image went before Ducky's first look");
-    let page = wait_for("Ducky's own cleanup", Duration::from_secs(20 * 60), || {
+    let page = wait_for("Ducky's own cleanup", Duration::from_secs(20 * 60 * SLOWER), || {
         std::thread::sleep(Duration::from_secs(13));
         if there(&b, &old)? {
             return Err("the old image is still there".into());

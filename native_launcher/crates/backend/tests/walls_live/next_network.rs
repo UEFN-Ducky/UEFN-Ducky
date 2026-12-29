@@ -28,6 +28,7 @@ use crate::can;
 use crate::next_containers::{container, podman, run_in, start, ALPINE, CALL, PCS, READY, UP};
 use crate::services::{from_sandbox, lan_ip, pod, pod_ready, start_cluster, unique, wait_until, Answer, Fixture, Sandbox};
 use crate::support::{self, Host, Transcript};
+use crate::this_pc::SLOWER;
 
 const ALLOWED: &str = "https://github.com";
 const OTHER: &str = "https://example.com";
@@ -429,7 +430,7 @@ fn a_build_step_and_a_pod_do_not_reach_the_home_network() {
     let file = sb.write("pod/probe.yaml", &pod("walls-probe", ALPINE, r#"["sleep", "3600"]"#, "", ""));
     sb.k8s(&format!("kubectl apply -f {}", from_sandbox(&file)), CALL).ok();
     wait_until("the probe pod", READY, || pod_ready(&sb.k8s("kubectl get pod walls-probe -o json", CALL).out()).then_some(()));
-    let report = sb.k8s(&format!("kubectl exec walls-probe -- sh -c '{}'", script(&targets)), Duration::from_secs(300)).ok().out();
+    let report = sb.k8s(&format!("kubectl exec walls-probe -- sh -c '{}'", script(&targets)), Duration::from_secs(300 * SLOWER)).ok().out();
     only_open("a pod", &report, &targets, &[OTHER]);
     if let Some(pc) = &pc {
         pc.heard_nothing();
@@ -546,6 +547,6 @@ mod plain {
 
     #[test]
     fn the_cases_run_where_the_features_are() {
-        assert_eq!(PCS, [Host::Windows, Host::Linux]);
+        assert_eq!(PCS, [Host::Windows, Host::Linux, Host::MacOs]);
     }
 }
