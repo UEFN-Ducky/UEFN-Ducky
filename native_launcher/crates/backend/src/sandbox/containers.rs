@@ -128,7 +128,7 @@ pub fn reply(image: &str, result: Result<Outcome, String>) -> Value {
 /// How long `podman stop` waits after SIGTERM before it sends SIGKILL.
 pub const STOP_GRACE_S: u32 = 10;
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
-const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const PULL_TIMEOUT: Duration = super::builds::BASE_PULL_TIMEOUT;
 const PIDS: u32 = run_image::PIDS_LIMIT;
 const MAX_PORTS: usize = 20;
 /// Reads of a new definition's state before it counts as failed.

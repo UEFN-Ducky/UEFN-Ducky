@@ -71,7 +71,7 @@ pub const IDLE: Duration = Duration::from_secs(10 * 60);
 const SWEEP_EVERY: Duration = Duration::from_secs(15);
 const STEP: Duration = Duration::from_secs(60);
 const HASH_LIMIT: Duration = Duration::from_secs(30 * 60);
-const PULL_LIMIT: Duration = Duration::from_secs(30 * 60);
+const PULL_LIMIT: Duration = super::builds::BASE_PULL_TIMEOUT;
 /// Between looks at a running download or a starting model.
 const LOOK: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(2) };
 /// Looks at a starting model before it counts as failed (about five minutes).

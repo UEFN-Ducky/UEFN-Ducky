@@ -400,7 +400,7 @@ mod tests {
         let (engine, cluster) = (flat(include_str!("windows.rs")), flat(include_str!("cluster.rs")));
         assert!(engine.contains(r#"let hiding = (!made).then(|| super::start_menu::watch(&format!("podman-{}", podman.name))); let up = if made"#));
         assert!(engine.contains("drop(hiding);"));
-        assert!(cluster.contains(r#"let hiding = super::start_menu::watch(&format!("podman-{}", self.name())); let init = self.podman(windows_init_args("#));
+        assert!(cluster.contains(r#"let hiding = super::start_menu::watch(&format!("podman-{}", self.name())); let init = windows::init_run(self.podman(windows_init_args("#));
         let (place, disk) = (flat(include_str!("../place.rs")), flat(include_str!("../vm_disk.rs")));
         assert_eq!(place.matches(r#""--import"#).count(), 1);
         assert_eq!(place.matches("start_menu::hide(&copy_name)").count(), 1);

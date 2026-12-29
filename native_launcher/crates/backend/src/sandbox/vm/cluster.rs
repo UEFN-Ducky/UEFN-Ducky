@@ -521,6 +521,9 @@ pub const MAX_CLUSTERS: usize = 2;
 /// The share of the clusters' budget a cluster of one node gets; [`cluster_share`] has the others.
 pub const CLUSTER_SHARE: Budget = Budget { memory_mb: MEMORY_MB as u64 / MAX_CLUSTERS as u64, cpus: CPUS / MAX_CLUSTERS as u32 };
 const CREATE_SECONDS: u64 = 600;
+/// A `kind create` downloads the node image first (hundreds of MB, from nothing at each try); its
+/// other steps have limits of kind's own.
+const FIRST_CREATE_SECONDS: u64 = 60 * 60;
 const DELETE_SECONDS: u64 = 300;
 const LOAD_SECONDS: u64 = 600;
 /// How long a cluster that was started again gets until its nodes are Ready (13 s measured), and
@@ -1339,13 +1342,13 @@ impl<H: Host> ClusterMachine<H> {
             .map(String::from)
             .chain(["--config".into(), config.to_string_lossy().into_owned(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()])
             .collect();
-        let mut made = self.host.tool(&tools.kind, &args, CREATE_SECONDS).await;
+        let mut made = self.host.tool(&tools.kind, &args, FIRST_CREATE_SECONDS).await;
         if made.as_ref().is_err_and(|error| stale_dns(error)) {
             // A cluster deleted a moment ago left the network's DNS on port 53: this call's own
             // half cluster goes, then the stale network (only with no other cluster), then one retry.
             let _ = self.host.tool(&tools.kind, &delete_args(cluster, &kubeconfig), DELETE_SECONDS).await;
             self.clear_kind_network(cluster, tools).await;
-            made = self.host.tool(&tools.kind, &args, CREATE_SECONDS).await;
+            made = self.host.tool(&tools.kind, &args, FIRST_CREATE_SECONDS).await;
         }
         let failed = match made {
             Err(error) => Some(format!("Starting the cluster failed: {error}")),
@@ -2450,7 +2453,7 @@ impl Host for RealHost {
         match self.driver()? {
             Driver::Podman { .. } => {
                 let hiding = super::start_menu::watch(&format!("podman-{}", self.name()));
-                let init = self.podman(windows_init_args(&self.name()), INIT_SECONDS).await;
+                let init = windows::init_run(self.podman(windows_init_args(&self.name()), windows::FIRST_INIT_SECONDS), &data_dir()).await;
                 drop(hiding);
                 let again = async {
                     let _ = self.podman(self.machine("stop"), 180).await;
