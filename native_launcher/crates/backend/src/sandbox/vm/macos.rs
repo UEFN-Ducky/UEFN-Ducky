@@ -282,6 +282,9 @@ async fn start_once(limactl: &Path, home: &Path, name: &str, yaml: &Path, exists
         Ok(Ok(out)) => {
             let said = String::from_utf8_lossy(&out.stderr);
             let said = said.trim();
+            if still_starting(said) && finishes_by_itself(limactl, home, name).await {
+                return Ok(());
+            }
             Err(format!("limactl start failed: {}", said.chars().skip(said.chars().count().saturating_sub(800)).collect::<String>()))
         }
         Ok(Err(error)) => Err(format!("limactl: {error}")),
@@ -289,11 +292,51 @@ async fn start_once(limactl: &Path, home: &Path, name: &str, yaml: &Path, exists
     }
 }
 
+/// Lima's last words when it stops watching a start after ten minutes.
+const NOT_RUNNING_YET: &str = "did not receive an event with the `running` status";
+/// How much longer a guest that answers may take for its first installation.
+const FIRST_INSTALL: Duration = Duration::from_secs(1200);
+/// How often [`finishes_within`] looks, and after how many looks without an answer it gives up.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+const SILENT_LOOKS: u32 = 3;
+/// Run in the guest: did its boot scripts end, and is Podman there?
+const BOOT_STATE: &str = "if [ ! -s /run/lima-boot-done ]; then echo busy; elif command -v podman >/dev/null 2>&1; then echo ready; else echo broken; fi";
+
+/// `limactl start` gave up watching, which says nothing about the guest: Lima leaves it running.
+pub fn still_starting(error: &str) -> bool {
+    error.contains(NOT_RUNNING_YET)
+}
+
+/// After [`still_starting`]: true once the guest `name` has finished its first installation. A
+/// slow Mac or a slow network needs more than Lima's ten minutes for it (10 to 15 minutes on an
+/// Intel Mac with a one-CPU VM); stopped by force in the middle, it began again and could run
+/// out of time twice. False soon when the guest is silent: that one needs a new start.
+pub async fn finishes_by_itself(limactl: &Path, home: &Path, name: &str) -> bool {
+    finishes_within(limactl, home, name, slow_vm::patience(FIRST_INSTALL), LOOK_EVERY).await
+}
+
+async fn finishes_within(limactl: &Path, home: &Path, name: &str, limit: Duration, every: Duration) -> bool {
+    let until = tokio::time::Instant::now() + limit;
+    let mut silent = 0;
+    loop {
+        match guest_sh(limactl, home, name, false, BOOT_STATE).await.as_deref().map(str::trim) {
+            Ok("ready") => return true,
+            Ok("busy") => silent = 0,
+            Ok(_) => return false,
+            Err(_) => silent += 1,
+        }
+        if silent == SILENT_LOOKS || tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 /// A start worth one more try: the guest never answered (Lima's SSH over vsock never came up,
 /// `did not receive an event with the running status`), or the network cut the VM image's
 /// download off. A bad setting fails at once and the same way twice, so it is not tried again.
 pub fn transient_start(error: &str) -> bool {
-    ["did not receive an event with the `running` status", "to proxy for the vsock port", "failed to download `"].iter().any(|said| error.contains(said))
+    [NOT_RUNNING_YET, "to proxy for the vsock port", "failed to download `"].iter().any(|said| error.contains(said))
 }
 
 /// `limactl stop --force name`, best effort: the retry's own start says whether it worked.
@@ -732,6 +775,60 @@ mod tests {
         let set_up = &set_up[..set_up.find("\n}\n").unwrap()];
         let (retry, stop) = (set_up.find("transient_start(error)").unwrap(), set_up.find("stop_force(").unwrap());
         assert!(retry < stop && set_up.matches("start_once(").count() == 2, "one retry, after a forced stop");
+    }
+
+    /// A stand-in `limactl`: `start` always gives up as Lima does after its ten minutes, `shell`
+    /// answers with the next word in the file `answers` (`silent` fails), and keeps to the last.
+    #[cfg(unix)]
+    fn gives_up_watching(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let (fake, at) = (dir.join("limactl"), |name: &str| dir.join(name).display().to_string());
+        std::fs::write(dir.join("answers"), "try\n").unwrap();
+        let text = format!(
+            "#!/bin/sh\necho \"$1\" >> '{log}'\nif [ \"$1\" = start ]; then echo 'level=fatal msg=\"{NOT_RUNNING_YET}\"' >&2; exit 1; fi\ncat > /dev/null\nword=$(sed -n 1p '{answers}')\n[ \"$(wc -l < '{answers}')\" -gt 1 ] && sed 1d '{answers}' > '{answers}.new' && mv '{answers}.new' '{answers}'\n[ \"$word\" = silent ] && exit 255\necho \"$word\"\n",
+            log = at("log"),
+            answers = at("answers"),
+        );
+        std::fs::write(&fake, text).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test's fork can hold the new file open for a moment: "Text file busy".
+        let runs = || std::process::Command::new(&fake).arg("try").stdin(Stdio::null()).output().is_ok();
+        assert!((0..100).any(|_| runs() || { std::thread::sleep(Duration::from_millis(20)); false }));
+        fake
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guest_still_installing_after_limas_ten_minutes_is_waited_for() {
+        let dir = std::env::temp_dir().join(format!("ducky-lima-wait-{}-{}", std::process::id(), crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let limactl = gives_up_watching(&dir);
+        let answers = |guest: &[&str]| {
+            let _ = std::fs::remove_file(dir.join("log"));
+            std::fs::write(dir.join("answers"), guest.join("\n") + "\n").unwrap();
+        };
+        let looks = || std::fs::read_to_string(dir.join("log")).unwrap_or_default().lines().filter(|l| *l == "shell").count();
+        let (minute, soon) = (Duration::from_secs(60), Duration::from_millis(1));
+        for (guest, ends, looked) in [
+            (&["busy", "silent", "silent", "busy", "ready"][..], true, 5),
+            // Silent: a new start is the help, so it hears that at once.
+            (&["silent"][..], false, 3),
+            // Its installation ended without Podman.
+            (&["busy", "broken"][..], false, 2),
+        ] {
+            answers(guest);
+            assert_eq!((finishes_within(&limactl, &dir, "ducky-1", minute, soon).await, looks()), (ends, looked), "{guest:?}");
+        }
+        // Never longer than its limit.
+        answers(&["busy"]);
+        assert!(!finishes_within(&limactl, &dir, "ducky-1", Duration::ZERO, soon).await);
+        // The start itself: Lima's failure is none when the guest gets there.
+        answers(&["ready"]);
+        assert_eq!(start_once(&limactl, &dir, "ducky-1", &dir.join("ducky-1.yaml"), false).await, Ok(()));
+        answers(&["broken"]);
+        let error = start_once(&limactl, &dir, "ducky-1", &dir.join("ducky-1.yaml"), false).await.unwrap_err();
+        assert!(transient_start(&error), "it is started once more: {error}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn ips(list: &[&str]) -> Vec<std::net::IpAddr> {

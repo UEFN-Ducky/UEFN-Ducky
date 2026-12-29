@@ -45,8 +45,9 @@ fn start_limit(os: Os) -> Duration {
 /// Time limit of setting the machine up (download, init).
 pub const SETUP_LIMIT: Duration = Duration::from_secs(900);
 /// macOS and Linux set-up: the Lima download, then `limactl start`'s own 1800 s (its first
-/// start downloads the guest image and installs Podman in it).
-const LIMA_SETUP_LIMIT: Duration = Duration::from_secs(2400);
+/// start downloads the guest image and installs Podman in it), then what a slow Mac still needs
+/// for that installation (`macos::finishes_by_itself`).
+const LIMA_SETUP_LIMIT: Duration = Duration::from_secs(3600);
 /// How long a caller waits for setup or start before it is told to come back.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// How often a waiting caller looks whether it should go on waiting.

@@ -1065,7 +1065,7 @@ fn check_internet(o: &Owned) -> Result<String, String> {
 /// Only with this set to `1` does `setup_vm_on_a_fresh_machine` set anything up.
 const SETUP_ENV: &str = "WALLS_LIVE_SETUP_VM";
 /// How long a set-up may take in all: the engine's own limits for set-up and start, and slack.
-const SETUP_WAIT: Duration = Duration::from_secs(25 * 60);
+const SETUP_WAIT: Duration = Duration::from_secs(35 * 60);
 /// Only with this set to `1` does `turn_on_the_slow_vm` turn anything on.
 const SLOW_VM_ENV: &str = "WALLS_LIVE_SLOW_VM";
 

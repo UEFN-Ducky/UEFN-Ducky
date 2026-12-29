@@ -2290,6 +2290,12 @@ impl RealHost {
                 (lima_create_args(LIMA_INSTANCE), INIT_SECONDS * 2)
             };
             let Err(error) = self.lima_start(args, seconds).await else { return Ok(()) };
+            // Lima watches a start for ten minutes only; a guest still installing is waited for.
+            if let (true, Driver::Lima { limactl, home }) = (super::macos::still_starting(&error), self.driver()?) {
+                if super::macos::finishes_by_itself(&limactl, &home, LIMA_INSTANCE).await {
+                    return Ok(());
+                }
+            }
             let _ = self.lima_stop_force().await;
             if again || !super::macos::transient_start(&error) {
                 return Err(error);
@@ -4549,7 +4555,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let fake = dir.join("limactl");
             let text = format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = start ] || exit 0\n[ -f '{tried}' ] && exit 0\necho x > '{tried}'\nmkdir -p '{}'\necho x > '{}'\necho '{fatal}' >&2\nexit 1\n",
+                "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = shell ] && cat > /dev/null\n[ \"$1\" = start ] || exit 0\n[ -f '{tried}' ] && exit 0\necho x > '{tried}'\nmkdir -p '{}'\necho x > '{}'\necho '{fatal}' >&2\nexit 1\n",
                 at(&log), at(&instance), at(&yaml), tried = at(&tried)
             );
             std::fs::write(&fake, text).unwrap();
@@ -4566,9 +4572,10 @@ mod tests {
         let (host, log) = failing_once(&dir, "level=fatal msg=did not receive an event with the `running` status");
         host.lima_up().await.expect("the second start works");
         let said = calls(&log);
-        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said.len(), 4, "{said:?}");
         assert!(said[0].starts_with("start --tty=false --name=ducky-k8s"), "{said:?}");
-        assert_eq!(said[1..], ["stop --force ducky-k8s", "start --tty=false ducky-k8s"], "stopped first, and never made twice");
+        assert!(said[1].starts_with("shell "), "a guest that is still installing would be waited for: {said:?}");
+        assert_eq!(said[2..], ["stop --force ducky-k8s", "start --tty=false ducky-k8s"], "stopped first, and never made twice");
         let kept = std::fs::read_to_string(dir.join("lima").join(VM_LOG)).unwrap();
         assert!(kept.contains("did not receive an event"), "the first start's words are kept through the second: {kept}");
         let _ = std::fs::remove_dir_all(dir);
