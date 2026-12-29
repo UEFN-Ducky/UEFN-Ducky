@@ -2095,6 +2095,7 @@ fn orphan_rows(ps: &str, born: u64, settled: &HashSet<String>) -> Result<Vec<Orp
 }
 
 /// [`orphans_in`] one machine.
+#[cfg(test)]
 pub fn orphans_with(engine: Option<&dyn Engine>, book: &RecoveryBook, born: u64, now: u64) -> RecoveryState {
     orphans_in(&[engine], book, born, now)
 }
@@ -2135,6 +2136,7 @@ pub fn orphans() -> RecoveryState {
 }
 
 /// [`recover_in`] one machine.
+#[cfg(test)]
 pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &dyn Fn(&str) -> bool, action: &str, generation: u64, now: u64) -> Result<Recovered, String> {
     recover_in(&[engine], &|_| engine, book, exists, action, generation, now)
 }
