@@ -6,6 +6,7 @@ import gc
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -488,6 +489,19 @@ def test_finished_threads_do_not_leave_connections_open(tmp_path: Path, monkeypa
         gc.enable()
     # A handful stay open for reuse by the next new thread; the rest are closed.
     assert still_open <= db._IDLE_KEEP + 1, f"{still_open} connections of finished threads are still open"
+
+
+def test_a_pooled_thread_keeps_no_database_of_an_earlier_test(tmp_path: Path) -> None:
+    """One thread of a pool lived through a whole suite and held every test's ducky.db
+    open, until select() refused the process's next file."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(db.connect, tmp_path / "first").result(timeout=10)
+        beside = pool.submit(db.connect, tmp_path / "beside").result(timeout=10)
+        assert _is_open(first) and _is_open(beside), "two databases in use at once both stay open"
+        db.reset_for_tests()
+        latest = pool.submit(db.connect, tmp_path / "latest").result(timeout=10)
+        assert _is_open(latest)
+        assert not _is_open(first) and not _is_open(beside)
 
 
 def test_short_lived_threads_reuse_a_configured_connection(monkeypatch) -> None:
