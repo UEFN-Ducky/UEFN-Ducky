@@ -353,7 +353,11 @@ impl Vm {
     /// is not told to try again: its own timeout starts when its command does, after this.
     /// A cancelled job stops waiting; a wake that fails answers its reason.
     fn wake_for_job(&self, cancel: &Cancel) -> VmResult<()> {
-        let woke = self.ensure_with(|engine| engine.ensure_ready_for_job(super::slow_vm::patience(JOB_WAKE_WAIT), &|| cancel.reason().is_none()));
+        let (wait, go_on) = (super::slow_vm::patience(JOB_WAKE_WAIT), || cancel.reason().is_none());
+        let woke = self.ensure_with(|engine| match self.which {
+            Machine::Shared => engine.ensure_ready_for_job(wait, &go_on),
+            Machine::Own(_) => engine.ensure_made_for_job(wait, &go_on),
+        });
         if let Some(reason) = cancel.reason() {
             return Err(VmError::Cancelled(reason));
         }
@@ -436,8 +440,13 @@ impl Vm {
 }
 
 impl Health for Vm {
+    /// A chat's own machine that isn't made yet counts as asleep: its first job makes it. Whether
+    /// there is one, the engine itself says (`Vm::engine`).
     fn state(&self) -> EngineState {
-        self.engine.state()
+        match self.engine.state() {
+            EngineState::Absent if self.which != Machine::Shared => EngineState::Sleeping,
+            state => state,
+        }
     }
 }
 
@@ -446,7 +455,7 @@ impl Storage for Vm {
     /// `podman` call that could wake the machine.
     // ponytail: images only; sandbox::inventory reads container rows. Add other kinds when a caller needs them here.
     fn inventory(&self) -> VmResult<InventorySnapshot> {
-        Ok(InventorySnapshot { state: self.engine.state(), resources: self.claims.list()? })
+        Ok(InventorySnapshot { state: self.state(), resources: self.claims.list()? })
     }
 
     /// Give up `owner`'s claim on an image it pulled. The image itself is removed (`podman
@@ -1204,7 +1213,7 @@ impl Commands for Vm {
     /// the machine again. (An inventory read a second after the idle stop began waited it out
     /// and woke the machine: walls vm-x64-soak-idle.)
     fn run_awake(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
-        match self.engine.state() {
+        match self.state() {
             EngineState::Ready => self.jobs.once(op, |cancel| self.podman_job(job, cancel)),
             EngineState::Starting => self.run(op, owner, job),
             state => {
@@ -2596,6 +2605,34 @@ mod tests {
         assert_eq!(mine.caps_cache.get_or_decide(&mine.boot_key(), || facts(true)), CapsLevel::Watched);
         // An id no folder can have is never a machine of its own, whatever is on the disk.
         assert_eq!((machine_of(""), machine_of("../x")), (Machine::Shared, Machine::Shared));
+    }
+
+    #[test]
+    fn a_chats_own_machine_is_made_by_its_first_job() {
+        // Set-up takes longer than a caller's patience, and the machine is not there yet.
+        let with = |which: Machine| {
+            let (engine, fake) = engine::tests::engine(Duration::from_millis(300), Duration::from_millis(30));
+            let mut vm = Vm::with_client(engine, Os::Windows, Arc::new(FakeClient::default()));
+            Arc::get_mut(&mut vm).unwrap().which = which;
+            (vm, fake)
+        };
+        let version = |vm: &Arc<Vm>| vm.run(&OperationKey("first".into()), &owner(), &podman_job(&["version"])).map(|ran| ran.exit_code);
+
+        // The shared one is set up by the person: images say so, and no listing sets it up.
+        let (shared, fake) = with(Machine::Shared);
+        assert_eq!((shared.state(), run_image::availability(Some(&shared)).0), (EngineState::Absent, false));
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 0);
+
+        // A chat's own one is ready to be asked. Looking at it makes nothing.
+        let (own, fake) = with(Machine::own("chat-a").unwrap());
+        assert_eq!((own.engine().state(), own.state()), (EngineState::Absent, EngineState::Sleeping));
+        assert_eq!(own.inventory().unwrap().state, EngineState::Sleeping);
+        assert_eq!(run_image::availability(Some(&own)), (true, String::new()));
+        assert!(matches!(own.run_awake(&OperationKey("list".into()), &owner(), &podman_job(&["ps"])), Err(VmError::Refused { reason, .. }) if reason.contains("asleep")));
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 0);
+        // The first job makes it, waits for it and runs.
+        assert_eq!(version(&own), Ok(0));
+        assert_eq!((fake.set_up.load(Ordering::SeqCst), own.state()), (1, EngineState::Ready));
     }
 
     #[tokio::test]

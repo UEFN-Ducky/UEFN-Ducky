@@ -2012,7 +2012,7 @@ impl VmEngine {
     /// within the patience (10 s); past it the job goes on and the caller hears why to come
     /// back.
     pub fn ensure_ready(self: &Arc<Self>) -> VmResult<()> {
-        self.ready_within(Duration::ZERO, &|| true)
+        self.ready_within(Duration::ZERO, Duration::ZERO, &|| true)
     }
 
     /// [`VmEngine::ensure_ready`] for a job: a start, a check or a stop in flight is waited
@@ -2021,6 +2021,16 @@ impl VmEngine {
     /// patience. `go_on` false (the job was cancelled) ends the wait. A start that fails
     /// answers its own reason.
     pub fn ensure_ready_for_job(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+        self.job_ready_within(wake, Duration::ZERO, go_on)
+    }
+
+    /// [`VmEngine::ensure_ready_for_job`] for a chat's own machine: its first job makes it, so a
+    /// set-up is waited out like a start.
+    pub fn ensure_made_for_job(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+        self.job_ready_within(wake, wake, go_on)
+    }
+
+    fn job_ready_within(self: &Arc<Self>, wake: Duration, set_up: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
         // Jobs only: a plain caller (the tab, a pin move) still looks every time.
         if self.ready_lately() && !self.driver.bringing_up_elsewhere() {
             self.note_use();
@@ -2028,7 +2038,7 @@ impl VmEngine {
             self.inventory_awake();
             return Ok(());
         }
-        self.ready_within(wake, go_on)
+        self.ready_within(wake, set_up, go_on)
     }
 
     /// Nothing in flight and a check read Ready within [`READY_FRESH`]. Only a real check
@@ -2045,10 +2055,11 @@ impl VmEngine {
         self.driver.forget_volumes();
     }
 
-    fn ready_within(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+    /// `wake` and `set_up`: how long a start and a set-up in flight are waited for, the patience at least.
+    fn ready_within(self: &Arc<Self>, wake: Duration, set_up: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
         self.note_use();
         let started = Instant::now();
-        let (short, long) = (started + self.patience, started + self.patience.max(wake));
+        let (made, long) = (started + self.patience.max(set_up), started + self.patience.max(wake));
         let mut ran_one = false;
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         loop {
@@ -2057,7 +2068,7 @@ impl VmEngine {
                     return Err(self.start_overdue(&mut w));
                 }
                 let round = w.round;
-                let until = if job == Job::SettingUp { short } else { long };
+                let until = if job == Job::SettingUp { made } else { long };
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() || !go_on() {
                     return Err(self.busy(job));
@@ -4443,6 +4454,21 @@ pub(crate) mod tests {
         let asked = Instant::now();
         assert!(matches!(e.ensure_ready_for_job(Duration::from_secs(20), &|| asked.elapsed() < Duration::from_millis(100)), Err(VmError::Refused { .. })));
         assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn only_the_job_that_makes_its_own_machine_waits_for_the_set_up() {
+        let slow = || engine(Duration::from_millis(400), Duration::from_millis(30));
+        let (shared, _fake) = slow();
+        assert!(matches!(shared.ensure_ready_for_job(Duration::from_secs(20), &|| true), Err(VmError::Refused { fix, .. }) if fix == TRY_AGAIN));
+        let (own, fake) = slow();
+        assert_eq!(own.ensure_made_for_job(Duration::from_secs(20), &|| true), Ok(()));
+        assert_eq!((fake.set_up.load(Ordering::SeqCst), own.state()), (1, EngineState::Ready));
+        // Bounded, and over with the job.
+        let (own, _fake) = slow();
+        assert!(matches!(own.ensure_made_for_job(Duration::from_millis(100), &|| true), Err(VmError::Refused { fix, .. }) if fix == TRY_AGAIN));
+        let (own, _fake) = slow();
+        assert!(matches!(own.ensure_made_for_job(Duration::from_secs(20), &|| false), Err(VmError::Refused { .. })));
     }
 
     #[test]
