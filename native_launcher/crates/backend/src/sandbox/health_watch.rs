@@ -501,24 +501,45 @@ fn stop_databases() {
 /// A download without an answer for this long is ended.
 pub const SILENT: Duration = Duration::from_secs(30);
 
-/// Follows one download. Podman prints nothing while a big layer comes in, so silence counts
-/// only when no byte came in either.
+/// Fewer bytes than this in [`SILENT`] are no download: Ducky's own looks come in over the
+/// machine's network too (SSH), and at that speed no image is in within the hour a pull gets.
+const TRICKLE: u64 = 64 * 1024;
+/// Fewer written pages than this in [`SILENT`] are the machine's own log lines.
+const UNPACKS: u64 = 256;
+
+/// What the machine has done so far: bytes received, and pages its programs wrote and its disk
+/// took. A layer that is in is unpacked without a word and without the network; on a slow disk
+/// that takes minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    pub received: u64,
+    pub written: u64,
+}
+
+impl Work {
+    fn went_on(self, before: Work) -> bool {
+        self.received.saturating_sub(before.received) >= TRICKLE || self.written.saturating_sub(before.written) >= UNPACKS
+    }
+}
+
+/// Follows one download. Podman prints nothing while a big layer comes in or is unpacked, so
+/// silence counts only when the machine did neither.
 pub struct Quiet {
     since: Instant,
     words: u64,
-    bytes: Option<u64>,
+    work: Option<Work>,
     unread: bool,
 }
 
 impl Quiet {
-    pub fn new(now: Instant, bytes: Option<u64>) -> Quiet {
-        Quiet { since: now, words: 0, bytes, unread: false }
+    pub fn new(now: Instant, work: Option<Work>) -> Quiet {
+        Quiet { since: now, words: 0, work, unread: false }
     }
 
-    /// Whether the download is over at `now`. `words`: how much it has said so far; `bytes`:
-    /// what the VM has received so far, asked only after [`SILENT`] without a word. A counter
+    /// Whether the download is over at `now`. `words`: how much it has said so far; `work`:
+    /// what the VM has done so far, asked only after [`SILENT`] without a word. A counter
     /// that can't be read twice in a row is a VM that doesn't answer either.
-    pub fn over(&mut self, words: u64, bytes: impl FnOnce() -> Option<u64>, now: Instant) -> bool {
+    pub fn over(&mut self, words: u64, work: impl FnOnce() -> Option<Work>, now: Instant) -> bool {
         if words != self.words {
             (self.words, self.since, self.unread) = (words, now, false);
             return false;
@@ -526,9 +547,9 @@ impl Quiet {
         if now.saturating_duration_since(self.since) < SILENT {
             return false;
         }
-        let read = bytes();
-        let over = match (read, self.bytes) {
-            (Some(now), Some(before)) => now <= before,
+        let read = work();
+        let over = match (read, self.work) {
+            (Some(now), Some(before)) => !now.went_on(before),
             // The first figure there is: compared at the next look.
             (Some(_), None) => false,
             (None, _) => self.unread,
@@ -536,7 +557,7 @@ impl Quiet {
         if !over {
             self.since = now;
             self.unread = read.is_none();
-            self.bytes = read.or(self.bytes);
+            self.work = read.or(self.work);
         }
         over
     }
@@ -591,8 +612,8 @@ pub fn run_download(which: &vm::Machine, mut cmd: Command, input: Option<Vec<u8>
     let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let (began, mut heard) = (Instant::now(), 0);
-    let received = || received(which);
-    let mut quiet = Quiet::new(began, received());
+    let work = || work_of(which);
+    let mut quiet = Quiet::new(began, work());
     let ended = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status.success()),
@@ -610,7 +631,7 @@ pub fn run_download(which: &vm::Machine, mut cmd: Command, input: Option<Vec<u8>
         if began.elapsed() >= limit {
             break Err(Ended::Said(format!("The download took longer than {} minutes.", limit.as_secs().div_ceil(60))));
         }
-        if quiet.over(said, received, Instant::now()) {
+        if quiet.over(said, work, Instant::now()) {
             break Err(Ended::Silent);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -623,11 +644,24 @@ pub fn run_download(which: &vm::Machine, mut cmd: Command, input: Option<Vec<u8>
     ended.map(|ok| engine::Ran { ok, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
-/// Bytes the machine has received over its network, loopback left out.
-fn received(which: &vm::Machine) -> Option<u64> {
-    in_machine(which, false, "cat /proc/net/dev", Duration::from_secs(10)).and_then(|said| received_from(&said))
+/// What the machine has done so far. A slow PC that unpacks answers late, not never.
+fn work_of(which: &vm::Machine) -> Option<Work> {
+    in_machine(which, false, "cat /proc/net/dev /proc/vmstat", Duration::from_secs(30)).and_then(|said| work_from(&said))
 }
 
+fn work_from(said: &str) -> Option<Work> {
+    // Both: a page counts when a program writes it and again when it is on the disk, which on a
+    // slow one goes on long after the last write.
+    let written = said
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(name, _)| matches!(*name, "nr_dirtied" | "nr_written"))
+        .filter_map(|(_, count)| count.trim().parse::<u64>().ok())
+        .sum();
+    received_from(said).map(|received| Work { received, written })
+}
+
+/// Bytes received over the network, loopback left out.
 fn received_from(dev: &str) -> Option<u64> {
     let counts: Vec<u64> = dev
         .lines()
@@ -1307,13 +1341,18 @@ mod tests {
     fn a_silent_pull_ends_and_is_tried_once() {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
-        let mut q = Quiet::new(t0, Some(100));
+        let work = |received, written| Some(Work { received, written });
+        let mut q = Quiet::new(t0, work(100, 10));
         assert!(!q.over(0, || panic!("not asked yet"), at(29)));
         // A big layer comes in without a word: not silent.
-        assert!(!q.over(0, || Some(5000), at(30)));
+        assert!(!q.over(0, || work(900_000, 10), at(30)));
         assert!(!q.over(0, || panic!("counted from the last sign"), at(59)));
-        assert!(q.over(0, || Some(5000), at(60)), "no word and no byte");
-        let mut q = Quiet::new(t0, Some(100));
+        // It is in and is unpacked, on a slow disk for minutes: not silent either.
+        assert!(!q.over(0, || work(900_000, 4000), at(60)));
+        assert!(!q.over(0, || work(900_000, 8000), at(90)));
+        // Ducky's own look and the machine's log lines are no sign of the download.
+        assert!(q.over(0, || work(903_000, 8040), at(120)), "no word, no layer, nothing unpacked");
+        let mut q = Quiet::new(t0, work(100, 10));
         assert!(!q.over(7, || None, at(40)), "it spoke");
         assert!(!q.over(7, || None, at(70)), "one failed read is no proof");
         assert!(q.over(7, || None, at(100)), "the VM doesn't answer either");
@@ -1343,6 +1382,15 @@ mod tests {
         let dev = "Inter-|   Receive  |  Transmit\n face |bytes    packets\n    lo: 999 1 0\n  eth0: 1200 3 0\n  tap0:34 1 0\n";
         assert_eq!(received_from(dev), Some(1234));
         assert_eq!(received_from(""), None);
+    }
+
+    #[test]
+    fn the_machines_work_is_what_came_in_and_what_was_written() {
+        let said = "Inter-|   Receive  |  Transmit\n face |bytes    packets\n    lo: 999 1 0\n  eth0: 1200 3 0\nnr_free_pages 77\nnr_dirtied 500\nnr_written 40\nnr_dirty 9\n";
+        assert_eq!(work_from(said), Some(Work { received: 1200, written: 540 }));
+        // A kernel without the counters: the network alone, as before.
+        assert_eq!(work_from("  eth0: 1200 3 0\n"), Some(Work { received: 1200, written: 0 }));
+        assert_eq!(work_from("nr_dirtied 500\n"), None);
     }
 
     // ── sleep and network changes ──
