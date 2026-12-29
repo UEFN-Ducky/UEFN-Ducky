@@ -501,6 +501,25 @@ def test_backend_builds_once_per_source_and_migration(tmp_path: Path) -> None:
     assert "backend-x86_64-unknown-linux-gnu" in linux.parts and run.calls[-1][-2:] == ["--target", "x86_64-unknown-linux-gnu"]
 
 
+@pytest.mark.parametrize("system", ["darwin", "win32", "linux"])
+def test_only_a_mac_builds_the_backend_with_the_quicker_settings(tmp_path: Path, monkeypatch, system: str) -> None:
+    import tomllib
+
+    monkeypatch.setattr(be.sys, "platform", system)
+    run = _FakeBackendCargo()
+    be.build_backend(_launcher_src(tmp_path), cache_root=tmp_path / "c", cargo="cargo", run=run)
+    said = [run.calls[0][i + 1] for i, word in enumerate(run.calls[0]) if word == "--config"]
+    if system != "darwin":
+        assert said == []
+        return
+    # As cargo reads them: one table over Cargo.toml's, which keeps the rest (strip, panic, opt-level).
+    profile = tomllib.loads("\n".join(said))["profile"]["backend"]
+    assert profile == {"lto": "off", "package": {"backend": {"codegen-units": 2}}}
+    kept = tomllib.loads((BUILD.parent / "native_launcher" / "Cargo.toml").read_text(encoding="utf-8"))["profile"]
+    assert {**kept["release"], **kept["backend"]} == {
+        "inherits": "release", "lto": True, "codegen-units": 1, "opt-level": 3, "panic": "unwind", "strip": True}
+
+
 def test_backend_failure_stops_the_build(tmp_path: Path) -> None:
     src = _launcher_src(tmp_path)
     assert "rc=101" in _fails(be.build_backend, src, cache_root=tmp_path / "c", cargo="cargo", run=_FakeBackendCargo(rc=101))

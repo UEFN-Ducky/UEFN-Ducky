@@ -549,6 +549,11 @@ HOST_DIR = "host"
 # build ships it beside the app's EXE; a build without it stops like one without the launcher.
 BACKEND_EXE = "Ducky-Backend" + (".exe" if sys.platform == "win32" else "")
 
+# On a Mac the backend builds without link-time optimization and in two parts. Measured on GitHub's
+# M chip Mac: 43 min 35 s instead of 63 min 41 s, the program 7.7 % bigger; on Linux at most 5 %
+# slower over all calls. Windows and Linux keep Cargo.toml's settings.
+MAC_BACKEND_SETTINGS = ["--config", 'profile.backend.lto="off"', "--config", "profile.backend.package.backend.codegen-units=2"]
+
 
 def build_backend(
     src: Path,
@@ -579,6 +584,8 @@ def build_backend(
     target_dir = cache_root / "target-backend"
     cmd = [cargo, "build", "--profile", "backend", "-p", "backend", "--bin", Path(BACKEND_EXE).stem,
            "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
+    if sys.platform == "darwin":
+        cmd += MAC_BACKEND_SETTINGS
     if target:
         cmd += ["--target", target]
     print(f"{BACKEND_EXE}: cache miss {digest}")

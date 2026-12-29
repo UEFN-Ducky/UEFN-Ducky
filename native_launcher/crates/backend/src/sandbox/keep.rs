@@ -517,7 +517,7 @@ mod tests {
         let left = app.join(format!("temp/target-1{ASIDE}"));
         std::fs::create_dir_all(left.join("debug")).unwrap();
         let swept = sweep_builds(&[row], now, &rules, &|_| false);
-        assert_eq!(swept.folders, [app.join("temp/cargo-target").to_string_lossy().into_owned()], "only the one no app starts from");
+        assert_eq!(swept.folders, [app.join("temp").join("cargo-target").to_string_lossy().into_owned()], "only the one no app starts from");
         assert!(exe.is_file() && !left.exists());
         assert!(leftovers(&app.join("temp")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
