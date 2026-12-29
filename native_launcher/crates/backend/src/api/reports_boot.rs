@@ -1259,9 +1259,10 @@ mod tests {
             let sample = memory_sample(None);
             assert!(sample.contains_key("commit_gb") && sample.contains_key("commit_limit_gb"), "{sample:?}");
         }
-        match promise_left_gb() {
-            Some((left, limit)) => assert!(left >= 0.0 && left <= limit && limit > 0.0, "{left} of {limit}"),
-            None => assert!(!cfg!(windows), "Windows always has a limit"),
+        let promise = promise_left_gb();
+        assert!(promise.is_some() || !cfg!(windows), "Windows always has a limit");
+        if let Some((left, limit)) = promise {
+            assert!(left >= 0.0 && left <= limit && limit > 0.0, "{left} of {limit}");
         }
     }
 
