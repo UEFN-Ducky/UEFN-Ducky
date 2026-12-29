@@ -385,6 +385,14 @@ def _appdata_per_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         forget_cache()
     except Exception:
         pass
+    # The app's UEFN watcher never ends: a test of the start-up left one behind, and it read
+    # this PC's processes inside every later test, also those that forbid it (a faked macOS).
+    try:
+        from frontend.ui_web.lag import uefn_watch
+
+        monkeypatch.setattr(uefn_watch, "_started", True)
+    except Exception:
+        pass
     # Starting the MCP bridge in-process (frontend.launcher) marks the whole process
     # as the bridge; without this every later test would run as if it were one.
     monkeypatch.delenv("UEFN_DUCKY_MCP_BRIDGE", raising=False)
