@@ -73,7 +73,7 @@ before it is unpacked or run, under %LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\. Th
 images at the end are pinned by digest and land in Ducky's Linux VM instead. Everything here
 comes straight from its publisher to the user's PC; Ducky passes none of it on.
 
-- Node.js 24.21.0, 22.24.0 and 26.15.1 (Windows and Linux, x64 and arm64). License: MIT; the
+- Node.js 24.21.0, 22.24.0 and 26.15.1 (Windows, macOS and Linux, x64 and arm64). License: MIT; the
   LICENSE file in the download lists the licences of the parts Node bundles.
   Source: https://nodejs.org and https://github.com/nodejs/node (tags v24.21.0, v22.24.0,
   v26.15.1)
@@ -101,17 +101,17 @@ comes straight from its publisher to the user's PC; Ducky passes none of it on.
   LLVM's Apache-2.0 with the LLVM exceptions.
   Source: https://github.com/mstorsjo/llvm-mingw/tree/20261215
   Downloaded on first use; not part of the installer.
-- Go 1.27.5 and 1.26.12 (Windows and Linux, x64 and arm64). License: BSD-3-Clause,
+- Go 1.27.5 and 1.26.12 (Windows, macOS and Linux, x64 and arm64). License: BSD-3-Clause,
   (c) The Go Authors.
   Source: https://go.dev/dl/ and https://github.com/golang/go (tags go1.27.5, go1.26.12)
   Downloaded on first use; not part of the installer.
-- Java: Eclipse Temurin JDK 25.0.5.1+2, 21.0.13.1+2 and 17.0.21.1+2 (Windows x64; Linux x64
-  and arm64). License: GPL-2.0 with the Classpath Exception.
+- Java: Eclipse Temurin JDK 25.0.5.1+2, 21.0.13.1+2 and 17.0.21.1+2 (Windows x64; macOS and
+  Linux, x64 and arm64). License: GPL-2.0 with the Classpath Exception.
   Source: https://adoptium.net; source code at https://github.com/adoptium/jdk25u,
   https://github.com/adoptium/jdk21u and https://github.com/adoptium/jdk17u
   Downloaded on first use; not part of the installer.
-- .NET SDK 10.0.405 and 11.0.101 (Windows and Linux, x64 and arm64). License: on Linux MIT. On
-  Windows Microsoft distributes it under the .NET Library License
+- .NET SDK 10.0.405 and 11.0.101 (Windows, macOS and Linux, x64 and arm64). License: on macOS and
+  Linux MIT. On Windows Microsoft distributes it under the .NET Library License
   (https://dotnet.microsoft.com/dotnet_library_license.htm): it covers coreclr.dll,
   Microsoft.DiaSymReader.Native.*.dll and some WPF files; D3DCompiler_47_cor3.dll is under the
   Windows SDK License (https://learn.microsoft.com/legal/windows-sdk/license) and the other
@@ -123,13 +123,13 @@ comes straight from its publisher to the user's PC; Ducky passes none of it on.
   Source: https://dotnet.microsoft.com and
   https://github.com/dotnet/core/blob/main/license-information-windows.md
   Downloaded on first use; not part of the installer.
-- Bun 1.5.0 and 1.4.5 (Windows and Linux, x64 and arm64). License: MIT for Bun itself; it
+- Bun 1.5.0 and 1.4.5 (Windows, macOS and Linux, x64 and arm64). License: MIT for Bun itself; it
   statically links JavaScriptCore and WebKit (LGPL-2) and TinyCC (LGPL-2.1). Bun's LICENSE.md
   lists every linked part and says how to relink Bun with a changed WebKit
   (https://github.com/oven-sh/webkit).
   Source: https://github.com/oven-sh/bun (tags bun-v1.5.0, bun-v1.4.5)
   Downloaded on first use; not part of the installer.
-- Deno 2.9.10 and 2.8.3 (Windows and Linux, x64 and arm64). License: MIT, (c) the Deno authors.
+- Deno 2.9.10 and 2.8.3 (Windows, macOS and Linux, x64 and arm64). License: MIT, (c) the Deno authors.
   Source: https://github.com/denoland/deno (tags v2.9.10, v2.8.3)
   Downloaded on first use; not part of the installer.
 - PHP 8.5.14 and 8.4.29 (Windows x64). License: PHP License 3.01; the Zend Engine in it is
