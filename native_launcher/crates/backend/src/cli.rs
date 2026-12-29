@@ -44,7 +44,7 @@
 //! - `sandbox-relay --spec <relay.json>`: a walled run's network relay.
 //! - `sandbox-check [--full] [--cluster] [--mode quick|full|cluster] [--out <report.json>]`:
 //!   this PC's sandbox, line by line (`sandbox::check`).
-//! - `sandbox-close --after <pid> [--vm] [--cluster]`: once that Ducky has closed, stop the
+//! - `sandbox-close --after <pid> [--vm] [--own <chat>,<chat>] [--cluster]`: once that Ducky has closed, stop the
 //!   machines it left on (`sandbox::vm::at_close::hand_over` starts it).
 //! - `--remove-sandbox-vm`: the uninstallers remove Ducky's sandbox VM (`sandbox::vm::uninstall`,
 //!   which refuses while work runs or saved data has no recovery copy).
@@ -106,7 +106,7 @@ pub enum SandboxRole {
     Relay,
     /// `sandbox-check [--full] [--cluster] [--mode …] [--out <report.json>]`.
     Check,
-    /// `sandbox-close --after <pid> [--vm] [--cluster]`: a closed Ducky's machines stop.
+    /// `sandbox-close --after <pid> [--vm] [--own <chat>,<chat>] [--cluster]`: a closed Ducky's machines stop.
     Close,
     /// `--remove-sandbox-vm`: remove Ducky's sandbox VM.
     RemoveVm,
@@ -147,7 +147,7 @@ impl SandboxRole {
             SandboxRole::Exec => Shape { required: none, optional: none, switches: none, program: true },
             SandboxRole::Relay => Shape { required: &["--spec"], optional: none, switches: none, program: false },
             SandboxRole::Check => Shape { required: none, optional: &["--mode", "--out"], switches: &["--full", "--cluster"], program: false },
-            SandboxRole::Close => Shape { required: &["--after"], optional: none, switches: &["--vm", "--cluster"], program: false },
+            SandboxRole::Close => Shape { required: &["--after"], optional: &["--own"], switches: &["--vm", "--cluster"], program: false },
             SandboxRole::RemoveVm => Shape { required: none, optional: none, switches: none, program: false },
         }
     }

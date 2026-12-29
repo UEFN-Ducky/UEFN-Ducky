@@ -10,7 +10,7 @@
 //! Everything here blocks (it runs programs): call it from `spawn_blocking` or a thread.
 #![allow(clippy::disallowed_methods)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -141,6 +141,56 @@ fn start_gate(missing: Option<String>, moving: bool, disk: impl FnOnce() -> Resu
     disk().or_else(|why| refused(why, "Wait until the change is done."))
 }
 
+/// Which of Ducky's Linux machines: the one all chats share, or a chat's own.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Machine {
+    Shared,
+    /// By its chat's id, checked ([`Machine::own`]): it names a folder.
+    Own(String),
+}
+
+/// The folder in Ducky's data that holds the chats' own machines, one folder per chat.
+const OWN_MACHINES: &str = "machines";
+
+impl Machine {
+    /// The own machine of `chat`; None for an id that can't be a folder's name.
+    pub fn own(chat: &str) -> Option<Machine> {
+        let plain = (1..=64).contains(&chat.len()) && chat.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        plain.then(|| Machine::Own(chat.to_string()))
+    }
+
+    /// The chat it belongs to; None for the shared one.
+    pub fn chat(&self) -> Option<&str> {
+        match self {
+            Machine::Shared => None,
+            Machine::Own(chat) => Some(chat),
+        }
+    }
+
+    /// Its data root under Ducky's own, `app_data`. Everything of a machine is named by this
+    /// folder: its Lima or WSL name, profile, locks and notes.
+    pub fn root(&self, app_data: &Path) -> PathBuf {
+        match self {
+            Machine::Shared => app_data.to_path_buf(),
+            Machine::Own(chat) => app_data.join(OWN_MACHINES).join(chat),
+        }
+    }
+}
+
+/// The own machines that have a folder in `app_data`, chosen now or left by an earlier run.
+#[allow(clippy::disallowed_methods)] // one folder list, from blocking threads
+pub fn own_machines_in(app_data: &Path) -> Vec<Machine> {
+    let entries = std::fs::read_dir(app_data.join(OWN_MACHINES)).into_iter().flatten().flatten();
+    let mut found: Vec<Machine> = entries.filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir())).filter_map(|e| Machine::own(e.file_name().to_str()?)).collect();
+    found.sort();
+    found
+}
+
+/// The shared machine and every own one on this PC. A folder list; starts nothing.
+pub fn kept_machines() -> Vec<Machine> {
+    std::iter::once(Machine::Shared).chain(own_machines_in(&MachineOptions::this_ducky().data_dir)).collect()
+}
+
 /// Ducky's folders the engine lives in. Never a sandbox's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -156,6 +206,17 @@ pub struct Paths {
 impl Paths {
     pub fn this_ducky() -> Paths {
         Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: MachineOptions::this_ducky().data_dir, lima_home: super::macos::lima_home() }
+    }
+
+    /// `machine`'s folders: its own data root, with the shared tools and Lima home.
+    pub fn of(machine: &Machine) -> Paths {
+        let shared = Paths::this_ducky();
+        Paths { app_data: machine.root(&shared.app_data), ..shared }
+    }
+
+    /// How the machine of these folders is made ([`super::windows::at`] takes it too).
+    pub fn options(&self) -> MachineOptions {
+        MachineOptions { data_dir: self.app_data.clone(), ..MachineOptions::this_ducky() }
     }
 
     /// Ducky's own pinned `limactl`, where `macos::setup_lima` downloads it. Never PATH's.
@@ -299,8 +360,27 @@ fn saved_bring_up(dir: &Path) -> Option<serde_json::Value> {
 /// one still uses it.
 const USERS_LOCK: &str = "users.lock";
 
-/// This process's share of the machine's [`USERS_LOCK`].
-static USER: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// What this process keeps about one machine, whichever [`PodmanDriver`] asks ([`here`]).
+#[derive(Default)]
+struct Here {
+    /// This process's share of the machine's [`USERS_LOCK`].
+    user: Mutex<Option<std::fs::File>>,
+    /// A look at the machine and its stop never overlap (Windows). `podman machine list` asks WSL
+    /// whether the distro runs, then runs a command in it (`wsl -d <distro> sh`): a stop that ends
+    /// between the two has that command boot the distro again, with nothing left to stop it
+    /// (walls soak-x64: the VM back up a minute after its idle stop).
+    looking: std::sync::RwLock<()>,
+    /// [`PodmanDriver::mounted_here`] was answered for the machine as it runs now. Off, its mount is
+    /// gone: another program can boot the distro next, without Ducky's folder and without what keeps
+    /// it on, and it reads Ready like Ducky's own start.
+    mount_asked: std::sync::atomic::AtomicBool,
+}
+
+/// The one [`Here`] of the machine whose bring-up folder is `dir`.
+fn here(dir: PathBuf) -> Arc<Here> {
+    static ALL: Mutex<BTreeMap<PathBuf, Arc<Here>>> = Mutex::new(BTreeMap::new());
+    Arc::clone(ALL.lock().unwrap_or_else(|p| p.into_inner()).entry(dir).or_default())
+}
 
 #[allow(clippy::disallowed_methods)] // a small file, from a driver thread
 fn open_users_lock(dir: &Path) -> Option<std::fs::File> {
@@ -1109,6 +1189,7 @@ pub(super) fn block_limited<T>(limit: Duration, work: impl std::future::Future<O
 }
 
 pub struct PodmanDriver {
+    pub which: Machine,
     pub os: Os,
     pub paths: Paths,
     pub machine: String,
@@ -1116,11 +1197,39 @@ pub struct PodmanDriver {
 
 impl PodmanDriver {
     pub fn new(os: Os, paths: Paths) -> PodmanDriver {
-        PodmanDriver { os, machine: machine_for(os, &paths), paths }
+        PodmanDriver { which: Machine::Shared, os, machine: machine_for(os, &paths), paths }
     }
 
     pub fn for_this_ducky() -> PodmanDriver {
         PodmanDriver::new(Os::current(), Paths::this_ducky())
+    }
+
+    pub fn for_machine(which: &Machine) -> PodmanDriver {
+        PodmanDriver { which: which.clone(), ..PodmanDriver::new(Os::current(), Paths::of(which)) }
+    }
+
+    fn here(&self) -> Arc<Here> {
+        here(self.bring_up_dir())
+    }
+
+    /// [`may_start`] for this machine. A change of the shared machine's disk is nothing to a
+    /// chat's own one; a drive that is away or a move of the data folder is.
+    fn may_start(&self) -> VmResult<()> {
+        match self.which {
+            Machine::Shared => may_start(),
+            Machine::Own(_) => start_gate(place::missing(), place::moving(), || Ok(())),
+        }
+    }
+
+    /// The engine client folders every other machine of this Ducky runs on: they share the tools
+    /// folder, so this one's update never removes them.
+    fn clients_of_others(&self) -> Vec<PathBuf> {
+        let base = MachineOptions::this_ducky().data_dir;
+        let roots = kept_machines().into_iter().map(|machine| machine.root(&base)).filter(|root| *root != self.paths.app_data);
+        roots
+            .filter_map(|root| upgrade::read_record(&upgrade::record_path(&root)))
+            .flat_map(|record| std::iter::once(record.current.dir).chain(record.rollback.map(|client| client.dir)))
+            .collect()
     }
 
     /// `podman.exe` of one unpacked client folder (`<tools>/podman-<version>`).
@@ -1142,9 +1251,9 @@ impl PodmanDriver {
         let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the PC.".into() };
         // A removal outside this process took the name file: set up the machine this engine looks for.
         super::windows::keep_name(&windows_data(&self.paths), &self.machine);
-        let answer = block_limited(SETUP_LIMIT, super::windows::ensure_ready())?;
+        let answer = block_limited(SETUP_LIMIT, super::windows::at(self.paths.options(), super::windows::ensure_ready()))?;
         // The VM status shows Windows' safety flags (drives hidden, host blocked, bridges), ready or not.
-        super::record_safety(&answer);
+        super::record_safety_of(&self.which, &answer);
         save_bring_up(&self.bring_up_dir(), &answer);
         match answer["ok"] == true {
             true => Ok(()),
@@ -1164,7 +1273,7 @@ impl PodmanDriver {
         }
         let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the computer.".into() };
         let answer = block_limited(patience(LIMA_SETUP_LIMIT), super::macos::setup_lima(&self.machine))?;
-        super::record_safety(&answer);
+        super::record_safety_of(&self.which, &answer);
         save_bring_up(&self.bring_up_dir(), &answer);
         match answer["ok"] == true {
             true => Ok(()),
@@ -1198,7 +1307,7 @@ impl PodmanDriver {
         let up = state_from(self.os, &self.machine, &self.probe()) == MachineState::Ready && self.folder_shown();
         if up {
             if let Some(answer) = saved_bring_up(&self.bring_up_dir()) {
-                super::record_safety(&answer);
+                super::record_safety_of(&self.which, &answer);
             }
         }
         up
@@ -1252,13 +1361,7 @@ impl PodmanDriver {
     }
 }
 
-/// A look at the machine and its stop never overlap (Windows). `podman machine list` asks WSL
-/// whether the distro runs, then runs a command in it (`wsl -d <distro> sh`): a stop that ends
-/// between the two has that command boot the distro again, with nothing left to stop it
-/// (walls soak-x64: the VM back up a minute after its idle stop).
-static LOOKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// [`LOOKING`] covers this process only: a look of another Ducky can still boot the distro right
+/// [`Here::looking`] covers this process only: a look of another Ducky can still boot the distro right
 /// after its stop, and whoever copies or swaps its disk next finds it in use. Ended again until
 /// two looks find it off. True: it was back.
 fn end_while_back(back: &dyn Fn() -> bool, end: &dyn Fn() -> bool, pause: Duration) -> bool {
@@ -1278,14 +1381,10 @@ fn end_while_back(back: &dyn Fn() -> bool, end: &dyn Fn() -> bool, pause: Durati
     was
 }
 
-/// [`PodmanDriver::mounted_here`] was answered for the machine as it runs now. Off, its mount is
-/// gone: another program can boot the distro next, without Ducky's folder and without what keeps
-/// it on, and it reads Ready like Ducky's own start.
-static MOUNT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 impl Driver for PodmanDriver {
     fn probe(&self) -> Probes {
         let mut p = Probes::default();
+        let here = self.here();
         match self.os {
             Os::Windows => {
                 p.wsl = Some(self.wsl());
@@ -1300,7 +1399,7 @@ impl Driver for PodmanDriver {
                 if !p.tool {
                     return p;
                 }
-                let _looking = LOOKING.read().unwrap_or_else(|p| p.into_inner());
+                let _looking = here.looking.read().unwrap_or_else(|p| p.into_inner());
                 p.machines = self.run_tool(&["machine", "list", "--format", "json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
             }
             // KVM and QEMU first (files only): without them no Lima call runs.
@@ -1337,7 +1436,7 @@ impl Driver for PodmanDriver {
         match running {
             Some(true) => (p.info_ok, p.info_refused) = self.info(),
             Some(false) if self.os == Os::Windows => {
-                MOUNT_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
+                here.mount_asked.store(false, std::sync::atomic::Ordering::SeqCst);
                 p.distro_word = Some(self.distro_word());
             }
             _ => {}
@@ -1346,7 +1445,7 @@ impl Driver for PodmanDriver {
     }
 
     fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()> {
-        may_start()?;
+        self.may_start()?;
         self.forget_volumes();
         if let Some(hook) = SET_UP_HOOK.get() {
             return hook(self.os, &self.paths, &self.machine, progress);
@@ -1360,7 +1459,7 @@ impl Driver for PodmanDriver {
     }
 
     fn start(&self) -> VmResult<()> {
-        may_start()?;
+        self.may_start()?;
         self.forget_volumes();
         let bring_up = || match self.os {
             // Its start also repairs the mount, host block, bridges and engine.
@@ -1376,10 +1475,11 @@ impl Driver for PodmanDriver {
     fn stop(&self) -> VmResult<()> {
         match self.os {
             Os::Windows => {
-                let _alone = LOOKING.write().unwrap_or_else(|p| p.into_inner());
-                MOUNT_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
+                let here = self.here();
+                let _alone = here.looking.write().unwrap_or_else(|p| p.into_inner());
+                here.mount_asked.store(false, std::sync::atomic::Ordering::SeqCst);
                 // Meant to stop: nothing noted before it comes back by itself.
-                super::windows::forget_stopped();
+                super::windows::at_once(self.paths.options(), super::windows::forget_stopped);
                 let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
                 // Ducky's own distro, never another one or all of WSL.
                 let end = || {
@@ -1411,7 +1511,7 @@ impl Driver for PodmanDriver {
     // isn't noticed. A false sends one start (`windows_ready` mounts this folder and keeps a
     // machine on that another program booted), never a start per job.
     fn mounted_here(&self) -> bool {
-        if self.os != Os::Windows || MOUNT_ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self.os != Os::Windows || self.here().mount_asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return true;
         }
         // Asked under the engine's own lock: never waits here. Several processes that each
@@ -1438,15 +1538,15 @@ impl Driver for PodmanDriver {
     }
 
     fn note_user(&self) {
-        note_user_in(&USER, &self.bring_up_dir());
+        note_user_in(&self.here().user, &self.bring_up_dir());
     }
 
     fn let_go(&self) {
-        drop(USER.lock().unwrap_or_else(|p| p.into_inner()).take());
+        drop(self.here().user.lock().unwrap_or_else(|p| p.into_inner()).take());
     }
 
     fn others_use(&self) -> bool {
-        others_use_in(&USER, &self.bring_up_dir())
+        others_use_in(&self.here().user, &self.bring_up_dir())
     }
 
     fn bringing_up_elsewhere(&self) -> bool {
@@ -1483,13 +1583,13 @@ impl Driver for PodmanDriver {
         let exe = Self::client_exe(&record.current);
         let _ = std::fs::write(windows_data(&self.paths).join("podman-exe"), exe.to_string_lossy().as_bytes());
         // `switch` only moved after recovery was verified.
-        upgrade::remove_old(&self.paths.tools_root, "podman", record, &[], true);
+        upgrade::remove_old(&self.paths.tools_root, "podman", record, &self.clients_of_others(), true);
     }
 
     fn set_up_before(&self) -> bool {
         match self.os {
             // `windows.rs`'s marker that its machine was made: a stat, no process.
-            Os::Windows => super::windows::machine_exists(),
+            Os::Windows => super::windows::at_once(self.paths.options(), super::windows::machine_exists),
             Os::MacOs | Os::Linux => self.paths.lima_home.join(&self.machine).is_dir(),
         }
     }
@@ -1526,7 +1626,7 @@ impl upgrade::Machine for WinMachine<'_> {
 
     fn stop(&mut self) -> Result<(), String> {
         // A machine that could not be started again is not stopped for an update.
-        may_start().map_err(|e| e.to_string())?;
+        self.driver.may_start().map_err(|e| e.to_string())?;
         match self.driver.stop() {
             Ok(()) => Ok(()),
             // Already stopped counts as stopped; a machine that doesn't say so may still run.
@@ -1536,7 +1636,7 @@ impl upgrade::Machine for WinMachine<'_> {
     }
 
     fn start_with(&mut self, client: &upgrade::Client) -> Result<(), String> {
-        may_start().map_err(|e| e.to_string())?;
+        self.driver.may_start().map_err(|e| e.to_string())?;
         self.driver.forget_volumes();
         let args = super::windows::start_args(&self.driver.machine);
         let _held = super::docker_name::held_for(&args);
@@ -2250,6 +2350,11 @@ impl VmEngine {
             self.idle.mark_stopped();
             self.driver.let_go();
             self.inventory_sleeping();
+            if self.os == Os::Windows {
+                // WSL's distros share one control-group tree: the end of one can take the engine
+                // of another down with it. Their next job looks before it runs.
+                every_started().iter().filter(|(_, other)| !std::ptr::eq(Arc::as_ptr(other), self)).for_each(|(_, other)| other.look_again());
+            }
         } else {
             // It may still run, and get new volumes.
             self.driver.forget_volumes();
@@ -2337,6 +2442,13 @@ impl VmEngine {
         }
     }
 
+    /// What was read of the machine a moment ago counts no more.
+    fn look_again(&self) {
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        w.ready_at = None;
+        w.off_at = None;
+    }
+
     /// This engine is stopping its machine right now.
     pub fn stopping(&self) -> bool {
         self.work.lock().is_ok_and(|w| w.job == Some(Job::Stopping))
@@ -2347,7 +2459,7 @@ impl Health for VmEngine {
     fn state(&self) -> EngineState {
         match self.work.lock().ok().and_then(|w| w.job) {
             Some(Job::Starting | Job::SettingUp) => return EngineState::Starting,
-            // On its way to asleep, said without a look ([`LOOKING`]): a job waits the stop out,
+            // On its way to asleep, said without a look ([`Here::looking`]): a job waits the stop out,
             // then wakes the machine.
             Some(Job::Stopping) => return EngineState::Sleeping,
             _ => {}
@@ -2377,9 +2489,14 @@ impl VmEngine {
     /// A look begun before this engine's last start or stop ended is never the answer
     /// ([`look_this_round`]). ponytail: a machine stopped or started outside Ducky while a
     /// look is slow reads as it was one look ago; the job that follows says so. Only this
-    /// Ducky's own engine (the one a thread can reach); any other looks directly.
+    /// Ducky's own engines (those a thread can reach); any other looks directly.
     fn state_looked(&self) -> MachineState {
         static LOOK: super::pod_stats::Look<(u64, MachineState)> = super::pod_stats::Look::new();
+        let own = own_engines().values().copied().find(|own| std::ptr::eq(Arc::as_ptr(&own.engine), self));
+        if let Some(own) = own {
+            return look_this_round(&own.look, [STATE_LOOK, CALL_LIMIT * 3], move || own.engine.round(), move || own.engine.machine_state())
+                .unwrap_or_else(|| self.machine_state());
+        }
         let Some(me) = started().filter(|global| std::ptr::eq(Arc::as_ptr(global), self)) else {
             return self.machine_state();
         };
@@ -2427,9 +2544,54 @@ pub fn global() -> &'static Arc<VmEngine> {
     GLOBAL.get_or_init(|| {
         let driver = PodmanDriver::for_this_ducky();
         let engine = VmEngine::new(driver.os, driver.machine.clone(), Box::new(driver), PATIENCE, super::idle::setting());
-        super::idle::watch(Arc::clone(&engine));
+        super::idle::watch(Arc::clone(&engine), Machine::Shared);
         engine
     })
+}
+
+/// The engine of a chat's own machine.
+struct OwnEngine {
+    engine: Arc<VmEngine>,
+    look: super::pod_stats::Look<(u64, MachineState)>,
+}
+
+/// The own machines this run has made an engine for, by chat.
+// ponytail: each entry is leaked (a look's thread needs it for good), a few hundred bytes per
+// chat that ever used a machine of its own in this run.
+fn own_engines() -> std::sync::MutexGuard<'static, BTreeMap<String, &'static OwnEngine>> {
+    static OWN: Mutex<BTreeMap<String, &'static OwnEngine>> = Mutex::new(BTreeMap::new());
+    OWN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// `machine`'s engine; the first call for a machine starts its idle watch, never the machine.
+pub fn engine_of(machine: &Machine) -> Arc<VmEngine> {
+    let Machine::Own(chat) = machine else { return Arc::clone(global()) };
+    let mut own = own_engines();
+    if let Some(kept) = own.get(chat) {
+        return Arc::clone(&kept.engine);
+    }
+    let driver = PodmanDriver::for_machine(machine);
+    let engine = VmEngine::new(driver.os, driver.machine.clone(), Box::new(driver), PATIENCE, super::idle::setting());
+    // The shared inventory lists the shared machine: another one's start and stop say nothing about it.
+    let _ = engine.inventory_source.set(Box::new(|| None));
+    own.insert(chat.clone(), Box::leak(Box::new(OwnEngine { engine: Arc::clone(&engine), look: super::pod_stats::Look::new() })));
+    drop(own);
+    super::idle::watch(Arc::clone(&engine), machine.clone());
+    engine
+}
+
+/// `engine` is the one this run uses for `machine`: false once the machine was removed.
+pub(super) fn is_current(machine: &Machine, engine: &Arc<VmEngine>) -> bool {
+    match machine {
+        Machine::Shared => true,
+        Machine::Own(chat) => own_engines().get(chat).is_some_and(|own| Arc::ptr_eq(&own.engine, engine)),
+    }
+}
+
+/// The engines this run has made, the shared one first. Makes none.
+pub fn every_started() -> Vec<(Machine, Arc<VmEngine>)> {
+    let shared = started().map(|engine| (Machine::Shared, Arc::clone(engine)));
+    shared.into_iter().chain(own_engines().iter().map(|(chat, own)| (Machine::Own(chat.clone()), Arc::clone(&own.engine)))).collect()
 }
 
 /// The engine when this run made one (never makes it).
@@ -2543,7 +2705,7 @@ pub(crate) mod tests {
         assert_eq!(done.ok(), Some(7));
         let late = std::thread::spawn(|| block_limited(Duration::from_millis(20), std::future::pending::<()>())).join().expect("no panic");
         assert!(matches!(late, Err(VmError::TimedOut { after }) if after == Duration::from_millis(20)), "a wait past its limit is TimedOut");
-        assert!(include_str!("engine.rs").contains("let answer = block_limited(SETUP_LIMIT, super::windows::ensure_ready())?;"), "windows_ready waits through block_limited");
+        assert!(include_str!("engine.rs").contains("let answer = block_limited(SETUP_LIMIT, super::windows::at(self.paths.options(), super::windows::ensure_ready()))?;"), "windows_ready waits through block_limited");
     }
 
     fn paths() -> Paths {
@@ -2691,11 +2853,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_chats_own_machine_has_its_own_name_folder_and_locks_and_the_shared_one_keeps_its_own() {
+        let shared = Paths::this_ducky();
+        // The shared one: exactly the names and folders of a Ducky without own machines.
+        assert_eq!(Paths::of(&Machine::Shared), shared);
+        assert_eq!(shared.app_data, crate::app_data_dir());
+        assert_eq!(shared.options(), MachineOptions::this_ducky());
+        let one = |chat: &str| Machine::own(chat).unwrap();
+        let (a, b) = (Paths::of(&one("chat-a")), Paths::of(&one("chat-b")));
+        assert_eq!(a.app_data, shared.app_data.join("machines").join("chat-a"));
+        assert_eq!((&a.tools_root, &a.lima_home), (&shared.tools_root, &shared.lima_home), "one download, one Lima home");
+        for os in [Os::Linux, Os::MacOs] {
+            let names: HashSet<String> = [&shared, &a, &b].map(|paths| machine_for(os, paths)).into();
+            assert_eq!(names.len(), 3, "{names:?}");
+            assert!(names.contains(&machine_name(&crate::app_data_dir())));
+            assert!(names.iter().all(|name| super::super::uninstall::is_duckys_machine(name)), "a removal knows them: {names:?}");
+            let locks: HashSet<PathBuf> = [&shared, &a, &b].map(|paths| PodmanDriver::new(os, paths.clone()).bring_up_dir()).into();
+            assert_eq!(locks.len(), 3, "{locks:?}");
+        }
+        // An id names a folder: never one outside `machines`.
+        for bad in ["", "..", "a/b", r"a\b", "a.b", "C:", "a b", &"x".repeat(65)] {
+            assert_eq!(Machine::own(bad), None, "{bad:?}");
+        }
+        assert_eq!((Machine::Shared.chat(), one("chat-a").chat()), (None, Some("chat-a")));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn own_machines_are_found_again_by_their_folders() {
+        let data = lock_dir("kept");
+        assert!(own_machines_in(&data).is_empty());
+        for dir in ["chat-b", "chat-a", "not a chat"] {
+            std::fs::create_dir_all(data.join("machines").join(dir)).unwrap();
+        }
+        std::fs::write(data.join("machines").join("file"), "").unwrap();
+        assert_eq!(own_machines_in(&data), [Machine::Own("chat-a".into()), Machine::Own("chat-b".into())]);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn one_machine_stops_while_the_other_runs() {
+        let ((a, first), (b, second)) = (engine(Duration::ZERO, Duration::from_secs(10)), engine(Duration::ZERO, Duration::from_secs(10)));
+        no_inventory(&a);
+        no_inventory(&b);
+        assert_eq!((a.ensure_ready(), b.ensure_ready()), (Ok(()), Ok(())));
+        let _busy = b.hold();
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(a.stop_if_idle(later) && !b.stop_if_idle(later), "each has its own idle time and holds");
+        assert_eq!((first.stops.load(Ordering::SeqCst), second.stops.load(Ordering::SeqCst)), (1, 0));
+        assert_eq!((a.machine_state(), b.machine_state()), (MachineState::Stopped, MachineState::Ready));
+        // The share of the machine that says who uses it is per machine too.
+        let (one, two) = (lock_dir("one"), lock_dir("two"));
+        note_user_in(&here(one.clone()).user, &one);
+        assert!(here(one.clone()).user.lock().unwrap().is_some() && here(two).user.lock().unwrap().is_none());
+        drop(here(one.clone()).user.lock().unwrap().take());
+        let _ = std::fs::remove_dir_all(&one);
+    }
+
+    #[test]
+    fn a_read_from_before_another_machines_stop_is_looked_at_again() {
+        let (e, _fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert!(e.ready_lately());
+        e.look_again();
+        assert!(!e.ready_lately());
+    }
+
+    #[test]
     fn windows_ready_records_the_safety_flags() {
         let source = include_str!("engine.rs");
         let start = source.find("fn windows_ready(&self)").expect("windows_ready");
         let body = &source[start..start + source[start..].find("\n    }\n").expect("end of windows_ready")];
-        let recorded = body.find("super::record_safety(&answer)").expect("the answer is recorded");
+        let recorded = body.find("super::record_safety_of(&self.which, &answer)").expect("the answer is recorded");
         assert!(recorded > body.find("super::windows::ensure_ready()").expect("Windows' ensure_ready"));
         assert!(recorded < body.find("match answer").expect("the match on the answer"), "before ok and refusal split");
         assert_eq!(body.matches("ensure_ready()").count(), 1, "no extra start");
@@ -2994,7 +3226,7 @@ pub(crate) mod tests {
     fn where_the_engine_has_no_machine_nothing_is_stopped() {
         // Every real OS has a machine now: Linux's is its Lima VM.
         for os in [Os::Linux, Os::Windows, Os::MacOs] {
-            assert!(PodmanDriver { os, paths: Paths::this_ducky(), machine: "x".into() }.has_machine(), "{os:?}");
+            assert!(PodmanDriver { which: Machine::Shared, os, paths: Paths::this_ducky(), machine: "x".into() }.has_machine(), "{os:?}");
         }
         let (e, fake) = tests::engine(Duration::ZERO, Duration::from_secs(10));
         *fake.state.lock().unwrap() = (true, true);
@@ -3882,15 +4114,17 @@ pub(crate) mod tests {
     fn a_look_and_a_stop_of_the_windows_machine_never_overlap() {
         let source = include_str!("engine.rs").replace("\r\n", "\n");
         let driver = &source[source.find("impl Driver for PodmanDriver {").unwrap()..];
-        for (lock, call) in [("LOOKING.read()", r#"&["machine", "list""#), ("LOOKING.write()", r#"&["machine", "stop""#)] {
+        for (lock, call) in [("looking.read()", r#"&["machine", "list""#), ("looking.write()", r#"&["machine", "stop""#)] {
             let at = driver.find(lock).unwrap_or_else(|| panic!("{lock}"));
             let held = &driver[at..];
             // No block ends between the two, so the lock is still held at the call.
             assert!(held.find(call).is_some_and(|called| !held[..called].contains('}')), "{lock} is held for {call}");
         }
         // The lock itself: a stop waits for the look in flight, the next look for the stop.
-        let look = LOOKING.read().unwrap_or_else(|p| p.into_inner());
-        assert!(LOOKING.try_write().is_err(), "a stop waits for a look in flight");
+        let (one, two) = (here(lock_dir("looking")), here(lock_dir("looking")));
+        let look = one.looking.read().unwrap_or_else(|p| p.into_inner());
+        assert!(one.looking.try_write().is_err(), "a stop waits for a look in flight");
+        assert!(two.looking.try_write().is_ok(), "another machine's stop does not");
         drop(look);
     }
 
@@ -3929,8 +4163,8 @@ pub(crate) mod tests {
     fn a_machine_that_was_off_is_asked_for_its_mount_again() {
         let source = include_str!("engine.rs").replace("\r\n", "\n");
         let driver = &source[source.find("impl Driver for PodmanDriver {").unwrap()..];
-        let again = "MOUNT_ASKED.store(false";
-        for (from, to) in [("Some(false) if self.os == Os::Windows", "self.distro_word()"), ("LOOKING.write()", "\"machine\", \"stop\"")] {
+        let again = "mount_asked.store(false";
+        for (from, to) in [("Some(false) if self.os == Os::Windows", "self.distro_word()"), ("looking.write()", "\"machine\", \"stop\"")] {
             let part = &driver[driver.find(from).unwrap()..];
             assert!(part[..part.find(to).unwrap()].contains(again), "{from}");
         }

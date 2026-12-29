@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::contracts::{EngineState, Health};
-use super::engine::{self, Driver, PodmanDriver, VmEngine};
+use super::engine::{self, Driver, Machine, PodmanDriver, VmEngine};
 use crate::sandbox::health_watch;
 
 /// The idle time until Settings is read (`sandbox_idle_stop_minutes`' default).
@@ -23,6 +23,8 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// The shortest wait between two looks, so a stop that can't happen yet (a job in flight) is
 /// never asked in a busy loop.
 pub const LOOK_AT_LEAST: Duration = Duration::from_secs(1);
+/// How long after a network change the PC's addresses are read for an own machine's block.
+const NETWORK_SETTLES: Duration = Duration::from_secs(5);
 /// How long after start-up a machine left running is looked for.
 pub const LEFT_RUNNING_AFTER: Duration = Duration::from_secs(60);
 
@@ -186,22 +188,37 @@ fn clock_of(engine: &VmEngine) -> Arc<Idle> {
 /// it has been idle long enough ([`Idle::next_look`]). A look that comes far too late is a PC
 /// that slept: the sleep is taken out of the idle time before the stop is judged, and
 /// `health_watch` repairs what a sleep or another network broke.
+///
+/// Every machine has a watch of its own. A chat's own machine has its block of the PC's addresses
+/// made again after a network change here, and its watch ends once the machine was removed.
 #[allow(clippy::disallowed_methods)] // the sleep is on its own thread
-pub fn watch(engine: Arc<VmEngine>) {
+pub fn watch(engine: Arc<VmEngine>, machine: Machine) {
     let _ = std::thread::Builder::new().name("sandbox-vm-idle".into()).spawn(move || {
         let clock = clock_of(&engine);
         let mut way_out = health_watch::WayOut::now();
         loop {
             let (wait, before) = (engine.next_idle_look(Instant::now()), health_watch::Mark::now());
             std::thread::sleep(wait);
+            if !engine::is_current(&machine, &engine) {
+                return;
+            }
+            let shared = machine == Machine::Shared;
             if let Some(gap) = before.gap(health_watch::Mark::now(), wait) {
                 clock.slept(gap.counted);
-                health_watch::woke(gap);
+                if shared {
+                    health_watch::woke(gap);
+                }
             }
             if way_out.changed(health_watch::way_out()) {
-                health_watch::network_changed();
+                if shared {
+                    health_watch::network_changed();
+                } else {
+                    // The new network needs a moment, as in `health_watch`.
+                    std::thread::sleep(NETWORK_SETTLES);
+                    super::vm_of(&machine).block_pc_again();
+                }
             }
-            if !engine.stop_if_idle(Instant::now()) && clock.used() {
+            if !engine.stop_if_idle(Instant::now()) && clock.used() && shared {
                 super::memory_back::tick();
             }
         }
@@ -227,7 +244,7 @@ pub fn applied() -> u64 {
 /// Use Settings' idle time (`sandbox::settings::take_effect`): after each save. An engine made
 /// later reads it through [`setting`]; a running one changes now.
 pub fn apply_setting(after: Duration) {
-    apply_to(&SETTING, engine::started().map(|e| &**e), after, None);
+    apply_to(&SETTING, &every_engine(), after, None);
 }
 
 /// [`apply_setting`] for start-up's settings read, begun after `since` applies ([`applied`]).
@@ -236,31 +253,35 @@ pub fn apply_setting(after: Duration) {
 /// `review_a_stack_keeps_the_vm_up`: `idle_due` false with nothing held, two minutes after
 /// `down`). False when it was left.
 pub fn apply_setting_since(since: u64, after: Duration) -> bool {
-    apply_to(&SETTING, engine::started().map(|e| &**e), after, Some(since))
+    apply_to(&SETTING, &every_engine(), after, Some(since))
 }
 
-fn apply_to(slot: &Slot, engine: Option<&VmEngine>, after: Duration, since: Option<u64>) -> bool {
+fn every_engine() -> Vec<Arc<VmEngine>> {
+    engine::every_started().into_iter().map(|(_, engine)| engine).collect()
+}
+
+fn apply_to(slot: &Slot, engines: &[Arc<VmEngine>], after: Duration, since: Option<u64>) -> bool {
     // One lock over the check and the engine's change, so two applies land in their order.
     let mut s = slot.lock().unwrap_or_else(|p| p.into_inner());
     if since.is_some_and(|since| since != s.0) {
         return false;
     }
     *s = (s.0 + 1, Some(after));
-    if let Some(engine) = engine {
-        engine.set_idle_time(after);
-    }
+    engines.iter().for_each(|engine| engine.set_idle_time(after));
     true
 }
 
 /// At start-up: 60 s later, if Ducky's Podman or Lima folder exists, a machine an earlier
-/// run left running gets the idle timer (Linux's Lima VM too). A PC that never used the VM
-/// runs no program.
+/// run left running gets the idle timer (Linux's Lima VM too), a chat's own one as well. A PC
+/// that never used the VM runs no program.
 #[allow(clippy::disallowed_methods)] // the sleep is on its own thread
 pub fn check_left_running_soon() {
     let _ = std::thread::Builder::new().name("sandbox-vm-left-running".into()).spawn(|| {
         std::thread::sleep(LEFT_RUNNING_AFTER);
-        if PodmanDriver::for_this_ducky().set_up_before() {
-            engine::global().check_left_running(Instant::now());
+        for machine in engine::kept_machines() {
+            if PodmanDriver::for_machine(&machine).set_up_before() {
+                engine::engine_of(&machine).check_left_running(Instant::now());
+            }
         }
     });
 }
@@ -440,15 +461,20 @@ mod tests {
     fn saving_30_minutes_changes_the_running_engines_idle_time() {
         let slot = Mutex::new((0, None));
         let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
-        assert!(apply_to(&slot, Some(&e), Duration::from_secs(30 * 60), None));
+        let (own, own_fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        assert!(apply_to(&slot, &[Arc::clone(&e), Arc::clone(&own)], Duration::from_secs(30 * 60), None));
         assert_eq!(slot.lock().unwrap().1, Some(Duration::from_secs(30 * 60)), "an engine made later reads it");
         assert_eq!(e.ensure_ready(), Ok(()));
         let t0 = Instant::now();
         assert!(!e.stop_if_idle(t0 + Duration::from_secs(11 * 60)), "ten minutes is no longer the idle time");
         assert!(e.stop_if_idle(t0 + Duration::from_secs(31 * 60)));
         assert_eq!(fake.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A second machine has the same setting and its own clock.
+        assert_eq!(own.ensure_ready(), Ok(()));
+        assert!(!own.stop_if_idle(t0 + Duration::from_secs(11 * 60)));
+        assert_eq!(own_fake.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
         // No engine yet: only the slot changes.
-        assert!(apply_to(&slot, None, Duration::from_secs(60), None));
+        assert!(apply_to(&slot, &[], Duration::from_secs(60), None));
         assert_eq!(slot.lock().unwrap().1, Some(Duration::from_secs(60)));
     }
 
@@ -458,16 +484,16 @@ mod tests {
         let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
         // Start-up counts, then reads the settings on its own task; meanwhile 20 s is applied.
         let since = slot.lock().unwrap().0;
-        assert!(apply_to(&slot, Some(&e), Duration::from_secs(20), None));
+        assert!(apply_to(&slot, &[Arc::clone(&e)], Duration::from_secs(20), None));
         // The read ends with the saved 10 minutes: older than the 20 s, so it is left.
-        assert!(!apply_to(&slot, Some(&e), IDLE_AFTER, Some(since)), "the read began before the 20 s");
+        assert!(!apply_to(&slot, &[Arc::clone(&e)], IDLE_AFTER, Some(since)), "the read began before the 20 s");
         assert_eq!(slot.lock().unwrap().1, Some(Duration::from_secs(20)));
         assert_eq!(e.ensure_ready(), Ok(()));
         assert!(e.stop_if_idle(Instant::now() + Duration::from_secs(21)), "the engine still stops after 20 s");
         assert_eq!(fake.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
         // Nothing applied while it read: start-up's value counts.
         let since = slot.lock().unwrap().0;
-        assert!(apply_to(&slot, None, IDLE_AFTER, Some(since)));
+        assert!(apply_to(&slot, &[], IDLE_AFTER, Some(since)));
         assert_eq!(slot.lock().unwrap().1, Some(IDLE_AFTER));
     }
 }

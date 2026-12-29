@@ -106,6 +106,7 @@ pub mod net_log;
 pub mod net_rules;
 pub mod notices;
 pub mod own_distro;
+pub mod own_machine;
 pub mod place;
 pub mod platform_notice;
 pub mod proxy;
