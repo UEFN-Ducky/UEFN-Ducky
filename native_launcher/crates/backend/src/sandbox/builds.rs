@@ -833,8 +833,8 @@ pub fn cancel(engine: &dyn Engine, conv_id: &str, id: u64) -> Result<(), String>
     vm_build::cancel(engine, &OperationKey(record.job.clone()))
 }
 
-/// How long the pull of one missing base may take.
-pub const BASE_PULL_TIMEOUT: Duration = Duration::from_secs(900);
+/// How long the pull of one missing base may take: only a cap, one that goes silent ends by itself.
+pub const BASE_PULL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Every `FROM` base the VM doesn't have yet is pulled before the build, through the same
 /// registry port (`resolver`, S7.18) and grants as a run's pull: `podman build --pull=never`

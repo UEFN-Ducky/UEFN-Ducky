@@ -17,7 +17,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
@@ -44,7 +44,7 @@ const PIDS: u32 = 512;
 const QUICK: Duration = Duration::from_secs(60);
 /// The first one also pulls the scanner.
 const STATUS_LIMIT: Duration = Duration::from_secs(5 * 60);
-const UPDATE_LIMIT: Duration = Duration::from_secs(15 * 60);
+const UPDATE_LIMIT: Duration = scan::UPDATE_LIMIT;
 const SAVE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const LIST_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// The client outlives the container's own time cap by this, so Podman's answer is heard.
@@ -327,9 +327,10 @@ fn save_args(machine: Option<&str>, folder: &str, id: &str) -> Vec<String> {
 
 /// One podman call's stdout, or the last line it said.
 fn podman(run: &Runner, args: Vec<String>, limit: Duration) -> Result<String, String> {
+    let began = Instant::now();
     match run(&args, limit) {
         Ok((true, out, _)) => Ok(out),
-        Ok((false, _, said)) => Err(said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("it gave no reason").to_string()),
+        Ok((false, _, said)) => Err(scan::last_words(&said, began.elapsed(), limit)),
         Err(why) => Err(why),
     }
 }

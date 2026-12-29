@@ -620,7 +620,9 @@ pub type Runner = Box<dyn Fn(&[String], Duration) -> Result<(bool, String, Strin
 const TIMED_OUT: &str = "timed out";
 const VM_NOT_UP: &str = "Ducky's Linux VM isn't running, so the image can't be checked or pulled. Run it again: a run wakes the VM.";
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
-const MANIFEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// The whole download of an image by its name (see `manifest`). Only a cap: one that goes silent
+/// ends by itself, and a slow one that is cut off starts again from nothing.
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// The pause before a pull that read as offline is tried once more.
 const OFFLINE_RETRY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
 static AUTH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1797,6 +1799,22 @@ mod tests {
         assert_eq!(asleep.manifest(&r, "linux/amd64", None).err(), Some(PullError::Other(VM_NOT_UP.into())), "a stopped VM is not 'offline'");
         let up = PodmanClient::new(std::env::temp_dir(), refused(), Box::new(|| true));
         assert_eq!(up.manifest(&r, "linux/amd64", None).err(), Some(PullError::Offline));
+    }
+
+    /// A Mac's slow VM needed more than ten minutes for Grafana's image and was cut off each time.
+    #[test]
+    fn a_slow_download_by_name_gets_an_hour() {
+        let given = Arc::new(Mutex::new(Duration::ZERO));
+        let seen = given.clone();
+        let run: Runner = Box::new(move |args, left| {
+            if args[0] == "pull" {
+                *seen.lock().unwrap() = left;
+            }
+            Ok((true, "sha256:b5 linux/amd64\n".into(), String::new()))
+        });
+        let client = PodmanClient::new(std::env::temp_dir(), run, Box::new(|| true));
+        assert!(client.manifest(&Reference::parse("grafana/grafana"), "linux/amd64", None).is_ok());
+        assert!(*given.lock().unwrap() > Duration::from_secs(55 * 60), "a slow connection is cut off");
     }
 
     #[test]
