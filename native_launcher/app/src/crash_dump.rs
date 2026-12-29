@@ -12,6 +12,10 @@
 //! the process it reads, and one frozen while it held the heap's lock left the process hanging
 //! instead of ending (Dec 23 2026, in these tests).
 //!
+//! Its other threads run on while the dump is written. One that loads or unloads a DLL in that
+//! moment makes MiniDumpWriteDump fail with ERROR_BAD_LENGTH (40 of 150 dumps of a process that
+//! did so all the time, Dec 29 2026), so a failed dump is tried again.
+//!
 //! The filter allocates nothing (the heap may be what broke): the folder's name and the command's
 //! start are made at install, the rest is written into fixed buffers. Not covered: a
 //! `panic = "abort"` build ends with `__fastfail`, which skips every filter; WebView2's processes
@@ -109,8 +113,8 @@ pub fn install(_folder: &std::path::Path, _role: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn write_for(_args: &[std::ffi::OsString]) -> bool {
-    false
+pub fn write_for(_args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(windows)]
@@ -118,12 +122,13 @@ mod win {
     use super::{command, compose, DUMP_FLAGS, PREFIX, WRITE_FLAG};
     use std::cell::UnsafeCell;
     use std::ffi::{c_void, OsString};
+    use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     type Handle = *mut c_void;
     type Filter = unsafe extern "system" fn(*mut c_void) -> i32;
@@ -140,6 +145,9 @@ mod win {
     const READ_PROCESS: u32 = 0x0010 | 0x0040 | 0x0400;
     /// How long a crashed process waits for its dump before it ends without one.
     const WRITE_LIMIT_MS: u32 = 10_000;
+    /// How long a dump that failed is tried again, well inside [`WRITE_LIMIT_MS`].
+    const RETRY_FOR: Duration = Duration::from_secs(3);
+    const RETRY_PAUSE: Duration = Duration::from_millis(20);
     /// The longest path the filter builds; a deeper folder gets no dump.
     const PATH_UNITS: usize = 1024;
     const COMMAND_UNITS: usize = 4096;
@@ -276,31 +284,42 @@ mod win {
     }
 
     /// The second process: `args` are the crashed process' id, its crashing thread, where its
-    /// exception lies (0: a dump with none) and the file. True when the dump was written.
-    pub fn write_for(args: &[OsString]) -> bool {
+    /// exception lies (0: a dump with none) and the file. An error is what Windows said last.
+    pub fn write_for(args: &[OsString]) -> io::Result<()> {
         let number = |at: usize| args.get(at)?.to_str()?.parse::<u64>().ok();
-        let (Some(pid), Some(thread), Some(pointers), Some(path)) = (number(0), number(1), number(2), args.get(3)) else { return false };
-        let Some(write) = mini_dump_write_dump() else { return false };
+        let (Some(pid), Some(thread), Some(pointers), Some(path)) = (number(0), number(1), number(2), args.get(3)) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let write = mini_dump_write_dump().ok_or_else(io::Error::last_os_error)?;
         let name: Vec<u16> = path.encode_wide().chain([0]).collect();
         let info = ExceptionInfo { thread_id: thread as u32, pointers: pointers as *mut c_void, client_pointers: 1 };
         let info: *const ExceptionInfo = if pointers == 0 { null() } else { &info };
+        // SAFETY: a plain Win32 call; the handle is closed once, below.
+        let process = unsafe { OpenProcess(READ_PROCESS, 0, pid as u32) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
         // SAFETY: plain Win32 calls on handles this function owns; `pointers` is only read in the
         // other process (client_pointers).
-        let written = unsafe {
-            let process = OpenProcess(READ_PROCESS, 0, pid as u32);
-            if process.is_null() {
-                return false;
-            }
+        let once = || unsafe {
             let file = CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, null(), CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null_mut());
-            let opened = !file.is_null() && file as isize != -1;
-            let written = opened && write(process, pid as u32, file, DUMP_FLAGS, info, null(), null()) != 0;
-            if opened {
-                CloseHandle(file);
+            if file.is_null() || file as isize == -1 {
+                return Err(io::Error::last_os_error());
             }
-            CloseHandle(process);
-            written
+            let done = write(process, pid as u32, file, DUMP_FLAGS, info, null(), null()) != 0;
+            let said = io::Error::last_os_error(); // before CloseHandle leaves its own
+            CloseHandle(file);
+            if done { Ok(()) } else { Err(said) }
         };
-        if !written {
+        let began = Instant::now();
+        let mut written = once();
+        while written.is_err() && began.elapsed() < RETRY_FOR {
+            std::thread::sleep(RETRY_PAUSE);
+            written = once();
+        }
+        // SAFETY: opened above, not used after this.
+        unsafe { CloseHandle(process) };
+        if written.is_err() {
             let _ = std::fs::remove_file(path); // half a dump reads as a broken one
         }
         written
@@ -338,6 +357,7 @@ mod tests {
         use super::super::*;
         use backend::api::reports::minidump;
         use std::ffi::OsString;
+        use std::io::Read;
         use std::path::Path;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
@@ -349,6 +369,8 @@ mod tests {
         extern "system" {
             fn SetErrorMode(mode: u32) -> u32;
             fn RaiseException(code: u32, flags: u32, count: u32, args: *const usize);
+            fn LoadLibraryW(name: *const u16) -> isize;
+            fn FreeLibrary(module: isize) -> i32;
         }
 
         fn scratch(name: &str) -> PathBuf {
@@ -374,7 +396,21 @@ mod tests {
                 return;
             }
             let args: Vec<OsString> = std::env::args_os().collect();
-            assert!(write_for(&args[args.len() - 4..]), "{args:?}");
+            write_for(&args[args.len() - 4..]).unwrap_or_else(|e| panic!("{e}: {args:?}"));
+        }
+
+        /// Not a real test: loads and unloads a DLL until its input ends, for
+        /// `a_process_that_loads_and_unloads_a_dll_still_gets_its_dump`.
+        #[test]
+        fn library_child() {
+            if std::env::var_os(CHILD_ENV).is_none() {
+                return;
+            }
+            let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+            std::thread::spawn(move || loop {
+                unsafe { FreeLibrary(LoadLibraryW(name.as_ptr())) };
+            });
+            let _ = std::io::stdin().read(&mut [0u8]);
         }
 
         /// Not a real test: crashes on purpose when `a_crash_leaves_a_dump_the_crash_report_reads` starts it.
@@ -441,7 +477,29 @@ mod tests {
             assert_eq!((info.unreadable.clone(), info.code), (None, None), "{info:?}");
             assert!(minidump::summary(&info).ends_with(": no exception recorded"));
             // A process that is gone leaves no half-written file.
-            assert!(!write_for(&["0".into(), "0".into(), "0".into(), dir.join("none.dmp").into()]) && !dir.join("none.dmp").exists());
+            assert!(write_for(&["0".into(), "0".into(), "0".into(), dir.join("none.dmp").into()]).is_err() && !dir.join("none.dmp").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Tried once each, about one in four of these dumps failed with ERROR_BAD_LENGTH.
+        #[test]
+        fn a_process_that_loads_and_unloads_a_dll_still_gets_its_dump() {
+            let dir = scratch("library");
+            let path = dir.join(file_name("test", 1));
+            let mut busy = Command::new(std::env::current_exe().unwrap());
+            let mut busy = busy.args(only("library_child")).env(CHILD_ENV, &dir).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(500)); // its test harness starts first
+            let pid = busy.id().to_string();
+            let failed: Vec<String> = (0..25)
+                .filter_map(|_| write_for(&[pid.as_str().into(), "0".into(), "0".into(), path.clone().into()]).err())
+                .map(|e| e.to_string())
+                .collect();
+            let still_runs = busy.try_wait().unwrap().is_none();
+            drop(busy.stdin.take());
+            let _ = busy.wait();
+            assert!(still_runs, "the busy process ended too early");
+            assert!(failed.is_empty(), "{} of 25: {failed:?}", failed.len());
+            assert_eq!(minidump::read(&path).unreadable, None);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
