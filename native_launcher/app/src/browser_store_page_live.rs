@@ -52,9 +52,15 @@ fn link() -> String {
 /// a label of its own.
 const BUTTON: &str = "[...document.querySelectorAll('button')].find(b=>!b.closest('header,[role=banner],a')&&!b.getAttribute('aria-label')&&b.getClientRects().length&&/chrome|edge/i.test(b.innerText))";
 
+/// Google shows a sign-in bubble over the button now and then, which a person closes first: what
+/// lies over the button is taken away, or the press lands there.
 fn press() {
     session::ask(&page(), "Emulation.setFocusEmulationEnabled", json!({"enabled": true}), |_| ());
-    let at = eval(&format!("(()=>{{const r={BUTTON}.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]}})()"));
+    let at = eval(&format!(
+        r#"(()=>{{const b={BUTTON},r=b.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+for(let i=0;i<9;i++){{const top=document.elementFromPoint(x,y);if(!top||b.contains(top)||top.contains(b))break;top.remove()}}
+return [x,y]}})()"#
+    ));
     for (kind, button) in [("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")] {
         let mouse = json!({"type": kind, "x": at[0], "y": at[1], "button": button, "clickCount": 1});
         session::ask(&page(), "Input.dispatchMouseEvent", mouse, |_| ());
