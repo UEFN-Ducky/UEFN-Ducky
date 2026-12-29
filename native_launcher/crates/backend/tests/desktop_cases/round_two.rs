@@ -1743,7 +1743,8 @@ fn knock(address: &str, method: &str, path: &str, body: &Value) -> R<Http> {
         }
         let _ = tx.send(raw);
     });
-    let raw = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| format!("{method} {path}: no answer at {address} within 30 s"))?;
+    let limit = 30 * SLOWER;
+    let raw = rx.recv_timeout(Duration::from_secs(limit)).map_err(|_| format!("{method} {path}: no answer at {address} within {limit} s"))?;
     parse_http(&raw).ok_or_else(|| format!("{method} {path}: no HTTP answer at {address}"))
 }
 
@@ -1752,20 +1753,43 @@ fn knock(address: &str, method: &str, path: &str, body: &Value) -> R<Http> {
 #[ignore = "live: needs Ducky's Linux VM"]
 fn next_the_engine_door_refuses_privileged() {
     let Some(d) = Duck::start("next_the_engine_door_refuses_privileged", vm_shared) else { return };
-    let image = d.image();
+    // The build brings the public image into the VM; what it built is the chat's own.
+    let (of_a_chat, public) = (d.image(), base());
     d.later("sandbox_engine_door", json!({"action": "off"}));
     let on = d.done("sandbox_engine_door", json!({"action": "on"})).to_string();
     let address = on.split('"').find(|word| word.starts_with("npipe:") || word.starts_with("unix:")).unwrap_or_else(|| panic!("no address: {on}")).to_string();
     let ping = wait_for("the engine's answer", SOON, || knock(&address, "GET", "/_ping", &Value::Null)).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!((ping.status, ping.body.trim()), (200, "OK"), "the door leads to the engine");
 
-    for (word, wish) in [("privileged", json!({"Privileged": true})), ("host", json!({"NetworkMode": "host"}))] {
-        let name = format!("{}-{word}", d.run.ns);
-        let made = knock(&address, "POST", &format!("/v1.41/containers/create?name={name}"), &json!({"Image": image, "HostConfig": wish})).unwrap_or_else(|why| panic!("{why}"));
-        assert!(made.status >= 400, "{word} went through: {}", made.body);
-        assert!(made.body.to_ascii_lowercase().contains(word), "the refusal does not say why: {}", made.body);
-        let there = knock(&address, "GET", &format!("/v1.41/containers/{name}/json"), &Value::Null).unwrap();
-        assert_eq!(there.status, 404, "{word}: a container was made");
+    let ask = |method: &str, path: &str, body: Value| knock(&address, method, &format!("/v1.41/containers/{path}"), &body).unwrap_or_else(|why| panic!("{why}"));
+    let create = |name: &str, image: &str, wish: &Value| ask("POST", &format!("create?name={name}"), json!({"Image": image, "Cmd": ["sleep", "300"], "HostConfig": wish}));
+
+    // Without a wish the same request makes a container that runs: what is refused below is
+    // refused for its wish and nothing else.
+    let plain = format!("{}-plain", d.run.ns);
+    let made = create(&plain, &public, &json!({}));
+    assert_eq!(made.status, 201, "a plain container: {}", made.body);
+    let started = ask("POST", &format!("{plain}/start"), Value::Null);
+    assert_eq!(started.status, 204, "its start: {}", started.body);
+    let seen = ask("GET", &format!("{plain}/json"), Value::Null);
+    assert!(seen.status == 200 && seen.body.contains("\"Running\":true"), "it runs: {} {}", seen.status, seen.body);
+    let gone = ask("DELETE", &format!("{plain}?force=true"), Value::Null);
+    assert!(gone.status < 300, "its removal: {} {}", gone.status, gone.body);
+
+    // No name holds a word of a reason: a refusal that only repeats the name must not pass.
+    let refused = [
+        (&public, json!({"Privileged": true}), "HostConfig.Privileged"),
+        (&public, json!({"CapAdd": ["SYS_ADMIN"]}), "HostConfig.CapAdd"),
+        (&public, json!({"NetworkMode": "host"}), "the VM's own network"),
+        (&public, json!({"Binds": ["/etc:/pc"]}), "only a sandbox's work or downloads folder"),
+        (&of_a_chat, json!({}), "one of Ducky's chats"),
+    ];
+    for (n, (image, wish, why)) in refused.iter().enumerate() {
+        let name = format!("{}-no-{n}", d.run.ns);
+        let made = create(&name, image, wish);
+        assert_eq!(made.status, 403, "{wish} went through: {}", made.body);
+        assert!(made.body.contains(why), "{wish}: the refusal does not say why: {}", made.body);
+        assert_eq!(ask("GET", &format!("{name}/json"), Value::Null).status, 404, "{wish}: a container was made");
     }
     d.finish();
 }
