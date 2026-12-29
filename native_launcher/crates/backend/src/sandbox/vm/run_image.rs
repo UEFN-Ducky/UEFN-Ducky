@@ -962,7 +962,7 @@ pub(crate) mod tests {
 
     /// As `registry::PodmanClient`: the VM's image store is only read while the engine is up,
     /// and nothing can be pulled (the PC is offline).
-    struct StoreInTheVm<'a>(&'a super::super::FakeEngine);
+    pub struct StoreInTheVm<'a>(pub &'a super::super::FakeEngine);
 
     impl Resolver for StoreInTheVm<'_> {
         fn resolve(&self, _owner: &OwnerKey, _image: &str) -> Result<Resolved, Unresolved> {

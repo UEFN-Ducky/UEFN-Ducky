@@ -608,8 +608,12 @@ fn all_vars(ctx: &Ctx, project: &str, spec: &Spec) -> BTreeMap<String, String> {
 /// named data and creates `container`. Returns the spec as created (image id, host ports).
 fn make(ctx: &Ctx, spec: &Spec, container: &str) -> Result<Spec, Problem> {
     validate(spec)?;
-    run_image::ensure_ready(ctx.engine)?;
+    let engine = run_image::ensure_ready(ctx.engine)?;
     let mut service = checked(ctx, spec)?;
+    // As a run does: the image check asks the machine's own Podman and wakes nothing, so a
+    // create on a sleeping machine was refused, each time it was asked again.
+    let _held = engine.hold();
+    engine.wake().map_err(|error| error.to_string())?;
     let owner = OwnerKey::new(ctx.chat, ctx.chat);
     // A call that names no project (a row's Stop, a remount) is the chat's own.
     let project = if ctx.project.is_empty() { ctx.chat } else { ctx.project };
@@ -1579,7 +1583,7 @@ pub fn saved_reply(name: &str, result: Result<Status, Problem>) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::vm::run_image::tests::{said, Recorder, Registry, CLOSED, FUSE, NO_RULES, UNSIGNED};
+    use super::super::vm::run_image::tests::{said, Recorder, Registry, StoreInTheVm, CLOSED, FUSE, NO_RULES, UNSIGNED};
     use super::super::vm::{EngineState, FakeEngine};
     use super::*;
     use std::sync::Arc;
@@ -1782,6 +1786,17 @@ mod tests {
             assert!(argv.iter().any(|a| a == want), "{want} in {argv:?}");
         }
         assert!(!argv.iter().any(|a| a == "--privileged" || a.starts_with("--network")));
+    }
+
+    #[test]
+    fn a_create_on_a_sleeping_machine_wakes_it_before_the_image_check() {
+        let (w, p) = (world(), podman(EngineState::Ready, "", ""));
+        let asleep = FakeEngine::sleeping();
+        let store = StoreInTheVm(&asleep);
+        let c = Ctx { engine: Some(&asleep), resolver: &store, ..ctx(&w, &p, CapsLevel::Total) };
+        assert_eq!(create(&c, &web()), Ok(Status::Created));
+        assert_eq!(asleep.starts(), 1);
+        assert_eq!(w.saved.get("chat-1", "web").unwrap().spec.image_id, "sha256:7");
     }
 
     #[test]
