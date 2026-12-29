@@ -47,7 +47,8 @@ pub struct Sample {
     pub processes: u64,
     pub handles: u64,
     pub threads: u64,
-    /// The threads by name (evidence only, not judged): says which one a count more is.
+    /// The threads by name, on Linux what is open too (evidence only, not judged): says which
+    /// one a count more is.
     pub thread_names: String,
     pub disk_bytes: u64,
     /// Measured cache: excluded from disk growth.
@@ -1433,13 +1434,40 @@ fn backend_counts(pid: u32) -> (u64, u64, u64, String) {
     }
     if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
         let field = |k: &str| status.lines().find(|l| l.starts_with(k)).map_or(0, |l| num(l[k.len()..].trim_end_matches("kB")));
-        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |d| d.count() as u64);
+        let open = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+        let open: Vec<String> = open.map(|fd| std::fs::read_link(fd.path()).unwrap_or_default().to_string_lossy().into_owned()).collect();
         let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten();
         let names = by_name(tasks.map(|t| std::fs::read_to_string(t.path().join("comm")).unwrap_or_default().trim().to_string()));
-        return (field("VmRSS:") << 10, fds, field("Threads:"), names);
+        return (field("VmRSS:") << 10, handles(&open), field("Threads:"), format!("{names} | {}", by_name(open.iter().map(|to| kind(pid, to)))));
     }
     let out = run_for(Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]), Duration::from_secs(30));
     (out.map_or(0, |o| num(&String::from_utf8_lossy(&o.stdout)) << 10), 0, 0, String::new())
+}
+
+/// The handles that count. SQLite keeps the database file of a closed connection open while
+/// another connection holds a lock (closing it would drop that lock) and gives it to the next
+/// one: a file then has more handles than connections (one `-wal` each), never more than were
+/// open at once. Up to four of those are no growth.
+fn handles(open: &[String]) -> u64 {
+    let of = |name: &str| open.iter().filter(|to| *to == name).count() as u64;
+    let databases: BTreeSet<&str> = open.iter().filter_map(|to| to.strip_suffix("-wal")).collect();
+    let kept: u64 = databases.iter().map(|db| of(db).saturating_sub(of(&format!("{db}-wal"))).min(4)).sum();
+    open.len() as u64 - kept
+}
+
+/// What a handle leads to, for a failure's text: a file's name, a socket's ports and state
+/// (`08`: the other side closed it and this one did not).
+fn kind(pid: u32, to: &str) -> String {
+    let Some(inode) = to.strip_prefix("socket:[").and_then(|rest| rest.strip_suffix(']')) else {
+        return if to.starts_with("pipe:") { "pipe".into() } else { to.rsplit('/').next().unwrap_or_default().into() };
+    };
+    for (net, at) in [("tcp", 9), ("tcp6", 9), ("unix", 6)] {
+        let table = std::fs::read_to_string(format!("/proc/{pid}/net/{net}")).unwrap_or_default();
+        let Some(row) = table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w.get(at) == Some(&inode)) else { continue };
+        let port = |hex: &str| hex.rsplit(':').next().and_then(|p| u32::from_str_radix(p, 16).ok()).unwrap_or_default();
+        return if net == "unix" { format!("unix {}", row.get(7).unwrap_or(&"(no path)")) } else { format!("{net} {}-{} state {}", port(row[1]), port(row[2]), row[3]) };
+    }
+    "socket".into()
 }
 
 /// `tokio-rt-worker x9, sandbox-vm-idle x1`: each name once, with how many threads have it.
@@ -1482,6 +1510,22 @@ fn thread_name(id: u32) -> String {
 #[cfg(not(windows))]
 fn thread_name(_id: u32) -> String {
     String::new() // read from /proc by the caller
+}
+
+#[test]
+fn soak_a_file_sqlite_keeps_for_its_next_connection_is_no_growth() {
+    let open = |files: usize, connections: usize| {
+        let mut all = vec!["/d/ducky.db".to_string(); files];
+        all.extend(vec!["/d/ducky.db-wal".to_string(); connections]);
+        all.extend(["/d/ducky.db-shm", "/d/users.lock", "pipe:[7]", "pipe:[8]"].map(String::from));
+        handles(&all)
+    };
+    let settled = open(6, 6);
+    assert_eq!(settled, 16);
+    assert_eq!(open(7, 6), settled, "one kept file");
+    assert_eq!(open(7, 7), settled + 2, "one more connection counts");
+    assert_eq!(open(56, 6), settled + 46, "a file left open at each cycle counts");
+    assert_eq!((kind(0, "/d/ducky.db").as_str(), kind(0, "pipe:[7]").as_str(), kind(0, "socket:[9]").as_str()), ("ducky.db", "pipe", "socket"));
 }
 
 #[test]
@@ -1607,8 +1651,8 @@ fn soak_live_restart_cycles_leave_no_orphans() {
     // Straight to stderr, past the test's capture: a pass shows how close it was too.
     let counts: Vec<String> = judged(&samples, warmup).iter().map(|s| s.threads.to_string()).collect();
     let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("soak: threads per judged cycle: {}\n", counts.join(" ")).as_bytes());
-    let names: Vec<String> = judged(&samples, warmup).iter().map(|s| format!("{:.0} s: {} ({})", s.at.as_secs_f64(), s.threads, s.thread_names)).collect();
-    assert_eq!(findings, vec![], "{case} ({driver})\nthreads per judged cycle:\n{}", names.join("\n"));
+    let names: Vec<String> = judged(&samples, warmup).iter().map(|s| format!("{:.0} s: {} threads, {} handles ({})", s.at.as_secs_f64(), s.threads, s.handles, s.thread_names)).collect();
+    assert_eq!(findings, vec![], "{case} ({driver})\nper judged cycle:\n{}", names.join("\n"));
 }
 
 /// Stopped for `DUCKY_SOAK_MINUTES` (default 120; less is partial), sampled every
