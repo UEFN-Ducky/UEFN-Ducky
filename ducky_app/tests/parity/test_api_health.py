@@ -358,6 +358,10 @@ def test_a_report_of_this_pc_has_the_same_parts_and_reads_the_same_files(health,
     # Rust only: the ended programs Windows still holds; elsewhere none are counted.
     ended = ours["pc"].pop("ended_held")
     assert ended >= 0 if sys.platform == "win32" else ended == 0
+    # Rust only: what the system may still promise to programs, where it keeps a limit: always on
+    # Windows, elsewhere both numbers or neither.
+    left, limit = (ours["pc"].pop(key, None) for key in ("promise_left_gb", "promise_limit_gb"))
+    assert 0 <= left <= limit if sys.platform == "win32" else (left is None) == (limit is None)
     assert list(ours) == list(theirs)
     for part in ("app", "pc", "storage", "ducky_total", "tool_fallbacks", "helpers", "other_ducky_processes", "uefn", "findings"):
         _same_shape(ours[part], theirs[part], part)
