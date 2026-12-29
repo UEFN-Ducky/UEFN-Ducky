@@ -2524,7 +2524,7 @@ mod tests {
         let sbx = SandboxWork::new();
         let owner = crate::sandbox::paths::owner_of(&sbx.1);
         let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false).unwrap();
-        let (argv, _) = crate::sandbox::vm::shell::terminal(&owner, &sandbox, &sbx.1, "bash", &[], || Ok(crate::sandbox::vm::guest::BoxReady::Ready(format!("ducky-{owner}"))), duckys_podman).unwrap();
+        let (argv, _) = crate::sandbox::vm::shell::terminal(&owner, &sandbox, &sbx.1, "bash", &[], || Ok(crate::sandbox::vm::guest::BoxReady::Ready(format!("ducky-{owner}"))), || duckys_podman(&owner)).unwrap();
         assert_eq!(argv[..2], words(&["/ducky/tools/podman", "exec"]));
         assert_eq!(argv[argv.len() - 3..], [format!("ducky-{owner}"), "bash".into(), "-l".into()]);
     }
