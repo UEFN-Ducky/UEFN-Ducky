@@ -617,6 +617,9 @@ jobs:
       REQUIRES: ${{ matrix.requires }}
       MAY_BE_UNSUPPORTED: ${{ matrix.may_be_unsupported }}
       DUCKY_WALLS_CASE: ${{ matrix.case }}
+      # Building the backend and its tests with debug info ran the ARM machines out of memory:
+      # GitHub then switches them off ("The runner has received a shutdown signal").
+      CARGO_PROFILE_DEV_DEBUG: "0"
       DUCKY_WALLS_NO_MEMCG: ${{ matrix.no_memcg }}
     steps:
       - uses: actions/checkout@v5
