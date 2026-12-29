@@ -67,6 +67,7 @@ pub mod wsl;
 // One file per feature: `tab` answers the panel, `agent` an agent's tool.
 pub mod all_logs;
 pub mod autostart;
+pub mod backup_schedule;
 pub mod bake;
 pub mod base_update;
 pub mod build_checks;
@@ -106,6 +107,7 @@ pub mod net_log;
 pub mod net_rules;
 pub mod notices;
 pub mod own_distro;
+pub mod own_machine;
 pub mod place;
 pub mod platform_notice;
 pub mod proxy;
@@ -567,9 +569,9 @@ fn add_env_fixes(given: &mut Map<String, Value>, fixes: &[(&str, &str)]) {
     }
 }
 
-/// Git's variables for this chat's runs; none on a system where they come later.
+/// Git's variables for this chat's runs.
 pub(crate) async fn git_vars(conv_id: &str) -> Vec<(String, String)> {
-    if platform_notice::later_here("git_identity").is_some() { Vec::new() } else { git_identity::for_run(conv_id).await }
+    git_identity::for_run(conv_id).await
 }
 
 /// What the person saved for this chat's programs, added to what a start brings itself (which
@@ -586,9 +588,6 @@ pub(crate) fn add_saved(conv_id: &str, given: &mut Map<String, Value>, git: Vec<
 /// At a run's end: what its new commits hold that runs by itself on the PC, and that they are
 /// unsigned where the repo wants signatures. Each is said once.
 async fn work_hints(conv_id: &str) -> Vec<String> {
-    if platform_notice::later_here("run_files").is_some() {
-        return Vec::new();
-    }
     [run_files::hint(conv_id).await, git_identity::hint(conv_id).await].into_iter().flatten().collect()
 }
 
@@ -2319,6 +2318,7 @@ async fn start_what_was_left_on(api: Arc<Api>) {
     let _ = blocking(vm::snapshot::settle_at_start).await;
     cli::listen(&api);
     cleanup_schedule::start();
+    backup_schedule::start();
     autostart::start();
     stack_jobs::start_clock();
     notices::watch_containers();
@@ -4058,7 +4058,7 @@ mod tests {
     fn start_up_goes_on_with_what_was_left_on_and_waits_for_none_of_it() {
         assert!(body_of("fn connect_hooks(api: &Arc<Api>) {").contains("rt.spawn(start_what_was_left_on(Arc::clone(api)));"), "on its own task");
         let body = body_of("async fn start_what_was_left_on(api: Arc<Api>) {");
-        for start in ["blocking(vm::snapshot::settle_at_start)", "notices::watch_containers();", "publish::follow_containers();", "cli::listen(&api);", "cleanup_schedule::start();", "autostart::start();", "stack_jobs::start_clock();", "blocking(file_sync::resume)", "models::resume().await;", "engine_door::at_start().await;", "ssh_door::at_start().await;"] {
+        for start in ["blocking(vm::snapshot::settle_at_start)", "notices::watch_containers();", "publish::follow_containers();", "cli::listen(&api);", "cleanup_schedule::start();", "backup_schedule::start();", "autostart::start();", "stack_jobs::start_clock();", "blocking(file_sync::resume)", "models::resume().await;", "engine_door::at_start().await;", "ssh_door::at_start().await;"] {
             assert!(body.contains(start), "start_up must call {start}");
         }
     }

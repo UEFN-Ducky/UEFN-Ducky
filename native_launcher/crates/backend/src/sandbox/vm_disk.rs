@@ -36,9 +36,6 @@ const SETTING: &str = "sandbox_vm_disk_gb";
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    if let Some(no) = super::platform_notice::later_here("vm_disk") {
-        return no;
-    }
     if let Ok(saved) = crate::api::settings::load(&api).await {
         apply_setting(saved.get(SETTING).as_f64().unwrap_or(0.0) as u32);
     }
@@ -429,8 +426,17 @@ impl Machine for Live {
     }
 
     fn trim(&self) -> Result<(), String> {
-        guest(&self.driver, true, "fstrim -v /", DISK_LIMIT).map(drop)
+        guest(&self.driver, true, "fstrim -v /", DISK_LIMIT).map(drop).map_err(no_trim)
     }
+}
+
+/// `fstrim`'s refusal in words: whether a virtual disk hands blocks back is up to what runs the
+/// VM (macOS' own on a Mac).
+fn no_trim(error: String) -> String {
+    if error.contains("not supported") {
+        return "This PC's virtual disk can't hand unused space back. Nothing was changed; the VM uses that space again for new files.".into();
+    }
+    error
 }
 
 fn wsl_size_args(machine: &str, gb: u32) -> [String; 4] {
@@ -1332,6 +1338,13 @@ mod tests {
     fn only_duckys_machine_is_named_and_wsl_is_never_shut_down() {
         assert_eq!(wsl_size_args("uefn-ducky-1a", 60), ["--manage", "podman-uefn-ducky-1a", "--resize", "60GB"]);
         assert_eq!(lima_size_args("ducky-1", 60), ["edit", "--tty=false", "--disk=60", "ducky-1"]);
+        // A Mac's disk is Lima's as well.
+        let seen = Reading { size: Some(20 * GIB), used: Some(4 * GIB), file: Some(6 * GIB), at: 1.0 };
+        assert_eq!((smallest_gb(Os::MacOs, &seen, 20), smallest_gb(Os::MacOs, &seen, 20)), (Some(20), smallest_gb(Os::Linux, &seen, 20)));
+        assert!(size_refusal(Os::MacOs, 40, &seen, 20, None).is_none(), "it grows, and no WSL is asked for");
+        assert_eq!(size_refusal(Os::MacOs, 12, &seen, 20, None).unwrap()["code"], "only_grows");
+        assert!(no_trim("fstrim: /: the discard operation is not supported (exit code 1)".into()).contains("can't hand unused space back"));
+        assert_eq!(no_trim("the machine is off".into()), "the machine is off");
         let source = include_str!("vm_disk.rs");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(!code.contains("[\"--shutdown\""), "never all of WSL");

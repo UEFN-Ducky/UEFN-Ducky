@@ -129,9 +129,31 @@ fn linux_router(routes: &str) -> Option<String> {
     routes.lines().skip(1).map(|line| line.split_whitespace().collect::<Vec<_>>()).find(|f| f.len() > 2 && f[1] == "00000000").map(|f| format!("{} {}", f[0], f[2]))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// The network this Mac is on now: macOS has no public or private either, so its router names it.
+#[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn home_network() -> Result<Net, String> {
-    Err("Opening a port to the home network comes later on this system.".into())
+    let ip = local_ip().ok_or("This Mac is on no network.")?;
+    let out = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("This Mac's network couldn't be read: {error}"))?;
+    Ok(Net { ip, id: mac_router(&String::from_utf8_lossy(&out.stdout)).ok_or("This Mac's network has no router.")?, public: false })
+}
+
+/// The adapter and router in `route -n get default`. A VPN that takes all traffic has an adapter
+/// and no router there: None, so no port opens to it.
+#[cfg(any(target_os = "macos", test))]
+fn mac_router(text: &str) -> Option<String> {
+    let field = |name: &str| text.lines().filter_map(|line| line.trim().split_once(':')).find(|(key, _)| *key == name).map(|(_, value)| value.trim());
+    let router = field("gateway")?.parse::<Ipv4Addr>().ok()?;
+    Some(format!("{} {router}", field("interface").filter(|adapter| !adapter.is_empty())?))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn home_network() -> Result<Net, String> {
+    Err("Ducky can't read this system's network, so no port opens to it.".into())
 }
 
 fn now_ms() -> u64 {
@@ -622,8 +644,9 @@ fn name_of(row: &Row) -> Option<(u16, String)> {
     Some((first, names::name_for(&row.owner_chat, &detail(row, "project"), &service_of(row))?))
 }
 
-/// The whole list, as the Ports card shows it.
-fn ports_answer(row: &Row, look: &Look, opened: &BTreeMap<u16, (u16, Saved)>, doors: &Doors, name: Option<&(u16, String)>) -> Value {
+/// The whole list, as the Ports card shows it. `hint` stands under the port with a name
+/// ([`names::browser_hint`]).
+fn ports_answer(row: &Row, look: &Look, opened: &BTreeMap<u16, (u16, Saved)>, doors: &Doors, name: Option<&(u16, String)>, hint: Option<&str>) -> Value {
     let all: BTreeSet<u16> = look.made.keys().copied().chain(look.listens.iter().flatten().copied()).chain(opened.keys().copied()).collect();
     let ports: Vec<Value> = all
         .into_iter()
@@ -631,11 +654,12 @@ fn ports_answer(row: &Row, look: &Look, opened: &BTreeMap<u16, (u16, Saved)>, do
             let key = (row.id.clone(), port);
             let made = look.made.get(&port).copied().flatten().filter(|_| look.running);
             let later = opened.get(&port).filter(|_| look.running && made.is_none());
+            let named = name.filter(|(first, _)| made == Some(*first)).map(|(_, link)| link);
             json!({
                 "port": port, "pc_port": made.or(later.map(|(pc, _)| *pc)), "how": made.map(|_| "create").or(later.map(|(_, s)| s.how.as_str())),
-                "note": later.and_then(|(_, s)| s.note.as_deref()),
+                "note": later.and_then(|(_, s)| s.note.as_deref()).or(named.and(hint)),
                 "listening": look.listens.as_ref().map(|l| l.contains(&port)),
-                "name": name.filter(|(first, _)| made == Some(*first)).map(|(_, link)| link), "asked": doors.asked(&key), "lan": doors.shown(&key),
+                "name": named, "asked": doors.asked(&key), "lan": doors.shown(&key),
             })
         })
         .collect();
@@ -774,10 +798,10 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
         return no;
     }
     let id = row.id.clone();
-    match blocking(move || look_at(&id)).await {
-        Ok(look) => {
+    match blocking(move || look_at(&id).map(|look| (look, names::browser_hint()))).await {
+        Ok((look, hint)) => {
             let name = name_of(&row);
-            ports_answer(&row, &look, &PORTS.opened(&row), &DOORS, name.as_ref())
+            ports_answer(&row, &look, &PORTS.opened(&row), &DOORS, name.as_ref(), hint)
         }
         Err(error) => refusal("unavailable", error, None),
     }
@@ -949,6 +973,16 @@ mod tests {
         let routes = "Iface\tDestination\tGateway \tFlags\nwlan0\t0001A8C0\t00000000\t0001\nwlan0\t00000000\t0101A8C0\t0003\n";
         assert_eq!(linux_router(routes).as_deref(), Some("wlan0 0101A8C0"));
         assert_eq!(linux_router("Iface\tDestination\tGateway\n"), None);
+    }
+
+    #[test]
+    fn a_mac_names_a_network_by_its_router() {
+        let home = "   route to: default\ndestination: default\n       mask: default\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire\n       0         0         0         0         0         0      1500         0 \n";
+        assert_eq!(mac_router(home).as_deref(), Some("en0 192.168.1.1"));
+        // A VPN that takes all traffic, a gateway that is no address, and no network at all.
+        assert_eq!(mac_router("   route to: default\ndestination: default\n  interface: utun4\n      flags: <UP,DONE,CLONING,STATIC,GLOBAL>\n"), None);
+        assert_eq!(mac_router("    gateway: link#6\n  interface: en0\n"), None);
+        assert_eq!(mac_router(""), None);
     }
 
     #[test]
@@ -1194,7 +1228,10 @@ mod tests {
         let later = Saved { chat: "chat".into(), container: "shop-web-1".into(), port: 9229, pc: 49213, how: "agent".into(), on: None, note: Some("taken".into()), failed: None };
         let opened = BTreeMap::from([(9229, (49300, later))]);
         let name = (8080, "http://web.shop.localhost".to_string());
-        let out = ports_answer(&row("chat"), &look, &opened, &Doors::default(), Some(&name));
+        let out = ports_answer(&row("chat"), &look, &opened, &Doors::default(), Some(&name), None);
+        let hinted = ports_answer(&row("chat"), &look, &opened, &Doors::default(), Some(&name), Some("not in Safari"));
+        let notes: Vec<&Value> = hinted["ports"].as_array().unwrap().iter().map(|port| &port["note"]).collect();
+        assert_eq!(notes, [&json!("not in Safari"), &Value::Null, &Value::Null, &json!("taken")], "only under the port with a name");
         assert_eq!(out["service"], "web");
         assert_eq!(out["ports"][3], json!({"port": 9229, "pc_port": 49300, "how": "agent", "note": "taken", "listening": false, "name": null, "asked": false, "lan": null}));
         assert_eq!(out["ports"][0], json!({"port": 80, "pc_port": 8080, "how": "create", "note": null, "listening": true, "name": "http://web.shop.localhost", "asked": false, "lan": null}));

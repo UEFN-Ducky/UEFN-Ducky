@@ -524,6 +524,12 @@ export const makeVolumesApi = (chat: () => string): VolumesApi => ({
   detach: (volumeId, target, chatId) => panelCall("sandbox_volume_detach", volumeId, target, chatId),
   restore: (backupId, gen) => volumeToolsApi.restore(backupId, gen),
   backups: (volumeId, cursor) => panelCall("sandbox_backups", volumeId, cursor),
+  schedule: {
+    all: () => volumeToolsApi.schedule("get"),
+    get: (volumeId) => volumeToolsApi.schedule("get", volumeId),
+    set: (volumeId, rule) => volumeToolsApi.schedule("set", volumeId, rule),
+    tryNow: (volumeId) => volumeToolsApi.schedule("try", volumeId),
+  },
   create: (name, project, note) => volumeToolsApi.create(name, project, chat(), note || undefined),
   files: {
     facts: (volumeId) => volumeToolsApi.files(volumeId),
@@ -795,6 +801,7 @@ export const volumeToolsApi = {
   exportFile: method<[volumeId: string]>("sandbox_volume_export"),
   importFile: method<[volumeId: string, identity: string]>("sandbox_volume_import"),
   restore: method<[backupId: string, generation: number]>("sandbox_restore"),
+  schedule: method<[action: string, volumeId?: string, rule?: unknown]>("sandbox_backup_schedule"),
 };
 const place = method<[action: string, folder?: string]>("sandbox_place");
 /** Where the data lives: `placeApi.move("D:/Ducky")` sends `["move", "D:/Ducky"]`. */
@@ -824,6 +831,7 @@ export const systemApi = {
   /** null only looks. */
   slowVm: method<[on: boolean | null]>("sandbox_slow_vm"),
   ownDistro: method<[action: string, distro?: string]>("sandbox_own_distro"),
+  ownMachine: method<[action: string, chatId?: string, own?: boolean]>("sandbox_own_machine"),
   models: method<[action: string, args?: Values | null]>("sandbox_models"),
   migrate: method<[]>("sandbox_vm_migrate"),
   health: method<[]>("sandbox_health"),

@@ -94,7 +94,20 @@ fn resources(name: &str, service: &mut Map<String, Value>, deploy: &Value, notes
     Ok(())
 }
 
-/// `restart` in the file wins over the policy, as in Compose itself.
+/// The word Compose 5 writes into `restart` for this policy: there the policy wins over the
+/// file's own `restart`. It writes none for a policy without a condition or, at `any`, with a
+/// number of tries.
+fn written_by_compose(own: &str, policy: &Value) -> bool {
+    match policy.get("condition").and_then(Value::as_str).unwrap_or_default() {
+        "none" => own == "no",
+        "any" => own == "always" && policy.get("max_attempts").is_none_or(Value::is_null),
+        "on-failure" => own == "on-failure" || own.starts_with("on-failure:"),
+        _ => false,
+    }
+}
+
+/// A `restart` that is there already stays: Compose's own word for the policy, or the file's
+/// where the policy names none. `service_keys::check` holds either to its tries.
 fn restart(name: &str, service: &mut Map<String, Value>, deploy: &Value, notes: &mut Vec<String>) -> Result<(), String> {
     let Some(policy) = deploy.get("restart_policy").filter(|p| !p.is_null()) else { return Ok(()) };
     object_or_none(Some(policy), "deploy.restart_policy")?;
@@ -112,7 +125,10 @@ fn restart(name: &str, service: &mut Map<String, Value>, deploy: &Value, notes: 
         "on-failure" | "any" | "" => format!("on-failure:{tries}"),
         other => return Err(format!("deploy.restart_policy.condition not allowed: {other}")),
     };
-    if service.get("restart").and_then(Value::as_str).is_some_and(|own| !own.is_empty()) {
+    if let Some(own) = service.get("restart").and_then(Value::as_str).filter(|own| !own.is_empty()) {
+        if written_by_compose(own, policy) {
+            return Ok(());
+        }
         notes.push(format!("{name}: deploy.restart_policy is not used: the service has its own restart."));
         return Ok(());
     }
@@ -210,6 +226,20 @@ mod tests {
         assert_eq!(service["restart"], "no");
         assert!(notes[0].contains("its own restart"), "{notes:?}");
         assert!(run(json!({"deploy": {"restart_policy": {"condition": "always"}}})).is_err());
+    }
+
+    #[test]
+    fn the_restart_compose_wrote_for_the_policy_is_not_called_the_files_own() {
+        // What 5.8.1 prints for each: `restart` is the policy's, beside the policy.
+        for (condition, own) in [("any", "always"), ("none", "no"), ("on-failure", "on-failure"), ("on-failure", "on-failure:3")] {
+            let (service, notes) = run(json!({"restart": own, "deploy": {"restart_policy": {"condition": condition}}})).unwrap();
+            assert_eq!((service["restart"].as_str(), notes.len()), (Some(own), 0), "{condition}: {notes:?}");
+        }
+        // No condition, or `any` with a number of tries: 5.8.1 writes none.
+        for (own, policy) in [("no", json!({"delay": "5s"})), ("always", json!({"condition": "any", "max_attempts": 3}))] {
+            let (service, notes) = run(json!({"restart": own, "deploy": {"restart_policy": policy}})).unwrap();
+            assert!(service["restart"] == own && notes[0].contains("its own restart"), "{notes:?}");
+        }
     }
 
     #[test]

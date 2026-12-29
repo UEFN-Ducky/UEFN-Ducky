@@ -1,113 +1,135 @@
-//! One sentence for a feature that comes later on a Mac or on Windows on ARM.
+//! Which sandbox features work on a Mac and on Windows on ARM, and why one doesn't.
 //!
-//! New sandbox features come to Windows (x64) and Linux first. A feature asks [`later_here`]
-//! with its file's name before it does anything; the tab hides a card that gets this answer
-//! (code `unsupported`, `later: true`) and shows [`settings_line`] once, on the Settings page.
+//! A feature asks [`later_here`] with its file's name before it does anything. It gets an answer
+//! only where it is off; the tab hides a card by that answer (code `unsupported`, `later: true`)
+//! and says once, on the Settings page, what is off and why ([`settings_line`]).
 
 use serde_json::Value;
 
 use super::panel::refusal;
+use super::{gpu, wsl};
 
-/// (a feature's file name, what people call it). Only new features: what a Mac could do before
-/// them (containers, stacks, images, the cluster, volumes, backups, logs, stats) is never here.
-const LATER: &[(&str, &str)] = &[
-    ("all_logs", "One view of all logs"),
-    ("autostart", "Starting projects with Ducky"),
-    ("bake", "Building from a bake file"),
-    ("base_update", "The notice about a newer base image"),
-    ("build_cache", "Sharing a build cache through a registry"),
-    ("build_checks", "The Dockerfile check"),
-    ("build_insight", "Build timing"),
-    ("build_secrets", "Using a saved secret in a build"),
-    ("build_ssh", "Using an SSH key in a build"),
-    ("certs", "Trusting your own certificates"),
-    ("cleanup_schedule", "Automatic cleanup"),
-    ("cli", "The sandbox command line"),
-    ("cluster_options", "Choosing the cluster's version and nodes"),
-    ("compose_kube", "Turning a stack into Kubernetes files"),
-    ("compose_watch", "Watch mode"),
-    ("container_life", "Pausing, renaming and saving a container"),
-    ("copy_in", "Copying a file into a container"),
-    ("debug_shell", "The debug shell"),
-    ("devcontainer", "Opening a Dev Container"),
-    ("devices", "Device access"),
-    ("emulation", "Building for other processors"),
-    ("engine_door", "Using Ducky's engine from your own tools"),
-    ("env_store", "Saving variables for a sandbox"),
-    ("extra_folders", "Reading one more folder"),
-    ("file_edit", "Editing files in a container"),
-    ("file_sync", "Fast file sync"),
-    ("git_identity", "Your name on a sandbox's commits"),
-    ("gpu", "GPU access"),
-    ("health_watch", "The sandbox's health report"),
-    ("helm_view", "The Helm list"),
-    ("hub_search", "Docker Hub search"),
-    ("image_detail", "The image detail page"),
-    ("init_project", "Making starter files"),
-    ("key_gate", "Using a key without showing it"),
-    ("kit", "The sandbox file of a repo"),
-    ("mirrors", "Using a registry mirror"),
-    ("models", "Running local AI models"),
-    ("names", "Using names instead of port numbers"),
-    ("net_log", "The connection log"),
-    ("net_rules", "The network rule of a project"),
-    ("networks", "Making and changing networks"),
-    ("new_volume", "Making an empty volume"),
-    ("notices", "The notice at the end of a long job"),
-    ("own_distro", "Using your own WSL distros"),
-    ("place", "Moving the data to another folder"),
-    ("proxy", "Downloading through a proxy"),
-    ("publish", "Opening a port of a running service"),
-    ("reset", "Reset in steps"),
-    ("restore", "Putting a backup back in place"),
-    ("revisions", "The list of saved revisions"),
-    ("run_files", "The notice about files that run by themselves"),
-    ("run_line", "Pasting a docker run line"),
-    ("run_options", "The set of extra options in the run form"),
-    ("runtimes", "Choosing a language's version"),
-    ("sbom", "The package list of an image"),
-    ("scale", "Running copies of a service"),
-    ("scan", "The vulnerability scan"),
-    ("signatures", "The signature check"),
-    ("slow_vm", "The slow VM"),
-    ("snapshot", "Saving the whole sandbox VM"),
-    ("ssh_door", "Opening a Linux sandbox in your editor"),
-    ("stack_jobs", "Running a job in a stack"),
-    ("templates", "Sandbox templates"),
-    ("vm_disk", "Changing the VM's disk size"),
-    ("vm_move", "Moving a project between VMs"),
-    ("volume_tools", "Cloning and browsing a volume"),
-];
-
-/// Templates are the one plural name in the list.
-fn verb(title: &str) -> &'static str {
-    if title.ends_with("templates") { "come" } else { "comes" }
+/// One feature: None = it works on that system, else the sentence that says why it can't. Being
+/// new or untried is no reason that belongs here for good.
+struct Row {
+    /// The feature's file name.
+    id: &'static str,
+    /// What people call it, inside a sentence. Only an off row is ever named.
+    name: &'static str,
+    mac: Option<&'static str>,
+    windows_arm: Option<&'static str>,
 }
 
-/// How the sentence names a system the new features come to later; None = they work there.
-fn later_system(os: &str, arm: bool) -> Option<&'static str> {
+const fn works(id: &'static str) -> Row {
+    Row { id, name: "", mac: None, windows_arm: None }
+}
+
+const NO_KIND: &str = "It needs a cluster, and kind, which makes Ducky's clusters, has no build for Windows on ARM.";
+
+/// Every feature that asks. What a Mac could always do (containers, stacks, images, the cluster,
+/// volumes, backups, logs, stats) never asks and is not here.
+static ROWS: [Row; 66] = [
+    works("all_logs"),
+    works("autostart"),
+    works("bake"),
+    works("base_update"),
+    works("build_cache"),
+    works("build_checks"),
+    works("build_insight"),
+    works("build_secrets"),
+    works("build_ssh"),
+    works("certs"),
+    works("cleanup_schedule"),
+    works("cli"),
+    Row { id: "cluster_options", name: "a cluster's version, nodes and ports", mac: None, windows_arm: Some(NO_KIND) },
+    works("compose_kube"),
+    works("compose_watch"),
+    works("container_life"),
+    works("copy_in"),
+    works("debug_shell"),
+    works("devcontainer"),
+    // `/dev/kvm` is missing on both: `devices` leaves that one out and says why.
+    works("devices"),
+    works("emulation"),
+    works("engine_door"),
+    works("env_store"),
+    works("extra_folders"),
+    works("file_edit"),
+    works("file_sync"),
+    works("git_identity"),
+    Row { id: "gpu", name: "the graphics card in containers", mac: Some(gpu::ON_MAC), windows_arm: None },
+    works("health_watch"),
+    Row { id: "helm_view", name: "the Helm list", mac: None, windows_arm: Some(NO_KIND) },
+    works("hub_search"),
+    works("image_detail"),
+    works("init_project"),
+    works("key_gate"),
+    works("kit"),
+    works("mirrors"),
+    works("models"),
+    works("names"),
+    works("net_log"),
+    works("net_rules"),
+    works("networks"),
+    works("new_volume"),
+    works("notices"),
+    Row { id: "own_distro", name: "your own WSL distros", mac: Some(wsl::NOT_WINDOWS), windows_arm: None },
+    works("place"),
+    works("proxy"),
+    works("publish"),
+    works("reset"),
+    works("restore"),
+    works("revisions"),
+    works("run_files"),
+    works("run_line"),
+    works("run_options"),
+    works("runtimes"),
+    works("sbom"),
+    works("scale"),
+    works("scan"),
+    works("signatures"),
+    works("slow_vm"),
+    works("snapshot"),
+    works("ssh_door"),
+    works("stack_jobs"),
+    works("templates"),
+    works("vm_disk"),
+    works("vm_move"),
+    works("volume_tools"),
+];
+
+/// Why `row` is off on such a PC; None = it works there.
+fn reason(row: &Row, os: &str, arm: bool) -> Option<&'static str> {
     match os {
-        "macos" => Some("Mac"),
-        "windows" if arm => Some("Windows on ARM"),
+        "macos" => row.mac,
+        "windows" if arm => row.windows_arm,
         _ => None,
     }
 }
 
 fn notice(feature: &str, os: &str, arm: bool) -> Option<Value> {
-    let system = later_system(os, arm)?;
-    let (_, title) = LATER.iter().find(|(id, _)| *id == feature)?;
-    let mut out = refusal("unsupported", format!("{title} {} later for {system}. Nothing ran.", verb(title)), Some("Everything else in the Sandbox tab works here as before."));
+    let why = reason(ROWS.iter().find(|row| row.id == feature)?, os, arm)?;
+    let mut out = refusal("unsupported", format!("{why} Nothing ran."), None);
     out["unavailable"] = true.into();
     out["later"] = true.into();
     Some(out)
 }
 
 fn line(os: &str, arm: bool) -> Option<String> {
-    later_system(os, arm).map(|system| format!("New sandbox features come to Windows and Linux first, and later for {system}. What worked here before still works."))
+    let (mut names, mut reasons) = (Vec::new(), Vec::new());
+    for row in &ROWS {
+        let Some(why) = reason(row, os, arm) else { continue };
+        names.push(row.name);
+        if !reasons.contains(&why) {
+            reasons.push(why);
+        }
+    }
+    let system = if os == "macos" { "a Mac" } else { "Windows on ARM" };
+    (!names.is_empty()).then(|| format!("Not on {system}: {}. {}", names.join(", "), reasons.join(" ")))
 }
 
 /// The PC's own CPU is ARM, also when this x64 build runs emulated on it.
-fn arm_pc() -> bool {
+pub fn arm_pc() -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
@@ -120,18 +142,19 @@ fn arm_pc() -> bool {
     cfg!(target_arch = "aarch64")
 }
 
-/// The refusal to answer with on such a PC; None = the feature works here.
+/// The refusal to answer with on a PC where `feature` is off; None = it works here.
 pub fn later_here(feature: &str) -> Option<Value> {
     notice(feature, std::env::consts::OS, arm_pc())
 }
 
-/// The one line for the Settings page on such a PC; None = there is nothing to say.
+/// The Settings page's one line about what is off on this PC and why; None = nothing is.
 pub fn settings_line() -> Option<String> {
     line(std::env::consts::OS, arm_pc())
 }
 
-/// For the features' own tests, which run on a Mac and on Windows on ARM too. There a feature must
-/// answer with its refusal; where it works, all of this is None, false or as strict as before.
+/// For the features' own tests, which run on a Mac and on Windows on ARM too. Where a feature is
+/// off it must answer with its refusal; where it works, all of this is None, false or as strict
+/// as before.
 #[cfg(test)]
 pub mod on_this_pc {
     use super::*;
@@ -141,14 +164,14 @@ pub mod on_this_pc {
         later_here(feature).map(|later| later["error"].as_str().unwrap().to_string())
     }
 
-    /// Whether `feature` comes later here; `out` is then checked to be its refusal.
+    /// Whether `feature` is off here; `out` is then checked to be its refusal.
     pub fn refused(feature: &str, out: &Value) -> bool {
         let Some(later) = later_here(feature) else { return false };
         assert_eq!(*out, later, "{feature}");
         true
     }
 
-    /// Whether a connected call answered for itself: with its own answer, or "comes later" here.
+    /// Whether a connected call answered for itself: with its own answer, or that it is off here.
     pub fn answered(out: &Value) -> bool {
         out["ok"].is_boolean() && (out["unavailable"] != true || (settings_line().is_some() && out["later"] == true))
     }
@@ -158,35 +181,57 @@ pub mod on_this_pc {
 mod tests {
     use super::*;
 
+    fn off(os: &str, arm: bool) -> Vec<&'static str> {
+        ROWS.iter().filter(|row| reason(row, os, arm).is_some()).map(|row| row.id).collect()
+    }
+
     #[test]
     fn windows_x64_and_linux_get_no_notice() {
         for (os, arm) in [("windows", false), ("linux", false), ("linux", true)] {
-            assert!(LATER.iter().all(|(id, _)| notice(id, os, arm).is_none()), "{os} arm={arm}");
+            assert!(ROWS.iter().all(|row| notice(row.id, os, arm).is_none()), "{os} arm={arm}");
             assert!(line(os, arm).is_none(), "{os} arm={arm}");
         }
     }
 
+    /// The whole list of what is off, written down: a new one is a decision, not a slip.
     #[test]
-    fn a_mac_and_windows_on_arm_get_one_sentence() {
-        let mac = notice("gpu", "macos", true).unwrap();
-        assert_eq!(mac["error"], "GPU access comes later for Mac. Nothing ran.");
-        assert_eq!((mac["ok"].clone(), mac["code"].clone(), mac["later"].clone()), (false.into(), "unsupported".into(), true.into()));
-        assert_eq!(notice("gpu", "macos", false).unwrap(), mac, "an Intel Mac reads the same");
-        assert_eq!(notice("templates", "windows", true).unwrap()["error"], "Sandbox templates come later for Windows on ARM. Nothing ran.");
-        assert!(line("macos", true).unwrap().contains("later for Mac"));
+    fn only_these_are_off() {
+        assert_eq!(off("macos", true), ["gpu", "own_distro"]);
+        assert_eq!(off("macos", false), off("macos", true), "an Intel Mac is the same");
+        assert_eq!(off("windows", true), ["cluster_options", "helm_view"]);
     }
 
     #[test]
-    fn what_works_on_a_mac_today_is_not_listed() {
-        for works in ["containers", "stacks", "compose_preview", "image_archive", "builds", "registry", "cluster", "kube_check", "volumes", "backup", "logs", "stats", "inspect", "services", "storage", "cleanup"] {
-            assert!(notice(works, "macos", true).is_none(), "{works} works on a Mac today");
+    fn an_off_row_says_the_true_reason() {
+        for (os, arm) in [("macos", true), ("windows", true)] {
+            for row in ROWS.iter().filter(|row| reason(row, os, arm).is_some()) {
+                let why = reason(row, os, arm).unwrap();
+                assert!(why.ends_with('.') && !row.name.is_empty(), "{}", row.id);
+                for no_reason in ["later", " yet", "soon", "not available"] {
+                    assert!(!why.contains(no_reason), "{}: '{no_reason}' is no reason: {why}", row.id);
+                }
+                let out = notice(row.id, os, arm).unwrap();
+                assert_eq!(out["error"], format!("{why} Nothing ran."));
+                // The page hides a card by these.
+                assert_eq!((&out["ok"], &out["code"], &out["later"], &out["unavailable"]), (&false.into(), &"unsupported".into(), &true.into(), &true.into()));
+            }
         }
     }
 
     #[test]
+    fn the_settings_line_names_what_is_off_and_says_each_reason_once() {
+        let mac = line("macos", true).unwrap();
+        assert!(mac.starts_with("Not on a Mac: the graphics card in containers, your own WSL distros. "), "{mac}");
+        assert!(mac.contains(gpu::ON_MAC) && mac.contains(wsl::NOT_WINDOWS), "{mac}");
+        let arm = line("windows", true).unwrap();
+        assert!(arm.starts_with("Not on Windows on ARM: a cluster's version, nodes and ports, the Helm list. "), "{arm}");
+        assert_eq!(arm.matches(NO_KIND).count(), 1, "{arm}");
+    }
+
+    #[test]
     fn each_feature_is_listed_once() {
-        for (i, (id, title)) in LATER.iter().enumerate() {
-            assert!(!title.is_empty() && LATER[i + 1..].iter().all(|(other, _)| other != id), "{id}");
+        for (i, row) in ROWS.iter().enumerate() {
+            assert!(!row.id.is_empty() && ROWS[i + 1..].iter().all(|other| other.id != row.id), "{}", row.id);
         }
     }
 
@@ -205,12 +250,18 @@ mod tests {
         }
         let mut files = Vec::new();
         rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut asked_ids = std::collections::BTreeSet::new();
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
             for asked in text.split("later_here(\"").skip(1) {
                 let id = asked.split('"').next().unwrap();
-                assert!(LATER.iter().any(|(known, _)| *known == id), "{}: '{id}' is not in LATER", file.display());
+                assert!(ROWS.iter().any(|row| row.id == id), "{}: '{id}' is not in ROWS", file.display());
+                asked_ids.insert(id.to_string());
             }
+        }
+        // An off row whose feature never asks would be off on the Settings page only.
+        for id in off("macos", true).into_iter().chain(off("windows", true)) {
+            assert!(asked_ids.contains(id), "{id} is off somewhere and never asks");
         }
     }
 }

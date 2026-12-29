@@ -2388,7 +2388,7 @@ mod tests {
         // The builder takes them in these shapes, and `none` stays closed.
         let mut options = build.options.clone();
         options.contexts.clear();
-        // A cache repository comes later on a Mac: refused there, and the other keys go on.
+        // Where a cache repository is off it is refused, and the other keys go on.
         if let Some(later) = super::super::platform_notice::on_this_pc::sentence("build_cache") {
             assert_eq!(super::super::vm::build::option_args(&options, "chat-1", &Default::default()).unwrap_err(), later);
             options.cache_repo = None;

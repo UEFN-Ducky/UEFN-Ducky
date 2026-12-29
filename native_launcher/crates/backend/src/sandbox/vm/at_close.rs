@@ -15,10 +15,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::engine::{self, Driver, PodmanDriver};
+use super::engine::{self, Driver, Machine, PodmanDriver};
 use crate::cli::{SandboxCall, EXIT_USAGE};
 
-/// The helper's word: `sandbox-close --after <pid> [--vm] [--cluster]`.
+/// The helper's word: `sandbox-close --after <pid> [--vm] [--own <chat>,<chat>] [--cluster]`.
 pub const WORD: &str = "sandbox-close";
 
 /// Set (to anything), a close leaves the machines on: the live test rows start one Ducky after
@@ -30,9 +30,11 @@ const GONE_WAIT: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(200);
 
 /// The machines a closing Ducky leaves on with nothing of its own at work on them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Left {
     pub vm: bool,
+    /// The chats whose own machine is on.
+    pub own: Vec<String>,
     pub cluster: bool,
 }
 
@@ -47,7 +49,18 @@ pub enum Answer {
 
 /// From this process's memory only: no program is asked, so the close never waits for one.
 pub fn left() -> Left {
-    Left { vm: engine::started().is_some_and(|engine| engine.free_at_close()), cluster: super::cluster::MACHINE.free_at_close() }
+    left_of(engine::every_started().into_iter().filter(|(_, engine)| engine.free_at_close()).map(|(machine, _)| machine), super::cluster::MACHINE.free_at_close())
+}
+
+fn left_of(on: impl Iterator<Item = Machine>, cluster: bool) -> Left {
+    let mut left = Left { cluster, ..Left::default() };
+    for machine in on {
+        match machine {
+            Machine::Shared => left.vm = true,
+            Machine::Own(chat) => left.own.push(chat),
+        }
+    }
+    left
 }
 
 /// Ducky is closing: start the helper for what it leaves on. False when there is nothing to stop.
@@ -63,6 +76,9 @@ fn words_for(left: Left, pid: u32) -> Option<Vec<OsString>> {
     }
     let mut words = vec![WORD.to_string(), "--after".into(), pid.to_string()];
     words.extend(left.vm.then(|| "--vm".to_string()));
+    if !left.own.is_empty() {
+        words.extend(["--own".to_string(), left.own.join(",")]);
+    }
     words.extend(left.cluster.then(|| "--cluster".to_string()));
     Some(words.into_iter().map(OsString::from).collect())
 }
@@ -80,14 +96,17 @@ pub fn handle(call: &SandboxCall) -> u8 {
     }
     let mut answers = Vec::new();
     if call.get("--vm").is_some() {
-        answers.push(("the sandbox VM", stop_vm()));
+        answers.push(("the sandbox VM".to_string(), stop_vm()));
+    }
+    for machine in call.get("--own").unwrap_or_default().split(',').filter_map(Machine::own) {
+        answers.push((format!("the own machine of {}", machine.chat().unwrap_or_default()), stop_machine(&machine)));
     }
     if call.get("--cluster").is_some() {
         let stopped = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime.block_on(super::cluster::MACHINE.stop_free()),
             Err(error) => Answer::Failed(error.to_string()),
         };
-        answers.push(("the cluster machine", stopped));
+        answers.push(("the cluster machine".to_string(), stopped));
     }
     for (what, answer) in &answers {
         match answer {
@@ -113,7 +132,11 @@ fn gone(pid: i64, limit: Duration) -> bool {
 
 /// Stop Ducky's VM when nobody uses it ([`stop_free`]).
 pub fn stop_vm() -> Answer {
-    let driver = PodmanDriver::for_this_ducky();
+    stop_machine(&Machine::Shared)
+}
+
+fn stop_machine(machine: &Machine) -> Answer {
+    let driver = PodmanDriver::for_machine(machine);
     stop_free(&driver.bring_up_dir(), &driver)
 }
 
@@ -148,13 +171,15 @@ fn stop_free(dir: &Path, driver: &dyn Driver) -> Answer {
 /// For the removal of the machines: wait up to `limit` for a stop under way, and let none begin
 /// while the answer is kept. Only lock files that are there count; none is made.
 pub fn hold_off(app_data: &Path, limit: Duration) -> Vec<File> {
-    hold_off_in(&app_data.join("vm"), &super::cluster::locks_dir(), limit)
+    let machines = std::iter::once(Machine::Shared).chain(engine::own_machines_in(app_data));
+    let vms: Vec<PathBuf> = machines.map(|machine| machine.root(app_data).join("vm")).collect();
+    hold_off_in(&vms, &super::cluster::locks_dir(), limit)
 }
 
-fn hold_off_in(vm: &Path, clusters: &Path, limit: Duration) -> Vec<File> {
+fn hold_off_in(vms: &[PathBuf], clusters: &Path, limit: Duration) -> Vec<File> {
     let deadline = Instant::now() + limit;
     let inside = |dir: &Path| -> Vec<PathBuf> { std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect() };
-    let starts = inside(vm).into_iter().map(|dir| dir.join(engine::START_LOCK));
+    let starts = vms.iter().flat_map(|vm| inside(vm)).map(|dir| dir.join(engine::START_LOCK));
     let users = inside(clusters).into_iter().filter(|file| file.to_string_lossy().ends_with(super::cluster::USERS_LOCK));
     starts.chain(users).filter_map(|path| share_within(&path, deadline)).collect()
 }
@@ -218,8 +243,15 @@ mod tests {
     fn the_helper_is_asked_only_for_what_is_left_on() {
         assert_eq!(words_for(Left::default(), 42), None);
         let said = |left| words_for(left, 42).unwrap().into_iter().map(|word| word.into_string().unwrap()).collect::<Vec<_>>();
-        let (vm, both) = (said(Left { vm: true, cluster: false }), said(Left { vm: true, cluster: true }));
+        let (vm, both) = (said(Left { vm: true, ..Left::default() }), said(Left { vm: true, cluster: true, ..Left::default() }));
         assert_eq!(both, ["sandbox-close", "--after", "42", "--vm", "--cluster"]);
+        // Every machine this run left on is named, the chats' own ones by their chat.
+        let own = |chat: &str| Machine::own(chat).unwrap();
+        let all = left_of([Machine::Shared, own("chat-a"), own("chat-b")].into_iter(), false);
+        let all = said(all);
+        assert_eq!(all, ["sandbox-close", "--after", "42", "--vm", "--own", "chat-a,chat-b"]);
+        assert_eq!(crate::cli::parse_sandbox(&all).unwrap().get("--own"), Some("chat-a,chat-b"));
+        assert_eq!(said(left_of([own("chat-a")].into_iter(), false)), ["sandbox-close", "--after", "42", "--own", "chat-a"], "the shared one was not used");
         // The words reach their handler: the helper's own command line reads them.
         let call = crate::cli::parse_sandbox(&vm).unwrap();
         assert_eq!((call.get("--after"), call.get("--vm"), call.get("--cluster")), (Some("42"), Some(""), None));
@@ -310,7 +342,9 @@ mod tests {
     fn a_removal_waits_for_a_stop_and_lets_none_begin() {
         let root = dir("removal");
         let (vm, clusters) = (root.join("vm"), root.join("clusters"));
-        assert!(hold_off_in(&vm, &clusters, Duration::from_secs(5)).is_empty(), "a PC that never had one waits for nothing");
+        let own = root.join("machines").join("chat-a").join("vm");
+        let vms = [vm.clone(), own.clone()];
+        assert!(hold_off_in(&vms, &clusters, Duration::from_secs(5)).is_empty(), "a PC that never had one waits for nothing");
         assert!(!root.exists(), "and gets no file");
         let bring_up = vm.join("bring-up-ducky-1");
         let stop = engine::hold_start_lock(&bring_up, Duration::ZERO).unwrap();
@@ -318,14 +352,20 @@ mod tests {
         std::fs::create_dir_all(&clusters).unwrap();
         std::fs::write(clusters.join(format!("one-k8s{}", super::super::cluster::USERS_LOCK)), "").unwrap();
         std::fs::write(clusters.join("one-k8s.lock"), "").unwrap();
-        assert_eq!(hold_off_in(&vm, &clusters, Duration::ZERO).len(), 1, "still stopping at the limit: the removal goes on and says what it finds");
+        assert_eq!(hold_off_in(&vms, &clusters, Duration::ZERO).len(), 1, "still stopping at the limit: the removal goes on and says what it finds");
         let ends = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             drop(stop);
         });
         let began = Instant::now();
-        let held = hold_off_in(&vm, &clusters, Duration::from_secs(10));
+        let held = hold_off_in(&vms, &clusters, Duration::from_secs(10));
         assert!(began.elapsed() >= Duration::from_millis(300), "it waited for the stop");
+        let own_bring_up = own.join("bring-up-ducky-2");
+        drop(engine::hold_start_lock(&own_bring_up, Duration::ZERO).unwrap());
+        let theirs = hold_off_in(&vms[1..], &root.join("none"), Duration::from_secs(10));
+        assert_eq!(theirs.len(), 1, "a chat's own machine is held off too");
+        assert!(engine::hold_start_lock(&own_bring_up, Duration::ZERO).is_none());
+        drop(theirs);
         assert_eq!(held.len(), 2, "the VM's start lock and the cluster machine's");
         ends.join().unwrap();
         assert!(engine::hold_start_lock(&bring_up, Duration::ZERO).is_none(), "no stop begins under the removal");

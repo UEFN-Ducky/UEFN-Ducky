@@ -415,6 +415,7 @@ sandbox_allowed_images
 sandbox_apps
 sandbox_autostart
 sandbox_backup
+sandbox_backup_schedule
 sandbox_backups
 sandbox_bake
 sandbox_base_updates
@@ -507,6 +508,7 @@ sandbox_os_get
 sandbox_os_set
 sandbox_overview
 sandbox_own_distro
+sandbox_own_machine
 sandbox_place
 sandbox_pods
 sandbox_preview

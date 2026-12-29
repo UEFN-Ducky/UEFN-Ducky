@@ -1,7 +1,7 @@
 //! Lets the person's own tools use Ducky's engine (off until turned on).
 //!
 //! `docker`, editors and test libraries speak Docker's API to one address of this user only: a
-//! named pipe (Windows) or a socket file (Linux), never a network port ([`local`]). Whoever
+//! named pipe (Windows) or a socket file (Linux, Mac), never a network port ([`local`]). Whoever
 //! reaches the engine itself owns Ducky's VM, so nothing is passed on as it came: each request
 //! is read, checked against a list of what is allowed ([`decide`]) and written anew. A path, a
 //! key or a value the list doesn't know is refused, in any spelling (the engine reads JSON
@@ -119,6 +119,8 @@ pub mod local {
     pub use pipe::{address, connect, Listener};
     #[cfg(unix)]
     pub use socket::{address, connect, Listener};
+    #[cfg(all(test, target_os = "macos"))]
+    pub use socket::walled;
 
     #[cfg(windows)]
     mod pipe {
@@ -287,14 +289,33 @@ pub mod local {
             let Ok(cred) = stream.peer_cred() else { return Peer { same_user: None, walled: None } };
             // SAFETY: geteuid has no preconditions.
             let same_user = Some(cred.uid() == unsafe { libc::geteuid() });
-            // The Linux walls (bubblewrap) always make a user namespace; ours has none of its own.
-            let walled = if cfg!(target_os = "linux") {
-                let space = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/user")).ok();
-                cred.pid().and_then(|pid| Some(space(&pid.to_string())? != space("self")?))
-            } else {
-                Some(false)
-            };
-            Peer { same_user, walled }
+            Peer { same_user, walled: cred.pid().and_then(walled) }
+        }
+
+        /// The Linux walls (bubblewrap) always make a user namespace; ours has none of its own.
+        #[cfg(not(target_os = "macos"))]
+        fn walled(pid: libc::pid_t) -> Option<bool> {
+            let space = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/user")).ok();
+            Some(space(&pid.to_string())? != space("self")?)
+        }
+
+        /// Does a Seatbelt profile hold `pid`? The Mac's walls are one. `sandbox_check` without an
+        /// operation asks just that; Apple has no header for it, so it is looked up, and a macOS
+        /// without it says nothing, which is a no.
+        #[cfg(target_os = "macos")]
+        pub fn walled(pid: libc::pid_t) -> Option<bool> {
+            type Check = unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
+            // SAFETY: a lookup by a NUL-terminated name.
+            let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check".as_ptr()) };
+            if found.is_null() {
+                return None;
+            }
+            // SAFETY: the symbol is libsystem_sandbox's function of this shape; no operation, no filter.
+            match unsafe { std::mem::transmute::<*mut libc::c_void, Check>(found)(pid, std::ptr::null(), 0) } {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            }
         }
 
         pub struct Listener {
@@ -1485,9 +1506,6 @@ pub async fn tab(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
     if name != "sandbox_engine_door" {
         return unsupported(name);
     }
-    if let Some(later) = super::platform_notice::later_here("engine_door") {
-        return later;
-    }
     let done = match args.get("action").and_then(Value::as_str).unwrap_or_default() {
         "status" => Ok(()),
         // The person's switch first (`tab/more_b.rs`'s DOORS reads it): one that can't be saved
@@ -1671,6 +1689,21 @@ mod tests {
             assert!(allowed(Peer { same_user: Some(true), walled }).is_err());
         }
         assert!(!NAME.contains("docker"), "Docker Desktop's name stays free");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_in_a_seatbelt_profile_is_told_from_one_outside() {
+        assert_eq!(local::walled(std::process::id() as libc::pid_t), Some(false));
+        let mut inside = std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1)(allow default)", "/bin/sleep", "30"]).spawn().unwrap();
+        // The profile is on once `sandbox-exec` became the program.
+        let seen = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            local::walled(inside.id() as libc::pid_t) == Some(true)
+        });
+        let _ = inside.kill();
+        let _ = inside.wait();
+        assert!(seen);
     }
 
     #[tokio::test]

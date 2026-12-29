@@ -49,6 +49,15 @@ fn check_build(name: &str, build: &mut Map<String, Value>, ctx: &Ctx, notes: &mu
     }
     // An absent key and an empty one are the same to Compose.
     build.retain(|_, value| !value.is_null());
+    // Podman can't leave out the cache of one stage: the whole build goes without it, so no
+    // stage the file wants fresh is ever an old one.
+    if let Some(stages) = build.remove("no_cache_filter") {
+        let stages = texts(Some(&stages), "build.no_cache_filter")?;
+        if !stages.is_empty() {
+            notes.push(format!("{name}: build.no_cache_filter builds every stage without the cache, not only {}.", stages.join(", ")));
+            build.insert("no_cache".into(), true.into());
+        }
+    }
     if let Some(key) = build.keys().find(|key| !BUILD.contains(&key.as_str())) {
         return Err(format!("compose key not allowed: build.{key}"));
     }
@@ -584,6 +593,20 @@ mod tests {
         let (after, notes) = build(json!({"cache_from": ["type=registry,ref=ghcr.io/me/a", "ghcr.io/me/b"]}), &root).unwrap();
         assert_eq!(after["cache_from"], json!(["ghcr.io/me/a"]));
         assert_eq!(notes.len(), 1, "{notes:?}");
+        done(&root);
+    }
+
+    #[test]
+    fn a_stage_without_cache_is_a_build_without_cache() {
+        let root = sandbox();
+        for stages in [json!(["deps"]), json!("deps")] {
+            let (after, notes) = build(json!({"no_cache_filter": stages, "no_cache": false}), &root).unwrap();
+            assert!(after.get("no_cache_filter").is_none() && after["no_cache"] == true, "{after}");
+            assert!(notes[0].contains("not only deps"), "{notes:?}");
+        }
+        let (after, notes) = build(json!({"no_cache_filter": []}), &root).unwrap();
+        assert!(after.get("no_cache").is_none() && notes.is_empty(), "{after}");
+        assert!(build(json!({"no_cache_filter": {"a": 1}}), &root).is_err());
         done(&root);
     }
 

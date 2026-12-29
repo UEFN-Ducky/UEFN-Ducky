@@ -25,6 +25,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_storage_apply",
     "sandbox_backup",
     "sandbox_backups",
+    "sandbox_backup_schedule",
     "sandbox_restore",
     "sandbox_restore_copy",
     "sandbox_volume_cutover",
@@ -35,8 +36,9 @@ pub const SERVED: &[&str] = &[
 ];
 
 pub async fn answer(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    use crate::sandbox::{file_sync, inventory, place, vm_disk, vm_move};
+    use crate::sandbox::{backup_schedule, file_sync, inventory, place, vm_disk, vm_move};
     match name {
+        "sandbox_backup_schedule" => backup_schedule::tab(api, name, args).await,
         "sandbox_restore" => backup::tab(api, name, args).await,
         "sandbox_place" => place::tab(api, name, args).await,
         "sandbox_vm_disk" => vm_disk::tab(api, name, args).await,
@@ -302,17 +304,17 @@ use crate::sandbox::backup::{self, Manifest, VolumeIo};
 
 /// Ducky's own backups folder for `chat`, outside every sandbox.
 // ponytail: defined here; move to backup.rs or paths.rs when another caller needs it.
-fn backups_dir(chat: &str) -> PathBuf {
+pub(crate) fn backups_dir(chat: &str) -> PathBuf {
     crate::app_data_dir().join("sandbox-backups").join(chat)
 }
 
-fn backup_id(m: &Manifest) -> String {
+pub(crate) fn backup_id(m: &Manifest) -> String {
     m.archive.strip_suffix(".tar").unwrap_or(&m.archive).to_string()
 }
 
 /// Every backup in `dir` (their manifests), unordered.
 #[allow(clippy::disallowed_methods)] // sync: the backup arms run inside spawn_blocking
-fn all_backups(dir: &Path) -> Vec<(PathBuf, Manifest)> {
+pub(crate) fn all_backups(dir: &Path) -> Vec<(PathBuf, Manifest)> {
     std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -377,7 +379,7 @@ fn find_volume<'a>(vols: &'a [Volume], id: &str) -> Result<&'a Volume, Value> {
 /// `<volume>-<seconds>-<tag>`: the tag is the volume's own engine name hashed, so volumes of one
 /// name in two chats (or two projects) backed up in the same second never share an id. The tab
 /// restores by the id alone, and a shared one restored the other chat's data.
-fn new_backup_id(v: &Volume, now: u64) -> String {
+pub(crate) fn new_backup_id(v: &Volume, now: u64) -> String {
     use sha2::{Digest, Sha256};
     let name: String = v.key.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let tag: String = Sha256::digest(v.engine.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
@@ -445,7 +447,7 @@ fn backups_answer(vols: &[Volume], chats: &[String], volume_id: &str, cursor: &s
         .map(|(path, m)| {
             let check = backup::verify(path, &backup::Limits::default());
             let label = if m.protected { json!("protected") } else { Value::Null };
-            json!({"id": backup_id(m), "row_id": volume_id, "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "label": label, "protected": m.protected, "verified": check.is_ok(), "error": check.err()})
+            json!({"id": backup_id(m), "row_id": volume_id, "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "label": label, "protected": m.protected, "scheduled": m.scheduled, "verified": check.is_ok(), "error": check.err()})
         })
         .collect();
     json!({"ok": true, "items": items, "next_cursor": (to < all.len()).then(|| to.to_string())})
@@ -1014,7 +1016,7 @@ mod tests {
     #[tokio::test]
     async fn each_connected_call_answers_for_itself() {
         // An action no feature knows and a backup that does not exist: nothing is moved or resized.
-        for name in ["sandbox_restore", "sandbox_place", "sandbox_sync", "sandbox_project_move"] {
+        for name in ["sandbox_restore", "sandbox_backup_schedule", "sandbox_place", "sandbox_sync", "sandbox_project_move"] {
             assert!(SERVED.contains(&name), "{name}");
             let args = || fields(&[("action", json!("nope")), ("backup_id", json!("panel-none")), ("chat_id", json!("panel-none-chat")), ("project", json!("panel-none"))]);
             let out = call(api(), name, args(), Caller::Local).await;
@@ -1135,7 +1137,7 @@ mod tests {
         let listed = backups_answer(&vols, &[], &engine, "", &dir_of);
         assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!(listed["items"][0]["verified"], true);
-        assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"]), (&json!(false), &Value::Null));
+        assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"], &listed["items"][0]["scheduled"]), (&json!(false), &Value::Null, &json!(false)));
         // A protected one: its manifest says so, the list says so, and it still verifies.
         let kept = backup_answer(&io, &vols, &engine, true, &dir_of, u64::MAX, &[], 101);
         let manifest: Value = serde_json::from_slice(&std::fs::read(kept["job"]["backup"]["manifest"].as_str().unwrap()).unwrap()).unwrap();

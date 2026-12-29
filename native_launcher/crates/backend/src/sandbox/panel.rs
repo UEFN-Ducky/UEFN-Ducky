@@ -227,10 +227,12 @@ catalog! {
     "sandbox_sync" => Storage, Write, ["action", "folder=''", "chat_id=''"];
     "sandbox_project_move" => Backups, Write, ["action", "project", "target=''"];
     "sandbox_schedule" => Settings, Write, ["action", "rule=None"];
+    "sandbox_backup_schedule" => Backups, Write, ["action", "volume_id=''", "rule=None"];
     "sandbox_autostart" => Settings, Write, ["project", "on"];
     "sandbox_net_rules" => Rules, Write, ["action", "rules=None", "chat_id=''"];
     "sandbox_slow_vm" => Settings, Write, ["on=None"];
     "sandbox_own_distro" => Settings, Write, ["action", "distro=''"];
+    "sandbox_own_machine" => Settings, Write, ["action", "chat_id=''", "own=None"];
     "sandbox_models" => Settings, Write, ["action", "args=None"];
     "sandbox_vm_migrate" => Settings, Write, [];
     "sandbox_all_logs" => Logs, Read, ["cursor=''", "limit=500", "filter=None"];
@@ -949,7 +951,7 @@ pub(super) mod tests {
         }
         let mut services = Services::empty();
         services.set(Service::Backups, spy);
-        for name in ["sandbox_backup", "sandbox_backups", "sandbox_restore_copy", "sandbox_volume_cutover"] {
+        for name in ["sandbox_backup", "sandbox_backups", "sandbox_backup_schedule", "sandbox_restore_copy", "sandbox_volume_cutover"] {
             let out = call_in(&services, api(), name, fields(&[("row_id", json!("v")), ("generation", json!(1))]), Caller::Remote).await;
             assert_eq!(out["code"], "forbidden", "{name}: {out}");
         }

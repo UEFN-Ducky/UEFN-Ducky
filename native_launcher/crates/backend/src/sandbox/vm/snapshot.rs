@@ -17,7 +17,7 @@
 
 use std::any::Any;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ use super::upgrade;
 use crate::api::Api;
 use crate::sandbox::image_archive::{disk_free, SPACE_MARGIN};
 use crate::sandbox::panel::refusal;
-use crate::sandbox::{paths, place, platform_notice, vm_disk, wsl};
+use crate::sandbox::{paths, place, vm_disk, wsl};
 
 const KEPT: &str = "before-restore";
 const COMING: &str = "restoring";
@@ -140,7 +140,8 @@ fn take_out(from: &Path, to: &Path) -> Result<(), String> {
     rename(from, to)
 }
 
-/// Copy `from` into `to` (or only read it) and answer its checksum.
+/// Copy `from` into `to` (or only read it) and answer its checksum. An empty block stays a hole:
+/// a Mac's disk is a raw file of the VM's whole size, most of it never written.
 fn copy_hashed(from: &Path, to: Option<&Path>) -> Result<Part, String> {
     let io = |e: std::io::Error| format!("{}: {e}", from.display());
     let mut input = File::open(from).map_err(io)?;
@@ -153,12 +154,17 @@ fn copy_hashed(from: &Path, to: Option<&Path>) -> Result<Part, String> {
         }
         hash.update(&block[..n]);
         if let Some(out) = &mut out {
-            out.write_all(&block[..n]).map_err(io)?;
+            if block[..n].iter().all(|byte| *byte == 0) {
+                out.seek(SeekFrom::Current(n as i64)).map_err(io)?;
+            } else {
+                out.write_all(&block[..n]).map_err(io)?;
+            }
         }
         bytes += n as u64;
     }
     if let Some(out) = out {
-        out.sync_all().map_err(io)?;
+        // A hole at the end was only skipped so far.
+        out.set_len(bytes).and_then(|()| out.sync_all()).map_err(io)?;
     }
     Ok(Part { name: file_name(from), bytes, sha256: hash.finalize().iter().map(|b| format!("{b:02x}")).collect() })
 }
@@ -597,9 +603,6 @@ fn alone(work: impl FnOnce(&Store, &Real) -> Result<Value, Value>) -> Value {
 /// The tab's calls; `name` is the panel method. Actions: `list` (with what a save would stop),
 /// `save` (`id` = the list's `stops_token`), `restore` and `delete` (`id` = the snapshot).
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Map<String, Value>) -> Value {
-    if let Some(later) = platform_notice::later_here("snapshot") {
-        return later;
-    }
     let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let (id, label) = (text("id"), text("label"));
     match text("action").as_str() {
@@ -858,6 +861,22 @@ mod tests {
         fs::write(store.dir.join(&s.id).join("snapshot.json"), serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(restore(&store, &pc, &s.id).unwrap_err()["code"], "invalid");
         assert!(pc.took().is_empty());
+    }
+
+    #[test]
+    fn a_disk_with_holes_comes_back_byte_for_byte() {
+        let (pc, _store) = Fake::new();
+        let (from, to) = (pc.dir.0.join("raw"), pc.dir.0.join("copy"));
+        // Written, empty, written, and an empty end that isn't a whole block.
+        let block = 4usize << 20;
+        let mut bytes = vec![0u8; 3 * block + 5];
+        (bytes[7], bytes[2 * block + 1]) = (1, 2);
+        fs::write(&from, &bytes).unwrap();
+        let read = copy_hashed(&from, None).unwrap();
+        let copied = copy_hashed(&from, Some(&to)).unwrap();
+        assert_eq!((copied.bytes, copied.sha256 == read.sha256), (bytes.len() as u64, true));
+        assert!(fs::read(&to).unwrap() == bytes);
+        assert_eq!(copy_hashed(&to, None).unwrap().sha256, read.sha256);
     }
 
     #[test]

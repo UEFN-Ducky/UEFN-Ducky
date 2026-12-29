@@ -60,9 +60,6 @@ const CANCELLED: &str = "The copy was cancelled.";
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("file_edit") {
-        return later;
-    }
     tokio::task::spawn_blocking(move || answer(name, &args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
 

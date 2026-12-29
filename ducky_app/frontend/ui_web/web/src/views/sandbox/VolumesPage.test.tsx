@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { BackupRule, VolumeSchedule } from "./BackupSchedule";
 import { VOLUMES_DRAWN, VolumesPage, deleteBlockers, mountName, sortVolumes, stopsFor, type VolumeInfo, type VolumeJob, type VolumesApi, type VolumesInventory } from "./VolumesPage";
 
 const NOW = 1_797_000_000;
@@ -407,9 +408,41 @@ it("lists every backup with its own Restore, and a check that passed counts for 
   await waitFor(() => expect(api.restore).toHaveBeenCalledWith("b2", 3));
 });
 
-it("offers no Restore, tools or New volume on a Ducky without them", async () => {
+it("shows each volume's own schedule and marks the backups it made", async () => {
+  const schedule: VolumeSchedule = {
+    volume_id: "v-shop", volume: "shop-db", project: "Shop", chat_id: "chat-1", rule: { every: "week", keep: 3, stop: false },
+    running: false, next: NOW + 3 * 86400, due_since: null, awake: true, last: null, failed: null,
+  };
+  const api = {
+    ...fakeApi(inv({ volumes: [vol(), vol({ id: "v-other", name: "cache", identity: "other" })] })),
+    backups: vi.fn(async () => ({
+      ok: true as const,
+      generation: 3,
+      items: [{ id: "b2", row_id: "v-shop", created: NOW - 60, size_mb: 1, verified: true, scheduled: true }, { id: "b1", row_id: "v-shop", created: NOW - 9000, size_mb: 2, verified: true, scheduled: false }],
+      next_cursor: null,
+    })),
+  };
+  const clock = {
+    all: vi.fn(async () => ({ ok: true as const, schedules: [schedule] })),
+    get: vi.fn(async () => ({ ok: true as const, schedule })),
+    set: vi.fn(async (_id: string, rule: BackupRule) => ({ ok: true as const, schedule: { ...schedule, rule } })),
+    tryNow: vi.fn(async () => ({ ok: true as const, schedule })),
+  };
+  show({ ...api, schedule: clock as never });
+  const c = within(await card("shop-db"));
+  expect(await c.findByText("Backups by themselves: Every week")).toBeTruthy();
+  expect(within(await card("cache")).getByText("Backups by themselves: Off")).toBeTruthy();
+  fireEvent.click(c.getByLabelText("Every day"));
+  expect(await c.findByText("Backups by themselves: Every day")).toBeTruthy();
+  expect(clock.set).toHaveBeenCalledWith("v-shop", { every: "day", keep: 3, stop: false });
+  fireEvent.click(c.getByRole("button", { name: "All backups" }));
+  await waitFor(() => expect(c.getByRole("list", { name: "Backups of shop-db" }).textContent?.match(/by schedule/g)).toHaveLength(1));
+});
+
+it("offers no Restore, tools, schedule or New volume on a Ducky without them", async () => {
   show(fakeApi(inv()));
   const c = within(await card("shop-db"));
+  expect(c.queryByText(/Backups by themselves/)).toBeNull();
   for (const name of ["Restore", "All backups", "More for shop-db"]) expect(c.queryByRole("button", { name })).toBeNull();
   expect(screen.queryByRole("button", { name: "New volume" })).toBeNull();
 });

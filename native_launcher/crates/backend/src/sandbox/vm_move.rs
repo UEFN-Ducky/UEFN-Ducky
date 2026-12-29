@@ -29,9 +29,6 @@ type Fields = Map<String, Value>;
 /// The tab's calls; `name` is the panel method. `project` is `<chat>/<project>` as `list`
 /// answers it (a job id for `status` and `cancel`), `target` the file on this PC.
 pub async fn tab(api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("vm_move") {
-        return later;
-    }
     let get = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let (action, project, target) = (get("action"), get("project"), get("target"));
     let mut out = tokio::task::spawn_blocking(move || live::call(&action, &project, &target)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None));
@@ -1586,7 +1583,7 @@ mod tests {
             bytes.extend(data);
             let source = crate::sandbox::backup::Source { chat: "moved".into(), project: "moved".into(), name: name.to_string(), engine: "packed".into() };
             let backup = (*kind == PartKind::Volume).then(|| crate::sandbox::backup::Manifest {
-                format: crate::sandbox::backup::FORMAT_VERSION, source, created: 1, archive: "../../out.tar".into(), archive_bytes: data.len() as u64, sha256: hex(data), entries: Vec::new(), protected: false,
+                format: crate::sandbox::backup::FORMAT_VERSION, source, created: 1, archive: "../../out.tar".into(), archive_bytes: data.len() as u64, sha256: hex(data), entries: Vec::new(), protected: false, scheduled: false,
             });
             listed.push(Part { kind: *kind, name: name.to_string(), bytes: data.len() as u64, sha256: hex(data), backup });
         }

@@ -770,8 +770,8 @@ async fn unlink(name: &str) -> Value {
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = platform_notice::later_here("own_distro") {
-        return later;
+    if let Some(off) = platform_notice::later_here("own_distro") {
+        return off;
     }
     if !cfg!(windows) {
         return refusal("unsupported", wsl::NOT_WINDOWS.into(), None);

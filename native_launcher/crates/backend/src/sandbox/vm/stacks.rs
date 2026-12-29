@@ -53,8 +53,10 @@ const QUICK_SECONDS: u64 = 120;
 const TOO_LONG: &str = "docker-compose took longer than";
 /// In a VM box: the Linux compose binary arrives on stdin, `$1` bytes long (empty: not known),
 /// then `config` runs on the box's view. Each run has its own part file, and half a binary (the
-/// connection dropped) never runs: it would end without a word.
-const BOX_CONFIG: &str = r#"f=/tmp/ducky-compose; p="$f.$$.part"; n=$1; shift; cat > "$p" && { [ -z "$n" ] || [ "$(wc -c < "$p")" -eq "$n" ] || { echo "only a part of docker-compose arrived" >&2; false; }; } && chmod 755 "$p" && mv -f "$p" "$f" || { rm -f "$p"; exit 1; }; exec "$f" "$@""#;
+/// connection dropped) never runs: it would end without a word. The version is in its name, so
+/// two Duckys never run each other's; it loads nothing from git or a registry
+/// (`compose::LOCAL_ONLY`).
+const BOX_CONFIG: &str = r#"export COMPOSE_EXPERIMENTAL_GIT_REMOTE=false COMPOSE_EXPERIMENTAL_OCI_REMOTE=false; f=/tmp/ducky-compose-5.8.1; p="$f.$$.part"; n=$1; shift; cat > "$p" && { [ -z "$n" ] || [ "$(wc -c < "$p")" -eq "$n" ] || { echo "only a part of docker-compose arrived" >&2; false; }; } && chmod 755 "$p" && mv -f "$p" "$f" || { rm -f "$p"; exit 1; }; exec "$f" "$@""#;
 
 /// `^[a-z0-9][a-z0-9-]{0,30}$`
 pub fn stack_name_ok(name: &str) -> bool {
@@ -170,6 +172,9 @@ fn resolve_in(isolation: &Isolation, pc_binary: &Path, linux_binary: &Path, base
             let mut walled = wrapper(&invocation.program, &invocation.args, dir)?;
             // Only the foreign addresses go; the walls' own variables stay.
             walled.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+            for (key, value) in compose::LOCAL_ONLY {
+                walled.env(key, value);
+            }
             Ok((Resolved::Walled(walled), None))
         }
         Isolation::Box(vm) => {
@@ -259,7 +264,9 @@ fn pc_view(vm: &VmBox, text: &str) -> Result<String, String> {
             }
         }
     }
-    for service in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flat_map(|services| services.values_mut()) {
+    // A job of an included file comes back as Compose wrote it, its folders like a service's.
+    let parts = model.as_object_mut().into_iter().flatten().filter(|(top, _)| matches!(top.as_str(), "services" | "jobs"));
+    for service in parts.filter_map(|(_, all)| all.as_object_mut()).flat_map(|all| all.values_mut()) {
         if let Some(context) = service.get_mut("build").and_then(|build| build.get_mut("context")) {
             back(context);
         }
@@ -619,6 +626,10 @@ struct Pending {
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
     up: BTreeMap<String, Stack>,
+    /// The Compose each stack was last started whole with; none for one from a Ducky before
+    /// this was noted. A new Compose makes some containers again, and the answer says so.
+    #[serde(default)]
+    compose: BTreeMap<String, String>,
     #[serde(skip)]
     pending: BTreeMap<String, Pending>,
 }
@@ -747,15 +758,37 @@ impl Stacks {
         self.lock().up.values().find(|stack| stack.project == project).cloned()
     }
 
+    /// A stack that wasn't up before is all of this Ducky's Compose; one that was keeps its mark,
+    /// since only a part of it may have been started now ([`Self::record_started`] is the whole).
     pub fn record_up(&self, stack: Stack) -> Result<(), String> {
         let mut ledger = self.lock();
-        ledger.up.insert(key(&stack.chat, &stack.name), stack);
+        let key = key(&stack.chat, &stack.name);
+        if ledger.up.insert(key.clone(), stack).is_none() {
+            ledger.compose.insert(key, compose::COMPOSE_VERSION.into());
+        }
         self.save(&ledger)
     }
 
     pub fn forget(&self, chat: &str, name: &str) -> Result<(), String> {
         let mut ledger = self.lock();
         ledger.up.remove(&key(chat, name));
+        ledger.compose.remove(&key(chat, name));
+        self.save(&ledger)
+    }
+
+    /// Whether the chat's stack `name` is up and was last started by another Compose.
+    fn from_another_compose(&self, chat: &str, name: &str) -> bool {
+        let ledger = self.lock();
+        let key = key(chat, name);
+        ledger.up.contains_key(&key) && ledger.compose.get(&key).is_none_or(|version| version != compose::COMPOSE_VERSION)
+    }
+
+    /// [`Self::record_up`] of a whole stack, by the Compose of this Ducky.
+    fn record_started(&self, stack: Stack) -> Result<(), String> {
+        let mut ledger = self.lock();
+        let key = key(&stack.chat, &stack.name);
+        ledger.compose.insert(key.clone(), compose::COMPOSE_VERSION.into());
+        ledger.up.insert(key, stack);
         self.save(&ledger)
     }
 
@@ -1191,7 +1224,7 @@ fn mounts(model: &Value) -> Vec<(String, String)> {
 }
 
 /// `docker-compose ps --format json`: one JSON object per line (S1.9); an array is read too.
-pub fn parse_ps(text: &str) -> Vec<Value> {
+fn ps_rows(text: &str) -> Vec<Value> {
     let mut rows = Vec::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         match serde_json::from_str::<Value>(line) {
@@ -1200,7 +1233,13 @@ pub fn parse_ps(text: &str) -> Vec<Value> {
             _ => {}
         }
     }
-    rows.iter()
+    rows
+}
+
+/// [`ps_rows`] as the tools answer them.
+pub fn parse_ps(text: &str) -> Vec<Value> {
+    ps_rows(text)
+        .iter()
         .map(|row| {
             let mut ports: Vec<(u64, u64, String)> = row["Publishers"]
                 .as_array()
@@ -1364,6 +1403,9 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str, allows: &dyn Allows) 
     with_attachments(&mut checked, &stack_attachments(ctx.volumes, &ctx.me.chat, name));
     attach_networks(&mut checked, &joined);
     attach_owner(&mut checked, &ctx.me.chat);
+    if ctx.stacks.from_another_compose(&ctx.me.chat, name) {
+        notes.push(MAY_BE_MADE_AGAIN.into());
+    }
     let watched = cap(ctx.caps, &mut checked, ctx.cap_mb);
     let digest = match ctx.stacks.store_checked(&checked) {
         Ok(digest) => digest,
@@ -1435,6 +1477,8 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str, allows: &dyn Allo
             return failed(&format!("Making the stack's volume {volume} failed: {why}"), "volume_failed");
         }
     }
+    // Only a start after an update of Compose asks what runs before it.
+    let before = if ctx.stacks.from_another_compose(&me.chat, name) { containers_of(ctx.runner, project) } else { BTreeMap::new() };
     let args: Vec<String> = ["-p", project, "-f", "-", "up", "-d", "--no-build", "--pull", "never", "--remove-orphans"].map(str::to_string).to_vec();
     if let Err(why) = up_once_more(ctx.runner, &args, checked.as_bytes(), std::time::Duration::from_secs(3)) {
         // A new stack that failed half way is recorded nowhere, so no tool could take its
@@ -1450,8 +1494,11 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str, allows: &dyn Allo
         let _ = ctx.volumes.mount(&me.chat, name, &volume, &format!("{project}-{service}"), name, ctx.now_s());
     }
     ctx.stacks.drop_pending(revision);
-    if let Err(why) = ctx.stacks.record_up(stack) {
+    if let Err(why) = ctx.stacks.record_started(stack) {
         return failed(&why, "state_failed");
+    }
+    if !before.is_empty() {
+        notes.extend(made_again(&before, &containers_of(ctx.runner, project)));
     }
     // Beside the Compose page's own (`sandbox_revisions` reads both). The stack is up: a record
     // that can't be written is said, never a failed start.
@@ -1502,6 +1549,25 @@ pub fn reapply(ctx: &Ctx, stack: &str, service: &str) -> Result<(), String> {
 fn ps(runner: &dyn Runner, project: &str) -> Result<Vec<Value>, String> {
     let args: Vec<String> = ["-p", project, "ps", "--all", "--format", "json"].map(str::to_string).to_vec();
     runner.compose(&args, None, QUICK_SECONDS).map(|text| parse_ps(&text))
+}
+
+/// In the check of a stack that an earlier Compose started.
+const MAY_BE_MADE_AGAIN: &str = "This stack was started by an earlier Docker Compose. Starting it again may make some of its containers again; the data in its volumes stays, a file written elsewhere in a container does not.";
+
+/// The stack's containers by id, each with its service. One that can't be read is left out: it
+/// only feeds a note.
+fn containers_of(runner: &dyn Runner, project: &str) -> BTreeMap<String, String> {
+    let args: Vec<String> = ["-p", project, "ps", "--all", "--format", "json"].map(str::to_string).to_vec();
+    let text = runner.compose(&args, None, QUICK_SECONDS).unwrap_or_default();
+    ps_rows(&text).iter().filter_map(|row| Some((row["ID"].as_str()?.to_string(), row["Service"].as_str()?.to_string()))).collect()
+}
+
+/// The services that still run but in another container than before, in one sentence.
+fn made_again(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Option<String> {
+    let still: std::collections::BTreeSet<&str> = after.values().map(String::as_str).collect();
+    let again: std::collections::BTreeSet<&str> = before.iter().filter(|(id, service)| !after.contains_key(*id) && still.contains(service.as_str())).map(|(_, service)| service.as_str()).collect();
+    let names = again.into_iter().collect::<Vec<_>>().join(", ");
+    (!names.is_empty()).then(|| format!("Made again, since this is their first start with Docker Compose {}: {names}. The data in their volumes stayed.", compose::COMPOSE_VERSION))
 }
 
 /// `down` without `-v`: containers and the stack's network go, named data stays (S7.15). It has
@@ -1676,6 +1742,9 @@ pub struct Facts {
     /// `compose::compose_root()`.
     pub compose_root: PathBuf,
     pub arch: Option<Arch>,
+    /// For a call that starts something: only this Ducky's compose will do, never the one an
+    /// older Ducky left (`compose::usable_in`).
+    pub fresh: bool,
 }
 
 /// Where `config` resolves and the compose binaries it uses.
@@ -1686,10 +1755,10 @@ pub struct Picked {
     pub linux_binary: PathBuf,
 }
 
-fn downloaded(root: &Path, os: ToolOs, arch: Option<Arch>) -> Result<PathBuf, String> {
-    let spec = arch.and_then(|arch| compose::row(os, arch)).ok_or("No docker-compose build for this PC's CPU.")?;
-    let path = compose::binary_in(root, spec);
-    if path.is_file() { Ok(path) } else { Err(NO_COMPOSE.to_string()) }
+fn downloaded(facts: &Facts, os: ToolOs) -> Result<PathBuf, String> {
+    let spec = facts.arch.and_then(|arch| compose::row(os, arch)).ok_or("No docker-compose build for this PC's CPU.")?;
+    let own = compose::binary_in(&facts.compose_root, spec);
+    compose::usable_in(&facts.compose_root, spec).filter(|path| !facts.fresh || *path == own).ok_or_else(|| NO_COMPOSE.to_string())
 }
 
 /// Which isolation and binaries this PC has now, or a plain sentence saying what is missing.
@@ -1702,14 +1771,14 @@ pub fn pick(facts: &Facts, guest: impl FnOnce() -> Guest) -> Result<Picked, Stri
         MachineState::EngineDown | MachineState::Unknown => return Err(format!("{}. {}", super::engine::NOT_ANSWERING, super::engine::TRY_AGAIN)),
         MachineState::Cannot { reason, fix } => return Err(format!("{reason} {fix}")),
     }
-    let linux = downloaded(&facts.compose_root, ToolOs::Linux, facts.arch);
+    let linux = downloaded(facts, ToolOs::Linux);
     // macOS and Linux: compose and its containers run inside Ducky's Lima VM, whatever the walls.
     if facts.os.lima() {
         let linux = linux?;
         return Ok(Picked { isolation: Isolation::Lima(guest()), pc_binary: linux.clone(), linux_binary: linux });
     }
     let pc_os = if facts.os == EngineOs::Windows { ToolOs::Windows } else { ToolOs::Linux };
-    let pc_binary = downloaded(&facts.compose_root, pc_os, facts.arch)?;
+    let pc_binary = downloaded(facts, pc_os)?;
     match &facts.level {
         walls::level::Level::Native(_) => Ok(Picked { isolation: Isolation::Walls, linux_binary: linux.unwrap_or_else(|_| pc_binary.clone()), pc_binary }),
         walls::level::Level::Vm => {
@@ -1781,7 +1850,7 @@ pub fn live_runner_fetching(chat: &str) -> Result<Live, String> {
         let chat = chat.to_string();
         std::thread::spawn(move || {
             let _held = held_up();
-            let got = runner_after_download(|| live_runner(&chat).map(|_| ()), |linux| block_on(compose::ensure_pinned(linux))?);
+            let got = runner_after_download(|| fresh_runner(&chat).map(|_| ()), |linux| block_on(compose::ensure_pinned(linux))?);
             let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
             *fetch = Fetch { running: false, ready: got.is_ok(), failed: got.err() };
         });
@@ -1808,7 +1877,7 @@ pub fn live_runner_downloading(chat: &str) -> Result<Live, String> {
         let held = held_up();
         ready().map(|()| held)
     };
-    starting_runner(woken, || live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+    starting_runner(woken, || fresh_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
 }
 
 /// Keeps this run's VM up while it lives, and starts none.
@@ -1898,8 +1967,18 @@ fn look_for_box(state: impl Fn() -> MachineState, look: impl Fn() -> Result<Opti
 
 /// The real [`Live`] runner for `chat`'s sandbox. Reads state only: a VM that isn't running,
 /// walls that aren't there or a compose that isn't downloaded answer what to set up.
-/// Blocking: call from `spawn_blocking`.
+/// Until this Ducky's compose is there, an older Ducky's will do. Blocking: call from
+/// `spawn_blocking`.
 pub fn live_runner(chat: &str) -> Result<Live, String> {
+    runner_for(chat, false)
+}
+
+/// [`live_runner`] with this Ducky's own compose and no other: for what starts a stack.
+fn fresh_runner(chat: &str) -> Result<Live, String> {
+    runner_for(chat, true)
+}
+
+fn runner_for(chat: &str, fresh: bool) -> Result<Live, String> {
     let sandbox = super::super::paths::sandbox_dir_in_place(chat)?;
     let engine = super::engine::started().ok_or(NO_VM)?;
     // Before the first look: the looks and compose's way into the VM can take minutes.
@@ -1921,16 +2000,17 @@ pub fn live_runner(chat: &str) -> Result<Live, String> {
         vm_box,
         compose_root: compose::compose_root(),
         arch: Target::current().map(|target| target.arch),
+        fresh,
     };
     let lima = super::engine::limactl(&paths).program;
     let guest = Guest::Lima { limactl: lima.clone(), lima_home: paths.lima_home.clone(), instance: machine.clone() };
     let picked = pick(&facts, || guest)?;
     let podman = super::engine::podman(os, &paths, &machine);
     let route = match os {
-        EngineOs::Windows => block_on(async move { compose::route_windows(&podman.program, &podman.env, &machine).await })?,
+        EngineOs::Windows => block_on(async move { compose::route_windows(&podman.program, &podman.env, &machine, fresh).await })?,
         EngineOs::MacOs | EngineOs::Linux => {
             let home = paths.lima_home.clone();
-            block_on(async move { compose::route_lima(&lima, &home, &machine).await })?
+            block_on(async move { compose::route_lima(&lima, &home, &machine, fresh).await })?
         }
     }?;
     Ok(Live { route, base_env: std::env::vars().collect(), isolation: picked.isolation, sandbox, pc_binary: picked.pc_binary, linux_binary: picked.linux_binary, _held: held })
@@ -1991,7 +2071,7 @@ mod production_tests {
     }
 
     fn facts(os: EngineOs, state: MachineState, level: walls::level::Level, compose_root: &Path) -> Facts {
-        Facts { os, state, level, vm_box: None, compose_root: compose_root.to_path_buf(), arch: Some(Arch::X64) }
+        Facts { os, state, level, vm_box: None, compose_root: compose_root.to_path_buf(), arch: Some(Arch::X64), fresh: true }
     }
 
     fn lima() -> Guest {
@@ -2049,6 +2129,28 @@ mod production_tests {
         assert!(body.contains("engine::started()") && !body.contains("engine::global()") && !body.contains("ensure_ready") && !body.contains("ensure_compose"));
     }
 
+    /// Right after an update of Ducky: a stack still goes down with the compose that is there,
+    /// and the next start gets the new one.
+    #[test]
+    fn an_older_duckys_compose_takes_a_stack_down_but_starts_none() {
+        let root = temp("before");
+        let spec = compose::row(ToolOs::Windows, Arch::X64).unwrap();
+        let old = root.join(spec.folder.replace(compose::COMPOSE_VERSION, "2.40.3")).join(spec.check);
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"x").unwrap();
+        let look = |fresh: bool| pick(&Facts { fresh, ..facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Native("processcontainer"), &root) }, lima);
+        assert_eq!(look(false).unwrap().pc_binary, old);
+        assert_eq!(look(true).unwrap_err(), NO_COMPOSE, "which is what downloads the new one");
+        let new = compose::binary_in(&root, spec);
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"x").unwrap();
+        assert!([true, false].iter().all(|fresh| look(*fresh).unwrap().pc_binary == new));
+        let source = include_str!("stacks.rs");
+        let up = &source[source.find("pub fn live_runner_downloading(").unwrap()..source.find("const BOX_WAIT").unwrap()];
+        assert!(up.contains("|| fresh_runner(chat)"), "{up}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_first_stack_up_downloads_compose_and_other_calls_never_do() {
         use std::cell::RefCell;
@@ -2063,7 +2165,7 @@ mod production_tests {
         // A status or list call on a fresh PC: the plain answer, nothing fetched.
         assert_eq!(runner(native()).unwrap_err(), NO_COMPOSE);
         // Stack up, the download refused: its own reason, and the stack does not run.
-        let refused = runner_after_download(|| runner(native()), |_| Err("docker-compose 2.40.3 could not be downloaded from github.com: http 403".to_string())).unwrap_err();
+        let refused = runner_after_download(|| runner(native()), |_| Err("docker-compose 5.8.1 could not be downloaded from github.com: http 403".to_string())).unwrap_err();
         assert!(refused.contains("github.com") && refused.contains("403") && refused != NO_COMPOSE, "{refused}");
         // Stack up, the download works: this PC's build is enough for native walls.
         let fetched = RefCell::new(Vec::new());
@@ -2762,7 +2864,9 @@ mod tests {
         let (all, half) = (dir.join("all"), dir.join("half"));
         std::fs::write(&all, program).unwrap();
         std::fs::write(&half, &program[..14]).unwrap();
-        let script = BOX_CONFIG.replace("/tmp/ducky-compose", &dir.join("compose").to_string_lossy());
+        assert!(BOX_CONFIG.contains(&format!("f=/tmp/ducky-compose-{};", compose::COMPOSE_VERSION)));
+        assert!(compose::LOCAL_ONLY.iter().all(|(key, value)| BOX_CONFIG.contains(&format!("{key}={value}"))));
+        let script = BOX_CONFIG.replace(&format!("/tmp/ducky-compose-{}", compose::COMPOSE_VERSION), &dir.join("compose").to_string_lossy());
         let run = |binary: &Path, size: &str| run_blocking(Command::new("sh").args(["-c", &script, "compose", size, "-p", "shop", "config"]), Input::File(binary.to_path_buf()), 20);
         let size = program.len().to_string();
         assert_eq!(run(&half, &size).unwrap_err(), "only a part of docker-compose arrived");
@@ -2865,6 +2969,65 @@ mod tests {
         std::fs::write(&path, "{\"services\":{}}").unwrap();
         let refused = stack_up(&ctx(&w2, &r, CapsLevel::Total), "work/compose.yaml", "shop", first["revision"].as_str().unwrap());
         assert_eq!(refused["code"], "checked_copy_changed");
+    }
+
+    /// Answers `ps` with one set of containers before an `up` and another after it.
+    struct Replaces {
+        inner: FakeRunner,
+        rows: [&'static str; 2],
+    }
+    impl Runner for Replaces {
+        fn resolve(&self, file: &Path, project: &str) -> Result<String, String> {
+            self.inner.resolve(file, project)
+        }
+        fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String> {
+            let ups = self.inner.calls().iter().filter(|(args, _)| args.contains(&"up".to_string())).count();
+            let said = self.inner.compose(args, stdin, seconds)?;
+            Ok(if args.iter().any(|a| a == "ps") { self.rows[ups.min(1)].to_string() } else { said })
+        }
+        fn volume_create(&self, name: &str, chat: &str, stack: &str) -> Result<(), String> {
+            self.inner.volume_create(name, chat, stack)
+        }
+    }
+
+    #[test]
+    fn a_stack_of_an_earlier_compose_comes_up_with_its_volume_and_says_what_was_made_again() {
+        let mut w = world("new-compose");
+        // The ledger as an older Ducky left it: the stack is up, and no word of its Compose.
+        let stack = Stack { chat: CHAT.into(), name: "shop".into(), project: project_name(CHAT, "shop"), digest: String::new(), file: String::new(), services: vec!["web".into(), "db".into()] };
+        let root = w.stacks.root.clone();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("stacks.json"), json!({"up": {(key(CHAT, "shop")): stack}}).to_string()).unwrap();
+        w.stacks = Stacks::open(&root).unwrap();
+        w.stacks.record_up(w.stacks.get(CHAT, "shop").unwrap()).unwrap();
+        assert!(w.stacks.from_another_compose(CHAT, "shop"), "one service started again is not the whole stack");
+        let start = || {
+            let r = Replaces { inner: runner(), rows: ["{\"ID\":\"a1\",\"Service\":\"web\"}\n{\"ID\":\"b1\",\"Service\":\"db\"}\n{\"ID\":\"c1\",\"Service\":\"gone\"}", "{\"ID\":\"a2\",\"Service\":\"web\"}\n{\"ID\":\"b1\",\"Service\":\"db\"}"] };
+            let plain = FakeRunner::default();
+            let with = || Ctx { runner: &r, ..ctx(&w, &plain, CapsLevel::Total) };
+            let first = stack_up(&with(), "work/compose.yaml", "shop", "");
+            let done = stack_up(&with(), "work/compose.yaml", "shop", first["revision"].as_str().unwrap());
+            assert_eq!(done["ok"], true, "{done}");
+            (first, done, r.inner.calls())
+        };
+        let says = |answer: &Value, what: &str| answer["notes"].as_array().unwrap().iter().any(|note| note.as_str().unwrap().contains(what));
+        let (first, done, calls) = start();
+        assert!(says(&first, "started by an earlier Docker Compose"), "{first}");
+        assert!(says(&done, &format!("Docker Compose {}: web. The data", compose::COMPOSE_VERSION)), "{done}");
+        // The volume is the stack's own as before: made only if it is not there, never by Compose.
+        let engine = volumes::engine_name(&VolumeKey { chat: CHAT.into(), project: "shop".into(), name: "data".into() });
+        assert!(calls.iter().any(|(args, _)| *args == volume_create_args(&engine, CHAT, "shop")));
+        assert!(!calls.iter().any(|(args, _)| args.iter().any(|a| a == "down" || a == "-v" || a == "-V")), "{calls:?}");
+        // From then on it is this Compose's own.
+        let (first, done, _) = start();
+        assert!(!says(&first, "earlier Docker Compose") && !says(&done, "Made again"), "{first} {done}");
+        let again = Stacks::open(&w.stacks.root).unwrap();
+        assert!(!again.from_another_compose(CHAT, "shop"), "kept over a restart");
+        again.forget(CHAT, "shop").unwrap();
+        assert!(!again.from_another_compose(CHAT, "shop"), "a stack that is down is nobody's");
+        // One the Compose page starts first is this Compose's too.
+        again.record_up(Stack { chat: CHAT.into(), name: "page".into(), project: project_name(CHAT, "page"), digest: String::new(), file: String::new(), services: vec![] }).unwrap();
+        assert!(!again.from_another_compose(CHAT, "page"));
     }
 
     #[test]

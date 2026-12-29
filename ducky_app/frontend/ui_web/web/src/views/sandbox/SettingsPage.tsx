@@ -39,7 +39,7 @@ export interface SettingsAnswer {
   automatic: Partial<Record<keyof SettingsValues, number>>;
   /** Memory each running project uses now, in MB. */
   projects_use: Record<string, number>;
-  /** On a Mac or Windows on ARM: that the new features come later there. */
+  /** On a Mac or Windows on ARM: what is off there and why. */
   later_line?: string | null;
 }
 

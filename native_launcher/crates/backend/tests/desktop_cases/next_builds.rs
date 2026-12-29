@@ -20,15 +20,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::support::*;
+use crate::this_pc::{self, SLOWER};
 
 pub type R<T> = Result<T, String>;
 
 /// One call that answers at once.
-pub const CALL: Duration = Duration::from_secs(120);
+pub const CALL: Duration = Duration::from_secs(120 * SLOWER);
 /// A first open, pull or build: the VM and a base image may download.
-pub const UP: Duration = Duration::from_secs(30 * 60);
+pub const UP: Duration = Duration::from_secs(30 * 60 * SLOWER);
 /// A service that was started answers within this.
-pub const READY: Duration = Duration::from_secs(5 * 60);
+pub const READY: Duration = Duration::from_secs(5 * 60 * SLOWER);
 
 // ---- small helpers -----------------------------------------------------------------------
 
@@ -43,6 +44,36 @@ pub fn wait_for<T>(what: &str, limit: Duration, mut probe: impl FnMut() -> R<T>)
             Err(_) => std::thread::sleep(Duration::from_secs(2)),
         }
     }
+}
+
+/// `call`, asked again while the backend cuts it at its own 30 s: only for a look, which changes
+/// nothing. In a Mac's one-processor VM a page can take longer than that while the engine works.
+pub fn look_again(method: &str, args: &Value, call: impl FnMut() -> R<Value>) -> R<Value> {
+    look_again_after(method, args, call, Duration::from_secs(20))
+}
+
+fn look_again_after(method: &str, args: &Value, mut call: impl FnMut() -> R<Value>, pause: Duration) -> R<Value> {
+    const LOOKS: [&str; 7] = ["sandbox_rows", "sandbox_volumes", "sandbox_job", "sandbox_build_history", "sandbox_build_watch", "sandbox_image_detail", "sandbox_kube_overview"];
+    let looks = LOOKS.contains(&method) || matches!(args["action"].as_str(), Some("list" | "status" | "state" | "read" | "get"));
+    let mut out = call();
+    for _ in 0..8 {
+        if !looks || !out.as_ref().err().is_some_and(|why| why.contains("timed out after ")) {
+            break;
+        }
+        std::thread::sleep(pause);
+        out = call();
+    }
+    out
+}
+
+/// Whether `case` needs a cluster where none can start; its reason (`WALLS_LIVE_NO_CLUSTER`, as
+/// the walls cases read it) is printed.
+pub fn no_cluster(case: &str) -> bool {
+    let why = std::env::var("WALLS_LIVE_NO_CLUSTER").ok().filter(|why| !why.trim().is_empty());
+    if let Some(why) = &why {
+        unsupported(case, why);
+    }
+    why.is_some()
 }
 
 /// Every value stored under `key`, anywhere in `v`.
@@ -168,6 +199,7 @@ impl Backend {
         for dir in [home.as_path(), roaming.as_path(), tmp.as_path(), local] {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        this_pc::keychain(&home);
         let mut cmd = Command::new(&exe);
         cmd.args(["--port", "0"])
             .env("DUCKY_TESTS_ISOLATED_APPDATA", "1")
@@ -407,7 +439,7 @@ impl Bench {
 
     /// One call of the person's window. A method's own `ok: false` is an Err with its answer.
     pub fn panel(&self, method: &str, args: Value) -> R<Value> {
-        let out = panel_call(self.port(), &self.app_data(), method, &args, UP).and_then(|v| if v["ok"] == false { Err(format!("{method} refused: {v}")) } else { Ok(v) });
+        let out = look_again(method, &args, || panel_call(self.port(), &self.app_data(), method, &args, UP)).and_then(|v| if v["ok"] == false { Err(format!("{method} refused: {v}")) } else { Ok(v) });
         self.log(method, &out);
         out
     }
@@ -626,6 +658,21 @@ fn builds_cases_are_discoverable() {
     assert_eq!(quoted("it's"), r"'it'\''s'");
     assert!(tool_answer("t", &json!({"result": {"content": [{"text": "{\"ok\": false, \"error\": \"no\"}"}]}})).unwrap_err().contains("no"));
     assert_eq!(tool_answer("t", &json!({"result": {"content": [{"text": "{\"ok\": true, \"image\": \"a\"}"}]}})).unwrap()["image"], "a");
+}
+
+#[test]
+fn builds_a_cut_look_is_asked_again_and_a_cut_change_never() {
+    let calls = |method: &str, args: Value, says: &str| {
+        let mut calls = 0;
+        let out = look_again_after(method, &args, || { calls += 1; if calls < 3 { Err(says.to_string()) } else { Ok(json!({})) } }, Duration::ZERO);
+        (calls, out.is_ok())
+    };
+    let cut = "sandbox_rows: timed out after 30000 ms";
+    assert_eq!(calls("sandbox_rows", json!({}), cut), (3, true));
+    assert_eq!(calls("sandbox_schedule", json!({"action": "get"}), cut), (3, true));
+    assert_eq!(calls("sandbox_schedule", json!({"action": "set"}), cut), (1, false), "it may have been done");
+    assert_eq!(calls("sandbox_restore", json!({}), cut), (1, false));
+    assert_eq!(calls("sandbox_rows", json!({}), "sandbox_rows refused: no"), (1, false), "a refusal is the answer");
 }
 
 /// How often `needle` stands in any layer or the config of `image`, saved uncompressed.

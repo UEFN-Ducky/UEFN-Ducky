@@ -158,7 +158,7 @@ pub fn self_care_entry(usage: &DiskUsage, blockers: &Blockers) -> Value {
 /// the disk files are measured: the machine's disk already holds its images, and nothing is
 /// asked of the machine, so a stopped one stays stopped.
 pub fn self_care_row(w: &Where, blockers: &Blockers, size: impl Fn(&Path) -> u64) -> Option<Value> {
-    if w.machine.is_none() && w.k8s_machine.is_none() {
+    if w.machine.is_none() && w.k8s_machine.is_none() && w.own.is_empty() {
         return None;
     }
     let usage = disk_usage(&w.machine_disk(), &w.k8s_disk(), false, || None, size);
@@ -184,10 +184,23 @@ pub struct Where {
     pub machine: Option<String>,
     /// The cluster's machine (`cluster::machine_name` on Windows, `ducky-k8s` on macOS and Linux).
     pub k8s_machine: Option<String>,
+    /// The chats' own machines.
+    pub own: Vec<Own>,
     /// Linux: what S6.17 verified as Ducky's on the PC's own Podman (nothing else is touched).
     pub owned: Vec<Owned>,
     /// Never deleted, nor any folder holding one: the store and the recovery index.
     pub keep: Vec<PathBuf>,
+}
+
+/// A chat's own machine: its folder and, when one was made, its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    pub chat: String,
+    /// `<app data>/machines/<chat>` (`engine::Machine::root`).
+    pub root: PathBuf,
+    pub machine: Option<String>,
+    /// The saved volumes read in it.
+    pub volumes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,22 +258,31 @@ impl Where {
         folder.into_iter().filter(|dir| dir.is_dir()).collect()
     }
 
-    /// Folders made only for the engine: Ducky's Podman profile, the cluster's profile and Lima's home.
+    /// Folders made only for the engine: Ducky's Podman profile, the cluster's profile, Lima's
+    /// home and those of the chats' own machines.
     pub fn engine_folders(&self) -> Vec<PathBuf> {
-        match self.os {
+        let mut folders = match self.os {
             Os::Windows => vec![windows_data(&self.app_data), self.app_data.join("vm").join("k8s")],
             Os::MacOs | Os::Linux => vec![self.lima_home.clone(), self.app_data.join("vm").join("k8s")],
-        }
+        };
+        folders.extend(self.own.iter().map(|own| own.root.clone()));
+        folders
     }
 
     /// The machines' disks, for `disk_usage`.
     pub fn machine_disk(&self) -> Vec<PathBuf> {
-        match (self.os, &self.machine) {
+        let own = self.own.iter().filter_map(|own| match self.os {
+            Os::Windows => Some(windows_data(&own.root)),
+            Os::MacOs | Os::Linux => own.machine.as_ref().map(|name| self.lima_home.join(name)),
+        });
+        let mut disks: Vec<PathBuf> = match (self.os, &self.machine) {
             // The disk itself stands in the folder the person chose, once it was moved there.
             (Os::Windows, Some(_)) => std::iter::once(windows_data(&self.app_data)).chain(crate::sandbox::place::folder().map(|to| to.join("vm"))).collect(),
             (Os::MacOs | Os::Linux, Some(name)) => vec![self.lima_home.join(name)],
             _ => Vec::new(),
-        }
+        };
+        disks.extend(own);
+        disks
     }
 
     pub fn k8s_disk(&self) -> Vec<PathBuf> {
@@ -315,7 +337,8 @@ fn under(path: &Path, root: &Path) -> bool {
 /// account, and every Ducky data folder on the PC keeps its own `ducky-<hash>` VM there. Lima's
 /// own `_config` and the like start with `_`.
 fn other_lima_instances(w: &Where) -> Vec<String> {
-    let ours = |name: &str| w.machine.as_deref() == Some(name) || w.k8s_machine.as_deref() == Some(name);
+    let own = |name: &str| w.own.iter().any(|own| own.machine.as_deref() == Some(name));
+    let ours = |name: &str| w.machine.as_deref() == Some(name) || w.k8s_machine.as_deref() == Some(name) || own(name);
     let Ok(entries) = std::fs::read_dir(&w.lima_home) else { return Vec::new() };
     let mut others: Vec<String> = entries
         .flatten()
@@ -325,6 +348,40 @@ fn other_lima_instances(w: &Where) -> Vec<String> {
         .collect();
     others.sort();
     others
+}
+
+/// The step that removes `own`'s machine; None when none was made.
+fn own_machine_step(w: &Where, own: &Own) -> Result<Option<Step>, String> {
+    let Some(name) = &own.machine else { return Ok(None) };
+    if !is_duckys_machine(name) {
+        return Err(format!("{name} is not Ducky's machine"));
+    }
+    let args = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+    Ok(Some(match w.os {
+        Os::Windows => {
+            let program = w.podman.clone().ok_or_else(|| PODMAN_MISSING.to_string())?;
+            Step::Run { program, args: args(&["machine", "rm", "-f", name]), env: windows_machine_env(&own.root) }
+        }
+        Os::MacOs | Os::Linux => {
+            let env = vec![("LIMA_HOME".to_string(), w.lima_home.to_string_lossy().into_owned())];
+            Step::Run { program: super::macos::limactl_in(&w.tools_root), args: args(&["delete", "-f", name]), env }
+        }
+    }))
+}
+
+/// Removes one chat's own machine and its folder. The caller asked whether it may go; the shared
+/// machine, the cluster and Lima's home are not touched.
+pub fn remove_own(
+    w: &Where,
+    own: &Own,
+    run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>,
+    remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<Removed, String> {
+    if !under(&own.root, &w.app_data) || own.root.file_name().and_then(|name| name.to_str()) != Some(own.chat.as_str()) {
+        return Err(format!("{} is not one of Ducky's folders", own.root.display()));
+    }
+    let steps = own_machine_step(w, own)?.into_iter().chain([Step::RemoveDir(own.root.clone())]);
+    Ok(carry_out(steps, run, remove_dir))
 }
 
 /// What removing everything does here, in order: machines first, then their folders.
@@ -369,6 +426,9 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
             }
         }
     }
+    for own in &w.own {
+        steps.extend(own_machine_step(w, own)?);
+    }
     if w.os == Os::Linux {
         // Earlier builds' leftovers on the PC's own Podman: only what S6.17 verified,
         // containers before their images.
@@ -409,6 +469,8 @@ pub struct Removed {
     pub failed: Vec<String>,
     /// What stayed on purpose, and why.
     pub kept: Vec<String>,
+    /// The saved volumes that went with the chats' own machines.
+    pub own_volumes: Vec<String>,
 }
 
 impl Removed {
@@ -426,14 +488,32 @@ impl Removed {
 pub fn remove_everything(
     w: &Where,
     blockers: &Blockers,
-    mut run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>,
-    mut remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+    run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>,
+    remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<Removed, String> {
     if let Some(why) = refusal(blockers) {
         return Err(why);
     }
+    let mut out = carry_out(plan(w)?, run, remove_dir);
+    if out.ok() {
+        out.own_volumes = w.own.iter().flat_map(|own| own.volumes.iter().cloned()).collect();
+        out.kept = w.shared_programs().iter().map(|dir| format!("{}: {SHARED_PROGRAM}", dir.display())).collect();
+        let others = if w.os == Os::Windows { Vec::new() } else { other_lima_instances(w) };
+        if !others.is_empty() {
+            out.kept.push(format!("{}: another Ducky's VM is in it ({})", w.lima_home.display(), others.join(", ")));
+        }
+    }
+    Ok(out)
+}
+
+/// Runs `steps` in order; once one failed, no folder goes.
+fn carry_out(
+    steps: impl IntoIterator<Item = Step>,
+    mut run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>,
+    mut remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Removed {
     let mut out = Removed::default();
-    for step in plan(w)? {
+    for step in steps {
         match step {
             Step::Run { program, args, env } => {
                 let what = format!("{} {}", program.file_name().unwrap_or_default().to_string_lossy(), args.join(" "));
@@ -450,14 +530,7 @@ pub fn remove_everything(
             Step::RemoveDir(dir) => out.failed.push(format!("{} kept: its machine is still there", dir.display())),
         }
     }
-    if out.ok() {
-        out.kept = w.shared_programs().iter().map(|dir| format!("{}: {SHARED_PROGRAM}", dir.display())).collect();
-        let others = if w.os == Os::Windows { Vec::new() } else { other_lima_instances(w) };
-        if !others.is_empty() {
-            out.kept.push(format!("{}: another Ducky's VM is in it ({})", w.lima_home.display(), others.join(", ")));
-        }
-    }
-    Ok(out)
+    out
 }
 
 /// Runs one engine program for `remove_everything`, Ducky's own environment plus `env`.
@@ -501,6 +574,7 @@ mod tests {
             lima_home: PathBuf::from("C:/unused/.ducky-lima"),
             machine: Some("ducky-0123456789ab".into()),
             k8s_machine: Some("uefn-ducky-1a2b3c4d-k8s".into()),
+            own: Vec::new(),
             owned: Vec::new(),
             keep: vec![PathBuf::from("C:/Ducky/data/sandbox-store"), PathBuf::from("C:/Ducky/data/recovery.json")],
         }
@@ -515,6 +589,7 @@ mod tests {
             lima_home: PathBuf::from("/u/.ducky-lima"),
             machine: Some("ducky-0123456789ab".into()),
             k8s_machine: Some("ducky-k8s".into()),
+            own: Vec::new(),
             owned: Vec::new(),
             keep: Vec::new(),
         }
@@ -611,6 +686,7 @@ mod tests {
             lima_home: PathBuf::from("/home/u/.ducky-lima"),
             machine: Some("ducky-0123456789ab".into()),
             k8s_machine: Some("ducky-k8s".into()),
+            own: Vec::new(),
             owned: Vec::new(),
             keep: Vec::new(),
         }
@@ -639,6 +715,54 @@ mod tests {
         std::fs::create_dir_all(super::super::macos::lima_folder_in(&dir)).unwrap();
         assert_eq!(kept.shared_programs(), [super::super::macos::lima_folder_in(&dir)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn own_of(w: &Where, chat: &str, machine: &str) -> Own {
+        Own { chat: chat.into(), root: w.app_data.join("machines").join(chat), machine: Some(machine.into()), volumes: vec![format!("ducky-vol-{chat}.shop.db")] }
+    }
+
+    #[test]
+    fn removing_everything_knows_every_chats_own_machine() {
+        for mut w in [win(), linux(), mac()] {
+            let name = if w.os == Os::Windows { "uefn-ducky-9f9f9f9f" } else { "ducky-aaaaaaaaaaaa" };
+            w.own = vec![own_of(&w, "chat-a", name)];
+            let steps = plan(&w).unwrap();
+            assert!(args(&steps).iter().any(|a| a.ends_with(&format!(" -f {name}"))), "{steps:?}");
+            assert!(steps.contains(&Step::RemoveDir(w.own[0].root.clone())));
+            if w.os == Os::Windows {
+                // Podman knows it only by its own profile.
+                let env = steps.iter().find_map(|s| match s { Step::Run { args, env, .. } if args.last().unwrap() == name => Some(env), _ => None }).unwrap();
+                assert_eq!(env, &windows_machine_env(&w.own[0].root));
+                assert!(w.machine_disk().contains(&windows_data(&w.own[0].root)));
+            } else {
+                assert!(w.machine_disk().contains(&w.lima_home.join(name)));
+            }
+            let out = remove_everything(&w, &Blockers::default(), |_, _, _| Ok(()), |_| Ok(())).unwrap();
+            assert_eq!(out.own_volumes, ["ducky-vol-chat-a.shop.db"]);
+            let failed = remove_everything(&w, &Blockers::default(), |_, _, _| Err("busy".into()), |_| panic!("no folder goes")).unwrap();
+            assert!(failed.own_volumes.is_empty());
+            w.own[0].machine = Some("podman-machine-default".into());
+            assert!(plan(&w).is_err(), "never a machine that isn't Ducky's");
+        }
+    }
+
+    #[test]
+    fn one_chats_machine_goes_alone() {
+        for w in [win(), linux()] {
+            let own = own_of(&w, "chat-a", if w.os == Os::Windows { "uefn-ducky-9f9f9f9f" } else { "ducky-aaaaaaaaaaaa" });
+            let (ran, gone) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+            let out = remove_own(&w, &own, |_, args, _| { ran.borrow_mut().push(args.join(" ")); Ok(()) }, |dir| { gone.borrow_mut().push(dir.to_path_buf()); Ok(()) }).unwrap();
+            assert!(out.ok());
+            assert_eq!((ran.borrow().len(), gone.borrow().clone()), (1, vec![own.root.clone()]), "the shared machine, the cluster and Lima's home stay");
+            assert!(ran.borrow()[0].ends_with(own.machine.as_deref().unwrap()));
+            let kept = remove_own(&w, &own, |_, _, _| Err("busy".into()), |_| panic!("its folder stays")).unwrap();
+            assert!(!kept.ok());
+            // Only ever its own folder.
+            for root in [w.app_data.clone(), PathBuf::from("/elsewhere/chat-a"), w.app_data.join("machines").join("chat-b")] {
+                let wrong = Own { root, ..own.clone() };
+                assert!(remove_own(&w, &wrong, |_, _, _| panic!("nothing runs"), |_| panic!("nothing goes")).is_err());
+            }
+        }
     }
 
     #[test]

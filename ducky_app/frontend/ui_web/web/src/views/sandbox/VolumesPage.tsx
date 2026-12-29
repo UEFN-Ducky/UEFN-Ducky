@@ -4,6 +4,7 @@
 // mounted, offline, unverified or referenced.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SandboxBackup, SandboxJob, SandboxPage, SandboxReply } from "../../types/panel";
+import BackupSchedule, { type BackupScheduleApi, type VolumeSchedule } from "./BackupSchedule";
 import { plainName } from "./plainName";
 import VolumeFiles, { doneText, type VolumeFilesApi, type VolumeToolJob } from "./VolumeFiles";
 import styles from "./VolumesPage.module.css";
@@ -56,6 +57,8 @@ export interface VolumeInfo {
 /** One of a volume's backups, checked when listed. */
 export interface VolumeBackupRow extends SandboxBackup {
   verified?: boolean;
+  /** Made by the volume's schedule. */
+  scheduled?: boolean;
 }
 
 export type BindLifecycle = "deleted_with_chat" | "kept_with_project" | "yours";
@@ -110,6 +113,8 @@ export interface VolumesApi {
   restore?(backup_id: string, generation: number): Promise<SandboxReply<{ job: VolumeJob }>>;
   /** Every backup of a volume, newest first, each one checked. */
   backups?(volume_id: string, cursor: string): Promise<SandboxReply<SandboxPage<VolumeBackupRow>>>;
+  /** Backups by the clock, per volume. */
+  schedule?: BackupScheduleApi;
   /** An empty volume for the chat the tab was opened from. */
   create?(name: string, project: string, note: string): Promise<SandboxReply<object>>;
   /** A volume's own page and its tools (Clone, Empty, Export, Import), which the menu shares. */
@@ -213,8 +218,15 @@ export function VolumesPage({ api, pollMs = 1000, now = () => Date.now() / 1000,
   const [asking, setAsking] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [said, setSaid] = useState("");
+  const [schedules, setSchedules] = useState<ReadonlyMap<string, VolumeSchedule>>(new Map());
 
   const load = useCallback(async () => {
+    void api.schedule
+      ?.all()
+      .then((r) => {
+        if (r?.ok) setSchedules(new Map(r.schedules.map((s) => [s.volume_id, s])));
+      })
+      .catch(() => {}); // the list's own error says it already
     const r = await api.inventory().catch((e: unknown) => ({ ...thrown(e), fix: undefined }));
     if (!r.ok) {
       setError(r.fix ? `${r.error} ${r.fix}` : r.error);
@@ -312,6 +324,8 @@ export function VolumesPage({ api, pollMs = 1000, now = () => Date.now() / 1000,
       reload={load}
       ticked={ticked.has(v.id) && !inUse(v)}
       onTick={deleting ? undefined : () => tick(v.id)}
+      schedule={schedules.get(v.id)}
+      onSchedule={(s) => setSchedules((all) => new Map(all).set(s.volume_id, s))}
     />
   );
 
@@ -474,12 +488,14 @@ interface CardProps {
   ticked: boolean;
   /** Absent while a delete runs. */
   onTick?: () => void;
+  schedule?: VolumeSchedule;
+  onSchedule: (state: VolumeSchedule) => void;
 }
 
 type JobKind = "backup" | "restore" | "inplace";
 type Tool = "clone" | "empty" | "export" | "import";
 
-function VolumeCard({ v: listed, online, generation, api, pollMs, now, reload, ticked, onTick }: CardProps) {
+function VolumeCard({ v: listed, online, generation, api, pollMs, now, reload, ticked, onTick, schedule, onSchedule }: CardProps) {
   const [backups, setBackups] = useState<VolumeBackupRow[] | null>(null);
   // The list never checks a backup, "All backups" does: what it found counts for this card.
   const checked = backups?.find((x) => x.id === listed.latest_backup?.id)?.verified;
@@ -855,7 +871,7 @@ function VolumeCard({ v: listed, online, generation, api, pollMs, now, reload, t
           {backups.length === 0 && <li className={styles.muted}>No backups yet.</li>}
           {backups.map((x) => (
             <li key={x.id}>
-              {when(x.created)} · {mb(x.size_mb)} · {verification({ id: x.id, created: x.created, size_mb: x.size_mb, verified: x.verified ?? null })}{" "}
+              {when(x.created)} · {mb(x.size_mb)} · {verification({ id: x.id, created: x.created, size_mb: x.size_mb, verified: x.verified ?? null })}{x.scheduled ? " · by schedule" : ""}{" "}
               {api.restore && (
                 <button type="button" disabled={locked || x.verified === false} aria-label={`Restore ${when(x.created)}`} onClick={() => setAsked({ id: x.id, created: x.created })}>
                   Restore
@@ -864,6 +880,10 @@ function VolumeCard({ v: listed, online, generation, api, pollMs, now, reload, t
             </li>
           ))}
         </ul>
+      )}
+
+      {api.schedule && (
+        <BackupSchedule api={api.schedule} volumeId={v.id} name={v.name} state={schedule} uses={stops} now={now} pollMs={pollMs} onChange={onSchedule} onEnded={() => void reload()} />
       )}
 
       {asked && (

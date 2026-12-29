@@ -590,9 +590,6 @@ async fn blocking(work: impl FnOnce() -> Value + Send + 'static) -> Value {
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("container_life") {
-        return later;
-    }
     let id = said(&args, "row_id");
     match name {
         "sandbox_container_state" => blocking(move || state(&id, None, &said(&args, "action"), &said(&args, "signal"))).await,
@@ -613,9 +610,6 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
 /// `signal`, rename with `to`, save_image with `tag` and `changes`);
 /// `who` says which chat asks. The caller shows the Allow card first.
 pub async fn agent(args: Value, who: Value) -> Value {
-    if let Some(later) = super::platform_notice::later_here("container_life") {
-        return later;
-    }
     let Some(me) = agent_reads::caller(&who) else { return refusal("forbidden", "This call names no chat; nothing ran.".into(), None) };
     let args = args.as_object().cloned().unwrap_or_default();
     blocking(move || {

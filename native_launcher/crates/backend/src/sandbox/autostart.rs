@@ -204,9 +204,6 @@ fn answer(path: &Path, args: &Fields, known: &[Known]) -> Value {
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("autostart") {
-        return later;
-    }
     let mut out = tokio::task::spawn_blocking(move || match known_live() {
         Ok(known) => answer(&path(), &args, &known),
         Err(why) => refusal("unavailable", why, None),

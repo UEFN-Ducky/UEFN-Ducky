@@ -123,7 +123,9 @@ pub fn tidy_soon() {
     if cfg!(windows) {
         std::thread::spawn(|| {
             let named = |data: PathBuf| std::fs::read_to_string(data.join("machine-name")).ok();
-            let own: Vec<String> = [super::windows::data_dir(), super::cluster::data_dir()].into_iter().filter_map(named).map(|name| format!("podman-{}", name.trim())).collect();
+            // The shared machine, the chats' own ones and the cluster's.
+            let machines = super::engine::kept_machines().into_iter().map(|machine| super::engine::windows_data(&super::engine::Paths::of(&machine)));
+            let own: Vec<String> = machines.chain([super::cluster::data_dir()]).filter_map(named).map(|name| format!("podman-{}", name.trim())).collect();
             for distro in registered().unwrap_or_default() {
                 if own.iter().any(|own| is_of(&distro.name, own)) {
                     hide_one(&distro);

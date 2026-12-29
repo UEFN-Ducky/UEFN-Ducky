@@ -128,7 +128,8 @@ def test_only_whole_rows_of_this_repositorys_own_runs_count(hub) -> None:
     hub.run(title, repo="somebody/fork")
     hub.run("macos-tests")  # says no commit: never guessed from the run's own
     hub.run("a pull request", file="store-publish.yml")
-    assert stops(hub.tested).startswith("8 big Mac rows")
+    needed = len(mac_rows.BIG) - len(mac_rows.NOT_ON_STANDARD)
+    assert stops(hub.tested).startswith(f"{needed} big Mac rows")
     # A branch whose workflow has other rows proves nothing about these.
     branch = hub.commit({mac_rows.WORKFLOW: "one row less\n"})
     hub.run(title, head=branch)

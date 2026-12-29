@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::this_pc::SLOWER;
+
 /// Bumped with every change to the fixture's images, sources or seed.
 pub const FIXTURE_REVISION: u64 = 1;
 
@@ -74,7 +76,7 @@ pub const REQUIRE_ENGINE: &str = "WALLS_LIVE_REQUIRE_VM";
 /// is waited for; one that never comes still fails, named.
 /// Never `sandbox_status`: that is a panel method, and `/mcp` hands unknown names to the
 /// Python tool server, which a bare backend (CI) does not have (`server::DOWN`).
-pub const STATUS: Duration = Duration::from_secs(5 * 60);
+pub const STATUS: Duration = Duration::from_secs(5 * 60 * SLOWER);
 
 pub fn engine_required() -> bool {
     std::env::var_os(REQUIRE_ENGINE).is_some()
@@ -144,7 +146,7 @@ pub fn local_data(shared: Option<PathBuf>, own: PathBuf) -> PathBuf {
 /// `sandbox_vm_start`; the first time it downloads and sets up, about 6 minutes). A
 /// `setting_up` answer is asked again every `pause` until `limit`; any other refusal is the why.
 /// How long a live case waits for Ducky's VM to come up: a first set-up takes about 345 s.
-pub const VM_UP: Duration = Duration::from_secs(10 * 60);
+pub const VM_UP: Duration = Duration::from_secs(10 * 60 * SLOWER);
 
 /// Whether a `sandbox_vm_start` answer means the VM is still on its way: setting up, or the
 /// backend's 30 s route limit (`guard.rs`) answered while the set-up goes on (the panel runs it

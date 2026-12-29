@@ -53,8 +53,9 @@ pub mod windows;
 const WAITING: [&str; 0] = [];
 
 pub use contracts::*;
+pub use engine::Machine;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,15 +132,19 @@ pub fn refusal_here(what: Later) -> Option<&'static str> {
     refusal_on(Os::current(), what)
 }
 
-/// Windows' host block again, from a plain thread ([`Vm::host_gate`]).
-fn windows_reblock() -> Value {
-    engine::block_limited(engine::START_LIMIT, windows::block_host_again()).unwrap_or_else(|e| windows::host_status(Err(e.to_string())))
+/// Blocks the PC from one machine again and answers the safety flags.
+type Reblock = Box<dyn Fn() -> Value + Send + Sync>;
+
+/// Windows' host block of `which` again, from a plain thread ([`Vm::host_gate`]).
+fn windows_reblock(which: &Machine) -> Value {
+    let blocked = windows::at(engine::Paths::of(which).options(), windows::block_host_again());
+    engine::block_limited(engine::START_LIMIT, blocked).unwrap_or_else(|e| windows::host_status(Err(e.to_string())))
 }
 
 /// A Lima VM's (macOS, Linux) host block, for a machine an earlier run left running: this run
 /// never blocked it, so its first job applies and reads back the rules ([`Vm::host_gate`]).
-fn lima_reblock() -> Value {
-    let machine = engine::machine_for(Os::current(), &engine::Paths::this_ducky());
+fn lima_reblock(which: &Machine) -> Value {
+    let machine = engine::machine_for(Os::current(), &engine::Paths::of(which));
     engine::block_limited(engine::START_LIMIT, macos::block_host(&machine)).unwrap_or_else(|e| macos::host_status(Err(e.to_string())))
 }
 
@@ -149,6 +154,7 @@ fn lima_reblock() -> Value {
 /// is the images each owner pulled (`claims`). Capacity, recovery and install keep answering
 /// Unavailable here.
 pub struct Vm {
+    which: Machine,
     engine: Arc<VmEngine>,
     os: Os,
     /// The last lease id, and each running lease's owner and end.
@@ -156,7 +162,7 @@ pub struct Vm {
     safety: Mutex<Map<String, Value>>,
     /// Asks a machine that has no `host_blocked` answer yet (left running by an earlier run)
     /// to block the PC again: Windows' block or a Lima VM's. None in tests.
-    reblock: Option<fn() -> Value>,
+    reblock: Option<Reblock>,
     /// What the last stop inside a check or a start took down, and what runs again
     /// (`windows::start_again`); the person's start says it once.
     told: Mutex<Option<Value>>,
@@ -164,6 +170,8 @@ pub struct Vm {
     boots: AtomicU64,
     /// The caps level decided for a boot (`boot_key`).
     caps: Mutex<Option<(String, CapsLevel)>>,
+    /// One caps decision per boot of this machine, for every box in it (S6.14).
+    caps_cache: CapsCache,
     client: Arc<dyn Client>,
     jobs: Jobs,
     room: Room,
@@ -172,19 +180,28 @@ pub struct Vm {
 }
 
 impl Vm {
-    pub fn new(engine: Arc<VmEngine>) -> Arc<Vm> {
+    /// `which` machine, with the images each owner pulled kept in its own data root.
+    fn new(which: Machine, engine: Arc<VmEngine>) -> Arc<Vm> {
         let (os, machine) = (engine.os(), engine.machine().to_string());
-        let mut vm = Vm::with_client(engine, os, Arc::new(EngineClient { os, machine }));
+        let mut vm = Vm::with_client(engine, os, Arc::new(EngineClient { which: which.clone(), os, machine }));
         let made = Arc::get_mut(&mut vm).expect("just made");
-        made.claims = claims::Claims::at(crate::app_data_dir().join("sandbox-vm-image-owners.json"));
-        made.reblock = Some(if os == Os::Windows { windows_reblock } else { lima_reblock });
+        made.claims = claims::Claims::at(which.root(&crate::app_data_dir()).join("sandbox-vm-image-owners.json"));
+        let blocked = which.clone();
+        made.reblock = Some(Box::new(move || if os == Os::Windows { windows_reblock(&blocked) } else { lima_reblock(&blocked) }));
+        made.which = which;
         vm
+    }
+
+    /// The folders of this machine, for a program that runs beside it (`engine::podman`).
+    pub fn paths(&self) -> engine::Paths {
+        engine::Paths::of(&self.which)
     }
 
     /// A `Vm` whose jobs go to `client` (tests pass a fake).
     pub fn with_client(engine: Arc<VmEngine>, os: Os, client: Arc<dyn Client>) -> Arc<Vm> {
         let safety = Map::new();
         Arc::new(Vm {
+            which: Machine::Shared,
             engine,
             os,
             leases: Mutex::new((0, HashMap::new())),
@@ -193,6 +210,7 @@ impl Vm {
             told: Mutex::new(None),
             boots: AtomicU64::new(0),
             caps: Mutex::new(None),
+            caps_cache: CapsCache::default(),
             client,
             jobs: Jobs::default(),
             room: Room::default(),
@@ -205,7 +223,7 @@ impl Vm {
         format!("start-{}", self.boots.load(Ordering::SeqCst))
     }
 
-    /// Keep the caps level decided for `boot` (what `caps_cache()` answered).
+    /// Keep the caps level decided for `boot` (what `caps_cache` answered).
     pub fn remember_caps(&self, boot: &str, level: CapsLevel) {
         *self.caps.lock().unwrap_or_else(|p| p.into_inner()) = Some((boot.to_string(), level));
     }
@@ -230,8 +248,9 @@ impl Vm {
         ready(&self.engine)?;
         if !was_ready {
             self.boots.fetch_add(1, Ordering::SeqCst);
-            // Only the real engine: a test's has nobody to ask.
-            if self.reblock.is_some() {
+            // Only the real engine: a test's has nobody to ask. The proxy's settings know the
+            // shared machine alone.
+            if self.reblock.is_some() && self.which == Machine::Shared {
                 for why in on_own_thread(super::proxy::at_vm_start()).unwrap_or_default() {
                     tracing::warn!(target: "sandbox_vm", %why, "the VM runs without one of its settings");
                 }
@@ -262,7 +281,7 @@ impl Vm {
     fn host_gate(&self) -> VmResult<()> {
         let said = |key: &str| self.safety.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned();
         if said("host_blocked").is_none() {
-            if let Some(reblock) = self.reblock {
+            if let Some(reblock) = &self.reblock {
                 // An unanswered block counts as none: the next job asks again.
                 self.record_safety(&on_plain_thread(reblock).unwrap_or_default());
                 if self.os == Os::Windows && said("host_blocked") == Some(Value::Bool(false)) {
@@ -281,6 +300,17 @@ impl Vm {
         Err(VmError::Refused { reason: format!("The sandbox VM is not ready: {why}"), fix: "Try again; if it keeps failing, restart the PC.".into() })
     }
 
+    /// The PC has new addresses (another network): block them as they are now, in a machine that
+    /// is up. One that can't be closed is stopped (Windows) or refuses its next job.
+    pub(crate) fn block_pc_again(&self) {
+        if self.engine.state() != EngineState::Ready {
+            return;
+        }
+        if let Some(said) = self.reblock.as_ref().and_then(on_plain_thread) {
+            self.record_safety(&said);
+        }
+    }
+
     /// The containers a check or a start took down with the machine run again, once the machine
     /// is closed to the PC. Without a note this is one look for a file. The note goes first: the
     /// rule's own look runs a job, which comes by here again.
@@ -288,12 +318,13 @@ impl Vm {
         if self.os != Os::Windows || self.reblock.is_none() {
             return;
         }
-        let stopped = windows::take_stopped();
+        let here = self.paths().options();
+        let stopped = windows::at_once(here.clone(), windows::take_stopped);
         if stopped.is_empty() {
             return;
         }
         let start = |id: &str| {
-            let ran = on_plain_thread(|| engine::block_limited(Duration::from_secs(120), windows::podman_cmd(&["start", id])));
+            let ran = on_plain_thread(|| engine::block_limited(Duration::from_secs(120), windows::at(here.clone(), windows::podman_cmd(&["start", id]))));
             ran.ok_or("the start stopped unexpectedly")?.map_err(|e| e.to_string())?.map(drop)
         };
         let out = windows::start_again(&stopped, &super::net_rules::before_start, &start);
@@ -313,7 +344,7 @@ impl Vm {
             if self.os != Os::Windows || self.reblock.is_none() {
                 return None;
             }
-            engine::block_limited(Duration::from_secs(60), windows::down_now()).ok().flatten()
+            engine::block_limited(Duration::from_secs(60), windows::at(self.paths().options(), windows::down_now())).ok().flatten()
         })
     }
 
@@ -637,6 +668,7 @@ fn drain(pipe: Option<impl std::io::Read + Send + 'static>, live: &Arc<Live>, st
 /// The engine's own podman client (`engine::podman` for its OS and machine), built per run so
 /// a client that setup or an update moved is the one used. Never a shell.
 pub struct EngineClient {
+    pub which: Machine,
     pub os: Os,
     pub machine: String,
 }
@@ -826,7 +858,7 @@ fn run_client(mut cmd: std::process::Command, stdin: Option<Vec<u8>>, timeout: D
 impl Client for EngineClient {
     fn run(&self, args: &[String], env: &[(String, String)], timeout: Duration, cancel: &Cancel) -> VmResult<JobResult> {
         let args = &with_house_flags(args, &super::certs::run_flags(), &super::proxy::podman_flags());
-        let (cmd, stdin) = client_call(self.os, &engine::Paths::this_ducky(), &self.machine, args, env)?;
+        let (cmd, stdin) = client_call(self.os, &engine::Paths::of(&self.which), &self.machine, args, env)?;
         // Asked here: the feed belongs to the thread the build called on.
         run_client(cmd, stdin, timeout, cancel, build_feed(args, build::feed()))
     }
@@ -1240,12 +1272,56 @@ fn set_up_fix(reason: &str) -> &'static str {
     }
 }
 
-/// This Ducky's VM; makes the engine (and its idle watch) on first use.
+/// The machine all chats share; makes the engine (and its idle watch) on first use. For what a
+/// chat runs ask [`machine_of`] and [`vm_of`].
 pub fn vm() -> &'static Arc<Vm> {
     VM.get_or_init(|| {
         born(); // before this run can start a container: older rows are an earlier run's
-        Vm::new(Arc::clone(engine::global()))
+        Vm::new(Machine::Shared, Arc::clone(engine::global()))
     })
+}
+
+/// The machine `chat`'s containers, stacks, volumes and builds are in: its own when the person
+/// chose so (`own_machine`), else the shared one.
+pub fn machine_of(chat: &str) -> Machine {
+    Machine::own(chat).filter(|_| super::own_machine::chosen(chat)).unwrap_or(Machine::Shared)
+}
+
+/// The chats' own machines this run has used, by chat.
+fn own_vms() -> std::sync::MutexGuard<'static, BTreeMap<String, Arc<Vm>>> {
+    static OWN: Mutex<BTreeMap<String, Arc<Vm>>> = Mutex::new(BTreeMap::new());
+    OWN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// `machine`, made ready to be asked: starts nothing.
+pub fn vm_of(machine: &Machine) -> Arc<Vm> {
+    let Machine::Own(chat) = machine else { return Arc::clone(vm()) };
+    born();
+    Arc::clone(own_vms().entry(chat.clone()).or_insert_with(|| Vm::new(machine.clone(), engine::engine_of(machine))))
+}
+
+/// `machine` is about to be removed: it is stopped and nobody gets it from here on. A stop that
+/// fails leaves everything as it was.
+pub(crate) fn retire(machine: &Machine) -> VmResult<()> {
+    let Machine::Own(chat) = machine else { return Err(VmError::BadRequest { reason: "the shared machine is removed in Settings".into() }) };
+    let engine = engine::engine_of(machine);
+    if !matches!(engine.known_state(), engine::MachineState::Stopped | engine::MachineState::NotSetUp | engine::MachineState::Cannot { .. }) {
+        engine.stop_for_person()?;
+    }
+    own_vms().remove(chat);
+    engine::forget(machine);
+    Ok(())
+}
+
+/// Every machine of this Ducky that was set up or is in use, the shared one first: for lists,
+/// clean-up and what stops at the close. Runs no program and wakes none.
+pub fn every_vm() -> Vec<(Machine, Arc<Vm>)> {
+    let used: HashSet<Machine> = engine::every_started().into_iter().map(|(machine, _)| machine).collect();
+    let there = |machine: &Machine| match machine {
+        Machine::Shared => connected().is_some(),
+        own => used.contains(own) || engine::PodmanDriver::for_machine(own).set_up_before(),
+    };
+    engine::kept_machines().into_iter().filter(there).map(|machine| (machine.clone(), vm_of(&machine))).collect()
 }
 
 /// The VM when this run made its engine or an earlier run set it up; None on a PC that
@@ -1260,6 +1336,15 @@ pub fn production() -> Option<Box<dyn Engine>> {
     connected().map(|vm| Box::new(Arc::clone(vm)) as Box<dyn Engine>)
 }
 
+/// [`production`] for one machine. A chat's own one is there as soon as it is asked for: its
+/// first job sets it up.
+pub fn production_of(machine: &Machine) -> Option<Box<dyn Engine>> {
+    match machine {
+        Machine::Shared => production(),
+        own => Some(Box::new(vm_of(own))),
+    }
+}
+
 /// Wake the machine for work. On a Lima VM (macOS, Linux) every ready re-applies the host block.
 pub async fn ready() -> VmResult<()> {
     let vm = vm();
@@ -1270,6 +1355,11 @@ pub async fn ready() -> VmResult<()> {
 /// Keep a machine's safety answer for the status (`windows::ensure_ready` passes its own).
 pub fn record_safety(answer: &Value) {
     vm().record_safety(answer);
+}
+
+/// [`record_safety`] for one machine.
+pub fn record_safety_of(machine: &Machine, answer: &Value) {
+    vm_of(machine).record_safety(answer);
 }
 
 /// The VM status: `idle::health_snapshot()` plus the machine's safety flags. Reads only.
@@ -1322,12 +1412,6 @@ static CONTAINERS_ROW: Mutex<BudgetRow> = Mutex::new(BudgetRow { memory_gb: 0.0,
 /// save (`sandbox::settings::load(api).await?.containers`), as `idle::apply_setting`.
 pub fn apply_containers_budget(row: BudgetRow) {
     *CONTAINERS_ROW.lock().unwrap_or_else(|p| p.into_inner()) = row;
-}
-
-/// One caps decision per machine boot for every box (S6.14).
-fn caps_cache() -> &'static CapsCache {
-    static CACHE: OnceLock<CapsCache> = OnceLock::new();
-    CACHE.get_or_init(CapsCache::default)
 }
 
 fn caps_host(os: Os) -> Host {
@@ -1405,9 +1489,10 @@ fn decide_caps_with(engine: &dyn Commands, cache: &CapsCache, boot: &str, host: 
 /// watchdog and the limits tools (`resource_control`), which hold what the OS does not.
 fn decide_caps(vm: &Arc<Vm>) -> CapsLevel {
     let boot = vm.boot_key();
-    let level = decide_caps_with(vm.as_ref(), caps_cache(), &boot, caps_host(vm.os));
+    let level = decide_caps_with(vm.as_ref(), &vm.caps_cache, &boot, caps_host(vm.os));
     vm.remember_caps(&boot, level);
-    if super::resource_control::caps_level() != level {
+    // The watchdog looks at the shared machine.
+    if vm.which == Machine::Shared && super::resource_control::caps_level() != level {
         super::resource_control::set_caps_level(level);
     }
     level
@@ -1466,7 +1551,7 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
     // Decided here once per boot (start_box_with then reads it from the cache) and kept for caps_level().
     decide_caps(vm);
     let began = Instant::now();
-    let started = start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs);
+    let started = start_box_with(Some(vm.as_ref()), &vm.caps_cache, conv_id, sandbox, &inputs);
     if started != Ok(BoxReady::SettingUp) {
         crate::api::usage_events::sandbox_vm("box", started.is_ok(), began.elapsed());
     }
@@ -1625,7 +1710,7 @@ pub fn cgroup_caps(container: &str) -> Result<(String, String), String> {
 impl Vm {
     /// How this engine calls Podman for its machine (the client path and its private profile).
     pub fn podman(&self) -> engine::EngineCmd {
-        engine::podman(self.os, &engine::Paths::this_ducky(), self.engine.machine())
+        engine::podman(self.os, &self.paths(), self.engine.machine())
     }
 }
 
@@ -2332,6 +2417,26 @@ mod tests {
         assert!(status["host_block"].as_str().unwrap().contains("not blocked"));
     }
 
+    #[test]
+    fn two_machines_share_no_safety_flag_no_caps_and_no_folder() {
+        let own = Machine::own("chat-a").unwrap();
+        let of = |which: &Machine| Vm::new(which.clone(), engine::tests::engine(Duration::ZERO, Duration::ZERO).0);
+        let (shared, mine) = (of(&Machine::Shared), of(&own));
+        assert_eq!((shared.paths(), mine.paths()), (engine::Paths::this_ducky(), engine::Paths::of(&own)));
+        // One that can't be closed says nothing about the other.
+        shared.record_safety(&json!({"host_blocked": true}));
+        mine.record_safety(&json!({"host_blocked": false, "host_block": "0 of 8 rules are loaded"}));
+        assert_eq!(shared.safety.lock().unwrap().get("host_blocked"), Some(&json!(true)));
+        assert!(matches!(mine.host_gate(), Err(VmError::Refused { reason, .. }) if reason.contains("0 of 8 rules")));
+        // Both count their starts from zero: the same boot key, another machine.
+        assert_eq!(shared.boot_key(), mine.boot_key());
+        let facts = |cgroupfs| CapsFacts { host: Host::Windows, cgroup_v2: true, slice_took_memory_max: false, cgroupfs: Some(cgroupfs), rootless: Some(true) };
+        assert_eq!(shared.caps_cache.get_or_decide(&shared.boot_key(), || facts(false)), CapsLevel::Total);
+        assert_eq!(mine.caps_cache.get_or_decide(&mine.boot_key(), || facts(true)), CapsLevel::Watched);
+        // An id no folder can have is never a machine of its own, whatever is on the disk.
+        assert_eq!((machine_of(""), machine_of("../x")), (Machine::Shared, Machine::Shared));
+    }
+
     #[tokio::test]
     async fn a_machine_that_can_dial_the_pc_is_not_ready() {
         for os in [Os::Windows, Os::MacOs, Os::Linux] {
@@ -2352,7 +2457,7 @@ mod tests {
         let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
         *fake.state.lock().unwrap() = (true, true);
         let mut vm = Vm::with_client(engine, Os::Windows, Arc::new(FakeClient::default()));
-        Arc::get_mut(&mut vm).unwrap().reblock = Some(|| json!({"host_blocked": false, "host_block": "nft said no"}));
+        Arc::get_mut(&mut vm).unwrap().reblock = Some(Box::new(|| json!({"host_blocked": false, "host_block": "nft said no"})));
         assert!(matches!(vm.wake_for_job(&Cancel::default()), Err(VmError::Refused { reason, .. }) if reason.contains("nft said no")));
         assert!(matches!(vm.ready_with(no_block).await, Err(VmError::Refused { .. })));
     }
@@ -2364,7 +2469,7 @@ mod tests {
         let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
         *fake.state.lock().unwrap() = (true, true);
         let mut vm = Vm::with_client(engine, Os::Windows, Arc::new(FakeClient::default()));
-        Arc::get_mut(&mut vm).unwrap().reblock = Some(|| engine::block_limited(Duration::from_secs(5), async { json!({"host_blocked": true}) }).unwrap());
+        Arc::get_mut(&mut vm).unwrap().reblock = Some(Box::new(|| engine::block_limited(Duration::from_secs(5), async { json!({"host_blocked": true}) }).unwrap()));
         assert_eq!(vm.host_gate(), Ok(()));
         assert_eq!(vm.safety.lock().unwrap().get("host_blocked"), Some(&json!(true)));
         assert_eq!(on_plain_thread(|| panic!("the work panicked")), None::<()>);
@@ -2453,12 +2558,10 @@ mod tests {
         let answer = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "ruby", || panic!("no box for that")).unwrap();
         assert_eq!(answer["ok"], false, "{answer}");
         assert!(client.calls.lock().unwrap().is_empty());
-        if crate::sandbox::platform_notice::later_here("runtimes").is_none() {
-            assert_eq!(answer["image"], "ruby:3");
-            let go = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "go", ready_box).unwrap();
-            assert_eq!((&go["ok"], go["version"].is_string()), (&serde_json::json!(true), true), "{go}");
-            assert_eq!(client.calls.lock().unwrap()[0][..5], ["exec", "-u", "0", "ducky-c1", "sh"]);
-        }
+        assert_eq!(answer["image"], "ruby:3");
+        let go = setup_in_box_with(Some(vm.as_ref()), "c1", "apt", "go", ready_box).unwrap();
+        assert_eq!((&go["ok"], go["version"].is_string()), (&serde_json::json!(true), true), "{go}");
+        assert_eq!(client.calls.lock().unwrap()[0][..5], ["exec", "-u", "0", "ducky-c1", "sh"]);
     }
 
     #[test]

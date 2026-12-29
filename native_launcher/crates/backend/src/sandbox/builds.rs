@@ -986,7 +986,7 @@ fn file_notes(req: &Request, text: &str, platform: &str) -> Vec<String> {
     }
     notes.extend(vm_build::platforms::hints(text, &req.options, platform));
     if !platform.is_empty() && req.options.platforms.iter().any(|wanted| wanted != platform) {
-        notes.push(super::emulation::FIRST_USE.into());
+        notes.push(super::emulation::first_use(platform));
     }
     notes
 }

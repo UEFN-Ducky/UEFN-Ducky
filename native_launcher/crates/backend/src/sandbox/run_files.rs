@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::gitops::{self, git};
 use super::panel::refusal;
-use super::{paths, platform_notice};
+use super::paths;
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
@@ -31,9 +31,6 @@ pub async fn agent(_args: Value, who: Value) -> Value {
 }
 
 async fn answer(chat: &str) -> Value {
-    if let Some(later) = platform_notice::later_here("run_files") {
-        return later;
-    }
     if let Err(why) = paths::valid_conv(chat) {
         return refusal("invalid", why, None);
     }

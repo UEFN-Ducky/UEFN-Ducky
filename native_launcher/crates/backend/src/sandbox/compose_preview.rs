@@ -811,7 +811,9 @@ fn policy_problem(error: &str, service: Option<&str>, sources: &[Source]) -> Pro
         ("external volume", "volumes"), ("volume", "volumes"), ("secret", "secrets"), ("config", "configs"), ("network", "networks"),
     ];
     let field = if head == "compose key not allowed" || head == "reserved label not allowed" {
-        Some(tail.trim_start_matches(&format!("services.{}.", service.unwrap_or_default())).to_string())
+        // The key alone: what to do instead may follow it in brackets.
+        let key = tail.split(" (").next().unwrap_or(tail);
+        Some(key.trim_start_matches(&format!("services.{}.", service.unwrap_or_default())).to_string())
     } else if let Some(key) = own_key {
         Some(key.to_string())
     } else {
@@ -1502,6 +1504,12 @@ volumes:
         let bad = &p.problems[0];
         assert_eq!((bad.kind, bad.field.as_deref(), bad.line), ("unsupported", Some("cap_add"), Some(4)));
         assert!(bad.message.starts_with("cap_add not allowed: NET_ADMIN"), "{}", bad.message);
+        // What to do instead stands in the message, never in the field.
+        let shop = shop_of("instead", &[("compose.yaml", "services:\n  web:\n    image: nginx:1\n    umask: 0027\n")], one_web(json!({"umask": 23})));
+        let p = run(&shop, &facts(), "chat-1");
+        let bad = &p.problems[0];
+        assert_eq!((bad.kind, bad.field.as_deref(), bad.line), ("unsupported", Some("umask"), Some(4)));
+        assert!(bad.message.contains("set it in the command"), "{}", bad.message);
         // A link and `service:` name another service of the same project.
         let mut model = one_web(json!({"links": ["db:database"]}));
         model["services"]["db"] = json!({"image": "postgres:16", "networks": {"default": null}});

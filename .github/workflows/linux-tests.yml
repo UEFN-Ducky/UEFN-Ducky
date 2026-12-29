@@ -20,6 +20,8 @@
 #   memcg-fallback    cgroup v2, memory controller withheld on purpose (watchdog holds the cap)
 #   vm-*-22.04/24.04  /dev/kvm usable by the runner user, QEMU (installed here); containers run
 #                     in Ducky's Linux VM (Lima on QEMU), which the product downloads itself
+#   next-slow-arm     aarch64 without /dev/kvm: Ducky's slow VM, in software. Hours long, so only a
+#                     run that names it starts it: -f walls=all -f only=next-slow-arm
 name: linux-tests
 
 # Manual or PR only: a push to main starts nothing (each run costs CI credits). The release
@@ -303,7 +305,7 @@ jobs:
 
           RUNNERS = {"ubuntu-22.04", "ubuntu-24.04", "ubuntu-24.04-arm"}
           TARGETS = {"lib", "walls_live", "desktop_cases"}
-          NEEDS = {"kvm", "podman-rootless", "apparmor", "cgroup2", "delegation"}
+          NEEDS = {"kvm", "no-kvm", "podman-rootless", "apparmor", "cgroup2", "delegation"}
           # One separately reported job per row. target = the backend crate's test target,
           # filters = its libtest filters (the harness owner's names). ignored = live cases,
           # which stay #[ignore] outside this run. A selection that lists no test is missing.
@@ -362,6 +364,9 @@ jobs:
               ("next-walls", "walls_live", "next_containers:: next_network:: next_use::", False, 180, 2700),
               ("next-apps", "desktop_cases", "next_apps:: next_builds:: next_data:: next_supply::", False, 180, 2700),
               ("next-round", "desktop_cases", "round_two::", False, 180, 2700),
+              ("next-backup", "walls_live", "next_backup:: next_compose::", False, 180, 2700),
+              # Alone: its cases make a second VM beside the row's own.
+              ("next-own-machine", "walls_live", "next_own_machine::", False, 180, 5400),
           ]
           for version in ("22.04", "24.04"):
               CASES += [{"case": f"vm-{name}-{version}", "runner": f"ubuntu-{version}", "target": target, "filters": filters,
@@ -372,6 +377,17 @@ jobs:
                          # beside another VM: this row gets no VM from VM set-up.
                          "own_vm": name == "next-vm"}
                         for name, target, filters, check, minutes, limit in VM + (NEXT if version == "24.04" else [])]
+          # The one row whose VM is an ARM Linux, the guest a Mac with an M chip and Windows on ARM
+          # use too. GitHub's ARM machines have no /dev/kvm, so the row turns Ducky's slow VM on, as a
+          # person without virtualization would, and runs three cases: a container that answers over
+          # HTTP and gets files copied in; a build and its scan; a stack whose volume is backed up and
+          # restored. In software all of it takes hours: six for the row, and only when `only` names it.
+          CASES.append({"case": "next-slow-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live desktop_cases",
+                        "filters": "next_containers::a_copied_file_reads_back_in_the_container "
+                                   "next_supply::supply_live_an_old_alpine_has_findings_and_the_scan_no_network "
+                                   "next_data::kept_live_a_restore_brings_42_orders_back_and_undo_brings_43",
+                        "ignored": True, "needs": "no-kvm", "heavy": False, "vm": True, "slow_vm": True, "by_name": True,
+                        "timeout": 360, "requires": "aarch64 without /dev/kvm, QEMU; Ducky downloads its own pinned Lima", "test_limit": 4500})
           # case -> reason. A disabled case shows in the summary as disabled, never as passed.
           DISABLED = {}
 
@@ -390,7 +406,8 @@ jobs:
               n = c["case"]
               assert re.fullmatch(r"[a-z0-9.-]+", n), f"{n}: bad case name"
               assert c["runner"] in RUNNERS, f"{n}: unknown runner {c['runner']}"
-              assert c["target"] in TARGETS, f"{n}: unknown test target {c['target']}"
+              targets = c["target"].split()
+              assert targets and set(targets) <= TARGETS, f"{n}: unknown test target {c['target']}"
               assert c["filters"].split() and all(f.strip() for f in c["filters"].split()), f"{n}: empty test filter"
               assert set(filter(None, c["needs"].split(","))) <= NEEDS, f"{n}: unknown need"
               # GitHub allows a hosted job 360 minutes.
@@ -398,12 +415,17 @@ jobs:
               assert c["requires"].strip(), f"{n}: required host versions missing"
               c.setdefault("vm", False)
               c.setdefault("own_vm", False)
+              c.setdefault("slow_vm", False)
+              c.setdefault("by_name", False)
               assert not c["own_vm"] or c["filters"] == "next_vm::", f"{n}: only the next_vm cases make their own VM"
               # A VM row needs KVM (the probe makes /dev/kvm usable); so does a row whose set starts
               # a container (`tools`: the review engine cases), since Linux containers run in the VM.
-              assert not c["vm"] or "kvm" in c["needs"].split(","), f"{n}: a VM row needs kvm"
+              assert not c["vm"] or "kvm" in c["needs"].split(",") or c["slow_vm"], f"{n}: a VM row needs kvm"
+              # The one exception: the slow VM, on GitHub's ARM machine alone, and never unasked.
+              assert c["slow_vm"] == ("no-kvm" in c["needs"].split(",")) == c["by_name"], f"{n}: the slow VM is for a runner without kvm, by name only"
+              assert not c["slow_vm"] or (c["vm"] and c["runner"] == "ubuntu-24.04-arm"), f"{n}: the slow VM row is GitHub's ARM machine's"
               assert "tools" not in c["filters"].split() or "kvm" in c["needs"].split(","), f"{n}: the tools set starts containers, it needs kvm"
-              assert c["vm"] or c["target"] != "desktop_cases", f"{n}: the desktop cases run in Ducky's VM"
+              assert c["vm"] or "desktop_cases" not in targets, f"{n}: the desktop cases run in Ducky's VM"
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
               c.setdefault("userns_check", False)
@@ -464,9 +486,12 @@ jobs:
               prefixes = set(re.findall(r'group\("([^"]+)"', const("MANIFEST")))
               assert ci_words and prefixes, "walls_live.rs: CI_WORDS or MANIFEST not found"
               for c in CASES:
-                  if c["target"] != "walls_live":
+                  if "walls_live" not in c["target"].split():
                       continue
                   for w in re.sub(r"--skip \S+", " ", c["filters"]).split():
+                      # A row with both targets names the desktop cases by their own modules.
+                      if "desktop_cases" in c["target"].split() and re.match(r"next_(apps|builds|data|supply)::|round_two::", w):
+                          continue
                       assert w not in dead, f"{c['case']}: {w!r} selects nothing now, use {dead[w]!r}"
                       assert w.rstrip(":") != "caps", f"{c['case']}: bare caps:: also selects caps::net::sockets_"
                       assert w.rstrip(":") != "speed", f"{c['case']}: bare speed:: runs the speed budgets; use speed::leak_"
@@ -477,7 +502,7 @@ jobs:
               assert name in names, f"disabled case {name} does not exist"
               assert why.strip(), f"disabled case {name} needs a reason"
 
-          chosen = [c for c in CASES if c["case"] not in DISABLED and PICK[select](c)]
+          chosen = [c for c in CASES if c["case"] not in DISABLED and PICK[select](c) and (not c["by_name"] or c["case"] in only)]
           assert chosen, f"walls={select}: no row left (no row is heavy today): pick light, vm or all"
           # `only`: just these rows of the walls selection (a rerun of the red ones). Every other
           # row is written down as not selected, so the summary never reads it as a pass.
@@ -502,7 +527,8 @@ jobs:
                   c["filters"] = " ".join(case_filters)
                   c["sandbox_check"] = False
           why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={select}{arch and f', arch={arch}'})"
-          skipped = {c["case"]: why for c in CASES if c not in chosen and c["case"] not in DISABLED}
+          skipped = {c["case"]: "takes hours: runs only when `only` names it" if c["by_name"] and not only else why
+                     for c in CASES if c not in chosen and c["case"] not in DISABLED}
 
           wf = Path(".github/workflows")
           docs = {n: yaml.safe_load((wf / n).read_text(encoding="utf-8")) for n in ("linux-tests.yml", "linux-packages.yml")}
@@ -599,6 +625,9 @@ jobs:
                 sudo udevadm settle --timeout=30
                 { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || sudo chmod 0666 /dev/kvm
                 { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || miss "/dev/kvm is not readable and writable for $(id -un)" ;;
+              no-kvm)
+                # With KVM the product refuses the slow VM, rightly: then this chip gets the usual VM rows.
+                [ ! -e /dev/kvm ] || miss "this runner has /dev/kvm now: give its chip the vm-* rows" ;;
               podman-rootless)
                 if ! command -v podman >/dev/null; then sudo apt-get update && sudo apt-get install -y podman uidmap slirp4netns; fi
                 command -v podman >/dev/null || { miss "podman could not be installed"; continue; }
@@ -632,8 +661,9 @@ jobs:
           sudo apt-get install -y pkg-config libwayland-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
           # What the .deb depends on for native walls: MXC runs the first bwrap on PATH.
           sudo apt-get install -y bubblewrap slirp4netns uidmap iptables
-          # qemu-system-arm carries qemu-system-aarch64.
-          if [[ ",$NEEDS," == *",kvm,"* ]]; then sudo apt-get install -y "qemu-system-$([ "$(uname -m)" = aarch64 ] && echo arm || echo x86)" qemu-utils; fi
+          # qemu-system-arm carries qemu-system-aarch64, whose machine boots by a firmware of its own.
+          if [ "$(uname -m)" = aarch64 ] && [[ ",$NEEDS," == *kvm,* ]]; then sudo apt-get install -y qemu-efi-aarch64; fi
+          if [[ ",$NEEDS," == *kvm,* ]]; then sudo apt-get install -y "qemu-system-$([ "$(uname -m)" = aarch64 ] && echo arm || echo x86)" qemu-utils; fi
       - uses: dtolnay/rust-toolchain@master
         if: steps.probe.outputs.supported == 'true'
         with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }
@@ -650,7 +680,8 @@ jobs:
         if: steps.probe.outputs.supported == 'true'
         run: |
           set -o pipefail
-          sel=$([ "$TARGET" = lib ] && echo --lib || echo "--test $TARGET")
+          # shellcheck disable=SC2086 # one --test for each target
+          sel=$([ "$TARGET" = lib ] && echo --lib || printf -- '--test %s ' $TARGET)
           ign=$([ "$IGNORED" = true ] && echo --ignored || true)
           echo "CARGO_SEL=$sel" >> "$GITHUB_ENV"
           echo "LIBTEST_IGNORED=$ign" >> "$GITHUB_ENV"
@@ -674,6 +705,19 @@ jobs:
           cargo build --manifest-path native_launcher/Cargo.toml -p backend --bin Ducky-Backend
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
 
+      # A machine without KVM: the slow VM is turned on with the Sandbox tab's own switch, before the
+      # set-up, in the data folder of the set-up and the cases. Every backend after it reads the choice.
+      - name: Slow VM
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.slow_vm
+        run: |
+          set -o pipefail
+          echo "WALLS_LIVE_SLOW_VM=1" >> "$GITHUB_ENV"
+          export WALLS_LIVE_SLOW_VM=1 WALLS_LIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+          mkdir -p "$WALLS_LIVE_DATA"
+          out="$DUCKY_WALLS_TMP/slow-vm.log"
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- --ignored --exact guests::turn_on_the_slow_vm --nocapture 2>&1 | tee "$out"
+          grep -q 'guests::turn_on_the_slow_vm: on' "$out" || { echo "::error::$CASE: the slow VM was not turned on"; exit 1; }
+
       # The VM's Fedora image, kept from the first job that got it: a dozen jobs that each fetch
       # it from Fedora's mirrors lose one to a cut-off or crawling download. Lima checks the
       # image's digest whether it was kept or fetched. Saved right after the set-up, not at the
@@ -690,12 +734,12 @@ jobs:
       # No case sets Ducky's Linux VM up, so the product does it first, through the live case that
       # calls its own set-up, in the data folder the VM cases then use (the runner's own). Failed:
       # the product's own reason becomes the case's, and the tests are not run (they would all
-      # fail on the same line). The case itself waits at most 25 minutes. Not where the cases make
-      # VMs of their own (own_vm).
+      # fail on the same line). The case itself waits at most 25 minutes, six times that on the slow
+      # VM. Not where the cases make VMs of their own (own_vm).
       - name: VM set-up
         id: vm_setup
         if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm && !matrix.own_vm
-        timeout-minutes: 35
+        timeout-minutes: ${{ matrix.slow_vm && 180 || 35 }}
         env:
           WALLS_LIVE_SETUP_VM: "1"
         run: |

@@ -22,8 +22,8 @@ second copy of something already there. Each step up costs more memory and time:
 
 Never run `docker`, `docker compose`, `kubectl` or `helm` in a terminal: walled code never talks
 to a container engine. Someone who knows Docker's commands: `skill_read_subskill("ducky", "sandbox_from_docker")`.
-An answer with `later: true` means the feature comes later for this system (Mac, Windows on
-ARM): say so in one sentence and go on without it.
+An answer with `later: true` means the feature can't work on this system (Mac, Windows on
+ARM): say its reason in one sentence and go on without it.
 
 ## What only the person can do
 
@@ -34,8 +34,8 @@ and go on with other work:
   tools on the engine (Settings).
 - **Rules:** which addresses a project may reach (Networks), which images are allowed. Refused by
   a rule? Name the address or image, never look for a way around.
-- **Data and sign-ins:** deleting, backing up or restoring a volume, freeing disk, signing in to
-  a registry, saving a secret. Never ask for a password, key or token in chat: say
+- **Data and sign-ins:** deleting, backing up (also every day or week by itself) or restoring a
+  volume, freeing disk, signing in to a registry, saving a secret. Never ask for a password, key or token in chat: say
   "sign in to <registry> in the Sandbox tab", then retry the pull.
 
 ## Stacks and Kubernetes

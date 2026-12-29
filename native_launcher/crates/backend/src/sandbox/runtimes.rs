@@ -986,10 +986,7 @@ mod tests {
             assert_eq!(setup(name).await, json!({"ok": false, "error": "runtime must be node, python, uv or git."}), "{name:?}");
         }
         // A language without a build names its image instead.
-        let ruby = setup("ruby").await;
-        if !crate::sandbox::platform_notice::on_this_pc::refused("runtimes", &ruby) {
-            assert_eq!(ruby["image"], "ruby:3");
-        }
+        assert_eq!(setup("ruby").await["image"], "ruby:3");
         // Every runtime the sentence names is one this backend sets up.
         for name in ["node", "uv", "git"] {
             assert!(group_of(name).is_some(), "{name}");

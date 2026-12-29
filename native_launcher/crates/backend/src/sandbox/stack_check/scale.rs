@@ -1,8 +1,10 @@
 //! Copies of a service (`scale`, `deploy.replicas`) and its hooks (`post_start`, `pre_stop`, `pre_start`).
 //!
-//! The pinned Compose (2.40.3) starts the copies itself (`<project>-worker-1` … `-3`, each a
-//! row, a log and a meter of its own) and runs `post_start` and `pre_stop`. It has no
-//! `pre_start`: a file with it is refused by name, so no service starts without its step.
+//! The pinned Compose (5.8.1) starts the copies itself (`<project>-worker-1` … `-3`, each a
+//! row, a log and a meter of its own) and runs `post_start` and `pre_stop`. `pre_start` is
+//! another thing: each step is a container of its own, with its own image, volumes and rights,
+//! which Compose makes past every check here. A file with it is refused by name, so no such
+//! container runs unchecked and no service starts without its step.
 
 #![allow(clippy::disallowed_methods)] // sync code; `tab` only hands it to spawn_blocking
 
@@ -72,7 +74,7 @@ fn copies_fit(name: &str, service: &Value, copies: u64) -> Result<(), String> {
 /// `post_start` and `pre_stop`: commands in the running container, as the service's own user.
 fn hooks(name: &str, service: &Value) -> Result<(), String> {
     if service.get("pre_start").is_some_and(|v| !v.is_null()) {
-        return Err(format!("compose key not allowed: pre_start (the Compose Ducky ships doesn't know it, so {name} would start without its step; use a service with condition service_completed_successfully)"));
+        return Err(format!("compose key not allowed: pre_start (its steps run in containers of their own, which Ducky doesn't check; make the step a service, and let {name} depend on it with condition service_completed_successfully)"));
     }
     for key in ["post_start", "pre_stop"] {
         let steps = match service.get(key) {
@@ -235,9 +237,12 @@ mod tests {
 
     #[test]
     fn a_failed_step_before_start_stops_the_service() {
-        // The pinned Compose has no such step: the file is refused by name, so nothing starts
+        // A step is a container nobody checked: the file is refused by name, so nothing starts
         // as if the step had passed.
         assert!(checked(json!({"pre_start": [{"command": ["false"]}]})).unwrap_err().starts_with("compose key not allowed: pre_start"));
+        // As Compose 5.8.1 writes one with an image and a folder of its own.
+        let own = json!({"user": "app", "pre_start": [{"command": ["./seed"], "entrypoint": null, "image": "tool:1", "networks": {"default": null}, "user": "app", "volumes": [{"type": "bind", "source": "/etc", "target": "/c", "bind": {}}], "per_replica": true}]});
+        assert!(checked(own).unwrap_err().contains("service_completed_successfully"));
         assert!(apply("c", &mut json!({"services": {"w": {"pre_start": [{"command": ["false"]}]}}})).is_err());
     }
 

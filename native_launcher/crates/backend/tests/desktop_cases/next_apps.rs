@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::next_builds::*;
 use crate::support::*;
+use crate::this_pc::SLOWER;
 
 /// A fixture file with this PC's Python image and, for a stack, its port filled in.
 fn filled(b: &Bench, rel: &str, port: u16) -> String {
@@ -103,7 +104,7 @@ fn apps_live_an_edit_is_synced_and_package_json_rebuilds_only_its_service() {
     let token = preview["token"].as_str().filter(|t| !t.is_empty()).unwrap_or_else(|| panic!("no token: {preview}"));
     b.panel("sandbox_compose_apply", json!({"token": token, "chat_id": b.conv})).unwrap();
     // Web's image is built first, and the page's answer doesn't wait for that.
-    let (web, db) = wait_for("both services", Duration::from_secs(10 * 60), || Ok((b.service("fx-watch", "web")?, b.service("fx-watch", "db")?)));
+    let (web, db) = wait_for("both services", Duration::from_secs(10 * 60 * SLOWER), || Ok((b.service("fx-watch", "web")?, b.service("fx-watch", "db")?)));
     answers("the first page", port, "/src/page.txt", "first page");
 
     // Without a watch a saved file stays on the PC: the next step proves the watch, not a mount.
@@ -120,7 +121,7 @@ fn apps_live_an_edit_is_synced_and_package_json_rebuilds_only_its_service() {
 
     std::fs::write(b.work.join("watch/web/package.json"), "{\"version\": \"2.0.0\"}\n").unwrap();
     // A build and a new container: longer than an answer takes.
-    wait_for("web rebuilt from the new package.json", Duration::from_secs(10 * 60), || match http_get(port, "/package.json")? {
+    wait_for("web rebuilt from the new package.json", Duration::from_secs(10 * 60 * SLOWER), || match http_get(port, "/package.json")? {
         (200, body) if body.contains("2.0.0") => Ok(()),
         (status, body) => Err(format!("HTTP {status}: {body}")),
     });
@@ -136,6 +137,9 @@ fn apps_live_an_edit_is_synced_and_package_json_rebuilds_only_its_service() {
 #[test]
 #[ignore = "live: Ducky's backend and its cluster VM, and the network"]
 fn apps_live_a_deployment_a_service_and_an_event_show() {
+    if no_cluster("apps_live_a_deployment_a_service_and_an_event_show") {
+        return;
+    }
     let Some(mut b) = Bench::start("apps_live_a_deployment_a_service_and_an_event_show") else { return };
     b.start_cluster();
     b.folder("k8s", &[("shop.yaml", &filled(&b, "cluster/shop.yaml", 0))]);
@@ -154,6 +158,9 @@ fn apps_live_a_deployment_a_service_and_an_event_show() {
 #[test]
 #[ignore = "live: Ducky's backend and its cluster VM, and the network"]
 fn apps_live_a_chart_installs_upgrades_and_rolls_back() {
+    if no_cluster("apps_live_a_chart_installs_upgrades_and_rolls_back") {
+        return;
+    }
     let Some(mut b) = Bench::start("apps_live_a_chart_installs_upgrades_and_rolls_back") else { return };
     b.start_cluster();
     let (chart, values, template) = (read("chart/Chart.yaml"), filled(&b, "chart/values.yaml", 0), read("chart/templates/web.yaml"));
@@ -191,6 +198,9 @@ fn apps_live_a_chart_installs_upgrades_and_rolls_back() {
 #[test]
 #[ignore = "live: Ducky's backend and its cluster VM, and the network"]
 fn apps_live_files_go_to_the_cluster_tools_and_what_helm_writes_comes_back() {
+    if no_cluster("apps_live_files_go_to_the_cluster_tools_and_what_helm_writes_comes_back") {
+        return;
+    }
     let Some(mut b) = Bench::start("apps_live_files_go_to_the_cluster_tools_and_what_helm_writes_comes_back") else { return };
     b.start_cluster();
     let work = b.work.clone();

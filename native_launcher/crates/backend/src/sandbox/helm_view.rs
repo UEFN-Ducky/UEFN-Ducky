@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use super::panel::{refusal, unsupported};
 use super::platform_notice;
+use super::runtimes::{Arch, Os, Target};
 use super::vm::{cluster, kind, OwnerKey};
 use crate::api::Api;
 
@@ -24,6 +25,9 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
         return unsupported(name);
     }
     if let Some(no) = platform_notice::later_here("helm_view") {
+        return no;
+    }
+    if let Some(no) = never_here(Target::current()) {
         return no;
     }
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
@@ -41,6 +45,15 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
         Err(why) => return refusal("not_found", why, None),
     };
     run(&owner, &action, &given, &folder).await
+}
+
+/// Where no cluster can ever run there is no release to list, and nothing to start first.
+fn never_here(target: Option<Target>) -> Option<Value> {
+    (target == Some(Target { os: Os::Windows, arch: Arch::Arm64 })).then(|| {
+        let mut out = refusal("unsupported", "Helm needs a cluster, and kind, which makes Ducky's clusters, has no build for Windows on ARM.".into(), None);
+        out["unavailable"] = true.into();
+        out
+    })
 }
 
 /// The card lists by itself when the page opens. A command starts a cluster that nobody stopped
@@ -251,6 +264,18 @@ mod tests {
         assert_eq!(Path::new(&argv[8]), folder().join("v.yaml"));
         let oci = line_for("upgrade", &json!({"name": "web", "chart": "oci://registry.example/charts/web"}), &folder()).unwrap();
         assert_eq!(kind::check_command(&oci, &folder()).unwrap()[3], "oci://registry.example/charts/web");
+    }
+
+    #[test]
+    fn only_windows_on_arm_can_have_no_release() {
+        let on = |os, arch| never_here(Some(Target { os, arch }));
+        let no = on(Os::Windows, Arch::Arm64).unwrap();
+        assert_eq!((&no["ok"], &no["code"], &no["unavailable"]), (&json!(false), &json!("unsupported"), &json!(true)));
+        assert!(no["error"].as_str().unwrap().contains("kind"), "{no}");
+        for (os, arch) in [(Os::Windows, Arch::X64), (Os::Macos, Arch::Arm64), (Os::Macos, Arch::X64), (Os::Linux, Arch::Arm64), (Os::Linux, Arch::X64)] {
+            assert_eq!(on(os, arch), None, "{os:?} {arch:?}");
+        }
+        assert_eq!(never_here(None), None);
     }
 
     #[test]

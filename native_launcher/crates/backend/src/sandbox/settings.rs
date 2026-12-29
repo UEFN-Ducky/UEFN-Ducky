@@ -299,7 +299,7 @@ pub async fn page(api: &Api) -> Value {
     let pc = super::resource_control::now();
     let apps = super::programs::apps_budget(Budget { memory_gb: 0.0, cores: 0 });
     let mut out = page_of(values, automatic(pc.pc_mb, pc.threads, apps), super::resource_control::projects_in_use());
-    // On a Mac or Windows on ARM: which features come later, said once for the whole tab.
+    // On a Mac or Windows on ARM: what is off there and why, said once for the whole tab.
     out["later_line"] = json!(super::platform_notice::settings_line());
     out
 }

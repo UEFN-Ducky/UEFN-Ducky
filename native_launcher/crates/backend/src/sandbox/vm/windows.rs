@@ -35,11 +35,37 @@ const EXE: &str = "podman-exe";
 
 pub const NEEDS_OPENSSH: &str = "Ducky's Podman machine needs Windows' OpenSSH client (ssh-keygen). Add it in Settings > System > Optional features > OpenSSH Client.";
 
-static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+tokio::task_local! {
+    /// The machine the running work is about ([`at`]).
+    static AT: MachineOptions;
+}
+
+/// `work` on the machine whose data root is in `options`: everything in this file asks
+/// [`data_dir`], and finds that machine's name, profile, notes and lock there. Work outside of
+/// this is about the machine all chats share. What `work` spawns does not inherit it: hand the
+/// paths over.
+pub fn at<F: std::future::Future>(options: MachineOptions, work: F) -> impl std::future::Future<Output = F::Output> {
+    AT.scope(options, work)
+}
+
+/// [`at`] for a call that doesn't wait.
+pub fn at_once<T>(options: MachineOptions, work: impl FnOnce() -> T) -> T {
+    AT.sync_scope(options, work)
+}
+
+fn options() -> MachineOptions {
+    AT.try_with(Clone::clone).unwrap_or_else(|_| MachineOptions::this_ducky())
+}
+
+/// One set-up or check of a machine at a time in this process; another machine's never waits.
+fn turn() -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static ALL: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    std::sync::Arc::clone(ALL.lock().unwrap_or_else(|p| p.into_inner()).entry(data_dir()).or_default())
+}
 
 /// The machine's private home, data and temp; outside the sandboxes folder it mounts.
 pub fn data_dir() -> PathBuf {
-    MachineOptions::this_ducky().data_dir.join("vm").join("podman")
+    options().data_dir.join("vm").join("podman")
 }
 
 /// This install's machine name, made once and kept in `data`: the pipe and the WSL distro
@@ -140,6 +166,12 @@ pub fn machine_exists() -> bool {
     data_dir().join(READY).is_file()
 }
 
+/// A distro of a sandbox machine of Ducky's, `podman-uefn-ducky-<id>`: the shared one or a
+/// chat's own. Not the cluster's.
+fn is_sandbox_machine(distro: &str) -> bool {
+    distro.strip_prefix("podman-").is_some_and(|name| valid_name(name) && !name.ends_with("-k8s"))
+}
+
 /// The one-folder check passed only when it printed its token.
 pub fn drives_hidden(check: &Result<String, String>) -> bool {
     check.as_ref().is_ok_and(|said| said.contains("ducky-one-folder"))
@@ -228,7 +260,7 @@ async fn blocked_or_stopped(podman: &Podman) -> Value {
 /// The block again, for a machine an earlier run left running: its rules are only as good as
 /// that run's.
 pub async fn block_host_again() -> Value {
-    let _held = LOCK.lock().await;
+    let _held = turn().lock_owned().await;
     match existing().await {
         Some(podman) => {
             // The first check by a new version restarts the engine for its new settings, and a
@@ -854,14 +886,25 @@ pub fn session_lost(error: &str) -> bool {
 pub const SESSION_DOWN: &str = "The sandbox VM's user session stopped, so its containers can't start or stop. Start the VM again: Ducky restarts the session at start. If it keeps failing, restart WSL with wsl --shutdown, then start the VM again.";
 
 /// Check the user session; down, one [`session_restart`]. Ok(true): it was restarted and is up.
+/// Beside another sandbox machine that runs there is no restart: all distros share one
+/// control-group tree, whose place for this session the other one holds, so it can't come up
+/// ([`HAND_START`] does without it).
 async fn session_up(machine: &impl Machine) -> Result<bool, String> {
     if session_ok(&machine.sh(true, &session_check()).await) != Some(false) {
         return Ok(false);
+    }
+    if beside_another(machine).await {
+        return Err(SESSION_DOWN.into());
     }
     match session_ok(&machine.sh(true, &session_restart()).await) {
         Some(false) => Err(SESSION_DOWN.into()),
         _ => Ok(true),
     }
+}
+
+/// Another sandbox machine of Ducky's runs now.
+async fn beside_another(machine: &impl Machine) -> bool {
+    machine.others().await.iter().any(|distro| is_sandbox_machine(distro))
 }
 
 /// Holds `pids_limit = 0` while the user session has no pids controller (see [`DELEGATION_SCRIPT`]).
@@ -878,7 +921,23 @@ pub const NO_PIDS_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky-no-
 /// `Watched`). Delegation back: the drop-in goes. A tree with no such file (cgroup v1) is
 /// left alone. Prints `ducky-delegated: <list>`.
 pub fn delegation_script() -> String {
-    delegation_script_at("/sys/fs/cgroup/user.slice/user-1000.slice/cgroup.subtree_control", NO_PIDS_DROPIN, SESSION_BUS)
+    delegation_script_at(SUBTREE, NO_PIDS_DROPIN, SESSION_BUS)
+}
+
+const SUBTREE: &str = "/sys/fs/cgroup/user.slice/user-1000.slice/cgroup.subtree_control";
+
+/// [`delegation_script`] beside another sandbox machine that runs: only the drop-in for what the
+/// session has now. A restart of the session would find its place in the shared control-group
+/// tree taken ([`session_up`]), and one that ran would be lost.
+pub fn delegation_look() -> String {
+    format!("f={SUBTREE}; d={NO_PIDS_DROPIN}; {}", delegation_dropin())
+}
+
+/// Writes or drops the drop-in `$d` for what `$f` lists, and prints it.
+fn delegation_dropin() -> &'static str {
+    "if [ ! -f $f ] || grep -qw pids $f 2>/dev/null; then rm -f $d; \
+     else mkdir -p \"$(dirname $d)\" && printf '[containers]\\npids_limit = 0\\n' > $d; fi; \
+     echo ducky-delegated: $(cat $f 2>/dev/null)"
 }
 
 /// [`delegation_script`] on the given files (a test runs it on its own).
@@ -887,11 +946,9 @@ fn delegation_script_at(subtree: &str, dropin: &str, bus: &str) -> String {
         "f={subtree}; d={dropin}; {wait}; \
          has() {{ for c in $1; do grep -qw $c $f 2>/dev/null || return 1; done; }}; \
          if [ -f $f ] && ! has 'pids memory cpu'; then systemctl daemon-reload; systemctl restart user@1000.service; w; \
-         [ \"$(systemctl is-active user@1000.service)\" = active ] || {{ systemctl reset-failed user@1000.service; systemctl start user@1000.service; w; }}; fi; \
-         if [ ! -f $f ] || has pids; then rm -f $d; \
-         else mkdir -p \"$(dirname $d)\" && printf '[containers]\\npids_limit = 0\\n' > $d; fi; \
-         echo ducky-delegated: $(cat $f 2>/dev/null)",
-        wait = session_wait(bus)
+         [ \"$(systemctl is-active user@1000.service)\" = active ] || {{ systemctl reset-failed user@1000.service; systemctl start user@1000.service; w; }}; fi; {dropin_for}",
+        wait = session_wait(bus),
+        dropin_for = delegation_dropin()
     )
 }
 
@@ -1244,7 +1301,7 @@ fn client_bin(pinned: PathBuf, record: Option<super::upgrade::Record>) -> (PathB
 /// answers S8.5's reason and tries nothing. A machine whose host block is not in place is
 /// stopped and the answer is not ok. Only Ducky's own machine is touched.
 pub async fn ensure_ready() -> Value {
-    let _held = LOCK.lock().await;
+    let _held = turn().lock_owned().await;
     let wsl_state = wsl::state().await;
     // It may ask Windows why (a PowerShell call): off this thread.
     let gate = tokio::task::spawn_blocking(move || wsl::gate(wsl_state)).await.unwrap_or_else(|error| Err(error.to_string()));
@@ -1259,7 +1316,7 @@ pub async fn ensure_ready() -> Value {
         return zip;
     }
     let pinned = Path::new(zip["path"].as_str().unwrap_or_default()).join("usr").join("bin");
-    let record = super::upgrade::read_record(&super::upgrade::record_path(&MachineOptions::this_ducky().data_dir));
+    let record = super::upgrade::read_record(&super::upgrade::record_path(&options().data_dir));
     let (bin, version) = client_bin(pinned, record);
     // Before the machine starts: Windows keeps a running program's file as it is.
     let programs = bin.clone();
@@ -1284,7 +1341,7 @@ pub async fn ensure_ready() -> Value {
     let up = if made {
         podman.start().await
     } else {
-        let init = podman.run(&init_args(&podman.name, &MachineOptions::this_ducky()), INIT_SECONDS).await;
+        let init = podman.run(&init_args(&podman.name, &options()), INIT_SECONDS).await;
         up_after_init(init, async { podman.run(&podman.machine("inspect"), 60).await.is_ok() }, podman.start_again()).await
     };
     drop(hiding);
@@ -1324,7 +1381,8 @@ pub async fn ensure_ready() -> Value {
         });
     }
     // Before the engine: a session restart here stops it, and engine_up brings it back.
-    let controllers = delegated(&podman.sh(true, &delegation_script()).await);
+    let delegation = if beside_another(&podman).await { delegation_look() } else { delegation_script() };
+    let controllers = delegated(&podman.sh(true, &delegation).await);
     // Every start: a session left down (S9.23: `failed` after a restart, `closing` without its
     // bus) is restarted once, even while the engine still answers; engine_up names what stays down.
     let _ = session_up(&podman).await;
@@ -1528,6 +1586,49 @@ mod tests {
         std::fs::write(one.join(NAME), "Bad Name; rm").unwrap();
         assert!(machine_name(&one).starts_with("uefn-ducky-"));
         let _ = (std::fs::remove_dir_all(one), std::fs::remove_dir_all(two));
+    }
+
+    #[tokio::test]
+    async fn two_machines_have_their_own_folder_name_note_and_turn() {
+        let (one, two) = (scratch(), scratch());
+        let of = |root: &Path| MachineOptions { data_dir: root.to_path_buf(), ..Default::default() };
+        let shared = data_dir();
+        assert_eq!(shared, crate::app_data_dir().join("vm").join("podman"), "the shared machine stays where it was");
+        let look = || async { (data_dir(), machine_name(&data_dir()), turn()) };
+        let (a, b) = (at(of(&one), look()).await, at(of(&two), look()).await);
+        assert_eq!((a.0.clone(), b.0.clone()), (one.join("vm").join("podman"), two.join("vm").join("podman")));
+        assert_ne!(a.1, b.1);
+        // A set-up of one never waits for the other's; two of the same machine take turns.
+        let _held = a.2.lock().await;
+        assert!(b.2.try_lock().is_ok());
+        assert!(at(of(&one), async { turn().try_lock_owned().is_err() }).await);
+        // What ran before a stop is noted and dropped per machine.
+        note_in(&a.0, vec![json!({"id": "a"})]);
+        note_in(&b.0, vec![json!({"id": "b"})]);
+        at_once(of(&one), forget_stopped);
+        assert_eq!((read_note(&a.0).len(), at_once(of(&two), take_stopped)), (0, vec![json!({"id": "b"})]));
+        assert_eq!(data_dir(), shared, "nothing stays behind");
+        let _ = (std::fs::remove_dir_all(one), std::fs::remove_dir_all(two));
+    }
+
+    /// All WSL distros share one control-group tree: the second machine's user session fails while
+    /// the first runs, whichever of the two is started last.
+    #[tokio::test]
+    async fn a_second_machine_comes_up_without_touching_the_session_the_first_one_holds() {
+        for name in ["podman-uefn-ducky-1a2b3c4d", "podman-uefn-ducky-0f"] {
+            assert!(is_sandbox_machine(name), "{name}");
+        }
+        for name in ["podman-uefn-ducky-1a2b3c4d-k8s", "uefn-ducky-1a2b3c4d", "podman-machine-default", "Ubuntu", "docker-desktop"] {
+            assert!(!is_sandbox_machine(name), "{name}");
+        }
+        let beside = |infos| Fake { others: vec!["podman-uefn-ducky-1a2b3c4d".into()], ..Fake::with(infos, session_says("ducky-session: failed nobus", "ducky-session: active bus")) };
+        let fake = beside(vec![Err("cannot connect to Podman".into()), Ok("up".into())]);
+        assert_eq!(engine_up(&fake).await, Ok(()), "the engine is started by hand");
+        let scripts = fake.scripts();
+        assert!(scripts.iter().any(|(_, s)| s == HAND_START));
+        assert!(!scripts.iter().any(|(_, s)| s.contains("systemctl kill") || s.contains("systemctl restart") || s.contains("systemctl start")), "{scripts:?}");
+        assert!(!delegation_look().contains("systemctl") && delegation_look().contains(NO_PIDS_DROPIN));
+        assert_eq!(delegation_look().matches("ducky-delegated:").count(), 1);
     }
 
     #[test]

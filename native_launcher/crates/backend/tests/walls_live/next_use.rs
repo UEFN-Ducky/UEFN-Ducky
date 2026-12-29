@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::next_containers::{start, BUSYBOX, CALL, PCS, READY, UP};
 use crate::services::{answers, free_port, from_sandbox, get, http, unique, wait_until, Sandbox};
+use crate::this_pc::SLOWER;
 
 /// A 135M-parameter chat model, about 100 MB: the smallest that answers in words.
 const MODEL: &str = "bartowski/SmolLM2-135M-Instruct-GGUF/SmolLM2-135M-Instruct-Q4_K_M.gguf";
@@ -263,7 +264,7 @@ fn a_small_model_answers_and_stops_when_idle() {
     let ask = |more: &[(&str, String)]| {
         let mut headers = vec![("Content-Type", "application/json".to_string())];
         headers.extend_from_slice(more);
-        http(local(port), "POST", "/v1/chat/completions", &headers, &body, Duration::from_secs(300)).expect("the model's address answers")
+        http(local(port), "POST", "/v1/chat/completions", &headers, &body, Duration::from_secs(300 * SLOWER)).expect("the model's address answers")
     };
     let refused = ask(&[]);
     assert_eq!(refused.status, 401, "a call without the key: {}", refused.body);
@@ -304,6 +305,6 @@ mod plain {
 
     #[test]
     fn the_cases_run_where_the_features_are() {
-        assert_eq!(PCS, [Host::Windows, Host::Linux]);
+        assert_eq!(PCS, [Host::Windows, Host::Linux, Host::MacOs]);
     }
 }

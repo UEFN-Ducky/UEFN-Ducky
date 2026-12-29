@@ -259,9 +259,6 @@ fn answer(path: &Path, places: &Places, args: &Fields) -> Value {
 
 /// The tab's calls: the person's own clicks.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("extra_folders") {
-        return later;
-    }
     let work = move || match places() {
         Ok(places) => answer(&file(), &places, &args),
         Err(why) => refusal("unknown", why, None),

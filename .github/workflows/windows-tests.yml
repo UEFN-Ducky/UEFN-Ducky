@@ -127,7 +127,8 @@ env:
   # VM's network, budgets and settings, and next_vm makes VMs of its own. A filter picks by part of
   # a name (`vm` is in next_vm::, `project_` in a next_data case), so the older rows skip them.
   # next-mirrored-x64 alone runs with WSL's mirrored networking (step Mirrored networking), on this
-  # throwaway PC only; next-walls-x64 skips its case.
+  # throwaway PC only; next-walls-x64 skips its case. next-own-machine-x64 is alone: its cases make
+  # a second VM beside the row's own.
   # tests/test_publish_app_workflow.py reads every live case from the source: one row each.
   WALLS_MATRIX: >-
     [
@@ -147,7 +148,9 @@ env:
     {"case": "next-walls-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "filter": "next_containers:: next_network:: next_use:: --skip with_mirrored_networking --test-threads=1"},
     {"case": "next-mirrored-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 120, "target": "walls_live", "filter": "next_network::with_mirrored_networking_the_home_network_stays_closed --test-threads=1"},
     {"case": "next-apps-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "next_apps:: next_builds:: next_data:: next_supply:: --test-threads=1"},
-    {"case": "next-round-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "round_two:: --test-threads=1"}
+    {"case": "next-round-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "round_two:: --test-threads=1"},
+    {"case": "next-backup-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "filter": "next_backup:: next_compose:: --test-threads=1"},
+    {"case": "next-own-machine-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "filter": "next_own_machine:: --test-threads=1"}
     ]
 
 jobs:
@@ -573,7 +576,7 @@ jobs:
           need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster", "rust"], "windows-tests: suite is app, walls, cluster or rust")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
-              need(len(planned) == (17 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+              need(len(planned) == (19 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
           # suite=cluster: the cluster cases alone, each a WSL case (WSL 2 setup runs wsl --update first).
           clusters = [c for c in cases if c["case"].startswith("cluster-")]
           need([c["case"] for c in clusters] == ["cluster-x64"], f"suite=cluster plans cluster-x64 alone (has {[c['case'] for c in clusters]})")
@@ -614,6 +617,7 @@ jobs:
           # The newer sets: each in one row of its own, one case at a time.
           NEXT = {"next-vm-x64": ["next_vm::"], "next-walls-x64": ["next_containers::", "next_network::", "next_use::"],
                   "next-apps-x64": ["next_apps::", "next_builds::", "next_data::", "next_supply::"], "next-round-x64": ["round_two::"],
+                  "next-backup-x64": ["next_backup::", "next_compose::"], "next-own-machine-x64": ["next_own_machine::"],
                   "next-mirrored-x64": ["next_network::with_mirrored_networking_the_home_network_stays_closed"]}
           nexts = {c["case"]: words_of(c) for c in cases if c["case"].startswith("next-")}
           need(nexts == NEXT, f"next-* rows: {NEXT} (has {nexts})")

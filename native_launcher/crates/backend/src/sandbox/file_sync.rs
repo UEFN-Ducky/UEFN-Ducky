@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use super::panel::{refusal, unsupported};
 use super::volumes::{Actor, Kind as VolumeKind, VolumeEngine};
-use super::{containers, image_archive, inventory, paths, platform_notice, vm};
+use super::{containers, image_archive, inventory, paths, vm};
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
@@ -2059,9 +2059,6 @@ fn answer(args: &Fields) -> Value {
 pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
     if name != "sandbox_sync" {
         return unsupported(name);
-    }
-    if let Some(later) = platform_notice::later_here("file_sync") {
-        return later;
     }
     tokio::task::spawn_blocking(move || answer(&args)).await.unwrap_or_else(|error| refusal("disconnected", format!("The sync stopped: {error}"), None))
 }

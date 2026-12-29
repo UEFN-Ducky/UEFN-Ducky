@@ -30,6 +30,8 @@ mod vm_teardown;
 mod known;
 #[path = "walls_live/busy.rs"]
 mod busy;
+#[path = "walls_live/this_pc.rs"]
+mod this_pc;
 
 use serde_json::Value;
 use support::*;

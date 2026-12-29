@@ -30,6 +30,8 @@
 //! - `WALLS_LIVE_SETUP_VM=1` lets `setup_vm_on_a_fresh_machine` set Ducky's Linux VM up as the
 //!   Sandbox tab's click does (`sandbox_vm_start`: `vm::vm().set_up_blocking()`, the sandbox image too). A fresh CI
 //!   machine runs it first; without the variable it prints a skip and touches nothing.
+//! - `WALLS_LIVE_SLOW_VM=1` (a Linux machine without KVM): `turn_on_the_slow_vm` turns the slow VM
+//!   on as the person does, and the set-up then makes that one, with six times the patience.
 //! - Each case has its own `OwnerKey` and `DataRoot`; [`Owned`] removes only that owner's
 //!   resources and containers when the case ends, passed or failed.
 //!
@@ -49,6 +51,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Every live case, for the harness's filter check (kept honest by `checks::case_list_*`).
 pub const CASES: &[&str] = &[
+    "turn_on_the_slow_vm",
     "setup_vm_on_a_fresh_machine",
     "vm_forced_guest_reports_its_backend",
     "vm_guest_cannot_reach_host_loopback",
@@ -1063,6 +1066,12 @@ fn check_internet(o: &Owned) -> Result<String, String> {
 const SETUP_ENV: &str = "WALLS_LIVE_SETUP_VM";
 /// How long a set-up may take in all: the engine's own limits for set-up and start, and slack.
 const SETUP_WAIT: Duration = Duration::from_secs(25 * 60);
+/// Only with this set to `1` does `turn_on_the_slow_vm` turn anything on.
+const SLOW_VM_ENV: &str = "WALLS_LIVE_SLOW_VM";
+
+fn on_the_slow_vm() -> bool {
+    std::env::var(SLOW_VM_ENV).as_deref() == Ok("1")
+}
 
 /// The engine's "still working, come back" answers (a caller is answered within 10 s).
 fn still_working(reason: &str) -> bool {
@@ -1176,6 +1185,21 @@ fn pass(case: &str, r: Result<String, String>) {
 
 // ------------------------------------------------------------------ live cases
 
+/// The Sandbox tab's switch for a PC without virtualization, clicked in a real backend on the data
+/// folder of the run (`WALLS_LIVE_DATA`): every later backend there reads the saved choice.
+#[test]
+#[ignore]
+fn turn_on_the_slow_vm() {
+    if !on_the_slow_vm() {
+        return eprintln!("walls-live: skipped, guests::turn_on_the_slow_vm turns the slow VM on only with {SLOW_VM_ENV}=1");
+    }
+    let mut fx = crate::services::Fixture::start("slow-vm").expect("this host runs the live cases");
+    let sb = fx.sandbox("slow-vm");
+    let said = sb.panel("sandbox_slow_vm", serde_json::json!({"on": true}), JOB).done();
+    assert_eq!(said.value["slow"], true, "walls-live: the slow VM is not what this PC runs now: {}", said.text);
+    eprintln!("walls-live: guests::turn_on_the_slow_vm: on");
+}
+
 /// A fresh machine has nobody to click "Set up" in the Sandbox tab, so this makes the same
 /// product call. Only with `WALLS_LIVE_SETUP_VM=1`: it never sets a VM up on a person's PC by
 /// accident. It uses the product's own data folder, the one every other case here reads.
@@ -1197,7 +1221,12 @@ fn setup_vm_on_a_fresh_machine() {
     let _g = alone();
     eprintln!("walls-live: setting Ducky's Linux VM up as the Sandbox tab does (this PC: {before}); a first set-up downloads the engine and takes minutes");
     print_vm_memory("before the set-up");
-    let took = match set_up_vm(|| vm::vm().set_up_blocking(), SETUP_WAIT, Duration::from_secs(5)) {
+    let patience = if on_the_slow_vm() { 6 } else { 1 };
+    if on_the_slow_vm() {
+        // The saved choice, as a backend takes it at its start: this process reads no settings.
+        backend::sandbox::slow_vm::set_on(true);
+    }
+    let took = match set_up_vm(|| vm::vm().set_up_blocking(), SETUP_WAIT * patience, Duration::from_secs(5)) {
         Ok(took) => took,
         Err(why) => panic!("walls-live: guests::{case}: the product's set-up did not end ready: {why}"),
     };
@@ -1206,8 +1235,8 @@ fn setup_vm_on_a_fresh_machine() {
     };
     let owner = OwnerKey::new("walls-live", format!("setup-{}-{}", std::process::id(), nanos()));
     let op = OperationKey(format!("{}/{}/version", owner.chat, owner.sandbox));
-    let asked = job("podman", &["version"], JOB);
-    let answered = within(JOB + CALL_GRACE, "podman version", move || engine.run(&op, &owner, &asked));
+    let asked = job("podman", &["version"], JOB * patience);
+    let answered = within(JOB * patience + CALL_GRACE, "podman version", move || engine.run(&op, &owner, &asked));
     print_vm_memory("after the set-up");
     pass(
         case,

@@ -3,7 +3,7 @@
 //! crash at any point leaves the old place in use and whole. Backups stay where they are.
 //!
 //! Layout of a chosen folder: `sandboxes` (every chat's sandbox), `vm/ext4.vhdx` (Windows) or
-//! `lima` (Linux). The chosen folder is kept in [`Book::pointer`], a small file and not a
+//! `lima` (Linux, Mac). The chosen folder is kept in [`Book::pointer`], a small file and not a
 //! settings row: `paths::root` needs it before the store opens, and the CLI has no store.
 //!
 //! Everything here touches the disk or runs programs: call it from `spawn_blocking`.
@@ -134,11 +134,12 @@ fn judge(folder: &Path, drive: &Drive, needed: u64, kept: &Kept, os: Os, machine
     let fs = drive.fs.to_lowercase();
     // The sandboxes folder is made private by its permissions, which these can't hold.
     if fs.contains("fat") || fs == "msdos" || (os == Os::Windows && !fs.is_empty() && !["ntfs", "refs"].contains(&fs.as_str())) {
-        return Err(why("invalid", format!("{name} uses {}, which can't keep a folder private or hold big files.", drive.fs), "Choose a folder on an NTFS drive (Linux: ext4, btrfs or xfs)."));
+        return Err(why("invalid", format!("{name} uses {}, which can't keep a folder private or hold big files.", drive.fs), "Choose a folder on an NTFS drive (Linux: ext4, btrfs or xfs; Mac: APFS)."));
     }
     let inside = |dirs: &[PathBuf]| dirs.iter().any(|dir| paths::is_inside(folder, dir));
     if synced(folder, &kept.cloud) {
-        return Err(why("invalid", "This folder is synced by OneDrive, which would upload the VM's disk and lock its files.", PICK));
+        let by = if os == Os::MacOs { "iCloud or another cloud drive" } else { "OneDrive" };
+        return Err(why("invalid", format!("This folder is synced by {by}, which would upload the VM's disk and lock its files."), PICK));
     }
     if inside(&kept.ours) {
         return Err(why("invalid", "This folder is inside Ducky's own data.", PICK));
@@ -203,7 +204,38 @@ fn drive_of(folder: &Path) -> Drive {
     Drive { kind: if read == 0 && kind == Kind::Fixed { Kind::Missing } else { kind }, fs: String::from_utf16_lossy(&fs[..len]), free }
 }
 
-#[cfg(not(windows))]
+/// A Mac's `df` names no file system type, so the system is asked itself; `diskutil` knows
+/// whether the drive is one that can be pulled out.
+#[cfg(target_os = "macos")]
+fn drive_of(folder: &Path) -> Drive {
+    use std::os::unix::ffi::OsStrExt;
+    let near = folder.ancestors().find(|dir| dir.is_dir()).unwrap_or(Path::new("/"));
+    let unread = Drive { kind: Kind::Fixed, fs: String::new(), free: u64::MAX };
+    let Ok(path) = std::ffi::CString::new(near.as_os_str().as_bytes()) else { return unread };
+    // SAFETY: a plain struct of numbers and characters, for which all zeros is valid.
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` ends in a zero and `found` is a whole struct; both outlive the call.
+    if unsafe { libc::statfs(path.as_ptr(), &mut found) } != 0 {
+        return unread;
+    }
+    let text = |name: &[libc::c_char]| String::from_utf8_lossy(&name.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect::<Vec<u8>>()).into_owned();
+    let kind = if found.f_flags & libc::MNT_LOCAL as u32 == 0 {
+        Kind::Network
+    } else {
+        let said = std::process::Command::new("/usr/sbin/diskutil").args(["info", "-plist", &text(&found.f_mntfromname)]).stdin(Stdio::null()).output();
+        if said.is_ok_and(|out| mac_removable(&String::from_utf8_lossy(&out.stdout))) { Kind::Removable } else { Kind::Fixed }
+    };
+    Drive { kind, fs: text(&found.f_fstypename), free: found.f_bavail.saturating_mul(u64::from(found.f_bsize)) }
+}
+
+/// `diskutil info -plist`: is this a drive outside the Mac, or one whose disk comes out?
+#[cfg(any(target_os = "macos", test))]
+fn mac_removable(plist: &str) -> bool {
+    let says = |key: &str| plist.split_once(&format!("<key>{key}</key>")).is_some_and(|(_, rest)| rest.trim_start().starts_with("<true/>"));
+    says("RemovableMediaOrExternalDevice") || says("RemovableMedia") || says("Ejectable")
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn drive_of(folder: &Path) -> Drive {
     let near = folder.ancestors().find(|dir| dir.is_dir()).unwrap_or(Path::new("/"));
     let said = std::process::Command::new("df").arg("-PT").arg(near).stdin(Stdio::null()).output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
@@ -215,7 +247,7 @@ fn drive_of(folder: &Path) -> Drive {
 }
 
 /// `df -PT`'s second line: device, type, blocks, used, available.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn df_drive(said: &str, removable: impl Fn(&str) -> bool) -> Drive {
     let cols: Vec<&str> = said.lines().nth(1).map(|line| line.split_whitespace().collect()).unwrap_or_default();
     let (device, fs) = (cols.first().copied().unwrap_or_default(), cols.get(1).copied().unwrap_or_default());
@@ -229,12 +261,20 @@ fn kept_folders(projects: Vec<PathBuf>) -> Kept {
     let vars = |names: &[&str]| names.iter().filter_map(std::env::var_os).map(PathBuf::from).filter(|dir| dir.is_absolute()).collect::<Vec<_>>();
     let system = if cfg!(windows) {
         vars(&["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"])
+    } else if cfg!(target_os = "macos") {
+        // `/etc`, `/tmp` and `/var` are links into `/private`, and a chosen folder arrives resolved.
+        ["/System", "/Library", "/Applications", "/private", "/usr", "/bin", "/sbin", "/dev", "/etc", "/tmp", "/var", "/cores"].map(PathBuf::from).to_vec()
     } else {
         ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/run", "/tmp", "/var/tmp"].map(PathBuf::from).to_vec()
     };
+    let mut cloud = vars(&["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]);
+    if cfg!(target_os = "macos") {
+        // iCloud Drive, and where Dropbox, Google Drive and OneDrive keep theirs.
+        cloud.extend(vars(&["HOME"]).iter().flat_map(|home| ["Library/Mobile Documents", "Library/CloudStorage"].map(|dir| home.join(dir))));
+    }
     Kept {
         projects,
-        cloud: vars(&["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]),
+        cloud,
         system,
         ours: [Some(crate::app_data_dir()), paths::root().parent().map(Path::to_path_buf), folder()].into_iter().flatten().collect(),
         walled: if cfg!(windows) { vars(&["USERPROFILE"]) } else { Vec::new() },
@@ -450,8 +490,8 @@ const COPY_S: u64 = 6 * 3600;
 const LXSS: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss";
 
 /// Ducky's own VM. Windows: the WSL distro `podman-<machine>`, whose copy is registered beside
-/// it and takes its name at the switch, so Podman finds the same machine. Linux: Lima's home,
-/// which a link to the copy replaces at the switch, so every caller keeps its path.
+/// it and takes its name at the switch, so Podman finds the same machine. Linux and Mac: Lima's
+/// home, which a link to the copy replaces at the switch, so every caller keeps its path.
 #[derive(Clone, Debug)]
 struct Disk {
     lima: bool,
@@ -550,6 +590,11 @@ struct Stamp {
 
 fn stamp(path: &Path) -> Stamp {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return Stamp::default() };
+    // A Mac's `cp` leaves sockets out: a VM that ended badly leaves some in its folder.
+    #[cfg(target_os = "macos")]
+    if std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()) {
+        return Stamp::default();
+    }
     if meta.is_dir() {
         return std::fs::read_dir(path).into_iter().flatten().flatten().map(|entry| stamp(&entry.path())).fold(Stamp::default(), |sum, one| Stamp {
             files: sum.files + one.files,
@@ -572,9 +617,65 @@ fn copy_tree(pc: &dyn Pc, from: &Path, to: &Path, cancel: &AtomicBool) -> Result
         let args = [src.as_str(), dst.as_str(), "/E", "/SL", "/SJ", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:1", "/MT:8", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"];
         Call { fine_below: 8, ..call(system32("robocopy.exe"), &args, COPY_S) }
     } else {
-        call("cp", &["-a", "--sparse=always", "--", &src, &dst], COPY_S)
+        let (program, args) = cp_args(cfg!(target_os = "macos"), &src, &dst);
+        call(program, &args, COPY_S)
     };
     pc.run(&call, cancel).map(drop)
+}
+
+/// `cp` for a tree. Only GNU's makes holes; a Mac's own `cp`, whatever stands first on PATH, has
+/// no such word, and the VM's disks are copied by [`copy_lima`] there.
+fn cp_args<'a>(mac: bool, src: &'a str, dst: &'a str) -> (&'static str, Vec<&'a str>) {
+    if mac { ("/bin/cp", vec!["-a", "--", src, dst]) } else { ("cp", vec!["-a", "--sparse=always", "--", src, dst]) }
+}
+
+/// Lima's home on a Mac: as [`copy_tree`], but a disk keeps its holes. It is one raw file of the
+/// VM's whole size, and a drive without the room for all of it would fill up.
+fn copy_lima(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    let meta = std::fs::symlink_metadata(from).map_err(|error| failed(from, error))?;
+    if meta.is_symlink() {
+        let target = std::fs::read_link(from).map_err(|error| failed(from, error))?;
+        return link_dir(&target, to);
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to).map_err(|error| failed(to, error))?;
+        for entry in std::fs::read_dir(from).map_err(|error| failed(from, error))? {
+            let entry = entry.map_err(|error| failed(from, error))?;
+            copy_lima(&entry.path(), &to.join(entry.file_name()), cancel)?;
+        }
+    } else if meta.is_file() {
+        copy_sparse(from, to, cancel)?;
+    } else {
+        return Ok(()); // a socket: made again at the start
+    }
+    // Lima's key is refused when others may read it.
+    std::fs::set_permissions(to, meta.permissions()).map_err(|error| failed(to, error))
+}
+
+/// Copies one file and leaves out what is empty in it.
+fn copy_sparse(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    let mut source = std::fs::File::open(from).map_err(|error| failed(from, error))?;
+    let mut copy = std::fs::File::create(to).map_err(|error| failed(to, error))?;
+    let (mut part, mut size) = (vec![0u8; 1 << 20], 0u64);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.into());
+        }
+        let read = source.read(&mut part).map_err(|error| failed(from, error))?;
+        if read == 0 {
+            // An empty end was only skipped so far.
+            return copy.set_len(size).and_then(|()| copy.sync_all()).map_err(|error| failed(to, error));
+        }
+        if part[..read].iter().all(|byte| *byte == 0) {
+            copy.seek(SeekFrom::Current(read as i64)).map_err(|error| failed(to, error))?;
+        } else {
+            copy.write_all(&part[..read]).map_err(|error| failed(to, error))?;
+        }
+        size += read as u64;
+    }
 }
 
 /// The copy under `to`, registered beside the machine and started once. The machine is stopped
@@ -678,7 +779,7 @@ fn copy_and_prove(pc: &dyn Pc, disk: &Disk, to: &Path, progress: &dyn Fn(&str), 
     progress("Copying the VM's disk");
     if disk.lima {
         let before = stamp(&source);
-        copy_tree(pc, &source, &dir, cancel)?;
+        if cfg!(target_os = "macos") { copy_lima(&source, &dir, cancel)? } else { copy_tree(pc, &source, &dir, cancel)? };
         let (now, copy) = (stamp(&source), stamp(&dir));
         if now != before {
             return Err(started());
@@ -1382,9 +1483,6 @@ fn cancel() -> Value {
 
 /// `sandbox_place(action, folder)`: `state`, `check`, `move`, `cancel`, `delete_old`.
 pub async fn tab(api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("place") {
-        return later;
-    }
     let given = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let (action, asked) = (given("action"), given("folder"));
     let projects: Vec<PathBuf> = match action.as_str() {
@@ -1507,6 +1605,84 @@ mod tests {
         }
         assert!(ask(&temp.0.join("OneDrive - Work").join("d"), &good(100), 1, &none).unwrap_err().error.contains("OneDrive"));
         assert_eq!(ask(Path::new("Ducky"), &good(100), 1, &none).unwrap_err().code, "invalid");
+    }
+
+    #[test]
+    fn a_macs_drives_and_folders_are_judged() {
+        let info = |external: bool, ejectable: bool| format!("<dict>\n\t<key>Ejectable</key>\n\t<{ejectable}/>\n\t<key>Internal</key>\n\t<{}/>\n\t<key>RemovableMediaOrExternalDevice</key>\n\t<{external}/>\n</dict>", !external);
+        assert!(!mac_removable(&info(false, false)) && !mac_removable(""));
+        assert!(mac_removable(&info(true, false)) && mac_removable(&info(false, true)));
+        // APFS is fine, and iCloud is named for what it is.
+        let temp = Temp::new("mac");
+        let near = if cfg!(windows) { PathBuf::from(r"C:\no-such-ducky") } else { PathBuf::from("/no-such-ducky") };
+        let judged = |folder: &Path, fs: &str, kept: &Kept| judge(folder, &Drive { fs: fs.into(), ..good(100) }, 0, kept, Os::MacOs, "ducky-0123456789ab");
+        assert_eq!(judged(&near, "apfs", &Kept::default()), Ok(()));
+        assert!(judged(&near, "exfat", &Kept::default()).unwrap_err().fix.contains("APFS"));
+        let cloud = Kept { cloud: vec![temp.0.clone()], ..Kept::default() };
+        assert!(judged(&temp.0.join("in"), "apfs", &cloud).unwrap_err().error.contains("iCloud"));
+    }
+
+    /// The real drive of this Mac: a wrong field would refuse every folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn this_macs_own_drive_is_read() {
+        let drive = drive_of(Path::new("/Users/no-such-ducky/x"));
+        // A Mac in a virtual machine may call its own disk an external one.
+        assert!(drive.kind != Kind::Network && drive.fs == "apfs", "{drive:?}");
+        assert!(drive.free > 0 && drive.free < u64::MAX);
+        let kept = kept_folders(Vec::new());
+        assert!(kept.system.contains(&PathBuf::from("/System")) && kept.cloud.iter().any(|dir| dir.ends_with("Library/Mobile Documents")));
+    }
+
+    #[test]
+    fn each_system_gets_a_cp_it_knows() {
+        assert_eq!(cp_args(false, "/a", "/b"), ("cp", vec!["-a", "--sparse=always", "--", "/a", "/b"]));
+        assert_eq!(cp_args(true, "/a", "/b"), ("/bin/cp", vec!["-a", "--", "/a", "/b"]));
+    }
+
+    #[test]
+    fn a_disk_keeps_its_bytes_and_its_holes() {
+        let temp = Temp::new("holes");
+        let (from, to) = (temp.0.join("lima"), temp.0.join("copy"));
+        let vm = from.join("ducky-1");
+        std::fs::create_dir_all(&vm).unwrap();
+        // Written at its start and in its middle, 64 MB in all.
+        let mut disk = std::fs::File::create(vm.join("disk")).unwrap();
+        disk.write_all(b"boot").unwrap();
+        std::io::Seek::seek(&mut disk, std::io::SeekFrom::Start(30 * MB + 3)).unwrap();
+        disk.write_all(b"root").unwrap();
+        disk.set_len(64 * MB + 7).unwrap();
+        drop(disk);
+        std::fs::write(vm.join("lima.yaml"), "vm").unwrap();
+        copy_lima(&from, &to, &quiet()).unwrap();
+        let copy = to.join("ducky-1").join("disk");
+        assert!(std::fs::read(&copy).unwrap() == std::fs::read(vm.join("disk")).unwrap());
+        assert_eq!((stamp(&to).files, stamp(&to).bytes), (stamp(&from).files, stamp(&from).bytes), "a move compares these");
+        #[cfg(unix)]
+        assert!(used(&copy) < 16 * MB, "{} bytes on the drive", used(&copy));
+
+        let stop = quiet();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(copy_lima(&from, &temp.0.join("half"), &stop), Err(CANCELLED.to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limas_key_stays_private_and_its_sockets_stay_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        // A short folder: a socket's path has a limit.
+        let temp = Temp(PathBuf::from(format!("/tmp/dk-{}", &crate::api::uuid4()[..8])));
+        let from = temp.0.join("lima");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("user"), "key").unwrap();
+        std::fs::set_permissions(from.join("user"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink("user", from.join("link")).unwrap();
+        let _left = std::os::unix::net::UnixListener::bind(from.join("ha.sock")).unwrap();
+        let to = temp.0.join("copy");
+        copy_lima(&from, &to, &quiet()).unwrap();
+        assert_eq!(std::fs::metadata(to.join("user")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_link(to.join("link")).unwrap(), Path::new("user"));
+        assert!(std::fs::symlink_metadata(to.join("ha.sock")).is_err());
     }
 
     #[test]
@@ -1655,7 +1831,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_move_proves_the_copy_then_switches_and_keeps_the_old_one() {
         let w = world("move");
         let pc = Fake::new(&w.disk);
@@ -1800,7 +1975,6 @@ mod tests {
     /// WSL 3 never lets go of a stopped machine's disk while another distro runs: every move and
     /// every snapshot failed after 90 seconds.
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_disk_wsl_never_lets_go_of_is_copied_beside_it() {
         let w = world("kept");
         let pc = Fake { held: Mutex::new(("--export", u32::MAX)), ..Fake::new(&w.disk) };
@@ -1833,7 +2007,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn no_shutdown_is_ever_sent() {
         let w = world("shutdown");
         let pc = Fake::new(&w.disk);
@@ -1850,7 +2023,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_worktree_works_after_the_move() {
         let w = world("tree");
         let base = w.temp.0.join("git");
@@ -1879,7 +2051,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn links_are_copied_as_links() {
         let w = world("links");
         let work = w.root.join("chat-1").join("work");
@@ -1973,7 +2144,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "comes later for Mac: its cp has no --sparse")]
     fn a_copy_in_a_long_folder_starts_from_a_short_one() {
         // Short by itself: a Mac's temp folder is long already.
         let temp = Temp(PathBuf::from(format!("/tmp/dl-{}", &crate::api::uuid4()[..8])));

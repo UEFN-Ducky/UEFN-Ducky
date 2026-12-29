@@ -69,8 +69,23 @@ fn file() -> PathBuf {
     crate::app_data_dir().join("sandbox-devices.json")
 }
 
-fn device(id: &str) -> Option<&'static Device> {
-    DEVICES.iter().find(|d| d.id == id)
+/// Why Ducky's VM on this PC has no such device, or None. `--device` of a missing one would keep
+/// the project's containers from starting at all. fuse and tun are the Linux kernel's own.
+fn missing(id: &str, os: Os, arm: bool) -> Option<&'static str> {
+    match (id, os) {
+        ("kvm", Os::MacOs) => Some("Ducky's Linux VM on a Mac has no /dev/kvm: it can't run another virtual machine inside itself. Nothing was changed."),
+        ("kvm", Os::Windows) if arm => Some("WSL on an ARM PC has no /dev/kvm: it can't run another virtual machine inside itself. Nothing was changed."),
+        _ => None,
+    }
+}
+
+fn missing_here(id: &str) -> Option<&'static str> {
+    missing(id, Os::current(), super::platform_notice::arm_pc())
+}
+
+/// The devices Ducky's VM on this PC has.
+fn devices() -> impl Iterator<Item = &'static Device> {
+    DEVICES.iter().filter(|d| missing_here(d.id).is_none())
 }
 
 /// The saved yeses; a missing or damaged file is none, so damage never opens anything.
@@ -112,7 +127,7 @@ fn list_at(path: &Path, chat: &str) -> Value {
     let mine = read(path).remove(chat).unwrap_or_default();
     // Said before the yes: it is part of what the person allows there.
     let more = if Os::current().lima() { LABEL_MEANS } else { "" };
-    let devices: Vec<Value> = DEVICES.iter().map(|d| json!({"id": d.id, "use_for": d.use_for, "means": format!("{}{more}", d.means), "allowed": mine.contains(d.id)})).collect();
+    let devices: Vec<Value> = devices().map(|d| json!({"id": d.id, "use_for": d.use_for, "means": format!("{}{more}", d.means), "allowed": mine.contains(d.id)})).collect();
     json!({"ok": true, "devices": devices})
 }
 
@@ -129,8 +144,12 @@ fn answer(path: &Path, args: &Fields) -> Value {
         "take_back" => false,
         _ => return refusal("invalid", format!("'{action}' is not list, allow or take_back; nothing was changed."), None),
     };
-    if device(id).is_none() {
-        let known: Vec<&str> = DEVICES.iter().map(|d| d.id).collect();
+    // A yes from before can always be taken back. Not `unsupported`: the tab hides its card then.
+    if let Some(why) = missing_here(id).filter(|_| on) {
+        return refusal("refused", why.into(), None);
+    }
+    if !DEVICES.iter().any(|d| d.id == id) {
+        let known: Vec<&str> = devices().map(|d| d.id).collect();
         return refusal("invalid", format!("'{id}' is not a device Ducky can allow; nothing was changed."), Some(&format!("Choose one of: {}.", known.join(", "))));
     }
     if let Err(why) = set_at(path, chat, id, on) {
@@ -143,9 +162,6 @@ fn answer(path: &Path, args: &Fields) -> Value {
 
 /// The tab's calls: the person's own clicks.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("devices") {
-        return later;
-    }
     tokio::task::spawn_blocking(move || answer(&file(), &args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
 
@@ -174,7 +190,7 @@ fn flags_at(path: &Path, chat: &str) -> Vec<String> {
         return Vec::new();
     }
     let mine = read(path).remove(chat).unwrap_or_default();
-    DEVICES.iter().filter(|d| mine.contains(d.id)).flat_map(|d| ["--device".to_string(), d.path.to_string()]).collect()
+    devices().filter(|d| mine.contains(d.id)).flat_map(|d| ["--device".to_string(), d.path.to_string()]).collect()
 }
 
 #[cfg(test)]
@@ -234,9 +250,26 @@ mod tests {
         // A file changed by hand brings no other device either, and a damaged one brings none.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, json!({"v": 1, "allowed": {"build": ["/dev/mem", "kvm"]}}).to_string()).unwrap();
-        assert_eq!(flags_at(&path, "build"), ["--device", "/dev/kvm"]);
+        let kvm: &[&str] = if missing_here("kvm").is_none() { &["--device", "/dev/kvm"] } else { &[] };
+        assert_eq!(flags_at(&path, "build"), kvm, "and none the VM here doesn't have");
         std::fs::write(&path, "{\"allowed\": {\"build\": [\"kvm\"").unwrap();
         assert!(flags_at(&path, "build").is_empty());
+    }
+
+    #[test]
+    fn a_device_the_vm_lacks_is_refused_with_the_reason() {
+        for id in ["fuse", "tun"] {
+            assert!([Os::Windows, Os::Linux, Os::MacOs].iter().all(|os| missing(id, *os, true).is_none() && missing(id, *os, false).is_none()), "{id}");
+        }
+        assert!(missing("kvm", Os::Windows, false).is_none() && missing("kvm", Os::Linux, true).is_none());
+        for (os, arm) in [(Os::MacOs, true), (Os::MacOs, false), (Os::Windows, true)] {
+            assert!(missing("kvm", os, arm).unwrap().contains("/dev/kvm"), "{os:?}");
+        }
+        let path = scratch("lacks");
+        let out = ask(&path, "allow", "kvm", "build");
+        assert_eq!(out["ok"], missing_here("kvm").is_none(), "{out}");
+        assert_eq!(ask(&path, "take_back", "kvm", "build")["ok"], true);
+        assert_eq!(ask(&path, "list", "", "build")["devices"].as_array().unwrap().len(), devices().count());
     }
 
     #[test]

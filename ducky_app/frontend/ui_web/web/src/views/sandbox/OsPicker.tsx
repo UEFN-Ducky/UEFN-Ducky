@@ -28,7 +28,103 @@ export interface OsPickerApi {
   set(os: string): Promise<{ ok: true; os: string } | Refused>;
 }
 
-export default function OsPicker({ api, setUpVm }: { api: OsPickerApi; setUpVm?: () => Promise<unknown> }) {
+/** A machine a deleted chat left: it holds saved data, or nobody could tell. */
+export interface LeftMachine {
+  chat_id: string;
+  title: string;
+  volumes: string[];
+  why: string;
+}
+
+export interface OwnMachineInfo {
+  own: boolean;
+  /** What a machine of its own means on this PC, in the backend's words (Windows shares one kernel). */
+  text: string;
+  left: LeftMachine[];
+}
+
+type OwnMachineAnswer = Promise<({ ok: true } & OwnMachineInfo) | Refused>;
+
+/** `sandbox_own_machine(action, chat_id, own)`, bound to one chat like OsPickerApi. */
+export interface OwnMachineApi {
+  get(): OwnMachineAnswer;
+  set(own: boolean): OwnMachineAnswer;
+  /** Another chat's: one that was deleted and left its machine. */
+  remove(chatId: string): Promise<{ ok: true } | Refused>;
+}
+
+const words = (r: Refused) => [r.error ?? "Nothing was changed.", r.fix].filter(Boolean).join(" ");
+
+/** One switch: this sandbox's own Linux machine instead of the shared one. */
+function OwnMachine({ api }: { api: OwnMachineApi }) {
+  const [info, setInfo] = useState<OwnMachineInfo | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [asking, setAsking] = useState("");
+  const helpId = useId();
+
+  useEffect(() => {
+    let live = true;
+    void api.get().then(
+      (r) => {
+        if (!live) return;
+        if (!refused(r)) return setInfo(r);
+        // A Ducky without it shows no switch.
+        if (r.code !== "unsupported") setError(words(r));
+      },
+      () => live && setError("Couldn't read whether this sandbox has its own machine."),
+    );
+    return () => void (live = false);
+  }, [api]);
+
+  const run = async <T,>(call: () => Promise<T | Refused>, done: (r: T) => void) => {
+    setBusy(true);
+    setError("");
+    try {
+      const r = await call();
+      if (refused(r)) setError(words(r));
+      else done(r as T);
+    } catch (e) {
+      setError((e as Error).message || "Nothing was changed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = (gone: LeftMachine) =>
+    run(() => api.remove(gone.chat_id), () => {
+      setAsking("");
+      setInfo((now) => now && { ...now, left: now.left.filter((m) => m.chat_id !== gone.chat_id) });
+    });
+
+  if (!info) return error ? <p className="sandbox-tab__os-error" role="alert">{error}</p> : null;
+  return (
+    <div>
+      <label>
+        <input type="checkbox" role="switch" checked={info.own} disabled={busy} aria-describedby={helpId}
+          onChange={() => void run(() => api.set(!info.own), setInfo)} />{" "}
+        Own machine
+      </label>
+      <p id={helpId} className="sandbox-tab__muted">{info.text}</p>
+      {error ? <span className="sandbox-tab__os-error" role="alert">{error}</span> : null}
+      {info.left.map((m) => (
+        <p key={m.chat_id} className="sandbox-tab__muted">
+          The machine of the deleted chat {m.title || m.chat_id} is still there: {m.volumes.length ? `it holds ${m.volumes.join(", ")}` : m.why}.{" "}
+          {asking === m.chat_id ? (
+            <>
+              Its data is gone for good then.{" "}
+              <button type="button" className="sandbox-tab__back" disabled={busy} onClick={() => void remove(m)}>Remove it with its data</button>{" "}
+              <button type="button" className="sandbox-tab__back" onClick={() => setAsking("")}>Keep it</button>
+            </>
+          ) : (
+            <button type="button" className="sandbox-tab__back" disabled={busy} onClick={() => setAsking(m.chat_id)}>Remove</button>
+          )}
+        </p>
+      ))}
+    </div>
+  );
+}
+
+export default function OsPicker({ api, own, setUpVm }: { api: OsPickerApi; own?: OwnMachineApi; setUpVm?: () => Promise<unknown> }) {
   const [info, setInfo] = useState<SandboxOsInfo | null>(null);
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
@@ -120,6 +216,7 @@ export default function OsPicker({ api, setUpVm }: { api: OsPickerApi; setUpVm?:
           ) : null}
         </p>
       )}
+      {own ? <OwnMachine api={own} /> : null}
     </div>
   );
 }

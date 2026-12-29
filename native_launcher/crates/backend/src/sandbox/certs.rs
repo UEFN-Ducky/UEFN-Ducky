@@ -206,8 +206,33 @@ fn pc_extra() -> Vec<Cert> {
     certs.filter(|cert| !cert.name.contains("Microsoft")).collect()
 }
 
+/// The keychains hold what was added to a Mac (by hand or by the company's profile); Apple's own
+/// roots are in a store of their own. No keychain named: this account's list, the login one and
+/// the system's. Only certificates are read, which asks for no password.
+#[cfg(target_os = "macos")]
+fn pc_extra() -> Vec<Cert> {
+    let mut command = std::process::Command::new("/usr/bin/security");
+    command.args(["find-certificate", "-a", "-p"]);
+    let said = super::vm::engine::run_limited(command, Duration::from_secs(20)).map(|ran| ran.stdout).unwrap_or_default();
+    mac_roots(&said)
+}
+
+/// The authorities in `security find-certificate -a -p`, each once, without the ones macOS puts
+/// there itself (`com.apple.systemdefault`, Apple's developer authorities).
+#[cfg(any(target_os = "macos", test))]
+fn mac_roots(pems: &str) -> Vec<Cert> {
+    let mut roots: Vec<Cert> = Vec::new();
+    for cert in pem_ders(pems).iter().filter_map(|der| Cert::read(der)) {
+        let apples = cert.name.starts_with("com.apple.") || cert.name.starts_with("Apple ") || cert.name.starts_with("Developer ID Certification");
+        if !apples && !roots.iter().any(|known| known.id == cert.id) {
+            roots.push(cert);
+        }
+    }
+    roots
+}
+
 /// Where distributions keep the roots an administrator added.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn pc_extra() -> Vec<Cert> {
     let folders = ["/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors", "/etc/ca-certificates/trust-source/anchors"];
     let mut files: Vec<PathBuf> = Vec::new();
@@ -431,9 +456,6 @@ fn change(dir: &Path, pc: Vec<Cert>, action: &str, id: &str) -> Result<bool, Str
 /// The tab's calls; `name` is the panel method. `action`: `list`, `add` (`id` is the picked
 /// file's path), `on`, `off`, `remove`.
 pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("certs") {
-        return later;
-    }
     let word = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let (action, id) = (word("action"), word("id"));
     if !matches!(action.as_str(), "list" | "add" | "on" | "off" | "remove") {
@@ -506,6 +528,25 @@ mod tests {
             assert!(Cert::read(bad).is_none());
         }
         assert_eq!(pem_ders(&read.pem()), std::slice::from_ref(&read.der));
+    }
+
+    #[test]
+    fn a_macs_keychains_give_the_added_authorities_once() {
+        let pem = |subject: &str, ca: bool| {
+            let der = cert(subject, if ca { subject } else { "Somebody" }, ca);
+            format!("{BEGIN}\n{}\n{END}\n", base64::engine::general_purpose::STANDARD.encode(der))
+        };
+        // The login keychain and the system's can both hold the company's.
+        let said = [
+            pem("Firm Root CA", true),
+            pem("com.apple.systemdefault", true),
+            pem("Apple Worldwide Developer Relations Certification Authority", true),
+            pem("Developer ID Certification Authority", true),
+            pem("me@firm", false),
+            pem("Firm Root CA", true),
+        ];
+        assert_eq!(mac_roots(&said.concat()).iter().map(|cert| cert.name.as_str()).collect::<Vec<_>>(), ["Firm Root CA"]);
+        assert!(mac_roots("").is_empty() && mac_roots("SecKeychainSearchCopyNext: The specified item could not be found.").is_empty());
     }
 
     #[test]
