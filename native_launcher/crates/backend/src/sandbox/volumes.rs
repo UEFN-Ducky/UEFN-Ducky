@@ -353,9 +353,6 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Map<String, Value>) -
     if name != "sandbox_volume_create" {
         return unsupported(name);
     }
-    if let Some(later) = super::platform_notice::later_here("new_volume") {
-        return later;
-    }
     tokio::task::spawn_blocking(move || {
         let store = match super::containers::live_volumes() {
             Ok(store) => store,

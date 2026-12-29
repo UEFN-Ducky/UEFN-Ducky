@@ -38,18 +38,12 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
     if name != "sandbox_transfer" {
         return unsupported(name);
     }
-    if let Some(later) = super::platform_notice::later_here("copy_in") {
-        return later;
-    }
     blocking(move || tab_answer(&args)).await
 }
 
 /// An agent's call; `who` says which chat asks. `name` is the container, `path` a file in the
 /// chat's sandbox, `target` the full path in the container.
 pub async fn agent(args: Value, who: Value) -> Value {
-    if let Some(later) = super::platform_notice::later_here("copy_in") {
-        return later;
-    }
     blocking(move || agent_answer(&args, &who)).await
 }
 

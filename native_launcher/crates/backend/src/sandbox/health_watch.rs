@@ -1006,9 +1006,14 @@ fn is_vpn(adapter: &str) -> bool {
 }
 
 /// The VPN that is on, by its adapter. Asked only when the VM has no way out: on Windows it
-/// starts PowerShell.
-// ponytail: a Mac always has `utun` adapters, so none counts there; ask `scutil --nc list` when the Mac's turn comes.
+/// starts PowerShell. A Mac always has `utun` adapters, so there its own list of VPNs is asked.
+// ponytail: a VPN app that doesn't register with macOS (a plain `wg-quick`) isn't in that list.
 fn vpn_on() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("/usr/sbin/scutil");
+        cmd.args(["--nc", "list"]);
+        return engine::run_limited(cmd, ANSWER).ok().and_then(|ran| mac_vpn(&ran.stdout));
+    }
     let adapters = if cfg!(windows) {
         let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
         let mut cmd = Command::new(system.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
@@ -1021,6 +1026,13 @@ fn vpn_on() -> Option<String> {
         std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten().filter(|e| up(&e.path())).map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n")
     };
     adapters.lines().map(str::trim).find(|name| is_vpn(name)).map(String::from)
+}
+
+/// The name of the connected one in `scutil --nc list`:
+/// `* (Connected)  <id> VPN (com.wireguard.macos) "Office"  [VPN:com.wireguard.macos]`.
+fn mac_vpn(listed: &str) -> Option<String> {
+    let line = listed.lines().find(|line| line.contains("(Connected)"))?;
+    Some(line.split('"').nth(1).map(str::trim).filter(|name| !name.is_empty()).unwrap_or("VPN").to_string())
 }
 
 // ---------------------------------------------------------------- what the tab shows
@@ -1106,9 +1118,6 @@ fn health() -> Value {
 pub async fn tab(_api: Arc<Api>, name: &'static str, _args: Fields) -> Value {
     if name != "sandbox_health" {
         return unsupported(name);
-    }
-    if let Some(later) = super::platform_notice::later_here("health_watch") {
-        return later;
     }
     tokio::task::spawn_blocking(health).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
@@ -1407,6 +1416,11 @@ mod tests {
         for no in ["Intel(R) Wi-Fi 6 AX201", "Hyper-V Virtual Ethernet Adapter", "eth0", "wlan0", "tunnel-like", "lo"] {
             assert!(!is_vpn(no), "{no}");
         }
+        // A Mac's own list names the connected one, never one that is only set up.
+        let listed = "Available network connection services in the current set (*=enabled):\n* (Disconnected)   1A2B IPSec \"Home\" [IPSec]\n* (Connected)      3C4D VPN (com.wireguard.macos) \"Office\" [VPN:com.wireguard.macos]\n";
+        assert_eq!(mac_vpn(listed).as_deref(), Some("Office"));
+        assert_eq!(mac_vpn(&listed.replace("(Connected)", "(Disconnected)")), None);
+        assert_eq!(mac_vpn("* (Connected) 3C4D VPN\n").as_deref(), Some("VPN"));
         // The networking that would change every distro on the PC is never switched on.
         let code = include_str!("health_watch.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(!code.contains("user-mode-networking"));

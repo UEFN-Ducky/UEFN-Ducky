@@ -1086,9 +1086,6 @@ fn answer(name: &'static str, args: Fields, rt: tokio::runtime::Handle) -> Value
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("volume_tools") {
-        return later;
-    }
     if !matches!(name, "sandbox_volume_clone" | "sandbox_volume_empty" | "sandbox_volume_files" | "sandbox_volume_export" | "sandbox_volume_import") {
         return unsupported(name);
     }

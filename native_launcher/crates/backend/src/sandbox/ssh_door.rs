@@ -25,7 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::engine_door::{local, piped};
 use super::panel::{refusal, unsupported};
 use super::paths;
-use super::vm::{engine::EngineCmd, guest, shell};
+use super::vm::engine::{EngineCmd, Os};
+use super::vm::{guest, shell};
 use super::walls::level;
 use crate::api::Api;
 
@@ -461,19 +462,28 @@ struct Editor {
     /// Under `%LOCALAPPDATA%\Programs` or `%ProgramFiles%`.
     windows: &'static str,
     linux: &'static str,
+    /// Under `/Applications` or `~/Applications`: the app's own command, which opens a folder in
+    /// the running app and ends.
+    mac: &'static str,
 }
 
 static EDITORS_KNOWN: [Editor; 5] = [
-    Editor { id: "vscode", name: "VS Code", windows: r"Microsoft VS Code\Code.exe", linux: "code" },
-    Editor { id: "cursor", name: "Cursor", windows: r"cursor\Cursor.exe", linux: "cursor" },
-    Editor { id: "windsurf", name: "Windsurf", windows: r"Windsurf\Windsurf.exe", linux: "windsurf" },
-    Editor { id: "vscodium", name: "VSCodium", windows: r"VSCodium\VSCodium.exe", linux: "codium" },
-    Editor { id: "zed", name: "Zed", windows: r"Zed\Zed.exe", linux: "zed" },
+    Editor { id: "vscode", name: "VS Code", windows: r"Microsoft VS Code\Code.exe", linux: "code", mac: "Visual Studio Code.app/Contents/Resources/app/bin/code" },
+    Editor { id: "cursor", name: "Cursor", windows: r"cursor\Cursor.exe", linux: "cursor", mac: "Cursor.app/Contents/Resources/app/bin/cursor" },
+    Editor { id: "windsurf", name: "Windsurf", windows: r"Windsurf\Windsurf.exe", linux: "windsurf", mac: "Windsurf.app/Contents/Resources/app/bin/windsurf" },
+    Editor { id: "vscodium", name: "VSCodium", windows: r"VSCodium\VSCodium.exe", linux: "codium", mac: "VSCodium.app/Contents/Resources/app/bin/codium" },
+    Editor { id: "zed", name: "Zed", windows: r"Zed\Zed.exe", linux: "zed", mac: "Zed.app/Contents/MacOS/cli" },
 ];
 
-/// Each known editor found in `folders`, with its program.
-fn editors_in(folders: &[PathBuf], windows: bool) -> Vec<(&'static Editor, PathBuf)> {
-    EDITORS_KNOWN.iter().filter_map(|e| folders.iter().map(|f| f.join(if windows { e.windows } else { e.linux })).find(|p| p.is_file()).map(|p| (e, p))).collect()
+/// Each known editor found in `folders`, with its program. A Mac's folders hold apps and, from
+/// PATH, the same commands as Linux: an app started from the Dock has a bare PATH.
+fn editors_in(folders: &[PathBuf], os: Os) -> Vec<(&'static Editor, PathBuf)> {
+    let names = |e: &'static Editor| match os {
+        Os::Windows => vec![e.windows],
+        Os::Linux => vec![e.linux],
+        Os::MacOs => vec![e.mac, e.linux],
+    };
+    EDITORS_KNOWN.iter().filter_map(|e| names(e).iter().find_map(|name| folders.iter().map(|f| f.join(name)).find(|p| p.is_file())).map(|p| (e, p))).collect()
 }
 
 fn editors() -> Vec<(&'static Editor, PathBuf)> {
@@ -482,9 +492,11 @@ fn editors() -> Vec<(&'static Editor, PathBuf)> {
         let programs = var("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Programs"));
         programs.into_iter().chain(var("ProgramFiles").map(PathBuf::from)).collect()
     } else {
-        var("PATH").map(|p| std::env::split_paths(&p).filter(|f| f.is_absolute()).collect()).unwrap_or_default()
+        let apps = cfg!(target_os = "macos").then(|| var("HOME").map(|home| PathBuf::from(home).join("Applications")).into_iter().chain([PathBuf::from("/Applications")]));
+        let on_path = var("PATH").map(|p| std::env::split_paths(&p).filter(|f| f.is_absolute()).collect::<Vec<_>>()).unwrap_or_default();
+        apps.into_iter().flatten().chain(on_path).collect()
     };
-    editors_in(&folders, cfg!(windows))
+    editors_in(&folders, Os::current())
 }
 
 /// Start `program` on `folder` and leave it be: no shell reads the folder's name.
@@ -528,7 +540,7 @@ fn answer(chat: &str, title: &str, action: &str) -> Result<Value, String> {
         start(program, &work)?;
     }
     let mut out = json!({"ok": true, "path": work.to_string_lossy(), "editors": found.iter().map(|(e, _)| json!({"id": e.id, "name": e.name})).collect::<Vec<_>>(), "ssh": null});
-    let boxed = linux_box(chat) && super::platform_notice::later_here("ssh_door").is_none();
+    let boxed = linux_box(chat);
     let changes = matches!(action, "add" | "remove");
     // A block is always removable, also when the sandbox went back to the PC's own walls.
     if !boxed && action != "remove" {
@@ -690,9 +702,19 @@ mod tests {
     fn only_editors_that_are_there_are_offered() {
         let folder = std::env::temp_dir().join(format!("ducky-editors-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        assert!(editors_in(std::slice::from_ref(&folder), false).is_empty());
+        let found = |os: Os| editors_in(std::slice::from_ref(&folder), os).into_iter().map(|(e, at)| (e.name, at)).collect::<Vec<_>>();
+        assert!([Os::Windows, Os::Linux, Os::MacOs].into_iter().all(|os| found(os).is_empty()));
         std::fs::write(folder.join("cursor"), "").unwrap();
-        assert_eq!(editors_in(std::slice::from_ref(&folder), false).iter().map(|(e, _)| e.name).collect::<Vec<_>>(), ["Cursor"]);
+        assert_eq!(found(Os::Linux), [("Cursor", folder.join("cursor"))]);
+        assert_eq!(found(Os::MacOs), [("Cursor", folder.join("cursor"))], "a Mac's command on PATH counts too");
+        // An app is found by its own command, and before the one on PATH.
+        for e in &EDITORS_KNOWN {
+            assert!(e.mac.contains(".app/Contents/"), "{}", e.name);
+            std::fs::create_dir_all(folder.join(e.mac).parent().unwrap()).unwrap();
+            std::fs::write(folder.join(e.mac), "").unwrap();
+        }
+        assert_eq!(found(Os::MacOs), EDITORS_KNOWN.iter().map(|e| (e.name, folder.join(e.mac))).collect::<Vec<_>>());
+        assert_eq!(found(Os::Linux).len(), 1);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

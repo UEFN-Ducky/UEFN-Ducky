@@ -19,10 +19,10 @@ use serde_json::{json, Map, Value};
 
 use super::inventory::{self, Row};
 use super::panel::{refusal, unsupported};
+use super::rows;
 use super::vm::caps::{limit_flags, CapsLevel};
 use super::vm::image::{box_image, ensure_box_image, BoxImage};
 use super::vm::{self, Commands, JobResult, JobSpec, OperationKey, OwnerKey};
-use super::{platform_notice, rows};
 use crate::api::Api;
 use crate::terminals::manager::{shell_title, MANAGER, NO_VM, START_IT_FIRST};
 
@@ -207,9 +207,6 @@ pub async fn tab(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
     if name != "sandbox_debug_shell" {
         return unsupported(name);
     }
-    if let Some(later) = platform_notice::later_here("debug_shell") {
-        return later;
-    }
     let row_id = args.get("row_id").and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let Some(row) = listed().into_iter().find(|row| row.id == row_id) else {
         return refusal("not_found", format!("No container '{row_id}' in the Sandbox tab; nothing was opened."), None);
@@ -234,9 +231,6 @@ pub async fn tab(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
 
 /// An agent's call; `who` says which chat asks. `{name, command}`: one command, its output.
 pub async fn agent(args: Value, who: Value) -> Value {
-    if let Some(later) = platform_notice::later_here("debug_shell") {
-        return later;
-    }
     let text = |from: &Value, key: &str| from[key].as_str().unwrap_or_default().trim().to_string();
     let (chat, name, command) = (text(&who, "conv_id"), text(&args, "name"), text(&args, "command"));
     if command.is_empty() {

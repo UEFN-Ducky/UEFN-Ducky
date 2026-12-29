@@ -196,9 +196,6 @@ pub fn in_box(runtime: &str, packages: &str, sandbox: &Path) -> Result<InBox, St
     if matches!(language.id, "node" | "python") && version.is_none() {
         return setup_packages(language.id, packages).map(InBox::Packages);
     }
-    if let Some(later) = super::super::platform_notice::later_here("runtimes") {
-        return Ok(InBox::Answer(later));
-    }
     // Alpine has no glibc, which these builds need.
     let target = Target::current().filter(|_| packages != "apk").map(|pc| Target { os: Os::Linux, arch: pc.arch });
     let asked = if version.is_none() { versions::asked_in(language.id, sandbox) } else { None };
@@ -464,9 +461,6 @@ mod tests {
 
     #[test]
     fn the_five_languages_come_from_their_pinned_linux_builds() {
-        if crate::sandbox::platform_notice::later_here("runtimes").is_some() {
-            return; // a Mac, or Windows on ARM: later
-        }
         let nowhere = Path::new("no-sandbox-here");
         for id in PINNED {
             for packages in ["apt", "dnf"] {

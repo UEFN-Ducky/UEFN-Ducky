@@ -292,7 +292,7 @@ pub enum Source {
 pub struct Pick {
     pub proxy: Option<Proxy>,
     pub source: Source,
-    /// Something the person should know (a PAC script Linux can't run).
+    /// Something the person should know (a PAC script Linux and the Mac can't run).
     pub note: String,
 }
 
@@ -451,7 +451,7 @@ impl Found {
                     return Pick::through(proxy, Source::System);
                 }
             } else if self.system.script.is_some() {
-                return Pick { note: "This PC finds its proxy with an automatic script (PAC), which Ducky can't run on Linux. Type the proxy instead.".into(), ..Pick::direct() };
+                return Pick { note: format!("This PC finds its proxy with an automatic script (PAC), which Ducky can't run on {}. Type the proxy instead.", if cfg!(target_os = "macos") { "a Mac" } else { "Linux" }), ..Pick::direct() };
             }
         }
         match self.system.fixed_for(url.scheme()) {
@@ -567,22 +567,44 @@ fn ask_script(_script: Option<&str>, _url: &str) -> String {
     String::new()
 }
 
-/// GNOME's setting (Cinnamon, Budgie and others read the same one), looked at every 30 s at most.
+/// The Mac's network settings, or GNOME's setting (Cinnamon, Budgie and others read the same one),
+/// looked at every 30 s at most.
 /// ponytail: KDE keeps its own file; its users have the variables or type the proxy.
 #[cfg(not(windows))]
 fn system_now() -> System {
     static KEPT: Mutex<Option<(Instant, System)>> = Mutex::new(None);
-    if !cfg!(target_os = "linux") {
-        return System::default();
-    }
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, system)) = kept.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(30)) {
         return system.clone();
     }
-    let listed = std::process::Command::new("gsettings").args(["list-recursively", "org.gnome.system.proxy"]).stdin(std::process::Stdio::null()).output();
-    let system = listed.map(|out| from_gsettings(&String::from_utf8_lossy(&out.stdout))).unwrap_or_default();
+    let (program, args, read): (&str, &[&str], fn(&str) -> System) =
+        if cfg!(target_os = "macos") { ("/usr/sbin/scutil", &["--proxy"], from_scutil) } else { ("gsettings", &["list-recursively", "org.gnome.system.proxy"], from_gsettings) };
+    let listed = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output();
+    let system = listed.map(|out| read(&String::from_utf8_lossy(&out.stdout))).unwrap_or_default();
     *kept = Some((Instant::now(), system.clone()));
     system
+}
+
+/// `scutil --proxy`: a dictionary, one `Key : value` per line, the addresses to skip in an array.
+#[cfg(any(not(windows), test))]
+fn from_scutil(text: &str) -> System {
+    // The settings of one interface (`__SCOPED__`) come after the ones that count.
+    let text = text.split("__SCOPED__").next().unwrap_or_default();
+    let value = |key: &str| text.lines().filter_map(|line| line.trim().split_once(" : ")).find(|(k, _)| *k == key).map(|(_, value)| value.trim().to_string()).unwrap_or_default();
+    let on = |key: &str| value(key) == "1";
+    let one = |name: &str, scheme: &str| {
+        let (host, port) = (value(&format!("{name}Proxy")), value(&format!("{name}Port")));
+        (on(&format!("{name}Enable")) && !host.is_empty()).then(|| if port.is_empty() { format!("{scheme}{host}") } else { format!("{scheme}{host}:{port}") })
+    };
+    // The SOCKS one comes last: it counts for what has no proxy of its own.
+    let fixed: Vec<String> = [one("HTTP", "http="), one("HTTPS", "https="), one("SOCKS", "socks5://")].into_iter().flatten().collect();
+    let listed = text.split_once("ExceptionsList : <array> {").and_then(|(_, rest)| rest.split_once('}')).map(|(list, _)| list).unwrap_or_default();
+    let mut skip: Vec<String> = listed.lines().filter_map(|line| line.trim().split_once(" : ")).map(|(_, host)| host.trim().to_string()).filter(|host| !host.is_empty()).collect();
+    if on("ExcludeSimpleHostnames") {
+        skip.push("<local>".into());
+    }
+    let script = Some(value("ProxyAutoConfigURLString")).filter(|script| on("ProxyAutoConfigEnable") && !script.is_empty());
+    System { fixed: fixed.join(";"), skip, script, detect: false }
 }
 
 /// `gsettings list-recursively org.gnome.system.proxy`: one `schema key value` per line.
@@ -912,9 +934,6 @@ async fn test(place: Place) -> Value {
 /// The tab's calls; `name` is the panel method. `action`: `get`, `save` (one place's `mode`,
 /// `url`, `user`, `password`; `skip`; `containers`) or `test` (`place`).
 pub async fn tab(_api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("proxy") {
-        return later;
-    }
     let values = args.get("values").cloned().unwrap_or(Value::Null);
     match args.get("action").and_then(Value::as_str).unwrap_or_default() {
         "get" => answer_state().await,
@@ -1093,6 +1112,22 @@ pub(super) mod tests {
         assert_eq!(auto.script.as_deref(), Some("http://firm/p.pac"));
         if !cfg!(windows) {
             assert!(found(Value::Null, Place::Downloads, &[], auto).pick(&url("https://x.org/")).await.note.contains("PAC"));
+        }
+    }
+
+    #[test]
+    fn a_macs_setting_is_read() {
+        let said = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.firm.local\n    1 : 10.0.0.0/8\n  }\n  ExcludeSimpleHostnames : 1\n  FTPPassive : 1\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : p.firm\n  HTTPSEnable : 0\n  HTTPSPort : 8443\n  HTTPSProxy : off.firm\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : s.firm\n  __SCOPED__ : <dictionary> {\n    en0 : <dictionary> {\n      HTTPSEnable : 1\n      HTTPSProxy : other.firm\n    }\n  }\n}\n";
+        let system = from_scutil(said);
+        assert_eq!(system.fixed, "http=p.firm:8080;socks5://s.firm:1080");
+        assert_eq!(system.skip, ["*.firm.local", "10.0.0.0/8", "<local>"]);
+        assert_eq!(system.fixed_for("http").unwrap().shown(), "p.firm:8080");
+        assert_eq!(system.fixed_for("https").unwrap().shown(), "socks5://s.firm:1080", "no HTTPS one is on: the SOCKS one");
+        assert!(skipped("a.firm.local", &system.skip) && skipped("nas", &system.skip) && !skipped("github.com", &system.skip));
+        let script = from_scutil("<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://firm/p.pac\n}\n");
+        assert_eq!((script.script.as_deref(), script.fixed.as_str()), (Some("http://firm/p.pac"), ""));
+        for none in ["", "<dictionary> {\n}\n", "<dictionary> {\n  HTTPEnable : 0\n  HTTPProxy : p.firm\n  ProxyAutoConfigEnable : 0\n  ProxyAutoConfigURLString : http://firm/p.pac\n}\n"] {
+            assert_eq!(from_scutil(none), System::default(), "{none}");
         }
     }
 

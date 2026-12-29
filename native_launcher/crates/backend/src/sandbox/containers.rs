@@ -1329,9 +1329,6 @@ pub async fn tab(_api: std::sync::Arc<crate::api::Api>, name: &'static str, args
     if name != "sandbox_container_edit" {
         return super::panel::unsupported(name);
     }
-    if let Some(later) = super::platform_notice::later_here("container_life") {
-        return later;
-    }
     let id = args.get("row_id").and_then(Value::as_str).unwrap_or_default().to_string();
     let spec = args.get("spec").cloned().unwrap_or_default();
     let generation = args.get("generation").and_then(Value::as_u64).unwrap_or(0);

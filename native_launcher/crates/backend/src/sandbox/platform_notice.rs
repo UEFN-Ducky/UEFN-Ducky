@@ -8,11 +8,11 @@ use serde_json::Value;
 
 use super::panel::refusal;
 
-/// (a feature's file name, what people call it). Only new features: what a Mac could do before
-/// them (containers, stacks, images, the cluster, volumes, backups, logs, stats) is never here.
+/// (a feature's file name, what people call it). Only features without their Mac and ARM part:
+/// one that has it leaves the list, and one that can never work there says why itself (`gpu`,
+/// `own_distro`).
 const LATER: &[(&str, &str)] = &[
     ("all_logs", "One view of all logs"),
-    ("autostart", "Starting projects with Ducky"),
     ("bake", "Building from a bake file"),
     ("base_update", "The notice about a newer base image"),
     ("build_cache", "Sharing a build cache through a registry"),
@@ -20,31 +20,14 @@ const LATER: &[(&str, &str)] = &[
     ("build_insight", "Build timing"),
     ("build_secrets", "Using a saved secret in a build"),
     ("build_ssh", "Using an SSH key in a build"),
-    ("certs", "Trusting your own certificates"),
-    ("cleanup_schedule", "Automatic cleanup"),
-    ("cli", "The sandbox command line"),
-    ("cluster_options", "Choosing the cluster's version and nodes"),
     ("compose_kube", "Turning a stack into Kubernetes files"),
     ("compose_watch", "Watch mode"),
-    ("container_life", "Pausing, renaming and saving a container"),
-    ("copy_in", "Copying a file into a container"),
-    ("debug_shell", "The debug shell"),
     ("devcontainer", "Opening a Dev Container"),
-    ("devices", "Device access"),
     ("emulation", "Building for other processors"),
-    ("engine_door", "Using Ducky's engine from your own tools"),
-    ("env_store", "Saving variables for a sandbox"),
-    ("extra_folders", "Reading one more folder"),
-    ("file_edit", "Editing files in a container"),
-    ("file_sync", "Fast file sync"),
-    ("git_identity", "Your name on a sandbox's commits"),
-    ("gpu", "GPU access"),
-    ("health_watch", "The sandbox's health report"),
     ("helm_view", "The Helm list"),
     ("hub_search", "Docker Hub search"),
     ("image_detail", "The image detail page"),
     ("init_project", "Making starter files"),
-    ("key_gate", "Using a key without showing it"),
     ("kit", "The sandbox file of a repo"),
     ("mirrors", "Using a registry mirror"),
     ("models", "Running local AI models"),
@@ -52,31 +35,16 @@ const LATER: &[(&str, &str)] = &[
     ("net_log", "The connection log"),
     ("net_rules", "The network rule of a project"),
     ("networks", "Making and changing networks"),
-    ("new_volume", "Making an empty volume"),
-    ("notices", "The notice at the end of a long job"),
-    ("own_distro", "Using your own WSL distros"),
-    ("place", "Moving the data to another folder"),
-    ("proxy", "Downloading through a proxy"),
     ("publish", "Opening a port of a running service"),
-    ("reset", "Reset in steps"),
-    ("restore", "Putting a backup back in place"),
     ("revisions", "The list of saved revisions"),
-    ("run_files", "The notice about files that run by themselves"),
     ("run_line", "Pasting a docker run line"),
     ("run_options", "The set of extra options in the run form"),
-    ("runtimes", "Choosing a language's version"),
     ("sbom", "The package list of an image"),
     ("scale", "Running copies of a service"),
     ("scan", "The vulnerability scan"),
     ("signatures", "The signature check"),
-    ("slow_vm", "The slow VM"),
-    ("snapshot", "Saving the whole sandbox VM"),
-    ("ssh_door", "Opening a Linux sandbox in your editor"),
     ("stack_jobs", "Running a job in a stack"),
     ("templates", "Sandbox templates"),
-    ("vm_disk", "Changing the VM's disk size"),
-    ("vm_move", "Moving a project between VMs"),
-    ("volume_tools", "Cloning and browsing a volume"),
 ];
 
 /// Templates are the one plural name in the list.
@@ -103,11 +71,12 @@ fn notice(feature: &str, os: &str, arm: bool) -> Option<Value> {
 }
 
 fn line(os: &str, arm: bool) -> Option<String> {
+    LATER.first()?;
     later_system(os, arm).map(|system| format!("New sandbox features come to Windows and Linux first, and later for {system}. What worked here before still works."))
 }
 
 /// The PC's own CPU is ARM, also when this x64 build runs emulated on it.
-fn arm_pc() -> bool {
+pub fn arm_pc() -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
@@ -168,16 +137,27 @@ mod tests {
 
     #[test]
     fn a_mac_and_windows_on_arm_get_one_sentence() {
-        let mac = notice("gpu", "macos", true).unwrap();
-        assert_eq!(mac["error"], "GPU access comes later for Mac. Nothing ran.");
-        assert_eq!((mac["ok"].clone(), mac["code"].clone(), mac["later"].clone()), (false.into(), "unsupported".into(), true.into()));
-        assert_eq!(notice("gpu", "macos", false).unwrap(), mac, "an Intel Mac reads the same");
-        assert_eq!(notice("templates", "windows", true).unwrap()["error"], "Sandbox templates come later for Windows on ARM. Nothing ran.");
-        assert!(line("macos", true).unwrap().contains("later for Mac"));
+        assert_eq!((verb("Watch mode"), verb("Sandbox templates")), ("comes", "come"));
+        for (id, title) in LATER {
+            let mac = notice(id, "macos", true).unwrap();
+            assert_eq!(mac["error"], format!("{title} {} later for Mac. Nothing ran.", verb(title)));
+            assert_eq!((mac["ok"].clone(), mac["code"].clone(), mac["later"].clone()), (false.into(), "unsupported".into(), true.into()));
+            assert_eq!(notice(id, "macos", false).unwrap(), mac, "an Intel Mac reads the same");
+            assert!(notice(id, "windows", true).unwrap()["error"].as_str().unwrap().contains("later for Windows on ARM"), "{id}");
+        }
+        assert_eq!(line("macos", true).is_some(), !LATER.is_empty(), "nothing is said once nothing is left");
     }
 
     #[test]
     fn what_works_on_a_mac_today_is_not_listed() {
+        // The machine's, files' and data features, and the ones that were never here.
+        for works in [
+            "autostart", "certs", "cleanup_schedule", "cli", "cluster_options", "container_life", "copy_in", "debug_shell", "devices", "engine_door", "env_store",
+            "extra_folders", "file_edit", "file_sync", "git_identity", "gpu", "health_watch", "key_gate", "new_volume", "notices", "own_distro", "place", "proxy",
+            "reset", "restore", "run_files", "runtimes", "slow_vm", "snapshot", "ssh_door", "vm_disk", "vm_move", "volume_tools",
+        ] {
+            assert!(notice(works, "macos", true).is_none() && notice(works, "windows", true).is_none(), "{works}");
+        }
         for works in ["containers", "stacks", "compose_preview", "image_archive", "builds", "registry", "cluster", "kube_check", "volumes", "backup", "logs", "stats", "inspect", "services", "storage", "cleanup"] {
             assert!(notice(works, "macos", true).is_none(), "{works} works on a Mac today");
         }

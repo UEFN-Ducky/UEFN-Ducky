@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use super::panel::refusal;
+use super::paths;
 use super::walls::environment::secret_name;
 use super::walls::level::{level_for, Level};
-use super::{paths, platform_notice};
 use crate::api::Api;
 use crate::store::seal;
 
@@ -53,9 +53,6 @@ pub async fn agent(args: Value, who: Value) -> Value {
 }
 
 async fn answer(chat: String, action: String, args: Fields) -> Value {
-    if let Some(later) = platform_notice::later_here("env_store") {
-        return later;
-    }
     tokio::task::spawn_blocking(move || act(&store_path(), &chat, &action, &args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
 

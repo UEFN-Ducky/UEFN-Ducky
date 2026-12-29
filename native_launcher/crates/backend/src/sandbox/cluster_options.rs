@@ -16,19 +16,16 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+use super::kube_check;
 use super::panel::{refusal, unsupported};
 use super::relay::{Opening, Pipe, Relays, Spawner};
 use super::vm::{cluster, kind, OwnerKey};
-use super::{kube_check, platform_notice};
 use crate::api::Api;
 
 type Fields = Map<String, Value>;
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
-    if let Some(no) = platform_notice::later_here("cluster_options") {
-        return no;
-    }
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
     let (chat, action) = (text("chat_id"), text("action"));
     if chat.is_empty() {
@@ -50,9 +47,6 @@ pub async fn tab(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
 /// its own cluster (`target`), or `set` the version and nodes of a cluster it has not started.
 /// The kubeconfig and a cluster that has to be made again are the person's.
 pub async fn agent(args: Value, who: Value) -> Value {
-    if let Some(no) = platform_notice::later_here("cluster_options") {
-        return no;
-    }
     let chat = who["conv_id"].as_str().unwrap_or_default().trim().to_string();
     if chat.is_empty() {
         return refusal("invalid", "This call names no chat, so there is no cluster to use.".into(), None);
@@ -1372,9 +1366,6 @@ mod tests {
     async fn an_agent_can_not_ask() {
         for action in ["copy", "add", "remove", "status", "reset", "yaml_apply", ""] {
             let out = agent(json!({"action": action, "chat_id": "another"}), json!({"conv_id": "chat-without-a-cluster"})).await;
-            if platform_notice::on_this_pc::refused("cluster_options", &out) {
-                return;
-            }
             assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("forbidden")), "{action}: {out}");
         }
         let other = agent(json!({"action": "open", "target": "default/Service/web:80", "chat_id": "another"}), json!({"conv_id": "chat-without-a-cluster"})).await;

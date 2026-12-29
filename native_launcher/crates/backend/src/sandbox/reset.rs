@@ -463,9 +463,6 @@ pub async fn tab(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
     if name != "sandbox_reset" {
         return unsupported(name);
     }
-    if let Some(later) = super::platform_notice::later_here("reset") {
-        return later;
-    }
     let action = args.get("action").and_then(Value::as_str).unwrap_or_default().to_string();
     let rt = tokio::runtime::Handle::current();
     let answer = tokio::task::spawn_blocking(move || {

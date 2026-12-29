@@ -13,7 +13,6 @@ use super::languages::{self, Language, FOLDER, LANGUAGES};
 use super::{paths, versions, Target, PYTHON_VERSION, RUST_VERSION};
 use crate::api::Api;
 use crate::sandbox::panel::{refusal, unsupported};
-use crate::sandbox::platform_notice;
 
 const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Its time is when the replaced build beside it was last seen in use.
@@ -306,9 +305,6 @@ async fn list(api: &Arc<Api>, target: Target) -> Value {
 pub async fn tab(api: Arc<Api>, name: &'static str, args: Map<String, Value>) -> Value {
     if name != "sandbox_runtimes" {
         return unsupported(name);
-    }
-    if let Some(later) = platform_notice::later_here("runtimes") {
-        return later;
     }
     let Some(target) = Target::current() else { return unsupported(name) };
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();

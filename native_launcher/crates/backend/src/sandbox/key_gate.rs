@@ -406,9 +406,6 @@ impl Desk {
 
 /// The tab's calls: the person's own clicks.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("key_gate") {
-        return later;
-    }
     tokio::task::spawn_blocking(move || desk().answer(&args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
 }
 

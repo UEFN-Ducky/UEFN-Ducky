@@ -377,9 +377,6 @@ fn answer(path: &Path, args: &Fields, preview: impl FnOnce(&Rule) -> Result<Valu
 
 /// The tab's calls; `name` is the panel method.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("cleanup_schedule") {
-        return later;
-    }
     tokio::task::spawn_blocking(move || {
         answer(&path(), &args, |rule| {
             let disk = storage::production_disk();

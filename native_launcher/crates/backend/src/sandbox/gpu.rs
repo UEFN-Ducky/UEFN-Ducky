@@ -29,7 +29,7 @@ const LOOK_LIMIT: Duration = Duration::from_secs(30);
 const SET_UP_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 const ON_LINUX: &str = "Ducky's containers run in a virtual machine on Linux, and that machine has no GPU, so containers can't use this PC's card.";
-const ON_MAC: &str = "GPU access is not available on a Mac yet.";
+const ON_MAC: &str = "Ducky's containers run in a virtual machine on a Mac, and Apple's virtualization, which runs it, shares no GPU for computing with Linux.";
 const NO_VM: &str = "Ducky's Linux VM isn't set up on this PC, so there is nothing to look for a GPU in yet.";
 const NO_DXG: &str = "Windows shares no GPU with Ducky's Linux VM.";
 const NO_DXG_FIX: &str = "Install the graphics card's newest Windows driver, update WSL in the Sandbox tab, then look again.";
@@ -46,8 +46,12 @@ const WHERE: &str = "Ask the person to open the Sandbox tab, this project's Deta
 /// NVIDIA signs its package list, not the packages.
 const TOOLKIT: &str = "1.20.0-1";
 const TOOLKIT_PACKAGE: &str = "nvidia-container-toolkit-base";
-const TOOLKIT_URL: &str = "https://nvidia.github.io/libnvidia-container/stable/rpm/x86_64/nvidia-container-toolkit-base-1.20.0-1.x86_64.rpm";
-const TOOLKIT_SHA256: &str = "4598d94a3fe12a38fb865c293d36f2ac73cd909724fdbbf2a33890d2e5db6207";
+/// The build for each processor as `uname -m` names it: (processor, address, SHA-256). The
+/// machine says which it is, so an x64 Ducky emulated on an ARM PC still takes the ARM one.
+const TOOLKITS: [(&str, &str, &str); 2] = [
+    ("x86_64", "https://nvidia.github.io/libnvidia-container/stable/rpm/x86_64/nvidia-container-toolkit-base-1.20.0-1.x86_64.rpm", "4598d94a3fe12a38fb865c293d36f2ac73cd909724fdbbf2a33890d2e5db6207"),
+    ("aarch64", "https://nvidia.github.io/libnvidia-container/stable/rpm/aarch64/nvidia-container-toolkit-base-1.20.0-1.aarch64.rpm", "cf46a818840169a75b776e78776d505b1f39c41bb1296c89e27c93047af70308"),
+];
 const RPM: &str = "/var/tmp/ducky-nvidia-toolkit.rpm";
 /// The CDI file, and beside it the toolkit and driver it was written for (Podman reads only
 /// `.json` and `.yaml` there).
@@ -67,10 +71,11 @@ fn look_script() -> String {
 
 /// `--noscripts`: the package's own scripts would start a service that writes a second CDI file.
 fn install_script() -> String {
+    let builds: String = TOOLKITS.iter().map(|(processor, url, sha256)| format!("{processor}) u={url}; h={sha256} ;; ")).collect();
     format!(
-        "set -e; if [ \"$(rpm -q --qf '%{{VERSION}}-%{{RELEASE}}' {TOOLKIT_PACKAGE} 2>/dev/null)\" != {TOOLKIT} ]; then \
-         curl -fsSL --proto =https --retry 3 -o {RPM} {TOOLKIT_URL}; \
-         echo \"{TOOLKIT_SHA256}  {RPM}\" | sha256sum -c - >/dev/null 2>&1 || {{ echo \"NVIDIA's toolkit {TOOLKIT}: the download is not the pinned build\" >&2; exit 1; }}; \
+        "set -e; case \"$(uname -m)\" in {builds}*) echo \"NVIDIA has no toolkit for this processor\" >&2; exit 1 ;; esac; if [ \"$(rpm -q --qf '%{{VERSION}}-%{{RELEASE}}' {TOOLKIT_PACKAGE} 2>/dev/null)\" != {TOOLKIT} ]; then \
+         curl -fsSL --proto =https --retry 3 -o {RPM} \"$u\"; \
+         echo \"$h  {RPM}\" | sha256sum -c - >/dev/null 2>&1 || {{ echo \"NVIDIA's toolkit {TOOLKIT}: the download is not the pinned build\" >&2; exit 1; }}; \
          rpm -U --oldpackage --noscripts --nosignature {RPM}; rm -f {RPM}; fi"
     )
 }
@@ -423,9 +428,6 @@ fn answer(path: &Path, args: &Fields, machine: &dyn Machine, now: u64) -> Value 
 
 /// The tab's calls: the person's own clicks.
 pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
-    if let Some(later) = super::platform_notice::later_here("gpu") {
-        return later;
-    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     // Podman and the saved choice block: off the async threads.
     tokio::task::spawn_blocking(move || answer(&file(), &args, &Ducky, now)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
@@ -582,6 +584,15 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_says_why_and_not_that_it_comes() {
+        let look = look_with(Os::MacOs, || panic!("the engine is not asked"), || panic!("the machine is not asked"));
+        let out = shown(&scratch(), "shop", look);
+        assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("unsupported")));
+        let why = out["error"].as_str().unwrap();
+        assert!(why.contains("virtual machine") && !why.contains("yet") && !why.contains("later"), "{why}");
+    }
+
+    #[test]
     fn a_look_never_wakes_the_machine() {
         let (path, machine) = (scratch(), fake());
         machine.asleep.set(true);
@@ -636,7 +647,12 @@ mod tests {
     #[test]
     fn the_pinned_download_is_checked_before_it_is_installed() {
         let script = install_script();
-        assert!(TOOLKIT_URL.contains(&format!("{TOOLKIT_PACKAGE}-{TOOLKIT}.x86_64.rpm")) && TOOLKIT_SHA256.len() == 64);
+        for (processor, url, sha256) in TOOLKITS {
+            assert!(url.starts_with("https://") && url.ends_with(&format!("/{processor}/{TOOLKIT_PACKAGE}-{TOOLKIT}.{processor}.rpm")), "{url}");
+            assert!(sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{processor}");
+            assert!(script.contains(&format!("{processor}) u={url}; h={sha256} ;;")), "{script}");
+        }
+        assert_ne!(TOOLKITS[0].2, TOOLKITS[1].2);
         let (check, install) = (script.find("sha256sum -c").unwrap(), script.find("rpm -U").unwrap());
         assert!(check < install, "{script}");
         assert!(!stamp_script("1 $(reboot)\"; x").contains("$("), "nothing the machine says runs as a script");
@@ -649,7 +665,7 @@ mod tests {
         ask(&path, &machine, "on", "shop");
         assert_eq!(flags_at(Os::Windows, &path, "shop"), ["--device", "nvidia.com/gpu=all"]);
         assert!(flags_at(Os::Windows, &path, "blog").is_empty() && flags_at(Os::Windows, &path, "").is_empty());
-        assert!(flags_at(Os::Linux, &path, "shop").is_empty(), "no GPU outside Windows");
+        assert!(flags_at(Os::Linux, &path, "shop").is_empty() && flags_at(Os::MacOs, &path, "shop").is_empty(), "no GPU outside Windows");
         ask(&path, &machine, "off", "shop");
         assert!(flags_at(Os::Windows, &path, "shop").is_empty());
         // A damaged file brings none.

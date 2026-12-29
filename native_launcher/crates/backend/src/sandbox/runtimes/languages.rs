@@ -11,7 +11,6 @@ use serde_json::{json, Map, Value};
 
 use super::pins::BUILDS;
 use super::{paths, versions, Manifest, Os, Target, PORTABLE, PYTHON_VERSION};
-use crate::sandbox::platform_notice;
 use crate::sandbox::terms::{self, Terms};
 
 /// The folder under the tools root. `paths::tool_bins` doesn't look inside: a version is on a
@@ -257,7 +256,7 @@ pub fn pick(language: &Language, target: Target, named: Option<&str>, asked: Opt
 }
 
 /// The publisher's terms that using this language's build accepts. Only .NET's for Windows: for
-/// Linux, in Ducky's VM too, Microsoft gives it under the MIT license.
+/// Linux (in Ducky's VM too) and the Mac, Microsoft gives it under the MIT license.
 pub fn terms_of(id: &str, target: Target) -> Option<&'static Terms> {
     (id == "dotnet" && target.os == Os::Windows).then_some(&terms::DOTNET)
 }
@@ -288,11 +287,6 @@ pub fn terms_due(sandbox: Option<&Path>, runtime: &str) -> Option<&'static Terms
 /// Makes `language` ready and `sandbox` use it (None: only makes it ready).
 pub async fn setup(sandbox: Option<PathBuf>, language: &'static Language, version: Option<String>) -> Value {
     let Some(target) = Target::current() else { return use_image(language) };
-    if !matches!(language.id, "node" | "python") {
-        if let Some(later) = platform_notice::later_here("runtimes") {
-            return later;
-        }
-    }
     let look = sandbox.clone();
     let picked = tokio::task::spawn_blocking(move || {
         let asked = look.filter(|_| version.is_none()).and_then(|dir| versions::asked_in(language.id, &dir));
@@ -369,11 +363,13 @@ mod tests {
     use super::*;
 
     const WINDOWS: Target = Target { os: Os::Windows, arch: Arch::X64 };
-    const TARGETS: [Target; 4] = [
+    const TARGETS: [Target; 6] = [
         WINDOWS,
         Target { os: Os::Windows, arch: Arch::Arm64 },
         Target { os: Os::Linux, arch: Arch::X64 },
         Target { os: Os::Linux, arch: Arch::Arm64 },
+        Target { os: Os::Macos, arch: Arch::X64 },
+        Target { os: Os::Macos, arch: Arch::Arm64 },
     ];
 
     fn scratch() -> PathBuf {
@@ -419,6 +415,25 @@ mod tests {
         }
     }
 
+    /// The wrong processor's build would run emulated or not at all.
+    #[test]
+    fn each_build_is_for_the_processor_it_is_listed_under() {
+        for spec in BUILDS {
+            let file = spec.url.rsplit('/').next().unwrap().to_lowercase();
+            let arm = file.contains("arm64") || file.contains("aarch64");
+            assert_eq!(arm, spec.arch == Arch::Arm64, "{file}");
+            let mac = ["darwin", "_mac_", "-osx-"].iter().any(|word| file.contains(word));
+            assert_eq!(mac, spec.os == Os::Macos, "{file}");
+        }
+        // The same versions, the default first, whatever the Mac; a JDK's own home, not its bundle.
+        for language in LANGUAGES.iter().filter(|l| !matches!(l.id, "node" | "python")) {
+            assert_eq!(offered(language.id, TARGETS[4]), offered(language.id, TARGETS[2]), "{}", language.id);
+            assert_eq!(offered(language.id, TARGETS[5]), offered(language.id, TARGETS[4]), "{}", language.id);
+        }
+        assert_eq!(offered("node", TARGETS[5])[0], PORTABLE[0].version);
+        assert!(TARGETS[4..].iter().all(|mac| builds("java", *mac).iter().all(|spec| spec.strip.ends_with("/Contents/Home"))));
+    }
+
     #[test]
     fn the_terms_are_shown_once_before_the_first_download() {
         let root = scratch();
@@ -430,9 +445,10 @@ mod tests {
             let asked = due("dotnet", WINDOWS, version).expect("asked before the download");
             assert!(asked.sentence().contains("Microsoft's .NET SDK") && asked.sentence().ends_with(asked.url));
         }
-        // Microsoft's Linux build, which a sandbox in the VM gets, is MIT; no other language has any.
+        // Microsoft's Linux build, which a sandbox in the VM gets, and the Mac's are MIT; no other
+        // language has any.
         for version in &versions {
-            assert!(due("dotnet", TARGETS[2], version).is_none() && due("dotnet", TARGETS[3], version).is_none());
+            assert!(TARGETS[2..].iter().all(|target| due("dotnet", *target, version).is_none()));
         }
         for language in LANGUAGES.iter().filter(|l| l.id != "dotnet") {
             assert!(offered(language.id, WINDOWS).iter().all(|version| due(language.id, WINDOWS, version).is_none()), "{}", language.id);
