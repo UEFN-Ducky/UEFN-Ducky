@@ -232,7 +232,7 @@ catalog! {
     "sandbox_net_rules" => Rules, Write, ["action", "rules=None", "chat_id=''"];
     "sandbox_slow_vm" => Settings, Write, ["on=None"];
     "sandbox_own_distro" => Settings, Write, ["action", "distro=''"];
-    "sandbox_own_machine" => Settings, Write, ["action", "chat_id=''", "own=False"];
+    "sandbox_own_machine" => Settings, Write, ["action", "chat_id=''", "own=None"];
     "sandbox_models" => Settings, Write, ["action", "args=None"];
     "sandbox_vm_migrate" => Settings, Write, [];
     "sandbox_all_logs" => Logs, Read, ["cursor=''", "limit=500", "filter=None"];

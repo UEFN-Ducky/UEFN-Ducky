@@ -42,7 +42,7 @@ export const SANDBOX_NEW_METHODS = {
   sandbox_net_rules: ["action", "rules=None", "chat_id=''"],
   sandbox_slow_vm: ["on=None"],
   sandbox_own_distro: ["action", "distro=''"],
-  sandbox_own_machine: ["action", "chat_id=''", "own=False"],
+  sandbox_own_machine: ["action", "chat_id=''", "own=None"],
   sandbox_models: ["action", "args=None"],
   sandbox_vm_migrate: [],
   sandbox_all_logs: ["cursor=''", "limit=500", "filter=None"],
@@ -356,7 +356,7 @@ const SIGNER = { identity: "https://github.com/example/app/release.yml", issuer:
 /** Methods whose feature had no Rust answer yet when the samples were written: these shapes are
  * what the feature is to answer. Compare each with its real answer, then take it off this list. */
 export const SANDBOX_UNPROVEN: readonly (keyof NewAnswers)[] = [
-  "sandbox_debug_shell", "sandbox_helm", "sandbox_own_machine", "sandbox_models", "sandbox_vm_migrate", "sandbox_container_edit", "sandbox_bake", "sandbox_diagnostics_save", "sandbox_kit",
+  "sandbox_debug_shell", "sandbox_helm", "sandbox_models", "sandbox_vm_migrate", "sandbox_container_edit", "sandbox_bake", "sandbox_diagnostics_save", "sandbox_kit",
 ];
 
 /** One good answer per method, with the keys its Rust file sends (but see SANDBOX_UNPROVEN). */
@@ -457,7 +457,12 @@ export const SANDBOX_NEW_ANSWERS: NewAnswers = {
   },
   sandbox_slow_vm: { ok: true, needed: false, on: false, slow: false, virtualization_fix: "", qemu_fix: "" },
   sandbox_own_distro: { ok: true, distros: [{ name: "Ubuntu-24.04", running: false, tools: null, linked: false, line: null }] },
-  sandbox_own_machine: { ok: true, own: false },
+  sandbox_own_machine: {
+    ok: true,
+    own: false,
+    text: "Its own Linux with its own kernel, containers, disk and users. The Kubernetes cluster stays shared.",
+    left: [{ chat_id: "chat-9", title: "My shop", volumes: ["shop_db"], why: "it holds saved data" }],
+  },
   sandbox_models: { ok: true, models: [{ id: "example/small/q4.gguf", name: "small", size_bytes: 1100 * MB, license: "apache-2.0", state: "stopped" }] },
   sandbox_vm_migrate: { ok: true, job },
   sandbox_all_logs: {

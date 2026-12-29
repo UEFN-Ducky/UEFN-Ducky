@@ -308,7 +308,9 @@ jobs:
               ("vm-x64-data-a", "", "data::live::data_a data::live::data_b data::live::data_cl", False, 350),
               # The newer sets (next_* and round_two), the cases of Linux' next-* rows: in more
               # rows here, since everything takes about three times as long on the VM's one CPU. The
-              # next_vm cases make a VM of their own each (own_vm), so one a row.
+              # next_vm cases make a VM of their own each (own_vm), so one a row. By name only
+              # (`by_name`): with these ten, each release that changed sandbox code would keep the
+              # account's five Macs for two more rounds of up to six hours.
               ("vm-x64-next-walls", "next_containers:: next_network::", "", False, 350),
               ("vm-x64-next-use", "next_use::", "", False, 300),
               ("vm-x64-next-backup", "next_backup:: next_compose::", "", False, 350),
@@ -350,6 +352,7 @@ jobs:
           for e in ALL:
               e["native"] = ""
               e["own_vm"] = e["sets"].startswith("next_vm::")
+              e["by_name"] = "-next-" in e["id"]
           row = {e["id"]: e for e in ALL}
           RELEASE = [
               # Its parts, each measured in its own row in December 2026, add up to 160 to 230 minutes.
@@ -358,7 +361,8 @@ jobs:
                "sets": f'{row["vm-x64-guests"]["sets"]} {RELEASE_CASES["sets"]}', "desktop": RELEASE_CASES["desktop"]},
               {**row["native-arm64"], "id": "release-arm64", "group": "release", "lib": row["lib-arm64"]["lib"], "timeout": 240},
           ]
-          # walls=big: every VM row a release leaves out (release/mac_rows.py asks for them).
+          # walls=big: every VM row a release leaves out (release/mac_rows.py asks for them, but not
+          # for the ones that run by name only).
           BIG = [e for e in ALL if e["group"] == "vm" and e["id"] != "vm-x64-guests"]
           # The standard hosted Intel runner (the one whose VM gets DUCKY_TEST_VM_CPUS=1) can't bring
           # a cluster up inside the VM: kind never answered within the product's 600 s there, even
@@ -400,6 +404,7 @@ jobs:
               errors.append(f"unknown walls selection {walls!r}")
               groups = set()
           chosen = {"release": RELEASE, "big": BIG}.get(walls) or [e for e in ALL if groups and e["group"] in groups | {"always"}]
+          chosen = [e for e in chosen if not e["by_name"] or e["id"] in only]
           KNOWN = ALL + (RELEASE if walls == "release" else [])
           # `only`: just these jobs of the walls selection (a rerun of the red ones); lib-arm64
           # is then not forced in. Every other job is written down untested, as below.
@@ -440,7 +445,7 @@ jobs:
           why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={walls}{arch and f', arch={arch}'})"
 
           disabled = [{"job": e["id"], "runner": e["runner"], "arch": e["arch"],
-                       "sets": [{"name": s, "outcome": "untested", "cause": why}
+                       "sets": [{"name": s, "outcome": "untested", "cause": "takes hours: runs only when `only` names it" if e["by_name"] and not only else why}
                                 for s in (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()]}
                       for e in KNOWN if e not in chosen]
           os.makedirs("walls-results", exist_ok=True)

@@ -35,7 +35,7 @@
 //! | `next_use` | `walls_live/next_use.rs` | project budget, file sync, a small model |
 //! | `next_backup` | `walls_live/next_backup.rs` | volume backup and restore |
 //! | `next_own_machine` | `walls_live/next_own_machine.rs` | a second VM of its own |
-//! | `next_compose` | `walls_live/next_compose.rs` | Compose stacks |
+//! | `next_compose` | `walls_live/next_compose.rs` | stacks of an older Compose taken over, jobs, refused keys |
 
 // A test crate on plain threads: blocking file and process calls are the point.
 #![allow(clippy::disallowed_methods)]
@@ -168,7 +168,7 @@ pub const MANIFEST: &[Group] = &[
     group("next_use::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a project's budget, 20,000 synced files, a small model", 3, "takes back the budget, ends the sync, removes the model, clears its chats' sandboxes, then its DataRoot"),
     group("next_backup::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a volume's backup and its restore", 1, "clears its chats' sandboxes, then its DataRoot"),
     group("next_own_machine::", next_containers::PCS, "Ducky's Linux VM and a second one of the case's own", "a machine of its own beside the shared one", 1, "removes the second VM, clears its chats' sandboxes, then its DataRoot"),
-    group("next_compose::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "Compose stacks", 1, "clears its chats' sandboxes, then its DataRoot"),
+    group("next_compose::", next_containers::PCS, "Ducky's Linux VM via Ducky-Backend MCP and panel", "a stack and a page project of an older Compose taken over, copies waited for, a job, refused keys", 4, "clears its chats' sandboxes, then its DataRoot"),
 ];
 
 /// Ignored entries that are not live cases: children and helpers other cases start, and the

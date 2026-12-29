@@ -1940,7 +1940,7 @@
  "sandbox_own_machine": [
   "action",
   "chat_id=''",
-  "own=False"
+  "own=None"
  ],
  "sandbox_place": [
   "action",

@@ -195,9 +195,9 @@ publisher to the user's PC; Ducky passes none of it on.
 - Downloaded on first use; not part of the installer.
 
 ### Docker Compose
-- **Version:** 2.40.3 (Windows and Linux, x64 and arm64)
+- **Version:** 5.8.1 (Windows and Linux, x64 and arm64)
 - **License:** Apache-2.0 (Compose's `LICENSE`)
-- **Source:** https://github.com/docker/compose/tree/v2.40.3
+- **Source:** https://github.com/docker/compose/tree/v5.8.1
 - Downloaded on first use; not part of the installer.
 
 ### kind (makes the Kubernetes clusters)

@@ -123,8 +123,8 @@ describe("SettingsPage", () => {
     expect(api.settings_set).toHaveBeenCalledWith({ sandbox_project_budgets: { api: { memory_gb: 1, cores: 0 }, shop: { memory_gb: 2, cores: 0 } } }, 41);
   });
 
-  it("says once that new features come later on this system", async () => {
-    const line = "New sandbox features come to Windows and Linux first, and later for Mac.";
+  it("says once what is off on this system and why", async () => {
+    const line = "Not on a Mac: your own WSL distros. WSL is only on Windows.";
     const api = { ...fakeApi(), settings_get: vi.fn<SettingsPageApi["settings_get"]>(async () => ({ ...answer(41), later_line: line })) };
     render(<SettingsPage api={api} />);
     await flush();

@@ -153,7 +153,7 @@ fn mac_router(text: &str) -> Option<String> {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn home_network() -> Result<Net, String> {
-    Err("Opening a port to the home network comes later on this system.".into())
+    Err("Ducky can't read this system's network, so no port opens to it.".into())
 }
 
 fn now_ms() -> u64 {

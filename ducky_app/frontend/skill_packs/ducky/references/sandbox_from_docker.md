@@ -36,7 +36,7 @@ types `docker`: it uses the tool on the right. "Person only" means there is no t
 | `docker model run` | Models | `sandbox_models(action, model)` |
 | `docker login` | Registries | person only |
 | `docker push`, `docker save`, `docker load` | Images | person only |
-| `docker volume create`, `rm`, backup | Volumes | person only; `sandbox_volume_attach(volume, target)` uses one |
+| `docker volume create`, `rm`, backup by hand, every day or every week | Volumes | person only; `sandbox_volume_attach(volume, target)` uses one |
 | `docker network create`, `connect` | Networks | person only |
 | `docker system prune` | Free disk, Cleanup | person only |
 | Kubernetes in Docker Desktop | Kubernetes | `sandbox_k8s_start()`, `sandbox_k8s(command)` |
@@ -74,6 +74,5 @@ A readme with `docker compose up`: put the repo in the sandbox (`sandbox_clone(r
 | `docker trust` | the signature check of an image |
 | USB devices | none |
 | A GPU on Linux | the processor; on Windows an NVIDIA card can be allowed |
-| Backups on a schedule | a backup by hand on the Volumes page |
 
-New features come to Windows and Linux first; on a Mac or Windows on ARM they answer 'comes later'.
+On a Mac and on Windows on ARM a few things are off; the answer says why (`sandbox_limits`).

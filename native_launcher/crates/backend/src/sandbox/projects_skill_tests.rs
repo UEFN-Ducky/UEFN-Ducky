@@ -235,7 +235,8 @@ fn no_sentence_about_an_ended_limit_is_left() {
         }
     }
     assert!(LIMITS.contains("on this PC only, never on the network"));
-    assert!(LIMITS.contains("comes later for Mac"));
+    assert!(LIMITS.contains("Off on a Mac: the graphics card") && LIMITS.contains("Off on Windows on ARM: Kubernetes clusters"));
+    assert!(PAGES.iter().all(|(_, text)| !text.contains("comes later")));
 }
 
 #[test]

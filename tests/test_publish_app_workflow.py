@@ -467,20 +467,26 @@ def test_a_mac_release_runs_one_job_a_chip_and_the_big_rows_are_the_rest(tmp_pat
         return {(target, w) for target in ("native", "sets", "desktop", "lib") for w in row[target].split()}
 
     every, release, big = plan("all"), plan("release"), plan("big")
-    assert "release-x64" not in every and len(every) == 23
+    assert "release-x64" not in every and len(every) == 13
     assert set(release) == {"release-x64", "release-arm64"}
     assert [plan("release", ARCH=arch).keys() for arch in ("x64", "arm64")] == [{"release-x64"}, {"release-arm64"}]
     # `big` is every VM row a release leaves out, exactly as `all` runs it.
-    assert set(big) == {i for i in every if i.startswith("vm-x64-")} - {"vm-x64-guests"} and len(big) == 19
+    assert set(big) == {i for i in every if i.startswith("vm-x64-")} - {"vm-x64-guests"} and len(big) == 9
     assert all(big[i] == every[i] for i in big)
-    # The newer sets run for a sandbox change only: a release has few Macs.
+    # The newer rows take hours of the account's five Macs: only a run that names one starts it.
+    select = (ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8")
+    names = re.findall(r'\("(vm-x64-next-[a-z-]+)", ', select)
+    assert len(names) == 10 and not [i for walls in (every, release, big, plan("vm")) for i in walls if "-next-" in i]
     assert not [w for row in release.values() for _, w in words(row) if w.startswith(("next_", "round_two"))]
+    newer = plan("big", ONLY=" ".join(names))
+    assert list(newer) == names == list(plan("all", ONLY=" ".join(names)))
+    assert list(plan("big", ONLY="vm-x64-files vm-x64-next-use")) == ["vm-x64-next-use", "vm-x64-files"]
     # Alone in their row, without a VM from the set-up step, and no cluster on GitHub's standard Mac.
-    assert [i for i in every if every[i]["own_vm"]] == ["vm-x64-next-vm", "vm-x64-next-vm-killed"]
-    newer = [i for i in every if "-next-" in i]
-    assert [i for i in every if every[i]["no_cluster"]] == newer and len(newer) == 10
-    larger = plan("big", VM_RUNNER="macos-15-large")
-    assert not any(larger[i]["no_cluster"] or larger[i]["skip"] for i in larger)
+    assert [i for i in newer if newer[i]["own_vm"]] == ["vm-x64-next-vm", "vm-x64-next-vm-killed"]
+    assert all(newer[i]["no_cluster"] for i in newer) and not any(every[i]["no_cluster"] or every[i]["own_vm"] for i in every)
+    for only in ("", " ".join(names)):
+        larger = plan("big", VM_RUNNER="macos-15-large", ONLY=only)
+        assert not any(larger[i]["no_cluster"] or larger[i]["skip"] for i in larger)
     # `all` runs lib-x64 only for a release of that chip.
     every |= plan("all", ARCH="x64")
     x64, arm = release["release-x64"], release["release-arm64"]
@@ -1572,8 +1578,10 @@ def test_every_live_case_runs_in_exactly_one_row_or_says_why_not(tmp_path):
     matrix = yaml.safe_load((ROOT / ".github/workflows/windows-tests.yml").read_text(encoding="utf-8"))["env"]["WALLS_MATRIX"]
     windows = json.loads(_planned("windows-tests.yml", "walls-preflight", "plan", {"WSL": "true", "SUITE": "walls", "WALLS_MATRIX": matrix}, tmp_path)["cases"])
     linux = json.loads(_planned("linux-tests.yml", "walls-plan", "plan", {"SELECT": "all", "COMMIT": head}, tmp_path)["matrix"])["include"]
-    mac = json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
-        "WALLS": "all", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git("rev-parse", "--absolute-git-dir")}, tmp_path)["matrix"])["include"]
+    # Its newer rows run by name only, so they are a plan of their own.
+    by_name = re.findall(r'\("(vm-x64-next-[a-z-]+)", ', (ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8"))
+    mac = [row for only in ("", " ".join(by_name)) for row in json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
+        "WALLS": "all", "SHA": head, "VM_RUNNER": "macos-15-intel", "ONLY": only, "GIT_DIR": git("rev-parse", "--absolute-git-dir")}, tmp_path)["matrix"])["include"]]
     # Every Mac row runs its words one by one, each with the options the script's own function gives it.
     run = next(s for s in yaml.safe_load((ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8"))["jobs"]["walls"]["steps"] if s.get("name") == "Test script")["run"]
     options = _mac_options(run, sorted({w for c in mac for w in (c["sets"] + " " + c["desktop"]).split()}))
@@ -1669,7 +1677,8 @@ def test_the_three_new_files_have_rows_on_every_system(tmp_path):
     windows = json.loads(yaml.safe_load((ROOT / ".github/workflows/windows-tests.yml").read_text(encoding="utf-8"))["env"]["WALLS_MATRIX"])
     linux = json.loads(_planned("linux-tests.yml", "walls-plan", "plan", {"SELECT": "all", "COMMIT": head}, tmp_path)["matrix"])["include"]
     mac = json.loads(_planned("macos-tests.yml", "walls-select", "pick", {
-        "WALLS": "big", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git_dir}, tmp_path)["matrix"])["include"]
+        "WALLS": "big", "SHA": head, "VM_RUNNER": "macos-15-intel", "GIT_DIR": git_dir,
+        "ONLY": "vm-x64-next-backup vm-x64-next-own-machine"}, tmp_path)["matrix"])["include"]
     for rows in ([c["filter"] for c in windows], [c["filters"] for c in linux], [c["sets"] for c in mac]):
         words = [_words(filters)[0] for filters in rows]
         assert [w for w in words if "next_own_machine::" in w] == [["next_own_machine::"]]

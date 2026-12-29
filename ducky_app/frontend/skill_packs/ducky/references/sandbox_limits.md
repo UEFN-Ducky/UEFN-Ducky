@@ -63,5 +63,7 @@ Example: test run slow? `sandbox_stats(seconds=20)` says `shop/api` is at 96% of
   the containers in a VM without a GPU.
 - **The slow VM:** a Linux PC without KVM can run containers without the processor's help, several
   times slower. Give steps more time, prefer small images, skip the cluster.
-- **Mac and Windows on ARM:** what worked there still does; new features answer `later: true` with
-  'comes later for Mac'. Tell the person that sentence and take the way without the feature.
+- **Mac and Windows on ARM:** nearly everything works there too. Off on a Mac: the graphics card in
+  containers and linked WSL distros. Off on Windows on ARM: Kubernetes clusters, use
+  `sandbox_kube_apply`. The answer has `later: true` and the reason: tell the person that sentence
+  and take the way without the feature.

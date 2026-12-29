@@ -34,6 +34,7 @@ import type { MoveAction, MoveReply } from "../views/sandbox/MoveDialog";
 import type { PortAction, PortsReply } from "../views/sandbox/PortsCard";
 import type { CertsState, MirrorsState, MirrorValues, ProxyPlace, ProxyState, ProxyValues } from "../views/sandbox/ProxyCard";
 import type { ResetPreview, ResetRefusal } from "../views/sandbox/ResetDialog";
+import type { OwnMachineInfo } from "../views/sandbox/OsPicker";
 import type { Revision } from "../views/sandbox/RevisionsCard";
 import type { RunImageApi } from "../views/sandbox/RunImage";
 import type { RuntimesList } from "../views/sandbox/RuntimesCard";
@@ -5839,8 +5840,8 @@ export interface PanelApi {
   /** `on` null only looks. */
   sandbox_slow_vm?(on?: boolean | null): Promise<SlowVmAnswer>;
   sandbox_own_distro?(action: string, distro?: string): Promise<SandboxAnswer<{ distros: OwnDistro[] } | { linked: boolean; line?: string }>>;
-  /** Whether a chat has a Linux machine of its own; only the person sets it. */
-  sandbox_own_machine?(action: "get" | "set" | "remove", chat_id?: string, own?: boolean): Promise<SandboxAnswer<{ own: boolean }>>;
+  /** Whether a chat has a Linux machine of its own; only the person sets it. `remove` takes one a deleted chat left and answers its job. */
+  sandbox_own_machine?(action: "get" | "set" | "remove", chat_id?: string, own?: boolean | null): Promise<SandboxAnswer<OwnMachineInfo> | SandboxJobAnswer>;
   sandbox_models?(action: string, args?: SandboxArgs): Promise<SandboxAnswer<SandboxModels>>;
   sandbox_vm_migrate?(): Promise<SandboxJobAnswer>;
   sandbox_all_logs?(cursor?: string, limit?: number, filter?: SandboxArgs): Promise<AllLogsReply>;

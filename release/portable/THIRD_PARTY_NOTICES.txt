@@ -141,8 +141,8 @@ comes straight from its publisher to the user's PC; Ducky passes none of it on.
 - Podman 6.2.1 (the client for Windows x64 and arm64). License: Apache-2.0.
   Source: https://github.com/containers/podman/tree/v6.2.1
   Downloaded on first use; not part of the installer.
-- Docker Compose 2.40.3 (Windows and Linux, x64 and arm64). License: Apache-2.0.
-  Source: https://github.com/docker/compose/tree/v2.40.3
+- Docker Compose 5.8.1 (Windows and Linux, x64 and arm64). License: Apache-2.0.
+  Source: https://github.com/docker/compose/tree/v5.8.1
   Downloaded on first use; not part of the installer.
 - kind 0.33.0 (Windows x64; macOS and Linux, x64 and arm64), with its node images kindest/node for
   Kubernetes 1.37.0, 1.36.4, 1.35.8 and 1.34.11. License: Apache-2.0. A node image is Debian with
