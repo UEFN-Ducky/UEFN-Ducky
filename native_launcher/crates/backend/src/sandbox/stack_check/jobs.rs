@@ -521,16 +521,17 @@ mod tests {
         assert!(answer(zone).unwrap_err().contains("timezone 'Europe/Paris' is not supported here"));
         // Beside a job of the file itself, neither takes the other's place.
         std::fs::write(&file, "include: [more.yaml]\nservices:\n  b: {image: 'y:1'}\njobs:\n  own: {image: 'y:1'}\n").unwrap();
-        let both = resolve(&|_, _| {
+        let answers_both = |_: &Path, _: &str| -> Result<String, String> {
             let mut model: Value = serde_json::from_str(&with_included(&root, json!({}))).unwrap();
             model["services"]["own"] = json!({"image": "y:1"});
             Ok(model.to_string())
-        }, &file, "shop").unwrap();
+        };
+        let both = resolve(&answers_both, &file, "shop").unwrap();
         let mut names: Vec<String> = checked(&both, &ctx(&root)).unwrap().into_iter().map(|job| job.name).collect();
         names.sort();
         assert_eq!(names, ["own", "seed"]);
         // Asked for by its name, it is found though the file itself doesn't have it.
-        let (asked, _) = resolve_service(&|_, _| Ok(with_included(&root, json!({}))), &file, "shop", "seed").unwrap_or_else(|why| panic!("{why}"));
+        let (asked, _) = resolve_service(&answers_both, &file, "shop", "seed").unwrap_or_else(|why| panic!("{why}"));
         assert!(asked["jobs"].get("seed").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
