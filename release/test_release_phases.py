@@ -79,6 +79,8 @@ def _record_runs(pa, monkeypatch, *, cargo: str | None = "cargo", cargo_exit: in
     monkeypatch.setattr(pa.shutil, "which", lambda name: cargo if name == "cargo" else name)
     monkeypatch.setattr(pa.subprocess, "run", fake_run)
     monkeypatch.setattr(pa.os, "cpu_count", lambda: 8)
+    # GitHub's release sets it for this very job: these tests pin the phase that runs them all.
+    monkeypatch.delenv(pa.SLOW_TESTS_ELSEWHERE, raising=False)
     import ran_tests
     import retry_scope
 
