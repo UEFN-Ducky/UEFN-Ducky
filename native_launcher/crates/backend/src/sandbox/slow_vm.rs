@@ -74,7 +74,10 @@ pub fn tune(yaml: String) -> String {
 /// that needs nothing of this PC's processor. Lima 2.3.1 picks software emulation by itself
 /// (`tcg`, one thread per CPU) when `/dev/kvm` is missing, so no key names an accelerator.
 /// `max` is every feature QEMU can emulate; with KVM it is the PC's own processor, so a VM made
-/// here still runs well once virtualization is on.
+/// here still runs well once virtualization is on. ARM without `pauth`: QEMU before 10 emulates
+/// its QARMA5 signing of every return address, so slowly that the guest's disks missed systemd's
+/// 45 seconds and each start ended in emergency mode (seen live). `pauth=off` is known with and
+/// without KVM, `pauth-impdef` only without.
 fn tuned(yaml: &str) -> String {
     let mut out = String::with_capacity(yaml.len() + 120);
     for line in yaml.lines() {
@@ -88,7 +91,7 @@ fn tuned(yaml: &str) -> String {
         }
         out.push('\n');
     }
-    out.push_str("vmOpts:\n  qemu:\n    cpuType:\n      x86_64: \"max\"\n      aarch64: \"max\"\n");
+    out.push_str("vmOpts:\n  qemu:\n    cpuType:\n      x86_64: \"max\"\n      aarch64: \"max,pauth=off\"\n");
     out
 }
 
@@ -228,7 +231,7 @@ mod tests {
         let out = tuned(&yaml());
         let keys: Vec<&str> = out.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
         assert!(!keys.iter().any(|l| l.to_lowercase().contains("kvm") || l.contains("accel") || l.contains("\"host\"")), "{out}");
-        for want in ["vmType: qemu", "cpus: 2", "memory: 1536MiB", "      x86_64: \"max\"", "      aarch64: \"max\""] {
+        for want in ["vmType: qemu", "cpus: 2", "memory: 1536MiB", "      x86_64: \"max\"", "      aarch64: \"max,pauth=off\""] {
             assert_eq!(keys.iter().filter(|l| **l == want).count(), 1, "{want}\n{out}");
         }
         for key in ["cpus:", "memory:", "vmOpts:"] {

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::busy;
 use crate::next_containers::{container, engine_paths, podman, run_in, start, BUSYBOX, CALL, READY, UP};
-use crate::services::{answers, free_port, get, unique, wait_until, Fixture, Reply, Sandbox};
+use crate::services::{answers, free_port, get, unique, wait_until, Answer, Fixture, Reply, Sandbox};
 use crate::support::{self, Transcript};
 
 /// The switch in the sandbox's Details, as the page calls it.
@@ -40,9 +40,18 @@ fn own_podman(fx: &Fixture, sb: &Sandbox, args: &[&str]) -> Transcript {
     ran
 }
 
+/// GitHub's Mac freezes as soon as a second VM is on, Ducky's or not: there one is on at a time.
+fn one_vm_at_a_time() -> bool {
+    cfg!(target_os = "macos") && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+}
+
 /// Stops `sb`'s own machine with its own program, as a crash or another program would.
 fn stop_own(fx: &Fixture, sb: &Sandbox) {
-    let (os, paths) = (Os::current(), own_paths(fx, sb));
+    stop_machine(own_paths(fx, sb));
+}
+
+fn stop_machine(paths: Paths) {
+    let os = Os::current();
     let name = engine::machine_for(os, &paths);
     let mut cmd = if os.lima() { engine::limactl(&paths).command(&["stop", &name]) } else { engine::podman(os, &paths, &name).command(&["machine", "stop", &name]) };
     let ran = support::run_with_timeout(&mut cmd, UP).unwrap_or_else(|why| panic!("walls-live: the stop of {name} did not start: {why}"));
@@ -52,13 +61,17 @@ fn stop_own(fx: &Fixture, sb: &Sandbox) {
 /// The person's switch, on. The look needs the shared machine awake: one run wakes it. The first
 /// run after the switch makes the new machine: past a job's wait it is told to come back.
 #[track_caller]
-fn give_own(sb: &Sandbox) {
-    run_in(sb, BUSYBOX, "true").ok();
+fn give_own(fx: &Fixture, sb: &Sandbox) {
+    wait_until("the shared machine awake", UP, || matches!(run_in(sb, BUSYBOX, "true").answer, Answer::Ok).then_some(()));
     wait_until("the switch to a machine of its own", READY, || {
         let reply = own_machine(sb, "set", Some(true));
         (!matches!(reply.value["code"].as_str(), Some("conflict" | "asleep"))).then_some(reply)
     })
     .done();
+    if one_vm_at_a_time() {
+        stop_machine(engine_paths(fx));
+        eprintln!("walls-live: the shared machine is off, only the own one is on from here");
+    }
     busy::again_while_busy(|| run_in(sb, BUSYBOX, "true"), |reply| reply.text.contains(engine::TRY_AGAIN)).ok();
 }
 
@@ -111,10 +124,13 @@ fn serve(token: &str) -> String {
 #[test]
 #[ignore]
 fn a_sandbox_with_its_own_machine_runs_beside_the_shared_one() {
+    if one_vm_at_a_time() {
+        return eprintln!("walls-live: skipped, GitHub's Mac freezes with two VMs on: this case needs a real Mac");
+    }
     let Some(mut fx) = start("next-own-beside") else { return };
     let (mine, theirs) = (fx.sandbox("mine"), fx.sandbox("theirs"));
     let _goes = Goes::at_the_end(&fx, &mine);
-    give_own(&mine);
+    give_own(&fx, &mine);
 
     let up = |sb: &Sandbox, label: &str| {
         let (name, token, port) = (unique(label), unique("page"), free_port());
@@ -158,7 +174,7 @@ fn a_deleted_chats_machine_goes_unless_it_holds_saved_data() {
     let (eye, plain, saver) = (fx.sandbox("eye"), fx.sandbox("plain"), fx.sandbox("saver"));
     let _goes = [Goes::at_the_end(&fx, &plain), Goes::at_the_end(&fx, &saver)];
 
-    give_own(&plain);
+    give_own(&fx, &plain);
     container(&plain, &unique("idle"), BUSYBOX, "exec sleep 3600", Value::Null);
     let root = own_paths(&fx, &plain).app_data;
     assert!(root.is_dir(), "the own machine has no folder");
@@ -166,7 +182,7 @@ fn a_deleted_chats_machine_goes_unless_it_holds_saved_data() {
     wait_until("the deleted chat's machine going with it", UP, || (!root.exists()).then_some(()));
     assert_eq!(left(&eye, &plain), None);
 
-    give_own(&saver);
+    give_own(&fx, &saver);
     let (name, port) = (unique("orders"), free_port());
     let script = "echo 42 > /data/orders; exec httpd -f -p 80 -h /data";
     container(&saver, &name, BUSYBOX, script, json!({"ports": [{"guest_port": 80, "host_port": port}], "volumes": [{"name": "orders", "guest": "/data"}]}));
