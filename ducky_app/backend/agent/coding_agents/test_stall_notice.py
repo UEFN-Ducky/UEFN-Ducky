@@ -30,6 +30,29 @@ def make(alive=True):
     return notice, push, clock, seen
 
 
+def test_the_first_output_writes_where_the_start_went_once(monkeypatch):
+    from frontend import perf_trace
+
+    rows: list[tuple[str, str, float]] = []
+    monkeypatch.setattr(perf_trace, "trace", lambda kind, name="", ms=0.0, **_: rows.append((kind, name, round(ms))))
+    notice, push, clock, _ = make()
+    clock.now += 0.5
+    notice.stage("settings", before_s=2.0)
+    clock.now += 1
+    notice.set_step("building the system prompt")
+    clock.now += 0.25
+    notice.set_step("")
+    push({"type": "status", "text": "Starting"})  # no output yet
+    assert rows == []
+    clock.now += 3
+    push({"type": "text_delta", "text": "hi"})
+    push({"type": "text_delta", "text": "again"})
+    notice.stage("late")
+    assert rows == [("turn_start", "Claude Code", 6750), ("turn_start:before the turn", "Claude Code", 2000),
+                    ("turn_start:setup", "Claude Code", 500), ("turn_start:settings", "Claude Code", 1000),
+                    ("turn_start:building the system prompt", "Claude Code", 250), ("turn_start:launch", "Claude Code", 3000)]
+
+
 def test_quiet_under_limit_says_nothing():
     notice, push, clock, seen = make()
     push({"type": "text_delta", "text": "hi"})

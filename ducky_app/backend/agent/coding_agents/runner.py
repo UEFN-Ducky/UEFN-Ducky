@@ -1020,6 +1020,16 @@ def run_coding_agent_message(
         discard_live_run_id(rid)
 
 
+def _waited_s(conv: Conversation, now: float) -> float:
+    """Seconds since the message this turn answers was saved; 0 when it has no plausible time."""
+    last = next((m for m in reversed(conv.messages or []) if m.get("role") == "user"), None)
+    try:
+        waited = now - float((last or {}).get("ts") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return waited if 0 < waited < 600 else 0.0  # a resumed turn's message can be hours old
+
+
 def _run_coding_agent_message(
     conv: Conversation,
     user_text: str,
@@ -1051,6 +1061,7 @@ def _run_coding_agent_message(
 
         stall = StallNotice(conv.id, run_id)
     stall.label = adapter.label
+    stall.stage("settings", before_s=_waited_s(conv, turn_started))
 
     try:
         mode_kwargs = coding_mode_launch_kwargs(adapter, mode)
@@ -1070,7 +1081,8 @@ def _run_coding_agent_message(
         return {"ok": False, "error": "disabled"}
 
     stall.set_step(f"finding {adapter.label}")
-    info = adapter.detect(settings)
+    # An adapter's quicker look before a turn, where it has one (``detect`` is Settings' Check).
+    info = (getattr(adapter, "detect_for_turn", None) or adapter.detect)(settings)
     if not info.available:
         push({"type": "error", "text": info.status, "conv_id": conv.id, "run_id": run_id})
         push({"type": "agent_stopped", "reason": "error", "detail": info.status, "conv_id": conv.id, "run_id": run_id})
@@ -1225,6 +1237,7 @@ def _run_coding_agent_message(
     )
     if fresh_handoff:
         prompt_text = fresh_handoff + prompt_text
+    stall.stage("skill hint")
     try:
         from backend.search.hints import skill_hint
 
@@ -1233,7 +1246,9 @@ def _run_coding_agent_message(
             prompt_text = f"[{hint}]\n\n{prompt_text}"
     except Exception:  # noqa: BLE001 — a hint is optional
         pass
+    stall.stage("memory hint")
     memory_line = memory_hint(project_root, conv.id, memory_task)
+    stall.stage("run context")
     if memory_line:
         prompt_text = f"[{memory_line}]\n\n{prompt_text}"
     prompt_text = permission_note(conv.id) + prompt_text
@@ -1249,8 +1264,10 @@ def _run_coding_agent_message(
     mcp_path: Path | None = None
     prompt_path: Path | None = None
     try:
+        stall.stage("file snapshot")
         file_changes = TurnFileChanges(cwd, run_ctx, build_journal())
         push = file_changes.wrap(push)
+        stall.stage("tool config")
         from backend.agent.coding_agents.proc_exec import own_words
 
         shown, last = push, ""
@@ -1310,8 +1327,10 @@ def _run_coding_agent_message(
         from frontend.ui_web.chats.saves import park_messages
 
         # The prompt is built: from here on the turn needs only its own reply.
+        stall.stage("saving")
         park_messages(conv, rid)
         ckpt.seed()
+        stall.stage("launch")
         from backend.agent.coding_agents.readiness import launch_with_ready_tools
 
         _register_stop(adapter, conv.id, rid, push)

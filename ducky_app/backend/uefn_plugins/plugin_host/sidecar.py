@@ -701,6 +701,11 @@ def main(argv: list[str] | None = None) -> int:
     # app's frontend/__main__.py sets the same), and the request pipe is off descriptor 0
     # (private_stdin below), so nothing waits on its lock either.
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    # Every coding agent's turn runs in this one process. A turn's start is hundreds of short
+    # file and database reads, and after each one it waits for its turn at the interpreter: up
+    # to Python's 5 ms (15 ms on Windows' clock) per read while any other thread computes. With
+    # one busy thread a start took 44 s on a PC with 760 chats; at 0.5 ms it takes 0.7 s.
+    sys.setswitchinterval(0.0005)
     only, skip = _ids(argv, "--only"), _ids(argv, "--skip")
     out = sys.stdout
     sys.stdout = sys.stderr

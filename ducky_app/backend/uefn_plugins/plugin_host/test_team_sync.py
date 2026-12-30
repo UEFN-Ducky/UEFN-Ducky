@@ -49,7 +49,13 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
     monkeypatch.setattr(sidecar, "_only_these", lambda only, skip: None)
     monkeypatch.setattr(headless, "private_stdin", lambda: None)
     monkeypatch.setattr(sidecar.Host, "serve", lambda self, lines: None)
-    assert sidecar.main(argv) == 0
+    before = sys.getswitchinterval()
+    try:
+        assert sidecar.main(argv) == 0
+        # A turn's short reads never wait long behind another agent's thread.
+        assert sys.getswitchinterval() <= 0.001
+    finally:
+        sys.setswitchinterval(before)
     thread = team_sync._STATE["thread"]
     if thread is not None:
         thread.join(5)
