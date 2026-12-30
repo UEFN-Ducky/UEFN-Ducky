@@ -75,6 +75,7 @@ pub use groups::{group_add_member, group_create, group_find_or_create, group_rem
 pub use local::{adopt_local_chats, delete_local_chats};
 pub use layout::apply_sidebar_layout;
 pub use messages::{load_messages, load_tool_file_edits, load_tool_result};
+pub(in crate::api) use moves::remove_chat_files;
 pub use moves::{delete_conversation, delete_folder, move_conversation};
 
 type Fields = Map<String, Value>;
