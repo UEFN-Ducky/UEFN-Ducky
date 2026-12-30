@@ -67,6 +67,8 @@ struct Row {
     ready: Option<bool>,
     /// Agents may use it: a login, or a key the person opened to them.
     open: bool,
+    /// The login's plan ("pro", "max"), "" when its program doesn't say.
+    plan: String,
     limits: Vec<Limit>,
 }
 
@@ -83,6 +85,7 @@ fn rows_in(listed: &Value, gate: &seats::Gate) -> Vec<Row> {
             full_until: row["exhausted_until"].as_f64(),
             ready: if login { row["status"]["loggedIn"].as_bool() } else { Some(row["has_key"] == true) },
             open: login || gate.keys_open,
+            plan: field(&row["status"], "plan"),
             limits: Vec::new(),
         }
     })
@@ -289,6 +292,9 @@ fn shown(rows: &[Row], load: &HashMap<String, usize>, now: f64) -> Vec<Value> {
             "id": row.id, "name": row.name, "number": i + 1, "default": row.default, "ready": row.ready, "limits": limits,
             "agents_on_it": load.get(&row.id).copied().unwrap_or(0),
         });
+        if !row.plan.is_empty() {
+            out["plan"] = json!(row.plan);
+        }
         if let Some(why) = why_not(row, now) {
             out["not_usable"] = json!(why);
         }
@@ -458,7 +464,7 @@ mod tests {
         let out = shown(&rows, &HashMap::from([("default".to_string(), 3)]), 1000.0);
         assert_eq!(
             out[0],
-            json!({"id": "default", "name": "Account 1", "number": 1, "default": true, "ready": true, "agents_on_it": 3,
+            json!({"id": "default", "name": "Account 1", "number": 1, "default": true, "ready": true, "agents_on_it": 3, "plan": "max",
                    "limits": [{"name": "5-hour limit", "used_percent": 14, "resets": "3 hr"}]})
         );
         assert_eq!(out[1]["not_usable"], "Account 2 has reached its limit; it is free again in about 10 min.");

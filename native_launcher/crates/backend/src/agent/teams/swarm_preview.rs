@@ -243,13 +243,14 @@ fn distinct_levels(levels: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// The `ducky_ask_user` questions still unanswered (empty = go on).
-pub(super) fn questions_for(jobs: &[Value], agents: &Value, max_agents: i64, per_group: i64, detail: i64) -> Vec<Value> {
+/// The `ducky_ask_user` questions still unanswered (empty = go on). `team_size` is the most
+/// agents suggested: [`SUGGESTED_MAX_AGENTS`], fewer on a small login.
+pub(super) fn questions_for(jobs: &[Value], agents: &Value, max_agents: i64, per_group: i64, detail: i64, team_size: i64) -> Vec<Value> {
     let jobs = fix_routes(jobs, "");
     let agents = parse_agents(agents);
     let mut qs = vec![];
     if !DETAILS.iter().any(|(d, _)| *d == detail) {
-        let options: Vec<Value> = distinct_levels(detail_levels(&jobs, agents, max_agents, per_group))
+        let options: Vec<Value> = distinct_levels(detail_levels(&jobs, agents, if max_agents > 0 { max_agents } else { team_size }, per_group))
             .iter()
             .map(|lv| {
                 let (d, groups) = (lv["detail"].as_i64().unwrap_or(0), lv["groups"].as_i64().unwrap_or(0));
@@ -275,8 +276,8 @@ pub(super) fn questions_for(jobs: &[Value], agents: &Value, max_agents: i64, per
             "id": "size_limits",
             "prompt": "Size limits: the most agents in the whole swarm, and the most agents directly in one group before Ducky splits them into sub-groups.",
             "options": [
-                {"id": format!("{SUGGESTED_MAX_AGENTS}/{SUGGESTED_PER_GROUP}"),
-                 "label": format!("{SUGGESTED_MAX_AGENTS} total · {SUGGESTED_PER_GROUP} per group (suggested)"),
+                {"id": format!("{team_size}/{SUGGESTED_PER_GROUP}"),
+                 "label": format!("{team_size} total · {SUGGESTED_PER_GROUP} per group (suggested)"),
                  "description": "Example: a game team of 8 becomes 'Art: assets' (Modeling, Texture) and 'Code: gameplay' (Verse, UI) as sub-groups, with Narrative, Research, Tester and Reviewer directly under the lead."},
                 {"id": "other", "label": "Other limits", "description": "Type 'total / per group', e.g. 12 / 4."},
             ],
@@ -1032,10 +1033,13 @@ mod tests {
     fn questions_ask_only_what_is_unanswered() {
         let jobs = [job("Verse", "verse", &["a"])];
         let ids = |qs: Vec<Value>| qs.iter().map(|q| s(&q["id"])).collect::<Vec<_>>();
-        assert_eq!(ids(questions_for(&jobs, &json!(""), 0, 0, 0)), ["detail", "agents", "size_limits", "model:0"]);
+        assert_eq!(ids(questions_for(&jobs, &json!(""), 0, 0, 0, SUGGESTED_MAX_AGENTS)), ["detail", "agents", "size_limits", "model:0"]);
+        // A small login: the size suggested is the one passed in.
+        let asked = questions_for(&jobs, &json!("auto"), 0, 0, 2, 2);
+        assert_eq!((s(&asked[0]["options"][0]["id"]), s(&asked[0]["options"][0]["label"])), ("2/5".to_string(), "2 total · 5 per group (suggested)".to_string()));
         let mut picked = jobs[0].clone();
         picked["model"] = json!("codex:gpt-5");
-        assert!(questions_for(&[picked], &json!("auto"), 8, 5, 2).is_empty());
+        assert!(questions_for(&[picked], &json!("auto"), 8, 5, 2, SUGGESTED_MAX_AGENTS).is_empty());
     }
 
     #[test]

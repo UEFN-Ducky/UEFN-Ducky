@@ -15,6 +15,7 @@ pub mod orchestrator;
 mod schedule;
 pub mod seat_accounts;
 pub mod seats;
+pub mod small_plan;
 pub mod swarm;
 pub mod swarm_create;
 pub mod swarm_preview;

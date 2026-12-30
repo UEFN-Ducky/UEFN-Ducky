@@ -507,7 +507,8 @@ def _coding_agent_turn(req: dict[str, Any]) -> Any:
         try:
             return run_coding_agent_message(conv, str(req.get("text") or ""), model=str(req.get("model") or ""),
                                             push=push, run_id=run_id, cancel=req["cancel_event"], mode=mode,
-                                            compact_first=bool(req.get("compact_first")))
+                                            compact_first=bool(req.get("compact_first")),
+                                            cold_start=bool(req.get("cold_start")))
         except Exception as exc:
             partial = next((m for m in reversed(conv.messages) if m.get("role") == "assistant" and m.get("run_id") == run_id), {})
             checkpoint_coding_turn(conv, agent_id=str(getattr(conv, "coding_agent", "") or ""), run_id=run_id,

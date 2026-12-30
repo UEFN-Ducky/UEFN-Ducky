@@ -1008,9 +1008,11 @@ pub async fn coding_agent_turn(api: &Api, conv_id: &str, run_id: &str, mode: &st
         content
     };
     // Context checkpoints: the note goes on top; an unanswered last one compacts first.
-    let (turn_text, compact_first) = crate::panel_chats::context_checkpoint::for_turn(api, &conv, turn_text).await;
+    // A cold team session on a small login starts fresh instead: nothing to ask about its size.
+    let cold_start = crate::agent::teams::small_plan::cold_team_session(api, &conv).await;
+    let (turn_text, compact_first) = if cold_start { (turn_text, false) } else { crate::panel_chats::context_checkpoint::for_turn(api, &conv, turn_text).await };
     let turn_text = crate::terminals::manager::MANAGER.running_note(conv_id).await + &turn_text;
-    let body = json!({"conv_id": conv_id, "run_id": run_id, "text": turn_text, "model": text_of(&conv["model"]), "mode": mode, "compact_first": compact_first});
+    let body = json!({"conv_id": conv_id, "run_id": run_id, "text": turn_text, "model": text_of(&conv["model"]), "mode": mode, "compact_first": compact_first, "cold_start": cold_start});
     // The whole chat was read for the lines above; the agent may now work for hours.
     drop(conv);
     crate::plugins::coding_agent_turn(pool, body, async move { cancel.wait().await }).await?;

@@ -69,6 +69,12 @@ def test_a_big_team_session_starts_fresh_with_its_own_last_replies_and_plan(in_t
     assert sr.fresh_session_handoff(conv) == ""  # the new session is not refreshed again
 
 
+def test_a_cold_start_on_a_small_login_says_why_and_carries_the_same_handoff(in_team) -> None:
+    handoff = sr.cold_start_handoff(_conv(193_400))  # far under the size that starts fresh on its own
+    assert handoff.startswith("## Fresh session") and "(193K tokens) was idle for over an hour" in handoff
+    assert "Only native-MOV fails" in handoff and "4.3 in_progress" in handoff
+
+
 def test_the_handoff_names_changed_files_and_skills_already_read(in_team) -> None:
     conv = _conv(5_300_000)
     conv.messages += [

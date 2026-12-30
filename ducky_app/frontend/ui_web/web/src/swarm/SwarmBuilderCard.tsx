@@ -237,6 +237,8 @@ export function SwarmBuilderCard({ payload, jobs, seatChats, onBuild }: SwarmBui
   useEffect(() => setCard(initial), [initial]);
   const preview = obj(card?.preview) ?? {};
   const goal = str(card?.goal) || str(preview.goal);
+  // Only the tool's own preview knows the login's plan: a slider's preview comes without the note.
+  const limitNote = str(obj(initial?.preview)?.limit_note);
   const jobList = arr(jobs);
   const [answers, setAnswers] = useState<SwarmAnswers>(() => answersOf(preview));
   const [error, setError] = useState("");
@@ -381,6 +383,7 @@ export function SwarmBuilderCard({ payload, jobs, seatChats, onBuild }: SwarmBui
           {str(schedule?.summary) ? ` · ${str(schedule?.summary)}` : ""}
         </div>
       )}
+      {!built && limitNote ? <div className="swarm-card-summary" role="note" aria-label="Plan limit" style={{ color: "var(--amber)" }}>{limitNote}</div> : null}
       {error ? <div className="swarm-builder-error" role="alert" style={{ color: "var(--red)" }}>{error}</div> : null}
       {built ? (
         <div className="swarm-card-tree" role="tree" aria-label="Team">

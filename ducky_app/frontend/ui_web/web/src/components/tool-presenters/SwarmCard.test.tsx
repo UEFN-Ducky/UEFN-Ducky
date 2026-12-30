@@ -412,6 +412,16 @@ describe("SwarmCard from a plan", () => {
     expect((screen.getByRole("button", { name: "Build" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("says what the team does to a small plan's limit, and nothing on any other plan", () => {
+    const card = JSON.parse(fromPlan([]));
+    card.preview.limit_note = "This runs on a Claude Pro login.";
+    render(<SwarmCard resultText={JSON.stringify(card)} />);
+    expect(screen.getByLabelText("Plan limit").textContent).toBe("This runs on a Claude Pro login.");
+    cleanup();
+    render(<SwarmCard resultText={fromPlan([])} />);
+    expect(screen.queryByLabelText("Plan limit")).toBeNull();
+  });
+
   it("a jobs swarm (no plan_id) renders as before", () => {
     const data = parseSwarmResult(preview);
     expect(data?.planId).toBeUndefined();

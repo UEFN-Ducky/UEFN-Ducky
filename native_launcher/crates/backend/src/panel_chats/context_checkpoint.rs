@@ -1,7 +1,8 @@
 //! Context checkpoints: at 30%, 50% and 70% of a chat's context window Ducky tells the agent
 //! how big its session is and asks it to decide: compact, start fresh, or keep with a reason.
 //! The advice gets stronger each time; an unanswered 70% checkpoint compacts by itself, and
-//! at 95% Claude Code compacts on its own (`autoCompactWindow`).
+//! at 95% Claude Code compacts on its own (`autoCompactWindow`). A chat on a small login (Claude
+//! Pro) is asked earlier, at `small_plan::CHECKPOINTS`, unless the person set the shares.
 //!
 //! State per chat in `workspace_state`, key `context_checkpoint:<conv>`:
 //! `{told, answered, answer, reason, repeats, at}` (tokens of the last checkpoint told and
@@ -13,6 +14,7 @@ use std::sync::{LazyLock, Mutex};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::agent::teams::small_plan;
 use crate::store::pyjson::{int, pystr, truthy};
 use crate::store::{kv, Store};
 
@@ -260,6 +262,23 @@ pub fn settings_shares(settings: &Map<String, Value>) -> Option<Vec<f64>> {
     Some(parse_shares(&settings.get("context_checkpoint_shares").map(pystr).unwrap_or_default()))
 }
 
+/// [`settings_shares`], earlier on a `small` login: at [`small_plan::CHECKPOINTS`] tokens where
+/// that comes before the usual share, so a 200K window keeps 30, 50 and 70%. Shares the person
+/// set stay.
+fn shares_for(settings: &Map<String, Value>, window: i64, small: bool) -> Option<Vec<f64>> {
+    let shares = settings_shares(settings)?;
+    if !small || shares != SHARES {
+        return Some(shares);
+    }
+    let window = (if window > 0 { window } else { DEFAULT_WINDOW }) as f64;
+    Some(shares.iter().zip(small_plan::CHECKPOINTS).map(|(share, at)| share.min(at as f64 / window)).collect())
+}
+
+/// The note as a chat on a small login reads it: why it is asked this early.
+fn with_reason(note: String, small: bool) -> String {
+    if small && !note.is_empty() { format!("{note}\n{}", small_plan::CHECKPOINT_NOTE) } else { note }
+}
+
 /// The chat's session size and window from its `coding_agent_stats`.
 pub fn sizes(conv: &Value) -> (i64, i64) {
     let stats = &conv["coding_agent_stats"];
@@ -267,10 +286,10 @@ pub fn sizes(conv: &Value) -> (i64, i64) {
 }
 
 /// A turn of `conv` is about to start: its checkpoint note, or a compact Ducky decided.
-pub async fn prepare_turn(store: &Store, conv: &Value, settings: &Map<String, Value>, facts: &Facts) -> Prep {
-    let Some(shares) = settings_shares(settings) else { return Prep::default() };
+pub async fn prepare_turn(store: &Store, conv: &Value, settings: &Map<String, Value>, facts: &Facts, small: bool) -> Prep {
     let conv_id = pystr(&conv["id"]);
     let (used, window) = sizes(conv);
+    let Some(shares) = shares_for(settings, window, small) else { return Prep::default() };
     if conv_id.is_empty() || used <= 0 {
         return Prep::default();
     }
@@ -284,7 +303,8 @@ pub async fn prepare_turn(store: &Store, conv: &Value, settings: &Map<String, Va
         return Prep::default();
     }
     let before = state.clone();
-    let prep = decide(&mut state, used, window, &shares, &last_reply(conv), facts, crate::store::now());
+    let mut prep = decide(&mut state, used, window, &shares, &last_reply(conv), facts, crate::store::now());
+    prep.note = with_reason(prep.note, small);
     if prep.compact {
         state = shrunk_now();
     }
@@ -324,7 +344,8 @@ pub async fn for_turn(api: &crate::api::Api, conv: &Value, text: String) -> (Str
         turns: conv["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["role"] == "assistant").count() as i64),
         plan: plan_line(plan.as_ref().map(|p| &p["nodes"])),
     };
-    let prep = prepare_turn(store, &conv, &settings, &facts).await;
+    let small = small_plan::is_on_one(api, &conv).await;
+    let prep = prepare_turn(store, &conv, &settings, &facts, small).await;
     if !prep.status.is_empty() {
         api.publish(vec![json!({"type": "status", "text": prep.status, "conv_id": conv_id})]);
     }
@@ -346,7 +367,9 @@ pub async fn for_tool_result(api: &crate::api::Api, conv_id: &str) -> String {
 pub async fn take_mid_turn(api: &crate::api::Api, conv_id: &str, tokens: i64, window: i64) -> String {
     let Ok(store) = api.repos.store().await else { return String::new() };
     let settings = crate::api::settings::load(api).await.map(|l| l.fields).unwrap_or_default();
-    let Some(shares) = settings_shares(&settings) else { return String::new() };
+    if settings_shares(&settings).is_none() {
+        return String::new();
+    }
     if shrink_asked(store, conv_id).await {
         return String::new(); // it answered already; its next turn is smaller
     }
@@ -358,6 +381,8 @@ pub async fn take_mid_turn(api: &crate::api::Api, conv_id: &str, tokens: i64, wi
     let head = chats.conv_get(who.clone(), conv_id.to_string(), None, false).await.ok().flatten().unwrap_or(Value::Null);
     // The window the last turn reported; the default (1M) before any.
     let window = if window > 0 { window } else { sizes(&head).1 };
+    let small = small_plan::is_on_one(api, &head).await;
+    let Some(shares) = shares_for(&settings, window, small) else { return String::new() };
     if settle(&mut state, tokens, &checkpoints(window, &shares)) {
         save(store, conv_id, state.clone()).await;
     }
@@ -376,7 +401,7 @@ pub async fn take_mid_turn(api: &crate::api::Api, conv_id: &str, tokens: i64, wi
     save(store, conv_id, state).await;
     let marks = checkpoints(window, &shares);
     api.publish(vec![json!({"type": "status", "text": format!("Context checkpoint {}: the agent decides whether to compact.", k(at)), "conv_id": conv_id})]);
-    note(level, marks.len(), at, tokens, window, marks.get(level + 1).copied(), &facts)
+    with_reason(note(level, marks.len(), at, tokens, window, marks.get(level + 1).copied(), &facts), small)
 }
 
 /// The agent's last reply in the chat.
@@ -432,6 +457,22 @@ mod tests {
         off.insert("context_checkpoints".into(), json!(false));
         assert_eq!(settings_shares(&off), None);
         assert_eq!(settings_shares(&Map::new()), Some(SHARES.to_vec()));
+    }
+
+    #[test]
+    fn a_small_login_is_asked_earlier_unless_the_person_set_the_shares() {
+        let none = Map::new();
+        let marks = |settings: &Map<String, Value>, window: i64, small: bool| checkpoints(window, &shares_for(settings, window, small).unwrap());
+        assert_eq!(marks(&none, M, true), small_plan::CHECKPOINTS);
+        assert_eq!(marks(&none, 0, true), small_plan::CHECKPOINTS);
+        assert_eq!(marks(&none, M, false), [300_000, 500_000, 700_000]);
+        assert_eq!(marks(&none, 200_000, true), [60_000, 100_000, 140_000], "a small window keeps its shares");
+        let own = Map::from_iter([("context_checkpoint_shares".to_string(), json!("40,60"))]);
+        assert_eq!(marks(&own, M, true), [400_000, 600_000]);
+        let off = Map::from_iter([("context_checkpoints".to_string(), json!(false))]);
+        assert_eq!(shares_for(&off, M, true), None);
+        assert!(with_reason("note".into(), true).ends_with(small_plan::CHECKPOINT_NOTE));
+        assert_eq!((with_reason("note".into(), false), with_reason(String::new(), true)), ("note".to_string(), String::new()));
     }
 
     #[test]
@@ -516,12 +557,12 @@ mod tests {
         // The agent asked to compact at 863K, told only about 300K.
         save(store, "c1", Map::from_iter([("told".to_string(), json!(300_000)), ("answered".to_string(), json!(300_000))])).await;
         kv::set_doc(store, TABLE, "compact_session:c1".to_string(), json!({"at": now})).await.unwrap();
-        assert_eq!(prepare_turn(store, &conv(863_000, now), &settings, &facts).await, Prep::default());
+        assert_eq!(prepare_turn(store, &conv(863_000, now), &settings, &facts, false).await, Prep::default());
         // The runner took the ask, and that turn was stopped before it reported a size.
         kv::delete_doc(store, TABLE, "compact_session:c1".to_string()).await.unwrap();
-        assert_eq!(prepare_turn(store, &conv(863_000, now), &settings, &facts).await, Prep::default());
+        assert_eq!(prepare_turn(store, &conv(863_000, now), &settings, &facts, false).await, Prep::default());
         // A size reported since counts again.
-        assert!(prepare_turn(store, &conv(310_000, now + 60.0), &settings, &facts).await.note.contains("checkpoint 300K"));
+        assert!(prepare_turn(store, &conv(310_000, now + 60.0), &settings, &facts, false).await.note.contains("checkpoint 300K"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

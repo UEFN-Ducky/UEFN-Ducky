@@ -39,7 +39,7 @@ def test_calls_are_counted_once_and_priced_by_cache_tier(tmp_path: Path) -> None
     out = ua.audit_logs([log])
     assert out["calls"] == 2 and out["chats"] == 1
     write_1h = (10 * 4 + 100 * 20 + 1000 * 8) / 1e6
-    big = (10 * 4 + 100 * 20 + 500_000 * 0.40) / 1e6
+    big = (10 * 4 + 100 * 20 + 500_000 * 0.20) / 1e6
     assert out["cost_usd"] == round(write_1h + big, 2)
     assert out["cost_by_context"]["400K+"]["calls"] == 1
     assert out["cost_by_context"]["400K+"]["share"] > 0.9
@@ -64,9 +64,27 @@ def test_request_blob_copies_and_relogged_tool_calls_are_not_repeats(tmp_path: P
     assert out["repeat_reads"] == {"repeats": 0, "reads": 1, "share": 0.0}
 
 
-def test_unknown_models_are_counted_but_not_priced(tmp_path: Path) -> None:
-    out = ua.audit_logs([_log(tmp_path, [_call("m1", "r1", read=10, model="claude-future-9")])])
+def test_unknown_models_are_counted_and_listed_but_not_priced(tmp_path: Path) -> None:
+    out = ua.audit_logs([_log(tmp_path, [_call("m1", "r1", read=10, write=500, model="claude-future-9")])])
     assert out["cost_usd"] == 0 and out["unpriced_calls"] == {"claude-future-9": 1}
+    assert out["top_chats"] == [{"chat": "chat", "calls": 1, "cost_usd": 0, "new_tokens": 610, "peak_context": 520}]
+    assert out["new_tokens"] == 610  # the cache read is no new token
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6"])
+def test_the_newest_models_have_a_price(tmp_path: Path, model: str) -> None:
+    out = ua.audit_logs([_log(tmp_path, [_call("m1", "r1", read=0, write=100_000, model=model)])])
+    assert out["cost_usd"] > 0 and "unpriced_calls" not in out
+
+
+def test_an_islands_content_folder_reads_the_islands_logs(tmp_path: Path) -> None:
+    root = r"C:\Users\me\Documents\Fortnite Projects\MovieTheater"
+    folder = ua.claude_log_dir(root, home=str(tmp_path))
+    folder.mkdir(parents=True)
+    _log(folder, [_call("m1", "r1", read=10)])
+    for asked in (root + r"\Content", root.replace("\\", "/") + "/Content/"):
+        out = ua.audit_project(asked, days=7, home=str(tmp_path), now=NOW + 3600)
+        assert out["calls"] == 1, asked
 
 
 def test_project_logs_are_found_by_claudes_folder_name(tmp_path: Path) -> None:

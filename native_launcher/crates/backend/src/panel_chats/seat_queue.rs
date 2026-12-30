@@ -1,5 +1,6 @@
 //! The line team-member turns start through (`seat_queue.py`): no cap unless the card's "Run
-//! at once" sets one; first turns start in waves of [`WAVE_SIZE`] per [`WAVE_GAP_S`]; a
+//! at once" sets one, but seats on one small login (Claude Pro) run two at a time
+//! ([`set_small`], `agent/teams/small_plan.rs`); first turns start in waves of [`WAVE_SIZE`] per [`WAVE_GAP_S`]; a
 //! lagging app starts no more seats while one runs; a failed start is retried once, then the
 //! lead hears of it; an admission slot whose chat has run no agent for [`STALE_S`] is freed.
 //!
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::agent::teams::small_plan::AT_ONCE;
 use crate::api::Api;
 
 pub const WAVE_SIZE: usize = 3;
@@ -85,6 +87,8 @@ pub struct Line {
     retried: HashSet<String>,
     idle_since: HashMap<String, f64>,
     lag_ms: f64,
+    /// Seat → the small login it runs as.
+    small: HashMap<String, String>,
 }
 
 impl Line {
@@ -116,6 +120,13 @@ impl Line {
     /// A lagging app starts no more seats while one already runs.
     fn room(&self, running: usize) -> bool {
         (running as i64) < self.limit() && !(running > 0 && self.lagging())
+    }
+
+    /// A seat on a small login waits while [`AT_ONCE`] others of that login run; the person's
+    /// own "Run at once" is the only cap once it is set.
+    fn login_room(&self, conv: &str, running: &BTreeSet<String>) -> bool {
+        let Some(login) = self.small.get(conv).filter(|_| self.user_cap.is_none()) else { return true };
+        running.iter().filter(|other| self.small.get(*other) == Some(login)).count() < AT_ONCE
     }
 
     /// True while the seat runs a turn or waits in line.
@@ -209,14 +220,17 @@ impl Line {
 
     /// Start waiting seats, oldest first, while there is room.
     pub fn drain(&mut self, slots: &mut dyn Slots, now: f64) -> Drain {
-        let mut running = self.running(slots, now).len();
+        let mut running = self.running(slots, now);
         while self.first_starts.front().is_some_and(|at| now - at >= WAVE_GAP_S) {
             self.first_starts.pop_front();
         }
         let (mut start, mut wait) = (Vec::new(), 0.0);
         for conv in self.line.clone() {
-            if !self.room(running) {
+            if !self.room(running.len()) {
                 break;
+            }
+            if !self.login_room(&conv, &running) {
+                continue; // a seat on another login may go
             }
             if !self.seen.contains(&conv) {
                 if self.first_starts.len() >= WAVE_SIZE {
@@ -228,8 +242,8 @@ impl Line {
             }
             self.drop_seat(&conv);
             self.starting.insert(conv.clone());
+            running.insert(conv.clone());
             start.push(conv);
-            running += 1;
         }
         if wait > 0.0 && !self.wave_timer {
             self.wave_timer = true;
@@ -534,6 +548,11 @@ pub fn drop_waiting(conv: &str) {
     }
 }
 
+/// The team seats on a small login, each with that login: the keeper says so on every pass.
+pub fn set_small(seats: HashMap<String, String>) {
+    lock(&QUEUE).line.small = seats;
+}
+
 /// "Run at once": the cap on seats running together (None / 0 = no cap); the seats it lets
 /// go start now. Answers the cap.
 pub fn set_cap(n: Option<i64>) -> i64 {
@@ -737,6 +756,26 @@ mod tests {
         assert_eq!(t.cap(Some(0), 0.0), NO_CAP); // Run at once with no cap: the waiting seat starts
         assert_eq!(t.started(), names(0..3));
         assert!(t.line.waiting_seats().is_empty());
+    }
+
+    #[test]
+    fn two_seats_of_a_small_login_run_together_and_other_logins_dont_wait() {
+        let mut t = T::default();
+        let on = |conv: &str, login: &str| (conv.to_string(), login.to_string());
+        t.line.small = HashMap::from([on("p1", "default"), on("p2", "default"), on("p3", "default"), on("q1", "4085")]);
+        assert_eq!([t.req("p1", 0.0), t.req("p2", 0.0), t.req("p3", 0.0)], ["started", "started", "queued"]);
+        assert_eq!(t.req("codex", 6.0), "started", "a seat on no small login passes the one that waits");
+        assert_eq!(t.req("q1", 6.0), "started", "the other login has room of its own");
+        assert_eq!(t.line.waiting_seats(), ["p3"]);
+        t.end("codex", 7.0);
+        assert_eq!(t.line.waiting_seats(), ["p3"]);
+        t.end("p1", 8.0);
+        assert_eq!(t.started(), ["p1", "p2", "codex", "q1", "p3"]);
+        // The person's own number is the only cap once it is set.
+        let mut t = T::default();
+        t.line.small = (0..3).map(|i| on(&format!("s{i}"), "default")).collect();
+        t.cap(Some(3), 0.0);
+        assert_eq!([t.req("s0", 0.0), t.req("s1", 0.0), t.req("s2", 0.0)], ["started"; 3]);
     }
 
     #[test]

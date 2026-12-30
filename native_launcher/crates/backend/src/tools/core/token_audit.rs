@@ -15,7 +15,13 @@ use crate::store::pyjson::{int, pystr, sorted, truthy};
 
 /// $ per million tokens: input, output, cache read. Cache writes are 1.25x input (5 min
 /// tier) or 2x input (1 h tier), from each call's own cache_creation split.
-const PRICES: [(&str, (f64, f64, f64)); 2] = [("claude-opus-5-5", (4.0, 20.0, 0.40)), ("claude-fable-5-2", (8.0, 40.0, 0.20))];
+const PRICES: [(&str, (f64, f64, f64)); 5] = [
+    ("claude-opus-5-6", (4.0, 20.0, 0.20)),
+    ("claude-opus-5-5", (4.0, 20.0, 0.20)),
+    ("claude-sonnet-5-6", (2.0, 10.0, 0.10)),
+    ("claude-sonnet-5-5", (2.0, 10.0, 0.10)),
+    ("claude-fable-5-2", (8.0, 40.0, 0.20)),
+];
 const BUCKETS: [(i64, &str); 4] = [(50_000, "<50K"), (100_000, "50-100K"), (200_000, "100-200K"), (400_000, "200-400K")];
 const ORDER: [&str; 5] = ["<50K", "50-100K", "100-200K", "200-400K", "400K+"];
 const READS: [&str; 10] = ["workspace_read_file", "workspace_read_files", "view_image", "skill_read_subskill", "unreal__describe_toolset", "unreal__describe_toolsets", "unreal__describe_tools", "ducky_read_tool_spill", "get_verse_api", "search_verse_digest"];
@@ -24,6 +30,15 @@ const READS: [&str; 10] = ["workspace_read_file", "workspace_read_files", "view_
 pub fn claude_log_dir(project_root: &str, home: &Path) -> PathBuf {
     let slug: String = project_root.trim_end_matches(['\\', '/']).chars().map(|c| if matches!(c, ':' | '\\' | '/' | ' ') { '-' } else { c }).collect();
     home.join(".claude").join("projects").join(slug)
+}
+
+/// An island's Content folder stands for the island: Claude Code runs in the island's own folder.
+#[allow(clippy::disallowed_methods)] // only ever called inside spawn_blocking
+fn log_root<'a>(project_root: &'a str, home: &Path) -> &'a str {
+    match project_root.trim_end_matches(['\\', '/']).rsplit_once(['\\', '/']) {
+        Some((island, last)) if last.eq_ignore_ascii_case("content") && !claude_log_dir(project_root, home).is_dir() => island,
+        _ => project_root,
+    }
 }
 
 fn bucket(ctx: i64) -> &'static str {
@@ -101,14 +116,16 @@ fn stem(path: &Path) -> String {
 }
 
 /// Totals, cost by context size, repeat reads and the costliest chats for these logs.
+/// `new_tokens` are the ones that weigh on a plan's limit: all but the cache reads. A model
+/// without a price costs 0 here, and its chats are listed all the same.
 pub fn audit_logs(files: &[PathBuf], since: f64) -> Value {
     let (mut cost_by, mut calls_by) = (BTreeMap::<&str, f64>::new(), BTreeMap::<&str, i64>::new());
     let mut chats: Vec<Value> = Vec::new();
-    let (mut tokens, mut calls, mut reads, mut repeats) = (0i64, 0i64, 0i64, 0i64);
+    let (mut tokens, mut fresh, mut calls, mut reads, mut repeats) = (0i64, 0i64, 0i64, 0i64, 0i64);
     let mut unpriced: Vec<(String, i64)> = Vec::new();
     for path in files {
         let (mut seen, mut tool_ids, mut read_keys) = (HashSet::<(String, String)>::new(), HashSet::<String>::new(), HashSet::<String>::new());
-        let (mut title, mut cost, mut peak, mut n) = (String::new(), 0.0f64, 0i64, 0i64);
+        let (mut title, mut cost, mut peak, mut n, mut new) = (String::new(), 0.0f64, 0i64, 0i64, 0i64);
         for row in rows(path) {
             if truthy(&row["isCompactSummary"]) {
                 read_keys.clear();
@@ -145,24 +162,28 @@ pub fn audit_logs(files: &[PathBuf], since: f64) -> Value {
             }
             let ctx: i64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().map(|k| int(&usage[*k])).sum();
             tokens += ctx + int(&usage["output_tokens"]);
-            let model = arg_str(message, "model");
-            let Some(prices) = price(&model) else {
-                match unpriced.iter_mut().find(|(m, _)| *m == model) {
-                    Some((_, count)) => *count += 1,
-                    None => unpriced.push((model, 1)),
-                }
-                continue;
-            };
-            let spent = call_cost(prices, usage);
-            cost += spent;
+            new += ctx + int(&usage["output_tokens"]) - int(&usage["cache_read_input_tokens"]);
             peak = peak.max(ctx);
             n += 1;
+            let model = arg_str(message, "model");
+            let spent = match price(&model) {
+                Some(prices) => call_cost(prices, usage),
+                None => {
+                    match unpriced.iter_mut().find(|(m, _)| *m == model) {
+                        Some((_, count)) => *count += 1,
+                        None => unpriced.push((model, 1)),
+                    }
+                    0.0
+                }
+            };
+            cost += spent;
             *cost_by.entry(bucket(ctx)).or_default() += spent;
             *calls_by.entry(bucket(ctx)).or_default() += 1;
         }
         if n > 0 {
             calls += n;
-            chats.push(json!({"chat": if title.is_empty() { stem(path) } else { title }, "calls": n, "cost_usd": round(cost, 2), "peak_context": peak}));
+            fresh += new;
+            chats.push(json!({"chat": if title.is_empty() { stem(path) } else { title }, "calls": n, "cost_usd": round(cost, 2), "new_tokens": new, "peak_context": peak}));
         }
     }
     let total: f64 = ORDER.iter().map(|b| cost_by.get(b).copied().unwrap_or(0.0)).sum();
@@ -175,13 +196,15 @@ pub fn audit_logs(files: &[PathBuf], since: f64) -> Value {
             ((*b).to_string(), json!({"calls": calls_by.get(b).copied().unwrap_or(0), "cost_usd": cost, "share": if total != 0.0 { round(spent / total, 3) } else { 0.0 }}))
         })
         .collect();
-    // `sorted(key=-cost)` is stable: equal costs keep their order.
-    chats.sort_by(|a, b| b["cost_usd"].as_f64().unwrap_or(0.0).total_cmp(&a["cost_usd"].as_f64().unwrap_or(0.0)));
+    // By cost, then by new tokens; a stable sort: equal chats keep their order.
+    chats.sort_by(|a, b| b["cost_usd"].as_f64().unwrap_or(0.0).total_cmp(&a["cost_usd"].as_f64().unwrap_or(0.0)).then_with(|| int(&b["new_tokens"]).cmp(&int(&a["new_tokens"]))));
+    let listed = chats.len();
     chats.truncate(10);
     let mut out = json!({
-        "chats": chats.len(),
+        "chats": listed,
         "calls": calls,
         "tokens": tokens,
+        "new_tokens": fresh,
         "cost_usd": if cost_by.is_empty() { json!(0) } else { json!(round(total, 2)) },
         "cost_by_context": by_context,
         "repeat_reads": {"repeats": repeats, "reads": reads, "share": if reads != 0 { round(repeats as f64 / reads as f64, 3) } else { 0.0 }},
@@ -195,6 +218,7 @@ pub fn audit_logs(files: &[PathBuf], since: f64) -> Value {
 
 #[allow(clippy::disallowed_methods)] // only ever called inside spawn_blocking
 pub fn audit_project(project_root: &str, days: i64, home: &Path, now: f64) -> Value {
+    let project_root = log_root(project_root, home);
     let folder = claude_log_dir(project_root, home);
     let days = days.max(1);
     let since = now - (days * 86_400) as f64;
@@ -294,7 +318,7 @@ mod tests {
         let out = audit_logs(&[log(&d.0, &[first.clone(), first, plain("m2", "r2", 500_000, json!([]))])], 0.0);
         assert_eq!((out["calls"].clone(), out["chats"].clone()), (json!(2), json!(1)));
         let write_1h = (10.0 * 4.0 + 100.0 * 20.0 + 1000.0 * 8.0) / 1e6;
-        let big = (10.0 * 4.0 + 100.0 * 20.0 + 500_000.0 * 0.40) / 1e6;
+        let big = (10.0 * 4.0 + 100.0 * 20.0 + 500_000.0 * 0.20) / 1e6;
         assert_eq!(out["cost_usd"], json!(round(write_1h + big, 2)));
         assert_eq!(out["cost_by_context"]["400K+"]["calls"], 1);
         assert!(out["cost_by_context"]["400K+"]["share"].as_f64().unwrap() > 0.9);
@@ -324,11 +348,31 @@ mod tests {
     }
 
     #[test]
-    fn unknown_models_are_counted_but_not_priced() {
+    fn unknown_models_are_counted_and_listed_but_not_priced() {
         let d = dir("unpriced");
-        let out = audit_logs(&[log(&d.0, &[call("m1", "r1", 10, 0, 0, "claude-future-9", json!([]))])], 0.0);
-        assert_eq!(out["cost_usd"], json!(0)); // Python's `sum()` of an empty Counter
+        let out = audit_logs(&[log(&d.0, &[call("m1", "r1", 10, 500, 0, "claude-future-9", json!([]))])], 0.0);
+        assert_eq!(out["cost_usd"].as_f64(), Some(0.0));
         assert_eq!(out["unpriced_calls"], json!({"claude-future-9": 1}));
+        // 10 input + 500 written + 100 output; the 10 read from the cache are no new tokens.
+        let row = &out["top_chats"][0];
+        assert_eq!((int(&row["calls"]), int(&row["new_tokens"]), int(&row["peak_context"]), int(&out["new_tokens"])), (1, 610, 520, 610));
+    }
+
+    #[test]
+    fn the_newest_models_have_a_price() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(price(model).is_some(), "{model}");
+        }
+    }
+
+    #[test]
+    fn an_islands_content_folder_reads_the_islands_logs() {
+        let d = dir("content");
+        let root = r"C:\Users\me\Documents\Fortnite Projects\MovieTheater";
+        std::fs::create_dir_all(claude_log_dir(root, &d.0)).unwrap();
+        assert_eq!(log_root(&format!(r"{root}\Content"), &d.0), root);
+        assert_eq!(log_root(&format!("{root}/Content/"), &d.0), root);
+        assert_eq!(log_root(root, &d.0), root);
     }
 
     #[test]

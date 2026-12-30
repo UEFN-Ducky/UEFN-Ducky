@@ -92,6 +92,20 @@ describe("SwarmBuilderCard from the swarm_builder payload", () => {
 });
 
 describe("SwarmBuilderCard sliders", () => {
+  it("keeps the note about a small plan's limit when a slider's preview comes without it", async () => {
+    vi.useFakeTimers();
+    api.swarm_preview.mockResolvedValue({ ok: true, ...fixture });
+    render(<SwarmBuilderCard payload={{ ...fixture, preview: { ...fixture.preview, limit_note: "This runs on a Claude Pro login." } }} jobs={JOBS} />);
+    expect(screen.getByLabelText("Plan limit").textContent).toBe("This runs on a Claude Pro login.");
+    fireEvent.change(screen.getByRole("slider", { name: "Detail" }), { target: { value: "3" } });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(SWARM_PREVIEW_DEBOUNCE_MS)));
+    expect(api.swarm_preview).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Plan limit")).toBeTruthy();
+    cleanup();
+    render(<SwarmBuilderCard payload={fixture} jobs={JOBS} />);
+    expect(screen.queryByLabelText("Plan limit")).toBeNull();
+  });
+
   it("detail 2→3 shows that level's counts at once, then one swarm_preview after 120 ms", async () => {
     vi.useFakeTimers();
     const next = { ...fixture, preview: { ...fixture.preview, detail: 3, agents: 8 } };

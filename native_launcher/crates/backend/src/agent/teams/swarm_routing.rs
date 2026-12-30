@@ -25,8 +25,8 @@ pub(super) struct JobKind {
     pub model: &'static str,
 }
 
-const OPUS: &str = "claude-opus-5-5";
-const SONNET: &str = "claude-sonnet-5-5";
+pub(super) const OPUS: &str = "claude-opus-5-5";
+pub(super) const SONNET: &str = "claude-sonnet-5-5";
 
 macro_rules! kinds {
     ($(($kind:literal, [$($kw:literal),*], $profile:literal, $model:expr),)*) => {

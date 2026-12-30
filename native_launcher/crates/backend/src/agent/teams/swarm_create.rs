@@ -21,10 +21,10 @@ use std::sync::{Arc, LazyLock};
 use regex::{NoExpand, Regex};
 use serde_json::{json, Map, Value};
 
-use super::{edit_agent, seat_accounts, seats};
+use super::{edit_agent, seat_accounts, seats, small_plan};
 use super::swarm::{self, walk_groups, walk_seats};
 use super::swarm_preview::{build_preview, parse_agents, price_estimate, questions_for, steps_of, Agents, Answers, DETAILS, DONE_LINE, SUGGESTED_DETAIL, SUGGESTED_MAX_AGENTS, SUGGESTED_PER_GROUP};
-use super::swarm_routing::route;
+use super::swarm_routing::{route, OPUS, SONNET};
 use super::tools::{app, caller, field, project_root, resolve_ducky_profile, save_doc, Out};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::chat;
@@ -39,6 +39,8 @@ use crate::tools::core::arg_bool;
 const REPLY_MAX_CHARS: usize = 8_000;
 const MAX_OVERLAPS_SHOWN: usize = 30;
 const ARCHIVE: &str = "archive";
+/// The preview's `next` on a small login ([`small_plan`]), which also has a `limit_note`.
+const LIMIT_NEXT: &str = " Tell the person `limit_note` in your own words first, and offer to do the work alone in this chat instead of a team.";
 /// What a lead does with a plan preview's `schedule` before it builds: the strategy of the
 /// hand-made review in [`super::schedule`], said once where every swarm's lead reads it.
 const SCHEDULE_NEXT: &str = " Before you build, read `schedule` and cut the waiting it shows: keep every task; one owner per file, \
@@ -1059,7 +1061,14 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
         held.insert(cid, waits);
     });
     let seats = walk_seats(&tree);
-    for seat in seats.iter().filter(|x| x["status"] == "assigned") {
+    // A check turn loads a whole prompt to say "ok": a seat on a small login gets its section only,
+    // and the seat line starts it when its login has room.
+    let mut seated = Vec::new();
+    for cid in &ctx.seated {
+        seated.extend(chat(api, cid).await);
+    }
+    let small = small_plan::chats_on_one(api, &seated.iter().collect::<Vec<_>>()).await;
+    for seat in seats.iter().filter(|x| x["status"] == "assigned" && !small.contains_key(&s(&x["conv_id"]))) {
         let cid = s(&seat["conv_id"]);
         agents::start_message(&cid, &swarm::ping_text(seat), "", agents::chat_turn(&cid, "agent"));
     }
@@ -1068,7 +1077,7 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
         let (nid, cid) = (s(&seat["sub_plan"]["id"]), s(&seat["conv_id"]));
         let Some(waits) = held.get(&cid) else { continue };
         let mut fields = json!({"assignee": cid});
-        if !waits.is_empty() && !root.is_empty() {
+        if (!waits.is_empty() || small.contains_key(&cid)) && !root.is_empty() {
             // The check turn would have named its folder: its section does.
             if let Some(node) = path_to(nodes_of(&plan), &nid).pop().cloned() {
                 let owned = root.to_string();
@@ -1165,6 +1174,10 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
     let schedule = plan_schedule(&plan);
     let unfit = schedule_error(&schedule, "confirm");
     preview["schedule"] = schedule;
+    let small = lead_is_small(&api, &lead).await;
+    if small {
+        preview["limit_note"] = json!(small_plan::TEAM_NOTE);
+    }
     if !confirm {
         let mut next = "Show the person this preview of the plan's sections as seats. Build: same call with confirm=true. Change: same call with only the NEW edits; they change the plan itself.".to_string();
         if !overlaps.is_empty() {
@@ -1174,6 +1187,9 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
             next.push_str(" Fix the schedule's problems first: confirm refuses them.");
         }
         next.push_str(SCHEDULE_NEXT);
+        if small {
+            next.push_str(LIMIT_NEXT);
+        }
         let mut out = card("needs_confirm", &preview);
         out["next"] = json!(next);
         return Ok(out);
@@ -1359,6 +1375,9 @@ fn compact_reply(out: &Value) -> Value {
     if let Some(warnings) = pick("warnings") {
         reply["warnings"] = warnings;
     }
+    if let Some(note) = pick("limit_note") {
+        reply["limit_note"] = note;
+    }
     if let Some(schedule) = pick("schedule") {
         reply["schedule"] = schedule;
     }
@@ -1488,6 +1507,22 @@ fn settle_models(jobs: &mut [Value], mine: &str, can_run: impl Fn(&str) -> bool)
     }
 }
 
+/// The lead runs on a small login, and its team with it.
+async fn lead_is_small(api: &Api, lead: &str) -> bool {
+    match chat(api, lead).await {
+        Some(conv) => small_plan::is_on_one(api, &conv).await,
+        None => false,
+    }
+}
+
+/// On a small login a job whose kind usually takes Opus is suggested on Sonnet; a model from
+/// Settings, from the ducky's profile or picked for the job stays.
+fn suggest_lighter(jobs: &mut [Value], can_run: impl Fn(&str) -> bool) {
+    for job in jobs.iter_mut().filter(|job| job["suggested_model"] == OPUS && can_run(SONNET)) {
+        job["suggested_model"] = json!(SONNET);
+    }
+}
+
 /// `swarm_create` for a goal: needs_answers (with the questions and the suggested answers'
 /// preview), needs_confirm (the preview), or the build.
 async fn from_goal(args: &Value, who: &Value) -> Out {
@@ -1502,8 +1537,13 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
     let picks = settings.as_ref().map(|st| st.get("swarm_job_models").clone());
     let profiles = crate::api::chats::for_teams::list_agent_profiles_available(&api).await.ok();
     let mut routed = normalize_jobs(&args["jobs"], picks.as_ref(), profiles.as_deref(), &mine);
+    let small = lead_is_small(&api, &lead).await;
+    let team_size = if small { small_plan::TEAM_SIZE } else { SUGGESTED_MAX_AGENTS };
     if !mine.is_empty() && settings.is_some() {
         let runnable = super::seats::runnable(&api, &lead, settings.as_ref()).await;
+        if small {
+            suggest_lighter(&mut routed, |model| runnable.can_run(model));
+        }
         settle_models(&mut routed, &mine, |model| runnable.can_run(model));
     }
     if routed.is_empty() {
@@ -1515,30 +1555,36 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
     let models = crate::agent::turn::pricing::Models::load(&api).await;
     let gateways = crate::agent::turn::pricing::Gateways::default();
     let price = |model: &str| models.prices(model, &models.infer_provider(model, &gateways));
-    let questions = questions_for(&routed, &args["agents"], max_agents, per_group, detail);
+    let questions = questions_for(&routed, &args["agents"], max_agents, per_group, detail, team_size);
     if !questions.is_empty() {
         // The card shows the suggested answers' preview; the agent still asks the questions.
         let agents = if parse_agents(&args["agents"]) == Agents::Unanswered { json!("auto") } else { args["agents"].clone() };
         let ask = Answers {
             agents: &agents,
-            max_agents: if max_agents > 0 { max_agents } else { SUGGESTED_MAX_AGENTS },
+            max_agents: if max_agents > 0 { max_agents } else { team_size },
             per_group: if per_group > 0 { per_group } else { SUGGESTED_PER_GROUP },
             detail: if DETAILS.iter().any(|(d, _)| *d == detail) { detail } else { SUGGESTED_DETAIL },
         };
         let mut draft = build_preview(&goal, &routed, &ask, &edits, "")?;
         price_estimate(&mut draft, &price);
+        if small {
+            draft["limit_note"] = json!(small_plan::TEAM_NOTE);
+        }
         let routes: Vec<Value> = routed.iter().map(|j| json!({"job": j["name"], "kind": j["kind"], "profile": j["profile"], "suggested_model": j["suggested_model"]})).collect();
         let mut out = card("needs_answers", &draft);
         out["questions"] = json!(questions);
-        out["next"] = json!("Ask these with ONE ducky_ask_user(questions=...), then call ducky_swarm_create again with detail (1-4), agents='auto' or a number, max_agents and per_group, and each job's chosen model in jobs[i].model. Nothing was built.");
+        out["next"] = json!("Ask these with ONE ducky_ask_user(questions=...), then call ducky_swarm_create again with detail (1-4), agents='auto' or a number, max_agents and per_group, and each job's chosen model in jobs[i].model. Nothing was built.".to_string() + if small { LIMIT_NEXT } else { "" });
         out["routes"] = json!(routes);
         return Ok(out);
     }
     let mut preview = build_preview(&goal, &routed, &Answers { agents: &args["agents"], max_agents, per_group, detail }, &edits, "")?;
     price_estimate(&mut preview, &price);
+    if small {
+        preview["limit_note"] = json!(small_plan::TEAM_NOTE);
+    }
     if !arg_bool(args, "confirm") {
         let mut out = card("needs_confirm", &preview);
-        out["next"] = json!("Show the person this preview. Build: same call with confirm=true. Change: same call with another detail (1-4) or edits=[{drop}, {rename, to}, {seat, model}, {mute}|{unmute}] (keep earlier edits).");
+        out["next"] = json!("Show the person this preview. Build: same call with confirm=true. Change: same call with another detail (1-4) or edits=[{drop}, {rename, to}, {seat, model}, {mute}|{unmute}] (keep earlier edits).".to_string() + if small { LIMIT_NEXT } else { "" });
         return Ok(out);
     }
     if lead.is_empty() {
@@ -1590,6 +1636,18 @@ mod tests {
         let mut alone = vec![job("claude_code:opus", "")];
         settle_models(&mut alone, "", |_| false);
         assert_eq!(alone[0]["suggested_model"], "claude_code:opus", "no lead model: nothing to swap to");
+    }
+
+    #[test]
+    fn on_a_small_login_opus_jobs_are_suggested_on_sonnet_and_picks_stay() {
+        let job = |suggested: &str| json!({"name": "j", "suggested_model": suggested, "model": ""});
+        let mut jobs = vec![job(OPUS), job(SONNET), job("claude_code:claude-opus-5-6"), job("codex:gpt-6")];
+        suggest_lighter(&mut jobs, |_| true);
+        let got: Vec<String> = jobs.iter().map(|j| pystr(&j["suggested_model"])).collect();
+        assert_eq!(got, [SONNET, SONNET, "claude_code:claude-opus-5-6", "codex:gpt-6"]);
+        let mut jobs = vec![job(OPUS)];
+        suggest_lighter(&mut jobs, |_| false);
+        assert_eq!(jobs[0]["suggested_model"], OPUS, "this PC has no Sonnet");
     }
 
     #[test]

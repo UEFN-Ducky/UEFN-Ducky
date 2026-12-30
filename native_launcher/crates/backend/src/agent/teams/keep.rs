@@ -343,6 +343,9 @@ pub async fn keep(api: &Api) {
     world.jobs = jobs.iter().cloned().chain(crate::sandbox::programs::live_chats()).collect();
     let busy = world.running.clone();
     let members: HashMap<String, BTreeSet<String>> = plans.iter().map(|p| (s(&p["chat_id"]), world.members(std::slice::from_ref(p)))).collect();
+    // Two seats of a Claude Pro login at a time, also when a whole team comes back after its limit.
+    let seats: Vec<&Value> = members.values().flatten().filter_map(|id| world.chats.get(id)).collect();
+    crate::panel_chats::seat_queue::set_small(super::small_plan::chats_on_one(api, &seats).await);
     let acts = {
         let mut keeper = KEEPER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let keeper = &mut *keeper;

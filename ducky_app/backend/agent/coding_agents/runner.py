@@ -959,6 +959,7 @@ def run_coding_agent_message(
     cancel: threading.Event | None = None,
     mode: str = "agent",
     compact_first: bool = False,
+    cold_start: bool = False,
 ) -> dict[str, Any]:
     from backend.workspace.ai_ignore import current_policy, protection_lock
     from frontend.ui_web.live_agent_runs import add_live_run_id, discard_live_run_id
@@ -1012,7 +1013,7 @@ def run_coding_agent_message(
         outcome = _run_coding_agent_message(
             conv, user_text, model=model, push=push, run_id=rid,
             timeout_s=timeout_s, cancel=stop_event, mode=mode, stall=stall,
-            compact_first=compact_first,
+            compact_first=compact_first, cold_start=cold_start,
         )
         return {"effective_mode": "", **outcome, "requested_mode": mode}
     finally:
@@ -1042,6 +1043,7 @@ def _run_coding_agent_message(
     mode: str = "agent",
     stall: Any = None,
     compact_first: bool = False,
+    cold_start: bool = False,
 ) -> dict[str, Any]:
     """Execute one external coding-agent turn; persist assistant reply on conv.
 
@@ -1194,6 +1196,13 @@ def _run_coding_agent_message(
                 fresh_handoff = asked_fresh_text("Your session was compacted to free room; read the plan and its notes to carry on.", conv)
                 start_fresh(conv)
             push({"type": "status", "text": "Compacting the session before this turn.",
+                  "conv_id": conv.id, "run_id": rid})
+        elif cold_start:
+            from backend.agent.coding_agents.session_refresh import cold_start_handoff
+
+            fresh_handoff = cold_start_handoff(conv)
+            start_fresh(conv)
+            push({"type": "status", "text": "Starting a fresh session: reloading the old one would use much of this Claude Pro limit.",
                   "conv_id": conv.id, "run_id": rid})
     session_id = (
         drop_dead_claude_session(conv, agent_id, project_root)

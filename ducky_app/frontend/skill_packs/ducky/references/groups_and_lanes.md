@@ -163,7 +163,10 @@ set up themselves only when they asked for it.
 The person can be signed in to several accounts of one provider. A new agent follows the
 default one, so a big team fills it while the others sit unused.
 
-- **See them:** `ducky_accounts()`: how full each is, when it resets, how many agents are on it.
+- **See them:** `ducky_accounts()`: its plan, how full each is, when it resets, how many agents are on it.
+- **Claude Pro is small:** a few agents can use up its 5-hour limit in minutes. Work alone or
+  with one helper, on Sonnet where it is enough. Ducky runs two agents of a Pro login at a time
+  (the person's own "Run at once" wins), and the swarm preview says so in `limit_note`.
 - **Pick at the start:** `account=` on `ducky_spawn_chat`, `ducky_group_invite` and
   `ducky_create_chat`; an `Account:` line in a plan section beside its `Model:` line; or
   `account` on a job of `ducky_swarm_create`. A name, a number as the model picker counts

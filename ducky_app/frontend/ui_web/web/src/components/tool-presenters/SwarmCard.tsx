@@ -64,6 +64,8 @@ export interface SwarmCardData {
   /** From-plan swarms: the backend's schedule review (who starts at once, the longest chain,
    *  what blocks a build, where tests would start early). */
   schedule?: { summary: string; problems: string[]; warnings: string[] };
+  /** What this team does to a small plan's limit (Claude Pro), "" on any other. */
+  limitNote: string;
 }
 
 export interface SwarmOutlineSection {
@@ -245,8 +247,9 @@ export function parseSwarmResult(text: string): SwarmCardData | null {
   const schedule = reviewed
     ? { summary: str(reviewed.summary), problems: arr(reviewed.problems).map(String), warnings: arr(reviewed.warnings).map(String) }
     : undefined;
+  const limitNote = str(preview?.limit_note) || str(top.limit_note);
   const planId = str(top.plan_id) || str(preview?.plan_id);
-  if (!planId) return { status, goal, agents, groups, seats, detail, levels, conflicts, schedule };
+  if (!planId) return { status, goal, agents, groups, seats, detail, levels, conflicts, schedule, limitNote };
   const plan = obj(preview?.plan ?? top.plan);
   const outline = arr(plan?.sections).flatMap((s): SwarmOutlineSection[] => {
     const o = obj(s);
@@ -259,7 +262,7 @@ export function parseSwarmResult(text: string): SwarmCardData | null {
     return [{ n: str(o.n) || str(o.outline), title: str(o.title) || str(o.content), steps }];
   });
   const planTitle = str(top.plan_title) || str(plan?.title) || goal;
-  return { status, goal, agents, groups, seats, detail, levels, conflicts, schedule, planId, planTitle, outline };
+  return { status, goal, agents, groups, seats, detail, levels, conflicts, schedule, limitNote, planId, planTitle, outline };
 }
 
 /** A lane conflict as one line: text as is, {path, seats|owners} as "path: A, B". */
@@ -619,6 +622,9 @@ export function SwarmCard({ resultText = "", data: dataProp, onSend: onSendProp 
       </div>
       {status === "needs_confirm" ? data.planId ? <PlanOutline data={data} /> : <SwarmPlan data={data} /> : null}
       <div className="swarm-card-summary">{summary}</div>
+      {status === "needs_confirm" && data.limitNote ? (
+        <div className="swarm-card-summary" role="note" aria-label="Plan limit" style={{ color: "var(--amber)" }}>{data.limitNote}</div>
+      ) : null}
       {status === "needs_confirm" && data.conflicts.length ? (
         <ul className="swarm-card-conflicts" role="alert" aria-label="Conflicts" style={{ color: "var(--red)" }}>
           {data.conflicts.map((c, i) => (

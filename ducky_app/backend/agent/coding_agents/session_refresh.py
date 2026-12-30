@@ -167,12 +167,21 @@ def fresh_session_handoff(conv: Any) -> str:
     """The handoff to put before this turn's message when it starts a fresh session ('' = keep)."""
     if not needs_fresh_session(conv):
         return ""
-    tokens = _turn_tokens(conv)
-    parts = [
-        "## Fresh session",
-        f"Your previous session got too big (your last turn re-read {tokens / 1_000_000:.1f}M tokens), "
-        "so Ducky started this turn on a fresh one. Every message is still in this chat; nothing was lost.",
-    ]
+    return _handoff(conv, f"Your previous session got too big (your last turn re-read {_turn_tokens(conv) / 1_000_000:.1f}M tokens), "
+                          "so Ducky started this turn on a fresh one. Every message is still in this chat; nothing was lost.")
+
+
+def cold_start_handoff(conv: Any) -> str:
+    """The same for a team chat on a small Claude login left alone past Claude's one-hour prompt
+    cache: its next turn would pay for the whole session again (the backend decides which:
+    ``teams/small_plan.rs``)."""
+    return _handoff(conv, f"Your previous session ({_turn_tokens(conv) // 1000}K tokens) was idle for over an hour, and loading it again "
+                          "would use much of this Claude Pro login's limit, so Ducky started this turn on a fresh one. "
+                          "Every message is still in this chat; nothing was lost.")
+
+
+def _handoff(conv: Any, why: str) -> str:
+    parts = ["## Fresh session", why]
     replies = _last_replies(conv)
     if replies:
         parts += ["", "Where you were (your own last replies, newest last):", *replies]
