@@ -10,17 +10,20 @@ use std::sync::Weak;
 use std::time::{Duration, SystemTime};
 
 use rusqlite::OptionalExtension;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::api::chats::remove_chat_files;
 use crate::api::Api;
-use crate::store::{Result, Store};
+use crate::store::{kv, now, Result, Store};
 use crate::tools_window::view_image::small_jpeg;
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
-/// A folder with no chat and no delete on record: restoring an older copy of ducky.db
-/// leaves newer chats like that, so their files stay this long.
+/// A folder with no chat and no delete on record: an older copy of ducky.db, or a new one,
+/// leaves chats like that until the right one is back, so their files stay this long after
+/// the first pass that missed the chat.
 const UNKNOWN_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+/// In `cache_docs`: when a pass first missed each such folder's chat, `{id: seconds}`.
+const UNKNOWN_SINCE: &str = "chat_files_unknown_since";
 /// Between two pictures, so the pass is never felt in a game.
 const REST: Duration = Duration::from_millis(150);
 
@@ -42,13 +45,23 @@ fn older_than(path: &Path, age: Duration) -> bool {
     written.is_ok_and(|at| SystemTime::now().duration_since(at).is_ok_and(|since| since > age))
 }
 
-/// Nothing in the folder is newer than [`UNKNOWN_KEEP`], and it holds no chat of its own
-/// (an older Ducky's `conversation.json` that was never imported).
+/// Nothing at `path` or below it is newer than [`UNKNOWN_KEEP`]. What can't be read may be.
+fn all_old(path: &Path) -> bool {
+    older_than(path, UNKNOWN_KEEP) && (!path.is_dir() || fs::read_dir(path).is_ok_and(|inside| inside.flatten().all(|entry| all_old(&entry.path()))))
+}
+
+/// Nothing in the folder is new, and it holds no chat of its own (an older Ducky's
+/// `conversation.json` that was never imported).
 fn long_unused(folder: &Path) -> bool {
-    if folder.join("conversation.json").exists() || !older_than(folder, UNKNOWN_KEEP) {
-        return false;
-    }
-    entries(folder).all(|path| if path.is_dir() { entries(&path).all(|file| older_than(&file, UNKNOWN_KEEP)) } else { older_than(&path, UNKNOWN_KEEP) })
+    !folder.join("conversation.json").exists() && all_old(folder)
+}
+
+/// The ids whose chat was already missing [`UNKNOWN_KEEP`] ago, and what to remember for the
+/// next pass: a chat that is back, or whose folder went, is forgotten.
+fn long_missing(unknown: Vec<String>, since: &Value, now: f64) -> (Vec<String>, Map<String, Value>) {
+    let kept: Map<String, Value> = unknown.into_iter().map(|id| (id.clone(), json!(since[&id].as_f64().unwrap_or(now)))).collect();
+    let due = kept.iter().filter(|(_, at)| at.as_f64().is_some_and(|at| now - at > UNKNOWN_KEEP.as_secs_f64()));
+    (due.map(|(id, _)| id.clone()).collect(), kept)
 }
 
 /// The ids no account has a chat for: (id, whether its delete is on record).
@@ -76,9 +89,19 @@ async fn sweep(store: &Store, root: &Path) -> usize {
     let at = root.to_path_buf();
     let Ok(folders) = tokio::task::spawn_blocking(move || chat_folders(&at)).await else { return 0 };
     let Ok(gone) = without_chat(store, folders.iter().map(|folder| id_of(folder)).collect()).await else { return 0 };
+    let (marked, unknown): (Vec<_>, Vec<_>) = gone.into_iter().partition(|(_, marked)| *marked);
+    let since = kv::get_doc(store, "cache_docs", UNKNOWN_SINCE.into()).await.ok().flatten().unwrap_or_default();
+    let (due, kept) = long_missing(unknown.into_iter().map(|(id, _)| id).collect(), &since, now());
+    if since != Value::Object(kept.clone()) {
+        // Not saved: the month starts with the next pass.
+        let _ = kv::set_doc(store, "cache_docs", UNKNOWN_SINCE.into(), Value::Object(kept)).await;
+    }
     let clear = move || {
-        let doomed: Vec<PathBuf> =
-            folders.into_iter().filter(|folder| gone.iter().any(|(id, marked)| *id == id_of(folder) && (*marked || long_unused(folder)))).collect();
+        let goes = |folder: &PathBuf| {
+            let id = id_of(folder);
+            marked.iter().any(|(gone, _)| *gone == id) || (due.contains(&id) && long_unused(folder))
+        };
+        let doomed: Vec<PathBuf> = folders.into_iter().filter(goes).collect();
         let _ = remove_chat_files(doomed.clone());
         doomed.iter().filter(|folder| !folder.exists()).count()
     };
@@ -207,8 +230,19 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_folder_waits_a_month_and_an_unimported_chat_stays() {
+    fn the_month_starts_when_the_chat_is_first_missed_and_ends_when_it_is_back() {
+        let since = json!({"old": 1.0, "back": 1.0});
+        let (due, kept) = long_missing(vec!["new".into(), "old".into()], &since, UNKNOWN_KEEP.as_secs_f64() + 2.0);
+        assert_eq!(due, ["old"]);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["new", "old"]);
+        assert!(long_missing(vec!["old".into()], &Value::Null, now()).0.is_empty(), "nothing remembered: the month starts now");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_folder_waits_a_month_and_an_unimported_chat_stays() {
         let root = std::env::temp_dir().join(format!("ducky-unknown-chat-{}", crate::api::uuid4()));
+        fs::create_dir_all(&root).unwrap();
+        let api = Api::new(Arc::new(Repos::new(root.clone())), Default::default());
         let aged = |path: &Path| {
             let old = SystemTime::now() - DAY * 40;
             // A folder's own time can only be set through a handle Windows opens for folders.
@@ -224,9 +258,18 @@ mod tests {
         let legacy = folder(&put(&root, "Isle_1", "legacy", "a.png", b"x", 40));
         fs::write(legacy.join("conversation.json"), "{}").unwrap();
         for path in [&old, &fresh, &legacy] {
+            aged(&path.join("attachments"));
             aged(path);
         }
         assert!(long_unused(&old) && !long_unused(&fresh) && !long_unused(&legacy));
-        fs::remove_dir_all(root).unwrap();
+        // Old files, but the chat is missed for the first time: ducky.db may be an older copy.
+        assert_eq!(pass(&api, Duration::ZERO).await["folders"], json!(0));
+        assert!(old.is_dir());
+        let store = api.repos.store().await.unwrap();
+        let missed = now() - 31.0 * DAY.as_secs_f64();
+        kv::set_doc(store, "cache_docs", UNKNOWN_SINCE.into(), json!({"old": missed, "fresh": missed, "legacy": missed})).await.unwrap();
+        assert_eq!(pass(&api, Duration::ZERO).await["folders"], json!(1));
+        assert!(!old.exists() && fresh.is_dir() && legacy.is_dir());
+        let _ = fs::remove_dir_all(root);
     }
 }
