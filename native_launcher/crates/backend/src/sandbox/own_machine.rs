@@ -232,11 +232,14 @@ fn remove_later(chat: &str, yes: bool) -> Value {
 /// Blocks: stops the machine, removes it, its folder and the records of its volumes.
 fn remove_now(chat: &str, yes: bool) -> OwnRemoval {
     let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    let app_data = crate::app_data_dir();
     let Some(machine) = Machine::own(chat) else { return OwnRemoval::Gone(Vec::new()) };
-    if !machine.root(&crate::app_data_dir()).is_dir() {
+    if !machine.root(&app_data).is_dir() {
         return OwnRemoval::Gone(Vec::new());
     }
+    let note = left_note(&app_data, chat);
     let gone = crate::cli::remove_own_machine(&machine, yes, || vm::retire(&machine).map_err(|e| e.to_string()));
+    note_again(&app_data, chat, note.as_ref(), &gone);
     if let OwnRemoval::Gone(volumes) = &gone {
         let forgot = super::containers::live_volumes().and_then(|store| {
             let mut volumes = volumes.clone();
@@ -269,6 +272,25 @@ pub fn chat_deleted(chat: &str, title: &str) {
     note(&[], "Ducky has not finished removing it");
     if let OwnRemoval::Kept(volumes, why) = remove_now(chat, false) {
         note(&volumes, &why);
+    }
+}
+
+/// The note of a deleted chat's machine, read before a removal that may take it along.
+fn left_note(app_data: &Path, chat: &str) -> Option<Value> {
+    let machine = Machine::own(chat)?;
+    serde_json::from_slice(&std::fs::read(machine.root(app_data).join(LEFT)).ok()?).ok()
+}
+
+/// A removal that stopped half-way (Windows still holds a file of the machine a moment after it
+/// is gone) may have deleted the note with part of the folder. A deleted chat's machine that stays
+/// is noted again, so it is still listed and the person's next remove can finish it.
+fn note_again(app_data: &Path, chat: &str, note: Option<&Value>, gone: &OwnRemoval) {
+    let (Some(note), OwnRemoval::Kept(volumes, why)) = (note, gone) else { return };
+    if !Machine::own(chat).is_some_and(|machine| machine.root(app_data).is_dir()) {
+        return;
+    }
+    if let Err(error) = leave_in(app_data, chat, note["title"].as_str().unwrap_or_default(), volumes, why) {
+        tracing::warn!(%error, chat, "a deleted chat's machine that stayed could not be noted again");
     }
 }
 
@@ -421,6 +443,29 @@ mod tests {
         assert_eq!(shown_in(&data, "chat-b", Os::Linux)["left"], json!([]), "a living chat's machine is not left over");
         leave_in(&data, "chat-a", "My shop", &["ducky-vol-chat-a.shop.shop_db".into()], "it holds saved data").unwrap();
         assert_eq!(shown_in(&data, "chat-b", Os::Linux)["left"], json!([{"chat_id": "chat-a", "title": "My shop", "volumes": ["shop_db"], "why": "it holds saved data"}]));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_removal_that_stops_half_way_leaves_the_machine_listed() {
+        let data = scratch("half");
+        std::fs::create_dir_all(data.join("machines").join("chat-a")).unwrap();
+        leave_in(&data, "chat-a", "My shop", &[], "Ducky has not finished removing it").unwrap();
+        let note = left_note(&data, "chat-a");
+        assert_eq!(note.as_ref().map(|note| note["title"].clone()), Some(json!("My shop")));
+        // The folder's delete took the note and stopped at a file Windows still held.
+        std::fs::remove_file(data.join("machines").join("chat-a").join(LEFT)).unwrap();
+        let why = "The process cannot access the file because it is being used by another process";
+        note_again(&data, "chat-a", note.as_ref(), &OwnRemoval::Kept(Vec::new(), why.into()));
+        assert_eq!(shown_in(&data, "chat-b", Os::Windows)["left"], json!([{"chat_id": "chat-a", "title": "My shop", "volumes": [], "why": why}]));
+        // Gone, or never a deleted chat's: nothing is written, and no folder made.
+        std::fs::remove_dir_all(data.join("machines").join("chat-a")).unwrap();
+        note_again(&data, "chat-a", note.as_ref(), &OwnRemoval::Kept(Vec::new(), why.into()));
+        assert!(!data.join("machines").join("chat-a").exists());
+        std::fs::create_dir_all(data.join("machines").join("chat-b")).unwrap();
+        note_again(&data, "chat-b", None, &OwnRemoval::Kept(Vec::new(), why.into()));
+        note_again(&data, "chat-b", note.as_ref(), &OwnRemoval::Gone(Vec::new()));
+        assert_eq!(shown_in(&data, "chat-c", Os::Windows)["left"], json!([]));
         let _ = std::fs::remove_dir_all(&data);
     }
 
