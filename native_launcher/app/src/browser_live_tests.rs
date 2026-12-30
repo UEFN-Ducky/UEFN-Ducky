@@ -296,7 +296,7 @@ impl Pc {
             assert_eq!(failed, "", "{tab}");
             title.starts_with("DONE").then_some(title)
         });
-        title.unwrap_or_else(|| panic!("no answer: {:?}", with(|p| p.get(tab).map(|x| x.state()))))
+        title.unwrap_or_else(|| panic!("no answer: {:?}, asked: {:?}", with(|p| p.get(tab).map(|x| x.state())), self.site.asked()))
     }
 
     /// Ducky closes as it does for the person, and the browser lets go of its folder. False: it

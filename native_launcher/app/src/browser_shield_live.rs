@@ -19,18 +19,23 @@ use super::live::*;
 use super::*;
 
 /// A page and a frame on another site, each asking an ad host and a plain one. Answers the
-/// page's address; the paths asked are `/ad-<tag>-page`, `/ok-<tag>-page`, `-frame` alike.
+/// page's address; the paths asked are `/ad-<tag>-page`, `/ok-<tag>-page`, `-frame` alike. Until
+/// it says DONE the title lists what is over: a page that hangs says where.
 fn ads_page(pc: &Pc, tag: &str) -> String {
     let fetches = |at: &str| {
-        format!(
-            "Promise.allSettled([fetch('http://doubleclick.net/ad-{tag}-{at}',{{mode:'no-cors'}}),\
-             fetch('http://plain.example/ok-{tag}-{at}',{{mode:'no-cors'}})])"
-        )
+        let ask = |host: &str, kind: &str| {
+            format!("fetch('http://{host}/{kind}-{tag}-{at}',{{mode:'no-cors'}}).catch(()=>0).then(()=>got('{kind}-{at}'))")
+        };
+        format!("Promise.all([{},{}])", ask("doubleclick.net", "ad"), ask("plain.example", "ok"))
     };
-    let frame = format!("<!doctype html><script>{}.then(()=>parent.postMessage('done','*'))</script>", fetches("frame"));
+    let frame = format!(
+        "<!doctype html><script>const got=what=>parent.postMessage(what,'*');got('frame');{}.then(()=>got('done'))</script>",
+        fetches("frame")
+    );
     pc.site.set(&format!("/frame-{tag}"), "", &frame);
     let page = format!(
-        "<!doctype html><title>x</title><script>Promise.all([{},new Promise(r=>addEventListener('message',r))])\
+        "<!doctype html><title>x</title><script>const got=what=>{{document.title+=' '+what}};\
+         Promise.all([{},new Promise(r=>addEventListener('message',e=>e.data==='done'?r():got(e.data)))])\
          .then(()=>document.title='DONE')</script><iframe src=\"http://frames.example/frame-{tag}\"></iframe>",
         fetches("page")
     );
