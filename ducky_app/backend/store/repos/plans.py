@@ -94,9 +94,12 @@ def plan_delete(project_id: str, key: str) -> bool:
     return cur.rowcount > 0
 
 
-def plan_docs(project_id: str, kind: str) -> list[tuple[str, dict[str, Any]]]:
+def plan_docs(project_id: str, kind: str, *, naming: list[str] | None = None) -> list[tuple[str, dict[str, Any]]]:
+    """Every plan of *kind*, or only those whose text has one of the ids in *naming*."""
+    named = "" if naming is None else f" AND ({' OR '.join(['instr(doc, ?)>0'] * len(naming)) or '0'})"
     rows = db.connect().execute(
-        "SELECT key, doc FROM plans WHERE project_id=? AND kind=? ORDER BY key", (project_id, kind)
+        f"SELECT key, doc FROM plans WHERE project_id=? AND kind=?{named} ORDER BY key",  # noqa: S608 — placeholders only
+        (project_id, kind, *(naming or [])),
     ).fetchall()
     return [(str(k), json.loads(d)) for k, d in rows]
 

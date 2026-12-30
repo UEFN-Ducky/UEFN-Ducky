@@ -1489,9 +1489,11 @@ def assigned_plan_view(chat_id: str, project_root: str | None = None, *,
     ids = _chat_and_group_ids(chat_id, project_root)
     if not ids:
         return None
+    # Only the plans that name one of these chats: every turn start asks this, and reading all
+    # plans with their chats' titles was 1,500 small reads, seconds while other agents work.
     # Stored plans may outlive their owner chats. They are retained records,
     # not active assignments, and must not shadow a surviving coordinator.
-    plans = [p for p in list_plans(project_root)
+    plans = [p for p in list_plans(project_root, naming=ids)
              if str(p.get("chat_id") or "") != ids[0]
              and p.get("status") != "archived"
              and load_conversation_meta(str(p.get("chat_id") or ""), project_root=project_root) is not None]
@@ -1605,9 +1607,10 @@ def _two_plans_message(chat_id: str, by_plan: dict[str, tuple[dict[str, Any], li
     )
 
 
-def list_plans(project_root: str | None = None) -> list[dict[str, Any]]:
+def list_plans(project_root: str | None = None, *, naming: list[str] | None = None) -> list[dict[str, Any]]:
     """List chat plans: every one in the database (they follow their duckies, not a
-    project); the files store lists the active (or given) project's."""
+    project); the files store lists the active (or given) project's. ``naming``: the database
+    leaves out plans whose text has none of these ids."""
     from frontend.ui_web.chats.conversations import conversation_title
 
     root = _resolve_project_root(project_root)
@@ -1617,7 +1620,7 @@ def list_plans(project_root: str | None = None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     sources: list[tuple[str, dict[str, Any]]] = []
     if _use_db():
-        sources = _repo(root).plan_docs(_project_id(root), "project")
+        sources = _repo(root).plan_docs(_project_id(root), "project", naming=naming)
     else:
         try:
             directory = _plans_dir(root, create=False)

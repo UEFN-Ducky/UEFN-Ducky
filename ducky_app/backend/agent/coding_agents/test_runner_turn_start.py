@@ -121,6 +121,15 @@ def test_a_finished_turn_frees_its_chat_without_a_gc_pass(turn, monkeypatch) -> 
         gc.enable()
 
 
+def test_an_adapters_quicker_look_is_used_before_a_turn(turn, monkeypatch) -> None:
+    run, seen = turn
+    adapter = runner.get_adapter("codex")
+    adapter.detect_for_turn = lambda _: SimpleNamespace(available=False, status="gone")
+    assert run()["error"] == "gone" and "prompt" not in seen
+    del adapter.detect_for_turn
+    assert run()["ok"] is True
+
+
 def test_a_big_edit_reaches_the_window_without_its_texts(turn, monkeypatch) -> None:
     run, seen = turn
     checkpoints: list = []

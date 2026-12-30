@@ -15,6 +15,10 @@ the longest silence and what that one waited on, for the anonymous turn.wait cou
 Before the CLI starts, ``set_step`` names the setup step running (login check, prompt build...).
 A step quiet for ``step_after_s`` is shown; one quiet for ``stuck_after_s`` calls ``on_stuck``
 once, unless it was set with ``can_stop=False`` (a login that waits on the person).
+
+Where a turn's start goes: each step (and ``stage``, for a part too short to show) is timed,
+and the first output writes them to the perf log as ``turn_start`` (all of it) and
+``turn_start:<stage>``, so ``ducky_perf_report`` shows the typical and slow time of each.
 """
 
 from __future__ import annotations
@@ -78,6 +82,9 @@ class StallNotice:
         self.step = ""
         self._can_stop = True
         self._fired = False
+        # The start's finished stages (name, seconds), and the one running now since when.
+        self._stages: list[tuple[str, float]] = []
+        self._stage, self._stage_at = "setup", self._began
 
     def set_step(self, step: str, *, can_stop: bool = True) -> None:
         """Name the setup step now running; "" once the CLI is launching."""
@@ -85,6 +92,31 @@ class StallNotice:
             now = self._clock()
             self._gap(now)
             self.step, self._can_stop, self._last = step, can_stop, now
+            self._next_stage(step or "launch", now)
+
+    def stage(self, name: str, *, before_s: float = 0.0) -> None:
+        """The part of the start running from here on, for the perf log only. ``before_s``: seconds
+        the message waited before this turn's code ran, a stage of its own ("before the turn")."""
+        with self._lock:
+            if before_s > 0 and self._first is None:
+                self._stages.append(("before the turn", before_s))
+            self._next_stage(name, self._clock())
+
+    def _next_stage(self, name: str, now: float) -> None:
+        if self._first is None:
+            self._stages.append((self._stage, now - self._stage_at))
+            self._stage, self._stage_at = name, now
+
+    def _report_start(self, stages: list[tuple[str, float]]) -> None:
+        """The first output came: the start's stages to the perf log. Names and times only."""
+        from frontend.perf_trace import trace
+
+        took: dict[str, float] = {}
+        for name, seconds in stages:
+            took[name] = took.get(name, 0.0) + seconds
+        trace("turn_start", self.label, sum(took.values()) * 1000.0)
+        for name, seconds in took.items():
+            trace(f"turn_start:{name}", self.label, seconds * 1000.0)
 
     def wrap(self, push: PushFn) -> PushFn:
         self._push = push
@@ -99,10 +131,13 @@ class StallNotice:
 
     def observe(self, event: dict[str, Any]) -> None:
         kind = str(event.get("type") or "")
+        started: list[tuple[str, float]] = []
         with self._lock:
             now = self._clock()
             self._gap(now)
             if self._first is None and kind in ("text_delta", "thinking", "tool"):
+                self._next_stage("", now)
+                started, self._stages = self._stages, []
                 self._first = now - self._began
             self._last = now
             named = event.get("waiting") if kind == "status" else None
@@ -114,6 +149,11 @@ class StallNotice:
             elif kind == "tool_done" and self._pending:
                 # Chips pair positionally: the oldest open one closes first.
                 self._pending.pop(0)
+        if started:
+            try:
+                self._report_start(started)
+            except Exception:  # noqa: BLE001 - a measurement must never break the turn
+                pass
 
     def _gap(self, now: float) -> None:
         """Under the lock, before ``_last`` moves: keep the longest silence and what it waited on."""

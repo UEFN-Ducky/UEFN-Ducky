@@ -69,6 +69,26 @@ def test_a_member_sees_its_groups_part(team) -> None:
     assert plans.assigned_plan_view("outsider", project_root=team) is None
 
 
+def test_only_plans_that_name_the_chat_are_read(tmp_path, monkeypatch) -> None:
+    # Every turn start asks for the team's plan: all plans and their chats' titles were read.
+    from backend.store.repos import plans as repo
+
+    monkeypatch.setattr(chat_convs, "load_conversation_meta",
+                        lambda cid, project_root=None: SimpleNamespace(parent_conv_id=""))
+    titles: list[str] = []
+    monkeypatch.setattr(chat_convs, "conversation_title", lambda cid, project_root=None: titles.append(cid) or "")
+    for i in range(30):
+        repo.plan_put(repo.ONE_LIST_PROJECT, f"other{i}", "project",
+                      {"id": f"o{i}", "chat_id": f"other{i}", "nodes": [{"id": "x", "content": "x", "assignee": "someone"}]})
+    repo.plan_put(repo.ONE_LIST_PROJECT, "lead", "project",
+                  {"id": "p", "chat_id": "lead", "title": "T", "nodes": [{"id": "mine", "content": "M", "assignee": "builder"}]})
+    view = plans.assigned_plan_view("builder", project_root=str(tmp_path))
+    assert view["assigned_from"]["node_id"] == "mine" and titles == ["lead"]
+    assert plans.assigned_plan_view("nobody", project_root=str(tmp_path)) is None and titles == ["lead"]
+    assert len(plans.list_plans(str(tmp_path))) >= 31  # the whole list is still whole
+    assert repo.plan_docs(repo.ONE_LIST_PROJECT, "project", naming=[]) == []
+
+
 def test_the_most_specific_owner_wins(team) -> None:
     plans.update_node("coord", "a", assignee="group-a", project_root=team)
     plans.update_node("coord", "a2", assignee="builder", project_root=team)

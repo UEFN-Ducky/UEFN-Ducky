@@ -691,6 +691,21 @@ def _ids(argv: list[str], flag: str) -> set[str]:
     return out
 
 
+def _short_thread_waits() -> None:
+    """Every coding agent's turn runs in this one process. A turn's start is hundreds of short
+    file and database reads, and after each one it waits for its turn at the interpreter while
+    any other thread computes: Python's 5 ms, on Windows' coarse clock about 100 ms for opening
+    and reading one small file beside one busy thread. With 1 ms and Windows' 1 ms clock it is 9.
+
+    Never below 1 ms: Windows waits in whole milliseconds, so less is no wait at all, and every
+    waiting thread then takes a processor core for itself (12 threads: 7 cores)."""
+    sys.setswitchinterval(0.001)
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.WinDLL("winmm").timeBeginPeriod(1)  # for this process, until it ends
+
+
 def main(argv: list[str] | None = None) -> int:
     """``--plugin-host [--only a,b] [--skip c]``. stdout is the contract's: what a plugin
     prints goes to stderr instead."""
@@ -701,6 +716,7 @@ def main(argv: list[str] | None = None) -> int:
     # app's frontend/__main__.py sets the same), and the request pipe is off descriptor 0
     # (private_stdin below), so nothing waits on its lock either.
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    _short_thread_waits()
     only, skip = _ids(argv, "--only"), _ids(argv, "--skip")
     out = sys.stdout
     sys.stdout = sys.stderr

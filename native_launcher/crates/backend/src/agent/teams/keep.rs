@@ -44,6 +44,9 @@ const DORMANT_S: f64 = 2.0 * 3600.0;
 /// save is never final.
 const TICK_S: u64 = 60;
 static TICKING: AtomicBool = AtomicBool::new(false);
+/// A plan was saved or a turn ended: the ticker makes a pass now. Any number of asks during a
+/// pass are one more pass after it.
+static SOON: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn archived(chat: &Value) -> bool {
     s(&chat["folder_id"]).trim() == "archive"
@@ -301,15 +304,30 @@ async fn long_jobs() -> BTreeSet<String> {
 
 /// After a plan save (`plan_updated`), and so after a newly seated member is assigned:
 /// a finished plan's members are forgotten, then every kept plan's members start or wait.
+/// The ticker makes that pass: a save holds its plan's lock, and with the pass inside it
+/// every teammate's tick waited for all chats, plans and replies to be read (up to 12 s).
+/// Without a ticker (a backend that serves no app) the pass runs here.
 pub async fn keep_members(api: &Api, saved: &Value) {
     if FINISHED.contains(&s(&saved["status"]).trim().to_lowercase().as_str()) {
         forget(&s(&saved["chat_id"]));
     }
-    keep(api).await;
+    if TICKING.load(Ordering::SeqCst) {
+        SOON.notify_one();
+    } else {
+        keep(api).await;
+    }
+}
+
+/// The ticker's next pass: true for the regular tick, false for one asked for.
+async fn next_pass(tick: &mut tokio::time::Interval, soon: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        _ = tick.tick() => true,
+        () = soon.notified() => false,
+    }
 }
 
 /// One keeper pass: members start or continue, then a lead whose team can't move is woken.
-/// Runs after a plan save, at a turn's end and every [`TICK_S`].
+/// Runs after a plan save, at a turn's end and every [`TICK_S`], one pass at a time.
 /// ponytail: reads every chat on each pass; a cached roster when saves get hot.
 pub async fn keep(api: &Api) {
     let (now, chats) = (crate::store::now(), all_chats(api).await);
@@ -419,16 +437,20 @@ pub fn start_ticker(api: Arc<Api>) {
         return;
     }
     let api = Arc::downgrade(&api);
+    // `SOON` keeps an ask that comes before the first pass.
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(TICK_S));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await; // the first tick is immediate: give the app a minute to settle
         loop {
-            tick.tick().await;
+            let regular = next_pass(&mut tick, &SOON).await;
             let Some(api) = api.upgrade() else { break };
-            retry_reports(&api).await;
+            if regular {
+                retry_reports(&api).await;
+            }
             keep(&api).await;
         }
+        TICKING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -526,6 +548,40 @@ mod tests {
             plan["nodes"][0]["children"][1]["status"] = json!(end);
             assert_eq!(woken(&plan, 200.0), ["m2"], "{end}");
         }
+    }
+
+    #[tokio::test]
+    async fn asks_during_a_pass_are_one_more_pass_and_the_regular_tick_goes_on() {
+        let soon = tokio::sync::Notify::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        assert!(next_pass(&mut tick, &soon).await); // the first tick is immediate
+        for _ in 0..5 {
+            soon.notify_one(); // five teammates tick a step while a pass runs
+        }
+        assert!(!next_pass(&mut tick, &soon).await, "asked for: it comes before the regular tick");
+        assert!(next_pass(&mut tick, &soon).await, "nobody asked again: the next one is the regular tick");
+    }
+
+    #[test]
+    fn a_member_out_of_startable_steps_goes_on_at_once_when_one_is_freed() {
+        use crate::agent::turn::keeper::Keeper;
+        let step = |id: &str, after: Value| json!({"id": id, "content": id, "status": "pending", "after": after, "children": []});
+        let mut plan = json!({"id": "p", "chat_id": "lead", "title": "Ship", "status": "open", "nodes": [
+            {"id": "build", "content": "Build", "status": "pending", "assignee": "m1", "children": [step("b1", json!([]))]},
+            {"id": "docs", "content": "Docs", "status": "pending", "assignee": "m2", "children": [step("d1", json!([])), step("d2", json!(["b1"]))]},
+        ]});
+        let chats = ["lead", "m1", "m2"].map(|id| (id.to_string(), json!({"id": id})));
+        let (mut keeper, mut world) = (Keeper::default(), World { chats: HashMap::from(chats), ..World::default() });
+        let mut woken = |plan: &Value, busy: &[&str], now: f64| {
+            let busy = busy.iter().map(ToString::to_string).collect();
+            keeper.dispatch_members(std::slice::from_ref(plan), &busy, now, &mut world).0
+        };
+        assert_eq!(woken(&plan, &["m1"], 0.0), ["m2"]);
+        assert!(woken(&plan, &["m1", "m2"], 5.0).is_empty(), "both work");
+        plan["nodes"][1]["children"][0]["status"] = json!("completed");
+        assert!(woken(&plan, &["m1"], 10.0).is_empty(), "m2 ended: its other step waits for b1");
+        plan["nodes"][0]["children"][0]["status"] = json!("completed");
+        assert_eq!(woken(&plan, &[], 12.0), ["m2"], "freed two seconds later: no 90 s hold");
     }
 
     #[test]
