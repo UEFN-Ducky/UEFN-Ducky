@@ -36,8 +36,9 @@ const FREE_WAIT: Duration = Duration::from_secs(10);
 /// A file in a folder to delete may be in use this long: a virus scanner's look, or the
 /// browser's last process.
 const IN_USE_WAIT: Duration = Duration::from_secs(5);
-/// Less when Ducky ends; what stays open then the helper locks.
-const END_WAIT: Duration = Duration::from_secs(3);
+/// Less when Ducky ends; what stays open then the helper locks. Not in a test: the helper waits
+/// for the end of the test program itself, so a browser slow to close would stay unlocked there.
+const END_WAIT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 3 });
 
 const LOCKED: &str = "Open them with Windows Hello: your face, fingerprint or PIN.";
 const LOCKING: &str = "Locking your Browser logins…";

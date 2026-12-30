@@ -101,7 +101,9 @@ impl Site {
 }
 
 fn serve(mut conn: TcpStream, site: &Site) {
-    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    // The browser opens connections before it needs them. Closed after a few seconds, one can go
+    // just as a frame is asked for on it, and the page would wait for that frame for ever.
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(60)));
     let (mut head, mut buf) = (Vec::new(), [0u8; 4096]);
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
         match conn.read(&mut buf) {
