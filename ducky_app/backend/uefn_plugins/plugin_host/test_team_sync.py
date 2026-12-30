@@ -52,8 +52,9 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
     before = sys.getswitchinterval()
     try:
         assert sidecar.main(argv) == 0
-        # A turn's short reads never wait long behind another agent's thread.
-        assert sys.getswitchinterval() <= 0.001
+        # A turn's short reads never wait long behind another agent's thread, and a waiting
+        # thread really waits: under a millisecond Windows doesn't, it spins.
+        assert sys.getswitchinterval() == pytest.approx(0.001)
     finally:
         sys.setswitchinterval(before)
     thread = team_sync._STATE["thread"]
