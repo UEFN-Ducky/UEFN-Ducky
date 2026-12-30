@@ -354,6 +354,9 @@ pub struct Session {
     pub own: bool,
     /// Started inside the sandbox walls (its program is Ducky's walls helper).
     walled: bool,
+    /// The Linux box its shell runs in (`ducky-<chat>`). What runs there is no process of this PC:
+    /// `pid` is the Podman client.
+    boxed: Option<String>,
     /// `pid` is Git Bash's launcher, not the shell ([`super::shells::is_launcher`]).
     launcher: bool,
     /// An agent's terminal: its shell's job, in the memory budget agent terminals share
@@ -448,6 +451,7 @@ impl Session {
             pid,
             own,
             walled: argv.get(1).is_some_and(|word| word == crate::sandbox::walls::wrapper::HELPER),
+            boxed: crate::sandbox::vm::shell::box_of(argv).map(String::from),
             launcher: super::shells::is_launcher(program),
             guard,
             console,
@@ -525,6 +529,14 @@ impl Session {
         state.busy || (state.alive && self.shell == "powershell" && !state.bg_tags.is_empty())
     }
 
+    /// The Linux box this terminal needs up now: a command runs in it, or it is the person's own
+    /// open shell.
+    pub fn works_in_box(&self) -> Option<&str> {
+        let boxed = self.boxed.as_deref()?;
+        let state = self.state();
+        (state.alive && (!self.agent || state.busy || !state.bg_tags.is_empty())).then_some(boxed)
+    }
+
     pub fn last_activity(&self) -> f64 {
         self.state().last_activity
     }
@@ -546,8 +558,9 @@ impl Session {
             return Some(false);
         }
         let since = now() - state.bg_typed_at;
-        // A PowerShell run may have no process at all; elsewhere one shows up soon.
-        let unmarked = !state.bg_tags.is_empty() && (self.shell == "powershell" || since < BG_UNSEEN_S);
+        // A PowerShell run may have no process at all and a box's is never on this PC; elsewhere
+        // one shows up soon.
+        let unmarked = !state.bg_tags.is_empty() && (self.shell == "powershell" || self.boxed.is_some() || since < BG_UNSEEN_S);
         let alive = background_under(self.launcher, unmarked, &state.bg_before, procs, i64::from(self.pid), since);
         if alive == Some(false) {
             state.ran_background = false;
@@ -1300,6 +1313,31 @@ mod tests {
         }
         let after = session.run_command("echo after", false, 60.0).await;
         assert!(after["exit_code"] == 0 && after["output_tail"].as_str().unwrap_or_default().contains("after"), "{after}");
+        session.kill();
+    }
+
+    /// A box's processes are not in the PC's list: after a minute its background command counted
+    /// as ended, and the terminal was closed under it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_in_a_box_is_work_until_its_end_mark() {
+        // Read as a box's `podman exec … ducky-chat-1 bash -l`; in truth a plain bash.
+        let argv = ["bash", "-c", "exec bash --norc", "exec", "ducky-chat-1", "bash", "-l"].map(String::from);
+        let session = Session::spawn(&argv, "bash", ".", "", true, true, &[]).unwrap();
+        assert_eq!(session.works_in_box(), None, "an agent's shell at its prompt");
+        assert_eq!(session.run_command("sleep 3", true, 0.0).await["status"], "running");
+        session.state().bg_typed_at -= 2.0 * BG_UNSEEN_S;
+        let client = named_procs(&[(i64::from(session.pid), 1, "podman", 1.0)]);
+        assert_eq!((session.background_alive(&client), session.works_in_box()), (Some(true), Some("ducky-chat-1")));
+        let until = now() + 60.0;
+        while session.works_in_box().is_some() {
+            assert!(now() < until, "it ended: {:?}", session.tail(2000));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(session.background_alive(&client), Some(false));
+        let person = Session::spawn(&argv, "bash", ".", "", false, true, &[]).unwrap();
+        assert_eq!(person.works_in_box(), Some("ducky-chat-1"), "the person's own shell is not ended under them");
+        person.kill();
         session.kill();
     }
 

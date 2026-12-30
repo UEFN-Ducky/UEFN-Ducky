@@ -6,7 +6,7 @@
 //! | step | filter | runs |
 //! |---|---|---|
 //! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled bash is PowerShell , `c16_` closed loopback and `c17_` plain npm (Windows) |
-//! | S9.13 | `tools::review_` | E21, E22 and the six review checks |
+//! | S9.13 | `tools::review_` | E21, E22 and the seven review checks |
 //! | OS17 | `tools::os_` | a sandbox set to run as Ubuntu (needs Ducky's Linux VM) |
 //!
 //! `tools::` runs both. [`FILTERS`] holds the same table, and a plain test checks that each
@@ -66,7 +66,7 @@ const SHARED: &str = "WALLS_LIVE_TOOLS_SHARED";
 
 /// Cases whose subject is the VM itself: on a machine with no native walls they run against
 /// the VM that was set up, or end "unsupported here" with the product's reason (`can`).
-const VM_SUBJECT: [&str; 2] = ["review_a_stack_keeps_the_vm_up", "review_a_vm_left_running_stops"];
+const VM_SUBJECT: [&str; 3] = ["review_a_stack_keeps_the_vm_up", "review_a_vm_left_running_stops", "review_a_quiet_command_keeps_the_vm_up"];
 
 /// Cases that run a sandbox as a Linux box: they need a Linux VM on every PC, native walls or
 /// not, so they run in the data folder whose VM was set up whenever `WALLS_LIVE_DATA` names
@@ -74,11 +74,12 @@ const VM_SUBJECT: [&str; 2] = ["review_a_stack_keeps_the_vm_up", "review_a_vm_le
 const OS_BOX: [&str; 4] = ["os_ubuntu_is_really_ubuntu", "os_choice_keeps_the_work_files", "os_ubuntu_is_still_walled", "os_back_to_this_pc"];
 
 /// The review cases that start a container, stack or image build: they need a container
-/// engine on every PC (the two [`VM_SUBJECT`] cases among them), so like [`OS_BOX`] they run
+/// engine on every PC (the [`VM_SUBJECT`] cases among them), so like [`OS_BOX`] they run
 /// in the data folder whose VM was set up whenever `WALLS_LIVE_DATA` names one.
-const ENGINE_REVIEW: [&str; 6] = [
+const ENGINE_REVIEW: [&str; 7] = [
     "review_a_stack_keeps_the_vm_up",
     "review_a_vm_left_running_stops",
+    "review_a_quiet_command_keeps_the_vm_up",
     "review_short_names_resolve",
     "review_a_stack_binds_a_sandbox_folder",
     "review_memory_follows_the_pc",
@@ -226,6 +227,9 @@ cases! {
         Phase { name: "start", timeout: Duration::from_secs(15 * 60), killed: true },
         Phase { name: "check", timeout: Duration::from_secs(15 * 60), killed: false },
     ], env IDLE_20 => review_vm_left_running;
+    /// A command that prints nothing, then a started program, keep the VM up past its idle limit;
+    /// once both are gone it stops.
+    review_a_quiet_command_keeps_the_vm_up [ANY_HOST] one(40), env IDLE_20 => review_quiet_command;
     /// `image='busybox'`, `FROM busybox` and `bitnami/git` resolve on Docker Hub, no prompt (S7.11).
     review_short_names_resolve [ANY_HOST] one(20) => review_short_names;
     /// A compose bind `./data:/data` and a kube `hostPath` land in `work` (S7.12).
@@ -844,6 +848,24 @@ fn review_vm_left_running(s: &Sbx) -> Case {
         backend::sandbox::vm::idle::health_snapshot(),
         crate::guests::vm_holders()
     );
+    Ok(())
+}
+
+fn review_quiet_command(s: &Sbx) -> Case {
+    s.need_engine()?;
+    let _choice = s.choose_os("ubuntu")?;
+    s.run_in_box("true")?;
+    // The 20 s idle limit and two 30 s idle looks, not a word printed.
+    let out = s.run_in_box(&format!("sleep 75; echo walls-live-still-here; {WHERE}"))?;
+    assert!(out.contains("walls-live-still-here"), "the command lost its machine: {out}");
+    assert_eq!(where_it_ran(&out), "in=box", "{out}");
+    let launched = s.call("launch", json!({"program": "sleep", "args": ["3600"], "name": "quiet"}));
+    assert_eq!(launched["ok"], true, "launch: {launched}");
+    std::thread::sleep(Duration::from_secs(75));
+    assert!(s.vm_running(), "the VM stopped under a started program");
+    s.call("stop", json!({"pid": launched["pid"]}));
+    let stopped = s.poll(Duration::from_secs(180), || (!s.vm_running()).then_some(()));
+    assert!(stopped.is_some(), "the VM stayed up with nothing working in it\n{}", crate::guests::vm_holders());
     Ok(())
 }
 
@@ -1920,6 +1942,7 @@ mod plain {
             "review_inherited_handle",
             "review_a_stack_keeps_the_vm_up",
             "review_a_vm_left_running_stops",
+            "review_a_quiet_command_keeps_the_vm_up",
             "review_short_names_resolve",
             "review_a_stack_binds_a_sandbox_folder",
             "review_memory_follows_the_pc",
@@ -1931,7 +1954,7 @@ mod plain {
         for name in VM_SUBJECT.iter().chain(&OS_BOX).chain(&ENGINE_REVIEW) {
             assert!(NAMES.contains(name), "{name} is not a case");
         }
-        // The engine review cases are the six that start with the engine check, the two
+        // The engine review cases are those that start with the engine check, the
         // VM-subject ones among them; each gets the set-up VM's folder when one is named.
         assert!(VM_SUBJECT.iter().all(|n| ENGINE_REVIEW.contains(n)));
         let check = concat!("    s.need_", "engine()?;\n");
@@ -1997,7 +2020,7 @@ mod plain {
         let s99 = NAMES.iter().filter(|n| test_path(n).contains("tools::c")).count();
         assert_eq!(s99, 18, "S9.9 runs C1–C14 (C13 twice), c15 walled sh, c16 closed loopback and c17 plain npm");
         let review = NAMES.iter().filter(|n| test_path(n).contains("tools::review_")).count();
-        assert_eq!(review, 8, "S9.13 runs E21, E22 and the six review checks");
+        assert_eq!(review, 9, "S9.13 runs E21, E22 and the seven review checks");
         let os = NAMES.iter().filter(|n| test_path(n).contains("tools::os_")).count();
         assert_eq!(os, 5, "OS17 runs the five Ubuntu-box cases");
         for name in ["os_ubuntu_is_really_ubuntu", "os_choice_keeps_the_work_files", "os_ubuntu_is_still_walled", "os_back_to_this_pc", "os_no_choice_changes_nothing"] {

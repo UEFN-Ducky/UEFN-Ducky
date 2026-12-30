@@ -1868,6 +1868,11 @@ impl Manager {
         });
     }
 
+    /// The Linux boxes terminals need up now ([`Session::works_in_box`]).
+    pub fn boxes_at_work(&self) -> Vec<String> {
+        locked(&self.sessions).iter().filter_map(|e| e.session.works_in_box().map(String::from)).collect()
+    }
+
     /// Chats with a background command still running (the keeper's `_long_job_chats`).
     pub async fn background_chats(&self) -> std::collections::BTreeSet<String> {
         let mine: Vec<(Arc<Session>, String)> = locked(&self.sessions).iter().filter(|e| !e.chat.is_empty()).map(|e| (Arc::clone(&e.session), e.chat.clone())).collect();

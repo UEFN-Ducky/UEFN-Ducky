@@ -148,7 +148,7 @@ pub const MANIFEST: &[Group] = &[
     group("native::local_servers::", ANY_HOST, "native walls + the local-servers grant", "PC servers closed by default, allowed per sandbox, secret required, agents can't allow", 5, "its DataRoot; the grant is forgotten"),
     group("native::review::", ANY_HOST, "native walls", "E21, E22: shared build folder, inherited handle", 3, "its DataRoot"),
     group("tools::c", ANY_HOST, "native walls + sandbox tools in-process", "agent tools C1–C16 (C13 twice)", 17, "child clears its sandbox; parent removes the DataRoot"),
-    group("tools::review_", ANY_HOST, "native walls + sandbox tools in-process", "the second review's tool checks", 8, "child clears its sandbox; parent removes the DataRoot"),
+    group("tools::review_", ANY_HOST, "native walls + sandbox tools in-process", "the second review's tool checks", 9, "child clears its sandbox; parent removes the DataRoot"),
     group("tools::os_", ANY_HOST, "Ducky's Linux VM + sandbox tools in-process", "a sandbox that runs as Ubuntu instead of this PC's OS", 5, "the case clears its OS choice; the sandbox's clear removes the box"),
     group("guests::vm_", ANY_HOST, "Ducky's Linux VM (vm::production)", "VM walls, transfers, timeouts, idle stop; Windows reach-back and drives", 12, "Owned: only the case's OwnerKey resources"),
     group("guests::images_", ANY_HOST, "Ducky's Linux VM (vm::production)", "owner-aware image delete and cleanup", 3, "Owned: only the case's OwnerKey images"),
