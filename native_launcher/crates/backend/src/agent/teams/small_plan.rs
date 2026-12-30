@@ -39,7 +39,12 @@ pub const TEAM_NOTE: &str = "This runs on a Claude Pro login, and its 5-hour lim
 pub const CHECKPOINT_NOTE: &str = "This chat runs on a Claude Pro login with a small 5-hour limit, so Ducky asks early: a smaller session makes the limit last longer.";
 
 /// The small logins, and until when that is remembered.
-static KNOWN: LazyLock<Mutex<Option<(Instant, HashSet<String>)>>> = LazyLock::new(Mutex::default);
+struct Known {
+    until: Instant,
+    ids: HashSet<String>,
+}
+
+static KNOWN: LazyLock<Mutex<Option<Known>>> = LazyLock::new(Mutex::default);
 const REMEMBER: Duration = Duration::from_secs(600);
 /// A login that didn't say its plan is asked again this soon.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
@@ -58,9 +63,9 @@ async fn plan_of(api: Arc<Api>, id: String) -> (String, Option<String>) {
 
 /// The Claude Code logins on a small plan.
 async fn logins(api: &Api) -> HashSet<String> {
-    if let Some((until, ids)) = &*KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
-        if Instant::now() < *until {
-            return ids.clone();
+    if let Some(known) = &*KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+        if Instant::now() < known.until {
+            return known.ids.clone();
         }
     }
     let Some(app) = crate::bridge::island_host::app() else { return HashSet::new() };
@@ -80,7 +85,7 @@ async fn logins(api: &Api) -> HashSet<String> {
         }
     }
     let until = Instant::now() + if all_said { REMEMBER } else { ASK_AGAIN };
-    *KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((until, ids.clone()));
+    *KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Known { until, ids: ids.clone() });
     ids
 }
 
