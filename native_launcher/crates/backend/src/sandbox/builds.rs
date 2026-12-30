@@ -494,8 +494,14 @@ pub fn chats() -> Vec<String> {
 /// The chat's build history (empty when it has none or the file is unreadable). A running
 /// build shows the stages and lines it has so far.
 pub fn history(conv_id: &str) -> History {
-    let mut hist = load(conv_id);
-    settle(&mut hist);
+    let mut hist = {
+        // A build that ends leaves `live` before its end is in the file: read in between, a
+        // finished build was "interrupted". `update` does both under this lock.
+        let _held = HISTORY_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut hist = load(conv_id);
+        settle(&mut hist);
+        hist
+    };
     show_lines(conv_id, &mut hist, &["running", "interrupted"]);
     hist
 }
@@ -1789,6 +1795,34 @@ mod tests {
         assert!(file.exists());
         drop_old_logs(&log_dir(&sbx.id).unwrap(), KEEP_LOGS as u64 + 1);
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_build_read_while_its_end_is_written_is_not_interrupted() {
+        let sbx = Sbx::new();
+        let job = job_id(&sbx.id, 1);
+        update(&sbx.id, |hist| {
+            begin(hist, Record { context: "c".into(), ..Record::default() });
+            hist.records[0].job = job.clone();
+            live().insert(job.clone());
+        })
+        .unwrap();
+        let (asking, asked) = mpsc::channel();
+        let reader = update(&sbx.id, |hist| {
+            live().remove(&job);
+            let id = sbx.id.clone();
+            let reader = std::thread::spawn(move || {
+                asking.send(()).unwrap();
+                history(&id).records[0].result.clone()
+            });
+            asked.recv().unwrap();
+            // Time for that read to come between the two.
+            std::thread::sleep(Duration::from_millis(300));
+            hist.records[0].result = "succeeded".into();
+            reader
+        })
+        .unwrap();
+        assert_eq!(reader.join().unwrap(), "succeeded");
     }
 
     #[test]
