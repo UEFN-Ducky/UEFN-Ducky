@@ -42,8 +42,23 @@ pub(super) fn is_allowed_url(url: &str, ui_port: u16) -> bool {
     (low.starts_with("http://") || low.starts_with("https://") || low.starts_with("about:")) && !is_app_ui_url(url, ui_port)
 }
 
+/// Ducky's own scrollbar for pages without one of theirs: thin, and there only while the pointer is
+/// over what it scrolls. In a layer, so whatever a site says of its scrollbars wins, and as a sheet
+/// made by script, which a site's content rules don't refuse as they do a `<style>`. The colour goes
+/// through a property of the element: on `:hover::-webkit-scrollbar-thumb` alone the engine doesn't
+/// draw a page's own bar again.
+const SCROLLBARS: windows::core::PCWSTR = w!(r#"(() => { try {
+  const bars = new CSSStyleSheet();
+  bars.replaceSync(`@layer { * { --bar: transparent; } :hover { --bar: rgb(128 128 128 / 0.55); }
+    ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
+    ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--bar); border-radius: 10px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgb(128 128 128 / 0.85); } }`);
+  document.adoptedStyleSheets.push(bars);
+} catch {} })();"#);
+
 /// What every page gets, before its first document: no path into Ducky, nothing filled in or
-/// saved, SmartScreen on.
+/// saved, SmartScreen on, Ducky's scrollbar.
 pub(super) unsafe fn lock_down(webview: &ICoreWebView2) -> windows::core::Result<()> {
     let settings = webview.Settings()?;
     settings.SetAreHostObjectsAllowed(false)?;
@@ -54,6 +69,7 @@ pub(super) unsafe fn lock_down(webview: &ICoreWebView2) -> windows::core::Result
     let marked = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
     let mark = w!("if (['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) window.__duckyBrowserTab = true;");
     let _ = webview.AddScriptToExecuteOnDocumentCreated(mark, &marked);
+    let _ = webview.AddScriptToExecuteOnDocumentCreated(SCROLLBARS, &marked);
     if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
         let _ = s4.SetIsPasswordAutosaveEnabled(false);
         let _ = s4.SetIsGeneralAutofillEnabled(false);
