@@ -436,6 +436,8 @@ def launcher_cache_root() -> Path:
 RUST_REQUIRED = "Rust is required: install it with rustup, then build again."
 # native_launcher/Cargo.toml [profile.backend]: release, but panic = "unwind" and opt-level 3.
 LAUNCHER_PROFILE = "backend"
+# The cargo bins build_launcher ships: LAUNCHER_EXE, FORWARD_EXE and SANDBOX_EXEC_EXE.
+LAUNCHER_BINS = ("Ducky-Launcher", "Ducky-Forward", "Ducky-Sandbox-Exec")
 
 
 def launcher_missing(reason: str) -> SystemExit:
@@ -472,7 +474,11 @@ def build_launcher(
     target_dir = cache_root / "target"
     # The launcher carries the backend (`--backend`), so it builds with the backend's
     # profile: a panic must end one request, not the whole backend (release aborts).
-    cmd = [cargo, "build", "--profile", LAUNCHER_PROFILE, "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
+    # Only the three EXEs this build ships. The whole workspace also made Ducky-Backend.exe, a
+    # third fat-LTO link of the backend that nothing uses here (the forwarder takes its name);
+    # beside the other two it ran the 16 GB arm64 runner out of memory (rustc-LLVM ERROR).
+    bins = [arg for name in LAUNCHER_BINS for arg in ("--bin", name)]
+    cmd = [cargo, "build", "--profile", LAUNCHER_PROFILE, *bins, "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
     print(f"{LAUNCHER_EXE}: cache miss {digest}")
     print(">", " ".join(cmd))
     try:

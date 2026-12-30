@@ -250,6 +250,12 @@ def test_launcher_cache_miss_runs_cargo_then_hit_skips_it(tmp_path: Path) -> Non
     assert len(cargo.calls) == 1
     # The launcher carries the backend: the backend's profile (panic = unwind), not release.
     assert cargo.calls[0][:4] == ["cargo", "build", "--profile", "backend"]
+    # Only the EXEs it ships: a whole-workspace build also linked Ducky-Backend (fat LTO), and
+    # three such links at once ran the arm64 runner out of memory.
+    cmd = cargo.calls[0]
+    bins = sorted(cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--bin")
+    assert bins == sorted(Path(n).stem for n in (be.LAUNCHER_EXE, be.FORWARD_EXE, be.SANDBOX_EXEC_EXE))
+    assert "Ducky-Backend" not in cmd
 
     def _boom(*_a, **_k):
         raise AssertionError("cargo must not run on a cache hit")
