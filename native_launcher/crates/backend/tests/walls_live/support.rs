@@ -24,7 +24,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The file that marks a folder as a data root this kit made (and may remove).
@@ -338,21 +338,45 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Tran
         code: if timed_out { None } else { status.and_then(|s| s.code()) },
         timed_out,
         elapsed,
-        stdout: out.recv_timeout(PIPE_GRACE).unwrap_or_else(|_| HELD.into()),
-        stderr: err.recv_timeout(PIPE_GRACE).unwrap_or_else(|_| HELD.into()),
+        stdout: out.text(),
+        stderr: err.text(),
     })
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
+/// A pipe read as it fills: a grandchild that keeps it open past the grace (npm's own
+/// update check, a detached helper) adds [`HELD`] but never takes what the child wrote.
+struct Drained {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<()>,
+}
+
+impl Drained {
+    fn text(self) -> String {
+        let ended = self.ended.recv_timeout(PIPE_GRACE).is_ok();
+        let text = String::from_utf8_lossy(&self.bytes.lock().unwrap_or_else(|p| p.into_inner())).into_owned();
+        if ended { text } else { format!("{text}\n{HELD}") }
+    }
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> Drained {
+    let (tx, ended) = mpsc::channel();
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&bytes);
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => sink.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
         }
-        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+        let _ = tx.send(());
     });
-    rx
+    Drained { bytes, ended }
 }
 
 /// Files and bytes under a folder at one moment (links are counted, never followed).
@@ -432,4 +456,24 @@ pub fn stack_up<R>(file: &str, name: &str, mut call: impl FnMut(serde_json::Valu
         None => panic!("sandbox_stack_up checked {file} but gave no revision: {}", json(&checked)),
     };
     call(serde_json::json!({"file": file, "name": name, "revision": revision}))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pipe_a_grandchild_still_holds_keeps_what_the_child_wrote() {
+        // The child prints and ends; its background sleep keeps stdout open past the grace.
+        let t = run_with_timeout(Command::new("sh").args(["-c", "echo running 1 test; sleep 6 2>/dev/null & exit 0"]), Duration::from_secs(20)).unwrap();
+        assert!(t.ok(), "{}", t.text());
+        assert!(t.stdout.starts_with("running 1 test\n") && t.stdout.ends_with(HELD), "{}", t.text());
+        assert_eq!(t.stderr, "", "stderr was not held");
+    }
+
+    #[test]
+    fn a_pipe_that_closes_gives_its_whole_text() {
+        let t = run_with_timeout(Command::new("sh").args(["-c", "echo out; echo err >&2"]), Duration::from_secs(20)).unwrap();
+        assert_eq!((t.code, t.stdout.as_str(), t.stderr.as_str()), (Some(0), "out\n", "err\n"));
+    }
 }
