@@ -857,7 +857,8 @@ async fn recent() -> Arc<crate::proc::Table> {
 }
 
 /// Whether `close_idle` closes an agent/run-owned terminal (matching Python's
-/// `close_idle_agent_terminals`): always keeps Allow cards and workflow holds; closes
+/// `close_idle_agent_terminals`): always keeps Allow cards and what is `held` (by a workflow,
+/// or by a waited command inside its own time limit); closes
 /// after `DONE_IDLE_CLOSE_S` (10 s) when its chat is done or `AGENT_EMPTY_CLOSE_S` (120 s)
 /// while running; keeps busy/child terminals until `AGENT_STALE_CLOSE_S` (600 s);
 /// keeps live background jobs until `ORPHAN_BACKGROUND_CLOSE_S` (3600 s) once done.
@@ -2016,7 +2017,10 @@ impl Manager {
             // Asked only past the 20 s: it resolves the folder on the disk.
             let boxed = || session.own || folder.as_ref().is_some_and(|folder| crate::sandbox::paths::is_inside(Path::new(folder), &root));
             let rule = if quiet >= SANDBOX_EMPTY_CLOSE_S && boxed() { closes_in_sandbox } else { should_close_idle };
-            let closes = rule(asked.contains(&session.id), held.contains(&session.id), done, quiet, session.is_busy(), background, children);
+            // A compile that printed nothing for ten minutes was ended under whoever waited for it,
+            // with an hour of its limit left (an outside agent's call, a run left to go on).
+            let held = held.contains(&session.id) || session.in_its_time(at);
+            let closes = rule(asked.contains(&session.id), held, done, quiet, session.is_busy(), background, children);
             if closes && self.kill(api, &session.id, true)["ok"] == true {
                 closed.push(session.id.clone());
             }
@@ -2055,7 +2059,7 @@ impl Manager {
         for session in mine {
             // Busy = a command still runs in it: a background sandbox_run is one (a waited run on
             // its own task), and closing it here killed it the moment the agent ended its turn on
-            // "WAITING" (Dec 13 2026). close_idle still ends a stuck one after AGENT_STALE_CLOSE_S.
+            // "WAITING" (Dec 13 2026). close_idle still ends a stuck one, past its own time limit.
             if asked.contains(&session.id) || held.contains(&session.id) || session.is_busy() || session.background_alive(procs) != Some(false) {
                 continue;
             }
@@ -2962,7 +2966,7 @@ mod tests {
         let sid_chat_busy = chat_busy["session_id"].as_str().unwrap().to_string();
         let busy_session = mgr.get(&sid_chat_busy).unwrap();
         let runner = Arc::clone(&busy_session);
-        tokio::spawn(async move { runner.run_command("sleep 30", false, 60.0).await });
+        tokio::spawn(async move { runner.run_command("sleep 30", false, 3600.0).await });
         for _ in 0..100 {
             if busy_session.is_busy() {
                 break;
@@ -2989,9 +2993,12 @@ mod tests {
         assert!(mgr.get(&sid_chat_busy).is_some(), "a running command survives the turn's end");
         assert!(mgr.get(&sid_user).is_some());
 
+        // Twenty quiet minutes on a done chat: the command has an hour, so it goes on.
+        assert!(mgr.close_idle_with(&api, super::now() + 1200.0, &HashSet::new(), &empty_procs).is_empty());
+
         // Even 2 hours later, user-opened terminal is NEVER touched by close_idle.
         let closed_later = mgr.close_idle_with(&api, super::now() + 7200.0, &HashSet::new(), &empty_procs);
-        // Only the stuck busy one goes, past AGENT_STALE_CLOSE_S on a done chat.
+        // Only the stuck busy one goes, past its own time limit on a done chat.
         assert_eq!(closed_later, vec![sid_chat_busy.clone()]);
         assert!(mgr.get(&sid_user).is_some());
 

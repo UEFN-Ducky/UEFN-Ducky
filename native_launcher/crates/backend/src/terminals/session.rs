@@ -307,6 +307,8 @@ struct State {
     /// Characters kept since the start, the ring's dropped ones too: a reader's mark.
     written: usize,
     busy: bool,
+    /// When the waited command's own time limit is over; 0 without one.
+    busy_until: f64,
     alive: bool,
     exit_code: Option<i64>,
     /// Everything the pty printed is in the ring: its reader ended.
@@ -333,6 +335,11 @@ struct State {
     bg_idle: bool,
     /// When win32 input mode was last switched off before keys.
     plain_at: Option<Instant>,
+}
+
+/// [`State::busy_until`] of a command that starts now.
+fn limit_over_at(timeout_s: f64) -> f64 {
+    if timeout_s > 0.0 { now() + timeout_s } else { 0.0 }
 }
 
 type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
@@ -516,6 +523,13 @@ impl Session {
 
     pub fn is_busy(&self) -> bool {
         self.state().busy
+    }
+
+    /// A waited command runs here and its own time limit isn't over at `at`: it ends by itself,
+    /// however long it prints nothing.
+    pub fn in_its_time(&self, at: f64) -> bool {
+        let state = self.state();
+        state.busy && at < state.busy_until
     }
 
     /// Whether a line typed now would go to a running program instead of the shell: a waited
@@ -771,6 +785,7 @@ impl Session {
                 state.run_tag = hex_id(8);
                 became_busy = !state.busy;
                 state.busy = true;
+                state.busy_until = limit_over_at(timeout_s);
                 state.done = None;
                 state.scan.clear();
                 state.cmd_before = before.clone();
@@ -865,6 +880,7 @@ impl Session {
         let became_busy = {
             let mut state = self.state();
             let alive = state.alive;
+            state.busy_until = limit_over_at(timeout_s);
             !std::mem::replace(&mut state.busy, alive) && alive
         };
         if became_busy {
