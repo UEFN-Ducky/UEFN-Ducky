@@ -319,6 +319,20 @@ pub fn hydrate_attachment(raw: &Value, conv_id: &str, display: bool, may_open: b
     out
 }
 
+/// Where a chat's file `name` is in `dir`: a viewed picture that was made small since
+/// (`maintenance::chat_files`) is the JPEG of the same name, and old messages still link
+/// to the name it had.
+fn kept_as(dir: &Path, name: &str) -> PathBuf {
+    let asked = dir.join(name);
+    if name.starts_with("viewed_") && !asked.is_file() {
+        let small = asked.with_extension("jpg");
+        if small.is_file() {
+            return small;
+        }
+    }
+    asked
+}
+
 /// `resolve_chat_attachment_path`: the file behind `/chat-attachments/<chat>/<name>`.
 pub fn resolve_chat_attachment(conv_id: &str, filename: &str, may_open: bool) -> Result<PathBuf, String> {
     let (cid, name) = (name_of(conv_id), name_of(filename));
@@ -327,7 +341,7 @@ pub fn resolve_chat_attachment(conv_id: &str, filename: &str, may_open: bool) ->
         return Err(invalid());
     }
     let root = real_path(&chat_attachments_dir(&cid, false).ok_or_else(invalid)?);
-    let target = real_path(&root.join(&name));
+    let target = real_path(&kept_as(&root, &name));
     if !target.starts_with(&root) {
         return Err("Path escapes chat attachments".into());
     }
@@ -462,6 +476,20 @@ mod tests {
         assert!(copy.lines().all(|line| line.chars().count() <= 1000) && copy.len() >= bundle.len());
         assert!(rows[1].get("readable_path").is_none(), "a plain file needs no copy");
         let _ = std::fs::remove_dir_all(conv);
+    }
+
+    #[test]
+    fn a_viewed_picture_made_small_opens_under_its_old_name() {
+        let dir = std::env::temp_dir().join(format!("ducky-kept-as-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["viewed_a_1.jpg", "viewed_b_1.png", "viewed_b_1.jpg", "sent.jpg"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        assert_eq!(kept_as(&dir, "viewed_a_1.png"), dir.join("viewed_a_1.jpg"));
+        assert_eq!(kept_as(&dir, "viewed_b_1.png"), dir.join("viewed_b_1.png"), "the file itself comes first");
+        assert_eq!(kept_as(&dir, "viewed_c_1.png"), dir.join("viewed_c_1.png"));
+        assert_eq!(kept_as(&dir, "sent.png"), dir.join("sent.png"), "only viewed copies are made small");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
