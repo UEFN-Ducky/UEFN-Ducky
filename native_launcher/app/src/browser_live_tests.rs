@@ -807,6 +807,24 @@ fn live_hidden_pages_give_their_memory_back() {
 
 #[test]
 #[ignore = "starts a real WebView2"]
+fn live_pages_get_duckys_scrollbar_unless_they_have_one() {
+    let pc = Pc::new();
+    let page = |name: &str, more: &str| format!("<!doctype html><title>DONE {name}</title>{more}<body>{}", "<br>".repeat(300));
+    // The first refuses every style of its own, as x.com does the ones put into it.
+    pc.site.set("/strict", "Content-Security-Policy: style-src 'none'\r\n", &page("/strict", ""));
+    pc.site.set("/styled", "", &page("/styled", "<style>::-webkit-scrollbar{width:20px}</style>"));
+    let width = || {
+        let call = json!({"expression": "innerWidth - document.documentElement.clientWidth", "returnByValue": true});
+        devtools_on(TAB, "Runtime.evaluate", call)["reply"]["result"]["value"].clone()
+    };
+    for (path, wide) in [("/strict", 6), ("/styled", 20)] {
+        assert_eq!(pc.page(TAB, path, "keep"), format!("DONE {path}"));
+        assert!(wait_for(Duration::from_secs(10), || (width() == json!(wide)).then_some(())).is_some(), "{path}: {}", width());
+    }
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
 fn live_marker_only_on_this_pcs_own_pages() {
     let pc = Pc::new();
     assert_eq!(pc.page(TAB, "/marker", "keep"), "DONE marker=true");
