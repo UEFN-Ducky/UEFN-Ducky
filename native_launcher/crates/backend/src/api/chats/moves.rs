@@ -73,9 +73,10 @@ pub(super) fn safe_id(conv_id: &str) -> bool {
 }
 
 /// `_remove_chat_folder`: a chat's own files (its attachments) go with it. A file another
-/// program still reads gets about 1.5 s; leftovers of a chat that is gone are left behind.
+/// program still reads gets about 1.5 s; leftovers of a chat that is gone go with the daily
+/// pass (`maintenance::chat_files`).
 #[allow(clippy::disallowed_methods)] // only ever run by spawn_blocking: file removal and its short waits
-pub(super) fn remove_chat_files(folders: Vec<PathBuf>) -> Result<(), String> {
+pub(in crate::api) fn remove_chat_files(folders: Vec<PathBuf>) -> Result<(), String> {
     for folder in folders.iter().filter(|folder| folder.is_dir()) {
         let mut delay = Duration::from_millis(50);
         for attempt in 0..6 {
@@ -86,11 +87,22 @@ pub(super) fn remove_chat_files(folders: Vec<PathBuf>) -> Result<(), String> {
                     delay *= 2;
                 }
                 Err(error) if folder.join("conversation.json").exists() => return Err(format!("Couldn't delete the chat: a file in it is in use ({error})")),
+                Err(error) if folder.exists() => {
+                    eprintln!("a deleted chat's folder was left behind: {error}");
+                    break;
+                }
                 _ => break,
             }
         }
     }
     Ok(())
+}
+
+/// Every folder a chat has: an older Ducky kept chats under the project they were made in.
+#[allow(clippy::disallowed_methods)] // only ever run by spawn_blocking
+fn chat_folders(data_dir: &Path, conv_id: &str) -> Vec<PathBuf> {
+    let projects = std::fs::read_dir(data_dir.join("chats").join("projects")).into_iter().flatten().flatten();
+    projects.map(|project| project.path().join("conversations").join(conv_id)).filter(|folder| folder.is_dir()).collect()
 }
 
 pub(super) fn chat_folder(data_dir: &Path, project: &str, conv_id: &str) -> PathBuf {
@@ -425,8 +437,16 @@ pub async fn delete_conversation(api: Arc<Api>, args: Fields) -> Result<Value, S
         sidebar.chats.conv_delete(sidebar.who.id.clone(), id.clone()).await.map_err(failed)?;
     }
     forget_deleted(&api, &doomed, machines).await;
-    let folders = doomed.iter().filter(|id| safe_id(id)).map(|id| chat_folder(api.repos.data_dir(), ONE_LIST, id)).collect();
-    tokio::task::spawn_blocking(move || remove_chat_files(folders)).await.map_err(|stopped| stopped.to_string())??;
+    let mut gone = Vec::new();
+    for id in doomed.iter().filter(|id| safe_id(id)) {
+        // Another account's chat was not deleted: its files stay too.
+        if matches!(sidebar.chats.conv_account(id.clone()).await, Ok(None)) {
+            gone.push(id.clone());
+        }
+    }
+    let data_dir = api.repos.data_dir().to_path_buf();
+    let clear = move || remove_chat_files(gone.iter().flat_map(|id| chat_folders(&data_dir, id)).collect());
+    tokio::task::spawn_blocking(clear).await.map_err(|stopped| stopped.to_string())??;
     api.publish(vec![removed(&doomed, &[])]);
     Ok(Value::Null)
 }
@@ -453,6 +473,23 @@ mod tests {
         assert_eq!(removed(&[], &[]), json!({"type": "chats_changed", "open": false}));
         let ids = ["a".to_string(), String::new()];
         assert_eq!(removed(&ids, &ids[..1]), json!({"type": "chats_changed", "open": false, "removed_conv_ids": ["a"], "removed_folder_ids": ["a"]}));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test lays the files out
+    fn a_chat_s_files_go_from_every_project_folder() {
+        let data = std::env::temp_dir().join(format!("ducky-chat-folders-{}", crate::api::uuid4()));
+        for (project, id) in [(ONE_LIST, "c1"), ("OldIsland_1", "c1"), ("OldIsland_1", "c2")] {
+            let pictures = chat_folder(&data, project, id).join("attachments");
+            std::fs::create_dir_all(&pictures).unwrap();
+            std::fs::write(pictures.join("a.png"), "x").unwrap();
+        }
+        let found = chat_folders(&data, "c1");
+        assert_eq!(found.len(), 2);
+        remove_chat_files(found).unwrap();
+        assert!(chat_folders(&data, "c1").is_empty());
+        assert_eq!(chat_folders(&data, "c2").len(), 1);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

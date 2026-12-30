@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::images::{thumb_size, MAX_BYTES, MODEL_SIDE};
 use crate::skills::discovery::resolved;
@@ -20,6 +22,8 @@ const AS_IS: [&str; 4] = [".png", ".jpg", ".jpeg", ".webp"];
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 /// `model_picture.MAX_SIDE`: what full_size=true may send.
 pub const MAX_SIDE: u32 = 1920;
+/// A picture this light that also fits [`MODEL_SIDE`] is kept as it is.
+const LIGHT: usize = 200 * 1024;
 
 fn be16(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?)))
@@ -184,8 +188,55 @@ async fn image_path(raw: &str, who: &Value) -> Result<PathBuf, String> {
     }
 }
 
-/// `_picture_url`: a chat's own attachment as it is; any other png/jpg/webp as a copy saved
-/// in the calling chat; nothing without a chat.
+/// The copy of a picture a chat keeps: a JPEG no bigger than what the model saw, turned the
+/// way its EXIF says, on white where it is see-through. None when `raw` is light already,
+/// is no picture (a sealed file) or would not get smaller.
+pub fn small_jpeg(raw: &[u8]) -> Option<Vec<u8>> {
+    let (w, h) = header_size(raw)?;
+    // A JPEG that fits is never encoded again: each round would only blur it.
+    if w.max(h) <= MODEL_SIDE && (raw.len() <= LIGHT || raw.starts_with(&[0xff, 0xd8])) {
+        return None;
+    }
+    let mut decoder = ImageReader::new(Cursor::new(raw)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
+    let (tw, th) = thumb_size(img.width(), img.height(), MODEL_SIDE);
+    if (tw, th) != (img.width(), img.height()) {
+        img = img.resize_exact(tw, th, FilterType::Triangle);
+    }
+    img.apply_orientation(turn);
+    let rgb = if img.color().has_alpha() {
+        let seen = img.to_rgba8();
+        image::RgbImage::from_fn(seen.width(), seen.height(), |x, y| {
+            let [r, g, b, a] = seen.get_pixel(x, y).0.map(u32::from);
+            image::Rgb([r, g, b].map(|c| ((c * a + 255 * (255 - a)) / 255) as u8))
+        })
+    } else {
+        img.to_rgb8()
+    };
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&rgb).ok()?;
+    (out.len() < raw.len()).then_some(out)
+}
+
+/// Keep a viewed picture in `dir`, small and once: the name carries its content's hash, so
+/// looking at the same picture again writes nothing. The file's name.
+#[allow(clippy::disallowed_methods)] // inside spawn_blocking
+fn keep_viewed(dir: &Path, stem: &str, suffix: &str, raw: &[u8]) -> Option<String> {
+    let safe: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || "_-".contains(c) { c } else { '_' }).take(40).collect();
+    let hash: String = Sha256::digest(raw).iter().take(6).map(|byte| format!("{byte:02x}")).collect();
+    let base = format!("viewed_{safe}_{hash}");
+    if let Some(kept) = [".jpg", suffix].iter().map(|end| format!("{base}{end}")).find(|name| dir.join(name).is_file()) {
+        return Some(kept);
+    }
+    let small = small_jpeg(raw);
+    let name = format!("{base}{}", if small.is_some() { ".jpg" } else { suffix });
+    std::fs::write(dir.join(&name), small.as_deref().unwrap_or(raw)).ok()?;
+    Some(name)
+}
+
+/// `_picture_url`: a chat's own attachment as it is; any other png/jpg/webp as a small copy
+/// kept in the calling chat; nothing without a chat.
 fn picture_url(full: &str, raw: &[u8], conv_id: &str) -> String {
     let chat = regex::RegexBuilder::new(r"[\\/]conversations[\\/]([^\\/]+)[\\/]attachments[\\/]([^\\/]+\.(?:png|jpe?g|webp))$").case_insensitive(true).build();
     if let Some(hit) = chat.ok().and_then(|re| re.captures(full)) {
@@ -195,7 +246,8 @@ fn picture_url(full: &str, raw: &[u8], conv_id: &str) -> String {
         return String::new();
     }
     let stem = Path::new(full).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    super::live::save_capture(raw, &format!("viewed_{stem}"), conv_id).ok().and_then(|v| v["media_url"].as_str().map(str::to_string)).unwrap_or_default()
+    let kept = crate::files::media::chat_attachments_dir(conv_id, true).and_then(|dir| keep_viewed(&dir, &stem, &suffix(full), raw));
+    kept.map(|name| crate::sandbox::attachment_url(conv_id, &name)).unwrap_or_default()
 }
 
 pub async fn view_image(args: Value, who: Value) -> Value {
@@ -279,6 +331,38 @@ mod tests {
         assert!(own_picture(&previews.join("index.json").to_string_lossy(), &data, Some(&previews), "c1").is_none());
         assert!(own_picture(&saved.join("Screenshots/shot.png").to_string_lossy(), &data, Some(&previews), "c1").is_none());
         assert!(own_picture(&shot.to_string_lossy(), &data, None, "c1").is_none());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test lays the files out
+    fn a_viewed_picture_is_kept_small_and_once() {
+        let dir = std::env::temp_dir().join(format!("ducky-viewed-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Noise, as a screenshot's detail: a flat picture is tiny as a PNG.
+        let noise = image::RgbaImage::from_fn(2000, 1000, |x, y| {
+            let n = x.wrapping_mul(2_654_435_761).wrapping_add(y.wrapping_mul(40_503)) >> 7;
+            image::Rgba([n as u8, (n >> 8) as u8, (n >> 16) as u8, if x < 1000 { 0 } else { 255 }])
+        });
+        let mut big = Vec::new();
+        DynamicImage::ImageRgba8(noise).write_to(&mut Cursor::new(&mut big), ImageFormat::Png).unwrap();
+        let name = keep_viewed(&dir, "my sheet", ".png", &big).unwrap();
+        assert!(name.starts_with("viewed_my_sheet_") && name.ends_with(".jpg"), "{name}");
+        let kept = std::fs::read(dir.join(&name)).unwrap();
+        assert_eq!(header_size(&kept), Some((1280, 640)));
+        assert!(kept.len() < big.len());
+        // See-through is white, not black.
+        let shown = image::load_from_memory(&kept).unwrap().to_rgb8();
+        assert!(shown.get_pixel(100, 300).0.iter().all(|c| *c > 240));
+        // The same picture again is the same file, and a kept copy is not encoded again.
+        assert_eq!(keep_viewed(&dir, "my sheet", ".png", &big).as_deref(), Some(name.as_str()));
+        assert_eq!(small_jpeg(&kept), None);
+        // A light one stays as it is, and what is no picture is never touched.
+        let small = picture(40, 20);
+        let light = keep_viewed(&dir, "icon", ".png", &small).unwrap();
+        assert!(light.ends_with(".png") && std::fs::read(dir.join(&light)).unwrap() == small);
+        assert_eq!(small_jpeg(b"UDF1 sealed"), None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

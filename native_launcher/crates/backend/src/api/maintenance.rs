@@ -11,8 +11,10 @@
 //! The sweep at start (`start_appdata_maintenance_async`) runs here when the launcher says
 //! so ([`sweep_at_start`]): two backends sweeping would check and copy the database
 //! twice. Its sealing pass is `account::settle_at_start`'s. Before it, what only a start
-//! can clear goes ([`tidy_at_start`]).
+//! can clear goes ([`tidy_at_start`]); after it, and then daily, the chats' files
+//! ([`chat_files`]).
 
+mod chat_files;
 mod disk;
 mod sweep;
 
@@ -223,9 +225,11 @@ pub fn sweep_at_start(api: Arc<Api>) {
     }
     tokio::spawn(async move {
         tidy_at_start(&api).await;
+        let chats = Arc::downgrade(&api);
         if let Err(failed) = appdata_sweep(api, Fields::new()).await {
             eprintln!("AppData maintenance failed: {failed}");
         }
+        chat_files::daily(chats).await;
     });
 }
 
