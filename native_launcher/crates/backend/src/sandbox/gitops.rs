@@ -100,6 +100,8 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
         let positions = host_paths(args);
         let mut command = blocking(move || git_command::tokio_command("git", &owned, &there, &positions)).await??;
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        // A long clone prints nothing the idle stop could see.
+        let _awake = super::vm::idle::awake_for(&paths::owner_of(cwd));
         // `command` holds the sandbox's drive letters until git has ended.
         return finish(&mut command, args, cwd, timeout_s, true).await;
     }

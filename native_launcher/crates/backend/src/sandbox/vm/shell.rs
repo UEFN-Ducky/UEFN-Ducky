@@ -113,6 +113,14 @@ pub fn exec_argv(podman: &EngineCmd, conv_id: &str, dir: &str, env: &[(String, S
     argv
 }
 
+/// The box a terminal started as `argv` runs in ([`exec_argv`]'s own words), `None` for any other.
+pub fn box_of(argv: &[String]) -> Option<&str> {
+    match argv {
+        [first @ .., name, shell, login] if shell == "bash" && login == "-l" && name.starts_with("ducky-") && first.iter().any(|word| word == "exec") => Some(name),
+        _ => None,
+    }
+}
+
 /// The shell a VM sandbox terminal runs: always `bash`; PowerShell is refused.
 pub fn vm_shell(requested: &str) -> Result<&'static str, String> {
     if crate::terminals::shells::shell_label(requested) == "powershell" {
@@ -314,6 +322,10 @@ mod tests {
     fn a_vm_terminal_is_a_podman_exec_into_the_chats_box() {
         let (argv, client) = terminal("chat-1", &sbx(), &sbx().join("work").join("app"), "bash", &pairs(&[("FOO", "1")]), || Ok(BoxReady::Ready("ducky-chat-1".into())), duckys_podman).unwrap();
         assert_eq!(argv[0], duckys_podman().unwrap().program.to_string_lossy(), "Ducky's own podman, never a bare name");
+        assert_eq!(box_of(&argv), Some("ducky-chat-1"), "the idle stop knows whose box it works in");
+        for other in [vec!["bash", "-l"], vec!["podman", "exec", "-it", "db", "bash", "-l"], vec!["wsl.exe", "ducky-chat-1", "bash", "-l"]] {
+            assert_eq!(box_of(&other.iter().map(|word| word.to_string()).collect::<Vec<_>>()), None, "{other:?}");
+        }
         assert_eq!(argv[1..5], ["exec", "-it", "-w", "/sandbox/work/app"]);
         assert_eq!(argv[argv.len() - 3..], ["ducky-chat-1", "bash", "-l"]);
         assert!(argv.windows(2).any(|w| w == ["-e", "HOME=/sandbox/home"]));

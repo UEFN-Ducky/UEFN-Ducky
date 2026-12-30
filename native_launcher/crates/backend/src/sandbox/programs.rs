@@ -389,6 +389,11 @@ pub fn of(conv_id: &str) -> Vec<Arc<Program>> {
     locked(&PROGRAMS).iter().filter(|prog| prog.conv_id == conv_id).cloned().collect()
 }
 
+/// The Linux boxes (`ducky-<chat>`) a program runs in now.
+pub fn boxes_at_work() -> Vec<String> {
+    all().iter().filter(|prog| prog.alive()).filter_map(|prog| prog.vm.as_ref().map(|(vm, _)| vm.container.clone())).collect()
+}
+
 fn forget(pid: u32) {
     locked(&PROGRAMS).retain(|prog| {
         let keep = prog.pid != pid;

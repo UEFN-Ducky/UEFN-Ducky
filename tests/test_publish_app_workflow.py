@@ -1556,7 +1556,7 @@ LEFT_OUT_ON = {
 TWICE = {
     "native::refused_or_vm_never_starts_unwalled", "guests::refused_or_vm_never_runs_unwalled", "guests::refused_or_vm_refusal_names_the_fix",
     "native::escape::e18_kubectl_is_not_reachable", "tools::review_a_stack_keeps_the_vm_up",
-    "tools::review_a_vm_left_running_stops",
+    "tools::review_a_vm_left_running_stops", "tools::review_a_quiet_command_keeps_the_vm_up",
 }
 
 

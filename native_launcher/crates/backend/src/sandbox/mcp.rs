@@ -401,6 +401,8 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         Some(Err(guard)) => (None, Some(guard)),
         None => (None, None),
     };
+    // A server in the box is no container: the idle stop doesn't see it.
+    let _awake = cleanup.as_ref().and_then(|_| super::vm::idle::awake_for(conv_id));
     let calls: Vec<Map<String, Value>> = calls.into_iter().filter_map(|c| c.as_object().cloned()).take(MAX_CALLS).collect();
     let whole = Duration::from_secs_f64((timeout_s * (calls.len() as f64 + 2.0)).max(10.0));
     let ran = tokio::time::timeout(whole, run_session(api, conv_id, &mut session, &calls, list_tools, timeout)).await;

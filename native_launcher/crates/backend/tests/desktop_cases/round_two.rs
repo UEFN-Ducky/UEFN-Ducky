@@ -1675,8 +1675,9 @@ fn next_five_languages_say_hello_inside_the_walls() {
         }
         let mut last = Err(String::new());
         for command in commands {
-            // Go's first run compiles its whole standard library.
-            last = me.tool("sandbox_run", json!({"command": command, "timeout_s": 200 * SLOWER}), JOB);
+            // Go's first run compiles its whole standard library: over ten minutes on GitHub's
+            // Mac, whose VM has one core.
+            last = me.tool("sandbox_run", json!({"command": command, "timeout_s": 600 * SLOWER}), UP);
         }
         match last {
             // A run in the sandbox's own box answers as the terminal does: `output_tail`.

@@ -8,8 +8,9 @@
 
 use std::time::{Duration, Instant};
 
-/// The longest a case waits on `busy`: the product's own stack-up limit (15 min), plus slack.
-pub const BOUND: Duration = Duration::from_secs(17 * 60);
+/// The longest a case waits on `busy`: the product's own stack-up limit (15 min), plus slack. The
+/// images are downloaded first and take what they take: Grafana's alone over 15 min on GitHub's Mac.
+pub const BOUND: Duration = Duration::from_secs(17 * 60 * crate::this_pc::SLOWER);
 const PAUSE: Duration = Duration::from_secs(10);
 
 /// The tools whose `busy` means: call again.

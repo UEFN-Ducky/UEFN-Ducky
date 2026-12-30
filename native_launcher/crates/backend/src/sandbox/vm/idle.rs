@@ -1,6 +1,6 @@
-//! When Ducky's VM machine may stop: holds keep it up (every box terminal, app, MCP
-//! session, git, image, stack or cluster command takes one while it runs), and the idle time
-//! from Settings with none stops it unless a container is working. Closing the app stops it
+//! When Ducky's VM machine may stop: holds keep it up (every MCP session, git, image, stack or
+//! cluster command takes one while it runs), so does work in a box ([`boxes_at_work`]), and the
+//! idle time from Settings with none stops it unless a container is working. Closing the app stops it
 //! too ([`super::at_close`]); a machine an earlier run left up gets the same timer. A
 //! lease is a hold with an end: it runs out by itself, so a holder that went away can't keep
 //! the machine up. The time the PC sleeps is no idle time ([`Idle::slept`]).
@@ -184,6 +184,29 @@ fn clock_of(engine: &VmEngine) -> Arc<Idle> {
     Arc::clone(&hold.idle)
 }
 
+/// Keeps the machine of `chat` up while it lives, for work in its box that is no row anywhere: a
+/// git, an MCP server. Starts none.
+pub fn awake_for(chat: &str) -> Option<Hold> {
+    engine::started_of(&super::machine_of(chat)).map(|engine| engine.hold())
+}
+
+/// The boxes work is done in now: a command in a terminal, a started program. Podman shows none
+/// of it (a box is always its `sleep infinity`), so a compile that printed nothing for the idle
+/// time lost its machine (Mac `vm-x64-next-apps`, Dec 29 2026).
+fn boxes_at_work() -> Vec<String> {
+    let mut boxes = crate::sandbox::programs::boxes_at_work();
+    boxes.extend(crate::terminals::manager::MANAGER.boxes_at_work());
+    boxes
+}
+
+/// Work in one of the machine's boxes is a use of it at `now`, so the idle time counts from its
+/// end. Never for a machine that is off: nothing works in it any more.
+fn count_work(clock: &Idle, now: Instant, works: impl FnOnce() -> bool) {
+    if clock.used() && works() {
+        clock.touch(now);
+    }
+}
+
 /// Look at most every 30 s, and when the idle time runs out, and stop `engine`'s machine once
 /// it has been idle long enough ([`Idle::next_look`]). A look that comes far too late is a PC
 /// that slept: the sleep is taken out of the idle time before the stop is judged, and
@@ -221,6 +244,7 @@ pub fn watch(engine: Arc<VmEngine>, machine: Machine) {
                     health_watch::network_changed();
                 }
             }
+            count_work(&clock, Instant::now(), || boxes_at_work().iter().any(|name| super::machine_with(name) == machine));
             if !engine.stop_if_idle(Instant::now()) && clock.used() && shared {
                 super::memory_back::tick();
             }
@@ -413,6 +437,28 @@ mod tests {
         assert!(watch.contains("(engine.next_idle_look(Instant::now()), health_watch::Mark::now())") && watch.contains("std::thread::sleep(wait);"), "{watch}");
         // A sleep is taken out before the stop is judged.
         assert!(watch.find("clock.slept(gap.counted)").unwrap() < watch.find("engine.stop_if_idle(").unwrap(), "{watch}");
+        // So is the work in its boxes.
+        assert!(watch.find("count_work(&clock").unwrap() < watch.find("engine.stop_if_idle(").unwrap(), "{watch}");
+    }
+
+    #[test]
+    fn a_quiet_command_in_a_box_keeps_its_machine_and_idle_counts_from_its_end() {
+        let idle = Arc::new(Idle::new(Duration::from_secs(600)));
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        count_work(&idle, at(0), || panic!("a machine that is off is not asked about"));
+        idle.touch(t0);
+        // Half an hour of compiling, not a word printed: every look sees it.
+        for look in (30..=1800).step_by(30) {
+            count_work(&idle, at(look), || true);
+            assert!(!idle.due(at(look)), "stopped under the command after {look} s");
+        }
+        count_work(&idle, at(1830), || false);
+        assert!(!idle.due(at(1800 + 599)));
+        assert!(idle.due(at(1800 + 600)), "the idle time counts from its end");
+        idle.mark_stopped();
+        count_work(&idle, at(2500), || true);
+        assert!(!idle.used(), "what is left of the command does not make a stopped machine used");
     }
 
     #[test]
