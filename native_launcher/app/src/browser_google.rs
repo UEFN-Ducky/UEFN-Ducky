@@ -114,6 +114,33 @@ fn picture_link(link: &str) -> Option<String> {
     Some(sized.unwrap_or_else(|| link.to_string()))
 }
 
+/// `link` is a picture Google shows only to who is signed in: it can't be fetched without cookies.
+fn is_signed_in_picture(link: &str) -> bool {
+    url_parts(link).is_some_and(|(scheme, host, port)| scheme == "https" && port == 443 && host == "lh3.google.com")
+}
+
+/// The picture `link` as `page` has it loaded, as a data URL. `then` gets "" when it has none.
+fn read_picture(page: &ICoreWebView2, link: String, then: impl FnOnce(String) + 'static) {
+    let on = page.clone();
+    session::ask(page, "Page.enable", json!({}), move |_| {
+        let page = on.clone();
+        session::ask(&on, "Page.getFrameTree", json!({}), move |tree| {
+            let frame = tree.map(|t| t["frameTree"]["frame"]["id"].clone()).unwrap_or_default();
+            let on = page.clone();
+            session::ask(&page, "Page.getResourceContent", json!({"frameId": frame, "url": link}), move |reply| {
+                session::ask(&on, "Page.disable", json!({}), |_| {});
+                then(reply.and_then(|r| content(&r)).unwrap_or_default());
+            });
+        });
+    });
+}
+
+/// The picture in a `Page.getResourceContent` reply.
+fn content(reply: &Value) -> Option<String> {
+    let text = reply["content"].as_str().filter(|_| reply["base64Encoded"] == true)?;
+    data_url(&base64::engine::general_purpose::STANDARD.decode(text).ok()?)
+}
+
 /// The picture's bytes as a data URL, when they are one.
 fn data_url(bytes: &[u8]) -> Option<String> {
     let kind = match bytes {
@@ -188,7 +215,7 @@ fn look(id: &str, gen: u64, left: u32) {
             session::ask(&page, "Runtime.evaluate", call, move |reply| {
                 let found = reply.map(|r| r["result"]["value"].clone()).filter(Value::is_object);
                 match found.filter(|_| here(&key, gen).is_some()) {
-                    Some(found) => saw(&found),
+                    Some(found) => saw(&key, gen, &found),
                     None => look_again(key, gen, left - 1),
                 }
             });
@@ -208,12 +235,14 @@ fn look_again(id: String, gen: u64, left: u32) {
     });
 }
 
-/// The account button said this ([`READ`]).
-fn saw(found: &Value) {
+/// The account button of the pane's page said this ([`READ`]).
+fn saw(id: &str, gen: u64, found: &Value) {
     let text = |name: &str| found[name].as_str().unwrap_or_default();
     let Some((name, email)) = who(text("label")) else { return };
     let Some(dir) = profile_dir().filter(|_| !lock::locked()) else { return };
-    let link = picture_link(text("picture")).unwrap_or_default();
+    let shown = text("picture").to_string();
+    let open = picture_link(&shown);
+    let link = open.clone().or_else(|| is_signed_in_picture(&shown).then(|| shown.clone())).unwrap_or_default();
     let had = Person::read(&dir).unwrap_or_default();
     let same = (&had.name, &had.email, &had.link) == (&name, &email, &link);
     if same && (link.is_empty() || !had.picture.is_empty()) {
@@ -223,15 +252,23 @@ fn saw(found: &Value) {
     if person.link.is_empty() {
         return keep(&dir, &person);
     }
-    let (gone, wake) = (GONE.get(), super::super::wake_hwnd());
-    std::thread::spawn(move || {
-        let person = Person { picture: fetch(&person.link), ..person };
-        super::super::capture::on_ui_from(wake, move || {
-            // Signed out, or another Ducky account, while it was fetched.
+    let (id, gone, wake) = (id.to_string(), GONE.get(), super::super::wake_hwnd());
+    let done = move |person: Person| {
+        // Signed out, or another Ducky account, while it was fetched.
+        let keeps = move |person: &Person| {
             if GONE.get() == gone && profile_dir().as_ref() == Some(&dir) && !lock::locked() {
-                keep(&dir, &person);
+                keep(&dir, person);
             }
-        });
+        };
+        match here(&id, gen).filter(|_| person.picture.is_empty()) {
+            Some((page, _)) => read_picture(&page, shown, move |picture| keeps(&Person { picture, ..person })),
+            None => keeps(&person),
+        }
+    };
+    let Some(open) = open else { return done(person) };
+    std::thread::spawn(move || {
+        let person = Person { picture: fetch(&open), ..person };
+        super::super::capture::on_ui_from(wake, move || done(person));
     });
 }
 
@@ -326,6 +363,39 @@ mod tests {
         ] {
             assert_eq!(picture_link(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_picture_only_the_signed_in_see_is_read_off_the_page() {
+        assert!(is_signed_in_picture("https://lh3.google.com/u/0/ogw/abc=s32-c-mo"));
+        for other in ["", "http://lh3.google.com/a", "https://lh3.google.com.evil.example/a", "https://lh3.google.com:8443/a", "https://www.google.com/a"] {
+            assert!(!is_signed_in_picture(other), "{other}");
+        }
+        let png = json!({"base64Encoded": true, "content": "iVBORw0KGgo="});
+        assert_eq!(content(&png).as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
+        for none in [json!({}), json!({"base64Encoded": false, "content": "text"}), json!({"base64Encoded": true, "content": "PHN2Zz4="})] {
+            assert_eq!(content(&none), None, "{none}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a real WebView2"]
+    fn live_the_picture_a_page_shows_is_read_off_it() {
+        use super::super::live::{Pc, TAB};
+        let pc = Pc::new();
+        // Only ASCII bytes: the test's website serves text.
+        pc.site.set("/face", "", "GIF89a\u{1}\0\u{1}\0\0\0\0,\0\0\0\0\u{1}\0\u{1}\0\0\u{2}\u{2}L\u{1}\0;");
+        pc.site.set("/faces", "", "<!doctype html><title>x</title><img src=/face onload=\"document.title='DONE'\">");
+        assert_eq!(pc.page(TAB, "/faces", "keep"), "DONE");
+        let page = with(|p| p.get(TAB).and_then(|x| x.webview.clone())).unwrap();
+        let read = |link: String| {
+            let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let to = got.clone();
+            read_picture(&page, link, move |picture| *to.borrow_mut() = Some(picture));
+            super::super::wait_for(Duration::from_secs(10), || got.borrow_mut().take()).unwrap()
+        };
+        assert!(read(pc.url("/face")).starts_with("data:image/gif;base64,R0lGOD"));
+        assert_eq!(read(pc.url("/elsewhere")), "");
     }
 
     #[test]
