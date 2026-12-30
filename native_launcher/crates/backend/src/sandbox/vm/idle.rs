@@ -199,12 +199,16 @@ fn boxes_at_work() -> Vec<String> {
     boxes
 }
 
-/// Work in one of the machine's boxes is a use of it at `now`, so the idle time counts from its
-/// end. Never for a machine that is off: nothing works in it any more.
-fn count_work(clock: &Idle, now: Instant, works: impl FnOnce() -> bool) {
-    if clock.used() && works() {
+/// Work in one of the machine's boxes is a use of it at `now`, and so is the first look that finds
+/// it over: it ended somewhere since the look before (`worked`), and the idle time never starts
+/// before that end. Never for a machine that is off: nothing works in it any more.
+fn count_work(clock: &Idle, now: Instant, worked: &mut bool, works: impl FnOnce() -> bool) {
+    let used = clock.used();
+    let working = used && works();
+    if used && (working || *worked) {
         clock.touch(now);
     }
+    *worked = working;
 }
 
 /// Look at most every 30 s, and when the idle time runs out, and stop `engine`'s machine once
@@ -219,6 +223,7 @@ pub fn watch(engine: Arc<VmEngine>, machine: Machine) {
     let _ = std::thread::Builder::new().name("sandbox-vm-idle".into()).spawn(move || {
         let clock = clock_of(&engine);
         let mut way_out = health_watch::WayOut::now();
+        let mut worked = false;
         loop {
             let (wait, before) = (engine.next_idle_look(Instant::now()), health_watch::Mark::now());
             std::thread::sleep(wait);
@@ -244,7 +249,7 @@ pub fn watch(engine: Arc<VmEngine>, machine: Machine) {
                     health_watch::network_changed();
                 }
             }
-            count_work(&clock, Instant::now(), || boxes_at_work().iter().any(|name| super::machine_with(name) == machine));
+            count_work(&clock, Instant::now(), &mut worked, || boxes_at_work().iter().any(|name| super::machine_with(name) == machine));
             if !engine.stop_if_idle(Instant::now()) && clock.used() && shared {
                 super::memory_back::tick();
             }
@@ -446,18 +451,25 @@ mod tests {
         let idle = Arc::new(Idle::new(Duration::from_secs(600)));
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
-        count_work(&idle, at(0), || panic!("a machine that is off is not asked about"));
+        let mut worked = false;
+        count_work(&idle, at(0), &mut worked, || panic!("a machine that is off is not asked about"));
         idle.touch(t0);
         // Half an hour of compiling, not a word printed: every look sees it.
         for look in (30..=1800).step_by(30) {
-            count_work(&idle, at(look), || true);
+            count_work(&idle, at(look), &mut worked, || true);
             assert!(!idle.due(at(look)), "stopped under the command after {look} s");
         }
-        count_work(&idle, at(1830), || false);
-        assert!(!idle.due(at(1800 + 599)));
-        assert!(idle.due(at(1800 + 600)), "the idle time counts from its end");
+        // It ended at 1829 s, just before this look: counted from the look at 1800 s, the machine
+        // went off 29 s early, under a program started right after it.
+        count_work(&idle, at(1830), &mut worked, || false);
+        assert!(!idle.due(at(1829 + 600)), "the idle time counted from before its end");
+        for look in (1860..=2430).step_by(30) {
+            count_work(&idle, at(look), &mut worked, || false);
+        }
+        assert!(idle.due(at(1830 + 600)), "only the first look after its end counts");
         idle.mark_stopped();
-        count_work(&idle, at(2500), || true);
+        worked = true;
+        count_work(&idle, at(2500), &mut worked, || true);
         assert!(!idle.used(), "what is left of the command does not make a stopped machine used");
     }
 
