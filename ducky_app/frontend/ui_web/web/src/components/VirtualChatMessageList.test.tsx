@@ -596,7 +596,7 @@ describe("older messages", () => {
     const scroller = inView(1600);
     fireEvent.wheel(scroller, { deltaY: -100 });
     fireEvent.scroll(scroller);
-    await act(() => new Promise((done) => requestAnimationFrame(() => done())));
+    await act(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
     inView(1600 + 20 * 800);
     const older = [...buildHistory(20), { kind: "bubble" as const, id: "q", role: "user" as const, text: "go" }, reply(7)];
     view.rerender(<VirtualChatMessageList {...props} rows={[...older, reply(8), reply(9)]} />);
