@@ -117,6 +117,11 @@ def test_the_slow_tests_have_a_job_of_their_own_that_blocks_like_the_suite():
     for build in ("windows-x64", "windows-arm64"):
         assert {"windows-tests", "windows-slow-tests"} <= set(gb.needed_jobs(build)), build
     assert not {"windows-tests", "windows-slow-tests"} & set(gb.needed_jobs("windows-arm64", "5"))
+    # Two caches for four jobs: the suite's pytest parts read the backend this job builds and saves.
+    ours, theirs = (next(s["with"] for s in job["steps"] if "rust-cache" in s.get("uses", "")) for job in (slow, suite))
+    assert ours["shared-key"] == "windows-release-backend" and ours["save-if"] == "${{ github.ref == 'refs/heads/main' }}"
+    assert theirs["shared-key"] == "${{ matrix.part == 'checks' && 'windows-tests' || 'windows-release-backend' }}"
+    assert theirs["save-if"] == "${{ matrix.part == 'checks' && github.ref == 'refs/heads/main' }}"
 
 
 def test_verse_grammar_unpacks_and_a_real_release_needs_the_secret(tmp_path):
@@ -423,7 +428,7 @@ def test_a_run_for_one_build_downloads_and_uploads_only_that_one():
     for step in steps:
         if step.get("uses", "").startswith("actions/download-artifact"):
             files = step["with"].get("name") or step["with"]["pattern"]
-            want = "inputs.platforms == 'windows-x64'" if files == "windows-tested" else f"contains(inputs.platforms, '{files.split('-')[0]}')"
+            want = "inputs.platforms == 'windows-x64'" if files == "windows-tested-*" else f"contains(inputs.platforms, '{files.split('-')[0]}')"
             assert step["if"] == want, files
     upload = next(s for s in steps if s.get("name") == "Upload to the Store")
     assert '--platform "$PLATFORMS"' in upload["run"]

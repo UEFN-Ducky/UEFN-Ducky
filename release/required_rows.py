@@ -121,8 +121,11 @@ def release_rows() -> list[Row]:
             if "uses" in job:
                 found = called_rows(system, Path(job["uses"]).name, job["with"], chip)
             else:
-                include = str(job.get("strategy", {}).get("matrix", {}).get("include", ""))
-                each = [v for text in re.findall(r"'(\[.*?\])'", include) for v in json.loads(text) if v["arch"] in CHIPS[chip]]
+                matrix = job.get("strategy", {}).get("matrix", {})
+                if "include" in matrix:
+                    each = [v for text in re.findall(r"'(\[.*?\])'", str(matrix["include"])) for v in json.loads(text) if v["arch"] in CHIPS[chip]]
+                else:  # plain lists, like windows-tests' parts
+                    each = [dict(zip(matrix, values)) for values in itertools.product(*matrix.values())]
                 everybody = key in ("linux-version", "security-gate")
                 names = [named(job, key, values) for values in each or [{}]]
                 found = [Row("all", n, n, blocks=blocks(job)) if everybody else Row(system, n, n, blocks=blocks(job)) for n in names]

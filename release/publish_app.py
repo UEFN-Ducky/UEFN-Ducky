@@ -1532,9 +1532,33 @@ def _tested_sha() -> str:
         return ""
 
 
-def _record_tested() -> None:
-    _TESTED.parent.mkdir(parents=True, exist_ok=True)
-    _TESTED.write_text(json.dumps({"sha": _head()}) + "\n", encoding="utf-8")
+# GitHub runs --phase test as these parts side by side, one runner each (--part); a PC runs it
+# whole. Each part leaves a record of its own, and the upload needs every one of them.
+TEST_PARTS = ("checks", "pytest-1", "pytest-2")
+
+
+def _tested_part(folder: Path, part: str) -> Path:
+    return folder / f"release-tested-{part}.json"
+
+
+def _record_tested(part: str = "") -> None:
+    record = _tested_part(_TESTED.parent, part) if part else _TESTED
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({"sha": _head()}) + "\n", encoding="utf-8")
+
+
+def join_test_parts(folder: Path) -> None:
+    """The parts' records in ``folder`` become this commit's test record, or nothing is published:
+    a part that is missing, or passed on another commit, is a part that did not pass."""
+    head = _head()
+    for part in TEST_PARTS:
+        try:
+            sha = json.loads(_tested_part(folder, part).read_text(encoding="utf-8")).get("sha")
+        except (OSError, ValueError, AttributeError):
+            sha = None
+        if sha != head:
+            raise SystemExit(f"Refusing: --phase test --part {part} has not passed on this commit ({head[:9]}).")
+    _record_tested()
 
 
 def _require_tested() -> None:
@@ -1815,22 +1839,29 @@ def named(tests: set[str]) -> str:
     return f"{len(tests)} tests never ran: {', '.join(sorted(tests)[:10])}{rest}"
 
 
-def run_every_test(workers: str, env: dict[str, str]) -> str:
+def shard_of_part(part: str) -> str:
+    """release/pytest_shard.py's DUCKY_TEST_SHARD of a pytest part: its number / how many there are."""
+    return f"{part.removeprefix('pytest-')}/{sum(p.startswith('pytest-') for p in TEST_PARTS)}"
+
+
+def run_every_test(workers: str, env: dict[str, str], part: str = "") -> str:
     """The full pytest run, and once more what failed in it or never ran: a worker that ends
     stops the run, and release run 52250187549 left tests out that way without a word. Returns
-    "N collected, N ran"; anything else than all of them stops the release."""
+    "N collected, N ran"; anything else than all of them stops the release. With a ``part``, "all"
+    is its share of the test files."""
     import tempfile
 
     import ran_tests
     import retry_scope
 
+    share = ["-p", "release.pytest_shard"] if part else []
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         with timed("pytest"):
             # --durations: the slowest tests are listed every run, so they can be made faster.
             code = subprocess.run(
-                pytest_argv(folder / "first.jsonl", *in_parallel(workers), "--durations=25", *NOT_SLOW, *PYTEST_PATHS),
-                cwd=str(ROOT), env=env,
+                pytest_argv(folder / "first.jsonl", *share, *in_parallel(workers), "--durations=25", *NOT_SLOW, *PYTEST_PATHS),
+                cwd=str(ROOT), env={**env, "DUCKY_TEST_SHARD": shard_of_part(part)} if part else env,
             ).returncode
         collected, ran = ran_tests.read(folder / "first.jsonl")
         never_ran = collected - ran
@@ -1965,18 +1996,22 @@ def install_test_requirements() -> None:
         )
 
 
-def run_regression_tests() -> None:
-    """Refuse to bump/upload unless pytest + panel vitest are green.
+def run_regression_tests(part: str = "") -> None:
+    """Refuse to bump/upload unless pytest + panel vitest are green. ``part``: only that one of
+    TEST_PARTS (``checks``: ruff, vitest and Rust; ``pytest-N``: that share of the Python tests).
 
     1.2.133 shipped a SyntaxError in ``backend.agent.prompt`` because publish
     froze without running the suite. That module dropped out of the PYZ and
     every install crashed on boot.
     """
+    checks, python_tests = part in ("", "checks"), part != "checks"
     install_test_requirements()
-    with timed("ruff"):
-        run_ruff()
-    with timed("Ducky-Backend"):
-        build_test_backend()
+    if checks:
+        with timed("ruff"):
+            run_ruff()
+    if python_tests:
+        with timed("Ducky-Backend"):
+            build_test_backend()
     web = ROOT / "ducky_app" / "frontend" / "ui_web" / "web"
     npm = shutil.which("npm")
     if not npm:
@@ -1993,7 +2028,7 @@ def run_regression_tests() -> None:
     print(f"tests use {workers} workers ({os.cpu_count()} cores{', UEFN is open' if uefn else ''})")
     import retry_scope
 
-    retry = retry_scope.retry_targets(ROOT)
+    retry = None if part else retry_scope.retry_targets(ROOT)
     vitest_workers = workers
     env = pytest_env()
     if retry is not None:
@@ -2026,17 +2061,21 @@ def run_regression_tests() -> None:
         retry_scope.clear(ROOT)
         print("regression tests ok (retry)")
         return
-    print("=== vitest (panel) ===")
-    with timed("vitest"):
-        run_vitest(npm, web, vitest_workers)
-    print("=== pytest (required before Store publish) ===")
-    count = run_every_test(workers, env)
-    print(f"pytest: {count}")
-    with timed("cargo test"):
-        run_cargo_tests()
+    if checks:
+        print("=== vitest (panel) ===")
+        with timed("vitest"):
+            run_vitest(npm, web, vitest_workers)
+    said = [part] if part else []
+    if python_tests:
+        print("=== pytest (required before Store publish) ===")
+        said.append(run_every_test(workers, env, part))
+        print(f"pytest: {said[-1]}")
+    if checks:
+        with timed("cargo test"):
+            run_cargo_tests()
     run_slow_tests_here()
     retry_scope.clear(ROOT)
-    print(f"regression tests ok: {count}")
+    print(f"regression tests ok: {', '.join(said)}")
 
 
 def commit_release_version(version: str, platform: str = "all") -> bool:
@@ -2124,6 +2163,8 @@ def main() -> None:
         help="The default release in steps: test, then build (bump + Setup), then upload. "
         "Each refuses unless the step before passed on the same commit.",
     )
+    parser.add_argument("--part", choices=TEST_PARTS, default="",
+                        help="With --phase test: only this part (store-publish.yml runs them side by side)")
     parser.add_argument(
         "--no-commit",
         action="store_true",
@@ -2227,18 +2268,23 @@ def main() -> None:
         raise SystemExit("--set-version goes with --phase build (the step that writes the version).")
     if args.no_commit and phase != "upload":
         raise SystemExit("--no-commit goes with --phase upload (the step that commits the version).")
+    if args.part and phase != "test":
+        raise SystemExit("--part goes with --phase test.")
+    if args.part and os.environ.get(SLOW_TESTS_ELSEWHERE) != "1":
+        raise SystemExit(f"No part runs the slow tests: --part needs a job of their own beside it and {SLOW_TESTS_ELSEWHERE}=1.")
     built: dict = {}
     if phase == "test" and _tested_sha() == _head():
         # A release run again after a later step failed: its tests already passed on this commit.
         print(f"TESTED={_head()} (already passed on this commit)")
         return
     if phase == "test":
-        with timed("security gate"):
-            run_security_gate()
-        with timed("tests (all)"):
-            run_regression_tests()
-        _record_tested()
-        print(f"TESTED={_head()}")
+        if args.part in ("", "checks"):
+            with timed("security gate"):
+                run_security_gate()
+        with timed(f"tests ({args.part or 'all'})"):
+            run_regression_tests(args.part)
+        _record_tested(args.part)
+        print(f"TESTED={_head()} {args.part}".rstrip())
         return
     if phase == "build":
         # No test guard here: the build runs beside the tests, and the upload checks both.

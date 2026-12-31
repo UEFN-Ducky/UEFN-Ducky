@@ -27,7 +27,8 @@ def test_every_system_has_its_rows_and_the_builds_beside_them(rows) -> None:
     for system in ("windows", "linux", "macos"):
         # A Mac release has one job a chip; its big rows run before it (mac_rows).
         assert sum(row.system == system and bool(row.filters) for row in rows.values()) >= (2 if system == "macos" else 6), system
-    for name in ("security gate", "windows tests", "windows slow tests", "windows build (arm64)", "windows build and sign (Setup)",
+    for name in ("security gate", "windows tests (checks)", "windows tests (pytest-1)", "windows tests (pytest-2)", "windows slow tests",
+                 "windows build (arm64)", "windows build and sign (Setup)",
                  "linux build (x86_64)", "linux build (aarch64)", "linux flatpak (x86_64)", "macos build (x64)", "macos build (arm64)", "mac sandbox rows",
                  "linux-tests (app, ubuntu-22.04)", "linux-tests (parity, ubuntu-24.04)", "linux-rust (cargo test)", "linux-web (vitest)"):
         assert name in rows
