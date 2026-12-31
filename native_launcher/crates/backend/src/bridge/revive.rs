@@ -27,6 +27,10 @@ pub const BOOT_WAIT: Duration = Duration::from_secs(60);
 /// adds at most 17 s.
 const SESSION_RETRIES: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
 const HEALTH_TIMEOUT_S: f64 = 1.0;
+/// The waits before the boot script is sent again after UEFN refused it: right after an island
+/// opens, Epic's MCP answers before it lists its tools (`not_found`) or while the editor is
+/// still busy. Dec 30 2026: 22 starts ended at the first refusal.
+const REFUSED_RETRIES: [Duration; 3] = [Duration::from_secs(3), Duration::from_secs(8), Duration::from_secs(15)];
 
 const LAUNCH_HINT: &str = "In UEFN: Tools → Execute Python Script → %LOCALAPPDATA%/UEFN-Ducky/listener/launch_listener.py, or restart UEFN.";
 
@@ -133,15 +137,28 @@ impl Failed {
     }
 }
 
+/// How long to wait before the boot is sent again after its `refusals`-th refusal (from 0), if
+/// that can help: UEFN may still be opening. The boot only imports and starts the listener, so
+/// sending it twice is safe; a wrong call (`args`) stays wrong, and a dead session has its own
+/// waits ([`Ladder`]).
+fn wait_after(refused: &Failed, refusals: usize) -> Option<Duration> {
+    let passes = ["not_found", "busy", "editor_error", "timeout"].contains(&refused.reason.as_str());
+    REFUSED_RETRIES.get(refusals).copied().filter(|_| passes)
+}
+
 /// `_start_listener_in_editor`: run the boot in the open editor and wait for health.
-/// `boot_refused` when Epic refused the script, `no_health` when it stays quiet even after a
+/// `boot_refused` when Epic kept refusing the script, `no_health` when it stays quiet even after a
 /// second boot that replaces a listener that runs but never answers.
 async fn start_in_editor(url: &str, boot_wait: Duration, ladder: &mut Ladder) -> Result<(), Failed> {
     let dir = crate::app_data_dir().join("listener");
+    let mut refusals = 0;
     for (fresh, wait) in [(false, boot_wait), (true, boot_wait / 2)] {
         let script = json!({"script": {"content": boot_script(&dir.to_string_lossy(), fresh), "language": "Python"}});
-        if let Err(e) = call_epic(url, "execute_python", &[], script, ladder).await {
-            return Err(Failed::new("boot_refused", &e));
+        while let Err(e) = call_epic(url, "execute_python", &[], script.clone(), ladder).await {
+            let refused = Failed::new("boot_refused", &e);
+            let Some(wait) = wait_after(&refused, refusals) else { return Err(refused) };
+            refusals += 1;
+            tokio::time::sleep(wait).await;
         }
         // At least one ping per boot: a boot that is up at once (or a zero wait) is not no_health.
         let deadline = Instant::now() + wait;
@@ -336,6 +353,19 @@ mod tests {
         .await;
         assert_eq!((answer, tries), (Err(refused.clone()), 1));
         assert_eq!(ladder.waits.len(), 3, "no wait was used");
+    }
+
+    #[test]
+    fn a_boot_uefn_refuses_while_it_opens_is_sent_again() {
+        for word in ["not_found", "busy", "editor_error"] {
+            let refused = Failed::new("boot_refused", &epic_refused(word));
+            let waits: Vec<u64> = (0..).map_while(|n| wait_after(&refused, n)).map(|wait| wait.as_secs()).collect();
+            assert_eq!(waits, [3, 8, 15], "{word}: then the refusal is the answer");
+        }
+        // A wrong call stays wrong, and a dead session was already waited for.
+        for error in [epic_refused("args"), DEAD.to_string()] {
+            assert_eq!(wait_after(&Failed::new("boot_refused", &error), 0), None, "{error}");
+        }
     }
 
     #[test]
