@@ -205,15 +205,7 @@ def test_the_link_is_only_for_this_pcs_own_windows() -> None:
 
 
 def test_the_other_duckys_window_is_this_bundle_under_its_own_path() -> None:
-    from frontend.ui_web.panel_httpd import bundle_rel
     from frontend.ui_web.remote_ducky_window import remote_ducky_url
 
     url = remote_ducky_url("http://127.0.0.1:4199/", "key_2", "Laptop Ducky")
     assert url == "http://127.0.0.1:4199/remote-ducky/?direct=ducky&to=key_2&name=Laptop%20Ducky"
-    assert bundle_rel("remote-ducky/") == "index.html"
-    assert bundle_rel("remote-ducky") == "index.html"
-    assert bundle_rel("remote-ducky/assets/index-abc.js") == "assets/index-abc.js"
-    assert bundle_rel("remote-ducky/sw.js") == "sw.js"
-    # This Ducky's own paths stay as they are.
-    assert bundle_rel("assets/index-abc.js") == "assets/index-abc.js"
-    assert bundle_rel("remote-duckyx/a.js") == "remote-duckyx/a.js"

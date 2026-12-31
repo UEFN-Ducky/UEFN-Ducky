@@ -1,33 +1,7 @@
 """Question deadlines and transport failures must never synthesize an answer."""
 import threading
 
-
-def test_question_gate_uses_real_http_without_a_frontend_push(monkeypatch, tmp_path):
-    from backend.panel import rpc
-    from frontend.ui_web import panel_httpd
-
-    monkeypatch.setattr(panel_httpd, "_server", None)
-    monkeypatch.setattr(panel_httpd, "_root", None)
-    monkeypatch.setattr(panel_httpd, "PANEL_UI_HTTP_PORT", 0)
-    monkeypatch.setattr(panel_httpd, "_RPC_HANDLER_WAIT_S", 0.01)
-    monkeypatch.setattr(panel_httpd, "verify_panel_dist", lambda _root: None)
-    panel_httpd.start_panel_ui_server(tmp_path)
-    server = panel_httpd._server
-    monkeypatch.setattr(rpc, "_RPC_URL", f"http://127.0.0.1:{server.server_address[1]}/__panel_rpc")
-    rid, _ = ui_rpc.submit("ask_user", {"conv_id": "http-gate", "questions": [{"id": "q"}]})
-    try:
-        assert rpc.panel_rpc("question_gate", {"conv_id": "http-gate"}) == {"blocked": True}
-        assert not ui_rpc.respond(rid, {"error": "timeout"})
-        assert rpc.panel_rpc("question_gate", {"conv_id": "http-gate"}) == {"blocked": True}
-        assert ui_rpc.respond(rid, {"ok": True, "answers": {"q": {"text": "yes"}}})
-        assert rpc.panel_rpc("question_gate", {"conv_id": "http-gate"}) == {"blocked": False}
-    finally:
-        ui_rpc.cancel(rid)
-        server.shutdown()
-        server.server_close()
-
 from frontend.ui_web import ui_rpc
-
 
 def test_questions_survive_restart_until_answered(monkeypatch):
     rid, _ = ui_rpc.submit("ask_user", {"conv_id": "restart", "questions": [{"id": "q"}]})

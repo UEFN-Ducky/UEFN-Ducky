@@ -28,7 +28,6 @@ SPLITTING: dict[str, int] = {
     'frontend/ui_web/group_orchestrator.py': 1895,
     'frontend/ui_web/panel_api_settings.py': 2029,
     'frontend/ui_web/panel_api_store.py': 2020,
-    'frontend/ui_web/panel_httpd.py': 1518,
     'frontend/ui_web/project_files.py': 1595,
     'uefn_listener/listener/verse_editable_editor.py': 1866,
 }

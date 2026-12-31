@@ -290,7 +290,6 @@ class PythonBackend:
         import inspect
 
         from frontend.duckyos_account import call_panel_method
-        from frontend.ui_web.remote_link.requests import call_once
 
         fn = getattr(type(self.api), method, None)
         record = os.environ.get("PARITY_RECORD", "").split(",")
@@ -301,7 +300,12 @@ class PythonBackend:
                 _record(self.test_id, key, answer)
                 return answer
             return 404, {"ok": False, "error": "method not allowed"}  # PanelApi's answer to a name it lacks
-        answer = call_once(None, {"args": list(args)}, lambda: call_panel_method(self.api, method, list(args)))
+        try:
+            answer = 200, {"ok": True, "result": call_panel_method(self.api, method, list(args))}
+        except AttributeError:
+            answer = 404, {"ok": False, "error": "method not allowed"}
+        except Exception as exc:  # noqa: BLE001 -- a refusal is an answer too
+            answer = 200, {"ok": False, "error": str(exc)}
         if recording and inspect.unwrap(fn).__module__.rpartition(".")[2] in record:
             _record(self.test_id, key, answer)
         return answer

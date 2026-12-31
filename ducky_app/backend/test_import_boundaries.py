@@ -36,7 +36,6 @@ BASELINE: set[str] = {
     'backend/agent -> frontend.ui_web.context_tokens._coding_agent_context_limit',
     'backend/agent -> frontend.ui_web.context_tokens._conversation_report',
     'backend/agent -> frontend.ui_web.conversation_attachments._CHAT_FILE_RE',
-    'backend/agent -> frontend.ui_web.panel_httpd._CHAT_ATTACHMENT_RE',
     'backend/agent -> frontend.ui_web.plugin_llm._complete_text',
     'backend/agent -> frontend.ui_web.plugin_llm._resolve_api_model',
     'backend/automations -> backend.bridge.status._project_from_health',

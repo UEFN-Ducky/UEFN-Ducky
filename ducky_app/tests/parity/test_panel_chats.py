@@ -1,16 +1,13 @@
-"""``panel_chats/{file_range,context_limit,live_runs}.rs`` against ``file_range.py``,
-``context_limit.py`` and ``live_agent_runs.py``, through ``/__rs/panel_chats/{function}``
+"""``panel_chats/{context_limit,live_runs}.rs`` against ``context_limit.py`` and ``live_agent_runs.py``, through ``/__rs/panel_chats/{function}``
 (one shared ducky.db for the kv rows). Skips until the backend serves that route."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from frontend.ui_web import context_limit, live_agent_runs
-from frontend.ui_web.file_range import _plan_file_range
 
 
 def _rust(rust_store, function: str, body: dict):
@@ -19,21 +16,6 @@ def _rust(rust_store, function: str, body: dict):
         pytest.skip("Ducky-Backend does not serve /__rs/panel_chats yet")
     assert status == 200 and reply["ok"] is True, reply
     return reply["result"]
-
-
-RANGES = [None, "", "bytes=0-9", "bytes=-10", "bytes=-500", "bytes=50-", "bytes=5-1000", "bytes= 1_0 - 2_0 , 3-4",
-          "bytes=-0", "bytes=100-", "bytes=9-5", "bytes=5--5", "items=0-1", "bytes=5", "bytes=-", "bytes=a-1",
-          "bytes=1-b", "bytes=+3-", "bytes=0-", "bytes=0-9437183", "bytes=-9437184"]
-
-
-@pytest.mark.parametrize("size", [0, 1, 100, 10 * 1024 * 1024])
-def test_file_ranges_plan_alike(rust_store, tmp_path: Path, size: int) -> None:
-    f = tmp_path / "clip.mp4"
-    with f.open("wb") as fh:
-        fh.truncate(size)
-    for header in RANGES:
-        ours = _rust(rust_store, "plan_file_range", {"size": size, "range": header})
-        assert ours == list(_plan_file_range(f, header)), (size, header)
 
 
 def test_tokens_and_step_lines_read_alike(rust_store) -> None:

@@ -93,7 +93,7 @@ _JS_API: dict[str, str] = {
         is_window_maximized launch_uefn launch_uefn_project
         list_window_views minimize_window
         native_capture_start native_capture_stop native_menu_pick
-        open_appdata open_devtools open_external_url
+        open_appdata open_devtools
         open_path_in_explorer
         open_project_path_in_explorer pick_project_path remote_deny_methods
         report_editor_state report_plugin_panel report_ui_crash

@@ -625,20 +625,6 @@ class PanelApiWindowMixin:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
-    def open_external_url(self, url: str) -> None:
-        """Open an https link in the user's default browser (settings help links)."""
-        u = str(url or "").strip()
-        if not u.startswith("https://"):
-            return
-        from frontend.ui_web.panel_httpd import remote_session_count
-
-        if remote_session_count() > 0:
-            self._push({"type": "open_url", "url": u})
-            return
-        import webbrowser
-
-        webbrowser.open(u)
-
     def snip_screen(self, conv_id: str = "") -> dict[str, Any]:
         """Open the region snipper (Windows; Linux X11 or the Wayland portal; macOS screencapture)
         and attach the result to the chat.
