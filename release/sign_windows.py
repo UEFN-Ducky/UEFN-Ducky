@@ -486,6 +486,13 @@ def sign_batch(paths: list[Path], *, signtool: Path) -> None:
         subprocess.run(cmd, check=True)
 
 
+def _powershell_env(**extra: str) -> dict[str, str]:
+    """The environment for a Windows PowerShell started here. Without PSModulePath: a job step
+    that runs in PowerShell 7 hands its own on, Windows PowerShell then can't load the module of
+    Get-AuthenticodeSignature, and a signed file reads as Unknown (sign-plugin.yml, Dec 31 2026)."""
+    return {**{k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}, **extra}
+
+
 _SIGNATURE_PROBE = r"""
 $s = Get-AuthenticodeSignature -LiteralPath $env:DUCKY_PROBE_FILE
 $c = $s.SignerCertificate
@@ -505,7 +512,7 @@ def signature_info(path: Path) -> dict:
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", _SIGNATURE_PROBE],
         capture_output=True,
         text=True,
-        env={**os.environ, "DUCKY_PROBE_FILE": str(path)},
+        env=_powershell_env(DUCKY_PROBE_FILE=str(path)),
         timeout=120,
     )
     try:
@@ -584,7 +591,7 @@ def signature_statuses(paths: list[Path], *, run=None) -> dict[Path, dict]:
                 proc = run(
                     ["powershell", "-NoProfile", "-NonInteractive", "-Command", _STATUS_PROBE],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    env={**os.environ, "DUCKY_PROBE_LIST": str(listing)},
+                    env=_powershell_env(DUCKY_PROBE_LIST=str(listing)),
                     timeout=120 + 2 * len(chunk),
                 )
                 stdout = proc.stdout or ""

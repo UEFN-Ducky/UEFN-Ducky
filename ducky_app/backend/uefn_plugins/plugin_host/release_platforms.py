@@ -12,9 +12,13 @@ The "Release a desktop Store plugin" workflow runs this in the plugin's fresh wo
    the release; nothing retries) and downloads its six ``plugin-<target>`` artifacts. A run of
    that commit that is still going or passed is used instead of a second one.
    UEFN-Ducky itself never builds a plugin.
-2. A plugin with no GitHub remote or no release.yml at that commit gets only the Windows x64
+2. The two Windows zips are signed with the app's own signature by UEFN-Ducky's
+   ``sign-plugin.yml`` (an antivirus takes an unsigned .pyd for an unknown program). When that
+   does not work the release goes on with the unsigned ones and says so: the Store's own signed
+   record still guards every zip.
+3. A plugin with no GitHub remote or no release.yml at that commit gets only the Windows x64
    zip, built on this PC by its own ``scripts/build_zip.build_compiled_zip(release=True)``.
-3. Every zip uploads with the plugin's ``scripts/release.upload_with_ticket``, then ONE
+4. Every zip uploads with the plugin's ``scripts/release.upload_with_ticket``, then ONE
    ``uds_release`` names the Windows upload (what old apps install) and lists every build in
    ``artifacts`` (store/plugin_artifacts.py's shape plus its ``uploadId``).
 
@@ -43,6 +47,9 @@ from backend.store.plugin_artifacts import artifact_for_build
 
 DUCKY_REPO = Path(__file__).resolve().parents[4]
 RELEASE_WORKFLOW = "release.yml"
+# Azure signs for this repo's main alone, so the signing job lives there, never in a plugin's repo.
+SIGN_REPO = "UEFN-Ducky/UEFN-Ducky"
+SIGN_WORKFLOW = "sign-plugin.yml"
 # The reusable build's artifact names -> the target in each zip's name.
 TARGETS = {"plugin-windows-x64": "windows-x64", "plugin-windows-arm64": "windows-arm64",
            "plugin-linux-x86_64": "linux-x86_64", "plugin-linux-arm64": "linux-arm64",
@@ -79,10 +86,20 @@ def has_release_workflow(slug: str, sha: str) -> bool:
     return True
 
 
-def _runs(slug: str) -> list[dict]:
-    """The plugin repo's newest release.yml runs, newest first."""
-    return json.loads(_out(["gh", "run", "list", "-R", slug, "-w", RELEASE_WORKFLOW, "-L", "30",
+def _runs(slug: str, workflow: str = RELEASE_WORKFLOW) -> list[dict]:
+    """A repo's newest runs of ``workflow`` (the plugin's release.yml), newest first."""
+    return json.loads(_out(["gh", "run", "list", "-R", slug, "-w", workflow, "-L", "30",
                             "--json", "databaseId,displayTitle,status,conclusion"]) or "[]")
+
+
+def _started_run(slug: str, title: str, workflow: str = RELEASE_WORKFLOW) -> str:
+    """The id of the run just dispatched as ``title``, "" when it never showed up."""
+    for _ in range(60):  # a dispatched run takes a few seconds to be listed
+        time.sleep(5)
+        run_id = next((str(r["databaseId"]) for r in _runs(slug, workflow) if r.get("displayTitle") == title), "")
+        if run_id:
+            return run_id
+    return ""
 
 
 def _usable_run(slug: str, sha: str) -> str:
@@ -104,11 +121,7 @@ def github_run(slug: str, sha: str) -> str:
         title = f"release {sha} {request}"
         print(f"building all six targets on GitHub ({slug} {RELEASE_WORKFLOW} @ {sha[:12]})")
         _out(["gh", "workflow", "run", RELEASE_WORKFLOW, "-R", slug, "-f", f"ref={sha}", "-f", f"request={request}"])
-        for _ in range(60):  # a dispatched run takes a few seconds to be listed
-            time.sleep(5)
-            run_id = next((str(r["databaseId"]) for r in _runs(slug) if r.get("displayTitle") == title), "")
-            if run_id:
-                break
+        run_id = _started_run(slug, title)
         if not run_id:
             raise SystemExit(f"the {slug} {RELEASE_WORKFLOW} run for {request} never showed up")
     if subprocess.run(["gh", "run", "watch", run_id, "-R", slug, "--exit-status", "--interval", "30"]).returncode:
@@ -124,6 +137,38 @@ def github_download(slug: str, run_id: str, artifact: str, target: str, hold: Pa
     if len(found) != 1:
         raise SystemExit(f"{target}: expected one zip from run {run_id}, got {[p.name for p in found]}")
     return Path(shutil.move(str(found[0]), str(hold / found[0].name)))
+
+
+def _sign(slug: str, run_id: str) -> dict[str, Path]:
+    """The signed Windows zips of the plugin's run ``run_id``, by name. Raises when they don't come."""
+    request = uuid.uuid4().hex[:12]
+    _out(["gh", "workflow", "run", SIGN_WORKFLOW, "-R", SIGN_REPO, "-f", f"repository={slug}", "-f", f"run_id={run_id}",
+          "-f", "artifacts=plugin-windows-*", "-f", f"request={request}"])
+    signing = _started_run(SIGN_REPO, f"sign-plugin {slug} {run_id} {request}", SIGN_WORKFLOW)
+    if not signing:
+        raise RuntimeError("its run never showed up")
+    if subprocess.run(["gh", "run", "watch", signing, "-R", SIGN_REPO, "--exit-status", "--interval", "30"]).returncode:
+        raise RuntimeError(f"https://github.com/{SIGN_REPO}/actions/runs/{signing} failed")
+    got = Path(tempfile.mkdtemp(prefix="ducky-signed-"))
+    _out(["gh", "run", "download", signing, "-R", SIGN_REPO, "-n", "signed-plugin-zips", "-D", str(got)])
+    return {p.name: p for p in got.glob("*.ducky-plugin.zip")}
+
+
+def signed_windows(slug: str, run_id: str, zips: list[Path]) -> list[Path]:
+    """``zips`` with the Windows ones replaced by their signed copies; all or none of them."""
+    windows = [z for z in zips if "-windows-" in z.name]
+    try:
+        signed = _sign(slug, run_id)
+        missing = [z.name for z in windows if z.name not in signed]
+        if missing:
+            raise RuntimeError(f"it gave back no {', '.join(missing)}")
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"WARNING: the Windows builds go out unsigned, {SIGN_WORKFLOW} did not work: {exc}")
+        return zips
+    for z in windows:
+        shutil.move(str(signed[z.name]), str(z))
+    print(f"signed {len(windows)} Windows build(s)")
+    return zips
 
 
 def _script(plugin: Path, name: str):
@@ -152,7 +197,7 @@ def build(plugin: Path) -> list[Path]:
     if pushed and has_release_workflow(*pushed):
         slug, sha = pushed
         run_id = github_run(slug, sha)
-        return [github_download(slug, run_id, artifact, target, hold) for artifact, target in TARGETS.items()]
+        return signed_windows(slug, run_id, [github_download(slug, run_id, artifact, target, hold) for artifact, target in TARGETS.items()])
     why = "no GitHub remote" if not pushed else f"no .github/workflows/{RELEASE_WORKFLOW} in {pushed[0]}"
     print(f"WARNING: {plugin.name} has {why}: building Windows x64 only, on this PC")
     # This kit, for a plugin whose build_zip looks only next to its own checkout.

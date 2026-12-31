@@ -88,6 +88,20 @@ def test_an_unsigned_dll_in_a_subfolder_is_found_and_a_signed_one_skipped(tmp_pa
     assert len(again) == 3
 
 
+def test_the_signature_probe_never_inherits_powershell_7s_modules(tmp_path, monkeypatch):
+    # sign-plugin.yml's check runs in PowerShell 7: with its PSModulePath a signed file read as Unknown.
+    sw = _load("sign_windows")
+    monkeypatch.setenv("PSModulePath", "C:/Program Files/PowerShell/7/Modules")
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(kw["env"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    sw.signature_statuses([tmp_path / "a.pyd"], run=run)
+    assert "DUCKY_PROBE_LIST" in seen and not [k for k in seen if k.upper() == "PSMODULEPATH"]
+
+
 def test_signing_goes_in_batches(tmp_path, monkeypatch):
     sw = _load("sign_windows")
     files = []

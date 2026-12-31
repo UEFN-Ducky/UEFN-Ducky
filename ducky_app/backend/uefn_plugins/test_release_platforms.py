@@ -65,12 +65,32 @@ def plugin(tmp_path, monkeypatch):
     return root
 
 
-def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, earlier=()):
+def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, earlier=(), sign="ok"):
     """Stands in for git + gh: a pushed plugin repo, its release.yml run and six artifacts.
-    ``earlier``: the runs GitHub lists before this release dispatches one."""
-    seen: dict = {"dispatch": [], "download": [], "watch": []}
+    ``earlier``: the runs GitHub lists before this release dispatches one. ``sign``: how the
+    signing job in UEFN-Ducky ends (ok, fails, half: one zip only, refused: no right to start it)."""
+    seen: dict = {"dispatch": [], "download": [], "watch": [], "sign": []}
+
+    def signing(cmd):
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            if sign == "refused":
+                raise subprocess.CalledProcessError(1, cmd)
+            seen["sign"].append({a.split("=", 1)[0]: a.split("=", 1)[1] for a in cmd if "=" in a})
+            return ""
+        if cmd[:3] == ["gh", "run", "list"]:
+            asked = seen["sign"][-1]
+            title = f"sign-plugin {asked['repository']} {asked['run_id']} {asked['request']}"
+            return json.dumps([{"databaseId": 9, "displayTitle": title, "status": "queued"}])
+        assert cmd[:4] == ["gh", "run", "download", "9"] and cmd[cmd.index("-n") + 1] == "signed-plugin-zips"
+        for target in ("windows-x64", "windows-arm64")[:1 if sign == "half" else 2]:
+            with zipfile.ZipFile(Path(cmd[cmd.index("-D") + 1]) / f"fake-1.2.3-{target}-compiled.ducky-plugin.zip", "w") as zf:
+                zf.writestr("plugin.json", json.dumps({"id": "fake", "version": "1.2.3", "compiled": True,
+                                                       "python_abi": ABI[target], "signed": True}))
+        return ""
 
     def out(cmd, cwd=None):
+        if rp.SIGN_REPO in cmd:
+            return signing(cmd)
         if cmd[:2] == ["git", "remote"]:
             if not remote:
                 raise subprocess.CalledProcessError(2, cmd)
@@ -102,6 +122,8 @@ def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, ear
         raise AssertionError(cmd)
 
     def run(cmd, **kw):
+        if rp.SIGN_REPO in cmd:
+            return type("R", (), {"returncode": int(sign == "fails")})()
         seen["watch"].append(cmd)
         return type("R", (), {"returncode": int(fail_watch)})()
 
@@ -117,11 +139,28 @@ def test_one_release_yml_run_in_the_plugin_repo_gives_six_zips(plugin, monkeypat
     assert [z.name for z in zips] == [f"fake-1.2.3-{t}-compiled.ducky-plugin.zip" for t in rp.TARGETS.values()]
     [dispatch] = seen["dispatch"]  # one run, in the plugin's own repo, at the pushed commit
     assert dispatch[3:6] == ["release.yml", "-R", SLUG] and f"ref={SHA}" in dispatch
-    assert "UEFN-Ducky/UEFN-Ducky" not in json.dumps(seen)
+    assert "UEFN-Ducky/UEFN-Ducky" not in json.dumps([seen["dispatch"], seen["watch"]])  # it only signs
     assert seen["download"] == list(rp.TARGETS)
     [watch] = seen["watch"]
     assert watch[:3] == ["gh", "run", "watch"] and watch[watch.index("-R") + 1] == SLUG
     assert not (plugin / "deploy").exists()  # nothing built on this PC
+
+
+def test_the_two_windows_zips_come_back_signed(plugin, monkeypatch, capsys):
+    seen = fake_gh(monkeypatch)
+    zips = rp.build(plugin)
+    assert [bool(rp._zip_manifest(z).get("signed")) for z in zips] == ["windows" in t for t in rp.TARGETS.values()]
+    [asked] = seen["sign"]
+    assert (asked["repository"], asked["run_id"], asked["artifacts"]) == (SLUG, "7", "plugin-windows-*")
+    assert "signed 2 Windows build(s)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("how", ["fails", "half", "refused"])
+def test_a_signing_that_does_not_work_is_said_and_never_mixes(plugin, monkeypatch, capsys, how):
+    fake_gh(monkeypatch, sign=how)
+    zips = rp.build(plugin)
+    assert len(zips) == 6 and not any(rp._zip_manifest(z).get("signed") for z in zips)
+    assert "WARNING: the Windows builds go out unsigned" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("title", "status", "conclusion", "used"), [
