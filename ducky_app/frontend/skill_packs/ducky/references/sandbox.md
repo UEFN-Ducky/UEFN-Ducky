@@ -150,7 +150,9 @@ Hold it to the bar a good designer would, then use it like a person before you c
 
 ## Verify a change before you push
 
-"Done" means the tests that cover the change passed. Run them first; only when no test can show
+"Done" means the tests that cover the change passed. In Ducky's own repo
+`py -3 ducky_app/impacted_tests.py --list` names them for Python, the window and Rust (`--run` runs
+them, Rust only with `--rust`). Run them first; only when no test can show
 the change works (a web app or UI with no test, an API with no client test), check it live:
 
 1. Commit nothing yet. `sandbox_worktree(repo_path=<project>, commit="HEAD")` if the change is

@@ -1,4 +1,8 @@
-"""Which tests a change reaches: an import graph of the repo's Python files (stdlib only).
+"""Which tests a change reaches, in Python, the window and Rust (stdlib only).
+
+Python goes by an import graph of the repo's files; the window by `vitest related`; Rust by the
+changed file's crate and module. Any other file (a workflow, a manifest) selects the Python
+tests that mention it by name.
 
 The folder rule (run the test_*.py beside a changed file) misses a test in another folder
 that imports it, and the bug comes back from there. build_graph maps every repo file to the
@@ -15,6 +19,7 @@ Run the tests for your change (from the repo root):
     py -3 ducky_app/impacted_tests.py --run                 # changes since origin/main + uncommitted
     py -3 ducky_app/impacted_tests.py --list --files a.py   # just print the selection
     py -3 ducky_app/impacted_tests.py --since HEAD~3 --run -- -x   # extra pytest args after --
+    py -3 ducky_app/impacted_tests.py --run --rust          # the Rust tests too (a long build)
 """
 
 from __future__ import annotations
@@ -297,14 +302,86 @@ def impacted(root: str | os.PathLike[str], changed_paths: list[str], use_cache: 
         if PurePosixPath(rel).name == "conftest.py":
             folder = f"{PurePosixPath(rel).parent.as_posix()}/"
             selected |= {t for t in all_tests if t.startswith(folder)}
+    selected |= _tests_naming(root, all_tests, changed)
     selected |= {t for t in ALWAYS_RUN if t in graph.imports}
     selected |= {t for t in all_tests if any(part in PurePosixPath(t).name for part in ALWAYS_RUN_NAME_PARTS)}
     return Selection(sorted(selected), False, f"{len(changed)} changed file(s) reach {len(selected)} test file(s)")
 
 
+WEB_PANEL = "ducky_app/frontend/ui_web/web/"
+RUST = "native_launcher/"
+
+
+def _tests_naming(root: Path, all_tests: list[str], changed: set[str]) -> set[str]:
+    """Tests that read a changed workflow, manifest or other data file: they name it."""
+    names = {
+        PurePosixPath(rel).name.encode() for rel in changed
+        if not rel.endswith((".py", ".md")) and not rel.startswith((WEB_PANEL, RUST))
+    }
+    if not names:
+        return set()
+    return {t for t in all_tests if any(name in (root / t).read_bytes() for name in names)}
+
+
+def web_command(root: Path, changed: list[str]) -> list[str]:
+    """The window's tests for a change, run in WEB_PANEL; [] when it has none."""
+    files = [rel[len(WEB_PANEL):] for rel in changed if rel.startswith(WEB_PANEL) and not rel.endswith(".md")]
+    if not files:
+        return []
+    base = ["node", "scripts/run-vitest.mjs"]
+    # A deleted file, a config or a script: vitest can't say who used it.
+    if any(not f.startswith("src/") or not (root / WEB_PANEL / f).is_file() for f in files):
+        return base
+    return [*base, "related", *files]
+
+
+def rust_commands(root: Path, changed: list[str]) -> list[list[str]]:
+    """One `cargo test` per kind of test a change reaches, run from the repo root."""
+    base = ["cargo", "test", "--manifest-path", f"{RUST}Cargo.toml"]
+    modules: dict[str, set[str]] = {}  # crate folder -> changed modules ("" = all of them)
+    suites: dict[str, set[str]] = {}  # crate folder -> files of its tests/
+    whole: set[str] = set()
+    for rel in changed:
+        if not rel.startswith(RUST) or rel.endswith(".md"):
+            continue
+        parts = rel[len(RUST):].split("/")
+        if len(parts) == 1:  # the workspace's Cargo.toml or Cargo.lock
+            return [[*base, "--workspace"]]
+        depth = 2 if parts[0] == "crates" else 1
+        crate, inside = RUST + "/".join(parts[:depth]), parts[depth:]
+        if not (root / crate / "Cargo.toml").is_file():
+            continue
+        if inside[0] == "src" and rel.endswith(".rs"):
+            path = [*inside[1:-1], inside[-1][:-3]]
+            if path[-1] in ("mod", "lib", "main", "tests"):
+                path.pop()
+            modules.setdefault(crate, set()).add("::".join(path))
+            suites.setdefault(crate, set()).update(p for p in path if (root / crate / "tests" / f"{p}.rs").is_file())
+        elif inside[0] == "tests" and len(inside) > 1:
+            name = inside[1].removesuffix(".rs")
+            if (root / crate / "tests" / f"{name}.rs").is_file():
+                suites.setdefault(crate, set()).add(name)
+        else:
+            whole.add(crate)
+    out: list[list[str]] = []
+    for crate in sorted(whole | set(modules) | set(suites)):
+        manifest = (root / crate / "Cargo.toml").read_text(encoding="utf-8")
+        name = next((line.split('"')[1] for line in manifest.splitlines() if line.startswith('name = "')), "")
+        run = [*base, "-p", name]
+        if crate in whole:
+            out.append(run)
+            continue
+        if crate in modules:
+            names = [] if "" in modules[crate] else sorted(modules[crate])
+            target = "--lib" if (root / crate / "src/lib.rs").is_file() else "--bins"
+            out.append([*run, target, *(["--", *names] if names else [])])
+        if suites.get(crate):
+            out.append([*run, *(arg for suite in sorted(suites[crate]) for arg in ("--test", suite))])
+    return out
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FULL_SUITE = ("ducky_app", "tests", "release")
-WEB_PANEL = "ducky_app/frontend/ui_web/web/"
 MAX_CMD_CHARS = 24_000  # Windows caps a command line at 32,767 characters
 
 
@@ -314,10 +391,10 @@ def _git(root: Path, *args: str) -> list[str]:
 
 
 def changed_files(root: Path, since: str) -> list[str]:
-    """Committed since `since` (merge base), uncommitted, and untracked .py files."""
+    """Committed since `since` (merge base), uncommitted, and untracked code files."""
     out = set(_git(root, "diff", "--name-only", f"{since}...HEAD"))
     out |= set(_git(root, "diff", "--name-only", "HEAD"))
-    out |= {p for p in _git(root, "ls-files", "--others", "--exclude-standard") if p.endswith(".py")}
+    out |= {p for p in _git(root, "ls-files", "--others", "--exclude-standard") if p.endswith((".py", ".rs", ".ts", ".tsx", ".css", ".yml"))}
     return sorted(out)
 
 
@@ -351,7 +428,8 @@ def main(argv: list[str] | None = None, root: Path = REPO_ROOT, runner=_call) ->
     parser.add_argument("--files", nargs="+", help="changed files, instead of asking git")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true", help="print the selected test files (default)")
-    mode.add_argument("--run", action="store_true", help="run them with pytest")
+    mode.add_argument("--run", action="store_true", help="run them (Rust only with --rust)")
+    parser.add_argument("--rust", action="store_true", help="with --run: also build and run the Rust tests")
     args = parser.parse_args(argv)
 
     if args.files:
@@ -363,16 +441,38 @@ def main(argv: list[str] | None = None, root: Path = REPO_ROOT, runner=_call) ->
             print(f"git could not list changes since {args.since}: {getattr(exc, 'stderr', '') or exc}", file=sys.stderr)
             return 2
         source = f"since {args.since}"
-    if any(Path(p).as_posix().startswith(WEB_PANEL) for p in changed):
-        print("web panel changed: also run vitest")
     if not changed:
         print(f"no changed files ({source}): no tests selected")
         return 0
+    rels = sorted({_normalize(root, p, set()) for p in changed})
+    code = _other_suites(root, rels, runner, run=args.run, rust=args.rust)
+    return _python_suite(root, changed, source, extra, runner, run=args.run) or code
 
+
+def _other_suites(root: Path, rels: list[str], runner, *, run: bool, rust: bool) -> int:
+    code = 0
+    web = web_command(root, rels)
+    if web:
+        print(f"window: cd {WEB_PANEL} && {' '.join(web)}")
+        if run and (root / WEB_PANEL / "node_modules").is_dir():
+            code = runner(web, root / WEB_PANEL)
+        elif run:
+            print("window tests NOT RUN: no node_modules there")
+    cargo = rust_commands(root, rels)
+    for cmd in cargo:
+        print(f"rust: {' '.join(cmd)}")
+        if run and rust:
+            code = runner(cmd, root) or code
+    if cargo and run and not rust:
+        print("Rust tests NOT RUN: add --rust (a long build)")
+    return code
+
+
+def _python_suite(root: Path, changed: list[str], source: str, extra: list[str], runner, *, run: bool) -> int:
     sel = impacted(root, changed)
     if sel.run_all:
         print(f"run all: {sel.reason}")
-        if args.run:
+        if run:
             return _pytest(runner, root, list(FULL_SUITE), extra)
         print("\n".join(sel.tests))
         return 0
@@ -380,7 +480,7 @@ def main(argv: list[str] | None = None, root: Path = REPO_ROOT, runner=_call) ->
         print(f"no test files for {len(changed)} changed files ({source})")
         return 0
     print(f"{len(sel.tests)} test files for {len(changed)} changed files ({source})")
-    if args.run:
+    if run:
         return _pytest(runner, root, sel.tests, extra)
     print("\n".join(sel.tests))
     return 0

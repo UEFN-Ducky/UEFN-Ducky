@@ -12,7 +12,10 @@ function upperDrive(p) {
 
 const cwd = upperDrive(fileURLToPath(new URL("..", import.meta.url)));
 const bin = upperDrive(fileURLToPath(new URL("../node_modules/vitest/vitest.mjs", import.meta.url)));
-const child = spawn(process.execPath, [bin, "run", ...process.argv.slice(2)], {
+const args = process.argv.slice(2);
+// `related a.tsx b.ts`: only the tests that import these files.
+const command = args[0] === "related" ? ["related", "--run", ...args.slice(1)] : ["run", ...args];
+const child = spawn(process.execPath, [bin, ...command], {
   cwd,
   stdio: "inherit",
 });

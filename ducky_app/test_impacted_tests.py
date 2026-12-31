@@ -269,10 +269,76 @@ def test_pytest_exit_code_is_passed_through(tmp_path: Path) -> None:
     assert "ducky_app/backend/test_cyc.py" in runner.calls[0]
 
 
-def test_a_web_panel_change_asks_for_vitest(tmp_path: Path, capsys) -> None:
+WEB = "ducky_app/frontend/ui_web/web/"
+BACKEND = "native_launcher/crates/backend"
+
+
+def _mixed_repo(tmp_path: Path) -> Path:
     repo = _select_repo(tmp_path)
-    assert main(["--files", "ducky_app/frontend/ui_web/web/src/App.tsx"], root=repo) == 0
-    assert "web panel changed: also run vitest" in capsys.readouterr().out
+    _write(repo, {
+        f"{WEB}src/App.tsx": "", f"{WEB}src/App.css": "", f"{WEB}vite.config.ts": "",
+        "native_launcher/Cargo.toml": "[workspace]\n",
+        f"{BACKEND}/Cargo.toml": '[package]\nname = "backend"\n[[bin]]\nname = "Ducky-Backend"\n',
+        f"{BACKEND}/src/lib.rs": "", f"{BACKEND}/src/store/writer.rs": "", f"{BACKEND}/src/api/mod.rs": "",
+        f"{BACKEND}/tests/store.rs": "", f"{BACKEND}/tests/walls_live.rs": "", f"{BACKEND}/tests/walls_live/busy.rs": "",
+        "native_launcher/crates/forward/Cargo.toml": '[package]\nname = "ducky-forward"\n',
+        "native_launcher/crates/forward/src/main.rs": "",
+        ".github/workflows/publish-app.yml": "",
+        "tests/test_publish.py": "NAME = 'publish-app.yml'\n",
+    })
+    return repo
+
+
+def test_a_mixed_change_prints_all_three_commands(tmp_path: Path, capsys) -> None:
+    repo = _mixed_repo(tmp_path)
+    changed = ["ducky_app/backend/cyc_a.py", f"{WEB}src/App.tsx", f"{WEB}src/App.css", f"{BACKEND}/src/store/writer.rs"]
+    assert main(["--files", *changed, "--list"], root=repo) == 0
+    out = capsys.readouterr().out
+    assert f"window: cd {WEB} && node scripts/run-vitest.mjs related src/App.css src/App.tsx" in out
+    assert "-p backend --lib -- store::writer\n" in out
+    assert "-p backend --test store\n" in out
+    assert "ducky_app/backend/test_cyc.py" in out
+
+
+@pytest.mark.parametrize("changed, tails", [
+    ([f"{BACKEND}/src/api/mod.rs"], ["-p backend --lib -- api"]),
+    ([f"{BACKEND}/src/lib.rs", f"{BACKEND}/src/api/mod.rs"], ["-p backend --lib"]),
+    ([f"{BACKEND}/tests/walls_live/busy.rs"], ["-p backend --test walls_live"]),
+    ([f"{BACKEND}/Cargo.toml", f"{BACKEND}/src/lib.rs"], ["-p backend"]),
+    (["native_launcher/crates/forward/src/main.rs"], ["-p ducky-forward --bins"]),
+    (["native_launcher/Cargo.lock"], ["--workspace"]),
+    (["native_launcher/vendor/mxc/src/lib.rs", "native_launcher/README.md"], []),
+])
+def test_rust_files_name_their_crate_and_module(tmp_path: Path, changed: list[str], tails: list[str]) -> None:
+    head = "cargo test --manifest-path native_launcher/Cargo.toml "
+    assert [" ".join(c) for c in impacted_tests.rust_commands(_mixed_repo(tmp_path), changed)] == [head + t for t in tails]
+
+
+def test_a_window_config_or_deleted_file_runs_all_window_tests(tmp_path: Path) -> None:
+    repo = _mixed_repo(tmp_path)
+    every = ["node", "scripts/run-vitest.mjs"]
+    assert impacted_tests.web_command(repo, [f"{WEB}vite.config.ts"]) == every
+    assert impacted_tests.web_command(repo, [f"{WEB}src/Gone.tsx"]) == every
+    assert impacted_tests.web_command(repo, ["ducky_app/backend/cyc_a.py"]) == []
+
+
+def test_a_workflow_selects_the_tests_that_name_it(tmp_path: Path) -> None:
+    sel = impacted(_mixed_repo(tmp_path), [".github/workflows/publish-app.yml"])
+    assert set(sel.tests) == {"tests/test_publish.py"} | ALWAYS
+
+
+def test_run_builds_rust_only_when_asked(tmp_path: Path, capsys) -> None:
+    repo = _mixed_repo(tmp_path)
+    files = ["--files", f"{WEB}src/App.tsx", f"{BACKEND}/src/api/mod.rs", "--run"]
+    runner = _Runner()
+    assert main(files, root=repo, runner=runner) == 0
+    out = capsys.readouterr().out
+    assert "window tests NOT RUN" in out and "Rust tests NOT RUN" in out
+    assert [c[0] for c in runner.calls] == [sys.executable]
+    (repo / WEB / "node_modules").mkdir()
+    runner = _Runner(3)
+    assert main([*files, "--rust"], root=repo, runner=runner) == 3
+    assert [c[0] for c in runner.calls] == ["node", "cargo", sys.executable]
 
 
 def test_a_big_selection_is_split_to_fit_a_windows_command_line(tmp_path: Path) -> None:
