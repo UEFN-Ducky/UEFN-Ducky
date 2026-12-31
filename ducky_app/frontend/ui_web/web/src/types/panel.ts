@@ -3350,7 +3350,7 @@ export interface PanelPushEvent {
   label?: string;
   index?: number;
   total?: number;
-  setup_phase?: "installing" | "installed" | "skipped" | "error";
+  setup_phase?: "installing" | "installed" | "skipped" | "unlisted" | "error";
   /** island_updates: the island's folder (`name` its name), whether it lacks remote revisions and how many came from another PC. */
   island?: string;
   behind?: boolean;

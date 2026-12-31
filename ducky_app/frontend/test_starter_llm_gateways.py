@@ -249,6 +249,29 @@ def test_setup_plugin_failure_sends_its_reason(isolated_appdata, monkeypatch, fa
     assert all("secret" not in str(v) and "space" not in str(v) for v in props.values())
 
 
+def test_a_plugin_the_store_no_longer_has_is_left_out_without_an_error(isolated_appdata, monkeypatch) -> None:
+    from frontend import usage_stats
+    from frontend.starter_llm_gateways import ensure_popular_plugins
+
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(usage_stats, "track", lambda name, **props: sent.append((name, props)))
+    gone, there = POPULAR_PLUGIN_SLUGS[:2]
+
+    def _fake_download(slug: str, **_kwargs):
+        if slug == gone:
+            raise _account_error("item not found", "store_error")
+        _write_plugin(isolated_appdata, slug)
+        return {"ok": True, "kind": "plugin", "id": slug}
+
+    monkeypatch.setattr("frontend.duckyos_account.store_download_and_install", _fake_download)
+    seen: list[tuple[str, str]] = []
+    out = ensure_popular_plugins(force=True, slugs=[gone, there],
+                                 on_progress=lambda e: seen.append((e["slug"], e["setup_phase"])))
+    assert out["ok"] is True and out["errors"] == [] and out["installed"] == [there]
+    assert seen == [(gone, "installing"), (gone, "unlisted"), (there, "installing"), (there, "installed")]
+    assert sent == [("setup.plugin", {"plugin_id": there, "ok": True})]
+
+
 def test_setup_plugin_success_sends_no_error_code(isolated_appdata, monkeypatch) -> None:
     from frontend import usage_stats
 

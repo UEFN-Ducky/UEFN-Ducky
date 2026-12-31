@@ -374,6 +374,13 @@ def _failure_reason(code: str, message: str, exc: BaseException | None = None, d
     return default
 
 
+def _left_the_store(message: str) -> bool:
+    """The Store no longer has this plugin (its own ``ITEM_NOT_FOUND``). The bundle is fixed inside
+    the app, so a plugin taken out of the Store would fail in every released Setup: Ducky Forge did
+    for each new PC on Dec 29 and 30 2026."""
+    return (message or "").strip().lower().startswith("item not found")
+
+
 def _reason_kind(reason: str) -> str:
     if reason in _REASON_KINDS:
         return _REASON_KINDS[reason]
@@ -484,6 +491,21 @@ def _install_missing(
                     },
                 )
         except DuckyOSAccountError as exc:
+            if _left_the_store(exc.message):
+                # Nothing went wrong on this PC: the setup goes on without it.
+                skipped.append(slug)
+                _emit(
+                    on_progress,
+                    {
+                        "type": "starter_plugins_progress",
+                        "slug": slug,
+                        "label": label,
+                        "index": index,
+                        "total": total,
+                        "setup_phase": "unlisted",
+                    },
+                )
+                continue
             errors.append({"slug": slug, "error": exc.message, "code": exc.code or "error"})
             _count_plugin(slug, False, _failure_reason(exc.code or "error", exc.message, exc))
             _emit(

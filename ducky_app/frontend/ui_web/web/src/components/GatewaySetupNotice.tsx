@@ -126,7 +126,7 @@ function reflectStoreProgress(
     });
     return;
   }
-  if (phase === "skipped") {
+  if (phase === "skipped" || phase === "unlisted") {
     endStoreInstall(slug);
     patchStoreJob(slug, null);
   }
@@ -138,6 +138,11 @@ export function rowForPhase(phase: string | undefined, detail?: string): Install
   if (phase === "installed" || phase === "skipped") return { phase: "installed" };
   if (phase === "error") return { phase: "error", detail: detail || "Install failed" };
   return null;
+}
+
+/** The setup's plugins without those the Store said it no longer has. */
+export function listed(plugins: StarterPluginDto[], unlisted: ReadonlySet<string>): StarterPluginDto[] {
+  return unlisted.size ? plugins.filter((p) => !unlisted.has(p.slug)) : plugins;
 }
 
 /** Rows from the status: what is on disk is installed; a row still installing or failed keeps that. */
@@ -160,6 +165,8 @@ export function GatewaySetupNotice() {
   const [gatewayIds, setGatewayIds] = useState<string[]>([]);
   const [plugins, setPlugins] = useState<StarterPluginDto[]>([]);
   const [rows, setRows] = useState<Record<string, InstallRow>>({});
+  // Bundled plugins the Store no longer has: the setup goes on without them.
+  const [unlisted, setUnlisted] = useState<ReadonlySet<string>>(new Set());
   // The step on screen, or null when the setup is closed.
   const [wizard, setWizard] = useState<SetupStep | null>(null);
   // After Finish: the 0–5 star rating of the setup, before the welcome ducky.
@@ -230,6 +237,7 @@ export function GatewaySetupNotice() {
         const label = event.label || slug;
         const row = rowForPhase(event.setup_phase, event.detail);
         if (slug && row) setRows((prev) => ({ ...prev, [slug]: row }));
+        if (slug && event.setup_phase === "unlisted") setUnlisted((prev) => new Set(prev).add(slug));
         if (slug) reflectStoreProgress(slug, label, event.setup_phase, event.detail);
       }
       if (event.type === "uefn_plugins_changed" || event.type === "starter_plugins_progress") refresh();
@@ -323,7 +331,7 @@ export function GatewaySetupNotice() {
         <SetupWizard
           step={wizard}
           onStep={setWizard}
-          plugins={plugins}
+          plugins={listed(plugins, unlisted)}
           rows={rows}
           installing={busy}
           installError={error}

@@ -267,6 +267,14 @@ describe("GatewaySetupNotice", () => {
     });
     expect(document.querySelector(".setup-wizard-plugin.is-installed")?.textContent).toContain("OpenAI");
     expect(screen.getByText("Offline")).toBeTruthy();
+    // The Store no longer has it: its row goes, with no error and nothing left installing.
+    act(() => {
+      fake.push.listener?.({ type: "starter_plugins_progress", slug: "uefn", label: "UEFN", setup_phase: "installing" });
+      fake.push.listener?.({ type: "starter_plugins_progress", slug: "uefn", label: "UEFN", setup_phase: "unlisted" });
+    });
+    expect(document.querySelectorAll(".setup-wizard-plugin")).toHaveLength(1);
+    expect(document.querySelector(".setup-wizard-plugin.is-installing")).toBeNull();
+    expect(screen.queryByText("Offline")).toBeNull();
   });
 
   it("a rejected install shows its error, frees the page, and one plugin still installs alone", async () => {
