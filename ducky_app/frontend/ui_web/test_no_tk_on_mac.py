@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import builtins
 import sys
-import threading
 
 import pytest
 
 from frontend import boot_report, mac_alert
-from frontend.ui_web import shutdown, sound_import
+from frontend.ui_web import sound_import
 from frontend.ui_web import panel_api  # noqa: F401  (loads panel_api_window without the cycle)
 from frontend.ui_web.panel_api_window import PanelApiWindowMixin
 
@@ -28,7 +27,6 @@ def mac(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     alerts: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(mac_alert, "ask", lambda title, message, buttons=("OK",), **kw: alerts.append((title, list(buttons))) or 0)
-    monkeypatch.setattr(shutdown, "hard_exit", lambda **kw: None)
     monkeypatch.setattr(boot_report, "_test_copy", lambda: False)
     monkeypatch.setattr(boot_report, "_write_state", lambda: None)
     monkeypatch.setattr(boot_report, "_save", lambda body, prefix: "")
@@ -37,16 +35,10 @@ def mac(monkeypatch):
 
 
 def test_no_tkinter_import_on_darwin(mac):
-    assert shutdown.start_tk_pump(lambda: None) is None
     assert PanelApiWindowMixin._pick_project_path_standalone(object()) is None
     with pytest.raises(RuntimeError):
         sound_import._pick_with_tk()
-    shutdown.fatal_error_and_exit(RuntimeError("boom"))
     assert boot_report._ask_to_send({"message": "x"}) is True
     boot_report.show_now(None, {"message": "the window got stuck"}, reload=lambda: None)
-    ran = threading.Event()
-    shutdown.schedule_tk_call(ran.set)  # no Tk pump on mac: runs on its own thread
-    assert ran.wait(2)
     assert mac["tried"] == []
-    assert [a[0] for a in mac["alerts"]][0] == "UEFN Ducky"
     assert mac["alerts"][-1][1] == ["Send report", "Don't send", "Reload"]

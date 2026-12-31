@@ -24,18 +24,12 @@ def _result(answer) -> Any:
 
 
 def test_pending_files_and_links_are_taken_once(rust_store):
-    from frontend import open_files
-
-    python = PythonBackend()
     paths, links = [" C:/a.txt ", "C:/a.txt", "", "C:/b.txt"], ["uefn-ducky://store/x", "uefn-ducky://store/x"]
-    open_files.enqueue_open_paths(paths)
-    open_files.enqueue_deep_links(links)
     _os(rust_store, "reset")
     _os(rust_store, "enqueue", paths=paths, links=links)
-    for method in ("consume_pending_open_files", "consume_pending_deep_links"):
-        ours = _result(python.call(method))
-        assert _result(rust_store.call(method)) == ours and ours
-        assert _result(rust_store.call(method)) == [] == _result(python.call(method))
+    for method, waiting in (("consume_pending_open_files", ["C:/a.txt", "C:/b.txt"]), ("consume_pending_deep_links", ["uefn-ducky://store/x"])):
+        assert _result(rust_store.call(method)) == waiting
+        assert _result(rust_store.call(method)) == []
 
 
 def test_a_crash_reload_gets_its_tabs_back_once(rust_store):

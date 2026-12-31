@@ -1,5 +1,5 @@
-//! The constants and entry texts must equal `ducky_app/frontend/autostart.py` and
-//! `open_files.py`; the crate writes the registry in one place only, and only behind
+//! The registry names and entry texts every installed Ducky already has: an update must keep
+//! them word for word. The crate writes the registry in one place only, and only behind
 //! [`autostart::Installed`].
 
 use std::path::{Path, PathBuf};
@@ -17,36 +17,25 @@ fn crate_source() -> String {
 }
 
 #[test]
-fn constants_equal_python() {
-    let src = read("../../../ducky_app/frontend/autostart.py");
-    assert!(src.contains(&format!("BACKGROUND_FLAG = \"{}\"", autostart::BACKGROUND_FLAG)));
-    assert!(src.contains(&format!("START_HIDDEN_ENV = \"{}\"", autostart::START_HIDDEN_ENV)));
-    assert!(src.contains(&format!("VALUE_NAME = \"{}\"", autostart::VALUE_NAME)));
-    assert!(src.contains(&format!("RUN_KEY = r\"{}\"", autostart::RUN_KEY)));
-    assert!(src.contains(&format!("MAC_LABEL = \"{}\"", autostart::MAC_LABEL)));
-    assert!(src.contains("\"Icon=uefn-ducky\\nTerminal=false\\nX-GNOME-Autostart-enabled=true\\n\""), "the Linux autostart entry's tail");
+fn the_sign_in_names_never_change() {
+    assert_eq!(autostart::BACKGROUND_FLAG, "--background");
+    assert_eq!(autostart::START_HIDDEN_ENV, "UEFN_DUCKY_START_HIDDEN");
+    assert_eq!(autostart::VALUE_NAME, "UEFN Ducky");
+    assert_eq!(autostart::RUN_KEY, r"Software\Microsoft\Windows\CurrentVersion\Run");
+    assert_eq!(autostart::MAC_LABEL, "online.uefnducky.Ducky");
 }
 
 #[test]
-fn link_equals_python() {
-    let src = read("../../../ducky_app/frontend/open_files.py");
-    assert!(src.contains(&format!("proto_key = r\"{}\"", autostart::URL_KEY)));
-    assert!(src.contains(&format!("SCHEME_MIME = \"{}\"", autostart::SCHEME_MIME)));
-    assert!(src.contains("\"URL:UEFN Ducky\"") && src.contains("\"URL Protocol\""));
-    // `{exec}` needs no quoting, so this is DESKTOP_ENTRY word for word.
-    assert!(src.contains(&format!("DESKTOP_ENTRY = \"\"\"{}\"\"\"", autostart::linux_menu_text("{exec}"))), "the Linux menu entry");
-    for file in autostart::PACKAGED_DESKTOP_FILES {
-        assert!(src.contains(&format!("\"{file}\"")), "{file}");
-    }
+fn the_link_names_never_change() {
+    assert_eq!(autostart::URL_KEY, r"Software\Classes\uefn-ducky");
+    assert_eq!(autostart::SCHEME_MIME, "x-scheme-handler/uefn-ducky");
+    // The packaged Linux menu entry is the one the app writes itself.
+    assert_eq!(autostart::linux_menu_text("uefn-ducky"), read("../../../packaging/linux/uefn-ducky.desktop"));
+    assert_eq!(autostart::PACKAGED_DESKTOP_FILES, ["/usr/share/applications/uefn-ducky.desktop", "/usr/local/share/applications/uefn-ducky.desktop"]);
 }
 
 #[test]
-fn open_with_equals_python() {
-    let src = read("../../../ducky_app/frontend/open_files.py");
-    // `register_windows_open_with`'s keys and names, as `open_with_values` writes them.
-    for python in [r#"app_key = rf"Software\Classes\Applications\{exe_name}""#, r#""FriendlyAppName", 0, winreg.REG_SZ, "UEFN Ducky""#, r#"rf"{app_key}\DefaultIcon""#, r#"rf"{app_key}\SupportedTypes""#, r#"".*", 0, winreg.REG_SZ, """#, r#"rf"{app_key}\shell\open\command""#, r#"rf"Software\Classes\*\OpenWithList\{exe_name}""#] {
-        assert!(src.contains(python), "open_files.py no longer has {python}");
-    }
+fn the_open_with_names_never_change() {
     let values = autostart::open_with_values(std::path::Path::new(r"C:\Programs\UEFN Ducky\UEFN-Ducky.exe"));
     let names: Vec<(&str, &str)> = values.iter().map(|(key, name, _)| (key.as_str(), *name)).collect();
     assert_eq!(

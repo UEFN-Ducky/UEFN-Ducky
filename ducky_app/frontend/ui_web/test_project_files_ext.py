@@ -101,7 +101,7 @@ def test_only_an_opened_file_reads_from_outside(tmp_path, real_outside_gate):
     other.write_text("x", encoding="utf-8")
     with pytest.raises(ValueError, match="Only a file you opened in Ducky"):
         read_project_file(_ext(opened))
-    open_files.enqueue_open_paths([str(opened)])
+    open_files.allow_outside([str(opened)])
     assert read_project_file(_ext(opened))["content"] == "o"
     if os.name == "nt":
         assert read_project_file(_ext(str(opened).lower()))["content"] == "o"  # the page lowercases ext: paths

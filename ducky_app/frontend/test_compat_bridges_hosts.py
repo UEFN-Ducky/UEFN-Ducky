@@ -10,7 +10,7 @@ import pytest
 import frontend.app_versions as app_versions
 import frontend.mcp_block as mcp_block
 from frontend.agent_host import supervisor
-from frontend.frozen_process import is_backend_cmdline, is_launcher_name
+from frontend.frozen_process import LAUNCHER_EXE
 from frontend.settings import PanelSettings
 
 WINDOW_ARGV = ["UEFN-Ducky.exe"]
@@ -64,9 +64,8 @@ def test_children_never_run_the_launcher_or_carry_backend(install, monkeypatch) 
     _in_mode(monkeypatch, BACKEND_ARGV)
     command, own, args, host = _bridge_and_host(install)
     for exe in (command, own, host[0]):
-        assert not is_launcher_name(exe)
-    assert not is_backend_cmdline([command, *args])
-    assert not is_backend_cmdline(host)
+        assert Path(exe).name != LAUNCHER_EXE
+    assert "--backend" not in [*args, *host]
 
 
 def test_agent_hosts_start_through_the_one_supervisor_entry() -> None:

@@ -1,4 +1,4 @@
-"""macOS desktop glue in open_files: `open`, `open -R` (Finder reveal), `open <url>`."""
+"""macOS desktop glue in open_files: `open <url>`."""
 from __future__ import annotations
 
 import sys
@@ -24,24 +24,9 @@ def mac(monkeypatch):
     return started
 
 
-def test_open_path_and_url_use_open(mac, tmp_path):
-    f = tmp_path / "a b.verse"
-    f.write_text("x")
-    assert open_files.open_path(f) is True
+def test_a_link_opens_with_open(mac):
     assert open_files.open_url("https://uefnducky.org") is True
-    assert mac == [["open", str(f)], ["open", "https://uefnducky.org"]]
-
-
-def test_show_in_folder_reveals_in_finder(mac, tmp_path):
-    f = tmp_path / "x.verse"
-    f.write_text("x")
-    assert open_files.show_in_folder(f) is True
-    assert mac == [["open", "-R", str(f)]]
-
-
-def test_show_in_folder_of_a_missing_file_opens_its_folder(mac, tmp_path):
-    assert open_files.show_in_folder(tmp_path / "gone.txt") is True
-    assert mac == [["open", str(tmp_path)]]
+    assert mac == [["open", "https://uefnducky.org"]]
 
 
 def test_no_open_binary_is_false(mac, monkeypatch):

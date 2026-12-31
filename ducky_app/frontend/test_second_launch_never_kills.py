@@ -28,24 +28,6 @@ def test_an_exited_ducky_is_not_alive_while_a_handle_to_it_is_open() -> None:
     assert open_files.panel_process_alive(os.getpid()) is True
 
 
-def test_reclaim_skips_a_panel_pid_that_already_exited(monkeypatch, tmp_path) -> None:
-    from frontend import frozen_process
-
-    pid_file = tmp_path / "panel.pid"
-    pid_file.write_text("4242", encoding="utf-8")
-    killed: list[int] = []
-    monkeypatch.setattr(frozen_process.sys, "platform", "win32")
-    monkeypatch.setattr(frozen_process, "panel_pid_path", lambda: pid_file)
-    monkeypatch.setattr(frozen_process, "_kill_pid_tree", lambda pid: killed.append(pid) or True)
-    monkeypatch.setattr(open_files, "panel_process_alive", lambda pid: False)
-    assert frozen_process.reclaim_stale_panel_process() is False
-    assert killed == [] and not pid_file.exists()
-    pid_file.write_text("4242", encoding="utf-8")
-    monkeypatch.setattr(open_files, "panel_process_alive", lambda pid: True)
-    assert frozen_process.reclaim_stale_panel_process() is True
-    assert killed == [4242]
-
-
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell filter")
 def test_quitting_reaps_this_duckys_bridges_never_another_duckys_or_a_window(monkeypatch) -> None:
     from frontend.app_paths import bridge_ps_filter
