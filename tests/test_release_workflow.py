@@ -92,3 +92,11 @@ def test_iced_x86_pin_per_platform():
     assert pin("win32", "AMD64") == ["==1.22.0"]
     assert pin("linux", "x86_64") == pin("linux", "aarch64") == ["==1.22.0"]
     assert pin("win32", "ARM64") == []  # no win_arm64 wheel, as before
+
+
+def test_windows_arm64_takes_only_the_makers_cryptography():
+    """No own OpenSSL, source build or cached copy: a pin without a win_arm64 wheel fails the install."""
+    install = next(s for s in _doc()["jobs"]["windows-arm64"]["steps"] if s.get("name") == "Python packages")
+    assert "pip install --only-binary cryptography -r requirements.txt pyinstaller" in install["run"]
+    steps = str(_doc()["jobs"]["windows-arm64"]["steps"]).lower()
+    assert not re.search(r"vcpkg|openssl|--no-binary|--find-links|actions/cache", steps)

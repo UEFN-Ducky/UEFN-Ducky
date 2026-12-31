@@ -184,15 +184,7 @@ jobs:
         env:
           ONLY: ${{ inputs.plugins }}
         run: |
-          # ponytail: the pinned cryptography has no win_arm64 wheel (store-publish.yml builds
-          # it on vcpkg OpenSSL); the plugin smoke only needs a working one, so arm64 takes
-          # the newest wheel instead. Drop this once requirements.txt pins a wheel release.
-          if [ "$ARCH" = arm64 ]; then
-            grep -v '^cryptography==' requirements.txt > req-arm64.txt
-            python -m pip install --only-binary=cryptography cryptography -r req-arm64.txt
-          else
-            python -m pip install -r requirements.txt
-          fi
+          python -m pip install --only-binary cryptography -r requirements.txt
           # shellcheck disable=SC2086 — ids are words
           python build/plugin_smoke.py ${ONLY:-$PLUGINS} --out "plugins-$ARCH.json"
       # Mandatory: the installed app's processes never outlive the job.

@@ -288,8 +288,7 @@ jobs:
 
   # Windows on Arm: PyInstaller and Nuitka can't cross-build, so the arm64 app freezes on
   # GitHub's arm64 runner at the release version, and the publish job signs it and packs
-  # its own Setup (UEFN-Ducky-Setup-<v>-arm64.exe). cryptography has no win_arm64 wheel
-  # past 46.0.3 (open advisories), so the pinned one builds from source on vcpkg's OpenSSL.
+  # its own Setup (UEFN-Ducky-Setup-<v>-arm64.exe).
   windows-arm64:
     name: windows build (arm64)
     needs: linux-version
@@ -312,20 +311,13 @@ jobs:
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: OpenSSL for cryptography (vcpkg, static)
-        shell: pwsh
-        run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:arm64-windows-static-md
-          "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\arm64-windows-static-md" >> $env:GITHUB_ENV
-          "OPENSSL_STATIC=1" >> $env:GITHUB_ENV
       - name: Python packages
         shell: bash
         run: |
           python -m venv .venv
           .venv/Scripts/python -m pip install --upgrade pip
-          crypto="$(grep -E '^cryptography==' requirements.txt)"
-          .venv/Scripts/python -m pip wheel --no-binary cryptography --no-deps -w wheels "$crypto"
-          .venv/Scripts/python -m pip install --find-links wheels -r requirements.txt pyinstaller
+          # Its makers' wheel or nothing: a pin without a win_arm64 one stops here, not in a source build.
+          .venv/Scripts/python -m pip install --only-binary cryptography -r requirements.txt pyinstaller
           (cd ducky_app/frontend/ui_web/web && npm ci --no-audit --no-fund)
       # Same as linux-build: build_exes.py bumps patch, so it starts one below the release.
       - name: Set the release version and the Store's signing key
