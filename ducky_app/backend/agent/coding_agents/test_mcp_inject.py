@@ -400,20 +400,3 @@ def test_a_run_keeps_the_relay_when_an_antivirus_damages_the_answer(monkeypatch,
         server.shutdown()
         server.server_close()
     assert len(asked) == 1  # the app answered: it is the answer that can't be read
-
-
-def test_bridge_adapter_imports_no_backend_or_engines() -> None:
-    import subprocess
-    import sys
-
-    app_root = Path(__file__).resolve().parents[3]
-    probe = (
-        "import sys, frontend.shared_mcp_adapter as a\n"
-        "heavy = sorted(m for m in sys.modules if m.split('.')[0] in "
-        "('backend', 'mcp', 'fastmcp', 'pydantic', 'starlette', 'uvicorn'))\n"
-        "print(','.join(heavy))\n"
-    )
-    out = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(app_root)!r})\n" + probe],
-                         capture_output=True, text=True, timeout=60, cwd=str(app_root))
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == ""

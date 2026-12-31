@@ -89,13 +89,8 @@ def test_a_dead_host_falls_back_to_the_app(monkeypatch):
     assert calls == ["steer_take"]
 
 
-def test_hello_identity_carries_the_host_pipe(monkeypatch):
+def test_hello_identity_carries_the_host_pipe():
     from backend.bridge import shared_mcp
-    from frontend import shared_mcp_adapter as adapter
 
-    monkeypatch.setenv("DUCKY_AGENT_HOST_PIPE", r"\\.\pipe\uefn-ducky-host-1-2")
-    monkeypatch.setenv("DUCKY_AGENT_HOST_KEY", "abcd")
-    sent = adapter._identity()
-    assert sent["host_pipe"] == r"\\.\pipe\uefn-ducky-host-1-2" and sent["host_key"] == "abcd"
-    ctx = shared_mcp.identity_from_payload(sent)
+    ctx = shared_mcp.identity_from_payload({"host_pipe": r"\\.\pipe\uefn-ducky-host-1-2", "host_key": "abcd"})
     assert ctx.extra["host_pipe"] == r"\\.\pipe\uefn-ducky-host-1-2" and ctx.extra["host_key"] == "abcd"

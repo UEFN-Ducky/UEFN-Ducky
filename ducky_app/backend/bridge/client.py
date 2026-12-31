@@ -872,7 +872,7 @@ def _calling_agent_roots() -> list[str]:
 
     The daemon serves every agent from one process, started with whichever project was open
     then. On Oct 15 2026 agents started in a new project wrote their relative paths into the
-    previous one; each call now carries its agent's own project (shared_mcp_adapter)."""
+    previous one; each call now carries its agent's own project."""
     try:
         from backend.workspace import identity
 

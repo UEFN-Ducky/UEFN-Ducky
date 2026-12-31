@@ -32,7 +32,6 @@ CALLERS = [
     "backend/uefn_plugins/plugin_host/rust.py",
     "backend/uefn_plugins/store.py",
     "frontend/open_files.py",
-    "frontend/shared_mcp_adapter.py",
     "frontend/ui_web/agent_turns/push.py",
 ]
 

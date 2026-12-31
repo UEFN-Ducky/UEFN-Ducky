@@ -1,10 +1,9 @@
-"""The MCP server agents connect to, Python's (the stdio adapter, ``frontend.shared_mcp_adapter``)
-and Rust's (``POST /mcp`` on Ducky-Backend), in front of the same tool server.
+"""The MCP server agents connect to (``POST /mcp`` on Ducky-Backend), in front of a tool server.
 
 The tool server is a stand-in speaking ``backend.bridge.shared_mcp``'s frames on 127.0.0.1:
-both MCP servers pass every call through to it, so an agent must see the same tools, the
-same results and the same refusals from either. (Rust runs the tools in its own table
-itself: ``test_mcp_rust_tools.py``; the calls here are tools that are not in it.)
+calls pass through to it, so an agent must see its results and its refusals. (Rust runs the
+tools in its own table itself: ``test_mcp_rust_tools.py``; the calls here are tools that are
+not in it.)
 """
 
 from __future__ import annotations
@@ -13,8 +12,6 @@ import json
 import os
 import secrets
 import socket
-import subprocess
-import sys
 import threading
 import time
 import urllib.request
@@ -135,45 +132,8 @@ class FakeToolServer:
         self.sock.close()
 
 
-class StdioClient:
-    """Python's MCP server: the stdio adapter as an agent starts it."""
-
-    def __init__(self, env: dict[str, str]) -> None:
-        code = "import sys\nfrom frontend import shared_mcp_adapter as a\nsys.exit(0 if a.run([]) else 3)\n"
-        self.proc = subprocess.Popen([sys.executable, "-c", code], cwd=APP, env=env, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, text=True, encoding="utf-8")
-        self.answers: dict[Any, dict[str, Any]] = {}
-        self.cond = threading.Condition()
-        threading.Thread(target=self._read, daemon=True).start()
-
-    def _read(self) -> None:
-        assert self.proc.stdout is not None
-        for line in self.proc.stdout:
-            msg = json.loads(line)
-            if "id" in msg:
-                with self.cond:
-                    self.answers[msg["id"]] = msg
-                    self.cond.notify_all()
-
-    def send(self, msgs: list[dict[str, Any]], wait_for: list[Any], timeout: float = 30) -> dict[Any, dict[str, Any]]:
-        assert self.proc.stdin is not None
-        for msg in msgs:
-            self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
-        self.proc.stdin.flush()
-        with self.cond:
-            assert self.cond.wait_for(lambda: all(i in self.answers for i in wait_for), timeout), f"no answer to {wait_for}"
-            return {i: self.answers[i] for i in wait_for}
-
-    def close(self) -> None:
-        if self.proc.stdin is not None:
-            self.proc.stdin.close()
-        self.proc.wait(timeout=10)
-        if self.proc.stdout is not None:
-            self.proc.stdout.close()
-
-
 class HttpClient:
-    """Rust's MCP server: ``POST /mcp`` with the session id initialize gave."""
+    """An agent's side of ``POST /mcp``, with the session id initialize gave."""
 
     def __init__(self, backend: RustBackend) -> None:
         self.url = backend.origin + "/mcp"
@@ -218,18 +178,15 @@ def tool_server(tmp_path, monkeypatch):
     server.close()
 
 
-@pytest.fixture(params=["python", "rust"])
+@pytest.fixture
 def client(request, tool_server, monkeypatch):
     monkeypatch.setenv("DUCKY_CONV_ID", "chat-1")
-    if request.param == "python":
-        made: Any = StdioClient(dict(os.environ))
-    else:
-        exe = backend_exe()
-        if exe is None:
-            pytest.skip("Ducky-Backend is not built: run `cargo build -p backend` in native_launcher/")
-        backend = RustBackend(exe)
-        request.addfinalizer(backend.close)
-        made = HttpClient(backend)
+    exe = backend_exe()
+    if exe is None:
+        pytest.skip("Ducky-Backend is not built: run `cargo build -p backend` in native_launcher/")
+    backend = RustBackend(exe)
+    request.addfinalizer(backend.close)
+    made = HttpClient(backend)
     init = {"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "test", "version": "1"}}}
     made.initialized = made.send([init], [0])[0]
@@ -237,15 +194,13 @@ def client(request, tool_server, monkeypatch):
     made.close()
 
 
-def test_lists_the_tool_servers_tools(client, tool_server) -> None:
+def test_lists_every_tool_of_the_contract(client, tool_server) -> None:
     assert client.initialized["result"]["serverInfo"]["name"] == "uefn-ducky"
     assert client.initialized["result"]["protocolVersion"] == "2025-06-18"
     for n in (1, 2):  # the second one may come from the kept list: the same rows
         listed = client.send([{"id": n, "method": "tools/list", "params": {}}], [n])[n]["result"]
-        if isinstance(client, StdioClient):
-            assert listed["tools"] == tool_server.rows
-        else:  # the app's Rust builds its list from the contract (plugin_gate::tools_list), not the stand-in's 30
-            assert {t["name"] for t in tool_server.rows} <= {t["name"] for t in listed["tools"]}
+        # Built from the contract (plugin_gate::tools_list), not from the stand-in's 30.
+        assert {t["name"] for t in tool_server.rows} <= {t["name"] for t in listed["tools"]}
     assert tool_server.hellos[0]["identity"].get("conv_id") == "chat-1"
 
 

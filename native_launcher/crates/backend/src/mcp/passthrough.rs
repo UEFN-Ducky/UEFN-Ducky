@@ -1,6 +1,5 @@
 //! One agent's link to the Python tool server (`backend/bridge/shared_mcp.py`): the same
-//! length-prefixed JSON frames on 127.0.0.1 its stdio adapter speaks
-//! (`frontend/shared_mcp_adapter.py`). Each agent gets its own link, so its identity (chat,
+//! length-prefixed JSON frames on 127.0.0.1. Each agent gets its own link, so its identity (chat,
 //! lane, project) reaches Python with the hello, and one agent's hung call holds no other.
 
 use std::collections::HashMap;

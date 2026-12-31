@@ -648,7 +648,7 @@ def _auto_healed() -> list[dict[str, Any]]:
 
 def tool_fallbacks(now: float | None = None) -> dict[str, Any]:
     """Agent starts that loaded a tool server of their own because they could not join Ducky's
-    (frontend.shared_mcp_adapter counts them and keeps the latest with their reason). Nov 17
+    (``shared_mcp_fallbacks.json`` counts them and keeps the latest with their reason). Nov 17
     2026: 91 had piled up over a week, 40-90 s each, and nothing showed them."""
     now = time.time() if now is None else now
     try:

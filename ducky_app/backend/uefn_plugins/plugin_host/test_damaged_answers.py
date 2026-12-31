@@ -118,14 +118,6 @@ def test_uefn_ran_the_command(damaged, monkeypatch) -> None:
     assert "may have run" in str(why.value) and len(asked) == 1
 
 
-def test_an_agents_adapter_goes_on(damaged, monkeypatch) -> None:
-    from frontend import shared_mcp_adapter
-
-    port, _ = damaged
-    monkeypatch.setattr(shared_mcp_adapter, "_panel_port", lambda: port)
-    assert shared_mcp_adapter._ask_app_to_start() is False
-
-
 def test_a_plugin_install_says_the_app_may_keep_the_old_copy(damaged, monkeypatch, caplog) -> None:
     from backend.uefn_plugins import store
     from frontend import settings
