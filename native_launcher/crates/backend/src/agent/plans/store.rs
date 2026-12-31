@@ -124,11 +124,18 @@ fn hold(path: &Path, wait: Duration) -> Option<Option<File>> {
     }
 }
 
+/// This edit's turn on its plan. One save that hangs must not hold every later edit with it:
+/// past `wait` the caller hears [`BUSY`] and sends the same edit again (Dec 26 2026: 29 ticks
+/// of one plan waited over 5 min).
+async fn my_turn(gate: &tokio::sync::Mutex<()>, wait: Duration) -> Res<tokio::sync::MutexGuard<'_, ()>> {
+    tokio::time::timeout(wait, gate.lock()).await.map_err(|_| BUSY.to_string())
+}
+
 /// `_serialize_plan_edit`: read, check, change and save `key`'s plan one call at a time,
 /// in this process and against Python's (the same lock file).
 async fn one_at_a_time<T>(api: &Api, key: &str, edit: impl Future<Output = Res<T>>) -> Res<T> {
     let gate = GATES.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).or_default().clone();
-    let _turn = gate.lock().await;
+    let _turn = my_turn(&gate, EDIT_WAIT).await?;
     let rest = key.split_once(':').map_or(key, |(_, rest)| rest).replace(':', "-");
     let path = api.repos.data_dir().join("locks").join(format!("plan-{}.lock", cut(&safe_id(&rest, ""), 120)));
     let held = tokio::task::spawn_blocking(move || hold(&path, EDIT_WAIT)).await.map_err(|_| "the plan lock panicked".to_string())?;
@@ -655,6 +662,15 @@ pub async fn save_plan_as_template(api: &Api, chat_id: &str, root: &str) -> Res<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_edit_behind_a_hung_save_hears_busy_instead_of_waiting_for_good() {
+        let gate = tokio::sync::Mutex::new(());
+        let hung = my_turn(&gate, Duration::ZERO).await.expect("free");
+        assert_eq!(my_turn(&gate, Duration::from_millis(30)).await.err().as_deref(), Some(BUSY));
+        drop(hung);
+        assert!(my_turn(&gate, Duration::from_millis(30)).await.is_ok(), "the next edit goes on");
+    }
 
     #[test]
     #[allow(clippy::disallowed_methods)]
