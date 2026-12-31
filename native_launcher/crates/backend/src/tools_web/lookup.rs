@@ -742,9 +742,17 @@ async fn read_plain(target: &str) -> Result<Got, String> {
     Ok(Got { read, how: "page", note: String::new() })
 }
 
-/// `_page_error`: a sentence for a PDF its site hands to no program; any other error stays.
+/// `_page_error`: what an agent does next about a page it can't have: a PDF its site hands to
+/// no program, a page that is gone, a site that lets no program in. Any other error stays.
 fn page_error(target: &str, why: String) -> String {
-    if why == "http 403" && split(target).path.to_lowercase().ends_with(".pdf") { REFUSED_PDF.into() } else { why }
+    match why.as_str() {
+        "http 403" if split(target).path.to_lowercase().ends_with(".pdf") => REFUSED_PDF.into(),
+        "http 404" | "http 410" => format!("{why}: the page is gone. Don't try it again: read another result, or search for its title."),
+        "http 401" | "http 403" | "http 429" | "http 503" => {
+            format!("{why}: the site lets no program in, and Ducky's own browser could not read it either. Go on without it, and name it as not read.")
+        }
+        _ => why,
+    }
 }
 
 /// The answer for a page only the person can open, None for any other reason.
@@ -934,6 +942,15 @@ mod tests {
         let three = merged(&[&spawners[..], &["Stormwing Spawner", "Stormwing and Spawner", "Spawner for the Stormwing"]].concat());
         assert!(three.len() == 3 && three.iter().all(|r| r["loose"].is_null()));
         assert_eq!(loose_note(ask, &[]), "");
+    }
+
+    #[test]
+    fn a_page_that_cant_be_had_says_what_to_do_next() {
+        let said = |url: &str, why: &str| page_error(url, why.to_string());
+        assert_eq!(said("https://a.example/x.PDF", "http 403"), REFUSED_PDF);
+        assert!(said("https://a.example/x", "http 404").starts_with("http 404: the page is gone"));
+        assert!(said("https://a.example/x", "http 403").contains("name it as not read"));
+        assert_eq!(said("https://a.example/x", "dns failed"), "dns failed");
     }
 
     #[test]

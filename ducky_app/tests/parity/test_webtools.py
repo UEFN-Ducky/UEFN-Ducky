@@ -482,7 +482,9 @@ def test_a_refused_pdf_says_what_to_do(rust, site) -> None:
                                                     "messages": [{"role": "user", "content": f"{pdf} {page}"}], "project_id": "_no_project"})
     assert status == 200 and reply["ok"], reply
     assert _call(rust, "web_fetch", {"url": pdf}, "c-403") == {"ok": False, "error": web._REFUSED_PDF}
-    assert _call(rust, "web_fetch", {"url": page}, "c-403") == {"ok": False, "error": "http 403"}
+    refused = _call(rust, "web_fetch", {"url": page}, "c-403")
+    # Rust also tried its browser, and says what to do next.
+    assert refused["ok"] is False and refused["error"].startswith("http 403: the site lets no program in")
 
 
 def test_a_redirect_to_a_private_address_is_refused(rust, site) -> None:
