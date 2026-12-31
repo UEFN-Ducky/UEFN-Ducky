@@ -1,6 +1,7 @@
 // The languages programs in a sandbox can use: installed versions, their size and who uses them.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SandboxAnswer, SandboxTerms } from "../../types/panel";
+import { formatBytes } from "../../utils/format";
 import TermsAsk from "./TermsAsk";
 import styles from "./RuntimesCard.module.css";
 
@@ -42,10 +43,6 @@ export interface RuntimesCardApi {
   agree(language: string): Promise<SandboxAnswer<object>>;
 }
 
-const size = (bytes: number) => {
-  const mb = bytes / (1024 * 1024);
-  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
-};
 const said = (r: { error: string; fix?: string }) => (r.fix ? `${r.error} ${r.fix}` : r.error);
 const failed = (e: unknown) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e), fix: undefined, terms: undefined });
 
@@ -105,7 +102,7 @@ export default function RuntimesCard({ api, pollMs = 2000 }: { api: RuntimesCard
     <section className={styles.card} aria-label="Languages">
       <header className={styles.head}>
         <h3>Languages</h3>
-        {found && <span className={styles.muted}>{size(found.total_bytes)} on this PC</span>}
+        {found && <span className={styles.muted}>{formatBytes(found.total_bytes)} on this PC</span>}
       </header>
       <p className={styles.muted}>
         For programs that run in a sandbox without a container. A sandbox gets the version its project asks for. A replaced version goes by itself 30 days after its last use.
@@ -158,7 +155,7 @@ function LanguageRow({ item, adding, busy, api, act }: RowProps) {
           return (
             <div key={v.version} className={styles.row}>
               <span>
-                {v.version} · {size(v.bytes)}
+                {v.version} · {formatBytes(v.bytes)}
               </span>
               {users && <span className={styles.chip}>in use by {users}</span>}
               {!v.current && <span className={styles.chip}>replaced</span>}

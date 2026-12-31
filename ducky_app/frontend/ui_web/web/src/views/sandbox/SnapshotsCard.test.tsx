@@ -90,7 +90,7 @@ describe("SnapshotsCard", () => {
     await show(fake(state({ free_bytes: 3 * GB })));
     type("x");
     expect(screen.getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
-    expect(screen.getByText("Needs about 12.0 GB; 3.0 GB free")).toBeTruthy();
+    expect(screen.getByText("Needs about 12 GB; 3 GB free")).toBeTruthy();
   });
 
   it("without a VM there is nothing to save, and an older Ducky shows no card", async () => {

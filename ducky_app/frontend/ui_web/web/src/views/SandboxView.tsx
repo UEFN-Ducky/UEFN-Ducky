@@ -80,6 +80,7 @@ import type { ModelProject, ModelsPageApi } from "./sandbox/ModelsPage";
 import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
 import OsPicker, { type Later, type SandboxOsInfo } from "./sandbox/OsPicker";
 import { plainName } from "./sandbox/plainName";
+import { formatMb } from "../utils/format";
 import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectEngine, type ProjectListProps, type ProjectRow, type ProjectSetup, type ProjectState } from "./sandbox/ProjectList";
 import type { QuickSearchApi } from "./sandbox/QuickSearch";
 import type { RunImageProps } from "./sandbox/RunImage";
@@ -270,9 +271,8 @@ export function forgetSandboxSelection(): void {
   void import("./sandbox/TerminalTab").then((m) => m.forgetSandboxShells(), () => undefined);
 }
 
-const fmtMb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`);
 /** Use against a cap, each with its unit: "471 MB of 512 MB", "96 MB of 4 GB". */
-const fmtOf = (mb: number, cap: number) => `${fmtMb(mb)} of ${fmtMb(cap)}`;
+const fmtOf = (mb: number, cap: number) => `${formatMb(mb)} of ${formatMb(cap)}`;
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const selectionKey = (s: Selection) => (s ? (s.kind === "row" ? `row:${s.id}` : s.key) : "");
 
@@ -395,7 +395,7 @@ function RowUse({ row, use, services, trail }: { row: SandboxRow; use: Use | nul
       <Trail points={trail} of="cpu_percent" floor={25} />
       <span className="sandbox-tab__cpu" title="CPU now; the graph shows the last 10 minutes">{`${Math.round(use.cpu_percent)}% CPU`}</span>
       <span className="sandbox-tab__memory">
-        <span>{own ? fmtOf(use.memory_mb, own) : fmtMb(use.memory_mb)}</span>
+        <span>{own ? fmtOf(use.memory_mb, own) : formatMb(use.memory_mb)}</span>
         <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
           aria-label={`Memory of ${row.name}`} />
       </span>
@@ -451,7 +451,7 @@ function DefaultDetail({ target, tab }: { target: SandboxTarget; tab: SandboxDet
     ["State", r.state],
     ["Image", r.image],
     ["Ports", r.ports?.length ? r.ports.join(", ") : undefined],
-    ["Limit", r.limits ? `${fmtMb(r.limits.memory_mb)} · ${plural(r.limits.cpus, "core")} · held by ${r.limits.enforced_by === "os" ? "the OS" : "Ducky's watchdog"}` : undefined],
+    ["Limit", r.limits ? `${formatMb(r.limits.memory_mb)} · ${plural(r.limits.cpus, "core")} · held by ${r.limits.enforced_by === "os" ? "the OS" : "Ducky's watchdog"}` : undefined],
   ];
   return (
     <dl className="sandbox-tab__facts">
@@ -1680,7 +1680,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       title: picked.length === 1 ? `Clear ${picked[0].title}?` : `Clear ${picked.length} sandboxes?`,
       message: [
         picked.length > 1 ? `Clears ${picked.slice(0, NAMED).map((g) => g.title).join(", ")}${picked.length > NAMED ? ` and ${picked.length - NAMED} more` : ""}.` : "",
-        `Stops what runs and deletes ${mb ? `${fmtMb(mb)} of ` : ""}files, apps and containers.`,
+        `Stops what runs and deletes ${mb ? `${formatMb(mb)} of ` : ""}files, apps and containers.`,
         kept.length ? `Keeps ${plural(kept.length, "named volume")}: ${kept.join(", ")}.` : "No named volumes to keep.",
         "Your projects don't change.",
       ].filter(Boolean).join(" "),
@@ -1901,7 +1901,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     panePort ? `:${panePort}` : "",
     paneServices.length ? plural(paneServices.length, "service") : "",
     target?.kind === "group" ? plural(listed(target.group).length, "app") : "",
-    paneUse?.memory_mb ? fmtMb(paneUse.memory_mb) : "",
+    paneUse?.memory_mb ? formatMb(paneUse.memory_mb) : "",
     paneUse?.memory_mb ? `${Math.round(paneUse.cpu_percent)}% CPU` : "",
   ].filter(Boolean).join(" · ");
   const paneStopping = !!paneRow && isStopping(paneRow);
@@ -2042,8 +2042,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     const left = rest.length - limit;
     const facts = [
       live.length ? `${live.length} running` : visible.length ? `${visible.length} stopped` : `nothing in it${g.sandbox?.project ? ` · ${g.sandbox.project}` : ""}`,
-      size ? `${fmtMb(size)} on disk` : "",
-      inUse ? `${fmtMb(inUse)} in use` : "",
+      size ? `${formatMb(size)} on disk` : "",
+      inUse ? `${formatMb(inUse)} in use` : "",
       last ? `used ${span(last, Date.now() / 1000)} ago` : "",
     ].filter(Boolean).join(" · ");
     const runsShown = runsOpen.has(g.key) || narrowing || (selection?.kind === "row" && ended.some((r) => r.id === selection.id));
@@ -2175,12 +2175,12 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                 CPU <Trail points={totalTrail} of="cpu_percent" floor={25} /> <b>{Math.round(total.cpu_percent)}%</b>
               </span>
               <span className="sandbox-tab__figure" title={[
-                budget ? `Containers use ${fmtOf(containersNow.memory_mb, budget.memory_mb)}` : "", appsMb ? `apps on this PC ${fmtMb(appsMb)}` : "",
+                budget ? `Containers use ${fmtOf(containersNow.memory_mb, budget.memory_mb)}` : "", appsMb ? `apps on this PC ${formatMb(appsMb)}` : "",
               ].filter(Boolean).join(", ") || undefined}>
-                Memory <Trail points={totalTrail} of="memory_mb" floor={64} /> <b>{fmtMb(total.memory_mb)}</b>
+                Memory <Trail points={totalTrail} of="memory_mb" floor={64} /> <b>{formatMb(total.memory_mb)}</b>
               </span>
             </>) : null}
-            {now?.pc ? <span className="sandbox-tab__figure is-pc">PC <b>{fmtMb(now.pc.free_mb)}</b> free</span> : null}
+            {now?.pc ? <span className="sandbox-tab__figure is-pc">PC <b>{formatMb(now.pc.free_mb)}</b> free</span> : null}
           </div>
           <div className="sandbox-tab__filters" role="group" aria-label="Filter rows">
             {FILTERS.map((f) => (
@@ -2271,7 +2271,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                 <button type="button" className="sandbox-tab__fold-main" aria-expanded={emptyOpen} onClick={() => setEmptyOpen((o) => !o)}>
                   {emptyOpen ? <Icons.ChevronDown /> : <Icons.ChevronRight />}
                   <span className="sandbox-tab__name">{stacked.empty.length} sandboxes with nothing in them</span>
-                  {emptyMb ? <span className="sandbox-tab__sub">{fmtMb(emptyMb)} on disk</span> : null}
+                  {emptyMb ? <span className="sandbox-tab__sub">{formatMb(emptyMb)} on disk</span> : null}
                 </button>
                 <button type="button" className="sandbox-tab__fold-act" disabled={busy === "bulk"}
                   onClick={() => void clear(stacked.empty.map((x) => x.g))}>Clear all…</button>

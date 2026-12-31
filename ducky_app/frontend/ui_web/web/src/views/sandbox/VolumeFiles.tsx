@@ -3,6 +3,7 @@
 // changed only while nobody uses the volume.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SandboxAnswer } from "../../types/panel";
+import { formatBytes, formatMb } from "../../utils/format";
 import styles from "./InspectPane.module.css";
 
 export interface VolumeUser {
@@ -127,12 +128,6 @@ const DOING: Record<Work, string> = {
   download: "Downloading",
 };
 
-function sizeText(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
-  return bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
-}
-
 const join = (dir: string, name: string) => (dir === "/" ? `/${name}` : `${dir}/${name}`);
 const parent = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
 const words = (r: { error: string; fix?: string }) => (r.fix ? `${r.error} ${r.fix}` : r.error);
@@ -147,7 +142,7 @@ export function stopsText(stops: string[]): string {
 /** What a finished job did, in one or two sentences. */
 export function doneText(work: Work, r: VolumeToolResult | undefined): string {
   if (r?.picked === false) return "No file was picked. Nothing changed.";
-  const amount = r?.files === undefined ? "" : ` (${r.files} files, ${sizeText(r.bytes ?? 0)})`;
+  const amount = r?.files === undefined ? "" : ` (${r.files} files, ${formatBytes(r.bytes ?? 0)})`;
   const said: Record<Work, string> = {
     clone: `Cloned to ${r?.name ?? "the new volume"}${amount}; the copy has the same hash.`,
     empty: `Emptied.${r?.backup ? " Its old data is in Backups." : ""}`,
@@ -243,7 +238,7 @@ export default function VolumeFiles({ api, volumeId, onBack, onChanged, pollMs =
       <div className={styles.toolbar}>
         {onBack && <button type="button" className={styles.button} onClick={onBack}>All volumes</button>}
         <h3 className={styles.heading}>{facts.name}</h3>
-        <span className={styles.muted}>{facts.bytes === null ? "size not measured yet" : sizeText(facts.bytes)} · {use}</span>
+        <span className={styles.muted}>{facts.bytes === null ? "size not measured yet" : formatBytes(facts.bytes)} · {use}</span>
       </div>
       {error && <p role="alert" className={styles.error}>{error}</p>}
 
@@ -312,7 +307,7 @@ function ActionForm({ action, facts, busy, api, start }: FormProps) {
   const [name, setName] = useState(action === "clone" ? `${facts.name}-copy` : action === "import" ? `${facts.name}-import` : "");
   const [backup, setBackup] = useState(true);
   const id = facts.volume_id;
-  const size = facts.bytes === null ? "" : ` (${sizeText(facts.bytes)})`;
+  const size = facts.bytes === null ? "" : ` (${formatBytes(facts.bytes)})`;
   const typed = name.trim();
   const over = action === "import" && typed === facts.name;
 
@@ -493,7 +488,7 @@ function Files({ api, facts, working, onFacts, download }: FilesProps) {
               <li key={e.name} className={styles.entry}>
                 <span className={styles.kind} aria-hidden="true">{e.kind === "dir" ? "▸" : e.kind === "link" ? "↪" : "·"}</span>
                 <button type="button" className={styles.crumb} onClick={() => void open(join(path, e.name))}>{e.name}</button>
-                {e.size !== undefined && <span className={styles.size}>{sizeText(e.size)}</span>}
+                {e.size !== undefined && <span className={styles.size}>{formatBytes(e.size)}</span>}
               </li>
             ))}
           </ul>
@@ -524,7 +519,7 @@ function Files({ api, facts, working, onFacts, download }: FilesProps) {
       )}
       {at?.kind === "text" && draft === null && (
         <>
-          {at.truncated && <p className={styles.note}>Showing the first 64 KB of {sizeText(at.size)}. Download it to see the rest.</p>}
+          {at.truncated && <p className={styles.note}>Showing the first 64 KB of {formatBytes(at.size)}. Download it to see the rest.</p>}
           <pre className={styles.pre}>{at.text}</pre>
         </>
       )}
@@ -537,7 +532,7 @@ function Files({ api, facts, working, onFacts, download }: FilesProps) {
           </div>
         </>
       )}
-      {at?.kind === "binary" && <p className={styles.note}>Not a text file ({sizeText(at.size)}). Download it to open it.</p>}
+      {at?.kind === "binary" && <p className={styles.note}>Not a text file ({formatBytes(at.size)}). Download it to open it.</p>}
     </div>
   );
 }
@@ -571,7 +566,7 @@ function Backups({ api, volumeId }: { api: VolumeFilesApi; volumeId: string }) {
         {items.map((b) => (
           <tr key={b.id}>
             <td>{new Date(b.created * 1000).toLocaleString()}{b.protected ? " (protected)" : ""}</td>
-            <td>{b.size_mb < 1 ? "Under 1 MB" : sizeText(b.size_mb * 1024 ** 2)}</td>
+            <td>{b.size_mb < 1 ? "Under 1 MB" : formatMb(b.size_mb)}</td>
             <td>{b.verified === true ? "Verified" : b.verified === false ? "Check failed" : "Not verified"}</td>
           </tr>
         ))}

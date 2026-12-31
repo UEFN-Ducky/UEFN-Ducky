@@ -6,6 +6,7 @@ import { getApi } from "../../hooks/usePanelApi";
 import { Icons } from "../../icons/Icons";
 import type { SandboxLogLine } from "../../types/panel";
 import { copyText } from "../../utils/copyText";
+import { formatBytes } from "../../utils/format";
 import { logRow } from "./plainName";
 import styles from "./LogsPane.module.css";
 
@@ -118,10 +119,8 @@ export function panelSaveLog(req: LogSaveRequest, signal: AbortSignal): Promise<
 /** "Saved 310,000 lines (48 MB) to shop-api.log". */
 export function savedText(r: Extract<LogSaveReply, { ok: true }>): string {
   if (r.cancelled) return "";
-  const mb = (r.bytes ?? 0) / (1024 * 1024);
-  const size = mb >= 1 ? `${Math.round(mb)} MB` : `${Math.ceil((r.bytes ?? 0) / 1024)} KB`;
   const file = (r.path ?? "").split(/[\\/]/).pop() || "the file";
-  return `Saved ${(r.lines ?? 0).toLocaleString("en-US")} lines (${size}) to ${file}`;
+  return `Saved ${(r.lines ?? 0).toLocaleString("en-US")} lines (${formatBytes(r.bytes ?? 0)}) to ${file}`;
 }
 
 // ── Times ────────────────────────────────────────────────────────────────────

@@ -8,18 +8,7 @@ import type {
   PluginScopeStatus,
   PluginScopeUsage,
 } from "../types/panel";
-
-const UNITS = ["B", "KB", "MB", "GB", "TB"];
-
-export function formatBytes(n: number): string {
-  let v = Math.max(0, n || 0);
-  let i = 0;
-  while (v >= 1024 && i < UNITS.length - 1) {
-    v /= 1024;
-    i += 1;
-  }
-  return `${i === 0 || v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")} ${UNITS[i]}`;
-}
+import { formatBytes, formatSpan } from "../utils/format";
 
 export type StorageLine = { text: string; pct: number; level: "ok" | "warn" | "full"; note: string };
 
@@ -35,13 +24,6 @@ export function storageLine(usage: PluginScopeUsage | undefined): StorageLine | 
   return { text: `${formatBytes(used)} of ${formatBytes(limit)}`, pct, level, note };
 }
 
-export function agoText(seconds: number): string {
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s} s ago`;
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  return `${Math.round(s / 3600)} h ago`;
-}
-
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /** Sync part of a shared bar: synced time, queued changes, or why it isn't syncing. */
@@ -54,7 +36,7 @@ export function syncText(status: PluginScopeStatus, nowMs: number): string {
   if (status.state === "error") return `Not synced${waiting}`;
   if (status.state === "unavailable") return status.error ? `Not available: ${status.error}` : "Not available";
   if (status.state === "reset") return "Reset on the server";
-  const synced = status.syncedAt ? `Synced ${agoText(nowMs / 1000 - status.syncedAt)}` : "Not synced yet";
+  const synced = status.syncedAt ? `Synced ${formatSpan(nowMs / 1000 - status.syncedAt)} ago` : "Not synced yet";
   return `${synced}${waiting}`;
 }
 
@@ -307,14 +289,6 @@ export function discardConfirm(name: string, label: string): { title: string; me
   };
 }
 
-/** "40 s", "3 min", "2 h". */
-export function durationText(seconds: number): string {
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s} s`;
-  if (s < 3600) return `${Math.round(s / 60)} min`;
-  return `${Math.round(s / 3600)} h`;
-}
-
 /** "3:02 PM": a time of day (epoch seconds). */
 export function clockText(epochSeconds: number, locale?: string): string {
   return new Date(epochSeconds * 1000).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
@@ -367,13 +341,13 @@ export function statusPhrase(status: PluginScopeStatus, nowMs: number): StatusPh
   if (state === "offline" || state === "error") {
     // The reason (often a raw network error) is the Changes tab's, never the bar's.
     const wait = status.nextTry ? status.nextTry - nowMs / 1000 : 0;
-    const retry = wait > 0 ? ` · retry in ${durationText(wait)}` : "";
+    const retry = wait > 0 ? ` · retry in ${formatSpan(wait)}` : "";
     return { key: "not_synced", text: `${state === "offline" ? "Offline" : "Couldn't sync"}${queued}${retry}`, tone: "error" };
   }
   if (state === "retry") {
     // Too many requests: the server asked to wait. Nothing is wrong; the changes go after the wait.
     const wait = status.nextTry ? status.nextTry - nowMs / 1000 : 0;
-    const retry = wait > 0 ? ` · retry in ${durationText(wait)}` : "";
+    const retry = wait > 0 ? ` · retry in ${formatSpan(wait)}` : "";
     return { key: "not_synced", text: `Server busy${queued}${retry}`, tone: "warn" };
   }
   if (state === "no_provider") {
@@ -432,7 +406,7 @@ export function statusPhrase(status: PluginScopeStatus, nowMs: number): StatusPh
     return { key: "paused", text: status.pausedText || `${label} is paused. Read-only.`, tone: "warn" };
   }
   if (!status.syncedAt && !status.head) return { key: "up_to_date", text: "Not synced yet", tone: "" };
-  const when = status.syncedAt ? agoText(nowMs / 1000 - status.syncedAt) : "";
+  const when = status.syncedAt ? `${formatSpan(nowMs / 1000 - status.syncedAt)} ago` : "";
   return { key: "up_to_date", text: ["Up to date", when].filter(Boolean).join(" · "), tone: "" };
 }
 

@@ -8,9 +8,10 @@
 import { Component, Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Icons } from "../../icons/Icons";
 import type { SandboxAnswer } from "../../types/panel";
+import { formatAgo, formatMb } from "../../utils/format";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import type { SandboxPageProps, SandboxRow } from "./pageContract";
-import { ConfirmBox, errorText, formatSize } from "./EngineBar";
+import { ConfirmBox, errorText } from "./EngineBar";
 import { plainImage } from "./plainName";
 import ImageDetail, { type ImageDetailApi } from "./ImageDetail";
 import type { ScanPaneApi } from "./ScanPane";
@@ -368,16 +369,10 @@ function ContentsPart({ api, image }: { api: ImagesPageApi; image: SandboxImageR
 export const IMAGE_REMOVE_COMMAND = "image_remove"; // sandbox_image_remove
 export const VM_START_COMMAND = "vm_start";
 
-const sizeText = (mb: number | null) => (mb ? formatSize(mb) : "—");
+const sizeText = (mb: number | null) => (mb ? formatMb(mb) : "—");
 
 export function formatAge(created: number, nowMs: number = Date.now()): string {
-  if (!(created > 0)) return "—";
-  const s = Math.max(0, Math.floor(nowMs / 1000 - created));
-  if (s < 60) return "just now";
-  const ago = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"} ago`;
-  if (s < 3600) return ago(Math.floor(s / 60), "minute");
-  if (s < 86400) return ago(Math.floor(s / 3600), "hour");
-  return ago(Math.floor(s / 86400), "day");
+  return created > 0 ? formatAgo(nowMs / 1000 - created) : "—";
 }
 
 export type ImageSort = "name" | "size" | "age";
@@ -542,7 +537,7 @@ export function ImagesPage(p: ImagesPageProps) {
     <div className={styles.page} data-narrow={String(p.narrow)}>
       <h3 className={styles.hidden}>
         Images · {images.length}
-        {totalMb > 0 ? ` · ${formatSize(totalMb)}` : ""}
+        {totalMb > 0 ? ` · ${formatMb(totalMb)}` : ""}
       </h3>
 
       {p.load === "loading" && images.length > 0 && (
@@ -615,7 +610,7 @@ export function ImagesPage(p: ImagesPageProps) {
       {canDelete && ticked.length > 0 && (
         <p className={styles.note} role="group" aria-label="Ticked images">
           {count(ticked.length, "image")}
-          {freedMb(ticked, images) > 0 ? `, frees up to ${formatSize(freedMb(ticked, images))}` : ""}{" "}
+          {freedMb(ticked, images) > 0 ? `, frees up to ${formatMb(freedMb(ticked, images))}` : ""}{" "}
           <button type="button" onClick={() => ask(ticked)}>
             Delete ticked…
           </button>{" "}
@@ -749,7 +744,7 @@ export function ImagesPage(p: ImagesPageProps) {
               ))}
             </ul>
           )}
-          {freedMb(asking, images) > 0 ? `This frees up to ${formatSize(freedMb(asking, images))}. ` : ""}
+          {freedMb(asking, images) > 0 ? `This frees up to ${formatMb(freedMb(asking, images))}. ` : ""}
           {asking.length === 1 ? "A sandbox that needs it builds or pulls it again." : "A sandbox that needs one of them builds or pulls it again."}
         </ConfirmBox>
       )}

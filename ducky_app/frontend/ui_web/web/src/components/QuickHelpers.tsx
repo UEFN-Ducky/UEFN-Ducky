@@ -10,6 +10,7 @@ import type { QuickHelperDto, QuickHelperStep } from "../types/panel";
 import type { OpenFileHandler } from "../types/richContent";
 import { humanToolLabel, toolCardDetail } from "../utils/agentActivity";
 import { fmtCompactTokens } from "../utils/contextFormat";
+import { formatSeconds } from "../utils/format";
 import { useNow } from "../utils/sharedClock";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { shortModelLabel } from "./groupMemberHover";
@@ -75,7 +76,7 @@ function HelperTime({ helper }: { helper: QuickHelperDto }) {
   const now = useNow(1000, isWorking(helper));
   if (!isWorking(helper)) return <>{helper.seconds ? formatElapsedMs(helper.seconds * 1000) : ""}</>;
   const seconds = Math.max(0, Math.floor(now / 1000 - (helper.started ?? now / 1000)));
-  return <>{seconds < 60 ? `${seconds}s` : formatElapsedMs(seconds * 1000)}</>;
+  return <>{formatSeconds(seconds)}</>;
 }
 
 function HelperDetails({ helper, onOpenFile }: { helper: QuickHelperDto; onOpenFile?: OpenFileHandler }) {

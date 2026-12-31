@@ -4,6 +4,7 @@
 // here wakes the VM; Resume and Start are explicit commands.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icons } from "../../icons/Icons";
+import { formatAgo, formatMb, formatSpan } from "../../utils/format";
 import { DeviceChips, type DevicesAnswer, type SandboxDevice } from "./DevicesCard";
 import type { SandboxPageProps, SandboxRow } from "./pageContract";
 import { plainImage } from "./plainName";
@@ -246,11 +247,7 @@ export function lastSeenText(iso: string | undefined, now = Date.now()): string 
   if (!iso) return "never seen";
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return "never seen";
-  const min = Math.max(0, Math.round((now - t) / 60_000));
-  if (min < 1) return "last seen just now";
-  if (min < 60) return `last seen ${min} min ago`;
-  const h = Math.round(min / 60);
-  return h < 48 ? `last seen ${h} h ago` : `last seen ${Math.round(h / 24)} days ago`;
+  return `last seen ${formatAgo((now - t) / 1000)}`;
 }
 
 const STATE_ORDER: Record<ProjectState, number> = { failed: 0, running: 1, starting: 2, stopped: 3, saved: 4, offline: 5 };
@@ -272,14 +269,7 @@ export function sortProjects(
   );
 }
 
-const sizeText = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`);
-
-export function ageText(createdAt: number, now = Date.now()): string {
-  const min = Math.max(0, Math.round((now - createdAt) / 60_000));
-  if (min < 60) return `${min} min old`;
-  const h = Math.round(min / 60);
-  return h < 48 ? `${h} h old` : `${Math.round(h / 24)} days old`;
-}
+export const ageText = (createdAt: number, now = Date.now()) => `${formatSpan((now - createdAt) / 1000)} old`;
 
 // View state that survives a restart: filter, search, order, shown facts, pinned and expanded rows.
 export const VIEW_KEY = "ducky.sandbox.projects.view";
@@ -612,10 +602,10 @@ export default function ProjectList(props: ProjectListProps) {
                     </span>
                   ))}
                   {facts.has("cpu") && r.cpuPct !== undefined && <span className={c("metric")}>CPU {Math.round(r.cpuPct)}%</span>}
-                  {facts.has("memory") && r.memMb !== undefined && <span className={c("metric")}>RAM {sizeText(r.memMb)}</span>}
+                  {facts.has("memory") && r.memMb !== undefined && <span className={c("metric")}>RAM {formatMb(r.memMb)}</span>}
                   {showDisk && sizes[r.id] && (
                     <span className={c("metric")} title="What it wrote itself, and the image it stands on" data-testid={`disk-${r.id}`}>
-                      Disk {sizeText(sizes[r.id].ownMb)}{sizes[r.id].imageMb !== undefined ? ` + image ${sizeText(sizes[r.id].imageMb!)}` : ""}
+                      Disk {formatMb(sizes[r.id].ownMb)}{sizes[r.id].imageMb !== undefined ? ` + image ${formatMb(sizes[r.id].imageMb!)}` : ""}
                     </span>
                   )}
                   {facts.has("age") && r.createdAt !== undefined && <span className={c("metric")}>{ageText(r.createdAt)}</span>}

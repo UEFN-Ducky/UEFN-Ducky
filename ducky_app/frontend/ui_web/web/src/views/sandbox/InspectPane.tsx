@@ -7,6 +7,7 @@
 // What replaces or deletes asks first, and nothing is offered on a read-only mount.
 import { Suspense, lazy, useCallback, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
 import type { SandboxRow } from "../../types/panel";
+import { formatBytes } from "../../utils/format";
 import { dragHasOsFiles } from "../../utils/osFileDrag";
 import type { FileEditorApi } from "./FileEditor";
 import own from "./InspectFiles.module.css";
@@ -157,12 +158,7 @@ export function parentPath(path: string): string {
   return parts.length <= 1 ? "/" : "/" + parts.slice(0, -1).join("/");
 }
 
-export function sizeText(bytes: number | undefined): string {
-  if (bytes === undefined) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+const sizeText = (bytes: number | undefined) => (bytes === undefined ? "" : formatBytes(bytes));
 
 /**
  * One request slot: a new request aborts the previous one, and a reply only lands if its slot

@@ -7,7 +7,6 @@ import { PluginScopeDrawer } from "../../../plugin-ui/PluginScopeDrawer";
 import {
   bindingText,
   folderRefusal,
-  formatBytes,
   hasFolders,
   kindTitle,
   sharingText,
@@ -20,6 +19,7 @@ import type {
   PluginScopeFirstShare,
   PluginScopeStatus,
 } from "../../../types/panel";
+import { formatBytes } from "../../../utils/format";
 
 /** "12 docs · 3 files · 4.2 MB", or that nothing is stored. */
 export function totalsText(t: PluginDataTotals | undefined): string {

@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { SandboxMetricPoint, SandboxReply, SandboxRow } from "../../types/panel";
 import { sandboxMeterMissing } from "../../types/sandboxFixtures";
+import { formatMb } from "../../utils/format";
 import { plainName } from "./plainName";
 import styles from "./StatsPane.module.css";
 
@@ -38,10 +39,6 @@ export type MetricsFetch = (
 
 export const HISTORY_SECONDS = RANGE_SECONDS["10m"];
 const DASH = "—";
-
-export function formatMb(mb: number): string {
-  return mb >= 1024 ? `${(mb / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`;
-}
 
 /** "2.1 MB/s"; a dash for a figure nobody measured, never 0. */
 export function formatRate(bytes: number | null | undefined): string {

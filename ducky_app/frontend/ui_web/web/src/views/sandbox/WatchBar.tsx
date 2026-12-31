@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { SandboxAnswer } from "../../types/panel";
 import { copyTextOrThrow } from "../../utils/copyText";
+import { formatSpan } from "../../utils/format";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import styles from "./ComposeProject.module.css";
 
@@ -73,12 +74,7 @@ const DONE: Record<WatchAction, string> = {
   rebuild: "rebuilt for",
 };
 
-function ago(at: number, now: number): string {
-  const s = Math.max(0, Math.round((now - at) / 1000));
-  if (s < 60) return `${s} s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  return `${Math.floor(s / 3600)} h ago`;
-}
+const ago = (at: number, now: number) => `${formatSpan((now - at) / 1000)} ago`;
 
 function fileNames(e: WatchEvent): string {
   const first = (e.files[0] ?? "").split("/").pop() ?? "";

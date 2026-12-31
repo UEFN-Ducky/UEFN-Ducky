@@ -12,6 +12,7 @@ import type {
   SandboxReply,
   SandboxRowState,
 } from "../../types/panel";
+import { formatMb } from "../../utils/format";
 import ClusterOptions, { type ClusterOptionsApi } from "./ClusterOptions";
 import HelmCard, { type HelmCardApi } from "./HelmCard";
 import { followStart, START_POLL_MS, STARTING_TEXT } from "./clusterStart";
@@ -217,15 +218,11 @@ export function budgetShortfall(o: KubeOverview): string | null {
   const freeMb = o.budget.memory_mb - (o.budget.used_memory_mb ?? 0);
   const freeCpus = o.budget.cpus - (o.budget.used_cpus ?? 0);
   if (freeMb >= o.required.memory_mb && freeCpus >= o.required.cpus) return null;
-  return `A cluster needs ${mb(o.required.memory_mb)} and ${o.required.cpus} cores; the Clusters budget has ${mb(Math.max(0, freeMb))} and ${Math.max(0, freeCpus)} cores free.`;
-}
-
-function mb(n: number): string {
-  return n >= 1024 ? `${(n / 1024).toFixed(n % 1024 ? 1 : 0)} GB` : `${n} MB`;
+  return `A cluster needs ${formatMb(o.required.memory_mb)} and ${o.required.cpus} cores; the Clusters budget has ${formatMb(Math.max(0, freeMb))} and ${Math.max(0, freeCpus)} cores free.`;
 }
 
 function meterText(m: SandboxMeter | null | undefined): string {
-  return m ? `${mb(Math.round(m.memory_mb))} · ${Math.round(m.cpu_percent)}% CPU` : "use not measured yet";
+  return m ? `${formatMb(m.memory_mb)} · ${Math.round(m.cpu_percent)}% CPU` : "use not measured yet";
 }
 
 const POD_BAD = new Set(["failed", "crashloop"]);
@@ -565,7 +562,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
         </span>
         <span className={styles.muted} data-testid="kube-cost">
           {real && cluster?.state === "running"
-            ? `Cluster holds ${mb(cluster.memory_mb)} · ${cluster.cpus} cores · now ${meterText(cluster.meter)}`
+            ? `Cluster holds ${formatMb(cluster.memory_mb)} · ${cluster.cpus} cores · now ${meterText(cluster.meter)}`
             : "No cluster running: no cluster memory used"}
         </span>
         {onNavigate && (
@@ -634,8 +631,8 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
         <div role="dialog" aria-label="Start a real cluster" className={styles.dialog}>
           {owner && <Owner text={owner} />}
           <p>
-            Commits <strong>{mb(ov.required.memory_mb)}</strong> and <strong>{ov.required.cpus} cores</strong> from the
-            Clusters budget ({mb(ov.budget.memory_mb)}) while it runs. Compose stacks don't need it.
+            Commits <strong>{formatMb(ov.required.memory_mb)}</strong> and <strong>{ov.required.cpus} cores</strong> from the
+            Clusters budget ({formatMb(ov.budget.memory_mb)}) while it runs. Compose stacks don't need it.
           </p>
           <p>Works: {ov.supports.map((a) => ACTION_LABEL[a]).join(", ") || "nothing"}</p>
           {ov.unsupported.length > 0 && (

@@ -3,7 +3,7 @@ import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import { getApi } from "../../hooks/usePanelApi";
 import { onApiReady } from "../../hooks/onApiReady";
 import type { SearchStatus, StoreActionResult, StoreOverview, StoreTable, StoreTablePreview } from "../../types/panel";
-import { formatAppDataBytes } from "./AppDataTab";
+import { formatAgo, formatBytes } from "../../utils/format";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
 
 /**
@@ -29,12 +29,8 @@ function DatabaseIcon() {
 
 function when(ts: number | undefined | null): string {
   if (!ts) return "never";
-  const d = new Date(ts * 1000);
-  const diff = Date.now() - d.getTime();
-  if (diff < 60_000) return "just now";
-  if (diff < 3_600_000) return `${Math.round(diff / 60_000)} min ago`;
-  if (diff < 86_400_000) return `${Math.round(diff / 3_600_000)} h ago`;
-  return d.toLocaleString();
+  const ago = Date.now() / 1000 - ts;
+  return ago < 86_400 ? formatAgo(ago) : new Date(ts * 1000).toLocaleString();
 }
 
 function cell(value: unknown): string {
@@ -391,7 +387,7 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
     ) {
       return;
     }
-    await run("legacy", "retire_legacy", "", (r) => `Deleted ${r.removed ?? 0} legacy files (${formatAppDataBytes(r.bytes || 0)}).`);
+    await run("legacy", "retire_legacy", "", (r) => `Deleted ${r.removed ?? 0} legacy files (${formatBytes(r.bytes || 0)}).`);
   }, [confirm, run]);
 
   const ov = overview;
@@ -409,8 +405,8 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
         {ov?.error ? <p className="general-tab-section-note general-tab-section-note--error">{ov.error}</p> : null}
         <div className="dbtab-stats">
           <div className="dbtab-stat">
-            <span className="dbtab-stat-value">{loading && !ov ? "…" : formatAppDataBytes(ov?.size_bytes || 0)}</span>
-            <span className="dbtab-stat-label">database{ov?.wal_bytes ? ` · ${formatAppDataBytes(ov.wal_bytes)} pending log` : ""}</span>
+            <span className="dbtab-stat-value">{loading && !ov ? "…" : formatBytes(ov?.size_bytes || 0)}</span>
+            <span className="dbtab-stat-label">database{ov?.wal_bytes ? ` · ${formatBytes(ov.wal_bytes)} pending log` : ""}</span>
           </div>
           <div className="dbtab-stat">
             <span className="dbtab-stat-value">{ov ? totalRows.toLocaleString() : "…"}</span>
@@ -459,7 +455,7 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
             className="settings-btn"
             disabled={anyBusy}
             onClick={() =>
-              void run("vacuum", "vacuum", "", (r) => `Compacted ${formatAppDataBytes(r.before || 0)} → ${formatAppDataBytes(r.after || 0)}.`)
+              void run("vacuum", "vacuum", "", (r) => `Compacted ${formatBytes(r.before || 0)} → ${formatBytes(r.after || 0)}.`)
             }
           >
             {busy === "vacuum" ? "Compacting…" : "Compact"}
@@ -537,7 +533,7 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
             <div className="appdata-file-row-copy">
               <div className="appdata-file-row-title">{s.name}</div>
               <div className="appdata-file-row-meta">
-                {formatAppDataBytes(s.bytes)}
+                {formatBytes(s.bytes)}
                 <span className="appdata-dot">·</span>
                 {when(s.ts)}
               </div>
@@ -571,7 +567,7 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
         {ov?.legacy ? (
           <>
             <p className="appdata-item-desc">
-              The files this app used before the database were imported and moved here: {formatAppDataBytes(ov.legacy.bytes)} in{" "}
+              The files this app used before the database were imported and moved here: {formatBytes(ov.legacy.bytes)} in{" "}
               {ov.legacy.files} files. They are deleted automatically after {ov.clean_boots_needed} clean starts (
               {Math.min(ov.clean_boots, ov.clean_boots_needed)} of {ov.clean_boots_needed} so far).
             </p>
@@ -581,7 +577,7 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
                   <div className="appdata-file-row-copy">
                     <div className="appdata-file-row-title">{s.name}</div>
                     <div className="appdata-file-row-meta">
-                      {formatAppDataBytes(s.bytes)}
+                      {formatBytes(s.bytes)}
                       <span className="appdata-dot">·</span>
                       {s.files} files
                     </div>

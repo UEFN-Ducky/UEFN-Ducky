@@ -8,7 +8,6 @@ import {
   conflictText,
   discardConfirm,
   dropConfirm,
-  durationText,
   firstShareText,
   folderRefusal,
   folderRefusalText,
@@ -277,7 +276,6 @@ describe("the bar's one status phrase", () => {
     expect(outgoingStateText("blocked", "file in use", 5)).toBe("Couldn't be sent after 5 tries: file in use");
     expect(outgoingStateText("refused", "too big")).toBe("Refused: too big");
     expect(outgoingStateText("queued")).toBe("Queued");
-    expect([durationText(40), durationText(240), durationText(7200)]).toEqual(["40 s", "4 min", "2 h"]);
     expect(sentText(512 * 1024, 900 * 1024)).toBe("512 of 900 KB");
   });
 });

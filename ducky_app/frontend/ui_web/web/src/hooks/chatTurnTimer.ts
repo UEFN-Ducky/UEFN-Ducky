@@ -1,4 +1,5 @@
 import { boundedSet } from "../utils/boundedMap";
+import { formatSeconds } from "../utils/format";
 /**
  * Per-chat turn timer — how long the agent has been (or was) working.
  * Shared by the chat footer, hover card, and any other UI that needs the same clock.
@@ -98,13 +99,5 @@ export function formatMinutes(ms: number): string {
 export function formatElapsedMs(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "0ms";
   if (ms < 1000) return `${Math.round(ms)}ms`;
-  const totalSec = ms / 1000;
-  if (totalSec < 60) {
-    return totalSec < 10 ? `${totalSec.toFixed(1)}s` : `${Math.round(totalSec)}s`;
-  }
-  const mins = Math.floor(totalSec / 60);
-  const secs = Math.floor(totalSec % 60);
-  if (mins < 60) return `${mins}m ${secs.toString().padStart(2, "0")}s`;
-  const hours = Math.floor(mins / 60);
-  return `${hours}h ${mins % 60}m`;
+  return ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : formatSeconds(ms / 1000);
 }

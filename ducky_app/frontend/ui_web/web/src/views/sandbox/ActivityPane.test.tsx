@@ -482,7 +482,7 @@ describe("notices", () => {
   it("lists them with their count, and a click opens the job", async () => {
     await open(noticesApi());
     const list = screen.getByRole("list", { name: "Notices" });
-    expect(within(list).getAllByRole("listitem")[0].textContent).toContain("6 times · 1m 0s ago");
+    expect(within(list).getAllByRole("listitem")[0].textContent).toContain("6 times · 1 min ago");
     fireEvent.click(within(list).getByRole("button", { name: "Build api failed at line 12" }));
     await flush();
     expect(screen.getByTestId("job-detail").dataset.jobId).toBe("b7");

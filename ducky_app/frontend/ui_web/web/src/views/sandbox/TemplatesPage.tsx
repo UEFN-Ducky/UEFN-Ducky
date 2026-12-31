@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import type { SandboxAnswer } from "../../types/panel";
+import { formatBytes } from "../../utils/format";
 import styles from "./VolumesPage.module.css";
 
 export interface SandboxTemplate {
@@ -162,16 +163,10 @@ const FOLDERS: [string, string][] = [
 
 const TOOL_NAMES: Record<string, string> = { node: "Node", python: "Python", rust: "Rust", go: "Go", dotnet: ".NET" };
 
-export function size(bytes: number): string {
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-  return mb >= 1 || bytes === 0 ? `${Math.round(mb)} MB` : "under 1 MB";
-}
-
 /** 'Node, Python · Linux box · 1.1 GB'. */
 export function templateLine(t: SandboxTemplate): string {
   const tools = t.runtimes.map((r) => TOOL_NAMES[r] ?? r).join(", ");
-  return [tools, t.box && "Linux box", size(t.size_bytes)].filter(Boolean).join(" · ");
+  return [tools, t.box && "Linux box", formatBytes(t.size_bytes)].filter(Boolean).join(" · ");
 }
 
 const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -245,7 +240,7 @@ export default function TemplatesPage({ api, hasChat = true, hasProject = true }
   }
 
   async function remove(t: SandboxTemplate) {
-    const yes = await confirm({ title: `Delete ${t.name}?`, message: `${size(t.size_bytes)} are freed. This can't be undone.`, confirmLabel: "Delete template", danger: true });
+    const yes = await confirm({ title: `Delete ${t.name}?`, message: `${formatBytes(t.size_bytes)} are freed. This can't be undone.`, confirmLabel: "Delete template", danger: true });
     if (yes === true) await act(`Deleting ${t.name}…`, `${t.name} is deleted.`, () => api.remove(t.name));
   }
 
@@ -425,7 +420,7 @@ function SaveForm({ api, taken, busy, save }: SaveProps) {
               });
             }}
           >
-            <p>{size(seen.size_bytes)} of files. {seen.not_in_it}</p>
+            <p>{formatBytes(seen.size_bytes)} of files. {seen.not_in_it}</p>
             {seen.keys_left_out.length > 0 && <p className={styles.warn}>Left out, they look like keys: {seen.keys_left_out.join(", ")}</p>}
             {seen.checkouts_left_out.length > 0 && <p className={styles.muted}>Left out, they are projects: {seen.checkouts_left_out.join(", ")}</p>}
             {seen.keys_in_box.length > 0 && (

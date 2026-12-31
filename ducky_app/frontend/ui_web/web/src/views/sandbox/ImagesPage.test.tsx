@@ -368,8 +368,8 @@ describe("ImagesPage", () => {
   it("formats ages", () => {
     const now = 1_000_000 * 1000;
     expect(formatAge(1_000_000 - 10, now)).toBe("just now");
-    expect(formatAge(1_000_000 - 600, now)).toBe("10 minutes ago");
-    expect(formatAge(1_000_000 - 7200, now)).toBe("2 hours ago");
+    expect(formatAge(1_000_000 - 600, now)).toBe("10 min ago");
+    expect(formatAge(1_000_000 - 7200, now)).toBe("2 h ago");
     expect(formatAge(1_000_000 - 3 * 86400, now)).toBe("3 days ago");
     expect(formatAge(1_000_000 - 86400, now)).toBe("1 day ago");
   });
@@ -393,7 +393,7 @@ describe("ImagesPage", () => {
     expect(a.getByText("web-1")).toBeTruthy();
     const b = within(row("img-2"));
     expect(b.getByText("640 MB")).toBeTruthy();
-    expect(b.getByText("3 hours ago")).toBeTruthy();
+    expect(b.getByText("3 h ago")).toBeTruthy();
     expect(b.getByText("shared")).toBeTruthy();
     expect(b.getByText("not in use")).toBeTruthy();
   });

@@ -2,6 +2,7 @@
 // on its own, and the projects that start with Ducky. Volumes and backups are never cleaned up.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SandboxAnswer } from "../../types/panel";
+import { formatMb } from "../../utils/format";
 import styles from "./StoragePage.module.css";
 
 export type CleanupMode = "off" | "age" | "size";
@@ -59,7 +60,6 @@ export interface ScheduleCardApi {
   setProject(project: string, on: boolean): Promise<SandboxAnswer<{ projects: StartProject[] }>>;
 }
 
-const size = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`);
 
 const MODES: { id: CleanupMode; label: string }[] = [
   { id: "off", label: "Off" },
@@ -77,13 +77,13 @@ function ruleText(rule: CleanupRule): string {
 function nowText(now: CleanupNow): string {
   if (!now.awake) return "Ducky's Linux VM is asleep, so what would go now isn't known";
   if (now.count === 0) return "nothing would go now";
-  const total = `${size(now.total_mb)} would go now`;
+  const total = `${formatMb(now.total_mb)} would go now`;
   return now.unmeasured ? `${total}, and ${now.unmeasured} of unknown size` : total;
 }
 
 function lastText(last: CleanupLast): string {
   if (last.error) return `It didn't run: ${last.error}`;
-  const freed = last.freed_mb === null ? "" : `, ${size(last.freed_mb)} freed`;
+  const freed = last.freed_mb === null ? "" : `, ${formatMb(last.freed_mb)} freed`;
   const failed = last.failed.length ? `, ${last.failed.length} couldn't be removed` : "";
   return `${last.count} removed${freed}${failed}`;
 }
@@ -202,7 +202,7 @@ export default function ScheduleCard({ api, waitMs = 400 }: { api: ScheduleCardA
                       <li key={i.id}>
                         {i.name}
                         <span className={styles.muted}>
-                          {i.size_mb === null ? "size not measured" : size(i.size_mb)} · unused {i.unused_days} day{i.unused_days === 1 ? "" : "s"}
+                          {i.size_mb === null ? "size not measured" : formatMb(i.size_mb)} · unused {i.unused_days} day{i.unused_days === 1 ? "" : "s"}
                         </span>
                       </li>
                     ))}

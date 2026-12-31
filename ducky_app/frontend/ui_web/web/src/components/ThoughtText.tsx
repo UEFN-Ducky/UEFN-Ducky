@@ -1,13 +1,5 @@
 import { Fragment, memo, type ReactNode } from "react";
-
-/** Format a thought duration in whole seconds: `6s`, `14s`, `1m 12s`. */
-export function formatThoughtSeconds(totalSeconds: number): string {
-  const s = Math.max(0, Math.floor(totalSeconds));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return rem === 0 ? `${m}m` : `${m}m ${rem}s`;
-}
+import { formatSeconds } from "../utils/format";
 
 export function formatThoughtLabel({
   isStreaming,
@@ -22,16 +14,16 @@ export function formatThoughtLabel({
 }): string {
   if (isStreaming) {
     const secs = elapsedMs !== undefined && elapsedMs >= 1000 ? Math.floor(elapsedMs / 1000) : 0;
-    return secs >= 1 ? `Thinking… ${formatThoughtSeconds(secs)}` : "Thinking…";
+    return secs >= 1 ? `Thinking… ${formatSeconds(secs)}` : "Thinking…";
   }
   if (interrupted) {
     if (durationMs !== undefined && durationMs >= 1000) {
-      return `Thought for ${formatThoughtSeconds(Math.round(durationMs / 1000))} (interrupted)`;
+      return `Thought for ${formatSeconds(Math.round(durationMs / 1000))} (interrupted)`;
     }
     return "Thought process (interrupted)";
   }
   if (durationMs !== undefined && durationMs >= 1000) {
-    return `Thought for ${formatThoughtSeconds(Math.round(durationMs / 1000))}`;
+    return `Thought for ${formatSeconds(Math.round(durationMs / 1000))}`;
   }
   if (durationMs !== undefined && durationMs > 0) {
     return "Thought briefly";

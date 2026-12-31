@@ -4,6 +4,7 @@ import { getApi } from "../../hooks/usePanelApi";
 import { onApiReady } from "../../hooks/onApiReady";
 import { useUiTarget } from "../../ui-targets/registry";
 import type { AppDataItem, AppDataKind, AppDataOverview, AppDataProject } from "../../types/panel";
+import { formatBytes } from "../../utils/format";
 import { openSandboxLimits } from "../sandbox/LimitsPopover";
 import { AppDataDatabase } from "./AppDataDatabase";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
@@ -42,14 +43,6 @@ function HardDriveIcon() {
       <line x1="10" y1="16" x2="10.01" y2="16" />
     </svg>
   );
-}
-
-export function formatAppDataBytes(n: number): string {
-  if (!n || n < 0) return "0 B";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
 function countsLabel(item: { files: number; dirs: number; is_dir: boolean }): string {
@@ -152,7 +145,7 @@ function AppDataRow({
         <div className="appdata-file-row-copy">
           <div className="appdata-file-row-title">{item.label}</div>
           <div className="appdata-file-row-meta">
-            {formatAppDataBytes(item.bytes)}
+            {formatBytes(item.bytes)}
             <KindBadge kind={item.kind} />
           </div>
         </div>
@@ -180,7 +173,7 @@ function AppDataRow({
         <div className="appdata-summary-copy">
           <div className="appearance-tab-details-title">{item.label}</div>
           <div className="appdata-summary-meta">
-            {formatAppDataBytes(item.bytes)}
+            {formatBytes(item.bytes)}
             <span className="appdata-dot">·</span>
             {countsLabel(item)}
             <KindBadge kind={item.kind} />
@@ -447,7 +440,7 @@ export function AppDataTab() {
         </p>
         <div className="appdata-tab-stats">
           <span className="appdata-tab-size">
-            {loading && !overview ? "Measuring…" : formatAppDataBytes(overview?.bytes || 0)}
+            {loading && !overview ? "Measuring…" : formatBytes(overview?.bytes || 0)}
           </span>
           {overview ? (
             <span className="appdata-tab-counts">
@@ -510,7 +503,7 @@ export function AppDataTab() {
           ) : null}
           {projects.length ? (
             <p className="appdata-tab-counts appdata-projects-total">
-              {formatAppDataBytes(projectBytes)} across {projects.length} project
+              {formatBytes(projectBytes)} across {projects.length} project
               {projects.length === 1 ? "" : "s"}
             </p>
           ) : null}
@@ -520,7 +513,7 @@ export function AppDataTab() {
                 <div className="appdata-summary-copy">
                   <div className="appearance-tab-details-title">{project.label}</div>
                   <div className="appdata-summary-meta">
-                    {formatAppDataBytes(project.bytes)}
+                    {formatBytes(project.bytes)}
                     {project.rows && Object.keys(project.rows).length ? (
                       <>
                         <span className="appdata-dot">·</span>
@@ -554,7 +547,7 @@ export function AppDataTab() {
                   <div key={area.rel} className="appdata-file-row">
                     <div className="appdata-file-row-copy">
                       <div className="appdata-file-row-title">{area.name}</div>
-                      <div className="appdata-file-row-meta">{formatAppDataBytes(area.bytes)}</div>
+                      <div className="appdata-file-row-meta">{formatBytes(area.bytes)}</div>
                     </div>
                     <div className="appdata-row-actions">
                       <ActionBtn disabled={busy} onClick={() => openRel(area.rel)}>

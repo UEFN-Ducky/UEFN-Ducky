@@ -6,8 +6,9 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import { Icons } from "../../icons/Icons";
 import type { SandboxAnswer, SandboxModel, SandboxTerms } from "../../types/panel";
 import { copyText } from "../../utils/copyText";
+import { formatMb } from "../../utils/format";
 import { setVisibleInterval } from "../../utils/visibleInterval";
-import { ConfirmBox, errorText, formatSize } from "./EngineBar";
+import { ConfirmBox, errorText } from "./EngineBar";
 import GpuCard, { type GpuCardApi, type GpuReply } from "./GpuCard";
 import { plainName } from "./plainName";
 import TermsAsk from "./TermsAsk";
@@ -79,7 +80,7 @@ export function stateText(m: ModelRow, budgetMb: number): string {
   if (m.source === "ollama") return "from your Ollama";
   switch (m.state) {
     case "downloading":
-      return `downloading · ${formatSize((m.done_bytes ?? 0) / MB)} of ${formatSize(m.size_bytes / MB)}`;
+      return `downloading · ${formatMb((m.done_bytes ?? 0) / MB)} of ${formatMb(m.size_bytes / MB)}`;
     case "starting":
       return "starting…";
     case "running":
@@ -263,7 +264,7 @@ export default function ModelsPage({ api, projects = [], pollMs = 5000, copy = c
             void run("remove", { id: removing.id });
           }}
         >
-          This frees {formatSize(removing.size_bytes / MB)} in the sandbox VM. To use the model again, download it again.
+          This frees {formatMb(removing.size_bytes / MB)} in the sandbox VM. To use the model again, download it again.
         </ConfirmBox>
       )}
 
@@ -289,7 +290,7 @@ export default function ModelsPage({ api, projects = [], pollMs = 5000, copy = c
               {repo.files.map((f) => (
                 <li key={f.file} data-fits={String(!f.why_not)}>
                   <span className={styles.name}>{f.file}</span>
-                  <span className={styles.muted}>{formatSize(f.size_mb)}</span>
+                  <span className={styles.muted}>{formatMb(f.size_mb)}</span>
                   <span className={`${styles.badge} ${f.why_not ? styles.risk : styles.safe}`}>{f.why_not ?? `Fits: needs ${gb(f.needs_mb)} GB`}</span>
                   <button type="button" disabled={has(f.file)} aria-label={`Download ${f.file}`} onClick={() => void run("download", { repo: repo.repo, file: f.file })}>
                     {has(f.file) ? "Added" : f.why_not ? "Download anyway" : "Download"}
@@ -383,7 +384,7 @@ function ModelCard({ model: m, budgetMb, api, run, onRemove }: CardProps) {
       <div className={styles.head}>
         <Icons.Layers />
         <span className={styles.name}>{m.name}</span>
-        {m.size_bytes > 0 && <span className={styles.badge}>{formatSize(m.size_bytes / MB)}</span>}
+        {m.size_bytes > 0 && <span className={styles.badge}>{formatMb(m.size_bytes / MB)}</span>}
         {m.license && <span className={styles.badge}>{m.license}</span>}
         <span className={styles.state} data-testid="model-state">
           {stateText(m, budgetMb)}

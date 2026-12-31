@@ -65,7 +65,7 @@ it("sandboxes stand in the order they are looked for", () => {
   expect([out.active, out.idle, out.empty].map((l) => l.map((x) => x.name))).toEqual([["busy", "live"], ["new", "old"], ["e"]]);
   expect(lastUsed([row("exited", { ended: 20, started: 10 }), row("exited", { created: 30 })])).toBe(30);
   expect(lastUsed([])).toBe(0);
-  expect([span(NOW - 5, NOW), span(NOW - 3600 * 25, NOW)]).toEqual(["under a minute", "1 d"]);
+  expect([span(NOW - 5, NOW), span(NOW - 3600 * 25, NOW)]).toEqual(["under a minute", "1 day"]);
 });
 
 it("a trail keeps ten minutes, each moment once; several trails add up by the moment", () => {

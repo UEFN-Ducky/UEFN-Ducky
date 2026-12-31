@@ -68,7 +68,7 @@ describe("MoveDialog", () => {
     );
     render(<MoveDialog api={api} project="chat-1/shop" pollMs={20} />);
     const parts = within(await screen.findByRole("list", { name: "What is in the file" })).getAllByRole("listitem");
-    expect(parts.map((li) => li.textContent)).toEqual(["·Saved datadb · 300 MB", "·Imagelocalhost/ducky-ab/web:1 · 112 MB", "·Compose filecompose.yaml · under 1 MB"]);
+    expect(parts.map((li) => li.textContent)).toEqual(["·Saved datadb · 300 MB", "·Imagelocalhost/ducky-ab/web:1 · 112 MB", "·Compose filecompose.yaml · 900 B"]);
     expect(screen.getByText(/Together 412 MB/)).toBeTruthy();
     expect(api.move).not.toHaveBeenCalledWith("export", expect.anything(), expect.anything());
 

@@ -3,7 +3,8 @@
 // this card (folders, attached volumes) stays. The old container is kept until the new one runs.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SandboxAnswer, SandboxRefusal } from "../../types/panel";
-import { buildRunSpec, explainRefusal, formatMb, looksLikeKey, type ContainerSpec, type ImagePreview, type RunForm } from "./RunImage";
+import { formatMb } from "../../utils/format";
+import { buildRunSpec, explainRefusal, looksLikeKey, type ContainerSpec, type ImagePreview, type RunForm } from "./RunImage";
 import RunOptions, { emptyOptions, optionsToForm, type RunOptionsValue } from "./RunOptions";
 import styles from "./RunImage.module.css";
 

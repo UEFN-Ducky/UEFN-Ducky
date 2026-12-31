@@ -5,7 +5,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type Keyboard
 import { Icons } from "../../icons/Icons";
 import type { SandboxAnswer } from "../../types/panel";
 import { copyTextOrThrow } from "../../utils/copyText";
-import { ConfirmBox, errorText, formatSize } from "./EngineBar";
+import { formatBytes } from "../../utils/format";
+import { ConfirmBox, errorText } from "./EngineBar";
 import { formatAge } from "./ImagesPage";
 import { rovingIndex } from "./pageContract";
 import { plainImage } from "./plainName";
@@ -100,9 +101,6 @@ export interface ImageDetailApi {
   /** Further panes, each a tab after the built-in ones (contents). */
   panes?: readonly { id: string; label: string; content: ReactNode }[];
 }
-
-const MB = 1024 * 1024;
-export const sizeText = (bytes: number) => (bytes > 0 && bytes < MB ? `${Math.max(1, Math.round(bytes / 1024))} KB` : formatSize(bytes / MB));
 
 /** `docker.io/library/postgres:17` reads as `postgres:17`, a chat's own `localhost/ducky-1a2b3c4d/shop:1` as `shop:1`. */
 export const shortName = (name: string) => plainImage(name).replace(/^docker\.io\/library\/|^docker\.io\/|^localhost\//, "");
@@ -199,7 +197,7 @@ function LayersTab({ image }: { image: ImageFacts }) {
         <li key={i} data-largest={layer.largest || undefined}>
           <code className={styles.step}>{layer.step || "(no step recorded)"}</code>
           {layer.largest && <span className={styles.chipWarn}>largest</span>}
-          <span className={styles.size}>{layer.size ? `${sizeText(layer.size)} of ${sizeText(total)}` : "no files"}</span>
+          <span className={styles.size}>{layer.size ? `${formatBytes(layer.size)} of ${formatBytes(total)}` : "no files"}</span>
           {layer.size > 0 && (
             <meter className="sandbox-tab__meter" min={0} max={1} value={layer.size / total} aria-label={`Share of layer ${i + 1}`} />
           )}
@@ -411,7 +409,7 @@ function Detail({ api }: { api: ImageDetailApi }) {
           {shortName(image.name)}
         </h3>
         <CopyButton what="name" text={image.name} />
-        <span className={styles.chip}>{image.size ? sizeText(image.size) : "—"}</span>
+        <span className={styles.chip}>{image.size ? formatBytes(image.size) : "—"}</span>
         {image.platform && (
           <span className={image.foreign ? styles.chipWarn : styles.chip} title={image.foreign ? "Built for another CPU type than this PC's" : image.platform}>
             {image.platform.split("/").pop()}
@@ -455,7 +453,7 @@ function Detail({ api }: { api: ImageDetailApi }) {
       {alert}
       {asking && (
         <ConfirmBox title={`Delete image ${shortName(image.name)}?`} confirmLabel="Delete" onCancel={() => setAsking(false)} onConfirm={() => void remove(image.id)}>
-          {image.size ? `It is ${sizeText(image.size)}; layers other images share stay. ` : ""}A sandbox that needs it builds or pulls it again.
+          {image.size ? `It is ${formatBytes(image.size)}; layers other images share stay. ` : ""}A sandbox that needs it builds or pulls it again.
         </ConfirmBox>
       )}
       <div ref={tabs} role="tablist" aria-label="Image details" className={styles.tabs} onKeyDown={onTabKey}>

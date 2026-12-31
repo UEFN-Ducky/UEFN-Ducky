@@ -8,7 +8,7 @@ import { requestOpenSandboxTab } from "../../navigation/openSandboxTab";
 import type { SandboxBudget, SandboxBudgetKind, SandboxLimits, SandboxReply, SandboxRow } from "../../types/panel";
 import { captureFocusReturn, modalKeys } from "./pageContract";
 import { plainName } from "./plainName";
-import { formatMb } from "./StatsPane";
+import { formatMb } from "../../utils/format";
 import styles from "./LimitsPopover.module.css";
 import projectStyles from "./ProjectBudgets.module.css";
 

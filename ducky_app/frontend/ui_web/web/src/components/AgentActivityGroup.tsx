@@ -8,7 +8,8 @@ import {
 } from "../hooks/useChatCollapseState";
 import { ToolExecutionCard } from "./ToolExecutionCard";
 import { SpeakMessageButton } from "../voice/VoiceControls";
-import { formatThoughtSeconds, ThoughtText } from "./ThoughtText";
+import { formatSeconds } from "../utils/format";
+import { ThoughtText } from "./ThoughtText";
 import { ToolViewStrip } from "./tool-cards/ToolInlineView";
 import { SiteIcons, WebAsks, webCallsOf, WebRoundBody } from "./tool-cards/WebLookup";
 import type { ActivityItem } from "../utils/chatMessageGroups";
@@ -73,7 +74,7 @@ function groupStats(items: ActivityItem[]): string {
   for (const i of items) if (i.kind === "tool") ms += i.result?.tool?.durationMs ?? i.intent.tool?.durationMs ?? 0;
   const parts: string[] = [];
   if (tools) parts.push(tools === 1 ? "1 tool" : `${tools} tools`);
-  if (ms >= 1000) parts.push(formatThoughtSeconds(Math.round(ms / 1000)));
+  if (ms >= 1000) parts.push(formatSeconds(Math.round(ms / 1000)));
   return parts.join(" · ");
 }
 
@@ -96,10 +97,10 @@ function activityGroupLabel(
   }
   if (live && liveThinking) {
     const secs = liveElapsedMs >= 1000 ? Math.floor(liveElapsedMs / 1000) : 0;
-    return secs >= 1 ? `Thinking… ${formatThoughtSeconds(secs)}` : "Thinking…";
+    return secs >= 1 ? `Thinking… ${formatSeconds(secs)}` : "Thinking…";
   }
   const totalThinkMs = totalThinkingDurationMs(items);
-  return totalThinkMs >= 1000 ? `Thought for ${formatThoughtSeconds(Math.round(totalThinkMs / 1000))}` : "Thought process";
+  return totalThinkMs >= 1000 ? `Thought for ${formatSeconds(Math.round(totalThinkMs / 1000))}` : "Thought process";
 }
 
 /** Nested hubs as a breadcrumb, leaf name last. Strips a "Group — " prefix already baked into name. */

@@ -6,6 +6,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Icons } from "../../icons/Icons";
 import type { SandboxOverview } from "../../types/panel";
+import { formatMb } from "../../utils/format";
 import { CheckDialog, type CheckApi, type WslCeilingProps } from "./CheckDialog";
 import type { ResetDialogApi } from "./ResetDialog";
 import styles from "./EngineBar.module.css";
@@ -99,11 +100,6 @@ export interface EngineBarProps {
   /** sandbox_reset: shows 'Reset…' in the check dialog. */
   reset?: ResetDialogApi | null;
   health?: EngineHealth | null;
-}
-
-export function formatSize(mb: number): string {
-  if (mb < 1024) return `${Math.round(mb)} MB`;
-  return `${(mb / 1024).toFixed(1)} GB`;
 }
 
 function plural(n: number, word: string): string {
@@ -245,8 +241,8 @@ export function EngineBar({ overview, actions, use, holdsMb, onLimits, captureFo
 
   const lastKnown = !!vm && (vm.state === "stopped" || vm.state === "unavailable");
   const sizes = [
-    !linux && vm?.machine_mb != null ? `machine ${formatSize(vm.machine_mb)}` : "",
-    totals ? `images ${formatSize(totals.images_mb)}` : "",
+    !linux && vm?.machine_mb != null ? `machine ${formatMb(vm.machine_mb)}` : "",
+    totals ? `images ${formatMb(totals.images_mb)}` : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -275,14 +271,14 @@ export function EngineBar({ overview, actions, use, holdsMb, onLimits, captureFo
         {!linux && !vm && <span data-testid="vm-state">not set up</span>}
         {live && (
           <span className={styles.use} data-testid="engine-use">
-            <span>Memory <b>{live.memory_mb < 102 ? formatSize(live.memory_mb) : gb(live.memory_mb)}</b> of {gb(live.budget_mb)} GB</span>
+            <span>Memory <b>{live.memory_mb < 102 ? formatMb(live.memory_mb) : gb(live.memory_mb)}</b> of {gb(live.budget_mb)} GB</span>
             <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
               aria-label="Memory budget" />
             <span>CPU <b>{Math.round(live.cpu_percent)}%</b> of {live.cores} cores</span>
           </span>
         )}
         {!linux && vm?.state === "running" && holdsMb ? (
-          <span title={`Memory of this PC the machine holds now${os === "windows" ? ", together with your own WSL" : ""}`}>holds <b>{formatSize(holdsMb)}</b></span>
+          <span title={`Memory of this PC the machine holds now${os === "windows" ? ", together with your own WSL" : ""}`}>holds <b>{formatMb(holdsMb)}</b></span>
         ) : null}
         {sizes && !live && (
           <span data-testid="vm-sizes">
@@ -290,7 +286,7 @@ export function EngineBar({ overview, actions, use, holdsMb, onLimits, captureFo
             {lastKnown ? " (last known)" : ""}
           </span>
         )}
-        {totals && !live && <span data-testid="sandbox-total">sandboxes {formatSize(totals.sandboxes_mb)}</span>}
+        {totals && !live && <span data-testid="sandbox-total">sandboxes {formatMb(totals.sandboxes_mb)}</span>}
         <span className={styles.buttons}>
         {/* The first start sets the VM up; without it nothing in the tab could. */}
         {!linux && !vm && actions.start && (
@@ -483,8 +479,8 @@ export function EngineBar({ overview, actions, use, holdsMb, onLimits, captureFo
           onCancel={close}
           onConfirm={() => run(actions.removeVm)}
         >
-          This deletes the machine{vm?.machine_mb != null ? ` (${formatSize(vm.machine_mb)})` : ""} and its images
-          {totals ? ` (${formatSize(totals.images_mb)})` : ""}
+          This deletes the machine{vm?.machine_mb != null ? ` (${formatMb(vm.machine_mb)})` : ""} and its images
+          {totals ? ` (${formatMb(totals.images_mb)})` : ""}
           {running.length ? `, and stops ${plural(running.length, "running container")}` : ""}. Ducky sets it up again
           the next time a sandbox needs it.
         </ConfirmBox>

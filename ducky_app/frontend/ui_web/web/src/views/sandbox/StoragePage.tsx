@@ -2,6 +2,7 @@
 // data. Cleanup never offers volumes, source files or backups: a volume is deleted only from
 // its own card, and removing a project keeps its volumes under Kept data.
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { formatMb } from "../../utils/format";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import type { SandboxAnswer, SandboxReply } from "../../types/panel";
 import { plainImage, plainUsers } from "./plainName";
@@ -111,11 +112,8 @@ export interface StorageApi extends VolumesApi {
   };
 }
 
-const mb = (n: number) => {
-  const a = Math.abs(n);
-  if (a >= 1024 * 1000) return `${(a / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} TB`;
-  return a >= 1024 ? `${(a / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(a)} MB`;
-};
+/** The sign is written beside it. */
+const mb = (n: number) => formatMb(Math.abs(n));
 
 const KIND: Record<CleanupKind, string> = {
   cache: "Cache",

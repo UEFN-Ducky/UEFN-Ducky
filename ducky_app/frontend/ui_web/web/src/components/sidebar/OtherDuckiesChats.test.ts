@@ -29,7 +29,7 @@ describe("agoText", () => {
     expect(agoText(now - 5, now)).toBe("just now");
     expect(agoText(now - 300, now)).toBe("5 min ago");
     expect(agoText(now - 3 * 3600, now)).toBe("3 h ago");
-    expect(agoText(now - 2 * 86400, now)).toBe("2 d ago");
+    expect(agoText(now - 2 * 86400, now)).toBe("2 days ago");
   });
 });
 

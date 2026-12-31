@@ -223,8 +223,8 @@ it("finished commands are one line that says what they ran, open on their logs, 
   expect(fold.textContent).toContain("1 failed");
   expect(within(group).queryByText("npm test")).toBeNull();
   fireEvent.click(fold);
-  expect(within(group).getByText("npm test").closest("li")?.textContent).toMatch(/one-off · node:24failed with exit 1, \d+ d ago/);
-  expect(within(group).getByText("Command in node:24").closest("li")?.textContent).toMatch(/finished, \d+ d ago/);
+  expect(within(group).getByText("npm test").closest("li")?.textContent).toMatch(/one-off · node:24failed with exit 1, \d+ days ago/);
+  expect(within(group).getByText("Command in node:24").closest("li")?.textContent).toMatch(/finished, \d+ days ago/);
   expect(within(group).queryByRole("button", { name: /^Start / })).toBeNull();
   fireEvent.click(within(group).getByText("npm test").closest("button")!);
   const pane = screen.getByRole("region", { name: "Details for npm test" });

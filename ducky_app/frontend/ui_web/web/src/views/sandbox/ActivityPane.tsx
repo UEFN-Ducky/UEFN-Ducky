@@ -9,6 +9,7 @@
 // retry carries the failed job's id so the backend can refuse a second launch.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyTextOrThrow } from "../../utils/copyText";
+import { formatBytes, formatSeconds, formatSpan } from "../../utils/format";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import styles from "./ActivityPane.module.css";
 
@@ -269,14 +270,6 @@ export function redact(text: string): { text: string; count: number } {
     });
   }
   return { text: out, count };
-}
-
-export function formatElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
 export function elapsedOf(job: ActivityJob, now: number): number {
@@ -643,7 +636,7 @@ function Notices({ api, now, hasJob, onOpenJob }: { api: NoticesApi; now: number
                 redact(n.text).text
               )}
               <span className={styles.muted}>
-                {n.count > 1 ? ` · ${n.count} times` : ""} · {formatElapsed(now - n.at_ms)} ago
+                {n.count > 1 ? ` · ${n.count} times` : ""} · {formatSpan((now - n.at_ms) / 1000)} ago
               </span>
             </li>
           ))}
@@ -703,7 +696,7 @@ function JobRow({
       {job.service && <span className={styles.service}>{job.service}</span>}
       {job.stage && <span className={styles.muted}>{job.stage}</span>}
       <span className={styles.elapsed} data-testid="job-elapsed">
-        {formatElapsed(elapsedOf(job, now))}
+        {formatSeconds(elapsedOf(job, now) / 1000)}
       </span>
       {job.phase === "active" &&
         (pct === null ? (
@@ -1157,7 +1150,7 @@ function Diagnostics({ api, copy }: { api: ActivityApi; copy: (t: string) => Pro
                     }} />{" "}
                   {p.label}
                 </label>{" "}
-                <span className={styles.muted}>{p.bytes < 1024 ? `${p.bytes} B` : `${Math.round(p.bytes / 1024)} KB`}</span>
+                <span className={styles.muted}>{formatBytes(p.bytes)}</span>
               </li>
             ))}
           </ul>

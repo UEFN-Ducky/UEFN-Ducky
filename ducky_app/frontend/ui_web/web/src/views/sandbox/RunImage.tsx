@@ -12,6 +12,7 @@ import type {
   SandboxRefusal,
   SandboxReply,
 } from "../../types/panel";
+import { formatAgo, formatMb } from "../../utils/format";
 import HubSearch, { type HubSearchApi } from "./HubSearch";
 import RunOptions, {
   PasteRunLine,
@@ -384,15 +385,6 @@ export function explainRefusal(r: SandboxRefusal, secrets: Iterable<string> = []
   const fix = r.fix ? ` ${r.fix}` : r.code === "over_budget" ? " Free disk space or raise the containers budget." : "";
   return redact(`${head}: ${r.error}${fix}`, secrets);
 }
-
-export function formatAge(created: number, now: number): string {
-  const s = Math.max(0, now - created);
-  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-  return `${Math.round(s / 86400)} days ago`;
-}
-
-export const formatMb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`);
 
 const TERMINAL = new Set<SandboxJob["state"]>(["done", "failed", "cancelled"]);
 
@@ -961,7 +953,7 @@ export function RunImage(props: RunImageProps) {
           <dt>Used by</dt>
           <dd>{img ? `${img.containers} container${img.containers === 1 ? "" : "s"}` : "none"}</dd>
           <dt>Age</dt>
-          <dd>{img ? formatAge(img.created, now()) : "unknown"}</dd>
+          <dd>{img ? formatAgo(now() - img.created) : "unknown"}</dd>
           <dt>Disk</dt>
           <dd>{img ? `${formatMb(img.size_mb)} + about ${formatMb(img.disk_estimate_mb)} per container` : "unknown"}</dd>
         </dl>

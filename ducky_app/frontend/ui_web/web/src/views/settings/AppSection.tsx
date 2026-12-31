@@ -20,6 +20,7 @@ import { openWhatsNew } from "../../components/WhatsNewHost";
 import { UEFN_DUCKY_DOWNLOAD_PAGE } from "../../components/ErrorBoundary";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
 import { formatPatchDate } from "./store/storeData";
+import { formatBytes } from "../../utils/format";
 
 type AppActionPhase = "idle" | "checking" | "uninstalling";
 /** Result of the last manual update check. */
@@ -71,13 +72,6 @@ export function networkTestLines(t: NetworkTest): string[] {
     ...downloadLines("Update downloads", t.download),
     ...downloadLines("Second download server", t.download_alt),
   ];
-}
-
-function formatBytes(n: number): string {
-  if (!n || n < 0) return "0 B";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function updateProgressLabel(update: AppUpdateState): string {

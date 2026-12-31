@@ -1,6 +1,7 @@
 // What the Sandboxes list says about a row, in a person's words: what it is, how it is doing and
 // since when; and which sandboxes stand open and which are stacked away. No React in here.
 import type { SandboxRow } from "../../types/panel";
+import { formatSpan } from "../../utils/format";
 import { isRunning, type NetMemberRow } from "./sandboxApi";
 
 /** With more sandboxes than this the idle ones are one line each, and the empty ones one line together. */
@@ -47,13 +48,9 @@ export function rowWhat(r: SandboxRow, services: readonly SandboxRow[] = []): st
   return plainImage(r.image);
 }
 
-/** "5 min", "3 h", "2 d": how long ago, or for how long. */
+/** "5 min", "3 h", "2 days": how long ago, or for how long. */
 export function span(from: number, now: number): string {
-  const s = Math.max(0, now - from);
-  if (s < 60) return "under a minute";
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h`;
-  return `${Math.floor(s / 86400)} d`;
+  return now - from < 60 ? "under a minute" : formatSpan(now - from);
 }
 
 export type Tone = "ok" | "wait" | "bad" | "off";

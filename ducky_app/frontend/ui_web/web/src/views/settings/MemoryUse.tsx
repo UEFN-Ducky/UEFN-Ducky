@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import type { MemoryUseAnswer, MemoryUseRow } from "../../types/panel";
+import { formatMb } from "../../utils/format";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import styles from "./MemoryUse.module.css";
 
@@ -17,10 +18,6 @@ export interface MemoryUseApi {
   /** null: this PC could not be looked at. */
   look: () => Promise<MemoryUseAnswer | null>;
   stop: (chatId: string) => Promise<{ ok: boolean; error?: string }>;
-}
-
-export function fmtSize(mb: number): string {
-  return mb < 1024 ? `${mb} MB` : `${(mb / 1024).toFixed(1)} GB`;
 }
 
 /** What a row is made of: "agent 0.6 GB · programs 2.0 GB". Parts under 1 MB are left out. */
@@ -35,7 +32,7 @@ function partsOf(row: MemoryUseRow): string {
     ["containers", row.containers_mb],
     ["file cache", row.file_cache_mb],
   ];
-  return parts.filter(([, mb]) => mb).map(([name, mb]) => `${name} ${fmtSize(mb ?? 0)}`).join(" · ");
+  return parts.filter(([, mb]) => mb).map(([name, mb]) => `${name} ${formatMb(mb ?? 0)}`).join(" · ");
 }
 
 interface Group {
@@ -73,7 +70,7 @@ function Row({ row, total, stopping, onStop }: { row: MemoryUseRow; total: numbe
     <li className={styles.row} data-kind={row.kind}>
       <div className={styles.line}>
         <span className={styles.name} title={row.title}>{row.title}</span>
-        <span className={styles.size}>{fmtSize(row.mb)}</span>
+        <span className={styles.size}>{formatMb(row.mb)}</span>
         {row.kind === "chat" ? (
           <button type="button" className={styles.stop} disabled={stopping} aria-label={`Stop ${row.title}`} onClick={() => onStop(row)}>
             {stopping ? "Stopping…" : "Stop"}
@@ -159,7 +156,7 @@ export default function MemoryUse({ api }: { api: MemoryUseApi }) {
                 <summary className={styles.line}>
                   <span className={styles.name} title={group.title}>{group.title}</span>
                   <span className={styles.chip}>{group.rows.length === 1 ? "1 chat" : `${group.rows.length} chats`}</span>
-                  <span className={styles.size}>{fmtSize(group.mb)}</span>
+                  <span className={styles.size}>{formatMb(group.mb)}</span>
                 </summary>
                 <ul className={styles.inner}>{group.rows.map(rowOf)}</ul>
               </details>

@@ -4,6 +4,7 @@
 // engine; every call goes through the app's `BuildsApi`.
 import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import type { SandboxAnswer, SandboxLogLine, SandboxPage, SandboxRefusal, SandboxReply } from "../../types/panel";
+import { formatSeconds } from "../../utils/format";
 import BuildCacheField, { cacheRepoError, type BuildCacheFieldApi } from "./BuildCacheField";
 import BuildInsight, { type BuildInsightApi } from "./BuildInsight";
 import BuildSecretsField, { type BuildSecretsFieldApi } from "./BuildSecretsField";
@@ -180,8 +181,7 @@ export function lastGoodImage(builds: readonly BuildRecord[], build: BuildRecord
 
 export function formatElapsed(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "unavailable";
-  const s = Math.round(seconds);
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return formatSeconds(Math.round(seconds));
 }
 
 const EMPTY_REQUEST: BuildRequest = { context: ".", dockerfile: "Dockerfile", target: "", platform: "", tag: "", cache: "normal" };

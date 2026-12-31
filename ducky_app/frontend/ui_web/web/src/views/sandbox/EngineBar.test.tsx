@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EngineBar, formatSize, type EngineBarOverview, type SandboxVmInfo } from "./EngineBar";
+import { EngineBar, type EngineBarOverview, type SandboxVmInfo } from "./EngineBar";
 
 afterEach(cleanup);
 
@@ -16,11 +16,6 @@ function overview(vm: Partial<SandboxVmInfo> | null, os: EngineBarOverview["os"]
 }
 
 describe("EngineBar", () => {
-  it("formats sizes", () => {
-    expect(formatSize(640)).toBe("640 MB");
-    expect(formatSize(1200)).toBe("1.2 GB");
-  });
-
   it("shows the VM state and sizes", () => {
     render(<EngineBar overview={overview({ running: ["web-1", "db-1", "cache-1"] })} actions={{ stop: vi.fn() }} />);
     expect(screen.getByText("Sandbox VM")).toBeTruthy();

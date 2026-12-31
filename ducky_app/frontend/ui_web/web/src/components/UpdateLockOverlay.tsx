@@ -7,13 +7,7 @@ import {
   type AppUpdateStage,
   type AppUpdateState,
 } from "../update/appUpdate";
-
-function formatBytes(n: number): string {
-  if (!n || n < 0) return "0 B";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
+import { formatBytes } from "../utils/format";
 
 function stageLabel(state: AppUpdateState): string {
   const { stage, downloadedBytes, totalBytes } = state;

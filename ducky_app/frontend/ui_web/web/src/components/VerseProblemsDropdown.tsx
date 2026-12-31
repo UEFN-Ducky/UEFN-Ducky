@@ -5,6 +5,7 @@ import { useProblemsMenuOpen } from "../contexts/AppHeaderActionsContext";
 import { useVerseDiagnosticsSettings } from "../contexts/VerseDiagnosticsSettingsContext";
 import type { ScanFileStatus } from "../verse-editor/lsp/fileDiagnosticRegistry";
 import { Icons } from "../icons/Icons";
+import { formatSeconds } from "../utils/format";
 import { TruncatedText } from "./TruncatedText";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { VerseProblemsDuckyMenu } from "./VerseProblemsDuckyMenu";
@@ -64,12 +65,8 @@ function computeMenuPosition(trigger: HTMLElement): MenuPosition {
 
 function formatElapsed(startedAt: number | undefined, now: number): string {
   if (!startedAt) return "";
-  const secs = Math.max(0, Math.floor((now - startedAt) / 1000));
-  if (secs < 1) return "";
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  return `${mins}m ${rem}s`;
+  const secs = (now - startedAt) / 1000;
+  return secs < 1 ? "" : formatSeconds(secs);
 }
 
 function parentFolderHint(path: string): string {

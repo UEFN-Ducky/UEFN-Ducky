@@ -2,6 +2,7 @@
 // is on; 'Start over' also needs its words typed, after the volumes by name with an export for
 // each. Nothing is deleted by opening this.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { formatBytes } from "../../utils/format";
 import styles from "./CheckDialog.module.css";
 
 export type ResetSize = "restart" | "clean" | "start_over";
@@ -59,11 +60,7 @@ export const WORDS = "start over";
 const LABEL: Record<ResetSize, string> = { restart: "Restart", clean: "Clean", start_over: "Start over" };
 const RUNNING: Record<ResetSize, string> = { restart: "Restarting…", clean: "Cleaning…", start_over: "Starting over…" };
 
-function size(bytes: number | null | undefined): string {
-  if (bytes == null) return "";
-  const mb = bytes / 1024 ** 2;
-  return mb >= 1024 ? ` · ${Number((mb / 1024).toFixed(1))} GB` : ` · ${Math.ceil(mb)} MB`;
-}
+const size = (bytes: number | null | undefined) => (bytes == null ? "" : ` · ${formatBytes(bytes)}`);
 
 const said = (r: ResetRefusal) => [r.error || "The reset was refused.", r.fix].filter(Boolean).join(" ");
 const thrown = (e: unknown) => (e instanceof Error ? e.message : String(e));

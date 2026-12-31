@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmModalProvider } from "../../contexts/ConfirmModalContext";
 import type { MemoryUseAnswer, MemoryUseRow } from "../../types/panel";
-import MemoryUse, { fmtSize, groupRows } from "./MemoryUse";
+import MemoryUse, { groupRows } from "./MemoryUse";
 
 const ducky: MemoryUseRow = { kind: "ducky", title: "Ducky itself", mb: 1600, window_mb: 400, background_mb: 700, plugins_mb: 500 };
 const chat = (n: number, more: Partial<MemoryUseRow> = {}): MemoryUseRow => ({
@@ -87,7 +87,6 @@ describe("Memory in Settings > General", () => {
     const groups = groupRows(rows);
     expect(groups.map((g) => [g.title, g.rows.length])).toEqual([["Ducky itself", 1], ["Hypercar team", 2], ["Chat 3", 1]]);
     expect(groups.reduce((n, g) => n + g.mb, 0)).toBe(answer(rows).total_mb);
-    expect([fmtSize(312), fmtSize(4800)]).toEqual(["312 MB", "4.7 GB"]);
   });
 
   it("looks every five seconds while open, never twice at once, and not after it closed", async () => {

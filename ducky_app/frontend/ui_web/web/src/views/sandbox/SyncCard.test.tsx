@@ -33,7 +33,7 @@ describe("SyncCard", () => {
     await show(fake(answer(web({ used_by: ["shop-web"] }))));
     expect(screen.getByText("Faster for big folders, and dev servers reload when you save.")).toBeTruthy();
     expect(screen.getByText("web · 90,112 files · 1.2 GB in the VM · watching · used by shop-web")).toBeTruthy();
-    expect(syncLine(web({ files: 1, links: 2, bytes: 10 }))).toBe("web · 1 file · 2 links · under 1 MB in the VM · watching");
+    expect(syncLine(web({ files: 1, links: 2, bytes: 10 }))).toBe("web · 1 file · 2 links · 10 B in the VM · watching");
   });
 
   it.each(["copying", "watching", "paused", "problem"] as const)("shows the state %s", async (state) => {

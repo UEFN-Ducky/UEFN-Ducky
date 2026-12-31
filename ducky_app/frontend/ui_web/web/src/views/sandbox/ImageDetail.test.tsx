@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import ImageDetail, { shortName, sizeText, type ImageDetailApi, type ImageFacts } from "./ImageDetail";
+import ImageDetail, { shortName, type ImageDetailApi, type ImageFacts } from "./ImageDetail";
 
 afterEach(cleanup);
 
@@ -171,12 +171,10 @@ describe("ImageDetail", () => {
     expect(screen.getByRole("heading", { name: "postgres:17" })).toBeTruthy();
   });
 
-  it("writes short names and sizes", () => {
+  it("writes short names", () => {
     expect(shortName("localhost/api:dev")).toBe("api:dev");
     expect(shortName("localhost/ducky-1a2b3c4d/shop:1")).toBe("shop:1");
     expect(shortName("docker.io/me/api:1")).toBe("me/api:1");
     expect(shortName("ghcr.io/me/api:1")).toBe("ghcr.io/me/api:1");
-    expect(sizeText(2048)).toBe("2 KB");
-    expect(sizeText(1536 * MB)).toBe("1.5 GB");
   });
 });

@@ -63,7 +63,7 @@ describe("TemplatesPage", () => {
     expect(card.getByText("Node · Linux box · 1.1 GB")).toBeTruthy();
     expect(card.getByText("Used by Shop page, a chat without a name")).toBeTruthy();
     expect(card.getByRole("button", { name: "Delete web-tools" })).toHaveProperty("disabled", true);
-    expect(templateLine(tools({ runtimes: [], box: false, size_bytes: 10 }))).toBe("under 1 MB");
+    expect(templateLine(tools({ runtimes: [], box: false, size_bytes: 10 }))).toBe("10 B");
   });
 
   it("asks once more before a sandbox that has a box gets a new one", async () => {

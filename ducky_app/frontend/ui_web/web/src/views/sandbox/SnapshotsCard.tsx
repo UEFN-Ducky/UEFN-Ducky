@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import type { SandboxAnswer } from "../../types/panel";
+import { formatBytes } from "../../utils/format";
 import { plainName } from "./plainName";
 import styles from "./VolumesPage.module.css";
 
@@ -56,12 +57,11 @@ export function stopNames(stops: readonly string[]): string {
   return [...new Set(stops.map(word))].join(", ");
 }
 
-const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const day = (at: number) => new Date(at * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
 
 /** 'before-6.3 · 12.1 GB · 23 December 2026 · engine 6.2.1'. */
 export function snapshotLine(s: VmSnapshot): string {
-  return [s.label, gb(s.size_bytes), day(s.at), s.engine && `engine ${s.engine}`].filter(Boolean).join(" · ");
+  return [s.label, formatBytes(s.size_bytes), day(s.at), s.engine && `engine ${s.engine}`].filter(Boolean).join(" · ");
 }
 
 const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -125,7 +125,7 @@ export default function SnapshotsCard({ api }: { api: SnapshotsCardApi }) {
   }
 
   async function remove(s: VmSnapshot) {
-    const yes = await confirm({ title: `Delete ${s.label}?`, message: `${gb(s.size_bytes)} are freed. The VM of now stays as it is.`, confirmLabel: "Delete snapshot", danger: true });
+    const yes = await confirm({ title: `Delete ${s.label}?`, message: `${formatBytes(s.size_bytes)} are freed. The VM of now stays as it is.`, confirmLabel: "Delete snapshot", danger: true });
     if (yes === true) await act(`Deleting ${s.label}…`, `${s.label} is deleted.`, () => api.remove(s.id));
   }
 
@@ -173,7 +173,7 @@ export default function SnapshotsCard({ api }: { api: SnapshotsCardApi }) {
             </label>
             <button type="submit" disabled={!!busy || !label.trim() || small}>Save</button>
             <span className={small ? styles.warn : styles.muted}>
-              Needs about {gb(now.needs_bytes)}; {gb(now.free_bytes)} free
+              Needs about {formatBytes(now.needs_bytes)}; {formatBytes(now.free_bytes)} free
             </span>
           </div>
         </form>

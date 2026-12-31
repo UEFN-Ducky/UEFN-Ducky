@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { formatAgo } from "../../utils/format";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import { getApi } from "../../hooks/usePanelApi";
@@ -35,15 +36,7 @@ export function resizedHeight(start: number, delta: number, max: number): number
   return Math.round(Math.max(MIN_HEIGHT, Math.min(Math.max(MIN_HEIGHT, max), start - delta)));
 }
 
-/** "just now", "5 min ago", "3 h ago", "2 d ago". */
-export function agoText(secs: number, now = Date.now() / 1000): string {
-  if (!secs) return "never";
-  const d = Math.max(0, now - secs);
-  if (d < 60) return "just now";
-  if (d < 3600) return `${Math.floor(d / 60)} min ago`;
-  if (d < 86400) return `${Math.floor(d / 3600)} h ago`;
-  return `${Math.floor(d / 86400)} d ago`;
-}
+export const agoText = (secs: number, now = Date.now() / 1000) => (secs ? formatAgo(now - secs) : "never");
 
 export type AccountDevice = { keyId?: string; name?: string; live?: boolean; mine?: boolean };
 type ShownPeer = DuckySyncPeer & { live: boolean; error: string };

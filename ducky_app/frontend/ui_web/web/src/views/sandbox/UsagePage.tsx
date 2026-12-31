@@ -2,7 +2,8 @@
 // use with a Stop. No timer of its own: the shell's visible interval bumps `tick`.
 import { useCallback, useEffect, useState } from "react";
 import type { SandboxReply } from "../../types/panel";
-import { RangeSwitch, UseCharts, formatMb, formatRate, markText, meterTone, type IoFigures, type MetricPoint, type StatsMark, type StatsRange } from "./StatsPane";
+import { formatMb } from "../../utils/format";
+import { RangeSwitch, UseCharts, formatRate, markText, meterTone, type IoFigures, type MetricPoint, type StatsMark, type StatsRange } from "./StatsPane";
 import { plainCluster, plainName } from "./plainName";
 import styles from "./UsagePage.module.css";
 

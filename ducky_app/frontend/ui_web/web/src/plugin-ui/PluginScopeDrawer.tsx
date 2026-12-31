@@ -16,13 +16,11 @@ import {
   DATA_AT_REST,
   discardConfirm,
   dropConfirm,
-  durationText,
   folderNote,
   folderRefusalText,
   folderUnitKey,
   folderUnitLockId,
   folderUnitStateText,
-  formatBytes,
   groupName,
   hasFolders,
   historyWho,
@@ -38,6 +36,7 @@ import {
   unitSizeText,
   type ScopeTab,
 } from "./scopeBarText";
+import { formatBytes, formatSpan } from "../utils/format";
 import { PresenceAvatar } from "./PresenceAvatar";
 
 /** Rows of a long list shown before "Show all". */
@@ -519,7 +518,7 @@ export function PluginScopeDrawer({ pluginId, status, onChanged, id, tab: shownT
         const holder = lock.elsewhere || lock.holder || "someone";
         // A ducky's lock names the ducky ("AI (your ducky Builder)"), never just its person.
         const who = lock.mine ? (lock.holder || "You") : lock.elsewhere && !lock.holder?.startsWith("AI") ? `You on ${lock.elsewhere}` : holder;
-        const lease = lock.leaseLeft != null ? (lock.leaseLeft > 0 ? `${durationText(lock.leaseLeft)} left` : "ran out") : "";
+        const lease = lock.leaseLeft != null ? (lock.leaseLeft > 0 ? `${formatSpan(lock.leaseLeft)} left` : "ran out") : "";
         return (
           <Row key={lock.unit} name={name}
             sub={[`Locked by ${who === "You" ? "you" : who}`, lock.since ? `since ${clockText(lock.since)}` : "", lease].filter(Boolean).join(" · ")}

@@ -3,7 +3,8 @@
 // import shows what is inside, asks for the new name and lists what must be typed again,
 // since no secret is ever in the file. Nothing starts by itself on either side.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText, formatSize } from "./EngineBar";
+import { formatBytes } from "../../utils/format";
+import { errorText } from "./EngineBar";
 import styles from "./CheckDialog.module.css";
 
 export interface MovePart {
@@ -83,7 +84,7 @@ export interface MoveDialogProps {
 
 const KIND: Record<MovePart["kind"], string> = { volume: "Saved data", image: "Image", compose: "Compose file" };
 
-const sizeText = (bytes: number | null) => (bytes == null ? "not measured" : bytes < 1024 * 1024 ? "under 1 MB" : formatSize(bytes / (1024 * 1024)));
+const sizeText = (bytes: number | null) => (bytes == null ? "not measured" : formatBytes(bytes));
 
 /** The rule the backend holds a project's name to. */
 export const nameOk = (name: string) => /^[a-z0-9][a-z0-9-]{0,30}$/.test(name);

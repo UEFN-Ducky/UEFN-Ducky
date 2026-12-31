@@ -4,6 +4,7 @@
 // mounted, offline, unverified or referenced.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SandboxBackup, SandboxJob, SandboxPage, SandboxReply } from "../../types/panel";
+import { formatAgo, formatMb } from "../../utils/format";
 import BackupSchedule, { type BackupScheduleApi, type VolumeSchedule } from "./BackupSchedule";
 import { plainName } from "./plainName";
 import VolumeFiles, { doneText, type VolumeFilesApi, type VolumeToolJob } from "./VolumeFiles";
@@ -130,15 +131,6 @@ const LIFECYCLE: Record<BindLifecycle, string> = {
 const DONE = new Set(["done", "failed", "cancelled"]);
 
 const when = (t: number) => (t > 0 ? new Date(t * 1000).toLocaleString() : "an unknown time");
-const mb = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(1)} GB` : `${Math.round(n)} MB`);
-
-function age(t: number, now: number): string {
-  const s = Math.max(0, now - t);
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-  const d = Math.round(s / 86400);
-  return `${d} day${d === 1 ? "" : "s"} ago`;
-}
 
 function verification(b: VolumeBackupInfo | null | undefined): string {
   if (!b) return "No backup";
@@ -375,7 +367,7 @@ export function VolumesPage({ api, pollMs = 1000, now = () => Date.now() / 1000,
             <>
               <p>
                 {count}, frees {unmeasured ? "at least " : ""}
-                {mb(frees)}: {chosen.map((v) => v.name).join(", ")}. The data is gone for good.
+                {formatMb(frees)}: {chosen.map((v) => v.name).join(", ")}. The data is gone for good.
               </p>
               {unsaved.length > 0 && <p className={styles.warn}>No checked backup: {unsaved.map((v) => v.name).join(", ")}.</p>}
               <div className={styles.actions}>
@@ -741,7 +733,7 @@ function VolumeCard({ v: listed, online, generation, api, pollMs, now, reload, t
         ) : (
           <span className={styles.name}>{v.name}</span>
         )}
-        <span className={styles.muted}>{v.size_mb == null ? "Size not measured yet" : mb(v.size_mb)}</span>
+        <span className={styles.muted}>{v.size_mb == null ? "Size not measured yet" : formatMb(v.size_mb)}</span>
         {v.retained && <span className={styles.badge}>Kept</span>}
       </header>
       <dl className={styles.facts}>
@@ -787,7 +779,7 @@ function VolumeCard({ v: listed, online, generation, api, pollMs, now, reload, t
         </dd>
         <dt>Latest backup</dt>
         <dd>
-          {b ? `${age(b.created, now)} · ${mb(b.size_mb)} · ${verification(b)}` : "No backup"}
+          {b ? `${formatAgo(now - b.created)} · ${formatMb(b.size_mb)} · ${verification(b)}` : "No backup"}
         </dd>
       </dl>
 
@@ -871,7 +863,7 @@ function VolumeCard({ v: listed, online, generation, api, pollMs, now, reload, t
           {backups.length === 0 && <li className={styles.muted}>No backups yet.</li>}
           {backups.map((x) => (
             <li key={x.id}>
-              {when(x.created)} · {mb(x.size_mb)} · {verification({ id: x.id, created: x.created, size_mb: x.size_mb, verified: x.verified ?? null })}{x.scheduled ? " · by schedule" : ""}{" "}
+              {when(x.created)} · {formatMb(x.size_mb)} · {verification({ id: x.id, created: x.created, size_mb: x.size_mb, verified: x.verified ?? null })}{x.scheduled ? " · by schedule" : ""}{" "}
               {api.restore && (
                 <button type="button" disabled={locked || x.verified === false} aria-label={`Restore ${when(x.created)}`} onClick={() => setAsked({ id: x.id, created: x.created })}>
                   Restore

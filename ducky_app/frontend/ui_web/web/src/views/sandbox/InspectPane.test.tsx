@@ -6,7 +6,6 @@ import DetailsPane from "./DetailsPane";
 import InspectPane, {
   breadcrumbs,
   parentPath,
-  sizeText,
   writable,
   type CopyResult,
   type InspectApi,
@@ -153,7 +152,7 @@ describe("InspectPane", () => {
     });
     await openFiles(api);
     fireEvent.click(screen.getByText("report.txt"));
-    expect((await screen.findByTestId("file-truncated")).textContent).toBe("Showing the first 2 KB of 50.0 MB.");
+    expect((await screen.findByTestId("file-truncated")).textContent).toBe("Showing the first 2 KB of 50 MB.");
   });
 
   it("drops a late reply after a rapid row switch", async () => {
@@ -456,11 +455,9 @@ describe("InspectPane helpers", () => {
     expect(writable("/etc/a", null)).toBe(false);
   });
 
-  it("builds breadcrumbs, parents and sizes", () => {
+  it("builds breadcrumbs and parents", () => {
     expect(breadcrumbs("/var/log").map((c) => c.path)).toEqual(["/", "/var", "/var/log"]);
     expect(parentPath("/var/log")).toBe("/var");
     expect(parentPath("/var")).toBe("/");
-    expect(sizeText(512)).toBe("512 B");
-    expect(sizeText(3 * 1024 * 1024)).toBe("3.0 MB");
   });
 });

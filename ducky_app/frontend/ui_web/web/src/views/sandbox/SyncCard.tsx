@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import type { SandboxAnswer } from "../../types/panel";
+import { formatBytes } from "../../utils/format";
 import styles from "./VolumesPage.module.css";
 
 export type SyncState = "copying" | "watching" | "paused" | "problem";
@@ -43,19 +44,13 @@ export interface SyncCardApi {
 
 const count = (n: number, one: string) => `${n.toLocaleString("en-US")} ${one}${n === 1 ? "" : "s"}`;
 
-function size(bytes: number): string {
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-  return mb >= 1 || bytes === 0 ? `${Math.round(mb)} MB` : "under 1 MB";
-}
-
 /** 'web · 90,112 files · 1.2 GB in the VM · watching · used by shop-web'. */
 export function syncLine(f: SyncedFolder): string {
   return [
     f.name,
     count(f.files, "file"),
     f.links > 0 && count(f.links, "link"),
-    `${size(f.bytes)} in the VM`,
+    `${formatBytes(f.bytes)} in the VM`,
     f.state,
     f.used_by.length > 0 && `used by ${f.used_by.join(", ")}`,
   ]
