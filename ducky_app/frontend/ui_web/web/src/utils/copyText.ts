@@ -35,3 +35,8 @@ export async function copyText(text: string): Promise<boolean> {
     return false;
   }
 }
+
+/** copyText for a caller that shows its own error: throws when nothing was copied. */
+export async function copyTextOrThrow(text: string): Promise<void> {
+  if (!(await copyText(text))) throw new Error("the clipboard refused the text");
+}

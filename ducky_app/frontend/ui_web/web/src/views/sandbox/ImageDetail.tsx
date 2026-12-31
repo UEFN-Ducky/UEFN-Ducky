@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Icons } from "../../icons/Icons";
 import type { SandboxAnswer } from "../../types/panel";
+import { copyTextOrThrow } from "../../utils/copyText";
 import { ConfirmBox, errorText, formatSize } from "./EngineBar";
 import { formatAge } from "./ImagesPage";
 import { rovingIndex } from "./pageContract";
@@ -112,7 +113,7 @@ function CopyButton({ what, text }: { what: string; text: string }) {
   const [said, setSaid] = useState("");
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(text);
+      await copyTextOrThrow(text);
       setSaid("Copied");
     } catch {
       setSaid("Couldn't copy");

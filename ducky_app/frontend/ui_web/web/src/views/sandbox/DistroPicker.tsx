@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { confirmFromHost } from "../../contexts/ConfirmModalContext";
 import type { SandboxAnswer } from "../../types/panel";
+import { copyTextOrThrow } from "../../utils/copyText";
 import styles from "./DistroPicker.module.css";
 
 export interface OwnDistro {
@@ -68,7 +69,7 @@ export default function DistroPicker({ api }: { api: DistroPickerApi }) {
 
   async function copy(line: string) {
     try {
-      await navigator.clipboard.writeText(line);
+      await copyTextOrThrow(line);
       setCopied(line);
     } catch (e) {
       setError(`Could not copy the line: ${failed(e).error}`);

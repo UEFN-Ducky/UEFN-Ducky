@@ -1,6 +1,7 @@
 // What a person changes about a cluster without typing a command: its Kubernetes version and
 // nodes, copies, restarts, ports on this PC, one resource's YAML, their own kubectl, and a reset.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { copyTextOrThrow } from "../../utils/copyText";
 import { followStart } from "./clusterStart";
 import type { KubeAnswer, KubeJobAnswer } from "./KubernetesPane";
 import styles from "./KubernetesPane.module.css";
@@ -391,7 +392,7 @@ export default function ClusterOptions({ api, said, onChanged }: { api: ClusterO
               void call(() => api.kubeconfig("copy")).then(async (r) => {
                 if (!r) return;
                 try {
-                  await navigator.clipboard.writeText(r.kubeconfig ?? "");
+                  await copyTextOrThrow(r.kubeconfig ?? "");
                   setNote("Copied. Whoever has this text can use the cluster.");
                 } catch {
                   setRefusal({ ok: false, error: "The clipboard refused the text; nothing was copied." });

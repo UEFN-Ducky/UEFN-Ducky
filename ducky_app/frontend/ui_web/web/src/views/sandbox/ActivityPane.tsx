@@ -8,6 +8,7 @@
 // Jobs are keyed by id: reopening or reconnecting shows each job once, and a
 // retry carries the failed job's id so the backend can refuse a second launch.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { copyTextOrThrow } from "../../utils/copyText";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import styles from "./ActivityPane.module.css";
 
@@ -406,7 +407,7 @@ export default function ActivityPane({
   api,
   pollMs = 2000,
   now = Date.now,
-  copy = (t) => navigator.clipboard.writeText(t),
+  copy = copyTextOrThrow,
   initialJobId,
   onOpenLink,
 }: ActivityPaneProps) {

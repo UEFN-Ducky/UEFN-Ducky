@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import type { editor } from "monaco-editor";
 import { UnsavedChangesModal } from "../../components/UnsavedChangesModal";
 import { useAppearanceOptional } from "../../theme/AppearanceContext";
+import { copyTextOrThrow } from "../../utils/copyText";
 import { CodeEditor, prefersPlainEditor } from "../../verse-editor/components/CodeEditor";
 import { MONACO_EMBEDDED_OVERFLOW_OPTIONS } from "../../verse-editor/monaco/embeddedEditorOverflow";
 import { ensureMonacoFontReady } from "../../verse-editor/monaco/resolveMonacoFontFamily";
@@ -230,7 +231,7 @@ export default function FileEditor({ api, rowId, path, onClose, onStay, plain }:
 
   const copyKept = async () => {
     try {
-      await navigator.clipboard.writeText(kept ?? "");
+      await copyTextOrThrow(kept ?? "");
       setCopied(true);
     } catch {
       setError("The text could not be copied; select it below and copy it yourself.");

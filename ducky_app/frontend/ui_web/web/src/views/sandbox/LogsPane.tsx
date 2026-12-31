@@ -5,6 +5,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { getApi } from "../../hooks/usePanelApi";
 import { Icons } from "../../icons/Icons";
 import type { SandboxLogLine } from "../../types/panel";
+import { copyText } from "../../utils/copyText";
 import { logRow } from "./plainName";
 import styles from "./LogsPane.module.css";
 
@@ -593,7 +594,7 @@ export default function LogsPane({ rowId, kind, running, visible = true, service
   };
 
   const linesAsText = (withTimes: boolean) => shown.map((l) => (withTimes && l.stream !== "divider" ? `${lineTime(l)} ${l.text}` : l.text));
-  const onCopy = () => void navigator.clipboard?.writeText(linesAsText(showTimes).join("\n"));
+  const onCopy = () => void copyText(linesAsText(showTimes).join("\n"));
 
   const filtered = find.mode === "filter" && find.query !== "" && shown.length < lines.length;
   const onSave = () => {

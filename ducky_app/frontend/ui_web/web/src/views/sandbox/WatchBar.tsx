@@ -2,6 +2,7 @@
 // the last five actions with their result, and an example to copy where it has none.
 import { useCallback, useEffect, useState } from "react";
 import type { SandboxAnswer } from "../../types/panel";
+import { copyTextOrThrow } from "../../utils/copyText";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import styles from "./ComposeProject.module.css";
 
@@ -171,7 +172,7 @@ export default function WatchBar({ api, refresh = 0, onProjects }: WatchBarProps
           <pre>{EXAMPLE}</pre>
           <button
             type="button"
-            onClick={() => void navigator.clipboard.writeText(EXAMPLE).then(() => setCopied(true), () => setError("The example wasn't copied. Select it and copy it by hand."))}
+            onClick={() => void copyTextOrThrow(EXAMPLE).then(() => setCopied(true), () => setError("The example wasn't copied. Select it and copy it by hand."))}
           >
             {copied ? "Copied" : "Copy the example"}
           </button>

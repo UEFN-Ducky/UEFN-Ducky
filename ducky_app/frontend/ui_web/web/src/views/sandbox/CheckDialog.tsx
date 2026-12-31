@@ -5,6 +5,7 @@
 // .wslconfig; these are the person's clicks only, never agent tools.
 // A failed line Ducky can repair has a Fix button; the check runs again after it.
 import { useEffect, useRef, useState } from "react";
+import { copyTextOrThrow } from "../../utils/copyText";
 import ResetDialog, { type ResetDialogApi } from "./ResetDialog";
 import styles from "./CheckDialog.module.css";
 
@@ -196,13 +197,13 @@ export interface CheckDialogProps {
   wsl?: WslCeilingProps | null;
   /** How often to ask for more lines while the check runs. */
   pollMs?: number;
-  /** Defaults to navigator.clipboard. */
+  /** Defaults to the app's own copy. */
   copy?: (text: string) => Promise<void>;
   /** sandbox_reset: shows 'Reset…'. */
   reset?: ResetDialogApi | null;
 }
 
-export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy, reset }: CheckDialogProps) {
+export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy = copyTextOrThrow, reset }: CheckDialogProps) {
   const [cluster, setCluster] = useState(false);
   const [lines, setLines] = useState<CheckLine[]>([]);
   const [running, setRunning] = useState(false);
@@ -282,7 +283,7 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy, reset }: C
   const copyResults = async () => {
     const text = checkText(lines);
     try {
-      await (copy ?? ((t: string) => navigator.clipboard.writeText(t)))(text);
+      await copy(text);
       setCopied(true);
     } catch (e) {
       setError(thrownText(e));

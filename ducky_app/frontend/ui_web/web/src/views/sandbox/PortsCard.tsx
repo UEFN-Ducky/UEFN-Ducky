@@ -1,6 +1,7 @@
 // The ports of one container: which ones open on this PC, how each was opened, and
 // the person's own switches (open here, open to the home network for an hour).
 import { useCallback, useEffect, useState } from "react";
+import { copyTextOrThrow } from "../../utils/copyText";
 import { setVisibleInterval } from "../../utils/visibleInterval";
 import { qrPath } from "./portQr";
 import styles from "./PortsCard.module.css";
@@ -81,7 +82,7 @@ export default function PortsCard({ api }: { api: PortsCardApi }) {
   };
   const copy = async (text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await copyTextOrThrow(text);
       setCopied(text);
     } catch {
       setError(`Could not copy ${text}.`);
