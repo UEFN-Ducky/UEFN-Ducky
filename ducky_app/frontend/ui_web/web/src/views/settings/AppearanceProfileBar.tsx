@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icons } from "../../icons/Icons";
 import { isBuiltInProfile } from "../../theme/defaultProfile";
 import { isPluginProfileId } from "../../theme/appearancePluginIds";
-import { useAppearance } from "../../theme/AppearanceContext";
+import { useAppearance, useAppearanceSaveStatus } from "../../theme/AppearanceContext";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 
 function isStoredUserProfile(id: string): boolean {
@@ -18,13 +18,12 @@ export function AppearanceProfileHeader() {
     saveAsProfile,
     deleteProfile,
     save,
-    saving,
-    saveMsg,
     hasUnsavedChanges,
     discardChanges,
     canEditActiveProfile,
     guardUnsavedChanges,
   } = useAppearance();
+  const { saving, saveMsg } = useAppearanceSaveStatus();
   const { confirm } = useConfirmModal();
 
   const [showSaveInput, setShowSaveInput] = useState(false);

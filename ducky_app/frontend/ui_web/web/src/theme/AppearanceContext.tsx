@@ -108,8 +108,6 @@ interface AppearanceContextValue {
   hasUnsavedChanges: boolean;
   discardChanges: () => void;
   guardUnsavedChanges: () => Promise<boolean>;
-  saving: boolean;
-  saveMsg: string;
   fontLibrary: FontLibraryState;
   addFont: (role: FontRole, raw: string) => string | null;
   selectFont: (role: FontRole, id: string) => void;
@@ -119,6 +117,14 @@ interface AppearanceContextValue {
 }
 
 const AppearanceContext = createContext<AppearanceContextValue | null>(null);
+
+interface AppearanceSaveStatus {
+  saving: boolean;
+  saveMsg: string;
+}
+
+/** Apart from the look itself: a save changes this three times, and the editor reads only the look. */
+const AppearanceSaveContext = createContext<AppearanceSaveStatus>({ saving: false, saveMsg: "" });
 
 function profileFromDto(dto: AppearanceProfileDto): AppearanceProfile {
   return {
@@ -960,7 +966,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("ducky-plugin-theme-fault", onFault);
   }, [setEffectId, setSkinId]);
 
-  const value: AppearanceContextValue = {
+  const value = useMemo<AppearanceContextValue>(() => ({
     foundation: state.foundation,
     overrides: state.overrides,
     statusOverrides: state.statusOverrides,
@@ -995,19 +1001,24 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     hasUnsavedChanges,
     discardChanges,
     guardUnsavedChanges,
-    saving,
-    saveMsg,
     fontLibrary,
     addFont,
     selectFont,
     removeFont,
     setFontRoleEnabled,
     setFontSize,
-  };
+  }), [
+    state, pluginProfiles, cssVars, styleBlock, appearanceReady, hasUnsavedChanges, fontLibrary,
+    setEffectId, setEffectsEnabled, setSkinId, setSounds, setFoundation, resetFoundation, isFoundationCustom,
+    setOverride, resetOverride, resetOverrides, setStatusOverride, resetStatus, resetStatuses,
+    save, saveAsProfile, loadProfile, renameProfile, deleteProfile, discardChanges, guardUnsavedChanges,
+    addFont, selectFont, removeFont, setFontRoleEnabled, setFontSize,
+  ]);
+  const saveStatus = useMemo(() => ({ saving, saveMsg }), [saving, saveMsg]);
 
   return (
     <AppearanceContext.Provider value={value}>
-      {children}
+      <AppearanceSaveContext.Provider value={saveStatus}>{children}</AppearanceSaveContext.Provider>
       {leavePrompt ? (
         <UnsavedChangesModal
           message="Appearance has unsaved changes. Save before leaving?"
@@ -1025,6 +1036,11 @@ export function useAppearance(): AppearanceContextValue {
   const ctx = useContext(AppearanceContext);
   if (!ctx) throw new Error("useAppearance must be used within AppearanceProvider");
   return ctx;
+}
+
+/** Whether a save runs now, and what the last one said. */
+export function useAppearanceSaveStatus(): AppearanceSaveStatus {
+  return useContext(AppearanceSaveContext);
 }
 
 export function useAppearanceOptional(): AppearanceContextValue | null {
