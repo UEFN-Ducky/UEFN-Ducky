@@ -74,6 +74,65 @@ export function rememberSettingsSections(patch: SettingsSections): void {
   }
 }
 
+/** Settings' own tabs by every name people and agents use for them. */
+const CORE_TAB_NAMES: Record<string, SettingsTab> = {
+  store: "Store",
+  plugins: "Store",
+  installed: "Store",
+  general: "General",
+  duckies: "Duckies",
+  plans: "Plans",
+  llms: "LLMs",
+  models: "LLMs",
+  appearance: "Appearance",
+  audio: "Audio",
+  voice: "Audio",
+  videos: "Videos",
+  feedback: "Support",
+  support: "Support",
+};
+
+/**
+ * The Settings tab `name` means: a plugin's tab by its id, label or plugin id, else one of
+ * Settings' own, in any letter case. Null when no tab is called that. A name that only differed
+ * in its case ("discord" for "Discord") used to open the Store instead.
+ */
+export function resolveSettingsTab(
+  name: string,
+  pluginTabs: Array<{ id: string; label?: string; plugin_id?: string }>,
+): SettingsTab | null {
+  const want = name.trim().toLowerCase();
+  if (!want) return null;
+  const exact = pluginTabs.find((t) => t.id === name.trim());
+  if (exact) return exact.id;
+  if (CORE_TAB_NAMES[want]) return CORE_TAB_NAMES[want];
+  for (const key of ["id", "label", "plugin_id"] as const) {
+    const tab = pluginTabs.find((t) => (t[key] || "").trim().toLowerCase() === want);
+    if (tab) return tab.id;
+  }
+  return null;
+}
+
+let pendingSection: { tab: string; section: string; at: number } | null = null;
+/** Settings loads its code the first time it opens; an older request is not this opening's. */
+const SECTION_WAIT_MS = 15_000;
+
+// Everyone asks for a section with this event. While Settings was closed nobody heard it, so
+// Settings came up on the section used last: keep it until SettingsView takes it.
+if (typeof window !== "undefined") {
+  window.addEventListener("ducky:settings-section", (event) => {
+    const detail = (event as CustomEvent<{ tab?: string; section?: string }>).detail;
+    if (detail?.section) pendingSection = { tab: detail.tab || "", section: detail.section, at: Date.now() };
+  });
+}
+
+/** The section asked for while SettingsView was not there to hear it, once. */
+export function takePendingSettingsSection(): { tab: string; section: string } | null {
+  const found = pendingSection;
+  pendingSection = null;
+  return found && Date.now() - found.at < SECTION_WAIT_MS ? { tab: found.tab, section: found.section } : null;
+}
+
 let pendingTab: SettingsTab | null = null;
 let pendingDuckyProfileId: string | null = null;
 let pendingNewDucky = false;

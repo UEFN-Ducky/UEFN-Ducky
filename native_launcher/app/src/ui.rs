@@ -42,6 +42,8 @@ mod panes;
 mod capture;
 #[path = "spotlight.rs"]
 mod spotlight;
+#[path = "glow.rs"]
+mod glow;
 
 const WM_WAKE: u32 = WM_APP + 1;
 const TITLE: &str = "UEFN Ducky";
@@ -737,6 +739,8 @@ fn on_event(name: &str, data: Value) {
         "account" => panes::account_is(data.get("id").and_then(Value::as_str).unwrap_or_default()),
         "browser_sites" => panes::sites_are(&data),
         "spotlight" => spotlight::open(&data),
+        // Around the monitor of the window it names; without one, of the Ducky window in use.
+        "screen_glow" => glow::hear(&data, with(|u| u.main).flatten().unwrap_or_default()),
         "uefn_mode" => wins::show_link(data.get("mode").and_then(Value::as_str).unwrap_or_default()),
         _ => post_page(&shim::event_message(name, &data)),
     }

@@ -414,7 +414,7 @@ function ColorTokenItem({
   };
 
   return (
-    <div className={`appearance-adv-item ${isCustom ? "is-custom" : "is-auto"}`}>
+    <div data-setting={tokenId} className={`appearance-adv-item ${isCustom ? "is-custom" : "is-auto"}`}>
       <div className="appearance-tab-color-token-row">
         <ColorSwatchInput
           value={value}
@@ -458,7 +458,7 @@ function LayoutTokenItem({ tokenId }: { tokenId: string }) {
   const disabled = !canEditActiveProfile;
 
   return (
-    <div className={`appearance-adv-item ${isCustom ? "is-custom" : "is-auto"}`}>
+    <div data-setting={tokenId} className={`appearance-adv-item ${isCustom ? "is-custom" : "is-auto"}`}>
       <div className="appearance-tab-layout-info">
         <div className="appearance-tab-layout-name">{token.name}</div>
         <input
@@ -742,7 +742,7 @@ function ChatNumberTokenItem({ token }: { token: ChatNumberToken }) {
   const disabled = !canEditActiveProfile;
 
   return (
-    <div className={`appearance-adv-item ${isCustom ? "is-custom" : "is-auto"}`}>
+    <div data-setting={token.id} className={`appearance-adv-item ${isCustom ? "is-custom" : "is-auto"}`}>
       <div className="appearance-tab-layout-info">
         <div className="appearance-tab-layout-name">{token.name}</div>
         <input

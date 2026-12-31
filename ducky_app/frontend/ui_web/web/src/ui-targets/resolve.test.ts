@@ -54,6 +54,24 @@ describe("finding what to show", () => {
     expect(findByText("3 steps")?.tagName).toBe("SPAN");
   });
 
+  it("never points at what was said in a chat, and takes a name before the same words in a sentence", () => {
+    document.body.innerHTML = `
+      <div class="virtual-chat-message-list-root"><p>Output device</p><button>Save</button></div>
+      <p>Pick the output device below.</p><label>Output device</label><p>Output devices</p><button>Autosave</button>`;
+    for (const el of Array.from(document.querySelectorAll("p, label, button"))) sized(el as HTMLElement);
+    expect(findByText("output device")?.tagName).toBe("LABEL");
+    expect(findByText("the output device")?.textContent).toBe("Pick the output device below.");
+    expect(findByText("put device")).toBeNull();
+    expect(findByRole("button", "save")).toBeNull();
+  });
+
+  it("looks only in the part of the page it is given, and nowhere when that is gone", () => {
+    document.body.innerHTML = `<p>Volume</p><main class="page"><span>Volume</span></main>`;
+    for (const el of Array.from(document.querySelectorAll("p, main, span"))) sized(el as HTMLElement);
+    expect(resolveTarget({ text: "Volume", root: ".page" })?.tagName).toBe("SPAN");
+    expect(resolveTarget({ text: "Volume", root: ".closed" })).toBeNull();
+  });
+
   it("resolves registry ids, then view resolvers by longest prefix", () => {
     const el = sized(document.createElement("button"));
     document.body.append(el);

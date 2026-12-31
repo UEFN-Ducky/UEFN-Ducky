@@ -504,6 +504,11 @@ pub fn bring_to_front(hwnd: Hwnd) -> bool {
     raise_allowed(hwnd) && raise_window(hwnd)
 }
 
+/// In front now, for something about to be shown on it: true when it had to be brought there.
+pub fn raise_now(hwnd: Hwnd) -> bool {
+    hwnd > 0 && !is_ours(hwnd) && foreground() != hwnd && raise_window(hwnd)
+}
+
 /// `inject_pointer` for a down, up or double click at `nx, ny` (0..1) of the window.
 pub fn pointer(hwnd: Hwnd, kind: &str, nx: f64, ny: f64, button: i64) {
     if hwnd <= 0 || is_ours(hwnd) {

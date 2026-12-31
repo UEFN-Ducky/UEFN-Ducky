@@ -520,8 +520,9 @@ impl Session {
         if let Some(answer) = gates::mode_answer(api, name, arguments, &self.identity).await {
             return Some(answer);
         }
-        // The future only starts once awaited, past the gates.
-        let work = crate::tools::run(name, arguments, &self.identity)?;
+        // The future only starts once awaited, past the gates. It asks the person before it takes
+        // their screen or mouse.
+        let work = crate::tools::panel::takeover::run(name, arguments, &self.identity)?;
         // `ducky_call_tool` judges the mode against the tool it runs (`dispatch`).
         let why = if name == "ducky_call_tool" { gates::before_with(api, name, &self.identity, |_| String::new()).await } else { gates::before(api, name, &self.identity).await };
         if let Some(why) = why {

@@ -941,7 +941,7 @@ async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) ->
         return text(tool_json(&payload, pretty));
     };
     let work: Option<Called> = match home {
-        Home::Builtin => crate::tools::run(&ran, &a, &who),
+        Home::Builtin => crate::tools::panel::takeover::run(&ran, &a, &who),
         Home::Plugin => Some(Box::pin(plugin_call(ran.clone(), a.clone(), who.clone())) as Called),
         Home::Nested { server, url, tool } => Some(Box::pin(nested_call(server, url, tool, flat_args(tools.row(&ran), a.clone()))) as Called),
         Home::Stdio { server, block, tool } => Some(Box::pin(stdio_call(server, block, tool, flat_args(tools.row(&ran), a.clone()))) as Called),

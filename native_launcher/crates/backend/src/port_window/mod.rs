@@ -25,6 +25,7 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method, Reach};
+use crate::tools::panel::takeover;
 use crate::tools::panel::ui as show_ui;
 
 type Fields = Map<String, Value>;
@@ -56,6 +57,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         self::window_text_focus => Anyone,
         self::exit_all => Anyone,
         show_ui::window_spotlight_replay => Anyone,
+        takeover::screen_glow => Anyone,
         views::list_window_views => Anyone,
         focus::open_focus_window => Window,
         focus::open_focus_window_at_point => Window,

@@ -382,37 +382,45 @@ async fn show_on_window(app: Result<&Api, Value>, plan: Vec<Value>, window: &str
     finish_show(Value::Object(merged), count)
 }
 
-/// `show`: in the app, or on another program's window when [`Prepare`] is given.
-async fn show(args: &Value, conv_id: &str, prepare: Option<Prepare>) -> Value {
+/// The cleaned steps of a Show me, all in the app or all on a window; Err: the tool's answer.
+fn show_plan(args: &Value) -> Result<Vec<Value>, Value> {
     let mut plan = Vec::new();
     if !arg_str(args, "target").trim().is_empty() || boxed(args) || !arg_str(args, "role").trim().is_empty() {
         let mut raw = args.clone();
         raw["click"] = arg_bool(args, "click").into();
-        match show_step(&raw) {
-            Ok(step) => plan.push(step),
-            Err(message) => return step_error(message),
-        }
+        plan.push(show_step(&raw).map_err(step_error)?);
     }
     let steps = args["steps"].as_array().cloned().unwrap_or_default();
     for (i, raw) in steps.iter().take(MAX_SHOW_STEPS).enumerate() {
         if !raw.is_object() {
-            return json!({"error": format!("steps[{i}] must be an object")});
+            return Err(json!({"error": format!("steps[{i}] must be an object")}));
         }
-        match show_step(raw) {
-            Ok(step) => plan.push(step),
-            Err(message) => return step_error(format!("steps[{i}]: {message}")),
-        }
+        plan.push(show_step(raw).map_err(|message| step_error(format!("steps[{i}]: {message}")))?);
     }
     if plan.is_empty() {
-        return json!({"error": "target is required (or steps, or a box): an id from ducky_ui_list_targets, a name with role, or box {x, y, w, h}"});
+        return Err(json!({"error": "target is required (or steps, or a box): an id from ducky_ui_list_targets, a name with role, or box {x, y, w, h}"}));
     }
+    let windowed = plan.iter().filter(|step| step.get("box").is_some()).count();
+    if windowed > 0 && windowed < plan.len() {
+        return Err(json!({"error": "a Show me is either inside the app or on a window, not both"}));
+    }
+    Ok(plan)
+}
+
+/// Why this Show me would be refused before anything is shown, if it would.
+pub fn show_refusal(args: &Value) -> Option<Value> {
+    show_plan(args).err()
+}
+
+/// `show`: in the app, or on another program's window when [`Prepare`] is given.
+async fn show(args: &Value, conv_id: &str, prepare: Option<Prepare>) -> Value {
+    let mut plan = match show_plan(args) {
+        Ok(plan) => plan,
+        Err(refused) => return refused,
+    };
     let count = plan.len();
     let wait = arg_bool(args, "wait");
-    let windowed = plan.iter().filter(|step| step.get("box").is_some()).count();
-    if windowed > 0 && windowed < count {
-        return json!({"error": "a Show me is either inside the app or on a window, not both"});
-    }
-    if windowed == count {
+    if plan[0].get("box").is_some() {
         let Some(prepare) = prepare else { return json!({"error": "desktop spotlight is not available"}) };
         return show_on_window(app().map(|api| &**api), plan, &arg_str(args, "window"), wait, conv_id, prepare).await;
     }

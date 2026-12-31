@@ -7,5 +7,6 @@ pub mod permission;
 pub mod plans;
 pub mod release;
 pub mod settings_schema;
+pub mod takeover;
 pub mod tasks;
 pub mod ui;

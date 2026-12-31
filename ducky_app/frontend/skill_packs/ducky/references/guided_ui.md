@@ -22,6 +22,24 @@ them **what to click**, show it instead of only describing it.
 
 Keep your chat reply to a line or two: the popup says the rest.
 
+### Always in this order
+
+1. **Look it up**, with the person's own words: `ducky_ui_list_targets(query="microphone")`.
+   `settings` lists the setting itself (`settings.item.audio-input-device`, "Settings › Audio ›
+   Input"), also while Settings is closed. Never guess an id, and never show a page's tab when
+   they asked for one setting on it.
+2. **Show that id.** A `settings.item.…` id opens its own page, section and folded group: leave
+   `navigate` empty.
+3. **Ducky asks the person** in the chat before it takes the screen, once per answer, also with
+   Allow everything. `declined: true` = they said not now: tell them in words, don't call again.
+   The monitor glows while the Show me is up.
+4. **Read the answer:** `found` and `where` say what is highlighted. Not what they meant: show the
+   right one. `missing: true` = nothing was shown; call again with the `suggestions` id that fits.
+
+The same card and glow come before the tools that use the real mouse or keyboard:
+`uefn_window_click`, `uefn_window_key`, `uefn_popup_press`, `dismiss_uefn_modal`,
+`ducky_app_popup_press`, `fortnite_client_move`. A yes to a Show me is none to the mouse.
+
 ### `ducky_ui_show`
 
 ```
@@ -43,15 +61,15 @@ ducky_ui_show(target, title, body="", workflow_id="", navigate="", item_id="",
   `action_args`, `also`, `role`, `within`) plus `click: true` = move on when the user
   clicks the highlighted thing. Leave the top-level `target` empty when you pass steps.
   Up to 12 steps.
-- Result `{ok, shown, missing, steps}`. `missing: true` = not found on screen: check the id
-  with `ducky_ui_list_targets` and try again. `deferred: true` = the user turned off
+- Result `{ok, shown, missing, found, where, steps}`. `missing: true` = nothing was shown; `reason`
+  says why and `suggestions` has the closest ids. `deferred: true` = the user turned off
   "Let Ducky show me things"; the chat button is still there.
 
 ### Spotlight in UEFN or another program
 
-Same tool. Pass `window` and `box` instead of a panel target. It darkens every
-monitor, leaves a hole on that control, and blocks every other click until they
-press it, press Close, or press Esc.
+Same tool. Pass `window` and `box` instead of a panel target. It brings that window to the
+front, darkens its monitor, leaves a hole on that control, and blocks every other click there
+until they press it, press Close, or press Esc.
 
 ```
 ducky_ui_show(window="uefn", box={"x": 0.02, "y": 0.01, "w": 0.12, "h": 0.04},
@@ -69,7 +87,8 @@ ducky_ui_show(window="uefn", box={"x": 0.02, "y": 0.01, "w": 0.12, "h": 0.04},
    or all in-app steps, not a mix). `wait: true` returns `reason` (`done`, `close`,
    `esc`) and `step`.
 
-The hole follows the window onto another monitor. Resizing keeps the box pinned to
+`window: "Blender"` is the program, not a browser page about it. The hole follows the window
+onto another monitor. Resizing keeps the box pinned to
 the nearest corner. Plugins call `api.spotlight(...)` with the same fields. Workflows
 use the **Spotlight** node (`ui.spotlight`), and can start from **Spotlight step**
 (`spotlight.step`) or **Spotlight closed** (`spotlight.closed`).
@@ -78,8 +97,9 @@ use the **Spotlight** node (`ui.spotlight`), and can start from **Spotlight step
 
 | The user asks about | navigate | item_id | target |
 | --- | --- | --- | --- |
-| Audio (mic, speakers, spoken replies) | `settings.audio` | | `settings.tab.audio` |
-| Appearance, theme, sidebars | `settings.appearance` | | `settings.tab.appearance` |
+| **One setting** (any of them) | (none) | | `settings.item.<name>`, from `ducky_ui_list_targets(query=…)` |
+| The Audio page (mic, speakers, spoken replies) | `settings.audio` | `input`, `output` or `voice` | `settings.audio.section.<item_id>` |
+| The Appearance page (theme, sidebars) | `settings.appearance` | | `settings.tab.appearance` |
 | General, project files, Add to UEFN | `settings.general` | | `settings.general.project_files`, `settings.general.add_to_uefn` |
 | LLM providers, API keys | `settings.llms` | provider id (`anthropic`) | `settings.llms.provider.<id>`, `settings.llms.provider.key` |
 | MCP servers | `settings.mcp` | | `settings.mcp.list`, `settings.mcp.add` |
@@ -103,11 +123,12 @@ Workflow UI actions: `workflows.open {id}`, `workflows.select {node_ids | group_
 
 ### Examples
 
-"Where are the audio settings?"
+"Where do I pick my microphone?"
 
 ```
-ducky_ui_show(target="settings.tab.audio", navigate="settings.audio",
-  title="Audio settings", body="Pick your **microphone** and **speakers**, and how loud spoken replies are.")
+ducky_ui_list_targets(query="microphone")
+ducky_ui_show(target="settings.item.audio-input-device",
+  title="Your microphone", body="Pick the one Ducky listens to.")
 ```
 
 "How do I turn on the Meshy plugin?"
@@ -132,7 +153,7 @@ ducky_ui_show(steps=[
    "title": "1. Install Meshy", "body": "Press **Install**.", "click": true},
   {"target": "settings.tab.meshy", "navigate": "settings.tab", "item_id": "Meshy",
    "title": "2. Its settings", "body": "Meshy's own tab appears here once it's installed."},
-  {"target": "API key", "role": "text", "within": "settings.tab.meshy",
+  {"target": "API key", "role": "text", "navigate": "settings.tab", "item_id": "Meshy",
    "title": "3. Paste your key", "body": "From meshy.ai → API. It stays on this PC."}
 ])
 ```
@@ -150,5 +171,5 @@ ducky_ui_show(target="Run this node only", role="button", title="Run just this n
   with a single `click: true` step ends the moment they click it, which looks to them
   like the walkthrough closing.
 - Not while a `ducky_ask_user` question is open.
-- `missing` → look the id up with `ducky_ui_list_targets(route, query)` before trying again.
+- `missing` → take the `suggestions` id that fits, else look it up with `ducky_ui_list_targets(query)`.
 - Never use a Show me to click for the user: they click; you show.

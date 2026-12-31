@@ -88,6 +88,17 @@ pub trait Desk {
     fn grab(&self, bounds: [i32; 4]) -> Option<Picture>;
     /// `save_capture_for_agents(png, prefix="spotlight")`.
     fn save(&self, png: &[u8]) -> Result<Value, String>;
+    /// Above every other window: the box is drawn on what is on screen there, so a window behind
+    /// another one had the other one highlighted.
+    fn front(&self, _hwnd: Hwnd) {}
+    /// The window's program (`blender.exe`), "" when unknown.
+    fn program(&self, _hwnd: Hwnd) -> String {
+        String::new()
+    }
+    /// One of Ducky's own windows, which a title pattern never means.
+    fn ours(&self, _hwnd: Hwnd) -> bool {
+        false
+    }
 }
 
 fn row(w: &Win) -> Value {
@@ -127,11 +138,20 @@ pub fn resolve_window(desk: &dyn Desk, spec: &str) -> Value {
         Ok(p) => p,
         Err(e) => return json!({"ok": false, "error": format!("bad window pattern: {e}")}),
     };
-    let hits: Vec<Win> = desk.top_windows().into_iter().filter(|w| pat.is_match(&w.title)).collect();
+    let hits: Vec<Win> = desk.top_windows().into_iter().filter(|w| pat.is_match(&w.title) && !desk.ours(w.hwnd)).collect();
     if hits.is_empty() {
         return json!({"ok": false, "error": format!("no window matching {}", repr(&json!(name)))});
     }
-    largest(&hits)
+    // "Blender" is Blender, not the browser with a page about it.
+    let (own, others): (Vec<Win>, Vec<Win>) = hits.into_iter().partition(|w| is_program(&desk.program(w.hwnd), name));
+    largest(if own.is_empty() { &others } else { &own })
+}
+
+/// `blender.exe` is the program "Blender" names.
+fn is_program(exe: &str, name: &str) -> bool {
+    let plain = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (exe, name) = (plain(exe.to_lowercase().trim_end_matches(".exe")), plain(name));
+    exe.len() > 1 && name.len() > 1 && (exe.contains(&name) || name.contains(&exe))
 }
 
 fn frac(box_: &Value, key: &str) -> f64 {
@@ -234,6 +254,7 @@ pub fn prepare(desk: &dyn Desk, steps: &[Value], default_window: &str) -> Value 
     let first_spec = spec_of(&steps[0], default_window);
     let first = &cache.iter().find(|(s, _)| *s == first_spec).expect("the first step was resolved").1;
     let hwnd = first["hwnd"].as_i64().unwrap_or(0);
+    desk.front(hwnd);
     let preview = annotate(desk, hwnd, &steps[0]["box"]);
     let title = first["title"].as_str().unwrap_or_default();
     let label = [title, default_window].into_iter().find(|s| !s.is_empty()).unwrap_or("uefn");
@@ -264,6 +285,22 @@ impl Desk for Live {
     }
     fn save(&self, png: &[u8]) -> Result<Value, String> {
         super::live::save_capture(png, "spotlight", &self.conv_id)
+    }
+    #[cfg(windows)]
+    #[allow(clippy::disallowed_methods)] // `prepare_window_show` runs inside spawn_blocking
+    fn front(&self, hwnd: Hwnd) {
+        if super::win::raise_now(hwnd as super::win::Hwnd) {
+            // It draws itself before the capture reads the screen.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    #[cfg(windows)]
+    fn program(&self, hwnd: Hwnd) -> String {
+        super::win::exe_name(super::win::pid(hwnd as super::win::Hwnd))
+    }
+    #[cfg(windows)]
+    fn ours(&self, hwnd: Hwnd) -> bool {
+        super::win::is_ours(hwnd as super::win::Hwnd)
     }
 }
 
@@ -391,6 +428,53 @@ mod tests {
         for (x, y) in [(24, 25), (50, 30), (76, 37), (50, 38), (29, 29)] {
             assert_eq!(at(x, y), vec![10, 10, 10], "({x}, {y})");
         }
+    }
+
+    /// A bigger browser window with the program's name in its page, and Ducky's own chat about it.
+    #[derive(Default)]
+    struct Busy {
+        fronted: RefCell<Vec<Hwnd>>,
+    }
+
+    impl Desk for Busy {
+        fn wayland(&self) -> bool {
+            false
+        }
+        fn uefn_windows(&self) -> Vec<Win> {
+            Vec::new()
+        }
+        fn top_windows(&self) -> Vec<Win> {
+            vec![win(1, "Blender tips - UEFN Ducky", false, 900, 900), win(2, "Blender manual - Google Chrome", false, 800, 800), win(3, "car.blend - Blender 5.1", false, 300, 200)]
+        }
+        fn window(&self, hwnd: Hwnd) -> Option<Win> {
+            self.top_windows().into_iter().find(|w| w.hwnd == hwnd)
+        }
+        fn grab(&self, _: [i32; 4]) -> Option<Picture> {
+            assert_eq!(*self.fronted.borrow(), [3], "in front before the picture is taken");
+            None
+        }
+        fn save(&self, _: &[u8]) -> Result<Value, String> {
+            Err(String::new())
+        }
+        fn front(&self, hwnd: Hwnd) {
+            self.fronted.borrow_mut().push(hwnd);
+        }
+        fn program(&self, hwnd: Hwnd) -> String {
+            ["", "UEFN-Ducky.exe", "chrome.exe", "blender.exe"][hwnd as usize].into()
+        }
+        fn ours(&self, hwnd: Hwnd) -> bool {
+            hwnd == 1
+        }
+    }
+
+    #[test]
+    fn a_program_is_its_own_window_in_front_not_a_page_about_it() {
+        let desk = Busy::default();
+        let out = prepare(&desk, &[json!({"window": "Blender", "box": {"x": 0, "y": 0, "w": 0.5, "h": 0.5}, "title": "File"})], "uefn");
+        assert_eq!((&out["rpc"]["hwnd"], desk.fronted.borrow().len()), (&json!(3), 1));
+        // A page is found by its own words, Ducky's window by none.
+        assert_eq!(resolve_window(&desk, "manual")["hwnd"], 2);
+        assert_eq!(resolve_window(&desk, "tips")["ok"], false);
     }
 
     #[test]

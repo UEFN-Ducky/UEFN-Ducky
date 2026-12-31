@@ -19,6 +19,8 @@ export interface TargetQuery {
   text?: string;
   /** Look only inside this target (an id or another query). */
   within?: TargetSpec;
+  /** Look only inside this part of the page (a CSS selector): the view Show me just opened. */
+  root?: string;
   /** Which match when several fit (0 = first visible). */
   nth?: number;
 }
@@ -109,8 +111,65 @@ export function isShown(el: Element): boolean {
   if (el.closest("[inert]")) return false;
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return false;
+  // A layer faded out or hidden above it hides it too; its own style doesn't say so.
+  const check = (el as { checkVisibility?: (o: Record<string, boolean>) => boolean }).checkVisibility;
+  if (typeof check === "function" && !check.call(el, { opacityProperty: true, visibilityProperty: true })) return false;
   const style = window.getComputedStyle(el);
   return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+}
+
+/** The folded groups around `el` that hide it (its own group's title is never hidden). */
+function closedFolds(el: Element): HTMLDetailsElement[] {
+  const out: HTMLDetailsElement[] = [];
+  for (let fold = el.closest("details"); fold; fold = fold.parentElement?.closest("details") ?? null) {
+    if (!fold.open && !fold.querySelector(":scope > summary")?.contains(el)) out.push(fold);
+  }
+  return out;
+}
+
+/** Unfold every group that hides `el`: whether there was one. */
+export function openFolds(el: Element): boolean {
+  const closed = closedFolds(el);
+  for (const fold of closed) fold.open = true;
+  return closed.length > 0;
+}
+
+/** On screen, or one unfolded group away from it. */
+const reachable = (el: Element) => isShown(el) || (closedFolds(el).length > 0 && !el.closest("[inert]"));
+
+/** A switch is drawn by its track; the checkbox itself is one hidden pixel. Show its whole row. */
+export function seenPart(el: HTMLElement): HTMLElement {
+  if (!(el instanceof HTMLInputElement) || (el.type !== "checkbox" && el.type !== "radio")) return el;
+  const box = el.getBoundingClientRect();
+  if (box.width > 2 && box.height > 2 && isShown(el)) return el;
+  const row = el.closest<HTMLElement>(".general-tab-toggle-row") ?? el.closest<HTMLElement>("label");
+  return row ?? (el.id ? document.querySelector<HTMLElement>(`label[for="${cssEscape(el.id)}"]`) : null) ?? el;
+}
+
+/** What people said, not what the app is made of: a text search never points into it. */
+const SAID = ".virtual-chat-message-list-root, .chat-composer, .showme-overlay, .walkthrough-overlay";
+
+const asPattern = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** How well `text` is `want`, both in lower case: 0 the same, 1 starts with it, 2 has it as whole words, -1 not. */
+function fits(text: string, want: string): number {
+  if (text === want) return 0;
+  if (!text.includes(want)) return -1;
+  const words = new RegExp(`(^|[^\\p{L}\\p{N}])${asPattern(want)}(?=$|[^\\p{L}\\p{N}])`, "u").exec(text);
+  if (words) return words.index === 0 && text.startsWith(want) ? 1 : 2;
+  return text.startsWith(want) ? 3 : -1;
+}
+
+/** The best of `rows` by fit, then on screen (or foldable) before hidden, then the shortest text. */
+function best(rows: Array<{ el: HTMLElement; text: string; weight?: number }>, want: string, nth: number): HTMLElement | null {
+  const ranked = rows.map((row) => ({ ...row, fit: fits(row.text, want) })).filter((row) => row.fit >= 0);
+  for (const list of [ranked.filter((row) => reachable(row.el)), ranked]) {
+    if (!list.length) continue;
+    const top = Math.min(...list.map((row) => row.fit));
+    const same = list.filter((row) => row.fit === top).sort((a, b) => (a.weight ?? 0) - (b.weight ?? 0) || a.text.length - b.text.length);
+    return pick(same.map((row) => row.el), nth);
+  }
+  return null;
 }
 
 function pick(found: HTMLElement[], nth = 0): HTMLElement | null {
@@ -119,33 +178,42 @@ function pick(found: HTMLElement[], nth = 0): HTMLElement | null {
   return pool[Math.max(0, nth)] ?? null;
 }
 
-/** Best match by role and accessible name: exact, then starts with, then contains. */
+/** Best match by role and accessible name: exact, then starts with, then has it as whole words. */
 export function findByRole(role: string, name: string, scope: ParentNode = document.body, nth = 0): HTMLElement | null {
   const want = squash(name).toLowerCase();
   const wantRole = role.trim().toLowerCase();
   const candidates = Array.from(scope.querySelectorAll<HTMLElement>(INTERACTIVE)).filter((el) => {
     if (el.closest(".showme-overlay, .walkthrough-overlay")) return false;
-    return !wantRole || roleOf(el) === wantRole;
+    if (scope === document.body && el.closest(".virtual-chat-message-list-root")) return false;
+    return !wantRole || roleOf(el) === wantRole || (wantRole === "switch" && roleOf(el) === "checkbox");
   });
   if (!want) return pick(candidates, nth);
-  const named = candidates.map((el) => ({ el, name: accessibleName(el).toLowerCase() }));
-  for (const test of [(n: string) => n === want, (n: string) => n.startsWith(want), (n: string) => n.includes(want)]) {
-    const hits = named.filter((row) => test(row.name)).map((row) => row.el);
-    if (hits.length) return pick(hits, nth);
-  }
-  return null;
+  return best(candidates.map((el) => ({ el, text: accessibleName(el).toLowerCase() })), want, nth);
 }
 
-/** The smallest shown element whose own text matches. */
+/** A name on a control or a heading is meant before the same words in a sentence. */
+const NAMES = "label, button, summary, h1, h2, h3, h4, h5, h6, [role='tab'], [role='button'], a[href]";
+
+/** The smallest shown element whose own text matches; never what was said in a chat. */
 export function findByText(text: string, scope: ParentNode = document.body, nth = 0): HTMLElement | null {
   const want = squash(text).toLowerCase();
   if (!want) return null;
+  const skip = scope === document.body ? SAID : ".showme-overlay, .walkthrough-overlay";
+  const text_ = (el: Element) => squash(el.textContent || "").toLowerCase();
   const hits = Array.from(scope.querySelectorAll<HTMLElement>("body *")).filter((el) => {
-    if (el.closest(".showme-overlay, .walkthrough-overlay")) return false;
-    if (!squash(el.textContent || "").toLowerCase().includes(want)) return false;
-    return !Array.from(el.children).some((child) => squash(child.textContent || "").toLowerCase().includes(want));
+    if (el.closest(skip) || el.matches("script, style")) return false;
+    if (!text_(el).includes(want)) return false;
+    return !Array.from(el.children).some((child) => text_(child).includes(want));
   });
-  return pick(hits, nth);
+  return best(hits.map((el) => ({ el, text: text_(el), weight: el.closest(NAMES) ? 0 : 1 })), want, nth);
+}
+
+/** The part of the page a query looks in; null when it is not there (never the whole page then). */
+function scopeOf(q: TargetQuery): ParentNode | null {
+  if (q.within) return resolveTarget(q.within);
+  if (!q.root) return document.body;
+  const parts = Array.from(document.querySelectorAll<HTMLElement>(q.root));
+  return parts.find(isShown) ?? parts[parts.length - 1] ?? null;
 }
 
 function asQuery(spec: TargetSpec): TargetQuery {
@@ -163,9 +231,12 @@ export function resolveTarget(spec: TargetSpec): HTMLElement | null {
     if (other) return other;
     return el && el.isConnected ? el : null;
   }
-  const scope = q.within ? resolveTarget(q.within) : document.body;
+  const scope = scopeOf(q);
   if (!scope) return null;
-  if (q.role || q.name) return findByRole(q.role || "", q.name || "", scope, q.nth || 0);
+  if (q.role || q.name) {
+    const control = findByRole(q.role || "", q.name || "", scope, q.nth || 0);
+    return control && seenPart(control);
+  }
   if (q.text) return findByText(q.text, scope, q.nth || 0);
   return null;
 }
@@ -206,8 +277,11 @@ export async function revealTarget(spec: TargetSpec): Promise<void> {
     if (!window.dispatchEvent(reveal)) return;
   }
   const el = resolveTarget(spec);
+  if (el) openFolds(el);
   try {
-    el?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    // In the middle, so a bar over the page's edge can't cover it; a tall part from its top.
+    const tall = (el?.getBoundingClientRect().height ?? 0) > window.innerHeight * 0.7;
+    el?.scrollIntoView({ block: tall ? "start" : "center", inline: "nearest", behavior: "smooth" });
   } catch {
     /* ignore */
   }
@@ -219,6 +293,7 @@ export async function waitForTarget(spec: TargetSpec, timeoutMs = 5000): Promise
   for (;;) {
     const el = resolveTarget(spec);
     if (el && isShown(el)) return el;
+    if (el) openFolds(el);  // in a folded group: it is there with the next look
     if (Date.now() >= end) return el;
     await new Promise((r) => globalThis.setTimeout(r, 100));
   }

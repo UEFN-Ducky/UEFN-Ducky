@@ -626,6 +626,11 @@ function getSnapshot() {
   return _contrib;
 }
 
+/** What the plugins contribute right now, outside React (Show me looks their settings up). */
+export function readPluginContributions(): PluginContributions {
+  return _contrib;
+}
+
 /** Live contribution registry from enabled UEFN plugins (Store / local). */
 export function usePluginContributions(): PluginContributions {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

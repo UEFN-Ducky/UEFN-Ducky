@@ -246,7 +246,9 @@ _NO_PARITY_TEST = set(
     # The launcher's own call with a drop's real paths: `app_info_drop.rs` and test_api_update_file_drop.py.
     "file_drop_import "
     # Dims the real screen around another program's window: `tools/panel/ui.rs` has its tests.
-    "window_spotlight_replay".split()
+    "window_spotlight_replay "
+    # Glows around the real monitor, Rust's alone: `tools/panel/takeover.rs` has its tests.
+    "screen_glow".split()
 )
 # ponytail: pure reads and checks that could have a parity test and have none yet; each
 # owner's next parity file names its method here out.

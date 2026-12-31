@@ -316,7 +316,9 @@ def ducky_ui_list_targets(route: str = "", query: str = "", visible_only: bool =
     actions:[{id,label,route}]}. kind: tab | button | input | toggle | dropdown | chat |
     settings_field | plugin_row | skill_row. `route` narrows to a view ("workflows",
     "settings"); `query` searches ids and labels ("test run"); visible_only=true keeps
-    what is on screen now. Feed ids into ducky_ui_show / ducky_walkthrough_run, and
+    what is on screen now. `settings`: [{id,label,where}] are Ducky's own and its plugins'
+    settings, also while Settings is closed: ask with the person's words as `query`
+    ("microphone", "dark theme"). Feed ids into ducky_ui_show / ducky_walkthrough_run, and
     actions into their `action`. Needs an open panel.
     """
     return tool_json(_list_targets((route or "").strip(), (query or "").strip(), bool(visible_only)), pretty=pretty)
@@ -537,6 +539,10 @@ def ducky_ui_show(
 ) -> Any:
     """Show the user one part of the app, or one control in UEFN or another program.
 
+    The person is asked in the chat first (declined=true: they said not now; tell them in words).
+    Look the thing up before you point: ducky_ui_list_targets(query="<their words>") gives a
+    setting's own id (settings.item.<name>), and that id opens its page by itself, no navigate
+    needed. The answer's `found` and `where` say what is highlighted: check it is what they meant.
     Opens the view it is in (navigate / workflow_id / action), brings it into sight,
     dims everything else and puts a popup above it with `title` and `body` (short
     markdown). Only the popup's close button closes it, so the user stays on that UI.
@@ -567,8 +573,8 @@ def ducky_ui_show(
     hwnd. ``box`` is ``{x, y, w, h}`` as fractions of that window (0 to 1), the
     same units as ``uefn_window_click``. Open the tab first (``open_asset_in_uefn``
     for a Blueprint, Widget or material; ``uefn_window_click`` for a menu), then
-    ``uefn_window_capture``, then this. It darkens every monitor and blocks every
-    click except the hole. ``click: true`` continues only when they press the
+    ``uefn_window_capture``, then this. It brings that window to the front, darkens its
+    monitor and blocks every click there except the hole. ``click: true`` continues only when they press the
     hole; that click reaches the real control. The result includes a screenshot
     with the box drawn — call again if it missed. A call is all in-app steps or all
     window steps, not a mix. A walkthrough is ONE call with every step in ``steps``:
@@ -578,7 +584,7 @@ def ducky_ui_show(
     wait: true returns only when the user closes the popup (window: also ``reason``
     of done, close or esc, and ``step``).
     Returns {ok, shown, missing, target, steps}; missing=true means the first step
-    wasn't found on screen. shown=false always has ``reason`` (window hidden or
+    wasn't found and nothing was shown: call again with the id in `suggestions` that fits. shown=false always has ``reason`` (window hidden or
     minimized, route didn't open, target or text not found, panel not open). A window show returns path (the annotated screenshot).
     """
     out = show(

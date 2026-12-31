@@ -5,9 +5,10 @@
 //! below. The window never activates, so the program keeps the keyboard; Esc is read from
 //! the key state instead.
 //!
-//! It closes on a click outside the box and the card, Esc, the card's X (or Close on the
-//! last step), its time limit, or when the target window closes, moves or is minimized. A
-//! new spotlight replaces the one on screen. Every spotlight answers its request id once
+//! It closes on Esc, the card's X (or Close on the last step), its time limit, or when the
+//! target window closes or is minimized. A click beside the box and the card does nothing: one
+//! stray click used to end a whole walkthrough. A window that moves or changes size is followed.
+//! A new spotlight replaces the one on screen. Every spotlight answers its request id once
 //! through `__spotlight_closed [id, result]`: when it is up if nobody waits for the close,
 //! else when it closes. A child of `ui` (it sends through the backend pipe).
 //!
@@ -33,6 +34,8 @@ const BODY_CHARS: usize = 600;
 
 // showme.css defaults (the dark theme), mixed as the old painter mixed them.
 const ACCENT: [u8; 3] = [76, 141, 255];
+/// The monitor's glow goes from the accent at its top left to this at its bottom right.
+const GLOW_END: [u8; 3] = [150, 92, 255];
 const SURFACE: [u8; 3] = [28, 31, 38];
 const TEXT: [u8; 3] = [240, 242, 246];
 const TEXT_DIM: [u8; 3] = [197, 204, 216];
@@ -178,7 +181,7 @@ impl Tour {
         if !self.wait && self.answered {
             return None;
         }
-        let shown = matches!(reason, "done" | "close" | "esc" | "outside");
+        let shown = matches!(reason, "done" | "close" | "esc");
         let payload = self.payload(shown, reason);
         self.answer(payload)
     }
@@ -562,6 +565,34 @@ impl Canvas<'_> {
         }
     }
 
+    /// The glow along the edges of a monitor `whole` in size, on a canvas whose top-left is at
+    /// `at` of it: strongest at the very edge, gone [`super::glow::REACH`] further in.
+    pub fn edge_glow(&mut self, whole: (i32, i32), at: (i32, i32), s: f64) {
+        let reach = super::glow::REACH * s;
+        let far = reach.ceil() as i32;
+        let (ww, wh) = whole;
+        for y in 0..self.h {
+            let sy = y + at.1;
+            let dy = sy.min(wh - 1 - sy);
+            let mut x = 0;
+            while x < self.w {
+                let sx = x + at.0;
+                // The inside of a whole monitor has none: on to its right edge.
+                if dy >= far && sx >= far && sx < ww - far {
+                    x += ww - far - sx;
+                    continue;
+                }
+                let d = (f64::from(dy.min(sx.min(ww - 1 - sx))) + 0.5) / reach;
+                if d < 1.0 {
+                    let mix = f64::from(sx + sy) / f64::from((ww + wh).max(1));
+                    let rgb = std::array::from_fn(|c| (f64::from(ACCENT[c]) * (1.0 - mix) + f64::from(GLOW_END[c]) * mix).round() as u8);
+                    self.over(x, y, rgb, 0.9 * (1.0 - d).powi(2));
+                }
+                x += 1;
+            }
+        }
+    }
+
     /// A rounded rect filled with `fill`, with a `border` of `border_w` inside its edge.
     pub fn rounded(&mut self, r: [i32; 4], radius: f64, fill: [u8; 3], border: Option<([u8; 3], f64)>) {
         let [rx, ry, rw, rh] = r;
@@ -653,8 +684,10 @@ pub(super) fn paint_card(c: &mut Canvas, card: &Card, cx: i32, cy: i32, s: f64) 
 struct Live {
     hwnd: HWND,
     target: HWND,
-    /// Where the target was when this step was drawn: any change closes the spotlight.
+    /// Where the target was when this step was drawn.
     target_rect: [i32; 4],
+    /// Where it went since: drawn anew there once it stands still for a tick.
+    moved: Option<[i32; 4]>,
     hole: [i32; 4],
     /// The overlay's top-left (its screen's) and the card's, in screen pixels.
     origin: (i32, i32),
@@ -701,6 +734,7 @@ pub(super) fn open(data: &Value) {
         hwnd,
         target: HWND(first as _),
         target_rect: [0; 4],
+        moved: None,
         hole: [0; 4],
         origin: (0, 0),
         card_at: (0, 0),
@@ -724,6 +758,7 @@ pub(super) fn open(data: &Value) {
 fn show_step() {
     let Some((hwnd, step, index, total)) = with_spot(|t, l| (l.hwnd, t.step().clone(), t.index, t.total())) else { return };
     let target = HWND(step.hwnd as _);
+    live::front(target);
     let Some(rect) = live::window_rect(target) else { return finish("window_closed") };
     let Some(screen) = live::screen_under(&step.anchor, rect) else { return finish("window_closed") };
     let Some(fr) = frame(&step.anchor, rect, &[screen]) else { return finish("window_closed") };
@@ -731,6 +766,7 @@ fn show_step() {
     let answer = with_spot(|t, l| {
         l.target = target;
         l.target_rect = rect;
+        l.moved = None;
         l.hole = fr.hole;
         l.origin = (fr.screen[0], fr.screen[1]);
         l.card = card;
@@ -774,13 +810,9 @@ fn card_hit(x: i32, y: i32) -> (Option<Button>, bool) {
 
 fn on_press(left: bool, x: i32, y: i32) {
     let (button, on_card) = card_hit(x, y);
-    if on_card {
-        if left {
-            with_spot(|_, l| l.pressed = button);
-        }
-        return;
+    if on_card && left {
+        with_spot(|_, l| l.pressed = button);
     }
-    finish("outside");
 }
 
 fn on_release(x: i32, y: i32) {
@@ -807,7 +839,10 @@ fn tick() {
     match live::target_state(target) {
         live::Target::Gone => return finish("window_closed"),
         live::Target::Minimized => return finish("window_minimized"),
-        live::Target::At(rect) if rect != rect0 => return finish("window_moved"),
+        live::Target::At(rect) if rect != rect0 => {
+            let stands = with_spot(|_, l| l.moved.replace(rect) == Some(rect)).unwrap_or(false);
+            return if stands { show_step() } else { live::raise(hwnd, false) };
+        }
         live::Target::At(_) => {}
     }
     let (down, pressed_since) = live::button_state();
@@ -882,6 +917,15 @@ mod live {
         match target_state(hwnd) {
             Target::At(rect) => unsafe { IsWindowVisible(hwnd).as_bool() }.then_some(rect),
             _ => None,
+        }
+    }
+
+    /// The step's window above the others: a hole over a covered one shows the wrong program.
+    pub fn front(hwnd: HWND) {
+        unsafe {
+            if !hwnd.is_invalid() && GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
     }
 
@@ -1102,6 +1146,8 @@ mod live {
                     {
                         let mut canvas = Canvas { w, h, px: std::slice::from_raw_parts_mut(bits.cast::<u8>(), len) };
                         canvas.fill_dim();
+                        // The screen is taken: it glows as it does for the mouse and a Show me.
+                        canvas.edge_glow((w, h), (0, 0), s);
                         canvas.cut_hole(shift(fr.hole, -l, -t), fr.radius, s);
                         paint_card(&mut canvas, &card, lx, ly, s);
                     }
@@ -1273,6 +1319,21 @@ mod tests {
     }
 
     #[test]
+    fn the_glow_is_strong_at_the_edge_gone_inside_and_the_same_in_strips() {
+        let (w, h) = (200, 120);
+        let mut whole = vec![0; (w * h * 4) as usize];
+        Canvas { w, h, px: &mut whole }.edge_glow((w, h), (0, 0), 1.0);
+        let c = Canvas { w, h, px: &mut whole };
+        assert!(c.pixel(100, 0)[3] > 200 && c.pixel(100, 15)[3] > 20 && c.pixel(100, 15)[3] < c.pixel(100, 5)[3]);
+        assert_eq!(c.pixel(100, 60), [0; 4], "the middle is clear");
+        assert!(c.pixel(199, 60)[3] > 200 && c.pixel(0, 119)[3] > 200);
+        let mut strip = vec![0; (30 * 60 * 4) as usize];
+        Canvas { w: 30, h: 60, px: &mut strip }.edge_glow((w, h), (170, 30), 1.0);
+        let part = Canvas { w: 30, h: 60, px: &mut strip };
+        assert_eq!((part.pixel(29, 30), part.pixel(3, 10)), (c.pixel(199, 60), c.pixel(173, 40)), "a strip is its part of the whole");
+    }
+
+    #[test]
     fn the_card_is_opaque_inside_its_rounded_edge() {
         let mut px = vec![0u8; 400 * 300 * 4];
         let mut c = Canvas { w: 400, h: 300, px: &mut px };
@@ -1318,7 +1379,7 @@ mod tests {
             let mut t = tour(true, vec![step("A", false)]);
             assert_eq!(t.finish(reason).unwrap()["shown"], false, "{reason}");
         }
-        assert_eq!(tour(true, vec![step("A", false)]).finish("outside").unwrap()["shown"], true);
+        assert_eq!(tour(true, vec![step("A", false)]).finish("esc").unwrap()["shown"], true);
     }
 
     #[test]

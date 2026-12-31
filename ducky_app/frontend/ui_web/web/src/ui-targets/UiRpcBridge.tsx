@@ -18,8 +18,10 @@ import { getApi, isRemote } from "../hooks/usePanelApi";
 import { onApiReady } from "../hooks/onApiReady";
 import { hasPluginUiTabOpener, pluginUiInstance, requestOpenPluginUiTab } from "../plugin-ui/openPluginUiTab";
 import { openPanelRoute } from "../navigation/openPanelRoute";
+import { holdScreenGlow } from "../showme/screenGlow";
 import { parseShowMeRequest, playShowMe, whenShowMeClosed } from "../showme/ShowMeService";
 import { listTargets } from "./registry";
+import { findSettings, settingsOn } from "./settingsTargets";
 import { listUiActions, runUiAction, searchTargets, waitForUiAction } from "./resolve";
 import { installEditorLineTargets } from "./editorLineTarget";
 import { asGuidedUi } from "./guidedBusy";
@@ -60,9 +62,9 @@ async function handleShow(params: Record<string, unknown>): Promise<RpcResult> {
     const note = "The user plays Show me from its chat button (Settings: Let Ducky show me things is off).";
     return { ok: true, shown: false, missing: false, deferred: true, note, reason: note };
   }
-  const result = await playShowMe(request);
-  // Not waiting, or replaced before it showed: answer now. Else wait for the close button.
-  if (!params.wait || (!result.shown && !result.missing)) return { ...result };
+  const result = await playShowMe(request, { quiet: true });
+  // Not waiting, or nothing on screen to close: answer now. Else wait for the close button.
+  if (!params.wait || !result.shown) return { ...result };
   await whenShowMeClosed();
   return { ...result, closed: true };
 }
@@ -87,7 +89,26 @@ function handleListTargets(params: Record<string, unknown>): RpcResult {
   const query = String(params.query ?? "");
   const visibleOnly = params.visible_only === true;
   const targets = query || visibleOnly ? searchTargets(route, query, visibleOnly) : listTargets(route);
-  return { targets, actions: listUiActions(route) };
+  const actions = listUiActions(route);
+  if (visibleOnly) return { targets, actions };
+  // The settings themselves, whatever page is open: Show me opens the right one by itself.
+  const found = query ? findSettings(query) : route.startsWith("settings") ? settingsOn(route) : [];
+  const settings = found.slice(0, SETTINGS_LISTED).map((s) => ({ id: s.id, label: s.label, where: s.where }));
+  if (settings.length) return { settings, targets, actions };
+  return route === "settings" ? { targets, actions, note: SETTINGS_NOTE } : { targets, actions };
+}
+
+const SETTINGS_LISTED = 60;
+const SETTINGS_NOTE = "Every setting can be shown, also while Settings is closed: ask again with query (the person's own words, e.g. \"microphone\") or with one page as route (settings.audio).";
+
+/** A tour has the screen as a Show me does: the monitor glows until it ends. */
+async function withGlow<T>(work: () => Promise<T>): Promise<T> {
+  const release = holdScreenGlow();
+  try {
+    return await work();
+  } finally {
+    release();
+  }
 }
 
 /** What Ducky's own backend may ask the launcher's browser panes through this page. */
@@ -199,9 +220,9 @@ async function dispatch(method: string, params: Record<string, unknown>, request
     if (method === "browser_sites") return await handleBrowserSites(params);
     if (method === "list_targets") return handleListTargets(params);
     if (method === "show") return await asGuidedUi(() => handleShow(params));
-    if (method === "tour_workflow") return await asGuidedUi(() => handleTourWorkflow(params));
+    if (method === "tour_workflow") return await asGuidedUi(() => withGlow(() => handleTourWorkflow(params)));
     if (method === "walkthrough_run") {
-      return await asGuidedUi(() => runAgentWalkthrough(params.steps));
+      return await asGuidedUi(() => withGlow(() => runAgentWalkthrough(params.steps)));
     }
     if (method === "open_plugin_panel") return handleOpenPluginPanel(params);
     if (method === "ask_user") {

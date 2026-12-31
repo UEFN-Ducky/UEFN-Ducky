@@ -44,8 +44,9 @@ pub const GRANT_ID: &str = "answer_for_team";
 /// The lead chat's field holding that answer.
 const GRANT_FIELD: &str = "answers_for_team";
 /// Cards only the person answers: a coding agent's approval (`permission.rs`), web access
-/// (`tools_web`), a sandbox command (`sandbox::tools`) and the grant itself.
-const PERSON_ONLY_IDS: [&str; 4] = ["agent_permission", "web_access", "sandbox_run", GRANT_ID];
+/// (`tools_web`), a sandbox command (`sandbox::tools`), their screen or mouse (`takeover`) and
+/// the grant itself.
+const PERSON_ONLY_IDS: [&str; 5] = ["agent_permission", "web_access", "sandbox_run", super::takeover::QUESTION_ID, GRANT_ID];
 const GRANT_HINT: &str = "The person has not let you answer your team's questions. Ask them once with ducky_ask_user: questions=[{id:'answer_for_team', prompt:'May I answer my team members' questions for you when the plan or your own words already settle them?', options:[{id:'allow', label:'Yes, answer for me'}, {id:'deny', label:'No, always ask me'}]}]. Until then the question is theirs.";
 
 pub fn tools() -> HashMap<&'static str, Run> {

@@ -1,3 +1,25 @@
+/* Ducky has the screen, where the app can't glow around the monitor itself (screenGlow.ts). */
+html[data-ducky-glow] body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 2147483300;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--accent, #4c8dff) 80%, transparent),
+    inset 0 0 34px 6px color-mix(in srgb, var(--accent, #4c8dff) 55%, transparent);
+  animation: ducky-screen-glow 2.4s steps(20) infinite;
+}
+
+@keyframes ducky-screen-glow {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-ducky-glow] body::after { animation: none; }
+}
+
 /* Show me: dimmed app, ring around the target, popup above it. Above tours and menus. */
 .showme-overlay {
   position: fixed;

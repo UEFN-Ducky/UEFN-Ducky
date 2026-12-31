@@ -4625,6 +4625,8 @@ export interface PanelApi {
   install_uefn_plugin_bytes?(b64: string, source?: string): Promise<{ ok?: boolean; error?: string; id?: string }>;
   open_uefn_plugins_folder?(): Promise<void>;
   window_spotlight_replay(args: Record<string, unknown>): Promise<{ ok?: boolean; error?: string; shown?: boolean }>;
+  /** The glow around this window's monitor; `drawn` is false where the app can't (Mac, Linux). */
+  screen_glow?(on: boolean): Promise<{ ok?: boolean; drawn?: boolean }>;
   snip_screen?(conv_id?: string): Promise<{
     ok?: boolean;
     reason?: string;

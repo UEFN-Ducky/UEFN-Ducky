@@ -8,6 +8,8 @@ import {
   registerSettingsTabConsumer,
   rememberSettingsSections,
   rememberSettingsTab,
+  resolveSettingsTab,
+  takePendingSettingsSection,
 } from "../navigation/openSettingsTab";
 import {
   publishSettingsDrillApply,
@@ -413,6 +415,13 @@ export const SettingsView = memo(function SettingsView({ version }: SettingsView
     // settings_tabs is still empty made Manage bots open Store + thrashed the sidebar.
     if (!pluginContrib.ready) return;
     if (pluginTabs.some((t) => t.id === activeTab)) return;
+    // "discord" for the tab "Discord", "Feedback" for "Support": the tab that is meant.
+    const known = resolveSettingsTab(activeTab, pluginTabs);
+    if (known && known !== activeTab) {
+      setActiveTab(known);
+      rememberSettingsTab(known);
+      return;
+    }
     if (activeTab === "Skills & MCP" || activeTab === "Memory") {
       if (activeTab === "Memory") setLlmsSection("memory");
       setActiveTab("LLMs");
@@ -604,8 +613,7 @@ export const SettingsView = memo(function SettingsView({ version }: SettingsView
   // Guided-UI navigate can deep-link into a tab's inner section.
   // SettingsView owns that section state, so apply it here.
   useEffect(() => {
-    const onSection = (event: Event) => {
-      const detail = (event as CustomEvent).detail as { tab?: string; section?: string } | undefined;
+    const apply = (detail: { tab?: string; section?: string } | null | undefined) => {
       if (!detail?.section) return;
       if (detail.tab === "Plans") {
         applyPlansLeafSection(detail.section, setPlansSection);
@@ -626,6 +634,11 @@ export const SettingsView = memo(function SettingsView({ version }: SettingsView
         setAudioSection(detail.section as AudioSectionTab);
       }
     };
+    const onSection = (event: Event) => {
+      takePendingSettingsSection();  // heard here: nothing to keep
+      apply((event as CustomEvent).detail as { tab?: string; section?: string } | undefined);
+    };
+    apply(takePendingSettingsSection());  // asked for while Settings was still closed
     window.addEventListener("ducky:settings-section", onSection);
     return () => window.removeEventListener("ducky:settings-section", onSection);
   }, []);
@@ -703,8 +716,14 @@ export const SettingsView = memo(function SettingsView({ version }: SettingsView
     );
   }, [activeTab, generalSection, logErrorsSection, plansSection, llmsSection, memorySection, audioSection, activePluginTab]);
 
+  // What is open now, for Show me: it looks for a setting only once its page is here.
+  const openNames = [activeTab, activePluginTab?.label, activePluginTab?.plugin_id, activeTab === "Support" ? "Feedback" : ""]
+    .map((name) => (name || "").trim().toLowerCase())
+    .filter(Boolean)
+    .join("|");
+
   return (
-    <div className="settings-view no-drag">
+    <div className="settings-view no-drag" data-settings-tab={openNames} data-settings-section={sectionTab || ""}>
       <div className="settings-view-body no-drag">
         <ScopedCss
           selector={`.${sidebarScopeClass}`}

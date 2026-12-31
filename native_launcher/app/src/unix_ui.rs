@@ -590,8 +590,9 @@ impl App {
             // shows no pages on Mac/Linux yet.
             "account" | "browser_sites" => {}
             // ponytail: the icon keeps one picture here, whether UEFN is linked or not, and
-            // nothing here draws on another program's window (the backend says so and sends none).
-            "uefn_mode" | "spotlight" => {}
+            // nothing here draws on another program's window or glows around the monitor (the
+            // backend says so and sends none; a page glows at its own edge).
+            "uefn_mode" | "spotlight" | "screen_glow" => {}
             _ => self.post_page(&shim::event_message(name, &data)),
         }
     }

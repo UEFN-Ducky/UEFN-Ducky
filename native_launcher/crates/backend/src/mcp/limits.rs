@@ -32,6 +32,9 @@ pub const WAITS_BY_DESIGN: &[&str] = &[
     "sandbox_k8s", "sandbox_models",
     // They wait for the person's yes (`tools::panel::ask_first`).
     "gmail_send", "gmail_draft_send", "gmail_reply", "gmail_forward", "gmail_trash", "gdrive_trash", "gdrive_share",
+    // And for their OK before their screen or mouse is taken (`tools::panel::takeover`).
+    "ducky_ui_show", "ducky_walkthrough_run", "tour_workflow", "show_workflow", "uefn_window_click", "uefn_window_key",
+    "uefn_popup_press", "dismiss_uefn_modal", "ducky_app_popup_press", "fortnite_client_move", "ducky_app_popups",
 ];
 const WAITING_READS: &[&str] = &["sandbox_output", "ducky_terminal_read_output"];
 pub const WAIT_LIMIT_S: f64 = crate::terminals::wait::LONGEST_S + 60.0;

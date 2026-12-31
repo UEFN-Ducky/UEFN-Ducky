@@ -596,6 +596,7 @@ save_workflow
 save_workflow_template
 save_workspace_dock
 scan_verse_diagnostics
+screen_glow
 search_query
 search_rebuild
 search_status

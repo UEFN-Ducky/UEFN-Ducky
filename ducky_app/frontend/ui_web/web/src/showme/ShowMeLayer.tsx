@@ -10,8 +10,9 @@ import { createPortal } from "react-dom";
 import { MarkdownContent } from "../components/rich-content/MarkdownContent";
 import { Icons } from "../icons/Icons";
 import { clipOutside, holeFor, modeFor, offscreenSide, placeCard, unionBox } from "../ui-targets/geometry";
-import { resolveTarget, revealTarget, type TargetSpec } from "../ui-targets/resolve";
+import { isShown, resolveTarget, revealTarget, type TargetSpec } from "../ui-targets/resolve";
 import { targetRef } from "../ui-targets/registry";
+import { holdScreenGlow } from "./screenGlow";
 import { backShowMe, closeShowMe, getShowMeState, nextShowMe, subscribeShowMe, targetsOf } from "./ShowMeService";
 import "./showme.css";
 
@@ -32,7 +33,11 @@ export function ShowMeLayer() {
   const many = total > 1;
   const last = index >= total - 1;
 
-  // Follow the target(s): re-find them now and then, measure every frame.
+  // The monitor glows for as long as this has the screen.
+  useEffect(() => (active ? holdScreenGlow() : undefined), [active]);
+
+  // Follow the target(s): measured every frame, and found again only once one is gone. Looking
+  // again while it is there could move the ring to another thing with the same words.
   useEffect(() => {
     if (!request || phase !== "shown") return;
     const targets = targetsOf(request);
@@ -44,7 +49,7 @@ export function ShowMeLayer() {
       const popup = popupRef.current;
       if (root && popup) {
         if (Date.now() - lastResolve > RESOLVE_EVERY_MS || els.some((el) => el && !el.isConnected)) {
-          els = targets.map((t) => resolveTarget(t));
+          els = els.map((el, i) => (el?.isConnected && isShown(el) ? el : resolveTarget(targets[i]!)));
           lastResolve = Date.now();
         }
         const box = unionBox(els.filter((el): el is HTMLElement => !!el).map((el) => el.getBoundingClientRect()));
@@ -99,14 +104,17 @@ export function ShowMeLayer() {
   // A "click" step moves on when the user clicks the highlighted thing (after it reacts).
   useEffect(() => {
     if (!request?.click || phase !== "shown" || last) return;
-    const els = targetsOf(request).map((t) => resolveTarget(t)).filter((el): el is HTMLElement => !!el);
-    if (!els.length) return;
+    const targets = targetsOf(request);
     let timer = 0;
-    const onClick = () => { timer = window.setTimeout(() => nextShowMe(), 350); };
-    for (const el of els) el.addEventListener("click", onClick, { capture: true });
+    // Heard on the page: the view may draw the button anew before it is clicked.
+    const onClick = (e: MouseEvent) => {
+      if (timer || !(e.target instanceof Node) || !targets.some((t) => resolveTarget(t)?.contains(e.target as Node))) return;
+      timer = window.setTimeout(() => nextShowMe(), 350);
+    };
+    document.addEventListener("click", onClick, { capture: true });
     return () => {
       window.clearTimeout(timer);
-      for (const el of els) el.removeEventListener("click", onClick, { capture: true });
+      document.removeEventListener("click", onClick, { capture: true });
     };
   }, [request, phase, key, last]);
 

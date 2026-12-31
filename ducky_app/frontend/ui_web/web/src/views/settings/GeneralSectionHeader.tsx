@@ -10,7 +10,7 @@ interface GeneralSectionHeaderProps {
 
 export function GeneralSectionHeader({ icon, title, description, trailing }: GeneralSectionHeaderProps) {
   return (
-    <div className="general-tab-section-intro">
+    <div className="general-tab-section-intro" data-setting-card={title}>
       <h3 className="general-tab-section-title">
         <span className="general-tab-section-icon" aria-hidden>
           {icon}

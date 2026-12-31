@@ -4,6 +4,7 @@
  */
 import { openPanelRoute } from "../navigation/openPanelRoute";
 import { isTargetSpec, runUiAction, targetKey, type TargetSpec } from "../ui-targets/resolve";
+import { findSetting, waitForSettingsPage } from "../ui-targets/settingsTargets";
 import type { WalkthroughAdvance, WalkthroughSpotlightMode, WalkthroughStep } from "./types";
 import {
   getWalkthroughState,
@@ -75,8 +76,10 @@ export function parseAgentWalkthroughSteps(raw: unknown): WalkthroughStep[] {
     const title = String(s.title || "").trim() || body.slice(0, 48) || target;
     const advance: WalkthroughAdvance = s.advance === "require_click" ? "require_click" : "next";
     const mode: WalkthroughSpotlightMode = s.mode === "circle" ? "circle" : "rect";
-    const navigate = String(s.navigate || "").trim();
-    const itemId = String(s.item_id || "").trim();
+    // A setting knows its own page (`settings.item.…`), whatever page came with it.
+    const setting = findSetting(target);
+    const navigate = setting?.route ?? String(s.navigate || "").trim();
+    const itemId = setting ? setting.item_id ?? "" : String(s.item_id || "").trim();
     const action = s.action && typeof s.action === "object" && s.action.id ? { id: String(s.action.id), args: s.action.args || {} } : null;
     out.push({
       target,
@@ -88,7 +91,8 @@ export function parseAgentWalkthroughSteps(raw: unknown): WalkthroughStep[] {
       onEnter: navigate || action
         ? async () => {
             if (navigate) {
-              openPanelRoute(navigate, itemId);
+              const opened = openPanelRoute(navigate, itemId);
+              if (setting) await waitForSettingsPage(opened, 4000);
               await wait(300);
             }
             if (action) {
