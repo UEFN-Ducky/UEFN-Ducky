@@ -35,9 +35,8 @@ def _sign_in(monkeypatch: pytest.MonkeyPatch, signed_in: bool) -> None:
 def _run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
     """``sidecar.main`` up to its request loop, with nothing loaded and no pipe read; the
     team sync start it made has finished when this returns."""
-    from backend.uefn_plugins.plugin_host import boot, events, panel_methods
+    from backend.uefn_plugins.plugin_host import boot, events, panel_methods, stdin
     from frontend import notifications
-    from frontend.native_host import headless
 
     monkeypatch.setattr(sys, "stdout", sys.stdout)  # main points it at stderr
     monkeypatch.setattr(notifications, "to_app", None)  # main points it at the app
@@ -47,7 +46,7 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
     monkeypatch.setattr(boot, "ensure_plugins_loaded_async", lambda: None)
     monkeypatch.setattr(sidecar, "_start_tool_server", lambda: None)
     monkeypatch.setattr(sidecar, "_only_these", lambda only, skip: None)
-    monkeypatch.setattr(headless, "private_stdin", lambda: None)
+    monkeypatch.setattr(stdin, "private_stdin", lambda: None)
     monkeypatch.setattr(sidecar.Host, "serve", lambda self, lines: None)
     before = sys.getswitchinterval()
     try:

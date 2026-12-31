@@ -754,7 +754,7 @@ def main(argv: list[str] | None = None) -> int:
     # (a coding agent turn's `git status`) inherited the pipe the main thread sits reading,
     # and on Windows hung until the next request came. Dec 4 2026: every coding agent turn
     # in a git folder sat on it forever.
-    from frontend.native_host.headless import private_stdin
+    from backend.uefn_plugins.plugin_host.stdin import private_stdin
 
     pipe = private_stdin()
     host.serve(io.TextIOWrapper(pipe, encoding="utf-8") if pipe is not None else sys.stdin)
