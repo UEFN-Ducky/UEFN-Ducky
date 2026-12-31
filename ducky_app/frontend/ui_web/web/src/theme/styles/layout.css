@@ -122,32 +122,3 @@ body.appearance-fx-active.native-window-chrome .focus-shell {
   min-height: 0;
 }
 
-.app-main-stack {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.app-main-layer {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.app-main-layer--behind-settings {
-  visibility: hidden;
-  pointer-events: none;
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-}
-
-.app-main-layer--settings {
-  position: relative;
-  z-index: 1;
-}

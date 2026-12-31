@@ -460,28 +460,12 @@ body.native-caption-input-ready .app-header .drag-region {
   color: var(--muted);
 }
 
-.bg-activity-badge {
-  position: absolute;
-  top: -4px;
-  right: -4px;
-  min-width: 14px;
-  height: 14px;
-  padding: 0 4px;
-  font-size: 9px;
-}
 .connection-status-btn.bg-activity-trigger {
   position: relative;
   width: auto;
   min-width: 28px;
   gap: 5px;
   padding: 0 6px;
-}
-@keyframes live-trigger-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
-.live-menu__error {
-  margin: 4px 4px 0;
 }
 .bg-activity-menu {
   width: 100%;
@@ -1014,18 +998,6 @@ body.native-caption-input-ready .app-header .drag-region {
   flex-shrink: 0;
   width: 40px;
   height: 40px;
-}
-.app-header-main {
-  flex: 1;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  margin-right: 8px;
-  min-width: 0;
-}
-.app-header-main--settings {
-  gap: 8px;
 }
 
 .app-header-status-row {
@@ -2115,39 +2087,6 @@ body.native-caption-input-ready .app-header .drag-region {
     width: 20px;
     height: 20px;
   }
-}
-body.layout-sidebar-only .app-header-save-btn {
-  display: none;
-}
-body.layout-sidebar-only .app-header-editor-actions,
-body.layout-sidebar-only .app-header-history,
-body.layout-sidebar-only .app-header-vim {
-  display: none;
-}
-body.layout-sidebar-only .app-header-divider {
-  display: none;
-}
-body.layout-sidebar-only .app-header-left {
-  gap: 8px;
-  min-width: 0;
-}
-body.layout-sidebar-only .app-header-status-row {
-  flex: 1;
-  min-width: 0;
-}
-body.layout-sidebar-only .app-header-trailing {
-  flex-shrink: 0;
-}
-body.layout-sidebar-only .app-header {
-  padding: 0 8px;
-}
-body.layout-sidebar-only .project-selector-root {
-  flex: 1;
-  min-width: 0;
-}
-body.layout-sidebar-only .project-selector-btn--sidebar-only {
-  max-width: none;
-  width: 100%;
 }
 .editor-tab-bar-row {
   display: flex;
@@ -3241,10 +3180,6 @@ body.layout-sidebar-only .project-selector-btn--sidebar-only {
   display: block; font-size: 12px; font-weight: 500;
   color: var(--fg-dim); margin-bottom: 8px;
 }
-.appearance-section-label {
-  font-size: 12px; font-weight: 500;
-  color: var(--muted); margin-bottom: 12px;
-}
 .appearance-effects-panel {
   display: flex;
   flex-direction: column;
@@ -3504,32 +3439,6 @@ body.layout-sidebar-only .project-selector-btn--sidebar-only {
 }
 .audio-tab-error {
   margin: 8px 0 0; font-size: 12px; color: var(--red, #e85d5d);
-}
-.audio-tab-windows-default {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-width: 420px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--card, var(--surface));
-}
-.audio-tab-windows-default-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg);
-}
-.audio-tab-windows-default-name {
-  font-size: 13px;
-  color: var(--accent, #4ea1ff);
-  word-break: break-word;
-}
-.audio-tab-windows-default-hint {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--muted);
-  line-height: 1.35;
 }
 .mic-permission-body {
   display: flex; flex-direction: column; gap: 12px; align-items: flex-start;
@@ -5063,15 +4972,6 @@ body.tree-dragging .editor-tab-hover-card { display: none !important; }
   display: flex; align-items: center; gap: 4px;
   flex: 1; min-width: 0; margin-left: 8px;
   overflow-x: auto;
-}
-.header-tab-icon { display: flex; flex-shrink: 0; opacity: 0.75; }
-.header-tab-label {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  min-width: 0;
-}
-.header-tab-close {
-  width: 18px; height: 18px; flex-shrink: 0;
-  opacity: 0; transition: opacity 0.15s ease;
 }
 .file-editor-pane { background: var(--bg); }
 .context-menu {

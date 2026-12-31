@@ -233,16 +233,6 @@
   font-size: 11px;
   color: var(--muted);
 }
-.quick-open-palette-recent-tag {
-  flex-shrink: 0;
-  font-size: 10px;
-  color: var(--blue);
-  text-transform: lowercase;
-}
-.quick-open-palette-row.is-selected .quick-open-palette-recent-tag,
-.quick-open-palette-row:hover .quick-open-palette-recent-tag {
-  color: var(--accent);
-}
 .quick-open-services-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -362,8 +352,3 @@
   }
 }
 
-body.layout-sidebar-only .app-header-project-label {
-  max-width: none;
-  flex: 1;
-  font-size: 15px;
-}

@@ -1007,14 +1007,6 @@
   gap: 0;
 }
 
-/* Discord bots catalog — same full-bleed slide shell as Skills / Plans. */
-.settings-view-content:has(.discord-tab) {
-  padding: 0;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
 /* DuckiesTab / LLMs tab — list + sliding detail */
 .settings-view-content:has(.duckies-tab),
 .settings-view-content:has(.llms-tab) {
@@ -1392,57 +1384,6 @@
   padding: var(--settings-pad-y) var(--settings-pad-x);
 }
 
-.mcp-plugins-section-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.mcp-plugins-header-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.mcp-plugins-apply-all-btn.is-verified {
-  background-color: var(--green-dim);
-  border-color: color-mix(in srgb, var(--green) 45%, var(--border));
-  color: var(--green);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.mcp-plugins-ide-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 16px;
-}
-
-.mcp-plugins-ide-row + .mcp-plugins-ide-row {
-  border-top: 1px solid var(--border);
-}
-
-.mcp-plugins-ide-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.mcp-plugin-card-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  flex-shrink: 0;
-}
-
 .general-tab-switch--compact .general-tab-switch-track {
   width: 36px;
   height: 20px;
@@ -1455,33 +1396,6 @@
 
 .general-tab-switch--compact .general-tab-switch-input:checked + .general-tab-switch-track::after {
   transform: translateX(16px);
-}
-
-@media (max-width: 720px) {
-  .mcp-plugins-section-head {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .mcp-plugins-header-actions,
-  .mcp-plugins-header-actions .settings-btn,
-  .mcp-plugins-apply-all-btn {
-    width: 100%;
-  }
-
-  .mcp-plugins-ide-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .mcp-plugins-ide-actions {
-    justify-content: flex-end;
-  }
-
-  .mcp-plugin-card-controls {
-    flex-direction: column;
-    align-items: flex-start;
-  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -1503,14 +1417,6 @@
   min-height: 0;
   height: 100%;
   box-sizing: border-box;
-}
-
-/* Templates (and Memory) sit on .plans-tab directly — pad once.
-   Project Plans uses CatalogSlideShell (.catalog-slide-list-shell); that pane
-   already owns --settings-pad-*, so do not add a second outer inset. */
-.plans-tab:not(:has(.plans-tab-list-shell, .catalog-slide-list-shell)) {
-  padding: var(--settings-pad-y) var(--settings-pad-x);
-  overflow-y: auto;
 }
 
 .plan-md-anchor {
@@ -1559,15 +1465,6 @@
   flex: 1 1 auto;
   justify-content: flex-end;
   min-width: 0;
-}
-
-.plans-tab-search {
-  position: relative;
-  display: flex;
-  align-items: center;
-  flex: 1 1 160px;
-  min-width: 120px;
-  max-width: 220px;
 }
 
 .plans-tab-search-input {
@@ -1956,12 +1853,6 @@
 .memory-tab-project-select .choice-dropdown-trigger-label {
   font-size: 13px;
   font-weight: 500;
-}
-
-.memory-tab .plans-tab-search {
-  flex: 1 1 160px;
-  min-width: 120px;
-  max-width: 220px;
 }
 
 .memory-tab .plans-tab-search-input {

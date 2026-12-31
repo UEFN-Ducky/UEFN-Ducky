@@ -30,11 +30,9 @@
 .aw-reset-row > span { flex: 1 1 100%; }
 .aw-list-hint { margin: 8px; color: var(--text-muted); font-size: 11px; }
 .aw-readonly-note { position: absolute; z-index: 5; bottom: 60px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; max-width: calc(100% - 48px); margin: 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text-muted); }
-.aw-section-chevron { color: var(--text-muted); }
 .aw-row-end { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); display: inline-flex; align-items: center; gap: 7px; }
 .aw-icon-button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px; color: inherit; background: transparent; cursor: pointer; }
 .aw-icon-button:hover { background: var(--bg-hover); }
-.aw-tile-text { min-width: 0; }
 .aw-main {
   flex: 1;
   display: flex;

@@ -96,7 +96,7 @@ it("holds every endless glow that stays on while nothing runs", () => {
   const held = [...css.matchAll(/([^{}]*:root\.app-idle[^{}]*)\{([^}]*)\}/g)]
     .filter(([, , body]) => /animation-play-state:\s*paused/.test(body))
     .flatMap(([, selectors]) => selectors.split(",").map((s) => s.replace(/\/\*[\s\S]*?\*\//g, "").trim()));
-  for (const glow of [".chat-completion-alert", ".update-toast-card", ".update-toast-dot", ".chat-changes-btn.is-open"]) {
+  for (const glow of [".chat-completion-alert", ".update-toast-card", ".update-toast-dot"]) {
     expect(held).toContain(`:root.app-idle ${glow}`);
   }
 });

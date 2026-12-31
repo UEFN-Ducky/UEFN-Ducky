@@ -16,14 +16,6 @@
   display: block;
 }
 
-.ui-flex-1-min-block-fw {
-  flex: 1;
-  min-width: 0;
-  display: block;
-  font-weight: 400;
-  margin-left: 4px;
-}
-
 .ui-status-muted {
   padding: 24px;
   color: var(--muted);
@@ -326,26 +318,6 @@
 }
 .choice-dropdown-group.is-accordion[open] > .choice-dropdown-group-label::after {
   transform: rotate(-135deg);
-}
-.choice-dropdown--buttons .choice-dropdown-radio {
-  display: none;
-}
-.choice-dropdown--buttons .choice-dropdown-option {
-  border: 1px solid transparent;
-  gap: 8px;
-}
-.choice-dropdown--buttons .choice-dropdown-option.is-selected {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
-}
-.choice-dropdown--buttons .choice-dropdown-option.is-selected .choice-dropdown-option-label {
-  font-weight: 600;
-}
-.choice-dropdown--buttons .choice-dropdown-option:hover:not(.is-disabled):not(.is-action-only) {
-  background: color-mix(in srgb, var(--fg) 8%, transparent);
-}
-.choice-dropdown--buttons .choice-dropdown-option.is-selected:hover:not(.is-disabled) {
-  background: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .choice-dropdown-check {
   width: 16px;
@@ -2808,13 +2780,6 @@ html.window-maximized .window-resize-grip {
   height: 12px;
 }
 
-.model-selector-btn-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .model-selector-btn svg {
   flex-shrink: 0;
 }
@@ -2832,11 +2797,6 @@ html.window-maximized .window-resize-grip {
   font-size: 11px;
   color: var(--fg);
   line-height: 1.3;
-}
-.model-selector-effort-hint {
-  margin-top: 2px;
-  font-size: 10px;
-  color: var(--muted);
 }
 .model-selector-effort-labels {
   display: flex;
@@ -3505,11 +3465,6 @@ html.window-maximized .window-resize-grip {
   color: var(--muted);
 }
 
-.model-selector-agent-hint {
-  padding: 6px 12px;
-  font-size: 12px;
-}
-
 /* ── ModeSelector ── */
 .mode-selector {
   flex-shrink: 0;
@@ -3902,73 +3857,6 @@ html.window-maximized .window-resize-grip {
 .chat-perm-update-btn:hover:not(:disabled) { background: var(--bg-hover); }
 .chat-perm-update-btn:disabled { opacity: 0.6; cursor: default; }
 
-.composer-attach-flyout-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 10px 12px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg);
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.composer-attach-flyout-item:hover {
-  background: var(--tab-hover);
-}
-
-.composer-attach-flyout-divider {
-  height: 1px;
-  margin: 6px 8px;
-  background: var(--border);
-}
-
-.composer-attach-flyout-trigger.is-active {
-  background: var(--tab-hover);
-}
-
-.composer-attach-flyout-trigger-end {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  color: var(--muted);
-}
-
-.composer-attach-flyout-count {
-  min-width: 16px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--accent);
-  color: var(--fg-inverse);
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 16px;
-  text-align: center;
-}
-
-.composer-attach-section-label {
-  padding: 6px 12px 4px;
-  font-size: 10px;
-  font-weight: 400;
-  color: var(--muted);
-  letter-spacing: 0.04em;
-}
-
-.composer-attach-section-body {
-  padding: 0 2px 4px;
-}
-
-.composer-attach-reset-btn {
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--muted);
-}
-
 .composer-attach-accordion {
   border-radius: var(--radius-sm);
   overflow: hidden;
@@ -4027,11 +3915,6 @@ html.window-maximized .window-resize-grip {
 .composer-attach-accordion.is-open .composer-attach-accordion-body {
   visibility: visible;
   transition: visibility 0s;
-}
-.composer-attach-accordion-scroll {
-  max-height: min(300px, 40vh);
-  overflow-y: auto;
-  padding: 4px 6px 8px;
 }
 
 .skill-checkbox-list--accordion {
@@ -4142,11 +4025,6 @@ html.window-maximized .window-resize-grip {
 .model-setup-notice-action {
   margin-inline-end: 10px;
   font-weight: 600;
-}
-
-.model-selector-vision-badge {
-  margin-left: 6px;
-  font-size: 11px;
 }
 
 /* ── DuckyEditorModal ── */
@@ -5650,25 +5528,6 @@ html.window-maximized .window-resize-grip {
 
 .verse-editor-container.is-visible {
   visibility: visible;
-}
-
-/* ── VerseEditorBanner ── */
-.verse-editor-banner.is-info {
-  padding: 6px 12px;
-  font-size: 11px;
-  background-color: var(--blue-dim);
-  border-bottom: 1px solid var(--blue);
-  color: var(--fg);
-  flex-shrink: 0;
-}
-
-.verse-editor-banner.is-warn {
-  padding: 6px 12px;
-  font-size: 11px;
-  background-color: var(--warn-dim);
-  border-bottom: 1px solid var(--warn);
-  color: var(--fg);
-  flex-shrink: 0;
 }
 
 /* ── AppNotice (floating status toast) ── */

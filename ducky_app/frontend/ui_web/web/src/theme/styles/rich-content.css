@@ -49,28 +49,6 @@
   margin-bottom: 0.35em;
 }
 
-.rich-heading--h2 {
-  font-size: var(--chat-h2-size, 1.05em);
-  margin-top: var(--chat-section-gap, 1.4em);
-  margin-bottom: 0.7em;
-  padding-bottom: 0.5em;
-  border-bottom: 1px solid var(--chat-border-color, var(--border));
-}
-
-.rich-heading--h3 {
-  font-size: 1em;
-  margin-top: 0.75em;
-  margin-bottom: 0.3em;
-  color: var(--rich-text-accent, var(--purple));
-}
-
-.rich-heading--h4 {
-  font-size: 0.92em;
-  margin-top: 0.65em;
-  margin-bottom: 0.25em;
-  color: var(--rich-text-accent, var(--amber));
-}
-
 .rich-markdown > .rich-heading:first-child,
 .rich-block-list > .rich-heading:first-child,
 .rich-report-header:first-child {
@@ -900,25 +878,6 @@
 
 .tool-result-rich-view .rich-table {
   margin: 0;
-}
-
-.tool-execution-card-raw-json-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 6px 0;
-  margin-top: 8px;
-  border: none;
-  background: none;
-  color: var(--chat-muted-color, var(--muted));
-  font-size: 11px;
-  cursor: pointer;
-  text-align: left;
-}
-
-.tool-execution-card-raw-json-toggle:hover {
-  color: var(--chat-body-color, var(--fg-dim));
 }
 
 /* Report header */

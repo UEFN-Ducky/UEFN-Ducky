@@ -21,19 +21,6 @@
   box-sizing: border-box;
 }
 
-/* Nested in a scrolling general-tab section (Discord bots). Absolute panes need a
-   real height — height:100% of an auto parent is 0px → blank "Add bot" UI. */
-.catalog-slide.catalog-slide--embedded {
-  flex: none;
-  height: auto;
-  min-height: 320px;
-}
-
-.catalog-slide.catalog-slide--embedded .catalog-slide-body {
-  min-height: 320px;
-  height: min(52vh, 480px);
-}
-
 .catalog-slide-notice {
   position: absolute;
   top: 12px;
@@ -561,15 +548,6 @@
   padding: 6px 8px;
 }
 
-.catalog-slide-action--icon-only {
-  justify-content: center;
-  width: 32px;
-  min-width: 32px;
-  height: 32px;
-  padding: 0;
-  gap: 0;
-}
-
 .catalog-slide-detail-head-actions .catalog-slide-action,
 .catalog-slide-header-actions .catalog-slide-action,
 .catalog-slide-row-actions .catalog-slide-action {
@@ -699,101 +677,6 @@
   margin: 0;
   font-size: 12px;
   color: var(--danger, #e35);
-}
-
-/* Filters / child rows inside detail */
-.catalog-slide-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.catalog-slide-filter-chip {
-  appearance: none;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--muted);
-  border-radius: 999px;
-  padding: 4px 12px;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.catalog-slide-filter-chip.is-active {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
-  color: var(--text);
-}
-
-.catalog-slide-child-list {
-  list-style: none;
-  margin: 16px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.catalog-slide-child-row {
-  display: flex;
-  align-items: stretch;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--surface) 40%, var(--bg));
-  overflow: hidden;
-}
-
-.catalog-slide-child-open {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px 14px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  font: inherit;
-}
-
-.catalog-slide-child-open:hover {
-  background: color-mix(in srgb, var(--surface) 70%, transparent);
-}
-
-.catalog-slide-child-chevron {
-  display: inline-flex;
-  color: var(--muted);
-  margin-top: 2px;
-}
-
-.catalog-slide-tabs {
-  display: flex;
-  gap: 0;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 16px;
-}
-
-.catalog-slide-tab {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  padding: 10px 14px;
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-}
-
-.catalog-slide-tab.is-active {
-  color: var(--text);
-  border-bottom-color: var(--accent);
 }
 
 /* MCP tool inspector split */

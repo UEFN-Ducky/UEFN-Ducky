@@ -169,10 +169,6 @@
   margin-top: 8px;
 }
 
-.usage-chart-body--center {
-  justify-content: center;
-}
-
 .usage-donut {
   position: relative;
   flex: 0 0 auto;
