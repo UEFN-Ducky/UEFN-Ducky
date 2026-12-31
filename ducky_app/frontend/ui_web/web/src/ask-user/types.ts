@@ -4,6 +4,18 @@ export type AskUserOption = {
   description?: string;
 };
 
+export type FeedbackKind = "idea" | "bug" | "note";
+
+/** A message to the UEFN Ducky team, as the person edits it on the feedback card. */
+export type FeedbackDraft = { kind: FeedbackKind; title: string; message: string };
+
+export type AskUserFeedback = FeedbackDraft & {
+  /** The person opened this card (/suggest): no agent waits on it. */
+  own?: boolean;
+  /** Their ducky was asked to write it up: its version replaces this card. */
+  writing?: boolean;
+};
+
 export type AskUserQuestion = {
   id: string;
   prompt: string;
@@ -15,12 +27,16 @@ export type AskUserQuestion = {
   detail?: string;
   /** Caution line above the options (e.g. "Pushes commits to a remote."). */
   warning?: string;
+  /** The question is a feedback card (FeedbackCard) filled in with this. */
+  feedback?: AskUserFeedback;
 };
 
 export type AskUserAnswer = {
   selected: string[];
   text: string;
   skipped: boolean;
+  /** A feedback card: what stood on it when it was sent or handed back for a rewrite. */
+  feedback?: FeedbackDraft;
 };
 
 export type AskUserResult = {
@@ -77,6 +93,19 @@ export function draftToAnswer(draft: AskUserDraft, skipped = false): AskUserAnsw
   };
 }
 
+function parseFeedback(raw: unknown): AskUserFeedback | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const f = raw as Record<string, unknown>;
+  const kind = f.kind === "bug" || f.kind === "note" ? f.kind : "idea";
+  return {
+    kind,
+    title: String(f.title ?? ""),
+    message: String(f.message ?? ""),
+    ...(f.own === true ? { own: true } : {}),
+    ...(f.writing === true ? { writing: true } : {}),
+  };
+}
+
 export function parseAskUserQuestions(raw: unknown): AskUserQuestion[] {
   if (!Array.isArray(raw)) return [];
   const out: AskUserQuestion[] = [];
@@ -102,6 +131,7 @@ export function parseAskUserQuestions(raw: unknown): AskUserQuestion[] {
     }
     const detail = typeof q.detail === "string" ? q.detail.trimEnd() : "";
     const warning = typeof q.warning === "string" ? q.warning.trim() : "";
+    const feedback = parseFeedback(q.feedback);
     out.push({
       id,
       prompt,
@@ -111,6 +141,7 @@ export function parseAskUserQuestions(raw: unknown): AskUserQuestion[] {
       required: q.required !== false,
       ...(detail ? { detail } : {}),
       ...(warning ? { warning } : {}),
+      ...(feedback ? { feedback } : {}),
     });
   }
   return out;

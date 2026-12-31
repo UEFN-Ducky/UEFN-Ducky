@@ -1,5 +1,7 @@
+import { FEEDBACK_QUESTION, feedbackPrompt, runAskUser, type FeedbackKind } from "../ask-user";
 import { getApi } from "../hooks/usePanelApi";
 import { requestOpenPlanTab } from "../navigation/openPlanTab";
+import { requestPendingCard } from "../navigation/pendingCard";
 import { canSnip } from "./snipCapture";
 import type { AgentMode } from "../types/panel";
 
@@ -120,6 +122,26 @@ async function runSwarm(ctx: SlashCommandContext): Promise<void> {
   ctx.report("Swarm card opened on this chat's plan.");
 }
 
+/**
+ * `/suggest` and `/bug`: the feedback card opens at once with what was typed, and the ducky
+ * writes it up (its version replaces the card). With nothing typed the card opens empty.
+ */
+async function openFeedback(ctx: SlashCommandContext, kind: FeedbackKind): Promise<void> {
+  const draft = { kind, title: "", message: ctx.argument };
+  const writing = Boolean(ctx.argument);
+  const card = runAskUser(
+    [{ id: FEEDBACK_QUESTION, prompt: "Feedback for the UEFN Ducky team", feedback: { ...draft, own: true, writing } }],
+    "",
+    ctx.chatId,
+  );
+  requestPendingCard(ctx.chatId);
+  if (writing) ctx.send(feedbackPrompt(draft));
+  const done = await card;
+  if ("ok" in done && done.answers[FEEDBACK_QUESTION]?.selected.includes("sent")) {
+    ctx.report("Sent to the UEFN Ducky team. Thank you!");
+  }
+}
+
 export const SLASH_COMMANDS: SlashCommand[] = [
   modeCommand("agent", "Let the ducky edit files and run tools."),
   modeCommand("plan", "Have the ducky draft a plan before touching code."),
@@ -161,6 +183,20 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     keywords: ["screenshot", "capture"],
     isAvailable: () => canSnip(),
     run: ({ captureSnip }) => captureSnip(),
+  },
+  {
+    name: "suggest",
+    args: "[your idea]",
+    description: "Send the UEFN Ducky team an idea. Your ducky writes it, you check and send it.",
+    keywords: ["feedback", "idea", "feature", "request"],
+    run: (ctx) => openFeedback(ctx, "idea"),
+  },
+  {
+    name: "bug",
+    args: "[what goes wrong]",
+    description: "Report a problem with Ducky. Your ducky writes it, you check and send it.",
+    keywords: ["feedback", "report", "problem", "issue"],
+    run: (ctx) => openFeedback(ctx, "bug"),
   },
   {
     name: "help",

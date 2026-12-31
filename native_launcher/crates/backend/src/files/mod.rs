@@ -17,6 +17,7 @@ pub mod media;
 pub mod panel;
 pub mod paths;
 pub mod project_ops;
+pub mod reply_media;
 pub mod serve;
 pub mod session_files;
 pub mod site_icon;
@@ -184,7 +185,7 @@ fn generated_probe(body: &Value) -> Value {
         "save" => {
             let raw = base64::engine::general_purpose::STANDARD.decode(t("raw_b64")).unwrap_or_default();
             let (prompt, gateway, model, filename, mime, conv_id) = (t("prompt"), t("gateway"), t("model"), t("filename"), t("mime"), t("conv_id"));
-            generated_media::save(&raw, &generated_media::Meta { prompt: &prompt, gateway: &gateway, model: &model, filename: &filename, mime: &mime, conv_id: &conv_id })
+            generated_media::save(&raw, &generated_media::Meta { prompt: &prompt, gateway: &gateway, model: &model, filename: &filename, mime: &mime, conv_id: &conv_id, source: "" })
         }
         "list" => json!(generated_media::list()),
         "resolve" => match generated_media::resolve(&t("name")) {

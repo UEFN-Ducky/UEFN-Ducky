@@ -4,7 +4,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
 import type { OpenFileHandler } from "../../types/richContent";
-import { RichLink } from "./RichInline";
+import { RichLink, RichPicture } from "./RichInline";
 import { promoteMarkdownToSegments } from "./promoteMarkdownBlocks";
 import { RichBlockView } from "./RichBlockList";
 import { RichCodeBlock } from "./RichCodeBlock";
@@ -13,7 +13,6 @@ import { RichParagraph } from "./RichParagraph";
 import { RichTableWrap } from "./RichTable";
 import { RichEmphasis } from "./RichEmphasis";
 import { richNodeText, richTextClass, richUrlTransform } from "./richTextColors";
-import { safeChatMediaSrc } from "../tool-cards/bodies/WebSearchBody";
 
 interface MarkdownContentProps {
   text: string;
@@ -85,12 +84,7 @@ const MarkdownChunk = memo(function MarkdownChunk({ text, onOpenFile, streaming 
       th: ({ children }) => <th className="rich-table-th">{children}</th>,
       td: ({ children }) => <td className="rich-table-td">{children}</td>,
       hr: () => <hr className="rich-hr" />,
-      // Only pictures Ducky itself serves from this chat's folder; a web address is never requested.
-      img: ({ src, alt }) => {
-        const local = safeChatMediaSrc(String(src || ""));
-        if (local) return <img className="rich-image" src={local} alt={alt || ""} loading="lazy" />;
-        return alt ? <span>{alt}</span> : null;
-      },
+      img: ({ src, alt }) => <RichPicture src={String(src || "")} alt={alt} />,
     };
   }, [onOpenFile, streaming]);
 

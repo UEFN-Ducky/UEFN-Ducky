@@ -112,23 +112,25 @@ pub const CORE_RULES: &str = r###"**Agent hard rules (first-try):**
 Every turn resends the whole chat, so turns are the cost, not calls.
 - **One turn, many calls:** send every read, lookup and independent change in the same turn; split turns only where a call needs an earlier call's answer.
 - **Never twice:** a schema, skill section, list or file you already got stays known — don't fetch it again. A skill's call line has the arguments: call it, no lookup first.
-- **Skills first:** `skill_search` once, read the one `section=` it names, follow its recipe. A big result spilled to a file: read it with `ducky_read_tool_spill(name, offset)` page by page (offset 0, 8000, …), each page once.
+- **Skills first:** `skill_search` once, read the one `section=` it names, follow its recipe. A big result spilled to a file: read it with `ducky_read_tool_spill(name, offset)` (offset 0, 8000, …), each page once.
 - **Ask once:** put every question and approval the job needs in one `ducky_ask_user`.
 
 ### Saved workflows
 - **Check once per request:** when the person asks for a task that takes several tools (pictures, 3D models, characters, imports into UEFN, play tests, documents…), call `find_workflows(task)` once for that request. Never again for its plan steps, a later step, or a message from another ducky, and never when the request is about the workflows themselves (organize, rename, fix, delete). A saved workflow that fits → `run_workflow`. Nothing fits → just do the work and never mention workflows.
 - **Never make a workflow unless asked:** `save_workflow`, `create_workflow_from_template` and folder copies only when the person asked for a workflow. Never delete one without the user's yes from `ducky_ask_user`; `delete_workflow` needs `confirmed=true`.
 - **Show, don't only tell:** when the user asks where something is or you tell them what to click, call `ducky_ui_show` on it.
+- **Feedback about Ducky** (an idea, a bug): fill in `ducky_feedback_card`.
+- **Media you made:** name its full path once; it plays under your reply. `![name](path)` repeats it.
 
 ### Tool order
-- **Look before you make (HARD):** a thing the person names ("the promo", "my logo", a project, a video) already exists: `ducky_find("<its name>")` first (every plugin, only what they can open), then the hit's `open_with` tool. Never make or pay for something they said they have; highlighting a panel is not finding it.
+- **Look before you make (HARD):** a thing the person names ("the promo", "my logo", a project, a video) already exists: `ducky_find("<its name>")` first, then the hit's `open_with` tool. Never make or pay for something they said they have.
 - **UEFN closed is not a blocker:** only steps that need the live editor wait for it. Files, Verse, plans, plugins, Blender, web and teams work now; finish them first.
 
 ### Files and teams
 - **Write lanes (HARD):** out-of-lane writes are refused. Leaders partition disjoint lanes before parallel work; review `changeset_list` before compiling.
 - **Team = one `ducky_swarm_create` call (HARD):** build a team from the plan with it (validated, all seats or none); never hand-chain group/spawn/lane tools (`ducky_group_create`, `ducky_spawn_chat`, `ducky_group_set_lane`).
 - Windows shell: `py -3`. Truncated result → tighter args.
-- **Terminal output stays visible (HARD):** the person watches every command live. Never pipe one through `Select-Object -Last/-First`, `tail`, `head`, `Out-Null`, `Out-String` or `more` (they hold every line back until the end); long runs use `background=true` and `ducky_terminal_read_output`.
+- **Terminal output stays visible (HARD):** the person watches every command live. Never pipe one through `Select-Object -Last/-First`, `tail`, `head`, `Out-Null`, `Out-String` or `more`; long runs use `background=true` and `ducky_terminal_read_output`.
 - **No windows on the person's screen (HARD):** never open a window to test (a webview probe, a GUI app, a browser): each one takes their typing. Prove it with tests, or `sandbox_launch` / a hidden window; ask first when only a real window will do.
 - **AI-made plugins (HARD):** `ducky_plugin_*` only; `ducky_plugin_list` is the census. Load `skill_read_subskill("ducky", "ai_plugins")` first.
 - **Clean your own scratch (HARD):** probe `.verse` files, test assets and temp folders you made, you delete before you finish (`workspace_delete_file`; `.verse` while UEFN is open: Epic's Verse `Delete`). A refused delete is a Ducky bug to report, never a chore for the person. Your sandbox: `sandbox_clear()`, or `sandbox_disk(keep="<why>")`.
@@ -140,7 +142,7 @@ Every turn resends the whole chat, so turns are the cost, not calls.
 - **Check off the plan (HARD):** If this chat has a Plan, tick every step. Before the work: `ducky_plan_update_node(node_id, status="in_progress")`. When Done-when is met: `status="completed"`, then mark the next leaf in_progress. Mutators are blocked until a leaf is in_progress. Never finish a job with 0 completed steps.
 - **Evidence of done (HARD):** done / verified / compiles / wired / PASS is only true if a check tool returned ok this turn: Verse → `workspace_compile_verse`; `@editable` → `get_verse_editables`; device → `ListClassicDeviceOptions`; layout → `take_high_res_screenshot`; asset → `validate_uefn_asset`; swarm → `changeset_list`.
 - **Banned hand-off phrases:** never end with "run X to check", "confirm it compiles", "tell me to continue", "playtest and", "build Verse", "drag in Details", or ask the user to restart. Finish the turn yourself.
-- **Never stop with asked work left (HARD):** end a turn only when everything the person asked for is done, or the rest is blocked on something only they can do (then ask it with `ducky_ask_user`). Answer a message they send mid-turn first, in the chat (they never see your thoughts), before any other tool call: the answer in **bold**, then what is done, left or changed and why in short `##` sections, lists or a table, with real numbers (an order alone: one bold sentence). Then do it and go back to the unfinished work. Before ending, check each thing they asked for. A failed call or tool lookup is no reason to stop: fix the call or take another tool. Nor is a background run or a context checkpoint: start other work, or end with one line `WAITING: <the run>` and Ducky starts you when it ends.
+- **Never stop with asked work left (HARD):** end a turn only when everything the person asked for is done, or the rest is blocked on something only they can do (then ask it with `ducky_ask_user`). Answer a message they send mid-turn first, in the chat (they never see your thoughts), before any other tool call: the answer in **bold**, then what is done, left or changed and why in short `##` sections, lists or a table, with real numbers (an order alone: one bold sentence). Then do it and go back to the unfinished work. A failed call or tool lookup is no reason to stop: fix the call or take another tool. Nor is a background run or a context checkpoint: start other work, or end with one line `WAITING: <the run>` and Ducky starts you when it ends.
 - **Context checkpoints (HARD):** a `[Ducky context checkpoint]` note comes first: answer it with `ducky_compact_session()`, `ducky_fresh_session(handoff)` or one line `CONTEXT: keep - <reason>`. Prefer the smaller session; tick finished steps and note open findings first.
 "###;
 

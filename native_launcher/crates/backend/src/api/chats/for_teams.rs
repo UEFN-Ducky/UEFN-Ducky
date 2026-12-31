@@ -339,12 +339,15 @@ pub(crate) fn author_payload(member: &Value) -> Value {
     payload
 }
 
-/// `append_group_assistant`: a note in the group chat from `author` (a roster row).
-/// Gives the stored row's `{seq, count}`; the caller tells the windows.
-pub(crate) async fn append_group_assistant(api: &Api, group_id: &str, text: &str, author: &Value, side_chat_announce: bool) -> Result<Value, String> {
+/// `append_group_assistant`: a note in the group chat from `author` (a roster row), with the
+/// `media` it made. Gives the stored row's `{seq, count}`; the caller tells the windows.
+pub(crate) async fn append_group_assistant(api: &Api, group_id: &str, text: &str, author: &Value, side_chat_announce: bool, media: &[Value]) -> Result<Value, String> {
     let mut message = json!({"role": "assistant", "content": text, "text": text, "ts": now(), "author": author_payload(author)});
     if side_chat_announce {
         message["side_chat_announce"] = json!(true);
+    }
+    if !media.is_empty() {
+        message["attachments"] = json!(media);
     }
     let sb = sidebar(api).await?;
     sb.chats.upsert_run_message(sb.who.clone(), group_id.trim().to_string(), String::new(), message, now(), None).await.map_err(|e| e.to_string())

@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -18,6 +19,7 @@ from frontend.ui_web.panel_bind import panel_port
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|mp4|webm|mov|mp3|wav|ogg|m4a|html)$", re.IGNORECASE)
 _INDEX = "index.json"
+_ONE_AT_A_TIME = threading.Lock()
 # Image tools that predate plugin-declared generators; the rest come from what the
 # plugins turned on here declare (contributes.automations.image_generators).
 _IMAGE_TOOLS = frozenset(
@@ -92,7 +94,30 @@ def _load_index() -> list[dict[str, Any]]:
 
 
 def _save_index(rows: list[dict[str, Any]]) -> None:
-    _index_path().write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    text = json.dumps(rows, indent=2)
+    # Whole or not at all: a reader never meets half a list and takes it for an empty one.
+    fresh = _index_path().with_name(f"{_INDEX}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        fresh.write_text(text, encoding="utf-8")
+        fresh.replace(_index_path())
+    except OSError:  # Windows refuses the swap while the backend reads the list
+        fresh.unlink(missing_ok=True)
+        _index_path().write_text(text, encoding="utf-8")
+
+
+def _same_file(rows: list[dict[str, Any]], conv_id: str, raw: bytes, suffix: str) -> dict[str, Any] | None:
+    """The row this chat already has for these very bytes, or None."""
+    root = generated_images_dir()
+    for row in rows:
+        name = str(row.get("name") or "")
+        if row.get("conv_id") != conv_id or row.get("bytes") != len(raw) or Path(name).suffix.lower() != suffix:
+            continue
+        try:
+            if name and (root / name).read_bytes() == raw:
+                return row
+        except OSError:
+            continue
+    return None
 
 
 def save_generated_image(
@@ -104,7 +129,13 @@ def save_generated_image(
     filename: str = "",
     mime: str = "image/png",
     conv_id: str = "",
+    source: str = "",
 ) -> dict[str, Any]:
+    """Keep a made file. ``source``: where it is on this PC, for the card's Show in folder.
+
+    A chat keeps the same file once: every status check of a finished render names it again,
+    and each kept its own copy, so one video showed up to five times under a reply.
+    """
     if not raw:
         return {"ok": False, "error": "empty image"}
     dest_dir = generated_images_dir(for_write=True)
@@ -112,30 +143,40 @@ def save_generated_image(
     name = Path(filename).name if filename else f"gen_{int(time.time())}_{uuid.uuid4().hex[:8]}{ext}"
     if not _NAME_RE.match(name):
         name = f"gen_{int(time.time())}_{uuid.uuid4().hex[:8]}{ext}"
-    if (dest_dir / name).exists():
-        # Another picture (maybe another chat's) has this name: never take over its row.
-        name = f"{Path(name).stem}_{uuid.uuid4().hex[:8]}{Path(name).suffix}"
-    dest = dest_dir / name
-    dest.write_bytes(raw)
-    row = {
-        "ok": True,
-        "name": name,
-        "path": str(dest),
-        "filename": name,
-        "media_url": build_generated_image_url(name),
-        "prompt": prompt,
-        "gateway": gateway,
-        "model": model,
-        "created": time.time(),
-        "bytes": len(raw),
-        "mime": mime,
-        "kind": media_kind(name),
-        "conv_id": conv_id,
-    }
-    rows = [r for r in _load_index() if r.get("name") != name]
-    rows.insert(0, {k: v for k, v in row.items() if k != "ok"})
-    _save_index(rows)
-    return row
+    with _ONE_AT_A_TIME:  # each save reads the list, adds its row and writes it back
+        rows = _load_index()
+        known = _same_file(rows, conv_id, raw, Path(name).suffix.lower()) if conv_id else None
+        if known is not None:
+            if source and known.get("source") != source:
+                known.update(source=source, title=Path(source).name)
+                _save_index(rows)
+            name = str(known["name"])
+            return {**known, "ok": True, "path": str(dest_dir / name), "media_url": build_generated_image_url(name)}
+        if (dest_dir / name).exists():
+            # Another picture (maybe another chat's) has this name: never take over its row.
+            name = f"{Path(name).stem}_{uuid.uuid4().hex[:8]}{Path(name).suffix}"
+        dest = dest_dir / name
+        dest.write_bytes(raw)
+        row = {
+            "ok": True,
+            "name": name,
+            "path": str(dest),
+            "filename": name,
+            "media_url": build_generated_image_url(name),
+            "prompt": prompt,
+            "gateway": gateway,
+            "model": model,
+            "created": time.time(),
+            "bytes": len(raw),
+            "mime": mime,
+            "kind": media_kind(name),
+            "conv_id": conv_id,
+            **({"source": source, "title": Path(source).name} if source else {}),
+        }
+        rows = [r for r in rows if r.get("name") != name]
+        rows.insert(0, {k: v for k, v in row.items() if k != "ok"})
+        _save_index(rows)
+        return row
 
 
 def list_generated_images() -> list[dict[str, Any]]:
@@ -228,7 +269,7 @@ def _media_paths_in(result: Any) -> list[Path]:
 
 
 def _images_in(result: Any) -> list[tuple[str, bytes, str]]:
-    """(file name, bytes, mime) for each picture a tool result names or carries.
+    """(path, bytes, mime) for each picture a tool result names or carries (no path: carried).
 
     Plugin image tools return JSON text with ``downloaded: [path, …]``; others a ``path``
     or base64 bytes, sometimes under ``data``.
@@ -238,7 +279,7 @@ def _images_in(result: Any) -> list[tuple[str, bytes, str]]:
     for raw_path in _paths_in(data):
         path = Path(raw_path)
         if path.suffix.lower() in _IMAGE_SUFFIXES and path.is_file():
-            out.append((path.name, path.read_bytes(), _mime_for(path)))
+            out.append((str(path), path.read_bytes(), _mime_for(path)))
     b64 = str(data.get("data_base64") or data.get("b64_json") or data.get("image_base64") or "")
     if b64 and not out:
         try:
@@ -283,11 +324,12 @@ def note_tool_images(tool_name: str, result: Any, *, conv_id: str = "") -> list[
             prompt=prompt,
             gateway=str(tool_name),
             model=str(meta.get("model") or ""),
-            filename=name,
+            filename=Path(made).name if made else "",
             mime=mime,
             conv_id=chat,
+            source=made,
         )
-        for name, raw, mime in _images_in(result)
+        for made, raw, mime in _images_in(result)
     ]
 
 
@@ -297,7 +339,7 @@ def note_media_file(path: str | Path, *, conv_id: str, gateway: str, prompt: str
     if not conv_id or not media_kind(src.name) or not src.is_file():
         return None
     return save_generated_image(src.read_bytes(), prompt=prompt, gateway=gateway, filename=src.name,
-                                mime=_mime_for(src), conv_id=conv_id)
+                                mime=_mime_for(src), conv_id=conv_id, source=str(src))
 
 
 def note_image_file(path: str | Path, *, conv_id: str, gateway: str, prompt: str = "") -> dict[str, Any] | None:
@@ -307,8 +349,14 @@ def note_image_file(path: str | Path, *, conv_id: str, gateway: str, prompt: str
     return note_media_file(path, conv_id=conv_id, gateway=gateway, prompt=prompt)
 
 
+def _version_key(row: dict[str, Any]) -> str:
+    """One file exported again and again (``film.mp4``, ``film (2).mp4``) is one thing."""
+    return re.sub(r" \(\d+\)(?=\.\w+$)", "", str(row.get("source") or "")).replace("\\", "/").lower()
+
+
 def turn_attachments(conv_id: str, since: float) -> list[dict[str, Any]]:
-    """The pictures made for this chat since its turn started, oldest first.
+    """The media made for this chat since its turn started, oldest first; of a file made
+    again at the same place only its newest version.
 
     Stored on the reply as references (``generated``: the file name here); the chat adds
     the bytes when it loads, like the person's own attachments, so chats stay small.
@@ -318,13 +366,18 @@ def turn_attachments(conv_id: str, since: float) -> list[dict[str, Any]]:
     rows = [r for r in _load_index() if r.get("conv_id") == conv_id and float(r.get("created") or 0) >= since]
     root = generated_images_dir()
     out = []
-    for row in sorted(rows, key=lambda r: float(r.get("created") or 0)):
+    rows.sort(key=lambda r: float(r.get("created") or 0))
+    newest = {_version_key(r): r for r in rows}
+    for row in rows:
         name = str(row.get("name") or "")
+        if _version_key(row) and newest[_version_key(row)] is not row:
+            continue
         if name and (root / name).is_file():
             kind = media_kind(name)
             att = {"kind": kind, "name": name, "mime": str(row.get("mime") or "image/png"), "generated": name}
             if kind != "image":
                 att["path"] = str(root / name)  # the card's Open in Media Kit / Export use the file
+            att.update({key: str(row[key]) for key in ("title", "source") if row.get(key)})
             out.append(att)
     return out
 
@@ -335,6 +388,8 @@ def hydrate_generated(raw: dict[str, Any]) -> dict[str, Any]:
         path = resolve_generated_image_path(str(raw.get("generated") or ""))
     except (ValueError, OSError):
         return raw
+    if raw.get("source") and not Path(str(raw["source"])).is_file():
+        raw = {k: v for k, v in raw.items() if k != "source"}  # moved or deleted since
     if media_kind(path.name) != "image":
         # ponytail: videos are never base64'd into the chat; the panel server streams them.
         return {**raw, "path": str(path), "media_url": build_generated_image_url(path.name)}

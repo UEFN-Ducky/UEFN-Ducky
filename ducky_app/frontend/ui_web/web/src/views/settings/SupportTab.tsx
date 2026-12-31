@@ -88,7 +88,7 @@ export function SupportTab() {
         <GeneralSectionHeader
           icon={<Icons.Chat />}
           title="Send feedback"
-          description="A bug, an idea or a note. It goes straight to the UEFN Ducky team on uefnducky.org."
+          description="A bug, an idea or a note. It goes straight to the UEFN Ducky team on uefnducky.org. In a chat, type /suggest or /bug and your ducky writes it for you."
         />
         <form className="general-tab-toggle-card support-tab-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="support-tab-fields">

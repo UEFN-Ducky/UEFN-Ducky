@@ -411,12 +411,17 @@ pub fn final_message(f: &Final, pictures: Vec<Value>, ts: f64) -> Ended {
 /// `images_since`: pictures made since then join the row.
 pub async fn emit_assistant(api: &Api, f: &Final, images_since: f64, push: &(dyn Fn(Value) + Send + Sync)) -> Ended {
     let pictures = if images_since > 0.0 {
-        let conv = f.conv_id.clone();
-        tokio::task::spawn_blocking(move || crate::files::generated_media::turn_attachments(&conv, images_since)).await.unwrap_or_default()
+        let said = crate::files::reply_media::words(&f.reply, &f.blocks);
+        crate::files::reply_media::of_turn(api, &f.conv_id, images_since, &said).await
     } else {
         Vec::new()
     };
-    let ended = final_message(f, pictures, crate::store::now());
+    let drawn = crate::files::generated_media::with_urls(&pictures);
+    let mut ended = final_message(f, pictures, crate::store::now());
+    // The window shows them with the reply, not only once it reads the chat again.
+    if let Some(done) = ended.after.iter_mut().find(|ev| ev["type"] == "assistant_done").filter(|_| !drawn.is_empty()) {
+        done["attachments"] = json!(drawn);
+    }
     for ev in &ended.before {
         push(ev.clone());
     }

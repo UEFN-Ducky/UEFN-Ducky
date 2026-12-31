@@ -1148,6 +1148,9 @@ export interface MessageAttachmentDto {
   /** Generated media: the file name in Ducky's generated folder, and its absolute path. */
   generated?: string;
   path?: string;
+  /** Generated media: its own file name, and where it is on the PC while it is still there. */
+  title?: string;
+  source?: string;
   text?: string;
   /** Project Saved/DuckyCaptures path when the snip was mirrored there. */
   project_path?: string;

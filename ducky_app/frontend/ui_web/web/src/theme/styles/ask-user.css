@@ -459,6 +459,148 @@
   font-size: 12px;
 }
 
+/* The feedback card: kind, title, message, what the ducky should change, then Send. */
+.feedback-card .ask-user-pause-hint + .ask-user-dismiss {
+  margin-left: 0;
+}
+
+.feedback-card .ask-user-dismiss {
+  margin-left: auto;
+}
+
+/* On a phone the title needs the whole line. */
+@media (max-width: 480px) {
+  .feedback-card .ask-user-pause-hint {
+    display: none;
+  }
+
+  .feedback-card .ask-user-pause-hint + .ask-user-dismiss {
+    margin-left: auto;
+  }
+}
+
+.feedback-card .settings-input {
+  min-width: 0;
+  padding: 7px 9px;
+}
+
+.feedback-card-kinds {
+  display: flex;
+  gap: 4px;
+}
+
+.feedback-card-kind {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.feedback-card-kind:hover {
+  color: var(--fg);
+}
+
+.feedback-card-kind.is-on {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--tab-active);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.feedback-card-title.settings-input {
+  font-weight: 600;
+}
+
+.feedback-card-message.settings-input {
+  min-height: 7em;
+  font-family: var(--chat-text-font);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.feedback-card-rewrite {
+  display: flex;
+  gap: 6px;
+}
+
+.feedback-card-rewrite .settings-input {
+  flex: 1 1 auto;
+}
+
+.feedback-card-rewrite .settings-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  min-height: 0;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.feedback-card-rewrite .settings-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.feedback-card-more {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.feedback-card-more:hover {
+  color: var(--fg);
+}
+
+.feedback-card-more svg {
+  width: 11px;
+  height: 11px;
+}
+
+.feedback-card-more[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.feedback-card-extra {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+
+.feedback-card-extra .settings-input {
+  flex: 1 1 220px;
+}
+
+.feedback-card-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.feedback-card-note,
+.feedback-card-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.feedback-card-note {
+  color: var(--muted);
+}
+
 /* Footer bar: Back left, Skip and Submit (with its Enter key) right. */
 .ask-user-footer {
   display: flex;

@@ -14,6 +14,18 @@ import { ChatRefChip } from "../ChatRefChip";
 import { openCodingAgentLoginUi, parseCodingAgentLoginHref } from "../../walkthrough/openCodingAgentLogin";
 import { getApi, isRemote } from "../../hooks/usePanelApi";
 import { openHttpsOnThisDevice } from "../../remote/openHttps";
+import { safeChatMediaSrc } from "../tool-cards/bodies/WebSearchBody";
+
+/** A picture or video Ducky itself serves (this chat's, or one agents made); a web address is
+ *  never requested, and a file of this PC stands under the reply instead. */
+export function RichPicture({ src = "", alt = "" }: { src?: string; alt?: string }) {
+  const local = safeChatMediaSrc(src);
+  if (!local) return alt ? <span>{alt}</span> : null;
+  if (/\.(?:mp4|webm|mov)$/i.test(local)) {
+    return <video className="rich-image" src={local} aria-label={alt || undefined} controls preload="metadata" />;
+  }
+  return <img className="rich-image" src={local} alt={alt} loading="lazy" />;
+}
 
 export function RichLink({ href = "", children, onOpenFile }: {
   href?: string;
@@ -113,7 +125,7 @@ export function RichInline({ text, onOpenFile }: { text: string; onOpenFile?: Op
         strong: ({ children }) => <RichEmphasis>{children}</RichEmphasis>,
         code: ({ children }) => <RichCodeBlock text={String(children)} inline onOpenFile={onOpenFile} />,
         a: ({ href, children }) => <RichLink href={href} onOpenFile={onOpenFile}>{children}</RichLink>,
-        img: ({ alt }) => (alt ? <span>{alt}</span> : null),
+        img: ({ src, alt }) => <RichPicture src={String(src || "")} alt={alt} />,
       }}
     >
       {text}

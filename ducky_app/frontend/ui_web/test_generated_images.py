@@ -51,7 +51,8 @@ def test_a_picture_an_image_tool_makes_in_a_chat_shows_in_that_turns_reply(gi, t
     gi.note_tool_images("studio3d_image_gemini3pro", {"data": {"downloaded": [{"path": str(made)}]}}, conv_id="other")
 
     pictures = gi.turn_attachments("chat-1", started)
-    assert pictures == [{"kind": "image", "name": made.name, "mime": "image/png", "generated": made.name}]
+    assert pictures == [{"kind": "image", "name": made.name, "mime": "image/png", "generated": made.name,
+                         "title": made.name, "source": str(made)}]
     assert len(gi.turn_attachments("other", started)) == 1  # same file name, its own copy and chat
     assert gi.turn_attachments("chat-1", time.time() + 5) == []  # made before this turn
     drawn = gi.hydrate_generated(pictures[0])
@@ -108,6 +109,43 @@ def test_any_tool_that_returns_video_audio_or_motion_shows_a_card_in_its_chat(gi
     assert cards == {"promo.mp4": "video", "loop.webm": "video", "tune.wav": "audio", "vo.mp3": "audio",
                      "intro.motion.html": "motion"}
     assert gi.turn_attachments("other", 0) == []
+
+
+def test_the_same_video_shows_once_however_often_a_tool_names_it(gi, tmp_path):
+    # Dec 31 2026: each status check of a finished render kept its own copy (veo_1.mp4,
+    # veo_1_ab12cd34.mp4, ...), and the reply showed the one video five times.
+    film = tmp_path / "My film.mp4"
+    film.write_bytes(b"the film")
+    copy = tmp_path / "copy" / "final.mp4"
+    copy.parent.mkdir()
+    copy.write_bytes(b"the film")
+    for _ in range(5):
+        assert gi.note_tool_images("imk_render_get", {"path": str(film)}, conv_id="chat-f")[0]["ok"]
+    gi.note_tool_images("imk_export_save", {"path": str(copy)}, conv_id="chat-f")
+    [card] = gi.turn_attachments("chat-f", 0)
+    assert (card["title"], card["source"]) == ("final.mp4", str(copy))  # where it is now
+    # A later turn that looks at it again doesn't show it again.
+    later = time.time() + 1
+    gi.note_tool_images("imk_render_get", {"path": str(film)}, conv_id="chat-f")
+    assert gi.turn_attachments("chat-f", later) == []
+    # Another chat shows its own.
+    gi.note_tool_images("imk_render_get", {"path": str(film)}, conv_id="chat-g")
+    assert len(gi.turn_attachments("chat-g", 0)) == 1
+
+
+def test_a_film_exported_again_shows_only_its_newest_version(gi, tmp_path):
+    for name, data in (("film.mp4", b"one"), ("film (2).mp4", b"two"), ("other.mp4", b"three"), ("film (3).mp4", b"four")):
+        (tmp_path / name).write_bytes(data)
+        gi.note_media_file(tmp_path / name, conv_id="chat-e", gateway="imk")
+    assert [a["title"] for a in gi.turn_attachments("chat-e", 0)] == ["other.mp4", "film (3).mp4"]
+
+
+def test_files_saved_at_the_same_moment_are_all_kept(gi):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(12) as pool:
+        list(pool.map(lambda n: gi.save_generated_image(f"film {n}".encode(), mime="video/mp4", conv_id="chat-t"), range(12)))
+    assert len(gi.turn_attachments("chat-t", 0)) == 12
 
 
 def test_a_reply_with_a_picture_loads_with_it(gi, tmp_path):

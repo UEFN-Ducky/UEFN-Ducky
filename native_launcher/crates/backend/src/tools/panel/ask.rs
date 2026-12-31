@@ -44,9 +44,9 @@ pub const GRANT_ID: &str = "answer_for_team";
 /// The lead chat's field holding that answer.
 const GRANT_FIELD: &str = "answers_for_team";
 /// Cards only the person answers: a coding agent's approval (`permission.rs`), web access
-/// (`tools_web`), a sandbox command (`sandbox::tools`), their screen or mouse (`takeover`) and
-/// the grant itself.
-const PERSON_ONLY_IDS: [&str; 5] = ["agent_permission", "web_access", "sandbox_run", super::takeover::QUESTION_ID, GRANT_ID];
+/// (`tools_web`), a sandbox command (`sandbox::tools`), their screen or mouse (`takeover`),
+/// their feedback (`feedback_card`) and the grant itself.
+const PERSON_ONLY_IDS: [&str; 6] = ["agent_permission", "web_access", "sandbox_run", super::takeover::QUESTION_ID, super::feedback_card::QUESTION_ID, GRANT_ID];
 const GRANT_HINT: &str = "The person has not let you answer your team's questions. Ask them once with ducky_ask_user: questions=[{id:'answer_for_team', prompt:'May I answer my team members' questions for you when the plan or your own words already settle them?', options:[{id:'allow', label:'Yes, answer for me'}, {id:'deny', label:'No, always ask me'}]}]. Until then the question is theirs.";
 
 pub fn tools() -> HashMap<&'static str, Run> {
@@ -141,7 +141,7 @@ pub fn normalize(questions: &Value) -> Result<Vec<Value>, String> {
 
 /// `_resolve_ask_user_conv_id`: the calling chat, else `DUCKY_CONV_ID`. A coding tool outside
 /// Ducky has neither.
-fn asking_chat(who: &Value) -> String {
+pub fn asking_chat(who: &Value) -> String {
     let bound = arg_str(who, "conv_id").trim().to_string();
     if !bound.is_empty() {
         return bound;

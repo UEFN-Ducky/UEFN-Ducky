@@ -28,3 +28,5 @@ export type {
   AskUserResult,
 } from "./types";
 export type { AskUserSession } from "./runAskUser";
+export { FEEDBACK_KINDS, FEEDBACK_QUESTION, feedbackPrompt } from "./feedback";
+export type { FeedbackKind } from "./types";

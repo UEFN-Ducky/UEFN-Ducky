@@ -179,6 +179,17 @@ describe("MarkdownContent remote images", () => {
     const desk = render(<MarkdownContent text={"![Top](http://127.0.0.1:4199/chat-attachments/c1/s1_top.png)"} />);
     expect(desk.container.querySelector("img")?.getAttribute("src")).toBe("http://127.0.0.1:4199/chat-attachments/c1/s1_top.png");
     cleanup();
+    // As view_image gives it, signed: only the caption showed (Dec 31 2026).
+    const signed = `http://127.0.0.1:4399/chat-attachments/~${"0a".repeat(16)}/c1/viewed_top.png`;
+    expect(render(<MarkdownContent text={`![Top](${signed})`} />).container.querySelector("img")?.getAttribute("src")).toBe(signed);
+    cleanup();
+    const film = `http://127.0.0.1:4399/generated-images/~${"0a".repeat(16)}/film.mp4`;
+    expect(render(<MarkdownContent text={`![Film](${film})`} />).container.querySelector("video")?.getAttribute("src")).toBe(film);
+    cleanup();
+    for (const no of ["https://evil.example/chat-attachments/c1/a.png", "http://127.0.0.1:4399/chat-attachments/~zz/c1/a.png", "http://127.0.0.1:4399/other/a.png"]) {
+      expect(render(<MarkdownContent text={`![Top](${no})`} />).container.querySelector("img")).toBeNull();
+    }
+    cleanup();
     const phone = render(<MarkdownContent text={"![Top](/static/plugins/uefn-ducky/panel/chat-attachments/c1/s1_top.png)"} />);
     expect(phone.container.querySelector("img")?.getAttribute("src")).toBe("/static/plugins/uefn-ducky/panel/chat-attachments/c1/s1_top.png");
     cleanup();

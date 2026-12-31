@@ -64,6 +64,8 @@ pub fn tables() -> Vec<(&'static str, HashMap<&'static str, Run>)> {
         ("plans", panel::plans::tools()),
         // ducky_ask_user and ducky_permission_prompt, on the question broker.
         ("ask", panel::ask::tools()),
+        // ducky_feedback_card, on it too.
+        ("feedback_card", panel::feedback_card::tools()),
         // ducky_ui_*, ducky_walkthrough_run, ducky_i18n_*.
         ("ui", panel::ui::tools()),
         ("tasks", panel::tasks::tools()),

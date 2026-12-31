@@ -30,6 +30,7 @@ use super::run::{self, AgentEvent, BoxFuture, Cancel, Model, StepRequest, Stream
 use super::state::RUNS;
 use super::toolsets::select_tools;
 use crate::api::Api;
+use crate::files::reply_media;
 use crate::store::pyjson::{pystr, truthy};
 
 /// What each event of the turn becomes: the event, and its push (None: the panel shows nothing).
@@ -573,7 +574,9 @@ async fn turn_body(
                 let mut attached: Vec<Value> = Vec::new();
                 if let Some(Value::Object(mut row)) = row {
                     row.insert("run_id".into(), json!(run_id));
-                    attached = attach_pictures(&mut row, &turn_pictures(conv_id, images_since).await);
+                    let blocks = row.get("blocks").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+                    let said = reply_media::words(row.get("content").and_then(Value::as_str).unwrap_or_default(), blocks);
+                    attached = attach_pictures(&mut row, &reply_media::of_turn(api, conv_id, images_since, &said).await);
                     // A row that did not save still shows: the panel keeps the turn's pushes.
                     let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), Value::Object(row), now(), None).await;
                 }
@@ -609,7 +612,7 @@ async fn turn_body(
                 };
                 let mut push = to_push(conv_id, run_id, &event, file_edit);
                 if let Some(push) = push.as_mut().filter(|_| !attached.is_empty()) {
-                    push["attachments"] = json!(attached);
+                    push["attachments"] = json!(crate::files::generated_media::with_urls(&attached));
                 }
                 if let Some(push) = &push {
                     RUNS.note_activity(conv_id, run_id, push);
@@ -625,13 +628,6 @@ async fn turn_body(
     }
     evidence::reset(&scope);
     Ok(())
-}
-
-/// The pictures this chat's tools made since `since` (a generated image, a capture): a
-/// coding agent's reply carries them (`runner._emit_assistant`), Ducky's own did not.
-async fn turn_pictures(conv_id: &str, since: f64) -> Vec<Value> {
-    let conv = conv_id.to_string();
-    tokio::task::spawn_blocking(move || crate::files::generated_media::turn_attachments(&conv, since)).await.unwrap_or_default()
 }
 
 /// `pictures` join the row's own attachments, each once; the row's whole list, empty when it
@@ -1516,7 +1512,7 @@ mod tests {
         let theirs = crate::files::generated_media::turn_attachments(&format!("{id}-someone-else"), 0.0);
         assert!(theirs.len() == 1 && theirs[0]["generated"] != pictures[0]["generated"], "another chat's picture stays there");
         let done = of_type(&pushes, "assistant_done");
-        assert_eq!(done[0]["attachments"], json!(pictures), "the last push carries it too: {pushes:?}");
+        assert_eq!(done[0]["attachments"], json!(crate::files::generated_media::with_urls(&pictures)), "the last push carries it too, ready to draw: {pushes:?}");
 
         // A turn whose tools made none adds nothing, not even the earlier turn's.
         let plain = pushes_of(&api, &id, json!([[{"kind": "done", "text": "ok"}]]), &NoTools, false).await;

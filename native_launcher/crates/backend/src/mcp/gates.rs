@@ -58,12 +58,14 @@ pub const PLAN_BOOKKEEPING_TOOLS: &[&str] = &[
     "ducky_create_plan", "ducky_update_plan", "ducky_plan_add_node", "ducky_plan_update_node", "ducky_plan_delete_node",
     "ducky_plan_move_node", "ducky_ask_user", "ducky_rename_self",
 ];
+/// A card the person sends or closes: it changes nothing, so every mode may open it.
+pub const FEEDBACK_CARD: &str = "ducky_feedback_card";
 /// `ai_ignore.SAFE_TOOLS`.
 pub const SAFE_TOOLS: &[&str] = &[
     "workspace_read_file", "workspace_read_files", "workspace_file_outline", "view_image", "workspace_list_dir",
     "workspace_tree", "workspace_search", "workspace_find", "workspace_write_file", "workspace_edit_file",
     "workspace_multi_edit", "workspace_replace_lines", "workspace_move_file", "workspace_delete_file", "ducky_ask_user",
-    "ducky_rename_self", "ducky_create_plan", "ducky_plan_update_node",
+    "ducky_rename_self", "ducky_create_plan", "ducky_plan_update_node", FEEDBACK_CARD,
 ];
 const EXTERNAL_AGENTS: &[&str] = &["codex", "claude_code", "cursor"];
 
@@ -172,6 +174,7 @@ pub fn mode_block_reason(mode: &str, name: &str) -> String {
     let blocked = |label: &str| format!("blocked in {label} mode: tool is not a verified read operation");
     match mode {
         "agent" => String::new(),
+        "ask" | "plan" if name == FEEDBACK_CARD => String::new(),
         "ask" if ASK_READ_TOOLS.contains(&name) => String::new(),
         "ask" => blocked("Ask"),
         "plan" if ASK_READ_TOOLS.contains(&name) || PLAN_BOOKKEEPING_TOOLS.contains(&name) => String::new(),

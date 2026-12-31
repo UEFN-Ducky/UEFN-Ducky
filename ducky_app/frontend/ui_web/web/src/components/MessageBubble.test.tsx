@@ -29,7 +29,14 @@ vi.mock("../voice/ttsEngine", () => ({
 const openPanelRoute = vi.fn();
 vi.mock("../navigation/openPanelRoute", () => ({ openPanelRoute: (...a: unknown[]) => openPanelRoute(...a) }));
 
-import { MessageBubble, MotionFrame } from "./MessageBubble";
+const openInExplorer = vi.fn();
+vi.mock("../hooks/usePanelApi", async (original) => ({
+  ...(await original<object>()),
+  getApi: () => ({ open_path_in_explorer: openInExplorer }),
+  isRemote: () => false,
+}));
+
+import { MessageBubble, MotionFrame, oneOfEach } from "./MessageBubble";
 import { __setAssetBaseForTest } from "../remote/assetBase";
 
 describe("MotionFrame", () => {
@@ -129,6 +136,35 @@ describe("MessageBubble generated media", () => {
     expect((screen.getByText("Save") as HTMLAnchorElement).getAttribute("href")).toBe(`${url}clip.mp4`);
     fireEvent.click(screen.getByText("Open in Media Kit"));
     expect(openPanelRoute).toHaveBeenCalledWith("settings.tab", "Island Media Kit");
+  });
+
+  it("names the video and shows it in its folder", () => {
+    render(
+      <MessageBubble role="assistant" text="Done." attachments={[
+        { kind: "video", name: "gen_1.mp4", title: "My film.mp4", source: "C:/Videos/My film.mp4", path: "C:/app/gen_1.mp4", media_url: `${url}gen_1.mp4` },
+      ]} />,
+    );
+    expect(screen.getByText("My film.mp4")).toBeTruthy();
+    fireEvent.click(screen.getByText("Show in folder"));
+    expect(openInExplorer).toHaveBeenLastCalledWith("C:/Videos/My film.mp4");
+  });
+
+  it("pictures get one link per folder, not one each", () => {
+    const picture = (name: string, folder: string) => ({ kind: "image" as const, name, data_base64: "iVBORw0KGgo=", source: `C:\\${folder}\\${name}` });
+    const { rerender } = render(<MessageBubble role="assistant" text="" attachments={[picture("a.png", "art"), picture("b.png", "art")]} />);
+    expect(screen.getAllByText("Show in folder")).toHaveLength(1);
+    rerender(<MessageBubble role="assistant" text="" attachments={[picture("a.png", "art"), picture("b.png", "shots")]} />);
+    fireEvent.click(screen.getByText("Show in shots"));
+    expect(openInExplorer).toHaveBeenLastCalledWith("C:\\shots\\b.png");
+    expect(screen.getByText("Show in art")).toBeTruthy();
+  });
+
+  it("an older chat's copies of one video are one player; different videos stay", () => {
+    // Dec 31 2026: one video, kept once per status check, showed five times.
+    const video = (name: string) => ({ kind: "video" as const, name, media_url: url + name });
+    const names = (list: string[]) => oneOfEach(list.map(video)).map((m) => m.name);
+    expect(names(["veo_1798702587.mp4", "veo_1798702587_ab12cd34.mp4", "veo_1798702587_00ff00ff.mp4"])).toEqual(["veo_1798702587_00ff00ff.mp4"]);
+    expect(names(["clip_20261230.mp4", "clip_20261231.mp4", "gen_1_ab12cd34.mp4", "gen_1_bb12cd34.mp4"])).toHaveLength(4);
   });
 
   it("plays audio with no Export MP4", () => {

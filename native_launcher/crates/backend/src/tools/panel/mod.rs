@@ -3,6 +3,7 @@
 
 pub mod ask;
 pub mod ask_first;
+pub mod feedback_card;
 pub mod permission;
 pub mod plans;
 pub mod release;

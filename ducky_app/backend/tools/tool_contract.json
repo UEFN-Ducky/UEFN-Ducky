@@ -1380,6 +1380,37 @@
    "type": "object"
   }
  },
+ "ducky_feedback_card": {
+  "description": "Feedback, a suggestion or a bug report about UEFN Ducky itself for the people who make it:\nopens a card in this chat filled in with your text and waits. The person changes it, asks\nfor a rewrite, sends it or closes it; you never send it.\n\nUse it when they ask (/suggest, /bug, \"tell the Ducky team\"), or once at the end of your\nwork when a fault of Ducky's own stopped them. Never for their island or project.\n\nkind: idea, bug or note. title: a few words. message: their point in their voice and\nlanguage, short and plain: what they want and why, or what they did, what happened and what\nshould have happened, with the names of the screens and buttons. Say only what they said or\nyou saw; leave out names, emails, keys, paths, project names and code.\n\nReturns {sent: true}, {rewrite: true, wish, feedback}: write it again and call this again,\nor {closed: true}: don't ask again.",
+  "input": {
+   "properties": {
+    "kind": {
+     "default": "idea",
+     "title": "Kind",
+     "type": "string"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    }
+   },
+   "required": [
+    "title",
+    "message"
+   ],
+   "title": "ducky_feedback_cardArguments",
+   "type": "object"
+  }
+ },
  "ducky_find": {
   "description": "Find the person's own things by name (projects, videos, pictures, cards, pages, files)\nin every plugin, only in copies they can open (Local and their teams). Call it FIRST when\nthe person names something they have (\"the promo\", \"my logo\") — before offering to make\nor pay for one. Each hit says which plugin and copy holds it and `open_with`: the plugin\ntool that opens it (call it via ducky_call_tool). `plugin` limits it to one plugin id.\n",
   "input": {

@@ -15,6 +15,7 @@ import { Icons } from "../icons/Icons";
 import { getApi } from "../hooks/usePanelApi";
 
 const AskGpu = lazy(() => import("./AskGpu"));
+const FeedbackCard = lazy(() => import("./FeedbackCard"));
 /** A question with this id shows the project's GPU switch: only the person may turn it on. */
 const GPU_QUESTION = "gpu_switch";
 
@@ -249,6 +250,13 @@ export const AskUserForm = memo(function AskUserForm({
   }, [captureKeys, question, draft, canSubmit, index, isLast]);
 
   if (!question) return null;
+  if (question.feedback) {
+    return (
+      <Suspense fallback={null}>
+        <FeedbackCard question={question} author={author} late={late} onComplete={onComplete} />
+      </Suspense>
+    );
+  }
 
   const showOther = Boolean(question.allow_free_text && question.options.length > 0);
   const freeTextOnly = Boolean(!question.options.length && question.allow_free_text);

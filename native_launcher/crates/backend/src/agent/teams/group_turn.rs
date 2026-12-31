@@ -668,17 +668,31 @@ async fn show_member_plan(r: &Round, member_id: &str, badge: &Value) {
     ]);
 }
 
+/// The media under a member's newest reply (`rows`: its chat): the group's copy shows it too.
+fn newest_media(rows: &[Value]) -> Vec<Value> {
+    rows.iter().rev().find(|m| m["role"] == "assistant").and_then(|m| m["attachments"].as_array().cloned()).unwrap_or_default()
+}
+
+/// The window's event for a row with `media`, ready to draw.
+fn with_media(mut event: Value, media: &[Value]) -> Value {
+    if !media.is_empty() {
+        event["attachments"] = json!(crate::files::generated_media::with_urls(media));
+    }
+    event
+}
+
 /// `_publish_member_reply`: the reply in the group chat, then a copy for every member.
 async fn publish_reply(r: &Round, speaker: &Value, reply: &str) {
     let author = author_payload(speaker);
     if chat(&r.api, &r.group_id).await.is_none() {
         return;
     }
-    let _ = chats::append_group_assistant(&r.api, &r.group_id, reply, speaker, false).await;
+    let media = newest_media(&messages(&r.api, &field(speaker, "member_conv_id")).await);
+    let _ = chats::append_group_assistant(&r.api, &r.group_id, reply, speaker, false, &media).await;
     // The whole reply on text_delta too, so the window commits it even if it missed one.
     r.publish(vec![
         json!({"type": "text_delta", "text": reply, "conv_id": r.group_id, "run_id": r.run_id, "author": author}),
-        json!({"type": "assistant_done", "conv_id": r.group_id, "run_id": r.run_id, "author": author, "text": reply}),
+        with_media(json!({"type": "assistant_done", "conv_id": r.group_id, "run_id": r.run_id, "author": author, "text": reply}), &media),
     ]);
     broadcast_group_briefing(&r.api, &r.group_id, reply, &display(speaker), &[]).await;
 }
@@ -687,7 +701,7 @@ async fn publish_reply(r: &Round, speaker: &Value, reply: &str) {
 async fn waiting(r: &Round, speaker: &Value, why: &str) {
     let text = waiting_note(why);
     if chat(&r.api, &r.group_id).await.is_some() {
-        let _ = chats::append_group_assistant(&r.api, &r.group_id, text, speaker, false).await;
+        let _ = chats::append_group_assistant(&r.api, &r.group_id, text, speaker, false, &[]).await;
     }
     r.publish(vec![json!({"type": "assistant_done", "conv_id": r.group_id, "author": author_payload(speaker), "text": text, "note": true})]);
 }
@@ -927,6 +941,7 @@ async fn announce(api: &Api, member_id: &str, late_only: bool) -> bool {
     }
     let lead = if asked.is_empty() { format!("*{origin}*") } else { format!("*{origin}:* {}", chats::note_preview(&asked, 240)) };
     let note = format!("{lead}\n\n{}", chats::note_preview(&reply, 600));
+    let media = newest_media(&rows);
     for (hub_id, path, ids) in chats::hub_chain(api, &group_id).await.unwrap_or_default() {
         if chat(api, &hub_id).await.filter(|g| truthy(&g["is_group"])).is_none() {
             continue;
@@ -934,9 +949,9 @@ async fn announce(api: &Api, member_id: &str, late_only: bool) -> bool {
         let mut from = speaker.clone();
         from["group_path"] = json!(path);
         from["group_id_path"] = json!(ids);
-        let _ = chats::append_group_assistant(api, &hub_id, &note, &from, true).await;
+        let _ = chats::append_group_assistant(api, &hub_id, &note, &from, true, &media).await;
         // A note, not a turn: it must not leave the group chat looking busy.
-        api.publish(vec![json!({"type": "assistant_done", "conv_id": hub_id, "author": author_payload(&from), "text": note, "note": true})]);
+        api.publish(vec![with_media(json!({"type": "assistant_done", "conv_id": hub_id, "author": author_payload(&from), "text": note, "note": true}), &media)]);
     }
     lock(&ANNOUNCED).insert(mid.to_string(), signature);
     true

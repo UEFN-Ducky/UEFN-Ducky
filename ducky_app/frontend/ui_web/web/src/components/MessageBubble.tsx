@@ -16,6 +16,7 @@ import { TourOffer } from "../walkthrough/TourOffer";
 import { useIntroTyping } from "../walkthrough/introTyping";
 import { isSubdirectoryPanel } from "../remote/assetBase";
 import { stoppedByPerson } from "../utils/turnEnd";
+import { getApi, isRemote } from "../hooks/usePanelApi";
 
 interface MessageBubbleProps {
   role: string;
@@ -85,6 +86,31 @@ export function MotionFrame({ url, name }: { url: string; name: string }) {
   return doc ? <iframe srcDoc={doc} sandbox="allow-scripts" title={name} /> : null;
 }
 
+/** The folder a made file is in, on this PC (a phone would open it there, unseen). */
+function ShowInFolder({ file, children = "Show in folder" }: { file?: string; children?: string }) {
+  if (!file || isRemote()) return null;
+  return (
+    <button type="button" title={file} onClick={() => void getApi()?.open_path_in_explorer?.(file)}>
+      {children}
+    </button>
+  );
+}
+
+const folderOf = (file: string) => file.replace(/[\\/][^\\/]*$/, "");
+
+/**
+ * A video a chat kept once per status check (`veo_1.mp4`, `veo_1_ab12cd34.mp4`, … in chats from
+ * before Dec 31 2026) is one video: its last copy.
+ */
+export function oneOfEach(media: MessageAttachmentDto[]): MessageAttachmentDto[] {
+  const names = new Set(media.map((m) => m.name));
+  const key = ({ name }: MessageAttachmentDto) => {
+    const plain = name.replace(/_[0-9a-f]{8}(?=\.\w+$)/i, "");
+    return names.has(plain) ? plain : name;
+  };
+  return media.filter((m, i) => !media.slice(i + 1).some((later) => key(later) === key(m)));
+}
+
 /** A video, sound or motion scene an agent made: plays right under the reply. */
 function ReplyMediaCard({ media }: { media: MessageAttachmentDto }) {
   const [big, setBig] = useState(false);
@@ -99,6 +125,9 @@ function ReplyMediaCard({ media }: { media: MessageAttachmentDto }) {
       ) : null}
       {media.kind === "audio" ? <audio src={url} controls preload="metadata" /> : null}
       {media.kind === "motion" ? <MotionFrame url={url} name={media.name} /> : null}
+      <div className="message-bubble-media-name" title={media.source}>
+        {media.title || media.name}
+      </div>
       <div className="message-bubble-media-actions">
         {media.kind === "video" ? (
           <button type="button" onClick={() => setBig(true)}>
@@ -120,6 +149,7 @@ function ReplyMediaCard({ media }: { media: MessageAttachmentDto }) {
         <a href={url} download={media.name}>
           Save
         </a>
+        <ShowInFolder file={media.source ?? media.path} />
       </div>
     </div>
   );
@@ -128,11 +158,22 @@ function ReplyMediaCard({ media }: { media: MessageAttachmentDto }) {
 function ReplyPictures({ attachments }: { attachments: MessageAttachmentDto[] }) {
   const [preview, setPreview] = useState<MessageAttachmentDto | null>(null);
   const images = attachments.filter((a) => a.kind === "image");
-  const media = attachments.filter((a) => a.kind === "video" || a.kind === "audio" || a.kind === "motion");
+  const media = oneOfEach(attachments.filter((a) => a.kind === "video" || a.kind === "audio" || a.kind === "motion"));
   if (!images.length && !media.length) return null;
+  // One link per folder the pictures are in, not one per picture.
+  const folders = new Map(images.flatMap((a) => (a.source ? [[folderOf(a.source), a.source] as const] : [])));
   return (
     <div className="message-bubble-reply-pictures">
       {images.length ? <AttachmentStrip images={images} files={[]} videos={[]} onPreview={setPreview} /> : null}
+      {folders.size && !isRemote() ? (
+        <div className="message-bubble-media-actions message-bubble-media-actions--pictures">
+          {[...folders].map(([folder, file]) => (
+            <ShowInFolder key={folder} file={file}>
+              {folders.size > 1 ? `Show in ${folder.split(/[\\/]/).pop() || folder}` : "Show in folder"}
+            </ShowInFolder>
+          ))}
+        </div>
+      ) : null}
       {media.map((m) => (
         <ReplyMediaCard key={m.generated || m.name} media={m} />
       ))}

@@ -93,6 +93,13 @@ the nearest corner. Plugins call `api.spotlight(...)` with the same fields. Work
 use the **Spotlight** node (`ui.spotlight`), and can start from **Spotlight step**
 (`spotlight.step`) or **Spotlight closed** (`spotlight.closed`).
 
+### Feedback for the UEFN Ducky team
+
+`/suggest` and `/bug` in any chat, or their words ("tell the Ducky team…"): write it and open
+the card with `ducky_feedback_card(kind, title, message)`. They change it, ask for a rewrite
+(`rewrite: true` with their `wish`: write it again and call it again), send it or close it. It
+goes to the same form as Settings → Feedback. Only for Ducky itself, never for their island.
+
 ### Where things are (routes and targets)
 
 | The user asks about | navigate | item_id | target |

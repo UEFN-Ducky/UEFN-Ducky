@@ -3802,6 +3802,19 @@
   padding: 6px 8px;
 }
 
+.message-bubble-media-actions--pictures {
+  padding: 6px 0 0;
+}
+
+.message-bubble-media-name {
+  padding: 6px 8px 0;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .message-bubble-media-actions button,
 .message-bubble-media-actions a {
   font: inherit;
@@ -6072,6 +6085,11 @@ a.web-link:focus-visible {
 .tool-card-ask-user-row--skipped .tool-card-ask-user-a {
   color: var(--muted);
   font-style: italic;
+}
+
+.tool-card-feedback-text {
+  margin: 0;
+  white-space: pre-wrap;
 }
 
 .tool-card-ask-user-empty {

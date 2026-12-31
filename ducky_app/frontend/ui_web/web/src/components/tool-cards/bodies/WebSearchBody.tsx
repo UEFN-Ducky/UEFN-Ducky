@@ -54,12 +54,18 @@ export function safeImageSrc(raw: string): string {
   return href.startsWith("https:") ? href : "";
 }
 
-/** A frame web_video saved in this chat: served by Ducky itself, never a web address.
+const CHAT_MEDIA = new RegExp(
+  "^(?:http://127\\.0\\.0\\.1:\\d+)?/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*"
+  // The address may carry its signature (`~<32 hex>/`), as view_image gives it.
+  + "(?:chat-attachments/(?:~[0-9a-f]{32}/)?[A-Za-z0-9._-]+|generated-images(?:/~[0-9a-f]{32})?)/[A-Za-z0-9._-]+$",
+);
+
+/** A file of this chat, or one agents made: served by Ducky itself, never a web address.
  *  Remote View rewrites the loopback origin to the phone panel's directory, so the
  *  same file also arrives as a same-origin path (`/…/chat-attachments/<chat>/<file>`). */
 export function safeChatMediaSrc(raw: string): string {
   const text = (raw || "").trim();
-  return /^(?:http:\/\/127\.0\.0\.1:\d+)?\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*chat-attachments\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(text) ? text : "";
+  return CHAT_MEDIA.test(text) ? text : "";
 }
 
 function hostOf(href: string): string {

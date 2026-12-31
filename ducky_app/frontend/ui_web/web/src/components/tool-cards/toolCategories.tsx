@@ -8,6 +8,7 @@ import { ScreenshotBody } from "./bodies/ScreenshotBody";
 import { SearchBody } from "./bodies/SearchBody";
 import { WebSearchBody } from "./bodies/WebSearchBody";
 import { AskUserBody } from "./bodies/AskUserBody";
+import { FeedbackBody } from "./bodies/FeedbackBody";
 import { WalkthroughBody } from "./bodies/WalkthroughBody";
 import { ShowMeBody } from "./bodies/ShowMeBody";
 
@@ -159,6 +160,13 @@ export const TOOL_CATEGORIES: ToolCategory[] = [
     label: () => "Clarify with user",
     match: (name) => name === "ducky_ask_user",
     Body: AskUserBody,
+  },
+  {
+    id: "feedback",
+    icon: () => <Icons.Chat />,
+    label: () => "Feedback for the UEFN Ducky team",
+    match: (name) => name === "ducky_feedback_card",
+    Body: FeedbackBody,
   },
   {
     id: "showme",

@@ -770,7 +770,7 @@ pub(super) async fn post(api: &Api, sender_id: &str, receiver_id: &str, body: &s
         let mut from = speaker.clone();
         from["group_path"] = json!(path);
         from["group_id_path"] = json!(ids);
-        chats::append_group_assistant(api, &hub_id, &note, &from, true).await?;
+        chats::append_group_assistant(api, &hub_id, &note, &from, true, &[]).await?;
         api.publish(vec![json!({"type": "assistant_done", "conv_id": hub_id, "author": chats::author_payload(&from), "text": note, "note": true})]);
     }
     Ok(true)

@@ -670,7 +670,11 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       if (event.note) {
         const text = (event.text ?? "").trim();
         if (!text) return state;
-        const row: ChatMessage = { id: optId(state.idSeq), role: "assistant", text, ...(event.author ? { author: event.author } : {}) };
+        const row: ChatMessage = {
+          id: optId(state.idSeq), role: "assistant", text,
+          ...(event.author ? { author: event.author } : {}),
+          ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+        };
         return reset(state, { messages: [...state.messages, row], idSeq: state.idSeq + 1, hasNewBelow: markNewBelow(state) });
       }
       // Group orchestrator may push the full reply on the event without prior

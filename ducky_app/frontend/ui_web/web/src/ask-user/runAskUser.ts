@@ -6,6 +6,7 @@
  */
 import { getApi } from "../hooks/usePanelApi";
 import type { MessageAuthorDto } from "../types/panel";
+import { feedbackPrompt } from "./feedback";
 import { getFocusedChatForAsk } from "./focusedChatForAsk";
 import {
   parseAskUserQuestions,
@@ -54,6 +55,11 @@ let orphanActiveId: string | null = null;
 let nextId = 1;
 const listeners = new Set<() => void>();
 
+/** A feedback card the person opened: no agent waits on it, so it never stands before one that does. */
+function isOwnCard(p: Pending): boolean {
+  return p.questions.some((q) => q.feedback?.own);
+}
+
 function notify(): void {
   for (const cb of listeners) cb();
 }
@@ -91,10 +97,11 @@ export function subscribeAskUser(cb: () => void): () => void {
   };
 }
 
-/** All live sessions (chat-scoped + the current orphan). */
+/** All live sessions something waits on (chat-scoped + the current orphan). */
 export function listAskUserSessions(): AskUserSession[] {
   const out: AskUserSession[] = [];
   for (const p of sessions.values()) {
+    if (isOwnCard(p)) continue;
     out.push(toSession(p, p.convId ? 0 : orphanQueueAhead()));
   }
   return out;
@@ -108,18 +115,22 @@ function matchingGroupSessions(cid: string): Pending[] {
   return out;
 }
 
-/** Active ask for a chat, if any. Exact conv first; else oldest group-hub match. */
+/**
+ * Active ask for a chat, if any. Exact conv first; else oldest group-hub match; else the
+ * feedback card the person opened there themselves.
+ */
 export function getAskUserSessionForConv(convId: string): AskUserSession | null {
   const cid = (convId || "").trim();
   if (!cid) return null;
+  let own: Pending | null = null;
   for (const p of sessions.values()) {
-    if (p.convId === cid) {
-      return toSession(p, 0);
-    }
+    if (p.convId !== cid) continue;
+    if (!isOwnCard(p)) return toSession(p, 0);
+    own ??= p;
   }
   const matching = matchingGroupSessions(cid);
-  if (!matching.length) return null;
-  return toSession(matching[0], matching.length - 1);
+  if (matching.length) return toSession(matching[0], matching.length - 1);
+  return own ? toSession(own, 0) : null;
 }
 
 export function countAskUserSessionsForConv(convId: string): number {
@@ -165,12 +176,13 @@ export function settleAskUser(
 /**
  * The composer's Send while this chat has an open question: the typed message answers it
  * (every question gets it as a written "other" answer, plus `free_text`) instead of being
- * steered or queued. Returns false when the chat has no open question: send as usual.
+ * steered or queued. Returns false when the chat has no open question: send as usual (a
+ * feedback card the person opened asks nothing).
  */
 export function answerAskUserWithMessage(convId: string, message: string): boolean {
   const text = message.trim();
   const session = text ? getAskUserSessionForConv(convId) : null;
-  if (!session) return false;
+  if (!session || session.questions.some((q) => q.feedback?.own)) return false;
   const answers: AskUserResult["answers"] = {};
   for (const q of session.questions) answers[q.id] = { selected: [], text, skipped: false };
   settleAskUser({ ok: true, answers, skipped_all: false, free_text: text }, session.id);
@@ -185,7 +197,7 @@ export function answerAskUserWithMessage(convId: string, message: string): boole
 export function markAskUserLate(convId: string): void {
   let changed = false;
   for (const p of sessions.values()) {
-    if (p.convId && p.convId === convId && !p.late) {
+    if (p.convId && p.convId === convId && !p.late && !isOwnCard(p)) {
       p.late = true;
       changed = true;
     }
@@ -207,7 +219,24 @@ export function lateAnswerText(title: string, questions: AskUserQuestion[], resu
 
 function deliverLateAnswer(p: Pending, result: AskUserResult): void {
   if (!p.convId) return;
-  void Promise.resolve(getApi()?.answer_late_question?.(p.convId, lateAnswerText(p.title, p.questions, result))).catch(() => {});
+  let text = lateAnswerText(p.title, p.questions, result);
+  const card = p.questions.find((q) => q.feedback);
+  if (card) {
+    // Sent feedback needs no agent any more; a rewrite is asked for as /suggest asks.
+    const answer = result.answers[card.id];
+    if (answer?.selected.includes("sent")) return;
+    text = feedbackPrompt(answer?.feedback ?? card.feedback!, answer?.text ?? "");
+  }
+  void Promise.resolve(getApi()?.answer_late_question?.(p.convId, text)).catch(() => {});
+}
+
+/** The ducky's version of a feedback card is here: the one it was asked to write up goes. */
+function dropOwnFeedback(chatIds: string[]): void {
+  for (const [id, p] of [...sessions]) {
+    if (!isOwnCard(p) || !chatIds.includes(p.convId)) continue;
+    sessions.delete(id);
+    p.resolve({ error: "replaced" });
+  }
 }
 
 /** The PC's request ids of every question open here (to drop the ones answered while away). */
@@ -260,6 +289,7 @@ export function runAskUser(
       resolve,
     };
     if (cid) {
+      if (questions.some((q) => q.feedback)) dropOwnFeedback([cid, ...groupIds]);
       // Keep every unanswered ask. A concurrent request cannot cancel an earlier question.
       sessions.set(pending.id, pending);
       notify();

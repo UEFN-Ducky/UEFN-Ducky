@@ -294,7 +294,7 @@ pub fn ask_tool_block_reason(name: &str, arguments: &Value, catalog: &Catalog, d
         }
     }
     let c = canonical.as_str();
-    if ASK_READ_TOOLS.contains(&c) || (plan && PLAN_BOOKKEEPING_TOOLS.contains(&c)) {
+    if ASK_READ_TOOLS.contains(&c) || c == crate::mcp::gates::FEEDBACK_CARD || (plan && PLAN_BOOKKEEPING_TOOLS.contains(&c)) {
         return String::new();
     }
     if !c.contains("__") {
