@@ -75,8 +75,24 @@ def _mod():
     return umg_mod
 
 
+def _class_name(asset: Any) -> str:
+    try:
+        return str(asset.get_class().get_name())
+    except Exception:  # noqa: BLE001 — unknown: Epic's own answer decides
+        return ""
+
+
 def _load_wbp(widget_path: str):
-    return _mod()._load_asset(widget_path)
+    """The Widget Blueprint at ``widget_path``. Another asset is refused by its class: Epic's
+    tools answer it with a bare parameter error (Dec 30 2026: 121 refused calls in one day)."""
+    asset = _mod()._load_asset(widget_path)
+    found = _class_name(asset)
+    if found and "WidgetBlueprint" not in found:
+        raise ValueError(
+            f"{widget_path} is a {found}, not a Widget Blueprint (invalid widget_path). "
+            "Find the widget with search_assets, or make one with build_widget_tree. Don't repeat this call."
+        )
+    return asset
 
 
 def _ref(obj: Any) -> str:

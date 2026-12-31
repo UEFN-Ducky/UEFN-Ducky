@@ -69,6 +69,32 @@ def author(monkeypatch):
     return mod, editors, open_now
 
 
+def _of_class(name: str) -> _Asset:
+    asset = _Asset("/Proj/UI/Thing")
+    asset.get_class = lambda: types.SimpleNamespace(get_name=lambda: name)
+    return asset
+
+
+def test_a_field_tool_names_an_asset_that_is_no_widget(author, monkeypatch):
+    mod, _, _ = author
+    asked: list[str] = []
+    asset = {"value": _of_class("Material")}
+    monkeypatch.setattr(mod, "_mod", lambda: types.SimpleNamespace(
+        _load_asset=lambda path: asset["value"],
+        _execute_tool=lambda tool, payload: asked.append(tool) or {"result": [{"name": "Score"}]}))
+    for call in (lambda: mod.list_verse_fields("/Proj/UI/Thing"),
+                 lambda: mod.add_verse_field("/Proj/UI/Thing", "Score", "int"),
+                 lambda: mod.remove_verse_field("/Proj/UI/Thing", "Score")):
+        with pytest.raises(ValueError, match="is a Material, not a Widget Blueprint"):
+            call()
+    assert asked == []  # Epic is never asked about it
+    for name in ("WidgetBlueprint", "UEFNWidgetBlueprint"):
+        asset["value"] = _of_class(name)
+        assert mod.list_verse_fields("/Proj/UI/Thing")["fields"] == [{"name": "Score"}]
+    asset["value"] = _Asset("/Proj/UI/Thing")  # a class that can't be read: Epic decides
+    assert mod.list_verse_fields("/Proj/UI/Thing")["fields"] == [{"name": "Score"}]
+
+
 def test_opens_the_editor_once_then_remembers(author):
     mod, editors, _ = author
     wbp = _Asset("/Proj/UI/UW_Shop")
