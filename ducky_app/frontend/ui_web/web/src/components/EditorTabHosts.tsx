@@ -18,9 +18,9 @@ import { dragHasOsFiles, isChatAttachDropTarget } from "../utils/osFileDrag";
 import { ScopedCss, useScopedClass } from "../utils/scopedCss";
 
 /** Tabs kept mounted (hidden) once visited: a chat keeps its history and scroll, a
- * plugin panel keeps running instead of restarting on every tab switch. The other kinds
- * are drawn only while they are their group's active tab. */
-const keepsAlive = (tab: EditorTab) => tab.kind === "chat" || tab.kind === "plugin";
+ * plugin panel or a sandbox app keeps running instead of restarting on every tab switch. The
+ * other kinds are drawn only while they are their group's active tab. */
+const keepsAlive = (tab: EditorTab) => tab.kind === "chat" || tab.kind === "plugin" || tab.kind === "sandbox-app";
 
 type HeldFocus = {
   element: HTMLElement | null;

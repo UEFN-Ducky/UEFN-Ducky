@@ -3,6 +3,7 @@ import type { ChatTab, EditorTab, EditorLayoutState, EditorWorkspaceSnapshot, Fo
 import { changesTabId, isLegacyWorkflowsTabId, workflowsTabId } from "../types/panel";
 import { getApi } from "./usePanelApi";
 import { SANDBOX_TAB_KIND, sandboxTabId } from "../navigation/openSandboxTab";
+import { SANDBOX_APP_TAB_KIND, parseSandboxAppTabId, sandboxAppTab } from "../navigation/openSandboxAppTab";
 import { subscribeAgentEvents } from "./useAgentEventBus";
 import { collectTabIds, createDefaultLayout, repairLayout } from "../utils/editorLayoutOps";
 
@@ -172,6 +173,9 @@ export function validateSnapshot(
       if (!openTabs.some((item) => item.id === sandboxTabId())) {
         openTabs.push({ id: sandboxTabId(), kind: SANDBOX_TAB_KIND, name: "Sandbox" });
       }
+    } else if (tab.kind === SANDBOX_APP_TAB_KIND) {
+      const app = parseSandboxAppTabId(tab.id);
+      if (app) openTabs.push(sandboxAppTab(app, tab.name));
     } else if (tab.kind === "ducky-profile" && tab.path) {
       openTabs.push({
         id: `ducky-profile:${tab.path}`,

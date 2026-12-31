@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
   sandbox_delete: vi.fn(async () => ({ ok: true })),
   plugin_call: vi.fn(),
   open_external_url: vi.fn(),
+  open_focus_window: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
 const remote = vi.hoisted(() => ({ on: false }));
@@ -21,6 +22,7 @@ vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api, isRemote: () => remo
 vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm }));
 vi.mock("../navigation/openSandboxTab", () => ({ requestOpenSandboxTab: openTab }));
 
+import { registerOpenSandboxAppTab } from "../navigation/openSandboxAppTab";
 import { SandboxAppsDropdown, type SandboxApp as Row } from "./SandboxAppsDropdown";
 
 afterEach(() => {
@@ -183,6 +185,25 @@ it("opens a relayed app on its open port and shows the app's own port", async ()
   expect(api.open_external_url).toHaveBeenCalledWith("http://localhost:61001");
   fireEvent.click(screen.getByTitle("Open localhost:61001 in the Browser tab"));
   expect(api.plugin_call).toHaveBeenCalledWith("browser", "open_page", { url: "localhost:61001", front: true });
+});
+
+it("opens an app in its own tab or window; the browser stays a choice", async () => {
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Chrome/143 Edg/143.0");
+  const tabs = vi.fn();
+  const stop = registerOpenSandboxAppTab(tabs);
+  const stack = { ...app({ name: "omarchy", running: true, ports: [6080] }), kind: "stack", open_ports: [6080], services: [] } as Row;
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [stack] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: "Apps · 1 running" }));
+  expect(screen.getByRole("button", { name: "Open omarchy in your browser" })).toBeTruthy();
+  fireEvent.click(screen.getByTitle("Open in its own tab"));
+  expect(tabs).toHaveBeenCalledWith({ id: "sandbox-app:c1:stack:omarchy", kind: "sandbox-app", name: "omarchy" });
+  expect(api.plugin_call).not.toHaveBeenCalled();
+  stop();
+  fireEvent.click(screen.getByRole("button", { name: "Apps · 1 running" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open omarchy in its own window" }));
+  expect(api.open_focus_window).toHaveBeenCalledWith("sandbox-app:c1:stack:omarchy", "omarchy", true);
+  vi.restoreAllMocks();
 });
 
 it("never opens a stale port: a stopped app or one with no way in", async () => {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, type ReactNode, Suspense, useCallback, useEffect, useState } from "react";
 import { ConfirmModalProvider } from "./contexts/ConfirmModalContext";
 import { PluginModelPickerHost } from "./plugin-ui/PluginModelPickerHost";
 import { installTerminalApprovals } from "./terminal/terminalApprovals";
@@ -22,6 +22,7 @@ import { VerseDiagnosticsSettingsProvider } from "./contexts/VerseDiagnosticsSet
 import { TerminalsSettingsProvider } from "./contexts/TerminalsSettingsContext";
 import { ProjectFilesSettingsProvider } from "./contexts/ProjectFilesSettingsContext";
 import { Header } from "./components/Header";
+import { ZenHeader } from "./components/ZenHeader";
 import { useUeFnLaunching } from "./components/useUeFnLaunching";
 import { initialRemoteView, REMOTE_TRACKPAD_ID } from "./components/remoteTrackpadMath";
 import { RemoteWindowSender } from "./components/RemoteWindowSender";
@@ -145,6 +146,11 @@ function AppShortcutsBridge() {
   useNavigationShortcuts(nav?.back ?? NOOP, nav?.forward ?? NOOP);
   useUndoShortcuts(undo?.undo ?? NOOP, undo?.redo ?? NOOP);
   return null;
+}
+
+/** Zen is the desktop window's: a phone has no window to make full screen. */
+function DesktopZen({ children }: { children: ReactNode }) {
+  return isRemote() ? <>{children}</> : <ZenHeader>{children}</ZenHeader>;
 }
 
 export default function App() {
@@ -278,6 +284,7 @@ export default function App() {
       <div className="app-container">
         <div id="ducky-skin-frame" className="ducky-skin-slot ducky-skin-slot--frame" aria-hidden="true" />
         <PluginCrashBanner />
+        <DesktopZen>
         <Header
           isOnline={listener.online}
           isWedged={listener.wedged}
@@ -294,6 +301,7 @@ export default function App() {
           watchWindowId={watchWindowId}
           onWatchWindowId={setWatchWindowId}
         />
+        </DesktopZen>
 
         <main className="app-main">{mainContent}</main>
         {!isRemote() ? <RemoteWindowSender /> : null}

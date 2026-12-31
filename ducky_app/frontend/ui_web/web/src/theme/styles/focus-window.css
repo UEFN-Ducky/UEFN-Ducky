@@ -159,7 +159,46 @@ body.focus-window .focus-content {
   height: 4px;
   z-index: 100000;
 }
+
+/* ── Zen in the main window: the open tabs alone. A group's row of tabs slides in with the header ── */
+body.app-zen :is(.dock-rail-shell, .dock-rail-backdrop, .window-resize-grip) {
+  display: none;
+}
+body.app-zen .editor-group {
+  position: relative;
+}
+/* They lie over the page here, so what is under them must not show through. */
+body.app-zen :is(.focus-row-slot, .editor-group-tab-bar) {
+  background: var(--bg);
+}
+body.app-zen .editor-group-tab-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  visibility: hidden;
+  transform: translateY(-100%);
+  transition: transform 0.16s ease, visibility 0s linear 0.16s;
+}
+body.app-zen.app-zen-bars .editor-group-tab-bar {
+  top: var(--app-header-height);
+  visibility: visible;
+  transform: none;
+  transition: transform 0.16s ease;
+}
+/* A sandbox app that went to zen by its own button has the monitor to itself. */
+body.app-zen .split-layout-root:has(.sandbox-app-pane.is-alone) .split-editor-pane:not(:has(.sandbox-app-pane.is-alone)),
+body.app-zen .split-layout-root:has(.sandbox-app-pane.is-alone) .split-resize-handle {
+  display: none;
+}
+body.app-zen .split-editor-pane:has(.sandbox-app-pane.is-alone) {
+  flex: 1 1 0%;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  body.app-zen .editor-group-tab-bar,
+  body.app-zen.app-zen-bars .editor-group-tab-bar,
   .focus-row-slot.is-zen,
   .focus-row-slot.is-zen.is-shown {
     transition: none;

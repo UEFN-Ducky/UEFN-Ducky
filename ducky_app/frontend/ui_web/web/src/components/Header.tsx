@@ -773,7 +773,7 @@ export function Header({
           ) : null}
         </Suspense>
 
-        <WindowControls onClose={handleClose} closeTitle="Hide to tray" />
+        <WindowControls onClose={handleClose} closeTitle="Hide to tray" zenButton={!mac} />
       </div>
       {headerMenu.menu ? (
         <ContextMenu

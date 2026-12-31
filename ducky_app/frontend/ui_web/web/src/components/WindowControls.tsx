@@ -7,7 +7,7 @@ import { setZen, useZen } from "../utils/zen";
 interface WindowControlsProps {
   onClose: () => void;
   closeTitle: string;
-  /** Adds the zen button left of Minimize (focus windows). */
+  /** Adds the zen button left of Minimize. */
   zenButton?: boolean;
 }
 

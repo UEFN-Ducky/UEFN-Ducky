@@ -16,6 +16,7 @@ import {
 } from "../types/panel";
 import { parsePluginUiTabId, pluginUiTabId } from "../plugin-ui/types";
 import { SANDBOX_TAB_KIND, sandboxTabId } from "../navigation/openSandboxTab";
+import { parseSandboxAppTabId, sandboxAppTab, type SandboxAppRef } from "../navigation/openSandboxAppTab";
 import { verseTranslatedTabId } from "../navigation/openVerseTranslatedTab";
 import { basename, isVerseFile } from "../verse-editor/utils/isVerseFile";
 import { WINDOW_ID } from "../tabs/tabRegistryClient";
@@ -86,6 +87,7 @@ export type ParsedFocusId =
   | { kind: "changes" }
   | { kind: "workflows" }
   | { kind: "sandbox" }
+  | { kind: "sandbox-app"; app: SandboxAppRef }
   | { kind: "usage"; providerId: string }
   | { kind: "plan"; chatId: string }
   | { kind: "plugin"; tabId: string; pluginId: string; panelId: string }
@@ -119,6 +121,10 @@ export function parseFocusId(focusId: string): ParsedFocusId | null {
   }
   if (id === sandboxTabId() || id.startsWith("sandbox:")) {
     return { kind: "sandbox" };
+  }
+  if (id.startsWith("sandbox-app:")) {
+    const app = parseSandboxAppTabId(id);
+    return app && { kind: "sandbox-app", app };
   }
   if (id === discordTabId() || id.startsWith("discord:")) {
     // Legacy host Discord tabs → plugin chat panel.
@@ -190,6 +196,9 @@ export function focusIdToEditorTab(focusId: string, title: string): EditorTab | 
   }
   if (parsed.kind === "sandbox") {
     return { id: sandboxTabId(), kind: SANDBOX_TAB_KIND, name: "Sandbox" };
+  }
+  if (parsed.kind === "sandbox-app") {
+    return sandboxAppTab(parsed.app, title);
   }
   if (parsed.kind === "ducky-profile") {
     return {

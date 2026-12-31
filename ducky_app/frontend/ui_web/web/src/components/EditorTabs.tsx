@@ -130,6 +130,7 @@ export function EditorTabGlyph({ tab, diagnosticErrors = 0, diagnosticWarnings =
   if (tab.kind === "changes") return <Icons.Diff />;
   if (tab.kind === "workflows") return <Icons.Workflow />;
   if (tab.kind === SANDBOX_TAB_KIND) return <Icons.Grid />;
+  if (tab.kind === "sandbox-app") return <Icons.Box />;
   if (tab.kind === "verse-translated") return <Icons.Globe />;
   if (tab.kind === "plugin") return pluginTabIcon(tab, pluginContrib);
   return <DuckyAvatar styleId={tab.duckyStyle} size={DUCKY_AVATAR_SIZES.tab} />;

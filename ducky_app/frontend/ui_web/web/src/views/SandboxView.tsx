@@ -27,6 +27,7 @@ import { Icons } from "../icons/Icons";
 import { getFocusedChatForAsk } from "../ask-user/focusedChatForAsk";
 import { requestOpenChatTab } from "../navigation/openChatReference";
 import { sandboxLimitsInfo } from "../navigation/openSandboxTab";
+import { requestOpenSandboxAppTab } from "../navigation/openSandboxAppTab";
 import { setVisibleInterval } from "../utils/visibleInterval";
 import type {
   SandboxApp,
@@ -1622,8 +1623,12 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     void load();
     return null;
   };
-  const openRow = (port: number) =>
+  /** In a tab of its own; one service of a stack, and a window that can't, get the Browser tab. */
+  const openRow = (r: SandboxRow, port: number) => {
+    const own = !r.parent_id && !!r.conv_id && ["app", "container", "stack"].includes(r.kind);
+    if (own && requestOpenSandboxAppTab({ conv_id: r.conv_id!, kind: r.kind, name: r.name }, plainName(r.name, r.conv_id))) return;
     void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}`, front: true });
+  };
 
   /** Clear deletes each sandbox's files, apps and containers; its named volumes are kept. */
   const clear = async (picked: SandboxGroup[]) => {
@@ -1738,7 +1743,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     const off = busy === r.id || busy === "bulk";
     const use = isRunning(r) ? useOf(r, services) : null;
     const secondary: RowAction[] = [];
-    if (port) secondary.push({ label: `Open ${r.name}`, title: `Open localhost:${port}`, icon: <Icons.Globe />, run: () => openRow(port) });
+    if (port) secondary.push({ label: `Open ${r.name}`, title: `Open localhost:${port}`, icon: <Icons.Globe />, run: () => openRow(r, port) });
     if (HAS_LOGS.has(r.kind)) secondary.push({ label: `Logs for ${r.name}`, title: "Logs", icon: <Icons.List />, run: () => pick({ kind: "row", id: r.id }, "logs") });
     if (HAS_TERMINAL.has(r.kind)) secondary.push({ label: `Terminal for ${r.name}`, title: "Terminal", icon: <Icons.Terminal />, run: () => pick({ kind: "row", id: r.id }, "terminal") });
     if (REMOVABLE.has(r.kind) && !nested && supports("delete")) {
@@ -1846,8 +1851,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           <span className="sandbox-tab__pane-facts">{paneFacts}</span>
         </>) : null}
         <span className="sandbox-tab__pane-actions">
-          {panePort ? (
-            <button type="button" className="sandbox-tab__btn" onClick={() => openRow(panePort)}><Icons.Globe /> Open</button>
+          {paneRow && panePort ? (
+            <button type="button" className="sandbox-tab__btn" onClick={() => openRow(paneRow, panePort)}><Icons.Globe /> Open</button>
           ) : null}
           {paneRow && LIFECYCLE.has(paneRow.kind) && isRunning(paneRow) && (paneRow.kind === "app" || supports("stop")) ? (
             <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void stopRow(paneRow)}><Icons.Stop /> Stop</button>

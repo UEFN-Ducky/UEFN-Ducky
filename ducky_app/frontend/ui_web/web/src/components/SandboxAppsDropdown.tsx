@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { confirmFromHost } from "../contexts/ConfirmModalContext";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { requestOpenSandboxTab } from "../navigation/openSandboxTab";
+import { canShowSandboxApp, openSandboxAppWindow, requestOpenSandboxAppTab } from "../navigation/openSandboxAppTab";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { Icons } from "../icons/Icons";
 import type { SandboxApp as PanelSandboxApp } from "../types/panel";
@@ -192,6 +193,9 @@ export function SandboxAppsDropdown() {
   };
   // front: the person's own click brings the Browser tab up (an agent's open stays behind their tab).
   const openHere = (port: number) => void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}`, front: true });
+  /** What its own tab and window are named by. */
+  const refOf = (a: SandboxApp) => ({ conv_id: a.conv_id, kind: a.kind ?? "app", name: a.name });
+  const ownTab = canShowSandboxApp();
   const openOutside = (port: number) => void getApi()?.open_external_url?.(`http://localhost:${port}`);
   // Stop with each row's own method: apps by pid, container kinds by name (kept, not removed).
   const stopRow = (a: SandboxApp) =>
@@ -367,9 +371,13 @@ export function SandboxAppsDropdown() {
                 aria-label={`Select ${shownName(app)}`}
                 onChange={(e) => toggle(id, (e.nativeEvent as MouseEvent).shiftKey)} />
               <button type="button" className="terminal-header-item-main" disabled={!port}
-                title={port ? `Open localhost:${port} in the Browser tab`
+                title={port ? (ownTab ? "Open in its own tab" : `Open localhost:${port} in the Browser tab`)
                   : app.running ? "Its port can't be reached from this PC" : "Run it to open it"}
-                onClick={() => { if (port) { openHere(port); setOpen(false); } }}>
+                onClick={() => {
+                  if (!port) return;
+                  if (!requestOpenSandboxAppTab(refOf(app), shownName(app))) openHere(port);
+                  setOpen(false);
+                }}>
                 <AppIcon app={app} />
                 <span className="sandbox-app-text">
                   <span className="terminal-header-item-name">
@@ -398,6 +406,13 @@ export function SandboxAppsDropdown() {
                 aria-label={`Logs of ${shownName(app)}`} onClick={() => openInTab(app, "logs")}>
                 <Icons.List />
               </button>
+              {port && ownTab ? (
+                <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Open in its own window"
+                  aria-label={`Open ${shownName(app)} in its own window`}
+                  onClick={() => { openSandboxAppWindow(refOf(app), shownName(app)); setOpen(false); }}>
+                  <Icons.WindowRestore />
+                </button>
+              ) : null}
               {port ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Open in your browser"
                   aria-label={`Open ${shownName(app)} in your browser`} onClick={() => openOutside(port)}>

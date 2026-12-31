@@ -20,6 +20,8 @@ import {
   sandboxLimitsInfo,
   takeSandboxTarget,
 } from "../navigation/openSandboxTab";
+import { SANDBOX_APP_TAB_KIND } from "../navigation/openSandboxAppTab";
+import { SandboxAppPane } from "./SandboxAppPane";
 import type { BudgetPatch, LimitsInfo } from "../views/sandbox/LimitsPopover";
 
 const ChangesView = lazy(() => import("./changes/ChangesView").then((m) => ({ default: m.ChangesView })));
@@ -232,6 +234,11 @@ export const EditorTabContent = memo(function EditorTabContent({
   }
   if (activeTab.kind === SANDBOX_TAB_KIND) {
     return <SandboxTabPane />;
+  }
+  if (activeTab.kind === SANDBOX_APP_TAB_KIND) {
+    return (
+      <SandboxAppPane key={activeTab.id} tabId={activeTab.id} title={activeTab.name} visible={visible} ownWindow={variant === "focus"} />
+    );
   }
   if (activeTab.kind === "plugin") {
     return (

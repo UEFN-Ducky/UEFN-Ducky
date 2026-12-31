@@ -381,7 +381,8 @@ export type EditorTabKind =
   | "ducky-profile"
   | "changes"
   | "workflows"
-  | "sandbox";
+  | "sandbox"
+  | "sandbox-app";
 
 export interface EditorTab {
   id: string;
