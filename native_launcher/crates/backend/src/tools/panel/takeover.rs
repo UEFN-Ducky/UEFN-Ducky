@@ -49,12 +49,6 @@ const MOUSE: [(&str, &str); 6] = [
     ("fortnite_client_move", "move your player in Fortnite"),
 ];
 
-/// Every tool that may wait for this card (`mcp::limits` gives them no time limit).
-pub const TOOLS: [&str; 11] = [
-    "ducky_ui_show", "ducky_walkthrough_run", "tour_workflow", "show_workflow", "uefn_window_click", "uefn_window_key",
-    "uefn_popup_press", "dismiss_uefn_modal", "ducky_app_popup_press", "fortnite_client_move", "ducky_app_popups",
-];
-
 fn cut(text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= 80 { text } else { format!("{}…", text.chars().take(79).collect::<String>()) }
@@ -279,8 +273,7 @@ mod tests {
     #[test]
     fn every_tool_that_may_ask_waits_as_long_as_the_person_needs() {
         let asks: Vec<&str> = SCREEN.into_iter().chain(MOUSE.into_iter().map(|(name, _)| name)).chain(["ducky_app_popups"]).collect();
-        assert!(asks.iter().all(|tool| TOOLS.contains(tool)) && asks.len() == TOOLS.len());
-        for tool in TOOLS {
+        for tool in asks {
             assert!(crate::mcp::limits::WAITS_BY_DESIGN.contains(&tool), "{tool}");
         }
         assert!(ask::person_only(&json!({"id": QUESTION_ID})));
