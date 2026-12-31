@@ -1,6 +1,7 @@
 """AppRun --install-integration / --uninstall [--purge] in a throwaway HOME."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -81,11 +82,10 @@ def test_install_then_uninstall_keeps_only_user_data(appdir: Path, tmp_path: Pat
     _run(appdir, home, "--install-integration")
     entry = home / ".local" / "share" / "applications" / "uefn-ducky.desktop"
     text = entry.read_text(encoding="utf-8")
-    # Same Exec line the app writes on its next start (no churn between the two).
-    sys.path.insert(0, str(HERE.parents[2] / "ducky_app"))
-    from frontend.open_files import desktop_exec_quote
-
-    assert f"Exec={desktop_exec_quote(str(home / 'Apps' / 'UEFN Ducky.AppImage'))} %U\n" in text
+    # Same Exec line the app writes on its next start (no churn between the two): the path has a
+    # space, so it is quoted (native_launcher/crates/autostart, desktop_exec_quote).
+    quoted = re.sub(r'(["`$\\])', r"\\\1", str(home / "Apps" / "UEFN Ducky.AppImage"))
+    assert f'Exec="{quoted}" %U\n' in text
     assert (home / ".local/share/icons/hicolor/256x256/apps/uefn-ducky.png").is_file()
 
     out = _run(appdir, home, "--uninstall")
