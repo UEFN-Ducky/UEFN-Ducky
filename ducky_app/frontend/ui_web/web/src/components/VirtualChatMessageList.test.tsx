@@ -537,14 +537,87 @@ it("formats today as a time and another day with its date", () => {
   expect(formatMessageTime(before, now)).toContain(formatMessageTime(today, now));
 });
 
-it("mounts at most 60 replies of a 500-message turn and adds 60 when the sentinel scrolls into view", () => {
-  const observers: Array<{ cb: IntersectionObserverCallback; el?: Element }> = [];
-  vi.stubGlobal("IntersectionObserver", class {
-    entry: { cb: IntersectionObserverCallback; el?: Element };
-    constructor(cb: IntersectionObserverCallback) { this.entry = { cb }; observers.push(this.entry); }
-    observe(el: Element) { this.entry.el = el; }
-    disconnect() { observers.splice(observers.indexOf(this.entry), 1); }
+/** A list in a 600 px view over `height` px of content (jsdom lays nothing out). */
+function inView(height: number) {
+  const scroller = document.querySelector<HTMLElement>(".virtual-chat-message-list-scroller")!;
+  Object.defineProperties(scroller, {
+    scrollHeight: { value: height, configurable: true },
+    clientHeight: { value: 600, configurable: true },
+    scrollTop: { value: 0, writable: true, configurable: true },
   });
+  scroller.getBoundingClientRect = () => ({ top: 0, bottom: 600, left: 0, right: 400, width: 400, height: 600, x: 0, y: 0, toJSON: () => "" });
+  return scroller;
+}
+
+describe("older messages", () => {
+  afterEach(cleanup);
+  const chat = () => buildHistory(3);
+
+  it("are asked for by the wheel at the very top, where the browser sends no scroll event", () => {
+    const onReachTop = vi.fn();
+    render(<VirtualChatMessageList {...listProps(chat())} onReachTop={onReachTop} />);
+    const scroller = inView(5000);
+    fireEvent.wheel(scroller, { deltaY: -100 });
+    expect(onReachTop).toHaveBeenCalledTimes(1);
+  });
+
+  it("go on coming while the page is too short to scroll, and stop once it isn't", () => {
+    const onReachTop = vi.fn();
+    const props = { ...listProps(chat()), onReachTop };
+    const view = render(<VirtualChatMessageList {...props} />);
+    inView(500);
+    view.rerender(<VirtualChatMessageList {...props} olderState="loading" />);
+    expect(onReachTop).not.toHaveBeenCalled(); // one is on its way
+    view.rerender(<VirtualChatMessageList {...props} olderState="idle" />);
+    expect(onReachTop).toHaveBeenCalledTimes(1);
+    inView(5000);
+    view.rerender(<VirtualChatMessageList {...props} olderState="loading" />);
+    view.rerender(<VirtualChatMessageList {...props} olderState="idle" />);
+    expect(onReachTop).toHaveBeenCalledTimes(1); // following the end of a list that scrolls
+  });
+
+  it("wait for the reader after a page failed, and offer to try again", () => {
+    const onReachTop = vi.fn();
+    const props = { ...listProps(chat()), onReachTop };
+    const view = render(<VirtualChatMessageList {...props} />);
+    const scroller = inView(500);
+    view.rerender(<VirtualChatMessageList {...props} olderState="error" />);
+    expect(onReachTop).not.toHaveBeenCalled();
+    fireEvent.click(view.getByText(/Try again/));
+    expect(onReachTop).toHaveBeenCalledTimes(1);
+    fireEvent.wheel(scroller, { deltaY: -100 });
+    expect(onReachTop).toHaveBeenCalledTimes(2);
+  });
+
+  it("keep the turn on screen when the loaded part was all one agent turn", async () => {
+    const reply = (i: number): ChatRow => ({ kind: "bubble", id: `r${i}`, role: "assistant", text: `reply ${i}` });
+    const props = listProps([reply(8), reply(9)]);
+    const view = render(<VirtualChatMessageList {...props} />);
+    const scroller = inView(1600);
+    fireEvent.wheel(scroller, { deltaY: -100 });
+    fireEvent.scroll(scroller);
+    await act(() => new Promise((done) => requestAnimationFrame(() => done())));
+    inView(1600 + 20 * 800);
+    const older = [...buildHistory(20), { kind: "bubble" as const, id: "q", role: "user" as const, text: "go" }, reply(7)];
+    view.rerender(<VirtualChatMessageList {...props} rows={[...older, reply(8), reply(9)]} />);
+    expect(view.container.textContent).toContain("reply 9");
+    expect(view.container.textContent).not.toContain("q0");
+  });
+
+  it("a dot of a message that isn't loaded asks for the rows up to it", () => {
+    const onReachTop = vi.fn();
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    render(<VirtualChatMessageList {...listProps(chat())} onReachTop={onReachTop} earlierTurns={[{ id: 0, text: "the first one" }]} />);
+    const track = document.querySelector("[data-chat-scroll-peek-track]")!;
+    expect(document.querySelectorAll(".chat-scroll-peek-tick")).toHaveLength(4);
+    fireEvent.click(track, { clientY: -1000 });
+    expect(document.querySelector("[data-chat-scroll-peek-card]")?.textContent).toContain("the first one");
+    expect(onReachTop).toHaveBeenCalledWith(0);
+    vi.restoreAllMocks();
+  });
+});
+
+it("mounts at most 60 replies of a 500-message turn and adds 60 as the reader comes near the top", () => {
   Object.defineProperty(HTMLElement.prototype, "scrollTo", { value: noop, configurable: true });
   const rows: ChatRow[] = [{ kind: "bubble", id: "q", role: "user", text: "swarm" }];
   for (let i = 0; i < 500; i++) rows.push({ kind: "bubble", id: `a${i}`, role: "assistant", text: `reply ${i}` });
@@ -552,15 +625,14 @@ it("mounts at most 60 replies of a 500-message turn and adds 60 when the sentine
   const replies = () => document.querySelectorAll(".virtual-chat-turn-response > .virtual-chat-message-list-row").length;
   expect(replies()).toBe(60);
   expect(document.querySelector("[data-show-earlier]")?.textContent).toContain("440");
-  const fire = (isIntersecting: boolean) => act(() => {
-    for (const o of [...observers]) o.cb([{ isIntersecting, target: o.el } as IntersectionObserverEntry], {} as IntersectionObserver);
-  });
-  fire(true); // initial mount report: ignored
+  const scroller = inView(5000);
+  fireEvent.wheel(scroller, { deltaY: 100 }); // still at the end
   expect(replies()).toBe(60);
-  fire(true); // reader scrolled up to it
+  fireEvent.wheel(scroller, { deltaY: -100 });
   expect(replies()).toBe(120);
+  fireEvent.wheel(scroller, { deltaY: -100 }); // and again without a scroll in between
+  expect(replies()).toBe(180);
   cleanup();
-  vi.unstubAllGlobals();
 });
 
 it("opens an offscreen tool's chunk when activity is requested before history loads", () => {

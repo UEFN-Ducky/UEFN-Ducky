@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import type { ChatTurn } from "./chatMessageGroups";
 import {
   flattenPeekText,
-  indexAtFraction,
   indexAtOffset,
   peekLinesForTurn,
   turnOffsetsFromChunkHeights,
@@ -45,27 +44,20 @@ describe("chatScrollPeek", () => {
     expect(turnOffsetsFromChunkHeights([800, 400], 2, 3)).toEqual([0, 400, 800]);
   });
 
-  it("maps a Y and a fraction onto a turn index", () => {
+  it("maps a Y onto a turn index", () => {
     expect(indexAtOffset([0, 400, 800], 400)).toBe(1);
     expect(indexAtOffset([0, 400, 800], 799)).toBe(1);
-    expect(indexAtFraction(0, 10)).toBe(0);
-    expect(indexAtFraction(0.99, 10)).toBe(9);
-    expect(indexAtFraction(1, 10)).toBe(9);
   });
 
   it("packs ticks at a tight gap instead of stretching the stack", () => {
-    const layout = peekTickLayout(8, 800, 3);
-    expect(layout.indexes).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
-    expect(layout.stackH).toBe(21);
-    expect(layout.gap).toBe(3);
-    expect(layout.start).toBe((800 - 21) / 2);
+    expect(peekTickLayout(8, 800, 3, 0)).toEqual({ first: 0, shown: 8, maxFirst: 0, start: (800 - 21) / 2, stackH: 21 });
+    expect(peekTickLayout(1, 800, 12, 0)).toEqual({ first: 0, shown: 1, maxFirst: 0, start: 400, stackH: 0 });
   });
 
-  it("thins ticks that would stack closer than the gap", () => {
-    const layout = peekTickLayout(100, 40, 5);
-    expect(layout.indexes[0]).toBe(0);
-    expect(layout.indexes[layout.indexes.length - 1]).toBe(99);
-    expect(layout.indexes.length).toBeLessThan(100);
-    expect(layout.stackH).toBeLessThanOrEqual(40);
+  it("shows a run of the dots when they don't all fit, and every dot can be in it", () => {
+    const top = peekTickLayout(100, 40, 5, -3);
+    expect(top).toMatchObject({ first: 0, shown: 9, maxFirst: 91, stackH: 40 });
+    expect(peekTickLayout(100, 40, 5, 500).first).toBe(91);
+    expect(peekTickLayout(100, 40, 5, 50).first).toBe(50);
   });
 });

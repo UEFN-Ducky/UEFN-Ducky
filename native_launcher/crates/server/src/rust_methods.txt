@@ -272,6 +272,7 @@ live_team_invite
 live_team_join
 live_team_leave
 load_appearance_profile
+load_chat_turns
 load_messages
 load_tool_file_edits
 load_tool_result

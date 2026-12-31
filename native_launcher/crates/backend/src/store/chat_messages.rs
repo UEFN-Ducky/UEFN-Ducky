@@ -334,6 +334,27 @@ impl Chats {
             .await
     }
 
+    /// What `pick` takes from each message of the chat, oldest first, from one snapshot
+    /// ([`messages::each_said`]: big tool results are never opened, and one message is held
+    /// at a time). Empty when the chat isn't this account's.
+    pub async fn messages_pick<T, F>(&self, who: Who, conv_id: String, pick: F) -> Result<Vec<T>>
+    where
+        T: Send + 'static,
+        F: Fn(i64, Value) -> Vec<T> + Send + 'static,
+    {
+        self.store
+            .readers
+            .read(move |conn| {
+                let _snapshot = conn.unchecked_transaction()?;
+                let mut out = Vec::new();
+                if msg_rev(conn, &conv_id, &who.id)?.is_some() {
+                    messages::each_said(conn, &conv_id, &who, |seq, message| out.extend(pick(seq, message)))?;
+                }
+                Ok(out)
+            })
+            .await
+    }
+
     /// A page for the chat view (`repos/chat_display.py`): `(seq, last seq, message)`,
     /// newest first, at most `limit` from `before_seq` (or the end) back, from one
     /// snapshot. Empty when the chat isn't this account's.

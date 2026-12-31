@@ -66,35 +66,23 @@ export function indexAtOffset(offsets: readonly number[], y: number): number {
   return i;
 }
 
-export function indexAtFraction(frac: number, count: number): number {
-  if (count <= 0) return -1;
-  const f = Math.min(1, Math.max(0, frac));
-  return Math.min(count - 1, Math.floor(f * count));
-}
-
 export type PeekTickLayout = {
-  indexes: number[];
+  /** Index of the first dot shown, and how many are. */
+  first: number;
+  shown: number;
+  /** The highest `first` there is (0: they all fit). */
+  maxFirst: number;
+  /** Top of the first dot, and the height from the first to the last. */
   start: number;
-  gap: number;
   stackH: number;
 };
 
-/** Short dashes packed at a fixed gap and centered — never stretched to fill the pane. */
-export function peekTickLayout(
-  count: number,
-  trackPx: number,
-  gapPx = 3,
-): PeekTickLayout {
-  if (count <= 0 || trackPx <= 0) return { indexes: [], start: 0, gap: 0, stackH: 0 };
-  const maxFit = Math.max(1, Math.floor(trackPx / gapPx) + 1);
-  const n = Math.min(count, maxFit);
-  const indexes: number[] = [];
-  for (let s = 0; s < n; s++) {
-    const i = n === 1 ? 0 : Math.round((s / (n - 1)) * (count - 1));
-    if (indexes.length === 0 || indexes[indexes.length - 1] !== i) indexes.push(i);
-  }
-  const shown = indexes.length;
-  const stackH = Math.min(trackPx, Math.max(0, (shown - 1) * gapPx));
-  const gap = shown > 1 ? stackH / (shown - 1) : 0;
-  return { indexes, start: (trackPx - stackH) / 2, gap, stackH };
+/** Dots at a fixed pitch, centered. When they don't all fit, the run of them that starts at
+ *  `first`: every message keeps its own dot, none is thinned out. */
+export function peekTickLayout(count: number, trackPx: number, gapPx: number, first: number): PeekTickLayout {
+  if (count <= 0 || trackPx <= 0) return { first: 0, shown: 0, maxFirst: 0, start: 0, stackH: 0 };
+  const shown = Math.min(count, Math.floor(trackPx / gapPx) + 1);
+  const maxFirst = count - shown;
+  const stackH = (shown - 1) * gapPx;
+  return { first: Math.min(maxFirst, Math.max(0, first)), shown, maxFirst, start: (trackPx - stackH) / 2, stackH };
 }

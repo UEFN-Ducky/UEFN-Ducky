@@ -340,6 +340,39 @@ pub fn message(body: &str, fmt: i64, who: &Who, parts: &mut PartReader) -> rusql
     Ok(Some(value))
 }
 
+/// Is this stored field (its path, then its digest) something said: a block's text, or a
+/// person's own message?
+fn is_said(reference: &Value, by_person: bool) -> bool {
+    let steps = reference.as_array().map(Vec::as_slice).unwrap_or_default();
+    match steps {
+        [field, _digest] => by_person && (field == "text" || field == "content"),
+        [.., field, _digest] => field == "text",
+        _ => false,
+    }
+}
+
+/// Every message of the chat to `each`, oldest first and one at a time, with its large
+/// fields read only where they are something said: a chat's big tool results stay sealed.
+pub fn each_said(conn: &Connection, conv_id: &str, who: &Who, mut each: impl FnMut(i64, Value)) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT seq, id, body, fmt FROM messages WHERE conv_id=?1 ORDER BY seq")?;
+    let mut rows = stmt.query(params![conv_id])?;
+    while let Some(r) = rows.next()? {
+        let (seq, id, body, fmt): (i64, i64, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let Ok(mut value) = serde_json::from_str::<Value>(&opened(&body, who)?) else { continue };
+        if fmt == FMT_PARTS {
+            let by_person = value["m"]["role"] == "user";
+            if let Some(refs) = value.get_mut("x").and_then(Value::as_array_mut) {
+                refs.retain(|reference| is_said(reference, by_person));
+            }
+            let mut parts = PartReader::of_message(conn, who, id);
+            let Some(message) = decode_parts(value, &mut |digest| parts.text(digest))? else { continue };
+            value = message;
+        }
+        each(seq, value);
+    }
+    Ok(())
+}
+
 /// The transcript from seq `start` (to `stop`, exclusive) as (seq, row hash, message).
 /// A row that is not a message is left out.
 pub fn messages(conn: &Connection, conv_id: &str, who: &Who, start: i64, stop: Option<i64>) -> rusqlite::Result<Vec<(i64, String, Value)>> {

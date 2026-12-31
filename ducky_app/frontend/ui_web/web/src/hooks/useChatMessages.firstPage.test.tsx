@@ -59,4 +59,31 @@ describe("opening a 900-message chat", () => {
     // Never the whole chat in one reply.
     expect(api.load_messages.mock.calls.every((call) => call[2] === 80 || call[2] === 300)).toBe(true);
   });
+
+  it("loads every page up to a message, also when asked while a page is on its way, and says when one fails", async () => {
+    const all: ChatMessage[] = Array.from({ length: 2000 }, (_, k) => ({ id: k * 1000, role: "user", text: `m${k}` }));
+    let broken = false;
+    api.load_messages.mockReset().mockImplementation(async (_id, before, limit) => {
+      if (broken) throw new Error("gone");
+      const end = before == null ? all.length : all.findIndex((m) => m.id === before);
+      return all.slice(Math.max(0, end - (limit ?? 0)), end);
+    });
+    const { result } = renderHook(() => useChatMessages("far-chat", true, false));
+    await waitFor(() => expect(result.current.messages).toHaveLength(80));
+
+    broken = true;
+    await act(async () => { await result.current.loadOlder(); });
+    expect(result.current.olderState).toBe("error");
+    expect(result.current.messages).toHaveLength(80);
+
+    broken = false;
+    await act(async () => {
+      const page = result.current.loadOlder();
+      void result.current.loadOlder(1_000_000);
+      await page;
+    });
+    expect(result.current.olderState).toBe("idle");
+    expect(result.current.messages[0].id).toBe(720_000);
+    expect(result.current.messages).toHaveLength(1280);
+  });
 });

@@ -5,6 +5,7 @@ import {
   findChatMatch,
   findMatchRange,
   markChatMatch,
+  ROW_ID_STEP,
   useChatMatchTarget,
   type ChatMatchPlace,
 } from "../navigation/chatMatch";
@@ -53,6 +54,8 @@ import {
 
 import { turnEndLabel } from "../utils/turnEnd";
 import { ChatCollapseScopeProvider } from "../hooks/useChatCollapseState";
+import type { OlderState } from "../hooks/useChatMessages";
+import type { SavedTurn } from "../hooks/useChatTurnIndex";
 import { useStickyQuestions } from "../hooks/useStickyQuestions";
 import { DOCK_LAYOUT_IDLE_EVENT, dockLayoutBusy } from "../workspace/dockLayoutEvents";
 
@@ -107,8 +110,12 @@ interface VirtualChatMessageListProps {
   /** Resume the last interrupted assistant turn in place. */
   onContinue?: () => void;
   onAtBottomChange: (atBottom: boolean) => void;
-  /** The reader scrolled to the top: show older saved rows above, if there are any. */
-  onReachTop?: () => void;
+  /** The reader came near the top: show older saved rows above, if there are any (up to the
+   *  row `until`, when given). */
+  onReachTop?: (until?: number) => void;
+  olderState?: OlderState;
+  /** The person's messages above the loaded rows, for the dots. */
+  earlierTurns?: readonly SavedTurn[];
   onJumpToLatest: () => void;
   onOpenChat: (chat: ChatTab) => void;
   onStopLinked: (childConvId: string) => void;
@@ -128,8 +135,11 @@ interface VirtualChatMessageListProps {
   translateMessages?: boolean;
 }
 
-/** Closer than this to the top asks for older rows. */
+/** Closer than this to the top (or two views, if that is more) asks for older rows, so they
+ *  are there before the reader is. */
 const REACH_TOP_PX = 400;
+
+const NO_TURNS: readonly SavedTurn[] = [];
 
 /** Fixed breathing room below the last turn. */
 const BOTTOM_SPACER_MIN_PX = 24;
@@ -232,6 +242,10 @@ interface ChatRowEnv {
   activityFocusText: string;
   onOpenPlan?: () => void;
   onStopTrackingPlan?: () => void | Promise<void>;
+  /** Is the list following its end (not a reader further up)? */
+  isFollowing: () => boolean;
+  /** Remember what the reader sees; the returned call puts it back after rows went in above. */
+  holdPlace: () => () => void;
 }
 
 const ChatRowEnvContext = createContext<ChatRowEnv | null>(null);
@@ -425,6 +439,8 @@ interface ChatTurnViewProps {
   showPlan: boolean;
   /** Row id inside this turn a search hit opened: mounted even above the shown tail. */
   revealRowId: string | null;
+  /** Row id inside this turn the reader was at when older rows came: stays mounted too. */
+  heldRowId: string | null;
 }
 
 /**
@@ -439,6 +455,7 @@ const ChatTurnView = memo(function ChatTurnView({
   continueRowId,
   showPlan,
   revealRowId,
+  heldRowId,
 }: ChatTurnViewProps) {
   const env = useChatRowEnv();
   const [planOpen, setPlanOpen] = useState(false);
@@ -449,11 +466,29 @@ const ChatTurnView = memo(function ChatTurnView({
   const need = Math.max(
     0,
     ...turn.responses.map((row, i) =>
-      row.id === revealRowId || (toolTarget && rowHasTool(row, toolTarget.toolId)) ? turn.responses.length - i : 0,
+      row.id === revealRowId || row.id === heldRowId || (toolTarget && rowHasTool(row, toolTarget.toolId)) ? turn.responses.length - i : 0,
     ),
   );
-  const firstShown = Math.max(0, turn.responses.length - Math.max(shownRows, need));
-  const showEarlier = useCallback(() => setShownRows((n) => n + TURN_ROW_PAGE), []);
+  let firstShown = Math.max(0, turn.responses.length - Math.max(shownRows, need));
+  const { isFollowing, holdPlace } = env;
+  // While a reader is further up, new rows at the end never push out the ones they read.
+  const firstRowIdRef = useRef<string | null>(null);
+  if (firstShown > 0 && firstRowIdRef.current !== null && !isFollowing()) {
+    const at = turn.responses.findIndex((row) => row.id === firstRowIdRef.current);
+    if (at >= 0 && at < firstShown) firstShown = at;
+  }
+  firstRowIdRef.current = turn.responses[firstShown]?.id ?? null;
+  const shownCountRef = useRef(0);
+  shownCountRef.current = turn.responses.length - firstShown;
+  const putBackRef = useRef<(() => void) | null>(null);
+  const showEarlier = useCallback(() => {
+    putBackRef.current = holdPlace();
+    setShownRows(shownCountRef.current + TURN_ROW_PAGE);
+  }, [holdPlace]);
+  useLayoutEffect(() => {
+    putBackRef.current?.();
+    putBackRef.current = null;
+  }, [shownRows]);
   const lastRow = turn.responses[turn.responses.length - 1];
   const answered = lastRow?.kind === "bubble" && lastRow.role === "assistant" && !lastRow.isStreaming && !!lastRow.text?.trim();
   // Every tool of the finished turn, so its Show me buttons repeat under the answer.
@@ -517,27 +552,20 @@ const ChatTurnView = memo(function ChatTurnView({
   );
 });
 
-/** Loads TURN_ROW_PAGE more replies when it scrolls into view (or is clicked). */
+/** Shows TURN_ROW_PAGE more replies: the list presses it as the reader comes near (askOlder). */
 function ShowEarlierSentinel({ hidden, onShow }: { hidden: number; onShow: () => void }) {
-  const ref = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || typeof IntersectionObserver === "undefined") return;
-    // The first callback reports the mount position (top of a not-yet-scrolled
-    // list), not the reader scrolling up to it, so only later ones load more.
-    let primed = false;
-    const io = new IntersectionObserver((entries) => {
-      if (primed && entries.some((e) => e.isIntersecting)) onShow();
-      primed = true;
-    });
-    io.observe(el);
-    return () => io.disconnect();
-  }, [hidden, onShow]);
   return (
-    <button ref={ref} type="button" className="virtual-chat-show-earlier" data-show-earlier onClick={onShow}>
+    <button type="button" className="virtual-chat-show-earlier" data-show-earlier onClick={onShow}>
       Show earlier ({hidden})
     </button>
   );
+}
+
+/** A drawn row's box, read from the element around it: a row out of view is skipped by the
+ *  browser (content-visibility), and reading anything inside it lays that row out first, 0.3 s
+ *  for a long turn. */
+function rowBox(row: HTMLElement): DOMRect {
+  return (row.parentElement ?? row).getBoundingClientRect();
 }
 
 function rowHasTool(row: ChatRow, toolId: string): boolean {
@@ -567,25 +595,28 @@ function turnIndexOfQuery(turns: ChatTurn[], rowId: string | null): number {
 }
 
 const MeasuredChunk = memo(function MeasuredChunk({
+  id,
   index,
   onHeight,
   children,
 }: {
+  /** The chunk's turn: its height is kept under it. */
+  id: string;
   index: number;
-  onHeight: (index: number, height: number) => void;
+  onHeight: (id: string, height: number) => void;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const report = () => onHeight(index, el.offsetHeight);
+    const report = () => onHeight(id, el.offsetHeight);
     report();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(report);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [index, onHeight]);
+  }, [id, onHeight]);
   return (
     <div ref={ref} className="virtual-chat-chunk" data-chat-chunk={index}>
       {children}
@@ -636,6 +667,8 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       onContinue,
       onAtBottomChange,
       onReachTop,
+      olderState = "idle",
+      earlierTurns = NO_TURNS,
       onJumpToLatest,
       onOpenChat,
       onStopLinked,
@@ -666,8 +699,11 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
      */
     const followingRef = useRef(true);
     const heightsRef = useRef<number[]>([]);
+    /** Measured heights by turn id: older turns coming in above never mix them up. */
+    const turnHeightsRef = useRef(new Map<string, number>());
+    const turnIndexRef = useRef(new Map<string, number>());
     const hadViewportRef = useRef(false);
-    const applyWindowRef = useRef<() => void>(() => {});
+    const applyWindowRef = useRef<() => unknown>(() => {});
     const [win, setWin] = useState<{ start: number; end: number }>(() =>
       tailWindow(Math.ceil(groupChatRowsIntoTurns(rows).length / CHUNK_TURNS)),
     );
@@ -678,13 +714,97 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
     const scrollPositionRef = useRef({ top: 0, height: 0, viewport: 0 });
     const followFrameRef = useRef(0);
     const matchJumpRef = useRef(0);
+    /** A dot of a message that isn't loaded yet: shown once its rows are here. */
+    const pendingTurnRef = useRef<string | null>(null);
     const stopMatchJump = useCallback(() => {
+      pendingTurnRef.current = null;
       if (matchJumpRef.current) cancelAnimationFrame(matchJumpRef.current);
       matchJumpRef.current = 0;
     }, []);
     useEffect(() => stopMatchJump, [stopMatchJump]);
     const onReachTopRef = useRef(onReachTop);
     onReachTopRef.current = onReachTop;
+    const olderStateRef = useRef(olderState);
+    olderStateRef.current = olderState;
+
+    /** What the reader sees now: each drawn row in view with its distance from the top. */
+    const rowsInView = useCallback((): { id: string; top: number; question: boolean }[] => {
+      const scroller = scrollerElRef.current;
+      const content = contentElRef.current;
+      if (!scroller || !content || scroller.clientHeight <= 0) return [];
+      const view = scroller.getBoundingClientRect();
+      const seen: { id: string; top: number; question: boolean }[] = [];
+      for (const el of content.querySelectorAll<HTMLElement>("[data-chat-row-id]")) {
+        const box = rowBox(el);
+        if (box.bottom <= view.top || box.top >= view.bottom) continue;
+        // A question can stick to the top of the view: it says where the reader is only when alone.
+        const question = el.classList.contains("virtual-chat-message-list-query");
+        seen.push({ id: el.dataset.chatRowId ?? "", top: box.top - view.top, question });
+      }
+      return seen.sort((a, b) => Number(a.question) - Number(b.question));
+    }, []);
+    const putBack = useCallback((seen: readonly { id: string; top: number }[]): boolean => {
+      const scroller = scrollerElRef.current;
+      const content = contentElRef.current;
+      if (!scroller || !content || !seen.length) return false;
+      const drawn = new Map<string, HTMLElement>();
+      for (const el of content.querySelectorAll<HTMLElement>("[data-chat-row-id]")) drawn.set(el.dataset.chatRowId ?? "", el);
+      const row = seen.find((one) => drawn.has(one.id));
+      if (!row) return false;
+      const view = scroller.getBoundingClientRect();
+      const moved = rowBox(drawn.get(row.id)!).top - view.top - row.top;
+      const zoom = view.height / scroller.offsetHeight || 1; // Ctrl+wheel zoom scales the boxes
+      if (Math.abs(moved) > 0.5) scroller.scrollTop += moved / zoom;
+      scrollPositionRef.current = { top: scroller.scrollTop, height: scroller.scrollHeight, viewport: scroller.clientHeight };
+      return true;
+    }, []);
+    /** What a reader further up saw at the last scroll or size change, and the scroll position then. */
+    const lastSeenRef = useRef<{ top: number; seen: { id: string; top: number }[] } | null>(null);
+    const noteSeen = useCallback(() => {
+      lastSeenRef.current = followingRef.current ? null : { top: scrollerElRef.current?.scrollTop ?? 0, seen: rowsInView() };
+    }, [rowsInView]);
+    /** Rows above got another height and the browser left the scroll position as it was: it skips
+     *  its own correction in a frame where a script scrolled. When it did correct, or the reader
+     *  scrolled, the position is another one and nothing is done here. */
+    const undoShift = useCallback(() => {
+      const last = lastSeenRef.current;
+      if (last && !followingRef.current && scrollerElRef.current?.scrollTop === last.top) putBack(last.seen);
+    }, [putBack]);
+    const holdPlace = useCallback(() => {
+      const seen = followingRef.current ? [] : rowsInView();
+      return () => { putBack(seen); };
+    }, [putBack, rowsInView]);
+    const isFollowing = useCallback(() => followingRef.current, []);
+
+    /**
+     * The one place that brings in more above: called for every scroll, size change, new page
+     * and upward input. At the very top, or with a page too short to scroll, the browser sends
+     * no scroll event, so waiting for one left the reader stuck there. `pressed`: the reader's
+     * own input, which also tries again after a failed page.
+     */
+    const askOlder = useCallback((pressed = false) => {
+      const scroller = scrollerElRef.current;
+      const content = contentElRef.current;
+      if (!scroller || !content || scroller.clientHeight <= 0 || dockLayoutBusy()) return;
+      const short = scroller.scrollHeight <= scroller.clientHeight + 1;
+      if (followingRef.current && !short) return;
+      const reach = Math.max(REACH_TOP_PX, scroller.clientHeight * 2);
+      // Rows of a long turn that are here but not drawn come first.
+      const hidden = content.querySelectorAll<HTMLElement>("[data-show-earlier]");
+      if (hidden.length) {
+        const view = scroller.getBoundingClientRect();
+        for (const el of hidden) {
+          const box = el.getBoundingClientRect();
+          if (box.bottom > view.top - reach && box.top < view.bottom) {
+            el.click();
+            return;
+          }
+        }
+      }
+      if (scroller.scrollTop >= reach || olderStateRef.current === "loading") return;
+      if (olderStateRef.current === "error" && !pressed) return;
+      onReachTopRef.current?.();
+    }, []);
 
     const setFollowing = useCallback((following: boolean) => {
       if (!following && followFrameRef.current) {
@@ -780,8 +900,10 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         stopMatchJump();
         inputDirectionRef.current = direction;
         inputHeightRef.current = scroller.scrollHeight;
-        if (direction < 0) setFollowing(false);
-        else if (direction > 0 && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1) setFollowing(true);
+        if (direction < 0) {
+          setFollowing(false);
+          askOlder(true);
+        } else if (direction > 0 && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1) setFollowing(true);
       };
       const onWheel = (event: WheelEvent) => {
         if (!event.ctrlKey && event.deltaY) intent(Math.sign(event.deltaY));
@@ -830,8 +952,9 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
           const height = scroller.scrollHeight;
           if (!followingRef.current && inputDirectionRef.current > 0 && height === inputHeightRef.current && height - scroller.scrollTop - scroller.clientHeight <= AT_BOTTOM_THRESHOLD_PX) setFollowing(true);
           scrollPositionRef.current = { top: scroller.scrollTop, height, viewport: scroller.clientHeight };
+          noteSeen();
           applyWindowRef.current();
-          if (!followingRef.current && scroller.scrollTop < REACH_TOP_PX) onReachTopRef.current?.();
+          askOlder();
         });
       };
       scroller.addEventListener("wheel", onWheel, { passive: true });
@@ -857,7 +980,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         scroller.removeEventListener("scroll", onScroll);
         if (frame) window.cancelAnimationFrame(frame);
       };
-    }, [scrollerReady, setFollowing, stopMatchJump]);
+    }, [scrollerReady, setFollowing, stopMatchJump, askOlder, noteSeen]);
 
     // Soft edge shadows while text is hidden above or below (chat.css, data-fade-*).
     useEffect(() => {
@@ -887,31 +1010,26 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         if (followingRef.current) scrollToBottom();
         else {
           inputDirectionRef.current = 0;
+          undoShift();
+          noteSeen();
           scrollPositionRef.current = { top: scroller.scrollTop, height: scroller.scrollHeight, viewport: scroller.clientHeight };
         }
         applyWindowRef.current();
+        askOlder();
       });
       observer.observe(content);
       observer.observe(scroller);
       return () => observer.disconnect();
-    }, [scrollerReady, scrollToBottom]);
+    }, [scrollerReady, scrollToBottom, askOlder, noteSeen, undoShift]);
+
+    // A page landed (it may have added no height at all) or the pane was just filled.
+    const firstRowId = rows[0]?.id;
+    useEffect(() => askOlder(), [firstRowId, olderState, askOlder]);
 
     const handleJumpToLatestClick = useCallback(() => {
       followLatest();
       onJumpToLatest();
     }, [followLatest, onJumpToLatest]);
-
-    const jumpPeek = useCallback(
-      (top: number) => {
-        const scroller = scrollerElRef.current;
-        if (!scroller) return;
-        stopMatchJump();
-        inputDirectionRef.current = 0;
-        setFollowing(false);
-        scroller.scrollTo({ top, behavior: "auto" });
-      },
-      [setFollowing, stopMatchJump],
-    );
 
     // Turn objects keep their identity across frames unless a row inside them
     // changed, so the memoized ChatTurnView skips every untouched turn.
@@ -922,24 +1040,48 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       return next;
     }, [rows]);
 
-    // Older rows arrived above the first turn: move the measured heights and the window
-    // down with the turns they belong to, and keep the reader where they were (below).
+    // Older rows arrived above the first one: move the window down with the turns it shows and
+    // keep the reader where they were (below).
     // ponytail: assumes CHUNK_TURNS === 1 (a chunk is a turn).
     const prevTurnIdsRef = useRef<string[]>(turns.map((t) => t.id));
-    const prependedRef = useRef(0);
-    if (turns.length > 0 && prevTurnIdsRef.current[0] !== turns[0].id) {
+    const prevFirstRowRef = useRef<string | undefined>(rows[0]?.id);
+    const heldRef = useRef<{ seen: { id: string; top: number }[]; top: number; height: number; passes: number } | null>(null);
+    /** The row the reader was at: stays drawn when its turn grows above it. */
+    const heldRowIdRef = useRef<string | null>(null);
+    if (turns.length > 0 && prevFirstRowRef.current !== undefined && prevFirstRowRef.current !== rows[0]?.id) {
       const prev = prevTurnIdsRef.current;
-      // A page can start mid-turn ("turn-lead-0"): line up on the first turn with a query.
+      // A page can start mid-turn ("turn-lead-0"): line up on the first turn with a query, or on
+      // the last turn when the page was all one turn.
       const anchor = prev.findIndex((id) => !id.startsWith("turn-lead-"));
-      const at = anchor < 0 ? -1 : turns.findIndex((t) => t.id === prev[anchor]);
-      const added = at - anchor;
-      if (anchor >= 0 && at >= 0 && added > 0) {
-        heightsRef.current.splice(0, anchor, ...new Array<number>(at).fill(ESTIMATE_CHUNK_PX));
-        prependedRef.current += added;
-        setWin((w) => (w.end < 0 ? w : { start: w.start + added, end: w.end + added }));
+      const at = anchor < 0 ? turns.length - 1 : turns.findIndex((t) => t.id === prev[anchor]);
+      const added = at - (anchor < 0 ? prev.length - 1 : anchor);
+      if (at >= 0 && added >= 0) {
+        if (added > 0) setWin((w) => (w.end < 0 ? w : { start: w.start + added, end: w.end + added }));
+        if (!followingRef.current) {
+          // The page still shows the rows as they were before this render.
+          // Their turn may be drawn anew: a row that crosses the top edge then has a guessed
+          // height for a moment, so one that starts inside the view says better where they are.
+          const inside = (one: { top: number; question: boolean }) => (one.question ? 2 : one.top >= 0 ? 0 : 1);
+          const seen = rowsInView().sort((a, b) => inside(a) - inside(b));
+          const { top, height } = scrollPositionRef.current;
+          heldRef.current = { seen, top, height, passes: 0 };
+          heldRowIdRef.current = seen.find((one) => turnIndexOfResponse(turns, one.id) >= 0)?.id ?? null;
+        }
       }
     }
+    prevFirstRowRef.current = rows[0]?.id;
     prevTurnIdsRef.current = turns.map((t) => t.id);
+    if (followingRef.current) heldRowIdRef.current = null;
+    const heldTurnIdx = turnIndexOfResponse(turns, heldRowIdRef.current);
+    const heightsOfRef = useRef(convId);
+    if (heightsOfRef.current !== convId) {
+      heightsOfRef.current = convId;
+      turnHeightsRef.current.clear();
+    }
+    useMemo(() => {
+      heightsRef.current = turns.map((t) => turnHeightsRef.current.get(t.id) ?? ESTIMATE_CHUNK_PX);
+      turnIndexRef.current = new Map(turns.map((t, i) => [t.id, i]));
+    }, [turns]);
 
     const chunks = useMemo(() => {
       const out: ChatTurn[][] = [];
@@ -947,19 +1089,14 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       return out;
     }, [turns]);
 
-    const ensureHeights = useCallback((n: number) => {
-      const h = heightsRef.current;
-      while (h.length < n) h.push(ESTIMATE_CHUNK_PX);
-      if (h.length > n) h.length = n;
-    }, []);
-    ensureHeights(chunks.length);
-
-    const applyWindow = useCallback(() => {
+    const winRef = useRef(win);
+    winRef.current = win;
+    const applyWindow = useCallback((): boolean => {
       const heights = heightsRef.current;
       const n = heights.length;
       if (n === 0) {
         setWin((prev) => (sameWindow(prev, { start: 0, end: -1 }) ? prev : { start: 0, end: -1 }));
-        return;
+        return false;
       }
       const el = scrollerElRef.current;
       // A hidden tab has no viewport. Preserve its measured window and reader
@@ -970,7 +1107,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
           const next = tailWindow(n);
           setWin((prev) => (sameWindow(prev, next) ? prev : next));
         }
-        return;
+        return false;
       }
       hadViewportRef.current = true;
       let next = chatListWindowRange(el.scrollTop, el.clientHeight, heights, OVERSCAN_CHUNKS);
@@ -979,19 +1116,23 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         next = distance > AT_BOTTOM_THRESHOLD_PX ? tailWindow(n) : { start: next.start, end: n - 1 };
       }
       setWin((prev) => (sameWindow(prev, next) ? prev : next));
+      return !sameWindow(winRef.current, next);
     }, []);
     applyWindowRef.current = applyWindow;
 
     const onChunkHeight = useCallback(
-      (index: number, height: number) => {
+      (id: string, height: number) => {
         if (dockLayoutBusy()) return;
         const h = heightsRef.current;
-        if (index >= h.length || h[index] === height || height <= 0) return;
+        const index = turnIndexRef.current.get(id);
+        if (index === undefined || h[index] === height || height <= 0) return;
         h[index] = height;
+        turnHeightsRef.current.set(id, height);
         // Native anchoring owns corrections above the reader. Adjusting
         // scrollTop here as well double-applies lazy height changes.
         setPadTick((t) => t + 1);
-        applyWindow();
+        // Older rows just went in and the reader isn't back in place yet: the layout effect does both.
+        if (!heldRef.current) applyWindow();
       },
       [applyWindow],
     );
@@ -1008,6 +1149,8 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
             const h = heightsRef.current;
             if (index >= h.length || height <= 0) return;
             h[index] = height;
+            const id = prevTurnIdsRef.current[index];
+            if (id) turnHeightsRef.current.set(id, height);
           });
         }
         setPadTick((t) => t + 1);
@@ -1019,28 +1162,31 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
     }, [scrollToBottom]);
 
     useLayoutEffect(() => {
-      heightsRef.current = [];
       hadViewportRef.current = false;
-      ensureHeights(chunks.length);
       setWin(tailWindow(chunks.length));
     }, [convId]);  
 
     useLayoutEffect(() => {
-      if (!prependedRef.current) return;
-      prependedRef.current = 0;
+      const held = heldRef.current;
+      if (!held) return;
+      heldRef.current = null;
       const scroller = scrollerElRef.current;
       if (!scroller || followingRef.current) return;
-      // Same distance from the bottom as before the older rows went in above.
-      const { top, height } = scrollPositionRef.current;
-      scroller.scrollTop = scroller.scrollHeight - (height - top);
-      scrollPositionRef.current = { top: scroller.scrollTop, height: scroller.scrollHeight, viewport: scroller.clientHeight };
+      lastSeenRef.current = null;
+      if (!putBack(held.seen)) {
+        // None of those rows is drawn any more: the same distance from the bottom as before.
+        scroller.scrollTop = scroller.scrollHeight - (held.height - held.top);
+        scrollPositionRef.current = { top: scroller.scrollTop, height: scroller.scrollHeight, viewport: scroller.clientHeight };
+      }
+      // Other turns come into the window, with a real height for the guessed one: once more
+      // after that render, which is still before anything is painted.
+      if (applyWindow() && held.passes < 3) heldRef.current = { ...held, passes: held.passes + 1 };
     });
 
     useLayoutEffect(() => {
-      ensureHeights(chunks.length);
       if (followingRef.current) scrollToBottom();
       applyWindow();
-    }, [chunks.length, scrollerReady, ensureHeights, applyWindow, scrollToBottom]);
+    }, [chunks.length, scrollerReady, applyWindow, scrollToBottom]);
 
     const toolTarget = useToolActivityTarget(convId);
     const handledToolTarget = useRef(0);
@@ -1115,6 +1261,47 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       },
       [convId, setFollowing, stopMatchJump],
     );
+    // A dot: its message at the top of the view, held there until the layout stands still.
+    const jumpToTurn = useCallback(
+      (rowId: string) => {
+        stopMatchJump();
+        inputDirectionRef.current = 0;
+        setFollowing(false);
+        const turnId = `turn-${rowId}`;
+        if (!turnIndexRef.current.has(turnId)) {
+          pendingTurnRef.current = rowId;
+          onReachTopRef.current?.(Number(rowId));
+          return;
+        }
+        let frames = 0;
+        let still = 0;
+        const step = () => {
+          matchJumpRef.current = 0;
+          const scroller = scrollerElRef.current;
+          const index = turnIndexRef.current.get(turnId);
+          if (!scroller || index === undefined) return;
+          const el = Array.from(contentElRef.current?.querySelectorAll<HTMLElement>("[data-chat-turn-id]") ?? [])
+            .find((node) => node.dataset.chatTurnId === turnId);
+          const before = scroller.scrollTop;
+          if (el) {
+            const view = scroller.getBoundingClientRect();
+            scroller.scrollTop = before + (el.getBoundingClientRect().top - view.top) / (view.height / scroller.offsetHeight || 1);
+            still = Math.abs(scroller.scrollTop - before) < 1 ? still + 1 : 0;
+          } else {
+            scroller.scrollTop = heightsRef.current.slice(0, index).reduce((a, b) => a + b, 0);
+            setWin({ start: Math.max(0, index - 1), end: Math.min(heightsRef.current.length - 1, index + 1) });
+          }
+          if (still < MATCH_STILL_FRAMES && ++frames < MATCH_JUMP_FRAMES) matchJumpRef.current = requestAnimationFrame(step);
+        };
+        matchJumpRef.current = requestAnimationFrame(step);
+      },
+      [setFollowing, stopMatchJump],
+    );
+    useEffect(() => {
+      const rowId = pendingTurnRef.current;
+      if (rowId !== null && turnIndexRef.current.has(`turn-${rowId}`)) jumpToTurn(rowId);
+    }, [turns, jumpToTurn]);
+
     const matchTarget = useChatMatchTarget(convId);
     useEffect(() => {
       if (!matchTarget) return;
@@ -1123,7 +1310,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         return;
       }
       const place = findChatMatch(rows, matchTarget);
-      if (place === "older") onReachTopRef.current?.(); // one page; its rows run this again
+      if (place === "older") onReachTopRef.current?.(matchTarget.seq * ROW_ID_STEP); // its rows run this again
       else if (place) {
         clearChatMatch(convId, matchTarget);
         jumpToMatch(place, matchTarget.query);
@@ -1182,6 +1369,8 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         activityFocusText,
         onOpenPlan,
         onStopTrackingPlan,
+        isFollowing,
+        holdPlace,
       }),
       [
         convId,
@@ -1205,6 +1394,8 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
         activityFocusText,
         onOpenPlan,
         onStopTrackingPlan,
+        isFollowing,
+        holdPlace,
       ],
     );
 
@@ -1237,7 +1428,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
               ) : null}
               {chunks.map((chunk, c) =>
                 c < win.start || c > win.end ? null : (
-                  <MeasuredChunk key={`chunk-${c}`} index={c} onHeight={onChunkHeight}>
+                  <MeasuredChunk key={chunk[0].id} id={chunk[0].id} index={c} onHeight={onChunkHeight}>
                     {chunk.map((turn, j) => {
                       const i = c * CHUNK_TURNS + j;
                       return (
@@ -1249,6 +1440,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
                           continueRowId={i === continueTurnIdx ? lastIncompleteRowId : null}
                           showPlan={planTurnIds?.has(turn.id) ?? false}
                           revealRowId={i === revealTurnIdx ? revealRowId : null}
+                          heldRowId={i === heldTurnIdx ? heldRowIdRef.current : null}
                         />
                       );
                     })}
@@ -1308,12 +1500,20 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
           </div>
           <ConversationScrollPeek
             turns={turns}
+            earlier={earlierTurns}
             chunkHeights={heightsRef.current}
             turnsPerChunk={CHUNK_TURNS}
             scroller={scrollerElRef.current}
             heightsTick={padTick}
-            onJump={jumpPeek}
+            onJump={jumpToTurn}
           />
+          {olderState === "loading" && !isAtBottom ? (
+            <div className="virtual-chat-older" role="status">Loading earlier messages…</div>
+          ) : olderState === "error" ? (
+            <button type="button" className="virtual-chat-older is-error" onClick={() => onReachTop?.()}>
+              Earlier messages didn't load. Try again
+            </button>
+          ) : null}
           {!isAtBottom ? (
             <button
               type="button"

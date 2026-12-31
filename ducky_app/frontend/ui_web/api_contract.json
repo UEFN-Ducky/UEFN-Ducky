@@ -952,6 +952,9 @@
  "load_appearance_profile": [
   "profile_id"
  ],
+ "load_chat_turns": [
+  "conv_id"
+ ],
  "load_messages": [
   "conv_id",
   "before_id=None",

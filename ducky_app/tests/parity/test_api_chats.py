@@ -793,6 +793,15 @@ def test_a_chats_messages_are_the_same_rows_page_by_page(seed, python, rust_stor
     assert _same(python, rust_store, "load_tool_file_edits", "m", rows[4]["id"]) == {"ok": False, "error": "No file edit in that row"}
     assert _same(python, rust_store, "load_tool_result", "m", rows[0]["id"]) == {"ok": False, "error": "No tool result in that row"}
 
+    # Rust's alone: the person's messages, under the same row ids, also one with a stored (big) text.
+    big = [{"role": "user", "text": "z" * 9000}, {"role": "assistant", "content": "", "blocks": [
+        {"type": "text", "text": "y" * 9000}, {"type": "user", "text": "and this"}]}]
+    chats.conv_save(_LIST, _doc("big"), messages=big)
+    for chat in ("m", "long", "big"):
+        said = [{"id": r["id"], "text": r["text"][:160]} for r in rust_store.call("load_messages", chat)[1]["result"] if r["role"] == "user"]
+        assert said and rust_store.call("load_chat_turns", chat)[1]["result"] == said
+    assert rust_store.call("load_chat_turns", "nope")[1]["result"] == []
+
     # A page wider than the first read reads further back.
     assert [row["text"] for row in _same(python, rust_store, "load_messages", "long", None, 70)] == [f"message {n}" for n in range(10, 80)]
     assert len(_same(python, rust_store, "load_messages", "long", 60 * 2**32, 40)) == 40

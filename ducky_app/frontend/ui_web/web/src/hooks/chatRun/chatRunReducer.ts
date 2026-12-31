@@ -102,7 +102,8 @@ export type RunAction =
   | { type: "agentEvent"; event: AgentEvent }
   | { type: "loaded"; rows: ChatMessage[] }
   /** An older page of saved rows, shown above what is already there. */
-  | { type: "older"; rows: ChatMessage[] }
+  /** `before`: the oldest saved row shown when the page was asked for. */
+  | { type: "older"; rows: ChatMessage[]; before?: number }
   /** A hidden, idle pane lets go of its rows; showing it again loads them back. */
   | { type: "release" }
   /** A hidden pane with a turn running keeps only its newest rows. */
@@ -234,6 +235,13 @@ export function mergeCommitted(existing: ChatMessage[], incoming: ChatMessage[])
       lastUser = i;
       break;
     }
+  }
+  // A long turn: the page starts after everything this pane had saved, inside the turn, so its
+  // prompt is not in it. Keep the history and the prompt above whichever copy has more steps.
+  const head = existing.slice(0, tailStart);
+  const firstNew = Number(incoming[0]?.id ?? 0);
+  if (lastUser < 0 && tail[0].role === "user" && firstNew > Number(head[head.length - 1]?.id ?? 0)) {
+    return toolRows(incoming) > toolRows(tail) ? [...head, tail[0], ...withoutReplyInProgress(incoming, -1)] : existing;
   }
   if (tail[0].role === "user") {
     // This pane sent the turn. Once the backend has saved that message, use its
@@ -916,6 +924,8 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
 
     case "older": {
       const first = state.messages.find((m) => typeof m.id === "number")?.id;
+      // The shown rows were replaced while the page was on its way: it no longer joins them.
+      if (action.before !== undefined && first !== action.before) return state;
       const add = typeof first === "number"
         ? shortRows(action.rows.filter((m) => typeof m.id === "number" && m.id < first))
         : [];

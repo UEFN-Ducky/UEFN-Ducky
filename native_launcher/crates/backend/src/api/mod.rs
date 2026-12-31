@@ -151,6 +151,7 @@ fn own_methods() -> HashMap<&'static str, Method> {
         chats::apply_sidebar_layout => Anyone,
         chats::group_set_leader => Anyone,
         chats::group_remove => Anyone,
+        chats::load_chat_turns => Anyone,
         chats::load_messages => Anyone,
         chats::load_tool_result => Anyone,
         chats::load_tool_file_edits => Anyone,

@@ -4763,6 +4763,8 @@ export interface PanelApi {
   delete_conversation(conv_id: string, keepInside?: boolean): Promise<void>;
   /** `limit`: only the newest rows (before `before_id`); without it the whole chat. */
   load_messages(conv_id: string, before_id?: number | null, limit?: number, full_results?: boolean): Promise<ChatMessage[]>;
+  /** Every message the person sent, oldest first, under `load_messages`' row ids (text cut short). */
+  load_chat_turns?(conv_id: string): Promise<{ id: number; text: string }[]>;
   /** The whole result of a tool row `load_messages` cut. */
   load_tool_result?(conv_id: string, row_id: number): Promise<{ ok: boolean; result?: string; error?: string }>;
   load_tool_file_edits?(conv_id: string, row_id: number): Promise<{ ok: boolean; fileEdits?: FileEditData[]; error?: string }>;

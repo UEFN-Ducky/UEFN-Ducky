@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
-import type { AgentEvent, MessageAttachmentDto } from "../types/panel";
+import type { AgentEvent, ChatMessage, MessageAttachmentDto } from "../types/panel";
 
 import { getCachedChatMessages, setCachedChatMessages } from "./chatMessagesCache";
 import { CHAT_LOAD_TIMEOUT_MS, ChatLoadTimeout, fetchChatRows, firstLoadReport, spliceTail, withTimeout } from "./chatRowsFetch";
@@ -61,6 +61,14 @@ const FIRST_PAGE_ROWS = 80;
  *  one after another held the page at +70 MB after going back to an empty chat (Dec 10 2026).
  *  Shown again, it takes the rows from the chat cache, else loads the newest page. */
 export const HIDDEN_RELEASE_MS = 2 * 60_000;
+
+/** The load of the rows above the oldest one shown. */
+export type OlderState = "idle" | "loading" | "error";
+
+/** Row id of the oldest saved message shown (live rows have "opt-N" ids). */
+export function oldestSavedId(messages: readonly ChatMessage[]): number | undefined {
+  return messages.find((m) => typeof m.id === "number")?.id as number | undefined;
+}
 
 /** Seed reducer state from the in-memory cache so a tab switch restores instantly.
  *  ChatPane is keyed by chat.id, so chatId is constant for the hook's lifetime and
@@ -164,27 +172,54 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
     }
   }, [chatId]);
 
-  // The list reached its top: the page of saved rows before the oldest one shown. Row ids
+  // The list came near its top: the page of saved rows before the oldest one shown. Row ids
   // are message index * ROW_ID_STEP + row, so the chat's first row is id 0 and nothing is older.
+  // With `until`, page after page up to that row, shown together (a dot of a message that isn't
+  // loaded yet). Asked while a page is on its way, that load goes on to it.
   const olderBusyRef = useRef(false);
   const noOlderBeforeRef = useRef<number | null>(null);
-  const loadOlder = useCallback(async () => {
-    const oldest = stateRef.current.messages.find((m) => typeof m.id === "number")?.id;
-    if (typeof oldest !== "number" || oldest <= 0 || oldest === noOlderBeforeRef.current || olderBusyRef.current) return;
-    olderBusyRef.current = true;
-    try {
-      const page = await fetchChatRows(chatId, CHAT_LOAD_TIMEOUT_MS, RELOAD_TAIL_ROWS, oldest);
-      dispatch({ type: "older", rows: page });
-      // A short page reached the start of the chat.
-      if (page.length < RELOAD_TAIL_ROWS) {
-        noOlderBeforeRef.current = stateRef.current.messages.find((m) => typeof m.id === "number")?.id as number;
-      }
-    } catch {
-      // The next scroll to the top tries again.
-    } finally {
-      olderBusyRef.current = false;
+  const olderUntilRef = useRef(Infinity);
+  const [olderState, setOlderState] = useState<OlderState>("idle");
+  const loadOlder = useCallback(async (until?: number) => {
+    if (until !== undefined) olderUntilRef.current = Math.min(olderUntilRef.current, until);
+    if (olderBusyRef.current) return;
+    const first = oldestSavedId(stateRef.current.messages);
+    if (first === undefined) {
+      // Only live rows are left of a trimmed turn: the reload puts the saved ones back above them.
+      // (At most every 5 s: a saved copy that lags behind changes nothing yet.)
+      if (stateRef.current.trimmed && Date.now() - lastLoadedAtRef.current > 5_000) void load();
+      return;
     }
-  }, [chatId]);
+    if (first <= 0 || first === noOlderBeforeRef.current) {
+      olderUntilRef.current = Infinity;
+      return;
+    }
+    olderBusyRef.current = true;
+    setOlderState("loading");
+    const pages: ChatMessage[][] = [];
+    let oldest = first;
+    let failed = false;
+    try {
+      do {
+        const page = await fetchChatRows(chatId, CHAT_LOAD_TIMEOUT_MS, RELOAD_TAIL_ROWS, oldest);
+        if (page.length) {
+          pages.unshift(page);
+          oldest = page[0].id as number;
+        }
+        // A short page reached the start of the chat.
+        if (page.length < RELOAD_TAIL_ROWS) {
+          noOlderBeforeRef.current = oldest;
+          break;
+        }
+      } while (oldest > olderUntilRef.current);
+      olderUntilRef.current = Infinity;
+    } catch {
+      failed = true; // the list offers Retry, which goes on to the same row
+    }
+    olderBusyRef.current = false;
+    if (pages.length) dispatch({ type: "older", rows: pages.flat(), before: first });
+    setOlderState(failed ? "error" : "idle");
+  }, [chatId, load]);
 
   // Keep the reducer's mirror of the global running-set in sync with the prop.
   const wasRunningRef = useRef(isAgentRunning);
@@ -445,6 +480,7 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
     isAtBottom: state.atBottom,
     reloadMessages: load,
     loadOlder,
+    olderState,
     appendUserMessage,
     continueInterrupted,
     rewindAndAppendUser,

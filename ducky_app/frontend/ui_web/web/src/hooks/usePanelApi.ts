@@ -154,6 +154,7 @@ export const HTTP_ROUTED_METHODS: ReadonlySet<string> = new Set([
   "list_workflow_nodes",
   "list_uefn_plugins",
   "load_messages",
+  "load_chat_turns",
   "load_tool_result",
   "load_tool_file_edits",
 ]);

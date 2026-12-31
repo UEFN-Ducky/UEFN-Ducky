@@ -3674,10 +3674,6 @@
   inset: 0;
   pointer-events: none;
   z-index: 8;
-  visibility: hidden;
-}
-.chat-scroll-peek.is-ready {
-  visibility: visible;
 }
 .chat-scroll-peek-track {
   position: absolute;
@@ -3688,8 +3684,9 @@
   cursor: pointer;
 }
 /* Sizes and offsets in multiples of 4px, no transform: they land on whole device pixels at
-   125% scaling too (a scaled or fractional dot rasterizes as an oval). One dot per turn;
-   the hovered one only turns white. */
+   125% scaling too (a scaled or fractional dot rasterizes as an oval). One dot per message;
+   the one the reader is at is brighter, the hovered one only turns white, and a fainter first
+   or last dot says the strip goes on (wheel over it). */
 .chat-scroll-peek-tick {
   position: absolute;
   left: 4px;
@@ -3700,6 +3697,12 @@
   background: rgba(255, 255, 255, 0.28);
   pointer-events: none;
   transition: background-color 80ms linear;
+}
+.chat-scroll-peek-tick.has-more {
+  background: rgba(255, 255, 255, 0.12);
+}
+.chat-scroll-peek-tick.is-current {
+  background: rgba(255, 255, 255, 0.6);
 }
 .chat-scroll-peek.is-open .chat-scroll-peek-tick.is-active {
   background: #fff;
@@ -3760,6 +3763,32 @@
   /* The float ignores the pointer; the card takes it so you can move onto it and click. */
   pointer-events: auto;
   cursor: pointer;
+}
+
+/* Over the list, so it never moves the text; shown only when a page takes a moment. */
+.virtual-chat-older {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--sidebar);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  animation: virtual-chat-older-in 120ms ease-out 300ms backwards;
+}
+.virtual-chat-older.is-error {
+  color: var(--fg);
+  cursor: pointer;
+}
+@keyframes virtual-chat-older-in {
+  from {
+    opacity: 0;
+  }
 }
 
 .virtual-chat-message-list-jump-btn {

@@ -50,10 +50,11 @@ function turns(n: number): ChatTurn[] {
   }));
 }
 
-function mountPeek(scroller: HTMLElement) {
+function mountPeek(scroller: HTMLElement, onJump: (rowId: string) => void = () => {}, count = 20) {
   return render(
     <ConversationScrollPeek
-      turns={turns(20)}
+      onJump={onJump}
+      turns={turns(count)}
       chunkHeights={Array(3).fill(1000)}
       turnsPerChunk={8}
       scroller={scroller}
@@ -134,12 +135,9 @@ describe("ConversationScrollPeek", () => {
       clientHeight: { value: 800, configurable: true },
       scrollTop: { value: 0, writable: true, configurable: true },
     });
-    let jumped = -1;
-    stubScrollTo(scroller, (top) => {
-      jumped = top;
-    });
+    const jumped = vi.fn();
     stubPeekRects();
-    mountPeek(scroller);
+    mountPeek(scroller, jumped);
     const track = document.querySelector("[data-chat-scroll-peek-track]")!;
 
     vi.useFakeTimers();
@@ -156,7 +154,7 @@ describe("ConversationScrollPeek", () => {
       fireEvent.pointerDown(card);
       expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeTruthy();
       fireEvent.click(card);
-      expect(jumped).toBeGreaterThan(0);
+      expect(jumped).toHaveBeenCalledWith(expect.stringMatching(/^q1\d$/));
 
       fireEvent.pointerLeave(card);
       act(() => {
@@ -193,21 +191,41 @@ describe("ConversationScrollPeek", () => {
     expect(document.querySelector("[data-chat-scroll-peek-card]")).toBeNull();
   });
 
-  it("jumps the scroller when the timeline is clicked", () => {
+  it("is there from the first message on, also in a chat too short to scroll", () => {
+    stubPeekRects();
+    mountPeek(document.createElement("div"), undefined, 1);
+    expect(document.querySelectorAll(".chat-scroll-peek-tick")).toHaveLength(1);
+  });
+
+  it("gives every message its own dot: the wheel moves a strip that is too long", () => {
+    stubPeekRects(); // 400 px high: 29 dots fit
+    const jumped = vi.fn();
+    mountPeek(document.createElement("div"), jumped, 200);
+    const track = document.querySelector("[data-chat-scroll-peek-track]")!;
+    expect(document.querySelectorAll(".chat-scroll-peek-tick")).toHaveLength(29);
+    fireEvent.click(track, { clientY: 0 });
+    expect(jumped).toHaveBeenLastCalledWith("q0");
+    fireEvent.wheel(track, { deltaY: 24 * 50, clientY: 0 });
+    fireEvent.click(track, { clientY: 0 });
+    expect(jumped).toHaveBeenLastCalledWith("q50");
+    fireEvent.wheel(track, { deltaY: 24 * 500, clientY: 400 });
+    fireEvent.click(track, { clientY: 400 });
+    expect(jumped).toHaveBeenLastCalledWith("q199");
+  });
+
+  it("goes to the message when the timeline is clicked", () => {
     const scroller = document.createElement("div");
     Object.defineProperties(scroller, {
       scrollHeight: { value: 4000, configurable: true },
       clientHeight: { value: 800, configurable: true },
       scrollTop: { value: 0, writable: true, configurable: true },
     });
-    let jumped = 0;
-    stubScrollTo(scroller, (top) => {
-      jumped = top;
-    });
+    const jumped = vi.fn();
     stubPeekRects();
 
     render(
       <ConversationScrollPeek
+        onJump={jumped}
         turns={turns(10)}
         chunkHeights={[2000]}
         turnsPerChunk={8}
@@ -217,7 +235,7 @@ describe("ConversationScrollPeek", () => {
     );
 
     const track = document.querySelector("[data-chat-scroll-peek-track]")!;
-    fireEvent.click(track, { clientY: 350 });
-    expect(jumped).toBeGreaterThan(0);
+    fireEvent.click(track, { clientY: 400 });
+    expect(jumped).toHaveBeenCalledWith("q9");
   });
 });

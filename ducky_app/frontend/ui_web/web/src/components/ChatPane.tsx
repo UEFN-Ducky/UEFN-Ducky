@@ -21,7 +21,8 @@ import { canCallOverHttp, sendWithPicturesOverHttp } from "../hooks/panelHttp";
 import { useConfirmModal } from "../contexts/ConfirmModalContext";
 import { useFocusWindow } from "../hooks/useFocusWindow";
 import { useLinkedAgents } from "../hooks/useLinkedAgents";
-import { useChatMessages } from "../hooks/useChatMessages";
+import { oldestSavedId, useChatMessages } from "../hooks/useChatMessages";
+import { useChatTurnIndex } from "../hooks/useChatTurnIndex";
 import { useChatTurnTimerState } from "../hooks/useChatTurnTimer";
 import { subscribeAgentEvents, useAgentEventSubscription } from "../hooks/useAgentEventBus";
 import { setRoster, useRoster } from "./team/rosterStore";
@@ -363,6 +364,7 @@ function ChatPaneView({
     isAtBottom,
     reloadMessages,
     loadOlder,
+    olderState,
     appendUserMessage,
     continueInterrupted,
     setActiveRunId,
@@ -371,6 +373,7 @@ function ChatPaneView({
     stopRun,
     rewindAndAppendUser,
   } = useChatMessages(chat.id, visible, isAgentRunning);
+  const earlierTurns = useChatTurnIndex(chat.id, oldestSavedId(messages), visible);
   // Wherever this pane sits (a tab, a plugin's chat dock, a pop-up), its chat is on screen
   // while it is visible: the app then streams the turn's live text here.
   useEffect(() => {
@@ -1264,6 +1267,8 @@ function ChatPaneView({
               isAtBottom,
               hasNewBelow,
               onReachTop: loadOlder,
+              olderState,
+              earlierTurns,
               editableRowId,
               composerMode: agentMode,
               composerModel: selectedModel,

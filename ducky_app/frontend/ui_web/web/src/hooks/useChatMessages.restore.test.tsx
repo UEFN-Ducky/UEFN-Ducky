@@ -260,6 +260,19 @@ describe("mergeCommitted while a run is live", () => {
     expect(merged.some((m) => m.incomplete)).toBe(false); // the reply in progress stays with the live stream
   });
 
+  it("keeps the history and the prompt when the turn is longer than the page", () => {
+    // 300 newest rows of a 900-row turn: they start inside it, with no prompt among them.
+    const page = savedTurn.slice(-4).map((m, i) => ({ ...m, id: 700 + i }));
+    const prompt: ChatMessage = { id: "opt-0", role: "user", text: "Inspect Tycoony" };
+    const away = mergeCommitted([...history, prompt], page);
+    expect(away.map((m) => m.tool?.name ?? m.text)).toEqual([
+      "hi", "hey", "Inspect Tycoony", "ducky_terminal_open", "ducky_terminal_open", "ducky_terminal_run",
+    ]);
+    // Everything was seen live: nothing changes, and the prompt never lands under its own turn.
+    const seen: ChatMessage[] = [...history, prompt, ...page.slice(0, 3).map((m, i) => ({ ...m, id: `opt-${i + 1}` }))];
+    expect(mergeCommitted(seen, page)).toBe(seen);
+  });
+
   it("fills the hole when only part of the turn was seen live", () => {
     const partly: ChatMessage[] = [
       ...history,

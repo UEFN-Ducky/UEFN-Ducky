@@ -3,7 +3,7 @@ import type { ToolCallData } from "../types/panel";
 import type { ChatRow } from "../utils/chatMessageGroups";
 
 /** Row ids are message index * this + row (chat_rows.ROW_ID_STEP); a search hit names the index. */
-const ROW_ID_STEP = 2 ** 32;
+export const ROW_ID_STEP = 2 ** 32;
 /** A hit whose message never loaded is dropped, so it can't move the reader much later. */
 const EXPIRES_MS = 60_000;
 const HIGHLIGHT_NAME = "ducky-chat-match";

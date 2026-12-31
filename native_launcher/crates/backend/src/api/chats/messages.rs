@@ -28,6 +28,8 @@ const TOOL_RESULT_CAP: usize = 8_000;
 /// A file edit's before and after texts travel with its row only when they are this
 /// small together; a bigger one is asked for when its diff is opened.
 const FILE_EDIT_INLINE_CHARS: usize = 4_000;
+/// A dot's card shows one line of the message.
+const PROMPT_CHARS: usize = 160;
 
 /// `_tool_result_text`: what a tool card shows as the result.
 fn result_text(result: &Value) -> String {
@@ -403,6 +405,24 @@ pub async fn load_messages(api: Arc<Api>, args: Fields) -> Result<Value, String>
     Ok(Value::Array(with_media(&api, &conv_id, rows).await))
 }
 
+/// The person's messages among one stored message's rows: each row's id and the start of its
+/// text. The rows are [`convert`]'s, so an id is always the one `load_messages` gives.
+fn prompts(index: i64, message: Value, live: Option<&Live>) -> Vec<Value> {
+    let rows = convert(index, message, live).into_iter().filter(|row| row["role"] == "user");
+    rows.map(|row| json!({"id": row["id"], "text": text(&row["text"]).chars().take(PROMPT_CHARS).collect::<String>()})).collect()
+}
+
+/// Every message the person sent in this chat, oldest first: the chat's dots, also for the
+/// part of a long chat that isn't loaded.
+pub async fn load_chat_turns(api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let sidebar = sidebar(&api).await?;
+    let conv_id = arg(&args, "conv_id");
+    let count = sidebar.chats.messages_range(sidebar.who.clone(), conv_id.clone(), 0, Some(0)).await.map_err(super::failed)?.1;
+    let live = Live::now(&conv_id, count);
+    let pick = move |seq, message| prompts(seq, message, live.as_ref());
+    Ok(Value::Array(sidebar.chats.messages_pick(sidebar.who.clone(), conv_id, pick).await.map_err(super::failed)?))
+}
+
 /// The rows' saved attachments as the chat draws them (`hydrate_attachment_dicts(display=True)`):
 /// a picture's or video's `media_url`, a video's `abs_path`. The rows are this account's chat
 /// (`messages_range` reads only its own), so its files may open.
@@ -498,6 +518,18 @@ mod tests {
         assert_eq!(convert(0, json!({"content": "hi"}), None), [json!({"id": 0, "role": "user", "text": "hi"})]);
         assert_eq!(convert(0, json!({"role": "system", "content": "hi"}), None), Vec::<Value>::new());
         assert_eq!(convert(0, json!("junk"), None), [json!({"id": 0, "role": "user", "text": ""})]);
+    }
+
+    #[test]
+    fn the_persons_messages_keep_the_ids_of_their_rows() {
+        let turn = json!({"role": "assistant", "content": "done", "blocks": [
+            {"type": "tool_call", "id": "a", "name": "Read", "status": "success", "result": null},
+            {"type": "user", "text": "é".repeat(300)},
+            {"type": "text", "text": "ok"},
+        ]});
+        assert_eq!(prompts(3, turn, None), [json!({"id": 3 * ROW_ID_STEP + 2, "text": "é".repeat(PROMPT_CHARS)})]);
+        assert_eq!(prompts(4, json!({"role": "user", "text": "hi"}), None), [json!({"id": 4 * ROW_ID_STEP, "text": "hi"})]);
+        assert_eq!(prompts(5, json!({"role": "system", "content": "hi"}), None), Vec::<Value>::new());
     }
 
     #[test]
