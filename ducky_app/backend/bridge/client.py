@@ -22,15 +22,11 @@ from typing import Optional
 from backend.util.env_compat import env_int
 
 DEFAULT_PORT = env_int("PORT", 4200)
-MAX_PORT = 4267
 REQUEST_TIMEOUT = 30.0
 IMPORT_TIMEOUT = 180.0  # a big model imports for minutes
 
 _discovered_port: Optional[int] = None
 _pinned_port: Optional[int] = None
-
-_DISCOVERY_BUDGET_SEC = 3.0
-_DISCOVERY_PING_TIMEOUT = 0.2
 
 # ---------------------------------------------------------------------------
 # Read-through cache (host process only)
@@ -303,16 +299,6 @@ def _busy_error_message(port: int, command: str) -> str:
     )
 
 
-def _looks_like_save_lock(port: int, command: str) -> bool:
-    from backend.tools.core.uefn_modal import SAVE_LISTENER_COMMANDS
-
-    if command in SAVE_LISTENER_COMMANDS:
-        return True
-    health = _listener_health(port) or {}
-    current = str(health.get("current_command") or "")
-    return current in SAVE_LISTENER_COMMANDS
-
-
 def _note_dismissed(command: str, info: dict) -> None:
     """Panel activity line: the host pressed a UEFN prompt on the agent's behalf."""
     try:
@@ -453,72 +439,6 @@ def configured_listener_port() -> int:
     if _discovered_port is not None:
         return _discovered_port
     return DEFAULT_PORT
-
-
-def _listener_unreachable_error() -> ConnectionError:
-    return ConnectionError(
-        f"UEFN listener offline on port {configured_listener_port()}. "
-        "Do NOT retry until online. This step needs UEFN open: skip it and keep going with the "
-        "rest. Verse file edits / workspace_list_verse_errors / digests / ducky_* / blender_* "
-        "work without it. "
-        "Start listener: Deploy in the panel, or Tools → Execute Python Script → "
-        "ducky_app/uefn_listener/launch_listener.py"
-    )
-
-
-def discover_port() -> int:
-    """Find the listener by scanning the port range.
-
-    When port is pinned via :func:`set_port_override`, only that port is tried (fast fail).
-    Otherwise scans DEFAULT_PORT..MAX_PORT with a short time budget.
-    """
-    global _discovered_port
-
-    if _discovered_port is not None:
-        if _ping_port(_discovered_port):
-            return _discovered_port
-        if _pinned_port is not None:
-            raise _listener_unreachable_error()
-        _discovered_port = None
-
-    if _pinned_port is not None:
-        if _ping_port(_pinned_port):
-            _discovered_port = _pinned_port
-            return _pinned_port
-        raise _listener_unreachable_error()
-
-    deadline = time.time() + _DISCOVERY_BUDGET_SEC
-    for port in range(DEFAULT_PORT, MAX_PORT + 1):
-        if time.time() >= deadline:
-            break
-        if _ping_port(port, timeout=_DISCOVERY_PING_TIMEOUT):
-            _discovered_port = port
-            return port
-
-    raise ConnectionError(
-        f"UEFN listener not found on ports {DEFAULT_PORT}-{MAX_PORT}. "
-        "Start it in UEFN: Tools → Execute Python Script → "
-        "%LOCALAPPDATA%/UEFN-Ducky/listener/launch_listener.py "
-        "(UEFN ForceEnablePython often skips project Content/Python/init_unreal.py). "
-        "Or restart UEFN after Ducky installs Documents/UnrealEngine/Python/init_unreal.py"
-    )
-
-
-def _ping_port(port: int, *, timeout: float = 1.0) -> bool:
-    if _uefn_closed():
-        return False
-    try:
-        req = urllib.request.Request(f"http://127.0.0.1:{port}", headers=_listener_headers(), method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode())
-            return body.get("status") == "ok"
-    except Exception:
-        return False
-
-
-def listener_ping_port(port: int) -> bool:
-    """True if the UEFN HTTP listener answers GET / on ``port`` (does not change discovery cache)."""
-    return _ping_port(port)
 
 
 def _handle_listener_http_error(e: urllib.error.HTTPError) -> None:

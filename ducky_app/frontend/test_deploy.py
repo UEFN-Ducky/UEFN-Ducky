@@ -248,36 +248,11 @@ def test_install_user_init_shims_foreign_file(tmp_path: Path, monkeypatch) -> No
     assert deploy._DUCKY_INIT_MARKER in helper
     assert msg is not None and "Hooked" in msg
 
-def test_remove_project_init_deletes_ducky_file(tmp_path: Path) -> None:
-    project = tmp_path / "Island"
-    dest = project / "Content" / "Python"
-    dest.mkdir(parents=True)
-    (project / "Island.uefnproject").write_text("{}", encoding="utf-8")
-    (dest / "init_unreal.py").write_text(
-        f"# {deploy._DUCKY_INIT_MARKER}\nfrom listener.bootstrap import run\n",
-        encoding="utf-8",
-    )
-    logs = deploy.remove_project_init(project)
-    assert not (dest / "init_unreal.py").exists()
-    assert not dest.exists()
-    assert any("Removed" in line for line in logs)
-
 
 def test_appdata_uefn_ducky_dir_aliases_canonical() -> None:
     from frontend.app_paths import resolve_app_data_dir
 
     assert deploy.appdata_uefn_ducky_dir() == resolve_app_data_dir()
-
-
-def test_remove_project_init_leaves_foreign_file(tmp_path: Path) -> None:
-    project = tmp_path / "Island"
-    dest = project / "Content" / "Python"
-    dest.mkdir(parents=True)
-    (project / "Island.uefnproject").write_text("{}", encoding="utf-8")
-    init = dest / "init_unreal.py"
-    init.write_text("# my own python\nprint('hi')\n", encoding="utf-8")
-    deploy.remove_project_init(project)
-    assert init.is_file()
 
 
 def test_resolve_uefn_project_root_walks_up_from_content(tmp_path: Path) -> None:

@@ -691,36 +691,6 @@ def ensure_project_init(project_root: Path) -> list[str]:
     return logs
 
 
-def remove_project_init(project_root: Path) -> list[str]:
-    """Delete Ducky's island init when the project is removed from the panel (islands only)."""
-    if not _is_island(Path(project_root)):
-        return []
-    dest_py = content_python_dir(project_root)
-    dest_init = dest_py / "init_unreal.py"
-    logs: list[str] = []
-    if dest_init.is_file():
-        try:
-            text = dest_init.read_text(encoding="utf-8")
-        except OSError as exc:
-            return [f"Failed to read {dest_init}: {exc}"]
-        if _is_ducky_owned_init(text):
-            try:
-                dest_init.unlink()
-                logs.append(f"Removed {dest_init}")
-            except OSError as exc:
-                logs.append(f"Failed to remove {dest_init}: {exc}")
-    cache = dest_py / "__pycache__"
-    if cache.is_dir():
-        shutil.rmtree(cache, ignore_errors=True)
-    try:
-        if dest_py.is_dir() and not any(dest_py.iterdir()):
-            dest_py.rmdir()
-            logs.append(f"Removed empty {dest_py}")
-    except OSError:
-        pass
-    return logs
-
-
 def refresh_inits(project_root: Path | None = None) -> list[str]:
     """Rewrite Ducky init on every known island, Documents Python, and the Engine hook."""
     logs: list[str] = []

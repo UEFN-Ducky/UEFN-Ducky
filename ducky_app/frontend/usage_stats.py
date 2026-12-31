@@ -795,20 +795,6 @@ def app_opened(boot_total_ms: float | None = None) -> None:
         pass
 
 
-_update_check_sent = False
-
-
-def update_checked(status: str, channel: str, pack: bool) -> None:
-    """The session's first update check: why a PC stays on an old build (portable copy,
-    paused feed, feed error, update waiting). A quarter of launches ran builds a week
-    old (Oct 26 2026) and nothing said which."""
-    global _update_check_sent
-    if _update_check_sent:
-        return
-    _update_check_sent = True
-    track("update.check", status=status, channel=channel, pack=pack)
-
-
 def app_closing() -> None:
     """Quit: app.close, then a short bounded flush so the session's rows land."""
     try:
@@ -1048,54 +1034,6 @@ def error(source: str, message: str = "", at: str = "", kind: str = "") -> None:
           kind=kind or ev.kind_of(message), version=_app_version(), at=at)
 
 
-_net_fail_sent: set[tuple[str, str]] = set()
-# This session's update checks (update_swap.check_and_stage): how many ended, and whether one
-# failed since the last that worked.
-_update_checks_done = 0
-_update_check_failed = False
-
-
-def update_check_done(ok: bool) -> None:
-    """One update check ended. A check that works after a failed one this session sends
-    update.check_recovered, once per UTC day per PC (one failure after sleep, not a stuck PC)."""
-    global _update_checks_done, _update_check_failed
-    _update_checks_done += 1
-    if not ok:
-        _update_check_failed = True
-        return
-    if not _update_check_failed:
-        return
-    _update_check_failed = False
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    if _meta_get("usage.update_check_recovered") != today:
-        _meta_set("usage.update_check_recovered", today)
-        track("update.check_recovered", v=_app_version())
-
-
-def net_fail(code: str, stage: str, proxy: str, status: int = 0) -> None:
-    """The app couldn't reach the site (code: what it tried). Once per UTC day per PC per code
-    and stage: the day is kept in ducky.db meta, so every process on the PC shares it (one
-    1.2.483 PC sent 7 timeout rows in a day, one per process).
-
-    status: the site's HTTP answer when it did answer (stage "http"), sent as reason
-    ``http_<status>``. Nov 10 2026: 8 update checks got an error answer from the Store itself
-    and nothing said whether it was a 429, a 5xx or a 4xx."""
-    if (code, stage) in _net_fail_sent:
-        return
-    _net_fail_sent.add((code, stage))
-    key, today = f"usage.net_fail.{ev.code_of(code)}.{stage}", time.strftime("%Y-%m-%d", time.gmtime())
-    if _meta_get(key) == today:
-        return
-    _meta_set(key, today)
-    kind = ("timeout" if stage == "timeout" else "offline" if stage in ("dns", "connect", "proxy")
-            else "rate_limit" if status == 429 else "server_error" if 500 <= status <= 599 else "other")
-    answered = {"reason": f"http_{int(status)}"} if stage == "http" and 100 <= int(status or 0) <= 599 else {}
-    if code == "update_check":  # the session's first check, or a recheck after one that ended
-        answered["attempt"] = "later" if _update_checks_done else "first"
-    track("error.code", code=ev.code_of(code), where="store", kind=kind, version=_app_version(),
-          net_stage=stage, proxy=proxy, **answered)
-
-
 def agent_crash(provider: str, error: str = "", first_token: bool | None = None) -> None:
     """A turn of Ducky's own agent that ended in an error. A plan limit is its chat.turn's
     already, and a provider that was slow, down or out of reach is no crash of Ducky's."""
@@ -1109,47 +1047,6 @@ def agent_crash(provider: str, error: str = "", first_token: bool | None = None)
     # `at`: the error as one word (http_400, auth, model_not_found...), never its text.
     track("error.code", code=start + (ev.slug(provider) or "other"), where="agent",
           kind="crash" if kind == "other" else kind, version=_app_version(), at=ev.turn_reason(error), **token)
-
-
-def _gateway_v(provider: str) -> str:
-    try:
-        from backend.uefn_plugins.plugin_host.gateways import get_llm_provider_registration
-        from backend.uefn_plugins.store import load_plugin_manifest
-
-        reg = get_llm_provider_registration(provider) or {}
-        return str((load_plugin_manifest(reg.get("plugin_id") or "") or {}).get("version") or "")
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def gateway_connect(provider: str, ok: bool, detail: str = "") -> None:
-    reason = "ok" if ok else ev.turn_reason(detail)
-    if reason == "auth":
-        reason = "no_access" if re.search(r"\b403\b|forbidden|permission", (detail or "").lower()) else "bad_key"
-    elif reason in ("timeout", "offline"):
-        reason = "network"
-    track("gateway.connect", provider=provider, result=reason if reason in ev.GATEWAY_RESULTS else "other",
-          plugin_v=_gateway_v(provider))
-
-
-def gateway_turn_fail(provider: str, error: str, *, started: bool, retried: int, switched: bool) -> None:
-    track("gateway.turn_fail", provider=provider, stage="after_output" if started else "before_output",
-          reason=ev.turn_reason(error), retried=str(min(max(int(retried), 0), 3)), switched="y" if switched else "n",
-          plugin_v=_gateway_v(provider))
-
-
-# A reply's normal ends; any other stop_reason is counted (gateway.response).
-_NORMAL_STOPS = frozenset({"", "end_turn", "stop", "tool_use", "tool_calls", "stop_sequence", "function_call"})
-
-
-def gateway_response(provider: str, stop_reason: str) -> None:
-    stop = str(stop_reason or "").strip().lower()
-    if stop in _NORMAL_STOPS:
-        return
-    word = ("safety" if re.search(r"safety|content_filter|refusal|blocked|prohibited", stop)
-            else "max_tokens" if re.search(r"max_tokens|length", stop)
-            else "recitation" if "recitation" in stop else "other")
-    track("gateway.response", provider=provider, stop=word, plugin_v=_gateway_v(provider))
 
 
 def ui_crash(code: str) -> None:

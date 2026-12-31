@@ -35,10 +35,6 @@ DEFAULT_BASE_URL = "https://uefnducky.org"
 _CREDENTIALS_KEY = "duckyos_account"
 _USER_AGENT = f"UEFN-Ducky/{__version__}"
 
-_SESSION_COOKIE_RE = re.compile(r"^duckyos_session(?:_[^=]*)?$", re.I)
-_CSRF_COOKIE_RE = re.compile(r"^duckyos_csrf(?:_[^=]*)?$", re.I)
-_CHALLENGE_COOKIE_RE = re.compile(r"^duckyos_login_challenge(?:_[^=]*)?$", re.I)
-
 
 class DuckyOSAccountError(Exception):
     """Raised for user-facing auth failures."""
@@ -269,13 +265,6 @@ def _parse_set_cookie(headers: Any) -> dict[str, str]:
     return out
 
 
-def _pick_cookie(cookies: dict[str, str], pattern: re.Pattern[str]) -> tuple[str, str] | None:
-    for name, value in cookies.items():
-        if pattern.match(name) and value:
-            return name, value
-    return None
-
-
 def _cookie_header(session_name: str, session_value: str, csrf_name: str = "", csrf_value: str = "", extra: dict[str, str] | None = None) -> str:
     parts: list[str] = []
     if session_name and session_value:
@@ -358,21 +347,6 @@ def _request(
         raise DuckyOSAccountError(f"Network error: {exc}", code="network") from exc
 
 
-def _apply_session_cookies(blob: dict[str, Any], cookies: dict[str, str]) -> None:
-    session = _pick_cookie(cookies, _SESSION_COOKIE_RE)
-    if session:
-        blob["session_name"], blob["session_value"] = session
-    csrf = _pick_cookie(cookies, _CSRF_COOKIE_RE)
-    if csrf:
-        blob["csrf_name"], blob["csrf_value"] = csrf
-    elif cookies.get("duckyos_csrf") and not blob.get("csrf_value"):
-        blob["csrf_name"] = "duckyos_csrf"
-        blob["csrf_value"] = cookies["duckyos_csrf"]
-    challenge = _pick_cookie(cookies, _CHALLENGE_COOKIE_RE)
-    if challenge:
-        blob["challenge_name"], blob["challenge_value"] = challenge
-
-
 def _session_cookie_header(blob: dict[str, Any], *, include_challenge: bool = False) -> str:
     extra: dict[str, str] = {}
     if include_challenge and blob.get("challenge_name") and blob.get("challenge_value"):
@@ -413,48 +387,6 @@ def _revoke_device_key(blob: dict[str, Any]) -> None:
         )
     except DuckyOSAccountError:
         pass
-
-
-def fetch_me(blob: dict[str, Any] | None = None) -> dict[str, Any]:
-    blob = dict(blob or _load_blob())
-    base = str(blob.get("base_url") or "").rstrip("/")
-    if not base or not blob.get("session_value"):
-        raise DuckyOSAccountError("Not logged in", code="not_logged_in")
-    status, cookies, payload, _raw = _request(
-        "GET",
-        f"{base}/api/v1/auth/me",
-        cookie_header=_session_cookie_header(blob),
-    )
-    _apply_session_cookies(blob, cookies)
-    if status == 401:
-        raise DuckyOSAccountError("Session expired — log in again", code="session_expired")
-    if status != 200 or not isinstance(payload, dict):
-        raise DuckyOSAccountError(f"Could not load account (HTTP {status})", code="me_failed")
-    blob["email"] = str(payload.get("email") or blob.get("email") or "")
-    blob["user_id"] = str(payload.get("userId") or payload.get("user_id") or "")
-    blob["display_name"] = str(payload.get("displayName") or payload.get("display_name") or "")
-    roles = payload.get("roles")
-    if isinstance(roles, list):
-        blob["roles"] = [str(r) for r in roles]
-    return blob
-
-
-def fetch_permissions(blob: dict[str, Any] | None = None) -> dict[str, Any]:
-    blob = dict(blob or _load_blob())
-    base = str(blob.get("base_url") or "").rstrip("/")
-    if not base or not blob.get("session_value"):
-        return blob
-    status, cookies, payload, _raw = _request(
-        "GET",
-        f"{base}/api/v1/acl/self",
-        cookie_header=_session_cookie_header(blob),
-    )
-    _apply_session_cookies(blob, cookies)
-    if status == 200 and isinstance(payload, dict):
-        perms = payload.get("permissions")
-        if isinstance(perms, list):
-            blob["permissions"] = [str(p) for p in perms]
-    return blob
 
 
 def _enable_remote_access() -> None:
@@ -717,32 +649,6 @@ def get_status() -> dict[str, Any]:
     }
 
 
-_DENY_MAX = 2000
-_DENY_NAME_MAX = 128
-
-
-def _name_ok(name: str) -> bool:
-    return bool(name) and len(name) <= _DENY_NAME_MAX and all(
-        ch.isalnum() or ch in "_-.:" for ch in name
-    )
-
-
-def sanitize_denied_names(raw: Any) -> list[str]:
-    if not isinstance(raw, list):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        name = str(item).strip() if isinstance(item, str) else ""
-        if not _name_ok(name) or name in seen:
-            continue
-        seen.add(name)
-        out.append(name)
-        if len(out) >= _DENY_MAX:
-            break
-    return out
-
-
 def cloud_denied_names() -> set[str]:
     blob = _load_blob()
     return {
@@ -769,10 +675,6 @@ def _cap_bools(raw: dict[str, Any] | None) -> dict[str, bool]:
 
 
 def effective_allow_settings_write(local: bool) -> bool:
-    return bool(local)
-
-
-def effective_allow_agent_clicks(local: bool) -> bool:
     return bool(local)
 
 
@@ -808,70 +710,6 @@ def _apply_caps_to_panel(settings: dict[str, Any]) -> None:
         if key in settings:
             setattr(s, key, bool(settings[key]))
     s.save()
-
-
-def agent_caps_status(*, include_catalog: bool = False) -> dict[str, Any]:
-    blob = _load_blob()
-    denied = [str(n) for n in (blob.get("agent_denied") or []) if isinstance(n, str)]
-    settings = _panel_cap_settings()
-    out: dict[str, Any] = {
-        "ok": True,
-        "denied": denied,
-        "settings": settings,
-        "denied_count": len(denied),
-    }
-    if include_catalog:
-        try:
-            from frontend.ui_web.mcp_catalog import build_caps_catalog
-
-            catalog = build_caps_catalog()
-        except Exception:
-            catalog = {"categories": []}
-        out["catalog"] = catalog if isinstance(catalog, dict) else {"categories": []}
-    return out
-
-
-def set_agent_caps(denied: Any = None, settings: Any = None) -> dict[str, Any]:
-    """Desktop is the limiter. Cloud is a replica when this PC is signed in."""
-    blob = _load_blob()
-    if denied is not None:
-        blob["agent_denied"] = sanitize_denied_names(denied)
-    cur = blob.get("agent_settings") if isinstance(blob.get("agent_settings"), dict) else {}
-    next_settings = _cap_bools(cur)
-    next_settings.update(_panel_cap_settings())
-    if isinstance(settings, dict):
-        for key in _CAP_DEFAULTS:
-            if key in settings:
-                next_settings[key] = bool(settings[key])
-    blob["agent_settings"] = next_settings
-    blob["agent_caps_local"] = True
-    _save_blob(blob)
-    try:
-        _apply_caps_to_panel(next_settings)
-    except Exception:
-        pass
-    _push_agent_caps(blob)
-    return agent_caps_status(include_catalog=False)
-
-
-def _push_agent_caps(blob: dict[str, Any]) -> None:
-    if not blob.get("device_key"):
-        return
-    try:
-        _plugin_collect(
-            "uefn-ducky",
-            "agent-caps-set",
-            {
-                "denied": list(blob.get("agent_denied") or []),
-                "settings": dict(blob.get("agent_settings") or {}),
-            },
-            unavailable_code="auth_unavailable",
-            unavailable_msg="Desktop login plugin is not active on this tenant yet.",
-            error_code="agent_caps_failed",
-            timeout=12.0,
-        )
-    except Exception:
-        return
 
 
 def _store_agent_caps(blob: dict[str, Any], row: dict[str, Any] | None) -> None:
@@ -939,36 +777,6 @@ def publish_agent_catalog() -> None:
         )
     except Exception:
         return
-
-
-def refresh_status() -> dict[str, Any]:
-    """Refresh identity when a session cookie exists; device-key-only stays as-is.
-    Plugins that keep per-account answers ask again too, so a role granted since sign-in shows."""
-    blob = _load_blob()
-    _tell_account_listeners(account_key(blob), account_key(blob))
-    if blob.get("session_value"):
-        try:
-            blob = fetch_me(blob)
-            blob = fetch_permissions(blob)
-            _save_blob(blob)
-        except DuckyOSAccountError as exc:
-            if exc.code == "session_expired":
-                kept = {
-                    "base_url": blob.get("base_url"),
-                    "email": blob.get("email"),
-                    "device_key": blob.get("device_key"),
-                    "device_key_id": blob.get("device_key_id"),
-                }
-                _save_blob({k: v for k, v in kept.items() if v})
-                status = get_status()
-                if not status.get("logged_in"):
-                    status["session_expired"] = True
-                    status["error"] = exc.message
-                return status
-            status = get_status()
-            status["error"] = exc.message
-            return status
-    return get_status()
 
 
 # Plugins that keep something per account (an access answer, a cache) hear every sign-in,
@@ -2528,52 +2336,6 @@ def _store_download_and_install_unlocked(
 
 _AUTO_APPLY_LOCK = __import__("threading").Lock()
 _auto_apply_ran = False
-
-# The start-up pass is one shot: offline at launch, a catalog hiccup, or sign-in
-# arriving a moment later used to mean no plugin updates until the next restart,
-# and a user sat on a stale plugin for days. So the pass is repeated early on and
-# then once in a while for as long as the app runs.
-STORE_UPDATE_RETRY_DELAYS_S = (120.0, 600.0, 1800.0)
-STORE_UPDATE_PERIOD_S = 6 * 3600.0
-_retry_thread_started = False
-
-
-def _store_update_retry_loop(wait, run, *, delays=STORE_UPDATE_RETRY_DELAYS_S, period=STORE_UPDATE_PERIOD_S) -> int:
-    """Run ``run()`` after each delay, then every ``period``; ``wait(seconds)`` returns
-    True to stop. Returns how many passes ran (for tests)."""
-    passes = 0
-    for delay in delays:
-        if wait(delay):
-            return passes
-        run()
-        passes += 1
-    while True:
-        if wait(period):
-            return passes
-        run()
-        passes += 1
-
-
-def start_store_update_retries() -> None:
-    """Keep re-running the Store auto-update pass in the background (once per process)."""
-    global _retry_thread_started
-    if _retry_thread_started:
-        return
-    _retry_thread_started = True
-    stop = threading.Event()
-
-    def _run() -> None:
-        try:
-            auto_apply_store_updates(force=True)
-        except Exception:
-            pass
-
-    threading.Thread(
-        target=_store_update_retry_loop,
-        args=(stop.wait, _run),
-        name="store-update-retries",
-        daemon=True,
-    ).start()
 
 
 def auto_apply_store_updates(*, force: bool = False) -> dict[str, Any]:

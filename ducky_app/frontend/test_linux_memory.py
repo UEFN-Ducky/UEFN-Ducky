@@ -33,19 +33,12 @@ def test_meminfo_reads_mem_available_from_a_fake_file(tmp_path):
     assert low_memory.meminfo(str(tmp_path / "missing")) == {}
 
 
-def test_pressure_reads_avg10_and_warns_when_stalled(tmp_path, monkeypatch):
+def test_pressure_reads_avg10(tmp_path):
     psi = tmp_path / "memory"
     psi.write_text("some avg10=31.50 avg60=12.00 avg300=3.00 total=123\n"
                    "full avg10=12.25 avg60=5.00 avg300=1.00 total=45\n")
     assert low_memory.pressure(str(psi)) == {"some": 31.5, "full": 12.25}
     assert low_memory.pressure(str(tmp_path / "missing")) is None
-    monkeypatch.setattr(low_memory.sys, "platform", "linux")
-    monkeypatch.setattr(low_memory, "pressure", lambda: {"some": 31.5, "full": 12.25})
-    assert low_memory._stalled()
-    monkeypatch.setattr(low_memory, "pressure", lambda: {"some": 31.5, "full": 2.0})
-    assert not low_memory._stalled()
-    monkeypatch.setattr(low_memory, "pressure", lambda: None)
-    assert not low_memory._stalled()
 
 
 def test_free_memory_gb_uses_mem_available_on_linux(monkeypatch):

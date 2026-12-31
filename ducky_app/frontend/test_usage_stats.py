@@ -134,51 +134,6 @@ def meta(monkeypatch) -> dict[str, str]:
     return store
 
 
-def test_net_fail_is_sent_once_a_day_across_processes(meta) -> None:
-    """One 1.2.483 PC sent 7 update_check timeouts in a day, one per process."""
-    for _ in range(2):  # two processes: each starts with an empty in-memory set
-        us._net_fail_sent.clear()
-        us.net_fail("update_check", "timeout", "none")
-    rows, _ = us._take(100)
-    assert len([r for r in rows if r["name"] == "error.code"]) == 1
-    meta["usage.net_fail.update_check.timeout"] = "2000-01-01"  # sent on an earlier day
-    us._net_fail_sent.clear()
-    us.net_fail("update_check", "timeout", "none")
-    rows, _ = us._take(100)
-    assert len([r for r in rows if r["name"] == "error.code"]) == 2
-
-
-def test_net_fail_says_where_the_route_died_once_per_session(meta) -> None:
-    us._net_fail_sent.clear()
-    us.net_fail("update_check", "timeout", "pac")
-    us.net_fail("update_check", "timeout", "pac")  # the same failure again: not counted twice
-    us.net_fail("update_check", "dns", "none")
-    rows, _ = us._take(100)
-    errors = [r["props"] for r in rows if r["name"] == "error.code"]
-    assert [(e["code"], e["kind"], e["net_stage"], e["proxy"], e["where"]) for e in errors] == [
-        ("update_check", "timeout", "timeout", "pac", "store"),
-        ("update_check", "offline", "dns", "none", "store"),
-    ]
-    assert ev.validate("error.code", {"net_stage": "carrier_pigeon", "proxy": "10.0.0.1:8080"}) == {}
-
-
-def test_net_fail_names_the_sites_http_answer(meta) -> None:
-    """Nov 10 2026: 8 update checks got an error answer from the Store and nothing said which."""
-    for stage, status in (("http", 503), ("timeout", 0)):
-        us._net_fail_sent.clear()
-        us.net_fail("update_check", stage, "none", status=status)
-    us._net_fail_sent.clear()
-    meta.clear()
-    us.net_fail("update_check", "http", "none", status=429)
-    rows, _ = us._take(100)
-    errors = [r["props"] for r in rows if r["name"] == "error.code"]
-    assert [(e["net_stage"], e["kind"], e.get("reason")) for e in errors] == [
-        ("http", "server_error", "http_503"),
-        ("timeout", "timeout", None),  # no answer: no status
-        ("http", "rate_limit", "http_429"),
-    ]
-
-
 def test_error_source_becomes_a_code_never_a_message() -> None:
     assert ev.code_of("Agent stream") == "agent_stream"
     assert ev.where_of("uefn listener") == "bridge"
@@ -429,25 +384,6 @@ def test_chat_turn_counts_its_tools_and_first_message_once() -> None:
     assert not any("Cube" in str(r) for r in rows)
 
 
-def test_gateway_counters_send_words_only(monkeypatch) -> None:
-    monkeypatch.setattr(us, "_gateway_v", lambda provider: "1.0.57")
-    us.gateway_connect("gemini", True)
-    us.gateway_connect("gemini", False, "401 Unauthorized: key AIza-secret is wrong")
-    us.gateway_connect("gemini", False, "403 Forbidden: project my_secret has no access")
-    us.gateway_connect("gemini", False, "connection reset by peer")
-    us.gateway_response("gemini", "SAFETY")
-    us.gateway_response("gemini", "end_turn")  # a normal end: not counted
-    us.gateway_turn_fail("gemini", "tool server restarted while this call was running", started=True,
-                         retried=1, switched=True)
-    rows, _ = us._take(100)
-    got = [(r["name"], r["props"]) for r in rows if r["name"].startswith("gateway.")]
-    assert [p["result"] for n, p in got if n == "gateway.connect"] == ["ok", "bad_key", "no_access", "network"]
-    assert ("gateway.response", {"provider": "gemini", "stop": "safety", "plugin_v": "1.0.57"}) in got
-    assert ("gateway.turn_fail", {"provider": "gemini", "stage": "after_output", "reason": "tool_restart",
-                                  "retried": "1", "switched": "y", "plugin_v": "1.0.57"}) in got
-    assert len(got) == 6 and "secret" not in str(got)
-
-
 def test_gpu_full_sends_words_and_buckets_only() -> None:
     assert ev.validate("pc.gpu_full", {"total_gb": 8.0, "top": "uefn", "uefn_gb": 8.1, "ducky_gb": 0.1,
                                        "muted": "n"}) == {
@@ -640,14 +576,6 @@ def test_overloaded_credit_and_rate_limit_stops_are_limits() -> None:
     # A throttle the rate_limit reason reads (a bare 429, "rate-limit") is a limit too.
     assert us._turn_outcome("error", "HTTP 429 Too Many Requests") == "limit"
     assert us._turn_outcome("error", "rate-limit exceeded, retry later") == "limit"
-
-
-def test_update_check_is_sent_once_per_session() -> None:
-    us.update_checked("paused", "installed", False)
-    us.update_checked("up_to_date", "installed", False)
-    rows, _ = us._take(100)
-    checks = [r["props"] for r in rows if r["name"] == "update.check"]
-    assert checks == [{"status": "paused", "channel": "installed", "pack": "no"}]
 
 
 def test_perf_sample_counts_running_turns(monkeypatch) -> None:

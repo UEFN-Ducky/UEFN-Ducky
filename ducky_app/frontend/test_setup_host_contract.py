@@ -8,36 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from frontend.app_paths import (
-    exe_name_matches,
-    kill_process_ps_filter,
-    process_name_matches,
-)
+from frontend.app_paths import exe_name_matches
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / "release" / "installer" / "host"
 SETUP_RS = ROOT / "native_launcher" / "crates" / "backend" / "src" / "api" / "update_setup.rs"
 
 
-def test_panel_exe_still_matches() -> None:
-    assert exe_name_matches("UEFN-Ducky.exe")
-    assert exe_name_matches("UEFN-Ducky-1.1.92.exe")
-    assert process_name_matches("UEFN-Ducky")
-    assert process_name_matches("UEFN-Ducky-1.1.92")
-    assert process_name_matches("UEFN-Ducky_bridge")
-
-
-def test_setup_host_and_engine_survive_sweep() -> None:
-    assert not exe_name_matches("UEFN-Ducky-Setup.exe")
-    assert not exe_name_matches("UEFN-Ducky-Setup-1.1.92.exe")
-    assert not exe_name_matches("Setup-engine.exe")
-    assert not process_name_matches("UEFN-Ducky-Setup")
-    assert not process_name_matches("UEFN-Ducky-Setup-1.1.92")
-    assert not process_name_matches("Setup-engine")
-    filt = kill_process_ps_filter()
-    assert "UEFN-Ducky*" in filt
-    assert "UEFN-Ducky-Setup*" in filt
-    assert "-notlike" in filt
+def test_the_panels_names_match_and_the_installers_never_do() -> None:
+    for name in ("UEFN-Ducky.exe", "UEFN-Ducky-1.1.92.exe"):
+        assert exe_name_matches(name), name
+    for name in ("UEFN-Ducky-Setup.exe", "UEFN-Ducky-Setup-1.1.92.exe", "Setup-engine.exe"):
+        assert not exe_name_matches(name), name
 
 
 def test_setup_host_source_forwards_silent_flags() -> None:

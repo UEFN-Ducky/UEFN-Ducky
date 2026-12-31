@@ -34,14 +34,12 @@ Rules:
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
 import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
 
@@ -557,53 +555,3 @@ def call_editor_process(chat_id: str, op: str, reason: str, fn: Callable[[], T])
     else:
         _log_crash_watch(f"{head} -> by the person")
     return call(chat_id, op, True, fn)
-
-
-def _timeout_message(op: str, seconds: float) -> str:
-    return (
-        f"UEFN didn't answer {op} in {seconds:g}s: a popup may be open (uefn_popups), "
-        "or the editor is busy"
-    )
-
-
-async def acall(
-    chat_id: str,
-    op: str,
-    mutating: bool,
-    fn: Callable[[], Awaitable[Any]],
-    *,
-    heavy: bool | None = None,
-    timeout: float | None = None,
-    arguments: dict[str, Any] | None = None,
-) -> Any:
-    """:func:`call` for a coroutine: waits for the lease without blocking the loop (Stop
-    cancels the wait), then awaits ``fn()`` until UEFN answers. Only the caller's own
-    ``timeout`` stops it early (:class:`EditorTimeout`)."""
-    pc = _remote_pc(arguments)
-    if pc is not None:
-        return await asyncio.to_thread(remote_call, pc, op, arguments or {}, heavy=heavy)
-    if mutating:
-        from frontend import uefn_events
-
-        waited = 0.0
-        while not try_lease(chat_id, op):
-            if waited >= LEASE_WAIT_SEC:
-                uefn_events.lease(waited, gave_up=True)
-                raise EditorInUse(op)
-            await asyncio.sleep(LEASE_POLL_SEC)
-            waited += LEASE_POLL_SEC
-        uefn_events.lease(waited, gave_up=False)
-    _note_heavy(op, heavy)
-    result = fn()
-    if inspect.isawaitable(result):
-        if timeout is None or timeout <= 0:
-            result = await result
-        else:
-            try:
-                result = await asyncio.wait_for(result, timeout)
-            except asyncio.TimeoutError:
-                if chat_id:
-                    release_lease(chat_id)
-                raise EditorTimeout(_timeout_message(op, timeout)) from None
-    _after_heavy(op, heavy)
-    return result

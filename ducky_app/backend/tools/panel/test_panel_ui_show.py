@@ -257,20 +257,3 @@ def test_requests_go_to_the_window_in_use():
     assert ui_rpc.claim(request_id) is False
     assert ui_rpc.wait_ack(request_id, 0.01) is True
     assert ui_rpc.claim("unknown") is False
-
-
-def test_the_pc_memory_warnings_switch_reaches_the_warning_code(monkeypatch):
-    from frontend import low_memory
-    from frontend.settings import PanelSettings
-
-    s = PanelSettings.load()
-    assert s.pc_memory_warnings is True
-    s.pc_memory_warnings = False
-    s.save()
-    monkeypatch.setattr(low_memory, "_warnings_on", (0.0, True))
-    assert low_memory.warnings_on() is False
-    s = PanelSettings.load()  # a save writes only what changed since its own load
-    s.pc_memory_warnings = True
-    s.save()
-    monkeypatch.setattr(low_memory, "_warnings_on", (0.0, False))
-    assert low_memory.warnings_on() is True

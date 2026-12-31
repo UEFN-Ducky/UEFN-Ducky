@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from frontend import busy_pc, gpu_memory, heap_trim, low_memory, memory_report
+from frontend import gpu_memory, heap_trim, memory_report
 
 
 @pytest.fixture
@@ -38,16 +38,6 @@ def test_heap_trim_is_a_noop(mac, monkeypatch):
 
 def test_gpu_memory_is_unknown(mac):
     assert gpu_memory.read() is None
-
-
-def test_busy_pc_leaves_priorities_alone(mac):
-    assert busy_pc.raise_window_priority() == 0
-
-
-def test_low_memory_has_no_psi_and_no_launch_box(mac, monkeypatch):
-    monkeypatch.delenv("DUCKY_SKIP_LOW_MEMORY_CHECK", raising=False)
-    assert low_memory._stalled() is False
-    assert low_memory.check_at_launch() is True  # no message box off Windows
 
 
 @pytest.mark.skipif(sys.platform.startswith("linux"), reason="psutil's Linux backend reads /proc itself")

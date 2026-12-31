@@ -674,69 +674,6 @@ def test_waiting_on_the_channel_sends_the_cursor_and_reads_the_answer() -> None:
             acc.wait_desktop_rpc(3)
 
 
-def test_set_agent_caps_stays_on_desktop() -> None:
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    from frontend import duckyos_account as acc
-
-    blob: dict = {}
-    settings = SimpleNamespace(
-        allow_settings_write=True,
-        allow_agent_clicks=False,
-        allow_see_uefn=True,
-        allow_see_other_programs=True,
-    )
-    settings.save = lambda: None
-    pushed: list = []
-
-    def _save(data):
-        blob.clear()
-        blob.update(data)
-
-    def _collect(plugin_id, event, body=None, **_kwargs):
-        pushed.append((plugin_id, event, body or {}))
-        return {"ok": True}
-
-    catalog = {"categories": [{"id": "p", "label": "P", "tools": [{"name": "keep_me"}]}]}
-    with (
-        patch.object(acc, "_load_blob", lambda: dict(blob)),
-        patch.object(acc, "_save_blob", _save),
-        patch.object(acc, "_plugin_collect", _collect),
-        patch("frontend.settings.PanelSettings.load", return_value=settings),
-        patch("frontend.ui_web.mcp_catalog.build_caps_catalog", return_value=catalog),
-    ):
-        out = acc.set_agent_caps(
-            ["deny_me"],
-            {
-                "allow_settings_write": False,
-                "allow_agent_clicks": True,
-                "allow_see_uefn": False,
-                "allow_see_other_programs": False,
-            },
-        )
-        assert out["denied"] == ["deny_me"]
-        assert out["settings"]["allow_settings_write"] is False
-        assert out["settings"]["allow_see_uefn"] is False
-        assert out["settings"]["allow_see_other_programs"] is False
-        assert "catalog" not in out
-        assert settings.allow_settings_write is False
-        assert settings.allow_agent_clicks is True
-        assert settings.allow_see_uefn is False
-        assert settings.allow_see_other_programs is False
-        assert blob["agent_caps_local"] is True
-        assert pushed == []
-        blob["device_key"] = "k"
-        acc.set_agent_caps(["deny_me"], {"allow_settings_write": False})
-        assert pushed[-1][1] == "agent-caps-set"
-        assert acc.fetch_agent_caps() is not None
-        assert pushed[-1][1] == "agent-caps-set"
-
-    assert acc.sanitize_denied_names(["ok_tool", "ok_tool", "", "bad name", 1]) == ["ok_tool"]
-    assert acc.effective_allow_settings_write(True) is True
-    assert acc.effective_allow_agent_clicks(False) is False
-
-
 def test_tool_blocked_by_caps_see_toggles() -> None:
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -962,9 +899,7 @@ def test_a_gateway_its_plugin_hides_is_hidden_everywhere() -> None:
         assert surfaces() == (["hosted", "openai"], True, ["hosted-1"], meter, ["account"])
 
 
-def test_plugins_hear_every_sign_in_sign_out_and_refresh() -> None:
-    from unittest.mock import patch
-
+def test_plugins_hear_every_sign_in_and_sign_out() -> None:
     from frontend import duckyos_account as acc
 
     heard: list[tuple[str, str]] = []
@@ -972,13 +907,11 @@ def test_plugins_hear_every_sign_in_sign_out_and_refresh() -> None:
     blob = {"device_key": "dky_v1_x", "base_url": "https://uefnducky.org", "email": "a@b.co"}
     try:
         acc._note_login_change({}, blob)
-        with patch.object(acc, "_load_blob", return_value=dict(blob)):
-            acc.refresh_status()
         acc._note_login_change(blob, {})
     finally:
         acc._ACCOUNT_LISTENERS.clear()
     who = acc.account_key(blob)
-    assert heard == [("", who), (who, who), (who, "")]
+    assert heard == [("", who), (who, "")]
 
 
 def test_mailbox_polls_reuse_one_connection() -> None:
@@ -1070,7 +1003,6 @@ def test_a_connection_the_site_closed_is_replaced_not_an_error() -> None:
 if __name__ == "__main__":
     test_pkce_pair_s256()
     test_device_login_polls_until_token()
-    test_set_agent_caps_stays_on_desktop()
     test_tool_blocked_by_caps_see_toggles()
     test_dispatch_desktop_rpc_allowlist()
     test_call_panel_method_maps_kwargs_and_positional()
@@ -1098,42 +1030,6 @@ def test_a_refused_download_shows_the_stores_reason() -> None:
     with pytest.raises(DuckyOSAccountError) as empty:
         store_zip_bytes({})
     assert empty.value.code == "store_empty"
-
-
-def test_store_update_retry_loop_runs_early_then_periodically() -> None:
-    from frontend import duckyos_account as acc
-
-    waits: list[float] = []
-    runs: list[int] = []
-
-    def wait(seconds: float) -> bool:
-        waits.append(seconds)
-        return len(waits) >= 6  # the app quits on the sixth wait
-
-    passes = acc._store_update_retry_loop(wait, lambda: runs.append(1), delays=(1.0, 2.0, 3.0), period=9.0)
-    assert waits == [1.0, 2.0, 3.0, 9.0, 9.0, 9.0]
-    assert len(runs) == passes == 5  # three early passes, then two periodic ones
-
-
-def test_store_update_retries_start_once(monkeypatch) -> None:
-    import threading
-
-    from frontend import duckyos_account as acc
-
-    started: list[str] = []
-
-    class FakeThread:
-        def __init__(self, *a, **kw):
-            started.append(kw.get("name", ""))
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(acc, "_retry_thread_started", False)
-    monkeypatch.setattr(threading, "Thread", FakeThread)
-    acc.start_store_update_retries()
-    acc.start_store_update_retries()
-    assert started == ["store-update-retries"]
 
 
 def test_the_store_pass_moves_a_pc_with_old_uefn_parts_onto_uefn() -> None:

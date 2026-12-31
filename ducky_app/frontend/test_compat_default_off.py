@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from frontend import settings
-from frontend.app_paths import exe_name_matches, process_name_matches, resolve_app_data_dir
+from frontend.app_paths import exe_name_matches, resolve_app_data_dir
 from frontend.frozen_process import LAUNCHER_EXE, panel_pid_path
 
 
@@ -37,7 +37,6 @@ def test_exe_names_are_pinned() -> None:
     # Old versions sweep UEFN-Ducky*: the launcher's name must never match them.
     assert LAUNCHER_EXE == "Ducky-Launcher.exe"
     assert not exe_name_matches(LAUNCHER_EXE)
-    assert not process_name_matches("Ducky-Launcher")
     assert not exe_name_matches("UEFN-Ducky-Setup-1.2.470.exe")
 
 
@@ -53,24 +52,12 @@ def test_uninstall_key_is_pinned() -> None:
     )
 
 
-# --- 3. pick_panel_port -----------------------------------------------------------------
+# --- 3. the panel's port ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["off", "on", "auto", None])
-def test_pick_panel_port_ignores_the_setting(
-    monkeypatch: pytest.MonkeyPatch, files_backend: Path, mode: str | None
-) -> None:
-    if mode is not None:
-        files_backend.write_text(json.dumps({"native_launcher": mode}), encoding="utf-8")
-    monkeypatch.setenv("UEFN_DUCKY_PANEL_PORT", "")
-    monkeypatch.delenv("UEFN_DUCKY_PANEL_PORT")
-    monkeypatch.setattr(settings, "PANEL_LISTENER_PORT", settings.DEFAULT_PANEL_LISTENER_PORT)
-    monkeypatch.setattr(settings, "_port_reserved", lambda port: False)
+def test_the_panels_port_names_are_pinned() -> None:
     assert settings.DEFAULT_PANEL_LISTENER_PORT == 4200
     assert settings.PANEL_PORT_FILE == "panel_port.json"
-    assert settings.pick_panel_port() == 4200
-    assert not (resolve_app_data_dir() / settings.PANEL_PORT_FILE).exists()
-    assert "UEFN_DUCKY_PANEL_PORT" not in os.environ
 
 
 # --- 4. panel.pid -----------------------------------------------------------------------

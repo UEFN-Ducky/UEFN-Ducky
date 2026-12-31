@@ -171,7 +171,6 @@ def test_folder_never_gets_listener_init(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     before = _snapshot(repo)
     assert deploy.ensure_project_init(repo) == []
-    assert deploy.remove_project_init(repo) == []
     assert deploy.enable_uefn_project_python(repo) is None
     assert _snapshot(repo) == before
 

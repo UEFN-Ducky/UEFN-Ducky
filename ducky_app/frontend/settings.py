@@ -41,11 +41,9 @@ def default_app_data_dir() -> Path:
 # UEFN_DUCKY_PANEL_PORT exists for test sessions (conftest.py), which must never
 # reach the running app at 4199/4200.
 DEFAULT_PANEL_LISTENER_PORT = 4200
-# Written only when Windows reserved the default pair (Hyper-V / WSL / Docker port
+# Written by the backend only when Windows reserved the default pair (Hyper-V / WSL / Docker port
 # exclusions answer bind with WinError 10013): every process then reads the same moved port.
 PANEL_PORT_FILE = "panel_port.json"
-_WSAEACCES = 10013
-_WSAEADDRINUSE = 10048
 _PORT_PIN_ENV = "UEFN_DUCKY_PANEL_PORT"
 
 
@@ -65,31 +63,6 @@ PANEL_LISTENER_PORT = int(os.environ.get("UEFN_DUCKY_PANEL_PORT") or _saved_pane
 UEFN_LISTENER_PORT = int(os.environ.get("UEFN_DUCKY_LISTENER_PORT") or DEFAULT_PANEL_LISTENER_PORT)
 
 
-def _port_reserved(port: int) -> bool:
-    """True when Windows refuses this loopback port outright (10013); in use (10048) is not reserved."""
-    import socket
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(("127.0.0.1", port))
-    except OSError as exc:
-        return bind_refused(exc)
-    finally:
-        sock.close()
-    return False
-
-
-def bind_refused(exc: OSError) -> bool:
-    """WinError 10013 in any Windows language: the number, never the text."""
-    return getattr(exc, "winerror", None) == _WSAEACCES or exc.errno == 13
-
-
-def _bind_in_use(exc: OSError) -> bool:
-    import errno
-
-    return getattr(exc, "winerror", None) == _WSAEADDRINUSE or exc.errno == errno.EADDRINUSE
-
-
 def _save_panel_port(port: int) -> None:
     try:
         path = default_app_data_dir() / PANEL_PORT_FILE
@@ -97,42 +70,6 @@ def _save_panel_port(port: int) -> None:
         path.write_text(json.dumps({"port": port}), encoding="utf-8")
     except OSError:
         pass
-
-
-def bind_with_fallback(make_server: Any, ui_port: int) -> Any:
-    """``make_server(ui_port)``; when Windows refuses it (10013, even with the env pin: the probe
-    in pick_panel_port can pass and the real bind still fail) or it is in use (10048, unpinned
-    only), take the next free pair by pick_panel_port's rule and return that server.
-
-    Only a refused port is saved for every process (PANEL_PORT_FILE). A busy one is nearly always
-    the running Ducky: a second copy (a test run, a double launch) moves itself and its children
-    (the env pin) and leaves the file alone. Saving it sent every tool server the running app
-    started afterwards to the second copy's port: plugin reloads, agent events and panel calls
-    went nowhere until a restart (Nov 11 2026)."""
-    global PANEL_LISTENER_PORT
-    try:
-        return make_server(ui_port)
-    except OSError as exc:
-        movable = bind_refused(exc) or (_bind_in_use(exc) and not os.environ.get(_PORT_PIN_ENV))
-        if not movable or not ui_port:
-            raise
-        first = exc
-    shared = bind_refused(first)
-    for listener in range(4300, 8300, 100):
-        if listener - 1 == ui_port or _port_reserved(listener):
-            continue
-        try:
-            server = make_server(listener - 1)
-        except OSError as again:
-            if bind_refused(again) or _bind_in_use(again):
-                continue
-            raise
-        PANEL_LISTENER_PORT = listener
-        os.environ[_PORT_PIN_ENV] = str(listener)
-        if shared:
-            _save_panel_port(listener)
-        return server
-    raise first
 
 
 def app_listener_ports() -> list[int]:
@@ -143,26 +80,6 @@ def app_listener_ports() -> list[int]:
     if os.environ.get(_PORT_PIN_ENV):
         return [PANEL_LISTENER_PORT]
     return list(dict.fromkeys(p for p in (PANEL_LISTENER_PORT, _saved_panel_port(), DEFAULT_PANEL_LISTENER_PORT) if p))
-
-
-def pick_panel_port() -> int:
-    """Move the UI + listener pair (port - 1, port) off a range Windows reserved, once, before
-    anything binds. The panel launch calls this; children inherit UEFN_DUCKY_PANEL_PORT and other
-    processes read PANEL_PORT_FILE. Test sessions (env set) keep their port."""
-    global PANEL_LISTENER_PORT
-    if os.environ.get("UEFN_DUCKY_PANEL_PORT"):
-        return PANEL_LISTENER_PORT
-    port = PANEL_LISTENER_PORT
-    if _port_reserved(port - 1) or _port_reserved(port):
-        # ponytail: fixed candidate list (stable across launches so WebView2 storage keeps one
-        # origin); 40 pairs well below the dynamic range clear any one exclusion block.
-        port = next((p for p in range(4300, 8300, 100) if not (_port_reserved(p - 1) or _port_reserved(p))), port)
-        if port != PANEL_LISTENER_PORT:
-            _save_panel_port(port)
-    PANEL_LISTENER_PORT = port
-    if port != DEFAULT_PANEL_LISTENER_PORT:
-        os.environ["UEFN_DUCKY_PANEL_PORT"] = str(port)
-    return port
 
 
 def _settings_use_db() -> bool:
