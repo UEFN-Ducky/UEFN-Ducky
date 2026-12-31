@@ -654,7 +654,7 @@ fn crash_dumps(since: f64) -> Vec<Value> {
         for (at, path) in super::minidump::dumps_in(&folder, prefix, suffix).into_iter().filter(|(at, _)| *at >= since) {
             let info = super::minidump::read(&path);
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            out.push((at, json!({"name": name, "at": at, "summary": super::minidump::summary(&info), "cause": super::minidump::cause(&info, app)})));
+            out.push((at, json!({"name": name, "at": at, "code": super::minidump::code_word(&info), "summary": super::minidump::summary(&info), "cause": super::minidump::cause(&info, app)})));
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -692,6 +692,25 @@ pub struct Before {
     pub stage: String,
     /// The `kept-` report this start saved, if any.
     pub report: String,
+    /// What a native crash was, as one word (`xc0000005`, `xe0000008`), `""` when nothing
+    /// recorded it. Never where: a path or module stays in the report.
+    pub code: String,
+}
+
+static NATIVE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?mi)^Windows fatal exception: (?:code 0x([0-9a-f]{1,8})\b|(access violation|stack overflow|illegal instruction))").expect("a fixed pattern"));
+
+/// The crash's exception code: the newest dump's, else the last one `native.log` names.
+fn native_code(native: &str, dumps: &[Value]) -> String {
+    if let Some(code) = dumps.iter().rev().filter_map(|dump| dump["code"].as_str()).find(|code| !code.is_empty()) {
+        return code.into();
+    }
+    let Some(found) = NATIVE_CODE.captures_iter(native).last() else { return String::new() };
+    match (found.get(1), found.get(2).map(|name| name.as_str().to_lowercase()).as_deref()) {
+        (Some(code), _) => format!("x{:0>8}", code.as_str().to_lowercase()),
+        (_, Some("access violation")) => "xc0000005".into(),
+        (_, Some("stack overflow")) => "xc00000fd".into(),
+        _ => "xc000001d".into(),
+    }
 }
 
 /// Where a click on [`crash_question`] goes: Settings → Support lists the kept reports.
@@ -767,6 +786,9 @@ pub fn begin(version: &str) -> Before {
             }
         };
         before.stage = stage_rows(previous.get("stages")).pop().map(|(name, _)| name).unwrap_or_default();
+        if before.how == "native" {
+            before.code = native_code(&native, &dumps);
+        }
         let ended = ends.iter().copied().reduce(f64::max);
         let body = build_report(&previous, &native, restarted, &dumps, ended);
         prune_dumps();
@@ -1236,6 +1258,14 @@ mod tests {
         assert_eq!(build_report(&record, "", false, &[], None), None, "no crash counted");
         DIR.with(|at| *at.borrow_mut() = None);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_native_crash_is_one_code_and_never_a_place() {
+        assert_eq!(native_code("Windows fatal exception: access violation\n  File \"C:/Users/x/a.py\"", &[]), "xc0000005");
+        assert_eq!(native_code("Windows fatal exception: code 0x8001010d\n\nWindows fatal exception: code 0xC000001D\n", &[]), "xc000001d", "the last one ended the run");
+        assert_eq!(native_code("Windows fatal exception: access violation", &[json!({"code": "xe0000008"}), json!({"code": ""})]), "xe0000008", "a dump knows better");
+        assert_eq!(native_code("something else at 0xdeadbeef", &[json!({"summary": "no exception recorded"})]), "");
     }
 
     #[test]

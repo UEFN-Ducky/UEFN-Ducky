@@ -886,10 +886,18 @@ _LIMIT_WORDS = ("session limit", "usage limit", "rate limit", "rate_limit", "hit
                 "credit balance", "overloaded")
 
 
+# A plan limit with its name in the middle: "You've hit your weekly limit · resets Mon 9am".
+_NAMED_LIMIT = re.compile(
+    r"\b(hit|reached) (your|the) ([\w.-]+ ){0,3}limit\b"
+    r"|\b(hour|hourly|daily|weekly|monthly|opus|sonnet|plan) limit reached\b|\blimit\b.{0,12}\bresets\b"
+)
+
+
 def _turn_outcome(reason: str, detail: str = "") -> str:
     """A run's end reason as a chat.turn outcome. A plan limit, a sign-in prompt or a closed app
     is not a failed turn: all three counted as "error" with 0 tool calls (Oct 26 2026)."""
-    if reason in ("error", "needs_login") and (any(w in detail.lower() for w in _LIMIT_WORDS) or ev.throttled(detail)):
+    if reason in ("error", "needs_login") and (any(w in detail.lower() for w in _LIMIT_WORDS) or ev.throttled(detail)
+                                              or _NAMED_LIMIT.search(detail.lower())):
         return "limit"
     return {"done": "ok", "error": "error", "timeout": "timeout", "cancelled": "stopped", "stopped": "stopped",
             "needs_login": "login", "interrupted": "interrupted"}.get(reason, "other")
@@ -1089,10 +1097,17 @@ def net_fail(code: str, stage: str, proxy: str, status: int = 0) -> None:
 
 
 def agent_crash(provider: str, error: str = "", first_token: bool | None = None) -> None:
+    """A turn of Ducky's own agent that ended in an error. A plan limit is its chat.turn's
+    already, and a provider that was slow, down or out of reach is no crash of Ducky's."""
+    if _turn_outcome("error", error) == "limit":
+        return
     kind = ev.kind_of(error)
+    start = "agent_provider_" if kind in ("timeout", "server_error", "offline", "rate_limit") else "agent_crash_"
+    if ev.turn_reason(error) == "no_model":  # the person has not connected an AI yet
+        start, kind = "agent_setup_", "not_found"
     token = {} if first_token is None else {"first_token": "y" if first_token else "n"}
     # `at`: the error as one word (http_400, auth, model_not_found...), never its text.
-    track("error.code", code="agent_crash_" + (ev.slug(provider) or "other"), where="agent",
+    track("error.code", code=start + (ev.slug(provider) or "other"), where="agent",
           kind="crash" if kind == "other" else kind, version=_app_version(), at=ev.turn_reason(error), **token)
 
 

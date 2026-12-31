@@ -151,12 +151,14 @@ static NO_RULES: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
         ("big", r"exceeds maximum allowed tokens|too (large|big|long)"),
         ("folder", r"outside (the )?(allowed|open)|read-only here"),
         ("lane", r"belongs to|another ducky|locked by|is locked"),
-        ("offline", r"listener is not running|not (running|connected|reachable)|unreachable|unavailable|connection (failed|refused)|is (closed|not open)"),
+        ("offline", r"listener is not running|not (running|connected|reachable)|unreachable|unavailable|connection (failed|refused)|is (closed|not open)|dns failed|gaierror|connectionerror"),
         ("args", r"missing required|required parameter|field required|validation error|invalid|parameter error|old_(text|string)|appears \d+ times|must (be|identify)|\b(\w*ids?|content|title|name|path|query|message|nodes) (is |are )?required|not an integer|pass one id|already on that chat"),
         ("busy", r"editor busy|is busy|still (running|building)|wait for the current|popup|dialog"),
         ("timeout", r"timed out|timeout"),
-        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section|has no plan\b"),
-        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call|denied for this ducky"),
+        // web_fetch: a page that is gone, or holds nothing to read. What stays `other` there is a
+        // site that lets no program in.
+        ("missing", r"http 4(04|10)\b|page had no text|not found|no such|unknown tool|does not exist|no step|no section|has no plan\b"),
+        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in (the last|this chat's)|stop: this exact call|denied for this ducky"),
     ])
 });
 
@@ -177,7 +179,8 @@ static TURN_REASONS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
         ("network", r"not reachable|offline|network|connection (refused|reset|aborted)|econnreset|getaddrinfo|winerror 100(54|61)|incompleteread"),
         ("auth", r"\b40[13]\b|unauthori[sz]ed|not logged in|authentication|invalid api key"),
         ("empty", r"no captured reply|empty (reply|response)|no output"),
-        ("no_model", r"no \w* ?model selected"),
+        // Ducky Auto with no other AI to pick from (its own words since 1.14.6, and before).
+        ("no_model", r"no \w* ?model selected|no ai is connected|no gateway has models"),
         ("sdk_setup", r"sdk was not found|could not be set up|node\.js .{0,40}not found"),
         ("plan", r"payment required|plan does not include|no usage left|used your ducky ai"),
         ("rate_limit", r"\b429\b|rate.?limit|usage limit"),
@@ -273,6 +276,11 @@ pub async fn run_begin(api: &Api, run_id: &str, conv_id: &str, coding_agent: &st
     }
 }
 
+/// A plan limit with its name in the middle, which no fixed word finds: "You've hit your weekly
+/// limit · resets Mon 9am", "You've reached your Opus limit", "5-hour limit reached".
+static NAMED_LIMIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(hit|reached) (your|the) ([\w.-]+ ){0,3}limit\b|\b(hour|hourly|daily|weekly|monthly|opus|sonnet|plan) limit reached\b|\blimit\b.{0,12}\bresets\b").expect("a fixed pattern"));
+
 /// `throttled`: the `rate_limit` reason's own rule names a throttle too (a bare `429`,
 /// `rate-limit`), so such a turn is a limit, not a failure: Dec 10 2026 counted 18 of them
 /// as failed turns next to the limits `LIMIT_WORDS` caught.
@@ -283,7 +291,7 @@ fn throttled(lower: &str) -> bool {
 /// `_turn_outcome`: a plan limit, a sign-in prompt or a closed app is no failed turn.
 pub fn turn_outcome(reason: &str, detail: &str) -> &'static str {
     let lower = detail.to_lowercase();
-    if ["error", "needs_login"].contains(&reason) && (LIMIT_WORDS.iter().any(|word| lower.contains(word)) || throttled(&lower)) {
+    if ["error", "needs_login"].contains(&reason) && (LIMIT_WORDS.iter().any(|word| lower.contains(word)) || throttled(&lower) || NAMED_LIMIT.is_match(&lower)) {
         return "limit";
     }
     match reason {
@@ -375,13 +383,29 @@ pub fn went_in_circles(seconds: f64) {
 
 // ----------------------------------------------------------------------------- reliability
 
-/// An agent process that died; `first_token`: whether its reply had started.
+/// What a failed turn of Ducky's own agent is counted as: its code's start and its kind. None:
+/// a plan or rate limit, which its `chat.turn` counts as one already. A provider that was slow,
+/// down or out of reach is no crash of Ducky's: Dec 30 2026 counted 27 Gemini "crashes" that
+/// were mostly timeouts and limits.
+fn failure_words(error: &str) -> Option<(&'static str, &'static str)> {
+    if turn_outcome("error", error) == "limit" {
+        return None;
+    }
+    if turn_reason(error) == "no_model" {
+        return Some(("agent_setup", "not_found")); // the person has not connected an AI yet
+    }
+    Some(match kind_of(error) {
+        "other" => ("agent_crash", "crash"),
+        kind @ ("timeout" | "server_error" | "offline" | "rate_limit") => ("agent_provider", kind),
+        kind => ("agent_crash", kind),
+    })
+}
+
+/// A turn of Ducky's own agent that ended in an error; `first_token`: whether its reply had
+/// started.
 pub async fn agent_crash(api: &Api, provider: &str, error: &str, first_token: Option<bool>) {
-    let kind = match kind_of(error) {
-        "other" => "crash",
-        kind => kind,
-    };
-    let code = format!("agent_crash_{}", slug(provider).unwrap_or_else(|| "other".into()));
+    let Some((start, kind)) = failure_words(error) else { return };
+    let code = format!("{start}_{}", slug(provider).unwrap_or_else(|| "other".into()));
     // `at`: the error as one word (`http_400`, `auth`, `model_not_found`…), never its text.
     let mut props = json!({"code": code, "where": "agent", "kind": kind, "version": app_version(), "at": turn_reason(error)});
     if let Some(started) = first_token {
@@ -792,6 +816,9 @@ pub async fn app_opened(api: &Api, before: &Before, boot_total_ms: Option<f64>) 
         props.as_object_mut().expect("an object").extend(seen.clone());
         if !before.stage.is_empty() {
             props["stage"] = pick(&before.stage, &BOOT_STAGES).into();
+        }
+        if !before.code.is_empty() {
+            props["at"] = before.code.clone().into(); // the exception code, never where
         }
         queue(api, "error.code", props).await;
     }
@@ -1267,11 +1294,28 @@ mod tests {
         assert_eq!((turn_outcome("error", "You hit your limit"), turn_outcome("cancelled", ""), turn_outcome("weird", "")), ("limit", "stopped", "other"));
         // A throttle the rate_limit reason reads is a limit too, not a failed turn.
         assert_eq!((turn_outcome("error", "HTTP 429 Too Many Requests"), turn_outcome("error", "rate-limit exceeded"), turn_outcome("error", "boom")), ("limit", "limit", "error"));
+        // A plan limit named in the middle (Dec 30 2026: 152 of 1205 turns ended 'error' / 'other').
+        for said in ["You've hit your session limit · resets 1pm", "You've hit your weekly limit · resets Mon 9am", "You've reached your Opus limit", "You've hit your Opus 5.6 weekly limit", "5-hour limit reached ∙ resets 3am"] {
+            assert_eq!(turn_outcome("error", said), "limit", "{said}");
+        }
+        for said in ["the file hit your size check", "no limit was set", "Recursion limit exceeded", "claude_code error"] {
+            assert_eq!(turn_outcome("error", said), "error", "{said}");
+        }
+    }
+
+    #[test]
+    fn only_duckys_own_failure_is_counted_as_a_crash() {
+        assert_eq!(failure_words("list index out of range"), Some(("agent_crash", "crash")));
+        assert_eq!(failure_words("The read operation timed out"), Some(("agent_provider", "timeout")));
+        assert_eq!(failure_words("Ducky Auto: No AI is connected yet, and Ducky Auto only picks among the AIs you connect."), Some(("agent_setup", "not_found")));
+        assert_eq!(failure_words("HTTP 429 Too Many Requests"), None, "its chat.turn is a limit already");
     }
 
     #[test]
     fn a_tool_answer_and_a_command_are_one_word_each() {
         assert_eq!((no_kind("Path is outside the allowed folders"), no_kind("Editor busy, try later"), no_kind("")), ("folder", "busy", "other"));
+        // web_fetch's: the counter read only 'other' after its refusal changed its words on Dec 28 2026.
+        assert_eq!((no_kind("url was not in this chat's search results, on a page read here, or typed by the user"), no_kind("http 404: the page is gone"), no_kind("page had no text"), no_kind("dns failed")), ("rule", "missing", "missing", "offline"));
         // skill_read_subskill's own answers (skills/skill_index.rs).
         assert_eq!((no_kind("ERROR: no section 'Make a swarm' in ducky/groups. Sections:\n- A"), no_kind("ERROR: pack denied for this ducky: verse")), ("missing", "rule"));
         assert_eq!((cmd_kind(&json!("cargo test -p backend")), cmd_kind(&json!("  git status")), cmd_kind(&json!("py -3 x.py")), cmd_kind(&Value::Null)), ("test", "git", "script", "other"));
@@ -1397,7 +1441,8 @@ mod tests {
         assert_eq!(crash, &json!({"code": "app_unclean_exit", "where": "ui", "kind": "crash", "version": "1.2.551", "how": "running", "stage": "hello", "uptime": "1m"}));
         assert_eq!(sent.iter().find(|(name, _)| name == "app.ended").expect("its end").1, json!({"how": "running", "uptime": "1m", "v": "1.2.551"}));
         // A stage no list holds still reads as a stage; a run that closed is no crash.
-        let odd = opened_after(Before { how: "native".into(), stage: "made_up".into(), ..Before::default() }).await;
+        let odd = opened_after(Before { how: "native".into(), stage: "made_up".into(), code: "xc0000005".into(), ..Before::default() }).await;
+        assert_eq!(odd.iter().find(|(name, _)| name == "error.code").unwrap().1["at"], "xc0000005");
         assert_eq!(odd.iter().find(|(name, _)| name == "error.code").unwrap().1["stage"], "other");
         let closed = opened_after(Before { end: "closed".into(), how: "closed".into(), stage: "page_started".into(), ..Before::default() }).await;
         assert!(!closed.iter().any(|(name, _)| name == "error.code"), "{closed:?}");

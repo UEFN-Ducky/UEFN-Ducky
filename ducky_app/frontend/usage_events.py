@@ -545,8 +545,8 @@ _NO_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
                  r"|already on that chat"),
         ("busy", r"editor busy|is busy|still (running|building)|wait for the current|popup|dialog"),
         ("timeout", r"timed out|timeout"),
-        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section|has no plan\b"),
-        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call|denied for this ducky"),
+        ("missing", r"http 4(04|10)\b|page had no text|not found|no such|unknown tool|does not exist|no step|no section|has no plan\b"),
+        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in (the last|this chat's)|stop: this exact call|denied for this ducky"),
     )
 )
 
@@ -578,7 +578,8 @@ _TURN_REASONS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("empty", r"no captured reply|empty (reply|response)|no output"),
         # A gateway's own start-up failures (Nov 11 2026: 35 Cursor turns failed within 10 s and
         # every one read "other"). The specific ones first; "sdk request failed" is what is left.
-        ("no_model", r"no \w* ?model selected"),
+        # Ducky Auto with no other AI to pick from (its own words since 1.14.6, and before).
+        ("no_model", r"no \w* ?model selected|no ai is connected|no gateway has models"),
         ("sdk_setup", r"sdk was not found|could not be set up|node\.js .{0,40}not found"),
         ("plan", r"payment required|plan does not include|no usage left|used your ducky ai"),
         ("rate_limit", r"\b429\b|rate.?limit|usage limit"),

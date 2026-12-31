@@ -317,6 +317,11 @@ pub fn summary(info: &Info) -> String {
     text
 }
 
+/// The exception code as one word for the anonymous count (`xc0000005`); `""` without one.
+pub fn code_word(info: &Info) -> String {
+    info.code.filter(|_| info.unreadable.is_none()).map(|code| format!("x{code:08x}")).unwrap_or_default()
+}
+
 /// One plain sentence for the crash report: `app` is the app's own dump.
 pub fn cause(info: &Info, app: bool) -> String {
     let Some(code) = info.code.filter(|_| info.unreadable.is_none()) else { return String::new() };
@@ -418,6 +423,7 @@ mod tests {
         let info = parse(&dump(0xC000_0005, &[1, 0xdead]));
         assert_eq!(summary(&info), "KernelBase.dll process: ACCESS_VIOLATION at KernelBase.dll+0x10 (writing 0xdead)");
         assert_eq!(cause(&info, true), "Ducky's app process crashed: ACCESS_VIOLATION in KernelBase.dll+0x10.");
+        assert_eq!((code_word(&info).as_str(), code_word(&parse(b"MDMP")).as_str()), ("xc0000005", ""));
         let oom = parse(&dump(0xE000_0008, &[3 * 1024 * 1024]));
         assert_eq!(cause(&oom, false), "The chat window ran out of memory (KernelBase.dll process).");
         assert!(summary(&oom).ends_with("(3 MB allocation failed)"));

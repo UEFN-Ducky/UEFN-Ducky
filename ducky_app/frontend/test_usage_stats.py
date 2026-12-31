@@ -522,6 +522,8 @@ def test_remote_link_forwards_quality_input_load_and_end() -> None:
 
 def test_turn_outcome_tells_limits_logins_and_closed_apps_from_errors() -> None:
     cases = [("done", "", "ok"), ("error", "", "error"), ("error", "You've hit your session limit · resets 1pm", "limit"),
+             ("error", "You've hit your weekly limit · resets Mon 9am", "limit"), ("error", "You've reached your Opus limit", "limit"),
+             ("error", "no limit was set", "error"),
              ("needs_login", "", "login"), ("interrupted", "host exited", "interrupted"), ("weird", "", "other")]
     for i, (reason, detail, _) in enumerate(cases):
         us.run_begin(f"r{i}", f"c{i}", coding_agent="claude_code", provider="anthropic", model="claude-opus-5-5")
