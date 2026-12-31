@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import { getBackgroundJobs, _resetBackgroundActivityForTests, upsertBackgroundJob } from "./backgroundActivity";
-import { act, cleanup, renderHook } from "@testing-library/react";
-import { applyWorkflowEvent, clearWorkflowRunHistory, hydrateWorkflowRunHistory, refreshWorkflowRuns, resetWorkflowRunsForTests, snapshotDue, subscribeWorkflowEvents, useWorkflowRuns, useChatWorkflowRuns, dismissWorkflowRun } from "./workflowRunsByChat";
-import type { PanelPushEvent } from "../types/panel";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { pushLocalAgentEvent } from "./useAgentEventBus";
+import { REMOTE_RESYNC } from "../remote/protocol";
+import { LIVE_SNAPSHOT_MS, applyWorkflowEvent, clearWorkflowRunHistory, hydrateWorkflowRunHistory, refreshWorkflowRuns, resetWorkflowRunsForTests, snapshotDue, subscribeWorkflowEvents, useWorkflowRuns, useChatWorkflowRuns, dismissWorkflowRun } from "./workflowRunsByChat";
+import type { AgentEvent, PanelPushEvent } from "../types/panel";
 
 const api = vi.hoisted(() => ({ workflow_run_snapshot: vi.fn(), dismiss_workflow_run: vi.fn() }));
 vi.mock("./usePanelApi", () => ({ getApi: () => api }));
@@ -177,8 +179,21 @@ it("does not restore dismissed finished activity on repeated polling", async () 
   expect(getBackgroundJobs()).toEqual([]);
 });
 
-it("asks for the run snapshot each second only while a workflow runs", () => {
+it("asks for the run snapshot at once when the link to the PC comes back", async () => {
+  api.workflow_run_snapshot.mockResolvedValue({ ok: true, events: [] });
+  const { result } = renderHook(() => useWorkflowRuns("wf"));
+  await act(async () => { await Promise.resolve(); });
+  api.workflow_run_snapshot.mockClear();
+  api.workflow_run_snapshot.mockResolvedValue({ ok: true, events: [start("missed")] });
+  act(() => pushLocalAgentEvent({ type: REMOTE_RESYNC } as unknown as AgentEvent));
+  // The bus delivers on the next frame.
+  await waitFor(() => expect(result.current.map(run => run.run)).toEqual(["missed"]));
+  expect(api.workflow_run_snapshot).toHaveBeenCalledTimes(1);
+});
+
+it("asks for the run snapshot every 5 seconds only while a workflow runs", () => {
   // An idle panel fetched it every second forever; runs report themselves by push.
+  expect(LIVE_SNAPSHOT_MS).toBe(5000);
   expect(snapshotDue(10_000, true, 9_500)).toBe(true);
   expect(snapshotDue(10_000, false, 9_500)).toBe(false);
   expect(snapshotDue(24_000, false, 9_500)).toBe(false);

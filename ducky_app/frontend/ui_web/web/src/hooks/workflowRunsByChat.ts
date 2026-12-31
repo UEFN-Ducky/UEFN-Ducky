@@ -6,6 +6,7 @@ import { subscribePanelPush } from "./usePanelPushBus";
 import { getApi } from "./usePanelApi";
 import { getBackgroundJobs, upsertBackgroundJob } from "./backgroundActivity";
 import { workflowIdFromJobId } from "./graphActivity";
+import { REMOTE_RESYNC } from "../remote/protocol";
 import { setVisibleInterval } from "../utils/visibleInterval";
 
 /** Tray title for a run: always says it is a workflow, and which (runner.workflow_run_title). */
@@ -297,7 +298,7 @@ export async function stopWorkflowRun(workflowId: string, runId = ""): Promise<v
 }
 
 /** Runs report themselves by push; the snapshot only catches what a push missed. */
-const LIVE_SNAPSHOT_MS = 1000;
+export const LIVE_SNAPSHOT_MS = 5000;
 const IDLE_SNAPSHOT_MS = 15000;
 let lastSnapshotAt = 0;
 
@@ -306,7 +307,7 @@ function anyRunLive(): boolean {
     || getBackgroundJobs().some((job) => job.phase === "working" && !!workflowIdFromJobId(job.id));
 }
 
-/** Fetch the snapshot each second only while a run is live; idle panels asked every second forever. */
+/** Asked at every tick: always while a run is live, every third tick while none is. */
 export function snapshotDue(now: number, live: boolean, last: number): boolean {
   return live || now - last >= IDLE_SNAPSHOT_MS;
 }
@@ -315,14 +316,17 @@ function install(): void {
   if (installed) return;
   installed = true;
   subscribePanelPush(onEvent);
-  subscribeAgentEvents(onEvent);
-  const hydrate = async () => {
+  const hydrate = async (missedPushes = false) => {
     if (!listeners.size && !eventListeners.size) return;
     const now = Date.now();
-    if (!snapshotDue(now, anyRunLive(), lastSnapshotAt)) return;
+    if (!missedPushes && !snapshotDue(now, anyRunLive(), lastSnapshotAt)) return;
     lastSnapshotAt = now;
     await refreshWorkflowRuns();
   };
+  subscribeAgentEvents((event) => {
+    if (event.type === REMOTE_RESYNC) void hydrate(true); // the link was down: pushes are lost
+    else onEvent(event);
+  });
   void hydrate();
   setVisibleInterval(() => void hydrate(), LIVE_SNAPSHOT_MS);
 }
