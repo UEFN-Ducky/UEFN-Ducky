@@ -77,7 +77,7 @@ import {
   maxExpandedFolderDepth,
   toggleChatFolderLevels,
 } from "../utils/sidebarTree";
-import { duckiesCreateTarget, removeFromDuckies } from "../utils/duckiesTreeModel";
+import { duckiesCreateTarget, duckiesNewDuckyPlace, removeFromDuckies } from "../utils/duckiesTreeModel";
 import { duckiesLayoutHold } from "../utils/duckiesLayoutHold";
 import { keepTreeFocus } from "../tree-dnd/treeFocus";
 import {
@@ -186,7 +186,7 @@ export interface ChatSidebarProps {
   onChatDeleted?: (chatId: string) => void;
   onChatRenamed?: (chatId: string, name: string) => void;
   onEditDucky?: (chat: { id: string; name: string; duckyStyle?: string; duckyPersonality?: string }) => void;
-  onRequestCreateDucky?: (ctx: { folderId: string; projectSlug?: string }) => void;
+  onRequestCreateDucky?: (ctx: { folderId: string; afterId?: string; projectSlug?: string }) => void;
   filesRefresh?: number;
   onDetachChatAt?: (chat: { id: string; name: string }, at: { screenX: number; screenY: number }) => void;
   onDetachFileAt?: (path: string, name: string, at: { screenX: number; screenY: number }) => void;
@@ -613,20 +613,24 @@ export const ChatSidebar = forwardRef<ChatSidebarHandle, ChatSidebarProps>(funct
   }, []);
 
   const createChatFlow = useCallback(async () => {
+    const beside = duckiesNewDuckyPlace(lastDuckySelectionRef.current, activeChats[0] ?? "", {
+      folders: foldersRef.current,
+      rootChats: rootChatsRef.current,
+    });
     if (onRequestCreateDucky) {
       onRequestCreateDucky(
-        createProjectSlug
+        beside ?? (createProjectSlug
           ? { folderId: createTarget.folderId, projectSlug: createProjectSlug }
-          : { folderId: createFolderId },
+          : { folderId: createFolderId }),
       );
       return;
     }
-    const created = await createDucky();
+    const created = await createDucky(beside ?? undefined);
     if (created?.id) {
       markNew("chat", created.id);
       setEditing({ kind: "chat", id: created.id, value: created.name });
     }
-  }, [createDucky, createFolderId, createProjectSlug, createTarget.folderId, markNew, onRequestCreateDucky]);
+  }, [activeChats, createDucky, createFolderId, createProjectSlug, createTarget.folderId, markNew, onRequestCreateDucky]);
 
   const createGroup = useCallback(
     async (parentId: string, targetSlug?: string) => {

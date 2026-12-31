@@ -6,6 +6,8 @@ import {
   duckiesCreateTarget,
   duckiesDropPolicy,
   duckiesLayoutFor,
+  duckiesNewDuckyPlace,
+  duckiesPlaceBeside,
   duckiesPlaces,
   planDuckiesDrop,
   planDuckiesRestore,
@@ -117,6 +119,34 @@ describe("deleted rows leave the tree at once", () => {
     expect(ids(gone.rootChats)).toEqual(["c1", "c2"]);
     expect(gone.folders.map((f) => f.id)).toEqual(["art"]);
     expect(removeFromDuckies(data, {})).toBe(data);
+  });
+});
+
+describe("creating next to the selected ducky", () => {
+  it("goes right after it, in the same folder or at the top level", () => {
+    const data = oneList();
+    expect(duckiesPlaceBeside("c1", data)).toEqual({ folderId: "", afterId: "c1" });
+    expect(duckiesPlaceBeside("m1", data)).toEqual({ folderId: "squad", afterId: "m1" });
+    expect(duckiesPlaceBeside("i1", data)).toEqual({ folderId: "inner", afterId: "i1" });
+    expect(duckiesPlaceBeside("hub", data)).toEqual({ folderId: "squad" });
+    expect(duckiesPlaceBeside("archived", data)).toBeNull();
+  });
+
+  it("the last selection wins, then the open ducky", () => {
+    const data = oneList();
+    expect(duckiesNewDuckyPlace({ kind: "chat", id: "m1" }, "c1", data)).toEqual({ folderId: "squad", afterId: "m1" });
+    expect(duckiesNewDuckyPlace({ kind: "folder", id: "inner" }, "c1", data)).toEqual({ folderId: "inner" });
+    expect(duckiesNewDuckyPlace({ kind: "chat", id: "deleted" }, "c1", data)).toEqual({ folderId: "", afterId: "c1" });
+    expect(duckiesNewDuckyPlace(null, "c2", data)).toEqual({ folderId: "", afterId: "c2" });
+    expect(duckiesNewDuckyPlace(null, "", data)).toBeNull();
+  });
+
+  it("goes after the row a nested ducky is shown under", () => {
+    const data = oneList();
+    data.rootChats.push(chat("kid", { parentConvId: "m2" }), chat("grandkid", { parentConvId: "kid" }));
+    expect(duckiesPlaceBeside("grandkid", data)).toEqual({ folderId: "squad", afterId: "m2" });
+    data.rootChats.push(chat("x", { parentConvId: "y" }), chat("y", { parentConvId: "x" }));
+    expect(duckiesPlaceBeside("x", data)).not.toBeNull();
   });
 });
 

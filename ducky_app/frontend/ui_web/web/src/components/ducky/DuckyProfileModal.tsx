@@ -52,7 +52,7 @@ let cachedCatalog: AgentProfileEditorCatalogDto | null = null;
 export type { DuckyEditTarget } from "./duckyProfileTypes";
 
 export type DuckyProfileModalMode =
-  | { mode: "create"; folderId?: string; projectSlug?: string; filePath?: string; folders: FolderItem[]; rootChats: FolderItem["chats"] }
+  | { mode: "create"; folderId?: string; afterId?: string; projectSlug?: string; filePath?: string; folders: FolderItem[]; rootChats: FolderItem["chats"] }
   | { mode: "edit"; chat: DuckyEditTarget };
 
 interface DuckyProfileModalProps {
@@ -317,6 +317,7 @@ export function DuckyProfileModal({
     const pid = rawPid && rawPid !== blankProfileId && rawPid !== BLANK_PROFILE_ID ? rawPid : "";
     const config = formToConfig(formState, chatTitle, pid || undefined);
     if (state.projectSlug) config.project_slug = state.projectSlug;
+    if (state.afterId) config.after_conv_id = state.afterId;
     const normFile = state.filePath?.replace(/\\/g, "/");
     const conv = await api.create_conversation(state.folderId ?? "", formState.duckyStyle, normFile, config);
     const formModel = formState.model.trim();

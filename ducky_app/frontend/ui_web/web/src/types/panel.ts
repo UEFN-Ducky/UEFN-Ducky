@@ -6311,6 +6311,8 @@ export interface DuckyConfigDto {
   coding_agent?: string;
   /** Create the ducky on this island instead of the one that is open. */
   project_slug?: string;
+  /** Create the ducky right after this chat, in that chat's folder. */
+  after_conv_id?: string;
 }
 
 export interface AgentProfileEditorCatalogDto {

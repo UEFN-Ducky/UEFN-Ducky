@@ -23,8 +23,55 @@ fn trimmed(args: &Fields, name: &str) -> String {
     args.get(name).map(text).unwrap_or_default().trim().to_string()
 }
 
-/// `create_conversation(settings, folder_id, **fields)`: a new ducky, last in its folder,
-/// saved. `args` are Python's keyword arguments by name (`title`, `ducky_style`,
+/// The order of a new chat right after `anchor`, and the chats that move down to make room.
+/// `siblings` are the folder's chats `(id, sort order)` as the list shows them.
+fn order_after(siblings: &[(String, f64)], anchor: &str) -> Option<(f64, Vec<(String, f64)>)> {
+    let at = siblings.iter().position(|(id, _)| id == anchor)?;
+    let order = siblings[at].1;
+    let rest = &siblings[at + 1..];
+    match rest.first() {
+        Some((_, next)) if next - order > 1e-6 => return Some((order + (next - order) / 2.0, Vec::new())),
+        _ => {}
+    }
+    let mut last = order + 1.0;
+    let mut moved = Vec::new();
+    for (id, own) in rest {
+        if *own > last {
+            break;
+        }
+        last += 1.0;
+        moved.push((id.clone(), last));
+    }
+    Some((order + 1.0, moved))
+}
+
+impl super::Sidebar<'_> {
+    /// The folder and order of a new chat right after `anchor`. None when that chat is gone
+    /// or in Archive.
+    async fn place_after(&self, anchor: &str) -> Result<Option<(String, f64)>, String> {
+        if anchor.is_empty() {
+            return Ok(None);
+        }
+        let chats = self.numbered_chats().await?;
+        let Some(folder_id) = chats.iter().find(|chat| pystr(&chat["id"]) == anchor).map(|chat| text(&chat["folder_id"])) else { return Ok(None) };
+        if super::is_archive(&folder_id) {
+            return Ok(None);
+        }
+        let listed = super::rows(chats.clone(), &self.custom, |chat| text(&chat["folder_id"]) == folder_id);
+        let siblings: Vec<(String, f64)> = listed.as_array().into_iter().flatten().map(|row| (pystr(&row["id"]), row["sort_order"].as_f64().unwrap_or(0.0))).collect();
+        let Some((order, moved)) = order_after(&siblings, anchor) else { return Ok(None) };
+        for (id, order) in moved {
+            let Some(stored) = chats.iter().find(|chat| pystr(&chat["id"]) == id) else { continue };
+            let mut chat = normalise(stored, &self.custom);
+            chat.insert("sort_order".into(), json!(order));
+            self.save_chat(chat, false).await?;
+        }
+        Ok(Some((folder_id, order)))
+    }
+}
+
+/// `create_conversation(settings, folder_id, **fields)`: a new ducky, last in its folder
+/// (with `after_conv_id`: right after that chat, in that chat's folder), saved. `args` are Python's keyword arguments by name (`title`, `ducky_style`,
 /// `ducky_name`, `profile_id`, `model`, `provider`, `coding_agent`, `parent_conv_id`,
 /// `conv_id`, ...). Two are the caller's to work out, as Rust has no maker for them yet:
 /// `skill_snapshot` (+ `skill_snapshot_rev`, the skills area's `conversation_skill_text`)
@@ -32,8 +79,14 @@ fn trimmed(args: &Fields, name: &str) -> String {
 /// "all that are enabled", as a chat with no deny-list).
 pub(crate) async fn create_conversation(api: &Api, args: &Fields) -> Result<Fields, String> {
     let sb = sidebar(api).await?;
-    let folder_id = args.get("folder_id").map(text).unwrap_or_default();
-    let sort_order = sb.chats.conv_max_sort_order(sb.who.id.clone(), ONE_LIST.into(), folder_id.clone()).await.map_err(|e| e.to_string())? + 1.0;
+    let (folder_id, sort_order) = match sb.place_after(&trimmed(args, "after_conv_id")).await? {
+        Some(place) => place,
+        None => {
+            let folder_id = args.get("folder_id").map(text).unwrap_or_default();
+            let last = sb.chats.conv_max_sort_order(sb.who.id.clone(), ONE_LIST.into(), folder_id.clone()).await.map_err(|e| e.to_string())?;
+            (folder_id, last + 1.0)
+        }
+    };
     let title: String = trimmed(args, "title").chars().take(120).collect();
     let agent = trimmed(args, "coding_agent").to_lowercase();
     let id = trimmed(args, "conv_id");
@@ -385,6 +438,16 @@ mod tests {
         assert_eq!(note_preview("one `code here` end", 10), "one…");
         assert_eq!(note_preview("## Done!", 50), "Done!");
         assert_eq!(note_preview("1. first\r\n2) second", 50), "first second");
+    }
+
+    #[test]
+    fn a_new_chat_goes_right_after_the_selected_one() {
+        let list = |rows: &[(&str, f64)]| rows.iter().map(|(id, order)| (id.to_string(), *order)).collect::<Vec<_>>();
+        assert_eq!(order_after(&list(&[("a", 0.0), ("b", 1.0)]), "a"), Some((0.5, vec![])));
+        assert_eq!(order_after(&list(&[("a", 0.0), ("b", 1.0)]), "b"), Some((2.0, vec![])));
+        // No room between them: the ones below move down, only as far as needed.
+        assert_eq!(order_after(&list(&[("a", 3.0), ("b", 3.0), ("c", 4.0), ("d", 9.0)]), "a"), Some((4.0, list(&[("b", 5.0), ("c", 6.0)]))));
+        assert_eq!(order_after(&list(&[("a", 0.0)]), "gone"), None);
     }
 
     #[test]

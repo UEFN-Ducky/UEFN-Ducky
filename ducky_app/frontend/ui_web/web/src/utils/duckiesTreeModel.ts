@@ -292,6 +292,47 @@ export function removeFromDuckies(
   };
 }
 
+/** Where "New Ducky" goes with this chat selected: right after its row, in its folder. A
+ *  ducky shown under the one that started it gives that one's row; a group's own chat gives
+ *  the group's folder. Null when the chat is not in the list. */
+export function duckiesPlaceBeside(
+  chatId: string,
+  data: DuckiesTreeData,
+): { folderId: string; afterId?: string } | null {
+  const at = new Map<string, { chat: Chat; folderId: string }>();
+  let hubFolder = "";
+  const walk = (list: FolderItem[]) => {
+    for (const folder of list) {
+      if (folder.groupHubId === chatId) hubFolder = folder.id;
+      for (const chat of folder.chats) at.set(chat.id, { chat, folderId: folder.id });
+      walk(folder.children);
+    }
+  };
+  for (const chat of data.rootChats) at.set(chat.id, { chat, folderId: "" });
+  walk(data.folders);
+  if (hubFolder) return { folderId: hubFolder };
+  let row = at.get(chatId);
+  const seen = new Set<string>();
+  while (row && !seen.has(row.chat.id)) {
+    seen.add(row.chat.id);
+    const parent = at.get(row.chat.parentConvId ?? "");
+    if (!parent || parent.chat.isGroup) break;
+    row = parent;
+  }
+  return row ? { folderId: row.folderId, afterId: row.chat.id } : null;
+}
+
+/** Where the + button puts a new ducky: next to the ducky selected last, else next to the
+ *  open one. A folder selected last takes it in. Null when nothing in the list is selected. */
+export function duckiesNewDuckyPlace(
+  last: { kind: "chat" | "folder"; id: string } | null,
+  openChatId: string,
+  data: DuckiesTreeData,
+): { folderId: string; afterId?: string } | null {
+  if (last?.kind === "folder" && findFolderById(data.folders, last.id)) return { folderId: last.id };
+  return (last?.kind === "chat" ? duckiesPlaceBeside(last.id, data) : null) ?? duckiesPlaceBeside(openChatId, data);
+}
+
 /** Where "new ducky" / "new group" in this folder goes: its folder, and its project
  *  when that is not the list's own. */
 export function duckiesCreateTarget(

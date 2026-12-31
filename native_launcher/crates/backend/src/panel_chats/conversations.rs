@@ -124,7 +124,7 @@ fn conversation_row(doc: &Map<String, Value>) -> Value {
 }
 
 /// The person's New chat: a ducky on the Default Model (or the profile's model), last in
-/// its folder, its tab opened.
+/// its folder or right after the chat `config.after_conv_id` names, its tab opened.
 pub(super) async fn create_conversation(api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
     let cfg = args.get("config").and_then(Value::as_object).cloned().unwrap_or_default();
     let doc = new_conversation(&api, &text(args.get("folder_id")), args.get("ducky_style"), &text(args.get("file_path")), &cfg).await?;
@@ -211,6 +211,7 @@ async fn new_conversation(api: &Api, folder_id: &str, ducky_style: Option<&Value
     let data_dir = api.repos.data_dir().to_path_buf();
     let mut new = Fields::from_iter([
         ("folder_id".to_string(), json!(folder_id)),
+        ("after_conv_id".into(), json!(c("after_conv_id"))),
         ("title".into(), json!(c("title"))),
         ("skill_snapshot".into(), json!(skills)),
         ("skill_snapshot_rev".into(), json!(revision)),

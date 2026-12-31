@@ -29,17 +29,23 @@ export function useCreateDucky({
 }) {
   const catalog = useDuckyCatalog();
 
-  const createDucky = useCallback(async (): Promise<CreatedDucky | null> => {
+  /** `beside`: right after that ducky instead of last in the selected folder. */
+  const createDucky = useCallback(async (beside?: { folderId: string; afterId?: string }): Promise<CreatedDucky | null> => {
     const api = getApi();
     if (!api) return null;
 
-    const folderId = selectedFolderId ?? "";
+    const folderId = beside?.folderId ?? selectedFolderId ?? "";
     const siblingNames = chatNamesInFolder(folders, folderId, rootChats);
     const title = numberedEntryName("NewDucky", siblingNames);
 
     const styleId = randomDuckyStyleFromCatalog(catalog);
     const normFile = filePath?.replace(/\\/g, "/");
-    const conv = await api.create_conversation(folderId, styleId, normFile);
+    const conv = await api.create_conversation(
+      folderId,
+      styleId,
+      normFile,
+      beside?.afterId ? { after_conv_id: beside.afterId } : undefined,
+    );
     if (conv.title !== title) {
       await api.rename_conversation(conv.id, title);
     }
