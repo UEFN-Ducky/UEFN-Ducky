@@ -33,7 +33,7 @@ PUBLIC = ROOT / "ducky_app" / "frontend" / "ui_web" / "web" / "public"
 OUT = ROOT / "dist" / "UEFN-Ducky-WebSetup.exe"
 SMALL_PUBLIC = ROOT / "dist" / "web-setup-public"
 # The same host under this name is the uninstaller (host/Uninstall.cs); the Inno script
-# and frontend/uninstaller_link.py look for this name.
+# and update_setup.rs look for this name.
 UNINSTALLER_NAME = "Uninstall UEFN Ducky.exe"
 
 # The page shows the logo at 92 px and the ducks at up to 56 px; twice that covers

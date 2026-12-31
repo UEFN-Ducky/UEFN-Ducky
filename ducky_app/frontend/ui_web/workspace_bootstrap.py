@@ -1,6 +1,6 @@
 """Composition root: wires frontend adapters into the backend write pipeline.
 
-Called once per process: the panel (``webview_app``) and the MCP bridge
+Called once per process: the panel and the MCP bridge
 (``launcher.run_bridge``). Cheap by design so it can sit on the bridge's
 sub-second start path: heavy imports happen lazily inside the adapters.
 

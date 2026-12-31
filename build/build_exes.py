@@ -343,7 +343,7 @@ def duplicate_ffmpeg_dlls(app_dir: Path) -> list[str]:
 SEARCH_MODEL_FILES = ("embeddings.f16.npy", "tokenizer.json", "config.json")
 
 
-# Same list as frontend/webview2_repair.DLLS: what pywebview's edgechromium backend loads.
+# What pywebview's edgechromium backend loads.
 WEBVIEW_DLLS = (
     "Microsoft.Web.WebView2.Core.dll",
     "Microsoft.Web.WebView2.WinForms.dll",

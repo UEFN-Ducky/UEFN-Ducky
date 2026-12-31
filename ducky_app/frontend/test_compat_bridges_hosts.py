@@ -69,15 +69,6 @@ def test_children_never_run_the_launcher_or_carry_backend(install, monkeypatch) 
     assert not is_backend_cmdline(host)
 
 
-def test_backend_flag_is_taken_before_anything_reads_argv() -> None:
-    """``--backend`` leaves ``sys.argv`` before the app starts, so nothing downstream sees it."""
-    from frontend.native_host import headless
-
-    argv = ["UEFN-Ducky.exe", "--backend", "uefn-ducky://open"]
-    assert headless.take_backend_flag(argv) is True
-    assert argv == ["UEFN-Ducky.exe", "uefn-ducky://open"]
-
-
 def test_agent_hosts_start_through_the_one_supervisor_entry() -> None:
     """Both modes reach agent hosts by ``turns._supervisor`` -> ``supervisor.start``; the backend
     never builds a supervisor or host argv of its own."""

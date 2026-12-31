@@ -178,7 +178,7 @@ def test_heartbeats_write_boot_json_and_never_more_than_every_30_s(monkeypatch, 
     boot_report._dir().mkdir(parents=True)
     monkeypatch.setattr(boot_report, "_state", {"state": "ok", "started": time.time()})
     monkeypatch.setattr(boot_report, "_heartbeat", {"thread": None})
-    # Listeners an earlier test registered (session_services, webview_app) would run on this beat.
+    # Listeners an earlier test registered would run on this beat.
     monkeypatch.setattr(boot_report, "_beat_listeners", [])
     sleeps: list[float] = []
     real_sleep = time.sleep

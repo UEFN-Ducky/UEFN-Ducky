@@ -441,7 +441,7 @@ def copy_launcher_files(src_dir: Path, dst_dir: Path) -> list[str]:
 def mark_ready(version: str) -> None:
     """The panel of ``version`` came up: its failed-start count goes back to zero, and the
     install's root launcher becomes this version's (:func:`refresh_root_launcher`).
-    An AppImage swap is confirmed later, at page_started (session_services._mark_ready)."""
+    An AppImage swap is confirmed later, at page_started."""
     write_current(version)
     try:
         refresh_root_launcher()
@@ -670,7 +670,7 @@ def hand_off_env() -> dict[str, str]:
 
 
 # What Ducky-Launcher.exe sets for its own backend (NATIVE_CHILD_ENV /
-# BACKEND_EXE_ENV, headless.BACKEND_UI_PORT_ENV). A version started on its own must not
+# BACKEND_EXE_ENV, its UI port). A version started on its own must not
 # inherit them: after a switch under the launcher the new version took itself for a
 # launcher's backend, never started its own launcher and ran the slow Python window.
 LAUNCHER_CHILD_ENV = ("UEFN_DUCKY_NATIVE_CHILD", "UEFN_DUCKY_BACKEND_EXE", "UEFN_DUCKY_BACKEND_UI_PORT")

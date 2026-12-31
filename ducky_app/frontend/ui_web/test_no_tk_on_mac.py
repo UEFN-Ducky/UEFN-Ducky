@@ -9,7 +9,7 @@ import threading
 import pytest
 
 from frontend import boot_report, mac_alert
-from frontend.ui_web import shutdown, sound_import, webview_app
+from frontend.ui_web import shutdown, sound_import
 from frontend.ui_web import panel_api  # noqa: F401  (loads panel_api_window without the cycle)
 from frontend.ui_web.panel_api_window import PanelApiWindowMixin
 
@@ -37,8 +37,7 @@ def mac(monkeypatch):
 
 
 def test_no_tkinter_import_on_darwin(mac):
-    assert webview_app.hidden_tk_root() is None
-    assert shutdown.start_tk_pump(webview_app.hidden_tk_root) is None
+    assert shutdown.start_tk_pump(lambda: None) is None
     assert PanelApiWindowMixin._pick_project_path_standalone(object()) is None
     with pytest.raises(RuntimeError):
         sound_import._pick_with_tk()

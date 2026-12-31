@@ -1,4 +1,4 @@
-"""Panel methods ported in ``panel_misc/``: the Changes drawer (``changesets_api``) and the
+"""Panel methods ported in ``panel_misc/``: the Changes drawer and the
 UEFN watch (``lag/uefn_watch`` with ``AutoRevive``). The same answers, the same files on
 disk and the same ledger from both backends."""
 
@@ -47,7 +47,6 @@ def island(tmp_path, rust_store, monkeypatch):
     from backend.workspace import run_folders
     from backend.workspace.journal import FileChangeJournal
     from backend.workspace.writer import ProjectWriter
-    from frontend.ui_web import changesets_api
     from frontend.ui_web.workspace_bootstrap import _changesets_storage
 
     root = Path(os.path.realpath(tmp_path / "work" / "Isle"))
@@ -59,7 +58,6 @@ def island(tmp_path, rust_store, monkeypatch):
     settings.replace_all({"uefn_project_root": str(root)}, {})
     assert rust_store.request("/__panel_event", {"type": "project_changed"})[0] == 204
     writer = ProjectWriter(root_resolver=lambda: str(root), path_resolver=resolve_workspace_path, journal=FileChangeJournal(_changesets_storage))
-    monkeypatch.setattr(changesets_api, "get_writer", lambda: writer)
     monkeypatch.setattr("backend.workspace.runtime.get_writer", lambda: writer)  # the journal's revert asks here
     return root, writer, rust_store
 

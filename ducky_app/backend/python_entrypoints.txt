@@ -1,6 +1,6 @@
 # Python entry points for test_python_reachable.py: one module per line, '#' starts a comment.
 # Top section: modules started without a Python import (PyInstaller hidden imports in
-# build/unified.spec, the plugin host's coding-agent helpers, the native window panes).
+# build/unified.spec, the plugin host's coding-agent helpers).
 frontend
 frontend.launcher
 frontend.ide_apply
@@ -8,8 +8,6 @@ frontend.ui_web
 frontend.ui_web.panel_api
 frontend.appearance_builtin_profiles
 frontend.ui_web.agent_modes
-frontend.ui_web.webview_app
-frontend.ui_web.win_frameless
 frontend.ui_web.recent_projects
 frontend.ui_web.context_tokens
 frontend.ui_web.project_deploy
@@ -19,10 +17,7 @@ frontend.ui_web.terminal.manager
 frontend.ui_web.terminal.session
 frontend.ui_web.terminal.bridge
 frontend.chat_store
-frontend.tray_icon
 frontend.frozen_process
-frontend.native_host.gtk_panes
-frontend.native_host.cocoa_panes
 backend.search.embedder
 backend.search.query
 backend.search.indexer
@@ -40,7 +35,7 @@ backend.agent.coding_agents.settings_helpers
 # keep: loaded some other way (also walked as entry points)
 launch_listener  # UEFN: Tools > Execute Python Script runs it by path
 frontend.init_unreal  # shipped as data (unified.spec), copied into the island's Content/Python
-frontend.__main__  # UEFN-Ducky.exe --plugin-host / --backend (Rust sidecar.rs)
+frontend.__main__  # UEFN-Ducky.exe --plugin-host (Rust sidecar.rs)
 backend.plugin_api  # the stable API Store plugins import from
 backend.store.testing  # the store's tests open an older ducky.db with it
 PIL.ImageEnhance  # Ducky's picture library: Store plugins import it (Art Studio, Forge)

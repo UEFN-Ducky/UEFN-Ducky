@@ -30,13 +30,6 @@ fn window_names_are_js_api_methods() {
 }
 
 #[test]
-fn webview_app_still_passes_the_api_object() {
-    // The page's api is the object handed to create_window(js_api=...); if that changes,
-    // this routing table must be reviewed.
-    assert!(repo_file("ducky_app/frontend/ui_web/webview_app.py").contains("js_api=api"));
-}
-
-#[test]
 fn every_window_name_has_a_native_op() {
     for name in WINDOW_NAMES {
         assert!(is_window_name(name));

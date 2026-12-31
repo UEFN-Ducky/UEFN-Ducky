@@ -2,7 +2,7 @@
 
 WebView2 already writes Crashpad dumps for its own processes
 (``%LOCALAPPDATA%/UEFN-Ducky/webview/EBWebView/Crashpad/reports``) and the app writes
-one for itself (``frontend/native_crash.py``). Crash reports name what crashed from
+one for itself (``native_launcher/app/src/crash_dump.rs``). Crash reports name what crashed from
 them: the exception, the module it hit, and which process it was. The dump itself is
 never sent anywhere; module names are cut to their file name, so no user path leaks.
 
@@ -163,7 +163,7 @@ def parse(data: bytes) -> dict[str, Any]:
 
 
 def read_signal(data: bytes) -> dict[str, Any]:
-    """A Linux ``.sigcrash`` (native_crash.write_signal_report) in parse()'s shape."""
+    """A Linux ``.sigcrash`` report in parse()'s shape."""
     import json
 
     try:

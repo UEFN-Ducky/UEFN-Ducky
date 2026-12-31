@@ -425,21 +425,6 @@ def test_a_crashed_update_rolls_back_to_app_previous(monkeypatch, tmp_path) -> N
     assert started == [previous / "UEFN-Ducky.exe"] and av.is_bad("1.2.411")
 
 
-def test_prune_keeps_app_the_update_and_the_rollback_only() -> None:
-    from frontend import app_stage
-
-    _slot(av.stable_dir(), "1.2.411")
-    _slot(av.previous_dir(), "1.2.410")
-    _slot(av.next_dir(), "1.2.412")
-    _version("1.2.409")
-    (av.versions_dir() / "app.remove-1-2").mkdir()
-    app_stage.prune("1.2.411")
-    assert _names() == ["app", "app.next", "app.previous"]
-    # Switched to 1.2.412 by an old copy that left app.next behind: it goes.
-    app_stage.prune("1.2.412")
-    assert _names() == ["app", "app.previous"]
-
-
 def test_a_started_ducky_never_works_inside_a_version_folder() -> None:
     folder = _version("1.2.410")
     assert av.start_dir(folder / "UEFN-Ducky.exe") == av.versions_dir().parent

@@ -823,7 +823,7 @@ class PanelApi(
         self._last_listener_status: dict[str, Any] | None = None
         self._listener_status_lock = threading.Lock()
         # Folder the sidebar reports an external OS-file drag is over; read by the
-        # pywebview drop handler (see file_drop_import.py).
+        # drop handler.
         self._import_drop_target = ""
         self._import_drop_lock = threading.Lock()
         self._agent_push_lock = threading.Lock()

@@ -1,4 +1,4 @@
-"""Linux install kind, its health check and its uninstall command, one fake install per kind."""
+"""Linux install kind and its health check, one fake install per kind."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from frontend import install_health, install_info, uninstaller_link
+from frontend import install_health, install_info
 
 SYSTEM_EXE = PurePosixPath("/usr/lib/uefn-ducky/UEFN-Ducky")
 
@@ -48,28 +48,24 @@ def test_flatpak(tmp_path: Path) -> None:
     assert install_health.linux_health(env=env, root=str(tmp_path))["ok"] is False  # no /app
     (tmp_path / "app").mkdir()
     assert install_health.linux_health(env=env, root=str(tmp_path)) == {"kind": "flatpak", "ok": True, "problem": ""}
-    assert uninstaller_link.linux_uninstall_command("flatpak", env) == "flatpak uninstall org.uefnducky.Ducky"
 
 
 def test_appimage(tmp_path: Path) -> None:
     env = _appimage(tmp_path)
     assert install_info.install_kind(env=env, root=str(tmp_path), exe=SYSTEM_EXE, run=_owner("deb")) == "appimage"
     assert install_health.linux_health(env=env, root=str(tmp_path))["ok"] is True
-    assert uninstaller_link.linux_uninstall_command("appimage", env).startswith("rm ")
     env = _appimage(tmp_path, head=b"\0\0\0\0")  # zero-filled download
     assert install_health.linux_health(env=env, root=str(tmp_path))["problem"].startswith("The AppImage file")
 
 
-@pytest.mark.parametrize(("kind", "remove"), [("deb", "sudo apt remove"), ("rpm", "sudo dnf remove"),
-                                              ("aur", "sudo pacman -R")])
-def test_packages(tmp_path: Path, kind: str, remove: str) -> None:
+@pytest.mark.parametrize("kind", ["deb", "rpm", "aur"])
+def test_packages(tmp_path: Path, kind: str) -> None:
     run = _owner(kind)
     assert install_info.install_kind(env={}, root=str(tmp_path), exe=SYSTEM_EXE, run=run) == kind
     assert install_health.linux_health(kind, env={}, root=str(tmp_path), run=run)["ok"] is True
     broken = _owner(kind, verify_out="missing   /usr/lib/uefn-ducky/UEFN-Ducky")
     health = install_health.linux_health(kind, env={}, root=str(tmp_path), run=broken)
     assert health["ok"] is False and health["problem"]
-    assert uninstaller_link.linux_uninstall_command(kind, {}) == f"{remove} {install_info.LINUX_PACKAGE}"
 
 
 def test_source_never_asks_the_package_managers(tmp_path: Path) -> None:
@@ -78,7 +74,6 @@ def test_source_never_asks_the_package_managers(tmp_path: Path) -> None:
     assert install_info.install_kind(env={}, root=str(tmp_path), exe=exe, run=run) == "source"
     assert run.calls == []
     assert install_health.linux_health("source", env={}, root=str(tmp_path))["ok"] is True
-    assert uninstaller_link.linux_uninstall_command("source", {}) == ""
 
 
 def test_label_names_the_kind_and_the_machine(monkeypatch) -> None:

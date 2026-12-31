@@ -43,7 +43,7 @@ def test_require_raises_only_when_the_window_cannot_start(monkeypatch) -> None:
         wv2.require()
 
 
-@pytest.mark.windows_only("webview_app checks WebView2 only on Windows; macOS shows mac_alert")
+@pytest.mark.windows_only("WebView2 is checked only on Windows; macOS shows mac_alert")
 def test_the_start_error_is_the_plain_message_with_its_own_code_and_an_offer_to_open_the_page(monkeypatch) -> None:
     import tkinter.messagebox as messagebox
     import webbrowser
@@ -74,3 +74,12 @@ def test_the_start_error_is_the_plain_message_with_its_own_code_and_an_offer_to_
     assert all(m.endswith("Open Microsoft's download page now?") for m in asked) and len(asked) == 2
     assert [source for source, _ in logged] == ["webview2_missing", "webview2_missing"]
     assert "Traceback" not in logged[0][1] and "\n" not in logged[0][1]
+
+
+def test_a_missing_webview2_dll_asks_for_the_setup(monkeypatch) -> None:
+    """fbx4k9m2w7q3d: an interrupted Setup left webview/lib without Microsoft.Web.WebView2.Core.dll."""
+    from frontend import bundle_root
+
+    monkeypatch.setattr(bundle_root, "is_packaged_runtime", lambda: True)
+    text = shutdown._format_fatal_message(FileNotFoundError("Cannot find Microsoft.Web.WebView2.Core.dll"))
+    assert "Run the latest UEFN Ducky Setup" in text

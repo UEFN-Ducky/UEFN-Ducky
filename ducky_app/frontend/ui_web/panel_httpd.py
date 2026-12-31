@@ -831,12 +831,6 @@ def start_panel_ui_server(dist_root: Path, bind_port: int | None = None) -> str:
                 ):
                     self.send_error(403)
                     return
-                if path.startswith("/__panel_large_result/"):  # over the launcher's 1 MB line
-                    from frontend.native_host.headless import send_large_result
-
-                    token = path[len("/__panel_large_result/") :].strip("/")
-                    send_large_result(self, token, host_is_local(self._request_host()))
-                    return
                 if path.startswith("/__panel_api/"):
                     method = unquote(path[len("/__panel_api/") :]).strip().strip("/")
                     try:

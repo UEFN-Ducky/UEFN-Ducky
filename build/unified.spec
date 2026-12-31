@@ -41,7 +41,7 @@ LINUX_LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/u
 # The desktop's own audio stack: a bundled copy breaks PipeWire/Pulse ALSA plugins
 # (AppImage excludelist). PortAudio loads the system ones.
 LINUX_SYSTEM_AUDIO = ("libasound.so", "libjack.so", "libpulse")
-# The window is pywebview's GTK backend (webview_app.py: gui="gtk"), so PyGObject ships: the gi
+# The window is pywebview's GTK backend, so PyGObject ships: the gi
 # package, pycairo and the GI typelibs (PyInstaller's gi hooks, versions pinned below, as
 # pywebview requires them). The GTK + WebKitGTK stack itself is the host's, never bundled:
 # libwebkit2gtk-4.1 is ~100 MB, runs its own helper processes from the system path, and every
@@ -58,8 +58,8 @@ LINUX_HOST_LIBS = (
     "libwayland", "libdbus-1.",
 )
 LINUX_WEBKIT = "libwebkit2gtk-4.1.so.0"
-# Tk's X screensaver library: the frozen _tkinter links it (webview_app imports tkinter on every
-# start), WebKitGTK does not, so a host with WebKitGTK may lack it (no libxss1: fatal ImportError).
+# Tk's X screensaver library: the frozen _tkinter links it,
+# WebKitGTK does not, so a host with WebKitGTK may lack it (no libxss1: fatal ImportError).
 LINUX_XSS = "libXss.so.1"
 LINUX_HOST_DIRS = ("gio_modules", "lib/gio", "lib/gdk-pixbuf", "lib/gtk-3.0")
 # PyInstaller's GTK/GIO/pixbuf runtime hooks point GTK at bundled data and modules (themes,
@@ -430,8 +430,6 @@ a = Analysis(
         "frontend.ui_web.panel_api",
         "frontend.appearance_builtin_profiles",
         "frontend.ui_web.agent_modes",
-        "frontend.ui_web.webview_app",
-        "frontend.ui_web.win_frameless",
         "frontend.ui_web.recent_projects",
         "frontend.ui_web.context_tokens",
         "frontend.ui_web.project_deploy",
@@ -443,7 +441,6 @@ a = Analysis(
         "winpty",
         "pywinpty",
         "frontend.chat_store",
-        "frontend.tray_icon",
         "frontend.frozen_process",
         "webview",
         "webview.platforms.edgechromium",

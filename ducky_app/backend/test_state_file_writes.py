@@ -11,7 +11,6 @@ from backend.automations import versions
 from backend.sandbox import manifest
 from backend.uefn_plugins import model_gate
 from backend.uefn_plugins.plugin_host import crash_guard
-from backend.workspace import human_watch
 
 _APP_DIR = Path(__file__).resolve().parents[1]
 
@@ -36,13 +35,6 @@ def test_model_gate_bytes_match_old_code(tmp_path: Path, monkeypatch) -> None:
     model_gate.set_allowed_models("Demo", ["a", "b", "a"])
     assert target.read_bytes() == json.dumps({"demo": ["a", "b"]}, indent=2).encode()
     assert _only(target.parent) == [model_gate._FILE]
-
-
-def test_human_watch_index_bytes_match_old_code(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(human_watch, "_watch_use_db", lambda: False)
-    human_watch._save_saved(tmp_path, {"Content/a.verse": {"hash": "h1"}, "b": {"hash": ""}})
-    target = tmp_path / human_watch._INDEX_NAME
-    assert target.read_bytes() == json.dumps({"Content/a.verse": "h1"}, indent=1).encode()
 
 
 def test_sandbox_manifest_bytes_match_old_code(tmp_path: Path) -> None:

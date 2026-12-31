@@ -95,7 +95,7 @@ WHERE = ("agent", "ui", "bridge", "uefn", "store", "sync", "workflow", "other")
 ERROR_KINDS = ("session_dead", "busy", "timeout", "offline", "rate_limit", "auth", "too_long", "bad_picture",
                "bad_request", "server_error", "memory", "permission", "not_found", "crash", "port_blocked",
                "other")
-# boot_report stages (webview_app._boot_trace names; the Rust backend's are launch, hello and
+# boot_report stages (the old Python window's names; the Rust backend's are launch, hello and
 # page_started, then the window's own: WebView2 up, the page loaded, failed or never there);
 # a run's last one is sent with app_unclean_exit.
 BOOT_STAGES = ("launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches",

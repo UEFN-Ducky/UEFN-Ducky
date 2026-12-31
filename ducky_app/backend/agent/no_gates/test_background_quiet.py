@@ -37,11 +37,6 @@ def health_gets(monkeypatch) -> list[int]:
     iw.reset_for_tests()
 
 
-def test_window_boot_does_not_start_the_island_watch() -> None:
-    source = (Path(__file__).resolve().parents[3] / "frontend" / "ui_web" / "webview_app.py").read_text("utf-8")
-    assert "island_watch.start()" not in source
-
-
 def test_uefn_closed_ten_idle_minutes_make_zero_listener_requests(health_gets) -> None:
     # Nobody called a UEFN tool: the watch never started, so 10 idle minutes ask nothing.
     clock = FakeClock()

@@ -19,7 +19,7 @@ import pytest
 
 from frontend import boot_report
 from frontend.app_paths import resolve_app_data_dir
-from frontend.settings import PanelSettings, default_app_data_dir
+from frontend.settings import PanelSettings
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -160,13 +160,6 @@ def test_rust_bounds_crate_uses_the_same_file_and_key() -> None:
 
 
 # --- 4. the WebView2 profile path -------------------------------------------------------
-
-
-def test_webview2_profile_path_is_the_same() -> None:
-    from frontend.ui_web.webview_app import webview_profile_dir
-
-    assert webview_profile_dir() == str(default_app_data_dir() / "webview")
-    assert Path(webview_profile_dir()) == resolve_app_data_dir() / "webview"
 
 
 def test_rust_window_uses_the_same_profile_folder() -> None:

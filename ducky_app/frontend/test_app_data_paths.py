@@ -1,6 +1,5 @@
 """Every module that keeps a file in the app data folder finds the same folder."""
 
-import sys
 from pathlib import Path
 
 import pytest
@@ -10,7 +9,7 @@ def _folders() -> dict[str, Path]:
     from backend.bridge import bridge_version, dynamic_tools
     from backend.tools.panel import panel_ai_plugins
     from backend.tools.verse import verse_stats
-    from frontend import native_crash, perf_trace
+    from frontend import perf_trace
     from frontend.ui_web import window_bounds
     from frontend.ui_web.terminal import run_durations
 
@@ -20,7 +19,6 @@ def _folders() -> dict[str, Path]:
         "panel_ai_plugins": panel_ai_plugins._note_path("k").parent.parent,
         "verse_stats": verse_stats.stats_path().parent,
         "perf_trace": perf_trace._perf_dir().parent,
-        "native_crash": native_crash._dir().parent,
         "run_durations": run_durations._path().parent,
         "window_bounds": window_bounds._path().parent,
     }
@@ -66,10 +64,6 @@ def test_the_named_modules_agree_on_the_app_data_folder(monkeypatch, tmp_path, l
     want = resolve_app_data_dir()
     assert want.is_relative_to(tmp_path)
     folders = _folders()
-    if sys.platform == "darwin":  # crash files go to ~/Library/Logs/UEFN-Ducky, where Console.app looks
-        from frontend.app_paths import logs_dir
-
-        assert folders.pop("native_crash") == logs_dir().parent
     assert folders == {name: want for name in folders}
 
     # The two lock writers and backend.util.file_lock share one locks folder.

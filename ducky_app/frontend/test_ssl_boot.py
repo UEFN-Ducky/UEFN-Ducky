@@ -146,10 +146,5 @@ def test_packaged_smoke_refuses_an_exe_without_windows_https():
 
 def test_every_https_user_waits():
     from frontend import boot_report
-    from frontend.ui_web import webview_app
 
-    # The window and --backend both build the panel API through boot_panel_api.
-    assert "api = boot_panel_api()" in inspect.getsource(webview_app._run_panel)
-    panel_src = inspect.getsource(webview_app.boot_panel_api)
-    assert panel_src.index("wait_for_ssl_boot()") < panel_src.index("from frontend.ui_web.panel_api import")
     assert "wait_for_ssl_boot()" in inspect.getsource(boot_report._send)

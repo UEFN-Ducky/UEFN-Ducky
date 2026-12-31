@@ -1,16 +1,16 @@
-"""Python app (from source) against the Rust backend (a build's ``Ducky-Backend``), headless.
+"""Two builds of the backend (``Ducky-Backend``) against each other, headless.
 
-    py -3 scripts/bench_compare.py --rust dist/<app>/Ducky-Backend.exe [--runs 3] [--idle 60] [--load 60]
+    py -3 scripts/bench_compare.py --base <older Ducky-Backend.exe> --new <newer Ducky-Backend.exe> [--runs 3] [--idle 60] [--load 60]
 
 Each run starts both from a fresh temp data folder holding the same seeded ``ducky.db``, then:
 cold start to hello; working set, private bytes and CPU % after ``--idle`` seconds; the tool
 server's start to its first ``tools/list``; 8 agents calling 10 tools a second each for
 ``--load`` seconds (peak memory, CPU, and ``get_settings`` / ``list_plans`` latency meanwhile),
-then flat out for 10 s (tool calls a second it takes); and 200 panel calls a click makes. Prints a Markdown table of medians: Python / Rust / ratio.
+then flat out for 10 s (tool calls a second it takes); and 200 panel calls a click makes. Prints
+a Markdown table of medians: base / new / ratio.
 
 Fake data and temp folders only: no account, no provider, no window. Calls use http.client
-(urllib's proxy lookup adds ~14 ms a call on Windows). The Python app needs the panel built
-(``ducky_app/frontend/ui_web/web/dist``), as ``build/build_exes.py`` leaves it.
+(urllib's proxy lookup adds ~14 ms a call on Windows).
 """
 
 from __future__ import annotations
@@ -127,44 +127,8 @@ class Http:
             self.proc.kill()
 
 
-class Python(Http):
-    """``python -m frontend --backend``, called as the page calls it: ``/__panel_api`` on the
-    origin its hello names (the launcher's JSON lines on stdout carry only that hello here)."""
-
-    name = "python"
-
-    def __init__(self, env: dict[str, str]) -> None:
-        self.env = env
-        self.proc = subprocess.Popen([sys.executable, "-m", "frontend", "--backend"], cwd=APP, env=env,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     creationflags=NO_WINDOW)
-        for line in self.proc.stdout:
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("t") == "hello":
-                break
-        else:
-            raise RuntimeError("the Python backend ended before its hello")
-        # its events keep coming on stdout: read them so the pipe never fills
-        threading.Thread(target=lambda: [None for _ in self.proc.stdout], daemon=True).start()
-        super().__init__(msg)
-
-    def tools(self) -> tuple[Callable[[], Any], list[Any]]:
-        """The tool server (``bridge --shared-daemon``, which the app starts), and per agent the
-        ``bridge --adapter`` relay an agent runs over stdio."""
-        daemon = subprocess.Popen([sys.executable, "-m", "frontend", "bridge", "--shared-daemon"], cwd=APP, env=self.env,
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  creationflags=NO_WINDOW)
-        started: list[Any] = [daemon]
-        return (lambda: stdio_agent([sys.executable, "-m", "frontend", "bridge", "--adapter"], self.env, started)), started
-
-
-class Rust(Http):
+class Backend(Http):
     """``Ducky-Backend``: its hello is its first stdout line."""
-
-    name = "rust"
 
     def __init__(self, env: dict[str, str], exe: Path) -> None:
         self.env, self.exe = env, exe
@@ -308,43 +272,40 @@ HIGHER_IS_BETTER = {"max_tool_calls_per_s", "tools_listed"}
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--rust", type=Path, required=True, help="the build's Ducky-Backend executable")
+    parser.add_argument("--base", type=Path, required=True, help="the older build's Ducky-Backend executable")
+    parser.add_argument("--new", type=Path, required=True, help="the newer build's Ducky-Backend executable")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--idle", type=float, default=60.0)
     parser.add_argument("--load", type=float, default=60.0)
     parser.add_argument("--json", type=Path, help="also write every run's numbers here")
     args = parser.parse_args(argv)
-    rust_exe = args.rust.resolve()
-    if not (APP / "frontend" / "ui_web" / "web" / "dist" / "index.html").is_file():
-        sys.exit("the panel is not built: run build/build_exes.py (or npm run build in ui_web/web) first")
+    exes = {"base": args.base.resolve(), "new": args.new.resolve()}
 
-    results: dict[str, list[dict[str, float]]] = {"python": [], "rust": []}
+    results: dict[str, list[dict[str, float]]] = {name: [] for name in exes}
     with tempfile.TemporaryDirectory(prefix="ducky-bench-") as tmp:
         template = Path(tmp) / "seed"
-        seed(template, rust_exe)
+        seed(template, exes["base"])  # the older one: each opens a database it can read
         for n in range(args.runs):
-            for name in ("python", "rust"):
+            for name, exe in exes.items():
                 home = Path(tmp) / f"{name}-{n}"
                 shutil.copytree(template, home)
-                env = env_for(home, rust_exe)
-                make = (lambda: Python(env)) if name == "python" else (lambda: Rust(env, rust_exe))
-                row = one_run(make, args.idle, args.load)
+                row = one_run(lambda: Backend(env_for(home, exe), exe), args.idle, args.load)
                 results[name].append(row)
                 print(f"run {n + 1} {name}: " + ", ".join(f"{k}={v:.2f}" for k, v in row.items()), flush=True)
     if args.json:
         args.json.write_text(json.dumps(results, indent=1), encoding="utf-8")
 
-    print("\n| measure | Python | Rust | Python ÷ Rust |\n|---|---|---|---|")
+    print("\n| measure | base | new | base ÷ new |\n|---|---|---|---|")
     regressions = []
-    for key in results["python"][0]:
-        py = statistics.median(r[key] for r in results["python"])
-        rs = statistics.median(r[key] for r in results["rust"])
-        good, bad = (rs, py) if key in HIGHER_IS_BETTER else (py, rs)
+    for key in results["base"][0]:
+        old = statistics.median(r[key] for r in results["base"])
+        new = statistics.median(r[key] for r in results["new"])
+        good, bad = (new, old) if key in HIGHER_IS_BETTER else (old, new)
         ratio = good / bad if bad else (float("inf") if good else 1.0)
-        print(f"| {key} | {py:.2f} | {rs:.2f} | {'Rust 0' if ratio == float('inf') else f'{ratio:.1f}x'} |")
-        if ratio < 1 and key != "tools_listed":
+        print(f"| {key} | {old:.2f} | {new:.2f} | {'new 0' if ratio == float('inf') else f'{ratio:.2f}x'} |")
+        if ratio < 0.9 and key != "tools_listed":  # under 10% is this PC's noise
             regressions.append(key)
-    print("\nRust slower on: " + (", ".join(regressions) if regressions else "nothing"))
+    print("\nThe new build is slower on: " + (", ".join(regressions) if regressions else "nothing"))
     return 1 if regressions else 0
 
 

@@ -728,7 +728,7 @@ class _PluginApi:
         if not auto_apply:
             return
         # Bridge stdio process must never rewrite mcp.json — Cursor reconnects and
-        # cancels tools. Panel / ship_newest owns IDE apply.
+        # cancels tools. The app (Rust's mcp/ide.rs) owns IDE apply.
         if not is_app():
             self.log(f"IDE auto-apply skipped ({kind}): not the app window")
             return

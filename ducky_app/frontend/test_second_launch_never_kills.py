@@ -13,26 +13,6 @@ import sys
 import pytest
 
 from frontend import open_files
-from frontend.ui_web import webview_app
-
-
-def test_a_starting_ducky_is_waited_for_not_killed(monkeypatch) -> None:
-    tries: list[float] = []
-    monkeypatch.setattr(open_files, "read_living_panel_pid", lambda: 4242)
-    monkeypatch.setattr(open_files, "try_handoff_to_running",
-                        lambda paths, links=None, **kw: tries.append(kw.get("timeout_s", 0.35)) or len(tries) >= 4)
-    monkeypatch.setattr(webview_app, "_ducky_process_alive", lambda pid: True)
-    assert webview_app._hand_off_to_living_panel([], []) is True
-    assert len(tries) == 4  # answered on the fourth try, ~6 s in: handed off, nothing reclaimed
-
-
-def test_a_dead_or_stale_panel_pid_is_not_waited_on(monkeypatch) -> None:
-    tries: list[int] = []
-    monkeypatch.setattr(open_files, "read_living_panel_pid", lambda: 4242)
-    monkeypatch.setattr(open_files, "try_handoff_to_running", lambda paths, links=None, **kw: tries.append(1) and False)
-    monkeypatch.setattr(webview_app, "_ducky_process_alive", lambda pid: False)
-    assert webview_app._hand_off_to_living_panel([], []) is False
-    assert len(tries) == 1  # one short try, then a normal cold start
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 process handles")

@@ -202,7 +202,7 @@ def _swap_in_restore(path: Path, pending: Path, backup: Path) -> None:
 
 VACUUM_PENDING_NAME = DB_NAME + ".vacuum-pending"
 VACUUM_MAX_FAILURES = 3
-# Only the panel process rebuilds (webview_app calls allow_rebuild before its first open):
+# Only a process that called allow_rebuild before its first open rebuilds:
 # an IDE/agent bridge starts on every agent turn, while the app holds the file.
 _rebuild_here = False
 

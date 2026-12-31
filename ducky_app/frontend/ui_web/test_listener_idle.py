@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 FIVE_MIN = 300.0
-ROUND_S = 8.0  # the icon heartbeat's period, the shortest of the background rounds
+ROUND_S = 8.0  # the shortest period of the background rounds
 
 
 class _Listener(BaseHTTPRequestHandler):
@@ -81,16 +81,12 @@ def listener(monkeypatch, tmp_path):
 def _panel_idle(seconds: float) -> int:
     """Every background round the window runs while nobody calls a tool; returns the rounds."""
     import frontend.duckyos_account as account
-    from frontend.ui_web import webview_app as app
     from frontend.ui_web.verse_editor.urc import island_watch
 
-    api = types.SimpleNamespace()
-    mode = None
     rounds = 0
     elapsed = 0.0
     while elapsed < seconds:
         island_watch.tick()  # the island watch a UEFN call started
-        mode = app._poll_once(api, mode)  # the tray / taskbar icon heartbeat
         account._presence_uefn_online()  # the account presence beat
         elapsed += ROUND_S
         rounds += 1

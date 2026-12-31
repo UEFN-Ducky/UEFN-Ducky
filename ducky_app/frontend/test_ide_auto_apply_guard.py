@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from frontend import app_paths, ide_apply, mcp_block, ship_newest
+from frontend import app_paths, ide_apply, mcp_block
 
 windows_only = pytest.mark.skipif(os.name != "nt", reason="known folders are Windows-only")
 
@@ -64,43 +64,6 @@ def test_a_moved_panel_still_heals_ide_configs(monkeypatch):
     assert block["args"][block["args"].index("--port") + 1] == "4200"
     monkeypatch.setattr(app_paths, "foreign_profile_reason", lambda: "LOCALAPPDATA is elsewhere")
     assert ide_apply.auto_apply_skip_reason() == "LOCALAPPDATA is elsewhere"
-
-
-def _ship(monkeypatch, skip_reason: str) -> tuple[list[str], list[str]]:
-    """Run ship_newest_everywhere with every disk / listener step stubbed; return (calls, log)."""
-    from backend import bridge
-    from backend.skills import seeding, skill_index
-    from frontend import deploy, skill_deploy
-
-    calls: list[str] = []
-    monkeypatch.setattr(ship_newest, "_last_ship_at", 0.0)
-    monkeypatch.setattr(ship_newest, "maybe_bust_conversation_caches_for_app_version", lambda: False)
-    monkeypatch.setattr(ship_newest, "_write_ship_stamp", lambda: None)
-    monkeypatch.setattr(deploy, "sync_listener_to_appdata", lambda: None)
-    monkeypatch.setattr(deploy, "refresh_inits", lambda: [])
-    monkeypatch.setattr(bridge, "listener_get_health", lambda *_a, **_k: None)
-    monkeypatch.setattr(ide_apply, "auto_apply_skip_reason", lambda: skip_reason)
-    fake_seed = lambda force=False: calls.append("seed") or []  # noqa: E731
-    monkeypatch.setattr(seeding, "seed_skill_packs", fake_seed)
-    monkeypatch.setattr(skill_index, "seed_skill_packs", fake_seed)
-    monkeypatch.setattr(
-        skill_deploy, "sync_skill_all_ides", lambda *_a, **_k: calls.append("ide skills") or []
-    )
-    monkeypatch.setattr(ide_apply, "apply_all_ide_bridges", lambda *_a, **_k: calls.append("ide bridges") or [])
-    log = ship_newest.ship_newest_everywhere(apply_ides=True)
-    return calls, log
-
-
-def test_boot_ship_leaves_ide_configs_alone_when_sandboxed(monkeypatch):
-    calls, log = _ship(monkeypatch, "panel port 4300 is not the default 4200")
-    assert calls == ["seed"]  # own AppData packs only
-    assert "IDE configs and skills left alone: panel port 4300 is not the default 4200" in log
-
-
-def test_boot_ship_still_applies_for_the_users_own_app(monkeypatch):
-    calls, log = _ship(monkeypatch, "")
-    assert calls == ["ide skills", "ide bridges"]
-    assert not any("left alone" in line for line in log)
 
 
 def test_gateway_hookup_auto_apply_skips_when_sandboxed(monkeypatch):

@@ -133,13 +133,6 @@ def test_webview_dlls_missing_from_the_build_are_reported(tmp_path: Path) -> Non
     assert be.missing_webview_dlls(tmp_path) == []
 
 
-def test_webview_dll_list_matches_the_start_repair() -> None:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ducky_app"))
-    from frontend import webview2_repair
-
-    assert be.WEBVIEW_DLLS == webview2_repair.DLLS
-
-
 def _launcher_src(tmp_path: Path) -> Path:
     src = tmp_path / "native_launcher"
     (src / "app" / "src").mkdir(parents=True)

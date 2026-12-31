@@ -199,7 +199,6 @@ def test_a_lead_sees_what_members_of_its_nested_groups_wrote(folder_project: Pat
     from backend.tools.core import changesets
     from backend.tools.core.system import workspace_write_file
     from frontend.settings import PanelSettings
-    from frontend.ui_web import changesets_api
     from frontend.ui_web.panel_api_chats import PanelApiChatsMixin
     from frontend.ui_web.chats.conversations import create_conversation, load_conversation
     from frontend.ui_web.chats.saves import save_conversation
@@ -232,11 +231,6 @@ def test_a_lead_sees_what_members_of_its_nested_groups_wrote(folder_project: Pat
     # A nested group still lists only its own members' runs.
     core_only = json.loads(_call_as(repo, lead, "lead-run", changesets.changeset_list, group_id=core["id"]))["runs"]
     assert [r["run_id"] for r in core_only] == ["member-run"]
-    # The Changes tab of the team, and its Archive, cover the same runs.
-    assert sorted(r["run_id"] for r in changesets_api.list_changesets(group_id=team["id"])) == [
-        "member-run", "tester-run",
-    ]
-    assert changesets_api.archive_changesets(group_id=team["id"])["updated"] == 2
 
 
 def test_a_lead_reverts_its_nested_groups_runs_and_a_sub_group_leader_stays_in_its_group(

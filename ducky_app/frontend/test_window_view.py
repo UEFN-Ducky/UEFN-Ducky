@@ -841,52 +841,14 @@ def test_monitors_survive_another_modules_monitorinfo_argtypes():
         shared.argtypes = before
 
 
-# --- Linux main window host (ui_web/webview_app.py on pywebview GTK) --------------------
-
-
-
-def test_pure_wayland_skips_tk_without_importing_it(monkeypatch) -> None:
-    from frontend import platform_info
-    from frontend.ui_web import webview_app
-
-    monkeypatch.setattr(platform_info, "IS_LINUX", True)
-    monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
-    # A tkinter import would fail loudly instead of hiding behind an earlier import.
-    monkeypatch.setitem(sys.modules, "tkinter", None)
-    assert webview_app.hidden_tk_root() is None
-
-
-def test_linux_window_icon_is_a_png_gdkpixbuf_reads(monkeypatch) -> None:
-    from frontend import platform_info
-    from frontend.ui_web import webview_app
-
-    monkeypatch.setattr(platform_info, "IS_LINUX", True)
-    icon = webview_app.webview_icon_path()
-    assert icon is not None and icon.suffix == ".png" and icon.is_file()
-    gi = pytest.importorskip("gi")
-    gi.require_version("GdkPixbuf", "2.0")
-    from gi.repository import GdkPixbuf
-
-    assert GdkPixbuf.Pixbuf.new_from_file(str(icon)).get_width() > 0
-
-
-def test_windows_window_icon_stays_the_ico(monkeypatch) -> None:
-    from pathlib import Path
-
-    from frontend import platform_info, tray_icon
-    from frontend.ui_web import webview_app
-
-    monkeypatch.setattr(platform_info, "IS_LINUX", False)
-    monkeypatch.setattr(tray_icon, "resolve_app_icon_path", lambda: Path("app_icon.ico"))
-    assert webview_app.webview_icon_path() == Path("app_icon.ico")
+# --- Linux window host (pywebview GTK) ---------------------------------------------------
 
 
 _GTK_SMOKE = r"""
 import functools, http.server, json, os, tempfile, threading, time
 import webview
 from frontend.ui_web.ui_dispatch import ensure_started
-from frontend.ui_web.webview_app import webview_icon_path
+from frontend.tray_icon import resolve_status_png_path
 from frontend.ui_web.win_frameless import install_pywebview_chrome_patches, install_sync_drag_bridge
 
 install_pywebview_chrome_patches()
@@ -927,8 +889,8 @@ def probe():
     w.destroy()
 
 
-# The icon webview_app passes: a .ico here made GTK create no window at all.
-webview.start(probe, gui="gtk", icon=str(webview_icon_path()))
+# A .ico here made GTK create no window at all.
+webview.start(probe, gui="gtk", icon=str(resolve_status_png_path("offline")))
 print("RESULT " + json.dumps(result), flush=True)
 """
 

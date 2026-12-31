@@ -136,15 +136,6 @@ def test_file_history_caps_at_100_rows(island: Path) -> None:
     assert history.content("Island_x", "Content/a.verse", "1000") is None
 
 
-def test_watch_index_rows(island: Path, journal: FileChangeJournal) -> None:
-    from backend.workspace import human_watch as hw
-
-    storage = journal._storage(str(island))
-    hw._save_saved(storage, {"Content/Verse/w.verse": {"hash": "abcd"}, "Content/x.md": {"hash": ""}})
-    loaded = hw._load_saved(storage)
-    assert loaded == {"Content/Verse/w.verse": {"hash": "abcd", "mtime_ns": 0, "size": 0, "full": ""}}
-
-
 def test_import_legacy_ledger_and_history(tmp_path: Path, island: Path) -> None:
     from backend.store.importers import phase3
     from frontend.ui_web.verse_editor import file_history as fh

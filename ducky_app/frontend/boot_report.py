@@ -82,8 +82,8 @@ _page: dict[str, Any] = {"started": False, "watching": False, "errors": [], "web
 
 def _dir() -> Path:
     if sys.platform != "win32":
-        # app_paths is stdlib-only, and native_crash writes child reports through it: one rule
-        # for both, or a reader and its writer disagree (the test hook, a future override).
+        # app_paths is stdlib-only and holds the one rule for this folder: a second one here
+        # could disagree with it (the test hook, a future override).
         from frontend.app_paths import local_app_data_base
 
         return local_app_data_base() / "UEFN-Ducky" / "crash"
@@ -427,14 +427,14 @@ def _last_boot_event() -> float:
 
 
 def _webview_dumps_dir() -> Path:
-    """Where WebView2's Crashpad keeps its dumps (the profile is ``storage_path`` in webview_app)."""
+    """Where WebView2's Crashpad keeps its dumps (under the window's profile folder)."""
     return _dir().parent / "webview" / "EBWebView" / "Crashpad" / "reports"
 
 
 def _dump_folders() -> list[tuple[Path, str, bool]]:
     """(folder, pattern, is the app's own dump)."""
     if sys.platform != "win32":
-        # native_crash.write_signal_report: a child process a crash signal ended.
+        # A child process a crash signal ended.
         return [(_dir(), "ducky-*.sigcrash", False)]
     return [(_webview_dumps_dir(), "*.dmp", False), (_dir(), "ducky-*.dmp", True)]
 

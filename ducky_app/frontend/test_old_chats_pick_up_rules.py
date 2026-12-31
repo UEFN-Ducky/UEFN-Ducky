@@ -5,48 +5,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 
-def test_cache_bust_needed_when_stamp_version_differs():
-    from frontend.ship_newest import conversation_cache_bust_needed
-
-    assert conversation_cache_bust_needed(None, "1.2.3")
-    assert conversation_cache_bust_needed({"version": "1.0.0"}, "1.2.3")
-    assert conversation_cache_bust_needed({}, "1.2.3")
-    assert not conversation_cache_bust_needed({"version": "1.2.3"}, "1.2.3")
-
-
-def test_maybe_bust_wipes_on_stale_stamp(monkeypatch):
-    from frontend import ship_newest
-
-    calls: list[int] = []
-    monkeypatch.setattr(ship_newest, "_read_ship_stamp", lambda: {"version": "0.1.0"})
-    monkeypatch.setattr(ship_newest, "__version__", "9.9.9", raising=False)
-    monkeypatch.setattr("frontend.__version__", "9.9.9")
-
-    def _wipe() -> None:
-        calls.append(1)
-
-    monkeypatch.setattr(
-        "frontend.ui_web.chats.conversations.invalidate_all_projects_conversation_caches",
-        _wipe,
-    )
-    assert ship_newest.maybe_bust_conversation_caches_for_app_version() is True
-    assert calls == [1]
-
-
-def test_maybe_bust_skips_same_version(monkeypatch):
-    from frontend import ship_newest
-
-    calls: list[int] = []
-    monkeypatch.setattr(ship_newest, "_read_ship_stamp", lambda: {"version": "9.9.9"})
-    monkeypatch.setattr("frontend.__version__", "9.9.9")
-    monkeypatch.setattr(
-        "frontend.ui_web.chats.conversations.invalidate_all_projects_conversation_caches",
-        lambda: calls.append(1),
-    )
-    assert ship_newest.maybe_bust_conversation_caches_for_app_version() is False
-    assert calls == []
-
-
 def test_drift_includes_live_rules_and_tool_index():
     from backend.agent.prompt_cache import _drift_lines
 
