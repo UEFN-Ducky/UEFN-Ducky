@@ -459,7 +459,7 @@ export default function BuildsPage({ api, fields = NO_FIELDS, check, insight, re
     select(again.id);
     openForm(again);
     // Taken once per job, when the first history arrived; later polls never reopen the form.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [retryJob, load]);
 
   const submit = async (cache: CachePolicy) => {

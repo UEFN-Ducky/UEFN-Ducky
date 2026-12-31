@@ -72,7 +72,7 @@ export default function PortsCard({ api }: { api: PortsCardApi }) {
       setError(got.ok ? "" : [got.error, got.fix].filter(Boolean).join(" "));
     },
     // The adapter may be a new object on each render: the row decides.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
     [rowId],
   );
   const click = async (action: PortAction, port: number) => {

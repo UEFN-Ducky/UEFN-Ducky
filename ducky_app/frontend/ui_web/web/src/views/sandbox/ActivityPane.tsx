@@ -763,7 +763,7 @@ function FailureDetail({
     );
     return () => ac.abort();
     // `now` is a clock, not an input.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [api, job.id, service, windowId]);
 
   const services = useMemo(() => {

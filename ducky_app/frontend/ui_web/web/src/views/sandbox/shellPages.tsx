@@ -58,7 +58,7 @@ function AllowedImages({ chats, chatId, asked, onAsked }: AllowedImagesProps) {
   const box = useRef<HTMLDivElement>(null);
   const chat = asked?.chat || picked || chatId || chats[0]?.id || "";
   // A new object makes the card read its list again.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+   
   const api = useMemo(() => makeAllowedImagesApi(chat), [chat, turn]);
   useEffect(() => {
     if (asked) box.current?.scrollIntoView?.({ block: "nearest" });

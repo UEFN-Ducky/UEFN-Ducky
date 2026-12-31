@@ -77,7 +77,7 @@ export function defineCard<A extends object>(entry: {
       return {
         default: function BoundCard({ row, hide }: DetailCardProps) {
           // Each poll brings a new row object; only another row, chat or project means other calls.
-          // eslint-disable-next-line react-hooks/exhaustive-deps
+           
           const api = useMemo(() => hideWhenUnsupported(entry.api(row), hide), [row.id, row.conv_id, row.project, hide]);
           return <Card api={api} />;
         },

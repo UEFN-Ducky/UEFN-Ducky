@@ -465,7 +465,7 @@ export default function LogsPane({ rowId, kind, running, visible = true, service
   const serviceKey = services?.join("\u0000") ?? "";
   useEffect(() => {
     setService((cur) => (services && cur !== undefined && services.includes(cur) ? cur : services?.[0]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [serviceKey]);
   const activeService = kind === "stack" ? service : undefined;
 

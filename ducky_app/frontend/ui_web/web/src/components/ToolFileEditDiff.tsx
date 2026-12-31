@@ -127,7 +127,7 @@ export function ToolFileEditDiff({ edit, onOpenFile, defaultExpanded = false, lo
   };
   useEffect(() => {
     if (shown && !full) void ensureFull();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- ensureFull reads the latest props itself
+     
   }, [shown, full]);
   const summary = useMemo(() => (shown && full ? buildDiff(full) : null), [full, shown]);
 

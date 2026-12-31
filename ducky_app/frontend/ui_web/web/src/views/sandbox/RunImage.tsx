@@ -499,7 +499,7 @@ export function RunImage(props: RunImageProps) {
 
   useEffect(() => {
     if (props.initialRef) void lookUp(props.initialRef);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, []);
 
   // The job that ended. Cancel can be answered while a poll is still out, before React has

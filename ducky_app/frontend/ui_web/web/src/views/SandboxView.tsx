@@ -1454,7 +1454,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     }
     if (targetPane) setTab(targetPane);
     // Only when the target changes or first loads, never on every poll.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [targetId, targetPane, rows === null]);
 
   const target: SandboxTarget | null = useMemo(() => {

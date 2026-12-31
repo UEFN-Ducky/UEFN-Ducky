@@ -46,7 +46,7 @@ export function useTrails(all: readonly SandboxRow[], at: number | undefined, fe
       return next;
     });
     // One step per measurement: `at` is its moment, the rows come with it.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [at]);
 
   const fresh = rows.filter((r) => !asked.current.has(r.id)).map((r) => r.id).join("\n");

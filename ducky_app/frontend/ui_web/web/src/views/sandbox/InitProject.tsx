@@ -91,7 +91,7 @@ export default function InitProject({ api }: { api: InitProjectApi }) {
     return () => {
       gone = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `choose` only sets state
+     
   }, [api]);
 
   const choices = (): InitProjectChoices => ({

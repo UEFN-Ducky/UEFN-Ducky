@@ -201,7 +201,7 @@ export function AppSection() {
 
   // Opening General checks by itself, so the button already says "Update to vX" or
   // "You're on the latest" (Dec 12 2026: an update sat unseen behind "Check for updates").
-  useEffect(() => onApiReady(() => void runCheck()), []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => onApiReady(() => void runCheck()), []);  
 
   /** Local version + cached notes. */
   useEffect(() => {

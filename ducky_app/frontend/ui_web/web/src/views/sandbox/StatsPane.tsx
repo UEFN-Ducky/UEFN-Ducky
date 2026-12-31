@@ -423,7 +423,7 @@ export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => 
       live = false;
     };
     // `now` is a clock, not an input; `key` follows ids and range.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [metrics, ids, range, tick]);
 
   const switcher = <RangeSwitch name={row.id} range={range} onRange={setRange} />;
