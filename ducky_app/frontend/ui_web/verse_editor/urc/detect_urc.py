@@ -1,4 +1,4 @@
-"""Locate Epic urc.exe / lore.exe on Windows."""
+"""Locate Epic's lore.exe."""
 
 from __future__ import annotations
 
@@ -37,14 +37,6 @@ def _detect(exe_name: str, env_keys: tuple[str, ...]) -> dict[str, object]:
         "source": "",
         "error": f"{exe_name} not found — set {env_keys[0]} or install Fortnite/UEFN",
     }
-
-
-def detect_urc_executable() -> dict[str, object]:
-    """Return {available, path, source, error}.
-
-    No lore.exe fallback: callers run urc-only commands (``project status --json``, ``trigger``).
-    """
-    return _detect("urc.exe", ("URC_CLI_LOCATION", "URC_PATH"))
 
 
 def detect_lore_executable() -> dict[str, object]:

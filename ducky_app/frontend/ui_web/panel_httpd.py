@@ -15,10 +15,6 @@ REMOTE_DUCKY_DIR = "remote-ducky/"
 _log = logging.getLogger(__name__)
 
 
-def panel_ui_http_url() -> str:
-    return f"http://127.0.0.1:{PANEL_UI_HTTP_PORT}/"
-
-
 def publish_panel_events(events: list[dict[str, object]]) -> None:
     """Send events to every window, through Ducky-Backend. A process it did not start (a test,
     a script) has no windows: nothing is sent."""

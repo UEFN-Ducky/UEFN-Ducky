@@ -49,22 +49,17 @@ def _write(root: Path, files: dict[str, str]) -> None:
 
 @pytest.fixture
 def editor(tmp_path, rust_store, python, monkeypatch):
-    """``editor.each(story)`` runs ``story(call)`` on each backend from the same files and
-    an empty cache, and gives what it returned, the cache rows it left and the events it
-    pushed; all three must match. ``call(method, *args)`` is one panel call's result."""
+    """``editor.each(story)`` runs ``story(call)`` from the same files and an empty cache,
+    and gives what it returned, the cache rows it left and the events it pushed.
+    ``call(method, *args)`` is one panel call's result."""
     from frontend.ui_web.agent_turns import push
-    from frontend.ui_web.verse_editor.api import VerseEditorApi
-    from frontend.ui_web.verse_editor.lsp import diagnostics_cache
 
-    pushed: list[dict] = []
-    monkeypatch.setattr(push, "_panel_push", pushed.append)  # never the live app's panel
-    python.api._verse_editor = VerseEditorApi()
+    monkeypatch.setattr(push, "_panel_push", lambda event: None)  # never the live app's panel
     island, folder = tmp_path / "work" / "Isle", tmp_path / "work" / "Plain Folder"
     _put(folder, {"README.md": "# folder\n", "Content/c.verse": "c := 1\n"})
     projects.touch(str(island), name="Isle", when=2.0, kind="uefn")
     projects.touch(str(folder), name="Plain Folder", when=1.0, kind="folder")
     cursor = [0]
-    running = [python]
 
     def rust_events(peek: bool = False) -> list[dict]:
         # A marker ends the page, so a story that pushed nothing does not wait out a poll.
@@ -76,7 +71,7 @@ def editor(tmp_path, rust_store, python, monkeypatch):
 
     def seen() -> list[dict]:
         """The events the running story's backend pushed so far."""
-        return list(pushed) if running[0] is python else rust_events(peek=True)
+        return rust_events(peek=True)
 
     class Editor:
         pass
@@ -86,35 +81,20 @@ def editor(tmp_path, rust_store, python, monkeypatch):
         _forget()
 
     def each(story: Any) -> tuple[Any, list, list]:
-        seen = []
-        # Rust alone serves the Verse editor now: its run answers to the story's checks,
-        # which say what Python did.
-        alone = getattr(type(python.api), "load_verse_diagnostics_cache", None) is None
-        for backend in (rust_store,) if alone else (python, rust_store):
-            running[0] = backend
-            _write(island, _VERSE)
-            _sql("DELETE FROM verse_diagnostics")
-            diagnostics_cache._MEM.clear()
-            diagnostics_cache._MEM_DISK_FP.clear()
-            open_(island)
-            pushed.clear()
+        _write(island, _VERSE)
+        _sql("DELETE FROM verse_diagnostics")
+        open_(island)
 
-            def call(method: str, *args: Any, backend: Any = backend) -> Any:
-                status, reply = plain(backend.call(method, *args))
-                assert status == 200 and reply["ok"] is True, f"{method}{args}: {reply}"
-                return reply["result"]
+        def call(method: str, *args: Any) -> Any:
+            status, reply = plain(rust_store.call(method, *args))
+            assert status == 200 and reply["ok"] is True, f"{method}{args}: {reply}"
+            return reply["result"]
 
-            call.raw = lambda method, *args, backend=backend: plain(backend.call(method, *args))  # a refusal too
+        call.raw = lambda method, *args: plain(rust_store.call(method, *args))  # a refusal too
 
-            told = story(call)
-            rows = plain(_sql("SELECT path, mtime_ns, size, errors, warnings, items FROM verse_diagnostics ORDER BY path"))
-            seen.append((plain(told), rows, Editor.order(list(pushed) if backend is python else rust_events())))
-        if alone:
-            return seen[0]
-        theirs, ours = seen
-        for name, mine, yours in zip(("answers", "rows", "events"), ours, theirs):
-            assert mine == yours, f"{name}:\n rust   {mine}\n python {yours}"
-        return theirs
+        told = story(call)
+        rows = plain(_sql("SELECT path, mtime_ns, size, errors, warnings, items FROM verse_diagnostics ORDER BY path"))
+        return plain(told), rows, Editor.order(rust_events())
 
     Editor.island, Editor.folder, Editor.python, Editor.rust = island, folder, python, rust_store
     Editor.each, Editor.open, Editor.seen = staticmethod(each), staticmethod(open_), staticmethod(seen)
@@ -386,10 +366,7 @@ def _shown(status: dict) -> dict:
 def idle(monkeypatch):
     """A verse-lsp no page is connected to is stopped after 0.3 s, not five minutes. Ask
     for it before ``lsp``: the Rust backend reads it when it starts."""
-    from frontend.ui_web.verse_editor.lsp import bridge
-
     monkeypatch.setenv("DUCKY_VERSE_LSP_IDLE_MS", "300")
-    monkeypatch.setattr(bridge, "_IDLE_STOP_S", 0.3)
 
 
 def _stand_in(name: str) -> Path:
@@ -422,7 +399,6 @@ def lsp(editor, monkeypatch):
     shutil.copy(fake, cache / "verse-lsp.exe")
     monkeypatch.setattr(detect, "_CACHE_DIR", cache)
     yield editor
-    editor.python.api._verse_editor.stop_lsp()
     if editor.rust.proc.poll() is None:
         editor.rust.call("stop_verse_lsp")
 
@@ -543,19 +519,15 @@ def _newer(path: Path, seconds: int) -> None:
 
 
 @pytest.fixture
-def scans(lsp, monkeypatch):
-    """``lsp``, with Python's scan ids starting at 1 as a new Rust backend's do.
-    ``scans.ended(n)`` waits until the windows were told the whole list ``n`` times."""
-    from frontend.ui_web.verse_editor.lsp import diagnostics_scan
-
-    monkeypatch.setattr(diagnostics_scan, "_scan_seq", 0)
+def scans(lsp):
+    """``lsp``, where ``scans.ended(n)`` waits until the windows were told the whole list
+    ``n`` times."""
 
     def ended(times: int) -> None:
         _until(lambda: sum(event.get("replace") is True for event in lsp.seen()) >= times, 40)
 
     lsp.ended = staticmethod(ended)
-    yield lsp
-    diagnostics_scan.abort_active_scan()
+    return lsp
 
 
 def _phases(events: list[dict]) -> list[str]:
@@ -749,15 +721,11 @@ def workflow(monkeypatch):
     monkeypatch.setattr(client, "save_modal_watchdog", contextlib.nullcontext)
     yield server
     if client._workflow is not None:
-        client._workflow.set_state_listener(None)
         client._workflow.stop()
     server.close()
 
 
-def test_a_build_goes_through_the_workflow_server_restarts_verse_lsp_and_starts_a_scan(workflow, scans, monkeypatch):
-    from frontend.ui_web.verse_editor import api
-
-    monkeypatch.setattr(api, "_VERSE_EDITOR", scans.python.api._verse_editor)  # the one a build restarts
+def test_a_build_goes_through_the_workflow_server_restarts_verse_lsp_and_starts_a_scan(workflow, scans):
     port_file = scans.island / _PORT_FILE
 
     def story(call):
@@ -793,8 +761,7 @@ def test_a_build_goes_through_the_workflow_server_restarts_verse_lsp_and_starts_
         (True, 4, False), (True, 3, False), (True, 0, False), (True, 0, True), (False, 0, True), (True, 0, True),
     ]  # fmt: skip
     assert events[:4] == states[:4] and _phases(events[4:])[0] == "started" and len(rows) == 2
-    asked = [("compileProject", {}), ("pushChanges", True), ("pushChanges", False), ("pushChanges", "é")]
-    assert workflow.asked == asked * (2 if hasattr(type(scans.python.api), "compile_verse_project") else 1)
+    assert workflow.asked == [("compileProject", {}), ("pushChanges", True), ("pushChanges", False), ("pushChanges", "é")]
 
 
 def test_no_workflow_server_is_an_error_in_the_status(workflow, editor):
@@ -881,7 +848,6 @@ def revisions(tmp_path, monkeypatch, request):
     ``revisions.says(table)`` scripts their output by arguments; ``revisions.both(call)``
     is one lore call on each backend: the same answer after the same lore calls. The Rust
     backend starts here, once the environment names the stand-ins."""
-    from frontend.ui_web.verse_editor.api import VerseEditorApi
     from frontend.ui_web.verse_editor.urc import lore_cli
 
     exe = backend_exe()
@@ -922,7 +888,6 @@ def revisions(tmp_path, monkeypatch, request):
         Revisions.last = calls
         return theirs
 
-    Revisions.python.api._verse_editor = VerseEditorApi()
     Revisions.says, Revisions.asked, Revisions.both = staticmethod(says), staticmethod(asked), staticmethod(both)
     _put(Revisions.island, {"Isle.uefnproject": "{}"})
     (Revisions.island / ".lore").mkdir()  # empty: only its being there is read
@@ -1124,9 +1089,9 @@ def test_urc_lists_the_changes_and_asks_for_a_check_in(revisions):
     from frontend.ui_web.verse_editor.urc import detect_urc
 
     island, changes = str(revisions.island), {"stagedChanges": ["a.verse", {"relativePath": "b.verse"}, {"name": ""}], "unstaged": [{"file": "c.verse"}]}
-    found = {"urc": detect_urc.detect_urc_executable(), "lore": detect_urc.detect_lore_executable()}
+    urc = {"available": True, "path": str(revisions.tools / "urc.exe"), "source": "urc_cli_location", "error": ""}
+    found = {"urc": urc, "lore": detect_urc.detect_lore_executable()}
     assert revisions.rust.request("/__rs/lore/detect", {}) == (200, found)
-    assert found["urc"] == {"available": True, "path": str(revisions.tools / "urc.exe"), "source": "urc_cli_location", "error": ""}
 
     def both(method: str, *args: Any) -> Any:
         theirs, calls = plain(revisions.python.call(method, *args)), revisions.asked()

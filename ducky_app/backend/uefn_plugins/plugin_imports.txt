@@ -186,7 +186,6 @@ frontend.ui_web.project_files
 frontend.ui_web.project_media
 frontend.ui_web.project_switch
 frontend.ui_web.recent_projects
-frontend.ui_web.shutdown
 frontend.ui_web.terminal
 frontend.ui_web.terminal.path_env
 frontend.ui_web.token_usage

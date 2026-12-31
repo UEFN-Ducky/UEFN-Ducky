@@ -163,38 +163,6 @@ def agent_sites() -> list[str]:
     return _allowed(listed) if listed.get("ok") else []
 
 
-def _site(host: str) -> str:
-    """*host* as the backend names it (``browser_sites.rs``): ``www.Example.com.`` is
-    ``example.com``. Compared under any other name an open question looks answered."""
-    return (host or "").strip().rstrip(".").lower().removeprefix("www.")
-
-
-def ask_site(host: str, conv_id: str = "") -> str:
-    """Ask the person in chat *conv_id* to let agents use *host*: "" once agents may, else why not.
-    Waits as long as the person takes, and gives up only when Ducky's window is gone."""
-    site = _site(host)
-    asked = _sites("ask", host=site, conv_id=str(conv_id or ""))
-    if not asked.get("ok"):
-        return str(asked.get("error") or "The question couldn't be put up.")
-    while True:
-        listed = _sites("list")
-        if listed.get("ok"):
-            if site not in (listed.get("pending") or []):
-                break
-        elif listed.get("error") != _LATE:  # a busy window is still there; any other answer ends it
-            return str(listed.get("error") or _GONE)
-        time.sleep(1.0)
-    if any(a == "*" or site == a or site.endswith(f".{a}") for a in _allowed(listed)):
-        return ""
-    return f"The person didn't let agents use {site}. Don't ask again in this chat unless they bring it up."
-
-
-def remove_site(host: str) -> str:
-    """Stop agents using *host* (``*``: every site); "" or why not."""
-    got = _sites("remove", host=_site(host))
-    return "" if got.get("ok") else str(got.get("error") or "the site wasn't removed")
-
-
 # --- the panes -------------------------------------------------------------------
 
 
@@ -273,12 +241,6 @@ def evaluate(pane_id: str, expression: str, timeout_s: float = 30.0) -> dict[str
         text = (details.get("exception") or {}).get("description") or details.get("text") or "script error"
         return {"ok": False, "error": str(text)[:500]}
     return {"ok": True, "value": (reply.get("result") or {}).get("value")}
-
-
-def saved_logins() -> dict[str, Any]:
-    """The logins the person saved for their agents: ``{ok, accounts: [{id, site, user}]}``. Never a
-    password: the launcher keeps those and tells nobody."""
-    return _ask("browser_pane_command", "", "accounts")
 
 
 def sign_in(pane_id: str, login_id: str) -> dict[str, Any]:

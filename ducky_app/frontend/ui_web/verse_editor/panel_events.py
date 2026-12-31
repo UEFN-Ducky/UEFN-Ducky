@@ -45,7 +45,3 @@ def push_verse_diagnostics_progress(payload: dict[str, Any]) -> None:
     if not _has_local_panel():
         return
     push_agent_event({"type": "verse_diagnostics_progress", **payload})
-
-
-def push_verse_workflow_state(state: dict[str, Any]) -> None:
-    push_agent_event({"type": "verse_workflow_state", **state})

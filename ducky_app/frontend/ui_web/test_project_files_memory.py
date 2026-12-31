@@ -93,9 +93,3 @@ def test_file_list_reply_is_capped_and_search_finds_deep_files(tmp_path, monkeyp
     assert reply["truncated"] is True
     assert len(reply["paths"]) == 2000
     assert len(json.dumps(reply)) < 100_000
-
-    found = pf.search_project_file_paths("hidden boss")
-    assert found == {"paths": ["Content/Area199/a/b/c/hidden_boss.verse"], "truncated": False}
-    many = pf.search_project_file_paths("prop_00", limit=50)
-    assert len(many["paths"]) == 50 and many["truncated"] is True
-    assert pf.search_project_file_paths("  ") == {"paths": [], "truncated": False}

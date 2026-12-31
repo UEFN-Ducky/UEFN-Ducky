@@ -53,7 +53,6 @@ ALLOWLIST: dict[str, str] = {
     "backend/workspace/run_folders.py::_save": "workflow folder grants file under AppData",
     "backend/tools/uefn/editor.py::_drop_temp_capture": "delete a leftover PNG under %TEMP%/ducky_captures only",
     "frontend/ui_web/project_files.py::write_external_file": "ext: files live outside the project",
-    "frontend/ui_web/project_files.py::purge_undo_trash": "undo-trash housekeeping, not project content",
     # `perform` callbacks: the filesystem step of ProjectWriter.path_op, run under its
     # locks, policy and journal. The enclosing function passes them to _pipeline_path_op.
     "frontend/ui_web/project_files.py::copy_project_entry._do_copy": "path_op perform",

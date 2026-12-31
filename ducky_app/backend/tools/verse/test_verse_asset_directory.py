@@ -26,7 +26,6 @@ def test_tools_import_skips_lsp_bridge_and_provider_sdks() -> None:
         "import backend.tools\n"
         "banned = [\n"
         "    'frontend.ui_web.verse_editor.lsp.bridge',\n"
-        "    'frontend.ui_web.verse_editor.api',\n"
         "    'frontend.ui_web.verse_editor.lsp.diagnostics_scan',\n"
         "    'openai', 'anthropic', 'google.genai', 'PIL', 'tiktoken',\n"
         "]\n"

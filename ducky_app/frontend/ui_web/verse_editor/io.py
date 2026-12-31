@@ -12,7 +12,6 @@ from collections import OrderedDict
 from threading import Lock
 
 from frontend.ui_web import project_files as pf
-from frontend.ui_web.verse_editor import file_history
 
 
 class ContentCache:
@@ -118,18 +117,3 @@ def write_file(relative_path: str, content: str) -> dict[str, object]:
 
 def seed_cache(relative_path: str, content: str) -> None:
     _cache.set(relative_path, content)
-
-
-def record_external_file_change(
-    relative_path: str,
-    previous_content: str,
-    new_content: str,
-    project_root: str | None = None,
-) -> dict[str, object]:
-    """Snapshot content replaced by an out-of-band disk write; refresh agent diff cache."""
-    rel = _norm_path(relative_path)
-    snapshotted = previous_content != new_content
-    if snapshotted:
-        file_history.snapshot_before_write(rel, previous_content, project_root)
-    _cache.set(rel, new_content)
-    return {"ok": True, "snapshotted": snapshotted}

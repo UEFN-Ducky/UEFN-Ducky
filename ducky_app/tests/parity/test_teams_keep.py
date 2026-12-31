@@ -8,14 +8,9 @@ import json
 import time
 from typing import Any
 
-from backend.agent import a2a_broker, a2a_client
-from backend.memory import project as memory_project
-from backend.memory import scope as memory_scope
 from backend.store import db
 from backend.store.repos import chats
 from backend.store.repos import plans as repo
-from frontend import notifications
-from frontend.ui_web import team_keeper as keeper
 
 _LIST = "_no_project"
 
@@ -51,40 +46,7 @@ def _ticks(now: float) -> list[dict]:
             {"now": now + 200, "running": [], "replies": _BLOCKED}]
 
 
-def _python(ticks: list[dict], monkeypatch) -> list[dict]:
-    for state in (keeper._members, keeper._lead_told, keeper._person_told, keeper._had_work):
-        state.clear()
-    tick: dict = {}
-    log: list = []
-    monkeypatch.setattr(keeper, "_waiting", lambda m: m in tick["running"])
-    monkeypatch.setattr(a2a_broker, "automatic_work_blocked", lambda m, **k: False)
-    monkeypatch.setattr(keeper, "_last_reply", lambda m: (tick["replies"].get(m, ["", 0])[0].strip(), tick["replies"].get(m, ["", 0])[1]))
-    monkeypatch.setattr(keeper, "_inherit_lead", lambda m, lead: log.append(["inherit", m, lead]))
-    monkeypatch.setattr(keeper, "_resume", lambda m: log.append(["resume", m]))
-
-    def wake(member, text, _wake, plan=None, work=None, new_section=False):
-        log.append(["wake", member, text, new_section])
-        return True
-
-    monkeypatch.setattr(keeper, "_wake_member", wake)
-    monkeypatch.setattr(a2a_client, "send_notice", lambda sender_conv_id, receiver_conv_id, body, **k: log.append(
-        ["notice", sender_conv_id, receiver_conv_id, body]))
-    monkeypatch.setattr(notifications, "alert", lambda who, status, **k: log.append(["alert", who, status, k.get("target_id"), k.get("detail")]))
-    monkeypatch.setattr(memory_scope, "memory_root", lambda **k: "")
-    monkeypatch.setattr(memory_project, "list_entries", lambda *a, **k: [])
-    monkeypatch.setattr(memory_project, "suggest_entries", lambda *a, **k: [])
-    out = []
-    for each in ticks:
-        tick.clear()
-        tick.update(each)
-        log.clear()
-        plans = keeper.kept_plans()
-        woke, _movable = keeper._dispatch_members(plans, set(each["running"]), each["now"], lambda m, t: None)
-        out.append({"kept": [p["chat_id"] for p in plans], "woke": woke, "log": list(log)})
-    return out
-
-
-def test_a_plan_save_wakes_holds_and_skips_the_same(rust_store, python, account, tmp_path, monkeypatch) -> None:
+def test_a_plan_save_wakes_holds_and_skips_the_same(rust_store, python, account, tmp_path) -> None:
     from frontend.settings import PanelSettings
     from frontend.ui_web.chats import store
 
@@ -103,7 +65,7 @@ def test_a_plan_save_wakes_holds_and_skips_the_same(rust_store, python, account,
     repo.plan_put(_LIST, "lead", "project", _plan(now))
 
     ticks = _ticks(now)
-    theirs = _python(ticks, monkeypatch)
+    theirs = python.old("keeper")
     ours = []
     for i, tick in enumerate(ticks):
         status, seen = rust_store.request("/__rs/agent/teams/keep", {**tick, "fresh": ["lead"] if i == 0 else []})

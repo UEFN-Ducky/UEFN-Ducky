@@ -767,15 +767,6 @@ def set_conversation_skill_selection(
     return sel.enabled_packs, sel.enabled_subskills
 
 
-def invalidate_all_conversation_caches(project_root: str | None = None) -> None:
-    """Clear frozen prompt snapshots for every chat in the project."""
-    from backend.agent.prompt_cache import invalidate_conv_cache
-
-    for conv in _load_all_conversations(project_root, include_messages=not _store._use_db()):
-        invalidate_conv_cache(conv)
-        _saves.save_conversation(conv, project_root, touch_updated=False)
-
-
 def set_conversation_ducky_style(
     conv_id: str,
     ducky_style: str,
@@ -881,35 +872,6 @@ def is_placeholder_title(title: str) -> bool:
     """True when the chat still carries an auto-generated name the user never chose."""
     text = (title or "").strip()
     return not text or bool(_PLACEHOLDER_RE.match(text))
-
-
-def auto_title(conv: Conversation, title: str, project_root: str | None = None) -> bool:
-    """Apply ``title`` only while the chat still has a placeholder name. Returns True when set."""
-    if not is_placeholder_title(conv.title):
-        # Named spawn / invite / rename already set a real title — keep it.
-        return False
-    text = (title or "").strip().replace("\n", " ")
-    if not text:
-        return False
-    conv.title = text[:60] + ("…" if len(text) > 60 else "")
-    _saves.save_conversation(conv, project_root)
-    return True
-
-
-def retitle_if_unchanged(
-    conv_id: str, expected: str, title: str, project_root: str | None = None
-) -> bool:
-    """Compare-and-swap the title so a background rename never overwrites a manual one."""
-    text = (title or "").strip()
-    if not text:
-        return False
-    with _store._conversation_lock(conv_id):
-        fresh = load_conversation(conv_id, project_root)
-        if fresh is None or (fresh.title or "").strip() != expected:
-            return False
-        fresh.title = text[:120]
-        _saves.save_conversation(fresh, project_root, touch_updated=False)
-    return True
 
 
 def rename_conversation(conv_id: str, title: str, project_root: str | None = None) -> None:

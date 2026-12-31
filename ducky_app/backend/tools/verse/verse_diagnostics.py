@@ -368,12 +368,9 @@ def workspace_compile_verse(pretty: bool = False) -> str:
         from backend.tools.core.uefn_popups import blocked_call_hint
 
         raise ValueError(f"{exc}. {blocked_call_hint()}") from exc
-    try:
-        from frontend.ui_web.verse_editor.api import refresh_editor_lsp_after_build
+    from frontend.ui_web.project_files import invalidate_workspace_folders_cache
 
-        refresh_editor_lsp_after_build()
-    except Exception:
-        pass
+    invalidate_workspace_folders_cache()  # the build may have written new digest folders
     root = _project_root()
     scan: dict[str, Any] = {}
     if root:

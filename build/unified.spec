@@ -430,7 +430,6 @@ a = Analysis(
         "frontend.ui_web.recent_projects",
         "frontend.ui_web.context_tokens",
         "frontend.ui_web.project_deploy",
-        "frontend.ui_web.shutdown",
         "frontend.ui_web.terminal",
         "frontend.ui_web.terminal.manager",
         "frontend.ui_web.terminal.session",

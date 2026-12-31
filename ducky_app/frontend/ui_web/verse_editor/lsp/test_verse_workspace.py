@@ -224,31 +224,6 @@ def test_workspace_fingerprint_changes_when_builtin_appears(tmp_path: Path, monk
     assert "/Verse.org" in after
 
 
-def test_refresh_editor_lsp_after_build_stops_sessions(monkeypatch):
-    from frontend.ui_web.verse_editor import api as verse_api
-
-    class Fake:
-        stopped = False
-
-        def stop_lsp(self, client_id=None):
-            self.stopped = True
-
-    fake = Fake()
-    monkeypatch.setattr(verse_api, "_VERSE_EDITOR", fake)
-    cleared = {"n": 0}
-
-    def _clear() -> None:
-        cleared["n"] = 1
-
-    monkeypatch.setattr(
-        "frontend.ui_web.project_files.invalidate_workspace_folders_cache",
-        _clear,
-    )
-    verse_api.refresh_editor_lsp_after_build()
-    assert fake.stopped
-    assert cleared["n"] == 1
-
-
 # --- shadow .vproject: island digests never written, FortniteGame has them -------------
 
 _BUILTIN_NAMES = ("Fortnite", "UnrealEngine", "Verse")

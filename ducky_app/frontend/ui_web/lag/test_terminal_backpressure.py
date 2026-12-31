@@ -128,22 +128,3 @@ def test_one_hub_thread_delivers_for_many_sessions():
         threading.Event().wait(0.01)
     assert done.is_set()
     assert threading.active_count() <= before + 1
-
-
-def test_terminal_manager_marks_unshown_sessions_hidden():
-    from frontend.ui_web.terminal import manager as manager_mod
-
-    mgr = manager_mod.TerminalManager()
-    entries = {}
-    for sid in ("t1", "t2"):
-        entry = manager_mod._SessionEntry.__new__(manager_mod._SessionEntry)
-        entry.pacer = OutputPacer(lambda d: None, lambda s: None, hub=None)
-        entries[sid] = entry
-    mgr._sessions = entries
-    assert mgr._is_shown("t1") and mgr._is_shown("t2")  # nobody reported: all shown
-    mgr.set_visible_terminals(["t1"], "main")
-    assert entries["t1"].pacer.visible and not entries["t2"].pacer.visible
-    mgr.set_visible_terminals(["t2"], "focus-1")
-    assert entries["t2"].pacer.visible
-    mgr.set_visible_terminals([], "focus-1")
-    assert not entries["t2"].pacer.visible

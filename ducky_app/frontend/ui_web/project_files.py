@@ -663,13 +663,9 @@ def is_editable_text_file(relative_path: str) -> bool:
     return True
 
 
-def include_in_workspace_search(name: str, is_dir: bool) -> bool:
-    """Search walks the same folders as the sidebar but skips binary/image assets."""
-    return workspace_search_filter()(name, is_dir)
-
-
 def workspace_search_filter():
-    """``include_in_workspace_search`` with settings and project kind read once per walk."""
+    """Search walks the same folders as the sidebar but skips binary/image assets. Settings and
+    project kind are read once per walk."""
     tree = _content_tree_filter()
 
     def include(name: str, is_dir: bool) -> bool:
@@ -753,29 +749,10 @@ _FILE_PATHS_REPLY_MAX = 2000
 
 
 def list_project_file_paths(limit: int = _FILE_PATHS_REPLY_MAX) -> dict[str, object]:
-    """Quick-open / mention index: the first *limit* paths only, so the reply stays small.
-
-    Deeper files are found with :func:`search_project_file_paths`.
-    """
+    """Quick-open / mention index: the first *limit* paths only, so the reply stays small."""
     rows = _project_file_rows()
     cap = max(0, min(int(limit), _FILE_PATHS_REPLY_MAX))
     return {"paths": [row["path"] for row in rows[:cap]], "total": len(rows), "truncated": len(rows) > cap}
-
-
-def search_project_file_paths(query: str, limit: int = 50) -> dict[str, object]:
-    """Paths whose text contains every word of *query* (case-insensitive), file-name hits first."""
-    words = (query or "").lower().split()
-    cap = max(1, min(int(limit), _FILE_PATHS_REPLY_MAX))
-    if not words:
-        return {"paths": [], "truncated": False}
-    by_name: list[str] = []
-    by_path: list[str] = []
-    for row in _project_file_rows():
-        path = row["path"].lower()
-        if all(w in path for w in words):
-            (by_name if words[-1] in row["name"].lower() else by_path).append(row["path"])
-    hits = by_name + by_path
-    return {"paths": hits[:cap], "truncated": len(hits) > cap}
 
 
 def _project_file_rows() -> list[dict[str, str]]:
@@ -1337,7 +1314,7 @@ def import_external_entries(
 # Kept as a hidden sibling of Content (same volume → deletes stay instant renames, and a
 # dot-prefixed root dir is skipped by both our tree walk and UEFN). The token→metadata map
 # is in-memory: undo is a within-session action, so a restart legitimately forgets it (and
-# purge_undo_trash clears the now-unrestorable files on startup).
+# the backend's daily upkeep clears what no token restores: files/project_ops.rs).
 #
 # .uasset / .umap must ALSO be deleted via the UEFN listener (EditorAssetLibrary) — a
 # disk-only move leaves ghosts in the Content Browser. See panel_api.delete_project_entry.
@@ -1409,19 +1386,6 @@ def _trash_dir() -> Path:
     d = _trash_root(_project_root().resolve())
     d.mkdir(parents=True, exist_ok=True)
     return d
-
-
-def purge_undo_trash() -> None:
-    """Drop all trashed entries — call on startup (the in-memory registry is already empty,
-    so anything left on disk can never be restored)."""
-    _trash_registry.clear()
-    try:
-        root = _project_root().resolve()
-    except (ValueError, OSError):
-        return
-    trash = _trash_root(root)
-    if trash.is_dir():
-        shutil.rmtree(trash, ignore_errors=True)
 
 
 def delete_project_entry(relative_path: str) -> dict[str, str]:

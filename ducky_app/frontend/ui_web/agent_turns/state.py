@@ -265,20 +265,6 @@ def list_running_agents() -> list[str]:
     return list(panel["running"]) if panel is not None else _running_here_all()
 
 
-def running_turn_settings(conv_id: str) -> dict[str, str]:
-    """The mode and model a running chat's turn uses, to continue it in another process."""
-    config = getattr(getattr(_sessions.get(conv_id), "_runner", None), "config", None)
-    return {"mode": str(getattr(config, "mode", "") or "agent"), "model": str(getattr(config, "model", "") or "")}
-
-
-def live_changeset_run_ids() -> frozenset[str]:
-    """Run ids whose agent thread is still alive — the only ledgers that may stay ``running``."""
-    # Snapshot under the lock; is_agent_running may ask the panel, which never runs under it.
-    with _admission_lock:
-        rows = [(cid, session.run_id) for cid, session in _sessions.items() if session.run_id]
-    return frozenset(run_id for cid, run_id in rows if is_agent_running(cid))
-
-
 # Per chat: the live run's last output time and its Ducky tools started but not done
 # ({tool id: (name, started_at)}), for ducky_health's agent states. Written by the run's
 # own push; plain dict swaps, so readers never wait on a turn.

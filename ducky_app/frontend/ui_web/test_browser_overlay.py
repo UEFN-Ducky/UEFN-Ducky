@@ -127,9 +127,8 @@ def test_scripts_and_devtools_run_only_on_pages_agents_may_use(asked) -> None:
 
 
 def test_a_saved_login_is_used_by_its_id_only(asked) -> None:
-    assert bo.saved_logins() == {"ok": True}
     assert bo.sign_in(f" {LOCAL} ", "a1") == {"ok": True}
-    assert asked == [("browser_pane_command", ["", "accounts"]), ("browser_pane_command", [LOCAL, "sign_in", "a1"])]
+    assert asked == [("browser_pane_command", [LOCAL, "sign_in", "a1"])]
 
 
 def test_devtools_follows_the_launchers_word_for_the_page(asked, monkeypatch) -> None:
@@ -143,72 +142,29 @@ def test_devtools_follows_the_launchers_word_for_the_page(asked, monkeypatch) ->
 
 
 class Sites:
-    """The backend's site list behind the window's page; ``answers`` play one list reply per poll."""
+    """The backend's site list behind the window's page."""
 
     def __init__(self, monkeypatch, answers: list[dict]) -> None:
-        self.calls: list[dict] = []
         self.answers = answers
-        self.slept = 0
         monkeypatch.setattr("backend.panel.rpc.panel_rpc", self.rpc)
-        monkeypatch.setattr(bo.time, "sleep", self.sleep)
 
     def rpc(self, method: str, params: dict | None = None, *, timeout: float = 30.0) -> dict:
-        assert method == "browser_sites"
-        self.calls.append(params)
-        if params["action"] == "list":
-            return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        return {"ok": True, "pending": True} if params["action"] == "ask" else {"ok": True}
-
-    def sleep(self, seconds: float) -> None:
-        assert seconds == 1.0
-        self.slept += 1
+        assert (method, params) == ("browser_sites", {"action": "list"})
+        return self.answers[0]
 
 
 def _listed(sites: list[str], pending: list[str], all_until: float = 0) -> dict:
     return {"ok": True, "all_until": all_until, "sites": [{"host": h, "at": 1, "chat": ""} for h in sites], "pending": pending}
 
 
-def test_ask_site_waits_for_the_persons_yes(monkeypatch) -> None:
-    sites = Sites(monkeypatch, [_listed([], ["example.com"]), _listed([], ["example.com"]), _listed(["example.com"], [])])
-    # The backend drops "www.": waiting for it under that name would end before the person answers.
-    assert bo.ask_site(" www.Example.com. ", "c1") == ""
-    assert sites.calls[0] == {"action": "ask", "host": "example.com", "conv_id": "c1"}
-    assert sites.slept == 2  # polled every second while the box was up
-
-
-def test_a_site_below_an_allowed_one_is_allowed(monkeypatch) -> None:
-    Sites(monkeypatch, [_listed(["example.com"], [])])
-    assert bo.ask_site("docs.example.com", "c1") == ""
-    assert "didn't let agents use notexample.com" in bo.ask_site("notexample.com", "c1")
-
-
-def test_ask_site_says_no_when_the_person_did(monkeypatch) -> None:
-    Sites(monkeypatch, [_listed([], ["example.com"]), _listed(["other.com"], [])])
-    assert bo.ask_site("example.com").startswith("The person didn't let agents use example.com.")
-
-
-def test_a_question_that_cant_be_put_up_says_why(monkeypatch) -> None:
-    why = "Sign in to Ducky to let agents use sites."
-    monkeypatch.setattr("backend.panel.rpc.panel_rpc", lambda *a, **k: {"ok": False, "error": why})
-    assert bo.ask_site("example.com", "c1") == why
-
-
-def test_ask_site_ends_when_the_window_is_gone(monkeypatch) -> None:
-    sites = Sites(monkeypatch, [_listed([], ["example.com"]), {"error": "timeout"}, {"error": "panel not open"}])
-    assert bo.ask_site("example.com") == "Ducky's window isn't open"
-    assert sites.slept == 2  # a late answer is waited out; a closed window is not
-
-
-def test_agent_sites_and_remove_site(monkeypatch) -> None:
+def test_agent_sites(monkeypatch) -> None:
     sites = Sites(monkeypatch, [_listed(["a.com", "b.com"], ["c.com"])])
     assert bo.agent_sites() == ["a.com", "b.com"]
     sites.answers = [_listed(["a.com"], [], all_until=time.time() + 600)]
     assert bo.agent_sites() == ["*"]
     sites.answers = [_listed(["a.com"], [], all_until=(time.time() + 600) * 1000)]  # milliseconds too
     assert bo.agent_sites() == ["*"]
-    assert bo.remove_site("A.com") == "" and sites.calls[-1] == {"action": "remove", "host": "a.com"}
     monkeypatch.setattr("backend.panel.rpc.panel_rpc", lambda *a, **k: {"error": "panel not open"})
-    assert bo.remove_site("a.com") == "Ducky's window isn't open"
     assert bo.agent_sites() == []
 
 

@@ -263,20 +263,6 @@ def test_uefn_open_on_an_island_is_no_mismatch_for_a_folder_project(tmp_path: Pa
     assert _project_from_health(health, selected_project_root=str(island))[2] is False
 
 
-def test_verse_tools_are_off_for_folder_projects(tmp_path: Path, monkeypatch) -> None:
-    from frontend.ui_web import project_switch
-    from frontend.ui_web.verse_editor.api import VerseEditorApi
-
-    for key in ("UEFN_VSCODE_WORKSPACE_FOLDERS", "UEFN_DUCKY_PROJECT_ROOT"):
-        monkeypatch.delenv(key, raising=False)
-    repo = _repo(tmp_path)
-    project_switch.set_panel_project_root(str(repo), push_ui=False)
-    api = VerseEditorApi()
-    assert api.start_lsp(client_id="t").get("folder_project") is True
-    assert api.scan_verse_diagnostics(push_ui=False).get("folder_project") is True
-    assert api.load_verse_diagnostics_cache()["files"] == []
-
-
 # --------------------------------------------------------------------------- island identity
 #
 # UEFN mounts an island under its ROOT PLUGIN name and reports that as the live project.

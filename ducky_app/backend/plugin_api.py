@@ -572,8 +572,6 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     # frontend.ui_web.recent_projects
     "load_recent_projects": ("frontend.ui_web.recent_projects", "load_recent_projects"),
     "recent_projects": ("frontend.ui_web.recent_projects", None),
-    # frontend.ui_web.shutdown
-    "shutdown": ("frontend.ui_web.shutdown", None),
     # frontend.ui_web.terminal
     "get_terminal_manager": ("frontend.ui_web.terminal", "get_terminal_manager"),
     # frontend.ui_web.terminal.path_env

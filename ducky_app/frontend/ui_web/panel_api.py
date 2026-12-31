@@ -137,7 +137,6 @@ from frontend.ui_web.project_switch import (
 )
 from frontend.ui_web.workspace_search import replace_workspace as _replace_workspace
 from frontend.ui_web.workspace_search import search_workspace as _search_workspace
-from frontend.ui_web.verse_editor.api import shared_verse_editor
 
 # Names the PanelApi mixins (panel_api_*.py) and tests reach through this module as _pa.<name>
 # (one place to monkeypatch them, the stdlib ones included); declared so they read as re-exports.

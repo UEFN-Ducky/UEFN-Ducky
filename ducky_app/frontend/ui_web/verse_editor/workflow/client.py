@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import socket
 import threading
-from typing import Any, Callable
+from typing import Any
 
 from frontend.ui_web.verse_editor.workflow.protocol import BuildState
 from frontend.ui_web.verse_editor.workflow.protocol_client import VerseWorkflowProtocolClient
@@ -50,15 +50,7 @@ class VerseWorkflowClient(VerseWorkflowProtocolClient):
         self.build_state = int(BuildState.NoBuild)
         self.can_push_verse_changes = False
         self.last_log = ""
-        self._on_state: Callable[[dict[str, Any]], None] | None = None
         self._create_handlers()
-
-    def set_state_listener(self, listener: Callable[[dict[str, Any]], None] | None) -> None:
-        self._on_state = listener
-
-    def _notify_state(self) -> None:
-        if self._on_state:
-            self._on_state(self.get_status())
 
     def _create_handlers(self) -> None:
         def on_log(params: dict[str, Any]) -> None:
@@ -67,18 +59,14 @@ class VerseWorkflowClient(VerseWorkflowProtocolClient):
         def on_build(state: int) -> None:
             prev = self.build_state
             self.build_state = int(state)
-            self._notify_state()
-            # UEFN-native Build Verse (and Ducky's compile button) both land here when
-            # the workflow leaves Building. Restart editor verse-lsp so digest folders
-            # that just appeared are in the initialize workspace.
+            # Every build ends here, UEFN's own included: digest folders may be new now.
             if prev == int(BuildState.Building) and int(state) != int(BuildState.Building):
-                from frontend.ui_web.verse_editor.api import refresh_editor_lsp_after_build
+                from frontend.ui_web.project_files import invalidate_workspace_folders_cache
 
-                refresh_editor_lsp_after_build()
+                invalidate_workspace_folders_cache()
 
         def on_can_push(value: bool) -> None:
             self.can_push_verse_changes = bool(value)
-            self._notify_state()
 
         self.on("logMessage", on_log)
         self.on("updateBuildState", on_build)
@@ -96,12 +84,10 @@ class VerseWorkflowClient(VerseWorkflowProtocolClient):
         sock.settimeout(None)
         self.connect_socket(sock)
         self.connected = True
-        self._notify_state()
 
     def stop(self) -> None:
         self.connected = False
         self.disconnect()
-        self._notify_state()
 
     def _closed(self, sock: socket.socket) -> None:
         # Without this a socket UEFN dropped stayed "connected" forever and every compile
@@ -109,7 +95,6 @@ class VerseWorkflowClient(VerseWorkflowProtocolClient):
         if self._sock is sock:
             super()._closed(sock)
             self.connected = False
-            self._notify_state()
 
     def compile_project(self) -> dict[str, Any]:
         _presave_dirty_packages()

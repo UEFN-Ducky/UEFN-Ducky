@@ -118,7 +118,6 @@ BASELINE: set[str] = {
     'frontend/test_project_kind -> backend.agent.coding_agents.mcp_inject._folder_project_note',
     'frontend/test_project_kind -> backend.bridge.status._project_from_health',
     'frontend/ui_web -> backend.agent.a2a_broker._retry_queue_later',
-    'frontend/ui_web -> backend.agent.coding_agents.plans._chat_and_group_ids',
     'frontend/ui_web -> backend.agent.coding_agents.runner._CHECKPOINT_EVERY_S',
     'frontend/ui_web -> backend.agent.coding_agents.runner._TurnCheckpoint',
     'frontend/ui_web -> backend.agent.model_fetch._CAPABILITY_CACHE',

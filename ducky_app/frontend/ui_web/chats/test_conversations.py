@@ -30,16 +30,6 @@ def test_a_new_chat_loads_back_with_its_title(tmp_path) -> None:
     assert conv.id in {c.id for c in convs.list_all_conversation_metadata(root)}
 
 
-def test_auto_title_only_replaces_a_placeholder(tmp_path) -> None:
-    root = str(tmp_path)
-    conv = convs.create_conversation(PanelSettings.load(), "", project_root=root)
-    assert convs.auto_title(conv, "Fix the lobby", root) is True
-    assert convs.auto_title(conv, "Something else", root) is False
-    assert convs.retitle_if_unchanged(conv.id, "Fix the lobby", "Lobby fix", root) is True
-    assert convs.retitle_if_unchanged(conv.id, "Fix the lobby", "Again", root) is False
-    assert convs.load_conversation(conv.id, root).title == "Lobby fix"
-
-
 def test_a_stale_copy_never_undoes_a_rename(tmp_path) -> None:
     root = str(tmp_path)
     conv = convs.create_conversation(PanelSettings.load(), "", title="Before", project_root=root)

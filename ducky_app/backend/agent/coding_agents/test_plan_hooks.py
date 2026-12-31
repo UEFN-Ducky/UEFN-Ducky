@@ -146,20 +146,6 @@ def test_a_failing_swarm_hook_keeps_the_tick_and_adds_a_lead_point(team, monkeyp
         "Start the seats waiting on a1 by hand"]
 
 
-def test_an_assignment_with_a_full_queue_waits_in_the_queue(monkeypatch):
-    # The plan only pushes plan_assignment_changed; the member's turn starts through the keeper,
-    # which asks K3's seat queue. A full queue keeps it waiting.
-    from frontend.ui_web import seat_queue, team_keeper
-
-    started = []
-    monkeypatch.setattr(seat_queue, "_room", lambda running: False)
-    try:
-        assert team_keeper._enqueue("member-x", lambda: started.append(1)) == "queued"
-        assert started == [] and seat_queue.is_busy("member-x")
-    finally:
-        seat_queue.drop("member-x")
-
-
 def test_the_last_sub_plan_posts_one_finish_card_to_the_lead(team):
     _tick(team.root, "a1")
     _tick(team.root, "a2")

@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-import warnings
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -237,17 +236,6 @@ def snapshot_before_write(
     _write_snapshot(relative_path, old_content, project_root, source=source, meta=meta)
 
 
-def snapshot_editor_content(
-    relative_path: str,
-    content: str,
-    project_root: str | None = None,
-) -> dict[str, str]:
-    """Store current editor content so the user can return after restoring an older version."""
-    rel = _norm_path(relative_path)
-    entry_id = _write_snapshot(rel, content, project_root)
-    return {"id": entry_id, "path": rel}
-
-
 def record_write(
     relative_path: str,
     before: str | None,
@@ -273,23 +261,6 @@ def record_write(
     if source != SOURCE_USER:
         after_id = _write_snapshot(rel, after, project_root, source=source, meta=meta)
     return {"before_id": before_id, "after_id": after_id}
-
-
-def record_agent_write(
-    relative_path: str,
-    before: str,
-    after: str,
-    project_root: str | None = None,
-) -> None:
-    """Deprecated since 1.1.62; removed in 1.1.64. Writes go through ``ProjectWriter``,
-    whose ``FileHistoryObserver`` calls :func:`record_write` with real attribution."""
-    warnings.warn(
-        "file_history.record_agent_write is deprecated; write through "
-        "backend.workspace.runtime.get_writer() instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    record_write(relative_path, before, after, project_root, writer={"source": SOURCE_AGENT})
 
 
 def list_entries(relative_path: str, project_root: str | None = None) -> list[dict[str, Any]]:

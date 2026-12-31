@@ -91,13 +91,6 @@ def test_v1_entry_reads_back_with_empty_attribution(root: str, monkeypatch) -> N
     assert entry["schema_version"] == 1 and entry["source"] == "" and entry["run_id"] == ""
 
 
-def test_record_agent_write_is_a_deprecated_shim(root: str) -> None:
-    with pytest.warns(DeprecationWarning):
-        file_history.record_agent_write(REL, BEFORE, AFTER, project_root=root)
-    newest = file_history.list_entries(REL, project_root=root)[0]
-    assert newest["source"] == "agent" and newest["run_id"] == ""
-
-
 # `C:/...` is an absolute path only on Windows; elsewhere it is a folder named `C:` inside the project.
 _DRIVE = pytest.mark.skipif(os.name != "nt", reason="a drive letter is absolute only on Windows")
 
@@ -111,23 +104,3 @@ def test_history_paths_never_leave_the_project_history_folder(root: str, rel: st
 def test_an_entry_id_is_only_digits(root: str) -> None:
     with pytest.raises(ValueError, match="not found"):
         file_history.read_entry(REL, "../../secret", project_root=root)
-
-
-def test_urc_commit_says_its_message_is_not_passed_and_a_hang_is_an_error(monkeypatch) -> None:
-    import subprocess
-
-    from frontend.ui_web.verse_editor.urc import cli_service
-
-    svc = cli_service.UrcCliService()
-    svc._urc_path, svc._project_root = "urc.exe", "C:/island"  # noqa: SLF001
-    real_run_urc = cli_service._run_urc  # noqa: SLF001
-    monkeypatch.setattr(cli_service, "_run_urc", lambda *a, **k: "")
-    out = svc.commit("Fix the doors")
-    assert out["ok"] and "Fix the doors" not in out["message"] and "can't take the message" in out["message"]
-
-    def hang(*_a, **_k):
-        raise subprocess.TimeoutExpired("urc", 1)
-
-    monkeypatch.setattr(cli_service.subprocess, "run", hang)
-    with pytest.raises(RuntimeError, match="did not answer"):
-        real_run_urc(cli_service.Path("urc.exe"), cli_service.Path("."), ["project", "status"], timeout=1)

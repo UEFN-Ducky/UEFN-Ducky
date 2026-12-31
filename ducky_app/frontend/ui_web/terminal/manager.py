@@ -20,7 +20,6 @@ from frontend.ui_web.terminal.bridge import TerminalBridge
 from frontend.ui_web.terminal.session import (
     _OUTPUT_RING_CHARS,
     PendingCommand,
-    ProcessSnapshot,
     TerminalSession,
     _process_snapshot,
     agent_command_output,
@@ -123,9 +122,6 @@ class TerminalManager:
         self._push: Callable[[dict[str, Any]], None] | None = None
         # session id -> {"value", "sent", "at", "timer"}: coalesced terminal_busy pushes.
         self._busy_push: dict[str, dict[str, Any]] = {}
-        # Terminals each window shows (set_visible_terminals). Until one reports, every
-        # terminal is treated as shown; the rest get one status frame a second.
-        self._visible_terms: dict[str, set[str]] = {}
         # Why each terminal the last close_idle_agent_terminals pass left open stayed:
         # {session id: "quiet<60s" | "chat_running" | "busy" | "background" | "allow_card" |
         # "held" | "not_agent"}. Logged at debug (terminal.keep) at most once a minute.
@@ -223,7 +219,6 @@ class TerminalManager:
         bridge.start()
         session.port = bridge.port
         session.ws_url = bridge.ws_url
-        pacer.set_visible(self._is_shown(session.id))
 
         def on_output(text: str, p=pacer) -> None:
             p.push(text)
@@ -555,31 +550,6 @@ class TerminalManager:
             }
         )
 
-    def busy_state(self, session_id: str, snapshot: ProcessSnapshot | None = None) -> dict[str, Any]:
-        """Whether a command (agent or user-typed) is running in the session."""
-        session = self.get_session(session_id)
-        if not session:
-            return {"ok": False, "error": "session not found"}
-        # A background run (agents only) counts as busy and running until its end mark:
-        # a PowerShell one runs inside the shell, with no process under it to see.
-        background = session.background_alive(snapshot) is True
-        return {
-            "ok": True,
-            "session_id": session_id,
-            "busy": session.is_busy() or background,
-            "running": background or session.has_running_command(snapshot),
-        }
-
-    def busy_state_many(self, session_ids: list[str]) -> dict[str, Any]:
-        """busy_state for several sessions at once.
-
-        Telling whether a user-typed command runs walks every process on the PC (~10 ms);
-        the header polls all its terminals every few seconds, so they share one walk.
-        """
-        snapshot = functools.cache(_process_snapshot)
-        ids = dict.fromkeys(str(sid).strip() for sid in session_ids or [] if str(sid).strip())
-        return {"ok": True, "states": {sid: self.busy_state(sid, snapshot) for sid in ids}}
-
     def _busy_changed(self, session_id: str, busy: bool) -> None:
         """Push terminal_busy when a session's busy flag flips, so the web needs no polling;
         flips closer than _BUSY_PUSH_GAP_S are joined and the latest value goes after the gap."""
@@ -623,22 +593,6 @@ class TerminalManager:
         if push_close:
             self._emit({"type": "terminal_close", "session_id": session_id})
         return {"ok": True, "session_id": session_id}
-
-    def _is_shown(self, session_id: str) -> bool:
-        """Caller may hold self._lock (reads only)."""
-        if not self._visible_terms:
-            return True
-        return any(session_id in shown for shown in self._visible_terms.values())
-
-    def set_visible_terminals(self, session_ids: list[str] | None, viewer_id: str = "main") -> None:
-        """The terminals a window shows now; output to the others is held until shown."""
-        with self._lock:
-            self._visible_terms[viewer_id or "main"] = {str(s) for s in (session_ids or []) if s}
-            entries = [(sid, e.pacer) for sid, e in self._sessions.items()]
-            shown = {sid: self._is_shown(sid) for sid, _ in entries}
-        for sid, pacer in entries:
-            if pacer is not None:
-                pacer.set_visible(shown[sid])
 
     def list_sessions(self) -> list[dict[str, Any]]:
         with self._lock:

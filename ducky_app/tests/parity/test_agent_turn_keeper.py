@@ -4,16 +4,7 @@ BLOCKED notice to the lead (then the person) in the same order, over the same ti
 
 from __future__ import annotations
 
-import copy
-
 import pytest
-
-from backend.agent import a2a_broker, a2a_client
-from backend.memory import project as memory_project
-from backend.memory import scope as memory_scope
-from frontend import notifications
-from frontend.ui_web import team_keeper as keeper
-from frontend.ui_web.chats import conversations
 
 _SPEC = "Build the ledger.\n\n## Secrets\nNo keys in git.\n\n## Layout\n" + "Folders stay as named. " * 60 + "\n\n## Notes\n" + "Extra. " * 400
 
@@ -69,46 +60,8 @@ _CASES = {
 }
 
 
-def _python(ticks, monkeypatch) -> dict:
-    keeper._members.clear()
-    keeper._lead_told.clear()
-    keeper._person_told.clear()
-    keeper._had_work.clear()
-    world: dict = {}
-    log: list = []
-    listed = lambda key, m: m in world[key]  # noqa: E731
-    monkeypatch.setattr(keeper, "_member_chat", lambda owner, root: world["chats"].get(owner, owner))
-    monkeypatch.setattr(keeper, "_waiting", lambda m: listed("waiting", m))
-    monkeypatch.setattr(a2a_broker, "automatic_work_blocked", lambda m: listed("work_blocked", m))
-    monkeypatch.setattr(keeper, "_last_reply", lambda m: (world["replies"].get(m, ["", 0])[0].strip(), world["replies"].get(m, ["", 0])[1]))
-    monkeypatch.setattr(keeper, "_inherit_lead", lambda m, lead: log.append(["inherit", m, lead]))
-    monkeypatch.setattr(keeper, "_resume", lambda m: log.append(["resume", m]))
-
-    def wake(member, text, _wake, plan=None, work=None, new_section=False):
-        log.append(["wake", member, text, new_section])
-        return member not in world["refuse"]
-
-    monkeypatch.setattr(keeper, "_wake_member", wake)
-    monkeypatch.setattr(conversations, "load_conversation", lambda *a, **k: None)
-    monkeypatch.setattr(a2a_client, "send_notice", lambda sender_conv_id, receiver_conv_id, body, **k: log.append(
-        ["notice", sender_conv_id, receiver_conv_id, body]))
-    monkeypatch.setattr(notifications, "alert", lambda who, status, **k: log.append(["alert", who, status, k.get("target_id"), k.get("detail")]))
-    monkeypatch.setattr(memory_scope, "memory_root", lambda **k: "")
-    monkeypatch.setattr(memory_project, "list_entries", lambda *a, **k: [])
-    monkeypatch.setattr(memory_project, "suggest_entries", lambda *a, **k: [])
-    out = []
-    for tick in ticks:
-        world.clear()
-        world.update(tick["world"])
-        log.clear()
-        woke, movable = keeper._dispatch_members(copy.deepcopy(tick["plans"]), set(tick["busy"]), tick["now"], lambda m, t: None)
-        out.append({"woke": woke, "movable": sorted(movable), "log": list(log)})
-    return {"ticks": out, "lead_told": dict(keeper._lead_told), "person_told": dict(keeper._person_told)}
-
-
 @pytest.mark.parametrize("case", sorted(_CASES))
-def test_members_wake_like_python(rust_store, monkeypatch, case) -> None:
-    ticks = _CASES[case]
-    status, ours = rust_store.request("/__rs/agent/turn/keeper", {"ticks": ticks})
+def test_members_wake_like_python(rust_store, python, case) -> None:
+    status, ours = rust_store.request("/__rs/agent/turn/keeper", {"ticks": _CASES[case]})
     assert status == 200, ours
-    assert ours == _python(ticks, monkeypatch)
+    assert ours == python.old("keeper")
