@@ -9,7 +9,7 @@ from frontend.app_paths import resolve_app_data_dir
 
 # The native launcher. Its name never starts with ``UEFN-Ducky`` so the sweeps in older
 # versions (``UEFN-Ducky*``) never match it.
-LAUNCHER_EXE = "Ducky-Launcher.exe"
+LAUNCHER_EXE = "Ducky-Launcher.exe" if os.name == "nt" else "Ducky-Launcher"
 
 
 def panel_pid_path(*, for_write: bool = False) -> Path:

@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use super::{keys, Ctx};
 use crate::api::Api;
 use crate::sandbox::panel::{refusal, unsupported};
+use crate::sandbox::run_options::lasting_host_name;
 use crate::sandbox::vm::stacks::{self, Runner, Stack, Stacks};
 use crate::sandbox::{inventory, platform_notice, resource_control};
 
@@ -157,6 +158,10 @@ fn set_copies(all: &Stacks, runner: &dyn Runner, budget_mb: u64, stack: Stack, s
     if let Some(needed) = each.map(|mb| mb * wanted).filter(|mb| budget_mb > 0 && *mb > budget_mb) {
         return Err(refusal("over_budget", format!("{wanted} copies of {service} may use {needed} MB, and all containers together have {budget_mb} MB."), Some("Take fewer copies, or raise the containers budget in the Limits dialog.")));
     }
+    // The name it has as a single copy (`service_keys::keep_host_name`) can't be all of theirs.
+    if wanted > 1 && def.get("hostname").and_then(Value::as_str) == lasting_host_name(service).as_deref() {
+        def.as_object_mut().map(|def| def.remove("hostname"));
+    }
     def["scale"] = json!(wanted);
     let digest = all.store_checked(&model).map_err(invalid)?;
     let checked = all.read_checked(&digest).map_err(invalid)?;
@@ -271,7 +276,7 @@ mod tests {
     fn the_tab_changes_one_service_and_the_ledger_keeps_it() {
         let root = std::env::temp_dir().join(format!("ducky-scale-{}", crate::api::uuid4()));
         let all = Stacks::open(&root).unwrap();
-        let digest = all.store_checked(&json!({"services": {"worker": {"image": "w", "mem_limit": "512m"}, "web": {"image": "n", "ports": [{"published": "8080"}]}}})).unwrap();
+        let digest = all.store_checked(&json!({"services": {"worker": {"image": "w", "mem_limit": "512m", "hostname": "worker"}, "web": {"image": "n", "ports": [{"published": "8080"}]}}})).unwrap();
         let stack = Stack { chat: "c".into(), name: "shop".into(), project: "ducky-1-shop".into(), digest: digest.clone(), file: String::new(), services: vec!["worker".into(), "web".into()] };
         all.record_up(stack.clone()).unwrap();
         let runner = Compose(Mutex::new(Vec::new()));
@@ -284,6 +289,7 @@ mod tests {
         let ran = runner.0.lock().unwrap().pop().unwrap();
         assert_eq!(ran.0.last().unwrap(), "worker");
         assert_eq!(ran.1["services"]["worker"]["scale"], 3);
+        assert!(ran.1["services"]["worker"].get("hostname").is_none(), "three copies, three names");
         assert_ne!(all.get("c", "shop").unwrap().digest, digest);
         let _ = std::fs::remove_dir_all(&root);
     }

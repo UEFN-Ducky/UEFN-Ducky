@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::run_options::RunOptions;
+use super::run_options::{lasting_host_name, RunOptions};
 use super::stack_check::check_compose;
 use super::vm::caps::{limit_flags, CapsLevel};
 use super::vm::run_image::{self, chat_key, ready_image, Caps, Outcome, Request, Resolver, Rules, RULES};
@@ -618,6 +618,9 @@ fn make(ctx: &Ctx, spec: &Spec, container: &str) -> Result<Spec, Problem> {
     // A call that names no project (a row's Stop, a remount) is the chat's own.
     let project = if ctx.project.is_empty() { ctx.chat } else { ctx.project };
     let mut extra = spec.options.flags_within(spec.memory_mb, ctx.level)?;
+    if let Some(host) = lasting_host_name(&spec.name).filter(|_| !spec.data.is_empty() && spec.options.hostname.is_empty()) {
+        extra.push(format!("--hostname={host}"));
+    }
     extra.extend((ctx.rules.flags)(ctx.chat, project)?);
     let resolved = ready_image(ctx.resolver, &ctx.rules, &owner, project, &spec.image, PULL_TIMEOUT)?;
     let made = Spec { image_id: resolved.id, ports: reserve(ctx.ports, &spec.ports)?, ..spec.clone() };
@@ -2213,6 +2216,16 @@ mod tests {
         create(&c, &Spec { options: RunOptions { hostname: "db".into(), ..RunOptions::default() }, ..web() }).unwrap();
         let made = creates(&p).remove(0);
         assert_eq!(made[made.len() - 2], "--hostname=db", "{made:?}");
+        // One that keeps data has the same computer name each time it is made; none without.
+        let host = |spec: &Spec| {
+            create(&c, spec).unwrap();
+            creates(&p).pop().unwrap().into_iter().find(|a| a.starts_with("--hostname"))
+        };
+        let data = vec![Data { name: "home".into(), target: "/home/me".into() }];
+        assert_eq!(host(&Spec { name: "desk-1".into(), ports: Vec::new(), data: data.clone(), ..web() }).as_deref(), Some("--hostname=desk-1"));
+        let own = RunOptions { hostname: "box".into(), ..RunOptions::default() };
+        assert_eq!(host(&Spec { name: "own".into(), ports: Vec::new(), data, options: own, ..web() }).as_deref(), Some("--hostname=box"));
+        assert_eq!(host(&Spec { name: "bare".into(), ports: Vec::new(), ..web() }), None);
         // Removed when it ends and started again don't go together.
         let both = Spec { name: "both".into(), restart: "on-failure".into(), options: RunOptions { remove_after: true, ..RunOptions::default() }, ..web() };
         assert!(create(&c, &both).is_err());

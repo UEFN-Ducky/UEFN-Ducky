@@ -138,6 +138,15 @@ fn host_name_ok(name: &str, max: usize) -> bool {
     name.len() <= max && name.split('.').all(|part| made_of(part, "-_", 63) && !part.starts_with('-') && !part.ends_with('-'))
 }
 
+/// The computer name of a service that keeps data. The engine gives each new container a random
+/// one, and programs write it into their data: Chrome's profile lock then names a computer that is
+/// gone and the browser closes at once, RabbitMQ starts an empty database.
+pub fn lasting_host_name(service: &str) -> Option<String> {
+    let name: String = service.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(63).collect();
+    let name = name.trim_matches('-');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 fn guest_path_ok(path: &str) -> bool {
     path.starts_with('/') && path != "/" && !path.contains([':', ',']) && !path.split('/').any(|part| part == ".." || part == ".")
 }

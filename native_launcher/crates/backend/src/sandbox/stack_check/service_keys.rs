@@ -7,6 +7,7 @@
 use serde_json::{json, Map, Value};
 
 use super::{build_keys, guest, keys, labels, object_or_none, project, scale, Ctx};
+use crate::sandbox::run_options::lasting_host_name;
 use crate::sandbox::vm::run_image::PIDS_LIMIT;
 
 const SERVICE: &[&str] = &[
@@ -56,6 +57,9 @@ const MAX_LOG: u64 = 100 << 20;
 const MAX_LOG_FILES: u64 = 10;
 const MAX_NOFILE: i64 = 262_144;
 const MAX_NPROC: i64 = 4096;
+/// What a file may ask for over the usual [`PIDS_LIMIT`]: a desktop with five browsers open had
+/// 1,950 threads. The memory cap is what stops a runaway program.
+const MOST_PIDS: i64 = 8192;
 
 pub fn check(model: &mut Value, ctx: &Ctx, notes: &mut Vec<String>) -> Result<(), String> {
     connect(model, notes)?;
@@ -107,8 +111,25 @@ pub fn check(model: &mut Value, ctx: &Ctx, notes: &mut Vec<String>) -> Result<()
         for volume in service.get_mut("volumes").and_then(Value::as_array_mut).into_iter().flatten() {
             mount(name, volume, ctx, notes)?;
         }
+        keep_host_name(name, service);
     }
     Ok(())
+}
+
+/// A service with a named volume keeps its computer name when its container is made anew
+/// ([`lasting_host_name`]). Copies stay apart, a name the file sets stays, and on another
+/// service's network it has that one's.
+fn keep_host_name(name: &str, service: &mut Value) {
+    let named = service.get("hostname").is_some_and(|v| !v.is_null());
+    let shares = service.get("network_mode").and_then(Value::as_str).is_some_and(|mode| mode.starts_with("service:"));
+    let keeps_data = service.get("volumes").and_then(Value::as_array).into_iter().flatten()
+        .any(|v| v["type"] == "volume" && v["source"].as_str().is_some_and(|source| !source.is_empty()));
+    if !keeps_data || named || shares || scale::copies(service) > 1 {
+        return;
+    }
+    if let Some(host) = lasting_host_name(name) {
+        service["hostname"] = host.into();
+    }
 }
 
 fn mount(name: &str, volume: &mut Value, ctx: &Ctx, notes: &mut Vec<String>) -> Result<(), String> {
@@ -364,10 +385,11 @@ fn tighten(name: &str, service: &mut Map<String, Value>, notes: &mut Vec<String>
     }
     if let Some(asked) = service.get("pids_limit").filter(|v| !v.is_null()) {
         let asked = whole(asked).ok_or("pids_limit not allowed: write a number")?;
-        let most = i64::from(PIDS_LIMIT);
-        if asked <= 0 || asked > most {
-            notes.push(format!("{name}: pids_limit is {most}, Ducky's own"));
-            service.insert("pids_limit".into(), most.into());
+        // 0 and -1 are 'no limit' to Compose: Ducky's usual one instead.
+        let given = if asked <= 0 { i64::from(PIDS_LIMIT) } else { asked.min(MOST_PIDS) };
+        if given != asked {
+            notes.push(format!("{name}: pids_limit is {given}, Ducky's {}", if asked <= 0 { "own" } else { "highest" }));
+            service.insert("pids_limit".into(), given.into());
         }
     }
     if let Some(all) = service.get("sysctls") {

@@ -540,12 +540,36 @@ mod tests {
                 let added = service.as_object_mut().unwrap().remove("security_opt");
                 assert!(added.is_some_and(|o| o.to_string().contains("no-new-privileges")), "every service is held to it");
             }
+            if let Some(db) = checked["services"].get_mut("db") {
+                assert_eq!(db.as_object_mut().unwrap().remove("hostname"), Some(json!("db")), "it keeps data, so it keeps its name");
+            }
             assert_eq!(checked, model, "nothing else in it needs rewriting");
         }
         // `null` is how a file's own empty `ipam:` could arrive: the same nothing.
         let mut model = resolved(RESOLVED_MIN);
         model["networks"]["default"]["ipam"] = Value::Null;
         assert!(check_compose(&model, &root, &[]).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A new container has a new computer name, and a browser's lock in the old data then keeps
+    /// it from opening.
+    #[test]
+    fn a_service_that_keeps_data_keeps_its_computer_name() {
+        let root = sandbox("host-name");
+        let volume = json!([{"type": "volume", "source": "home", "target": "/home/me"}]);
+        let named = |name: &str, service: Value| check_compose(&json!({"services": {name: service, "other": {"image": "o"}}}), &root, &[]).unwrap()["services"][name]["hostname"].clone();
+        assert_eq!(named("desktop", json!({"image": "d", "volumes": volume})), "desktop");
+        assert_eq!(named("My_desk.1", json!({"image": "d", "volumes": volume})), "my-desk-1");
+        assert_eq!(named("desktop", json!({"image": "d", "volumes": volume, "hostname": "box"})), "box", "the file's own name stays");
+        for (why, service) in [
+            ("no data", json!({"image": "d"})),
+            ("a volume without a name is new each time", json!({"image": "d", "volumes": [{"type": "volume", "target": "/x"}]})),
+            ("copies need names of their own", json!({"image": "d", "volumes": volume, "scale": 2})),
+            ("it shares another service's network", json!({"image": "d", "volumes": volume, "network_mode": "service:other"})),
+        ] {
+            assert!(named("desktop", service).is_null(), "{why}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -816,8 +840,10 @@ mod tests {
             assert!(web.get(key).is_none(), "{key}");
             assert!(notes.iter().any(|n| n.starts_with("web: ") && n.contains(key)), "{key}: {notes:?}");
         }
-        for asked in [json!(-1), json!(0), json!(99_999)] {
-            assert_eq!(with_web(&root, json!({"pids_limit": asked})).0["pids_limit"], crate::sandbox::vm::run_image::PIDS_LIMIT);
+        for (asked, given) in [(-1, 2048), (0, 2048), (100, 100), (6000, 6000), (99_999, 8192)] {
+            let (web, notes) = with_web(&root, json!({"pids_limit": asked}));
+            assert_eq!(web["pids_limit"], given, "{asked}");
+            assert_eq!(notes.iter().any(|n| n.contains("pids_limit")), asked != given, "{notes:?}");
         }
         let (web, notes) = with_web(&root, json!({"ulimits": {"nofile": -1, "nproc": {"soft": 10, "hard": 1_000_000}}}));
         assert_eq!(web["ulimits"], json!({"nofile": 262_144, "nproc": {"soft": 10, "hard": 4096}}));

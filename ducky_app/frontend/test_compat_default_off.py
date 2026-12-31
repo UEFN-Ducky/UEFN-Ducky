@@ -35,7 +35,7 @@ def test_exe_names_are_pinned() -> None:
     for name in ("UEFN-Ducky.exe", "UEFN-Ducky-1.2.470.exe", "UEFN-Ducky-Bridge.exe"):
         assert exe_name_matches(name)
     # Old versions sweep UEFN-Ducky*: the launcher's name must never match them.
-    assert LAUNCHER_EXE == "Ducky-Launcher.exe"
+    assert LAUNCHER_EXE == ("Ducky-Launcher.exe" if os.name == "nt" else "Ducky-Launcher")
     assert not exe_name_matches(LAUNCHER_EXE)
     assert not exe_name_matches("UEFN-Ducky-Setup-1.2.470.exe")
 

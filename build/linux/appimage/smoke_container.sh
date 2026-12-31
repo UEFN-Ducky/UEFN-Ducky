@@ -58,6 +58,15 @@ r = json.load(open(sys.argv[1]))
 assert r.get("ok") and r.get("plugin_host"), r
 print("runtime-smoke ok:", r.get("python"), r["plugin_host"])
 PY
+# A plain start, as the menu does it, opens the window: the launcher runs and has started its
+# backend. --runtime-smoke never takes this way (1.2.534 to 1.2.556 opened no window here).
+runs() { grep -laz "usr/bin/$1" /proc/[0-9]*/cmdline 2>/dev/null | grep -q .; }
+timeout -k 5 90 xvfb-run -a "$app" > "$report.start" 2>&1 &
+start=$!
+for _ in $(seq 60); do runs Ducky-Launcher && runs Ducky-Backend && break; kill -0 "$start" 2>/dev/null || break; sleep 1; done
+runs Ducky-Launcher && runs Ducky-Backend || { echo "a plain start opened no window:"; cat "$report.start"; exit 1; }
+kill "$start" 2>/dev/null; wait "$start" 2>/dev/null || true
+echo "plain start ok: the window and its backend run"
 # Menu integration round trip in a throwaway HOME: user data stays, everything else goes.
 export HOME="$(mktemp -d)"
 unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME

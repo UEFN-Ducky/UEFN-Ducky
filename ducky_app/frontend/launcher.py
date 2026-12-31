@@ -169,6 +169,16 @@ def _check_install() -> None:
         pass
 
 
+def system_library_env(env: dict[str, str]) -> dict[str, str]:
+    """``env`` without this bundle's own libraries: the launcher uses the system's GTK and WebKit,
+    which don't load beside the libraries PyInstaller packs."""
+    env.pop("LD_LIBRARY_PATH", None)
+    original = env.pop("LD_LIBRARY_PATH_ORIG", "")
+    if original:
+        env["LD_LIBRARY_PATH"] = original
+    return env
+
+
 def _start_launcher() -> int:
     """A window start (a shortcut or an older version's hand-off naming this EXE): the window
     is Ducky-Launcher.exe's now, so start the one beside this EXE with the same argv."""
@@ -178,8 +188,12 @@ def _start_launcher() -> int:
 
     launcher = app_dir() / LAUNCHER_EXE
     if not launcher.is_file():
-        sys.stderr.write(f"UEFN-Ducky.exe opens no window: {LAUNCHER_EXE} is missing beside it\n")
+        sys.stderr.write(f"{Path(sys.executable).name} opens no window: {LAUNCHER_EXE} is missing beside it\n")
         return 2
+    if sys.platform != "win32":
+        # Become the launcher: an AppImage unmounts itself when its first process ends, and the
+        # files under a launcher started beside it would be gone.
+        os.execve(str(launcher), [str(launcher), *sys.argv[1:]], system_library_env(dict(os.environ)))
     subprocess.Popen([str(launcher), *sys.argv[1:]], close_fds=True)
     return 0
 
