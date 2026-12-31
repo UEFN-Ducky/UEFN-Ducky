@@ -21,9 +21,6 @@ py build/upgrade_proof/gen_legacy_appdata.py %TEMP%/ducky-up/appdata %TEMP%/duck
 py build/upgrade_proof/verify_upgrade.py   %TEMP%/ducky-up/appdata %TEMP%/ducky-up/Island
 ```
 
-The frozen EXE can run the same first-boot pass by hand:
-`UEFN-Ducky.exe db import` then `UEFN-Ducky.exe db stats`.
-
 Real samples the old code produced are checked in under
 `ducky_app/backend/store/fixtures/legacy/` and drive `test_upgrade_boot.py`.
 

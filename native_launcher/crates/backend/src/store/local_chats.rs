@@ -1,5 +1,4 @@
-//! Chats made on this PC while signed out, as the signed-in account sees them
-//! (`backend/store/repos/local_chats.py`).
+//! Chats made on this PC while signed out, as the signed-in account sees them.
 //!
 //! The signed-in account can see them ([`Chats::waiting`]), take them ([`Chats::adopt`])
 //! or delete them ([`Chats::remove`]). Taking a chat moves its rows: opened with this

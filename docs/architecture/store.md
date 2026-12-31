@@ -115,7 +115,7 @@ All six phases are on `feature/sqlite-store`; every store still has the
 | 2 | conversations, messages, folders, snapshots; FTS body search | e624da2 |
 | 3 | runs, entries, seen, blobs, file versions, watch index; catalog derived; watcher index rows | c698b7c |
 | 4 | plans, tasks, templates, memory (+FTS), usage ledger, rolling logs → `events` | 230a42b |
-| 5 | perf → `events` kind `perf` + `cache_docs` report; UI crashes and plugin load errors → `events`; listener command manifest → `cache_docs`; captures index rows; Verse diagnostics rows; skill manifest cache (`cache_docs`, stat-fingerprinted); maintenance skips heavy trees and deletes `legacy/` after three clean boots; support dump reports schema + integrity; `UEFN-Ducky.exe db check|vacuum|snapshot|stats|export <table>` | this branch |
+| 5 | perf → `events` kind `perf` + `cache_docs` report; UI crashes and plugin load errors → `events`; listener command manifest → `cache_docs`; captures index rows; Verse diagnostics rows; skill manifest cache (`cache_docs`, stat-fingerprinted); maintenance skips heavy trees and deletes `legacy/` after three clean boots; support dump reports schema + integrity | this branch |
 | 6 | Verse digest index (`digest_lines` + trigram FTS behind `search_verse_digest`, discovery memo), Quick Open index invalidated by `fingerprint_project_dirs`, `mcp.json` → `mcp_servers` rows (file kept as an export), DuckyOS store catalog cached stale-on-failure, paged `load_messages(conv_id, before_id, limit)` | this branch |
 
 Deviations from the target table above: `perf_events`/`perf_reports`,
@@ -156,8 +156,7 @@ leave the backend), snapshot now / restore (staged as
 optimize, sweep blobs, clear cache-class tables, export any table as JSON
 lines under `exports/`, the legacy folder with its clean-boot countdown and a
 delete-now button, and the import log. Deleting a project from the Files view
-also removes its rows. `UEFN-Ducky.exe db import` runs the first-boot import
-pass by hand.
+also removes its rows.
 
 ### Test isolation
 

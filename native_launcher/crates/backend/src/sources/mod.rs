@@ -1,6 +1,6 @@
 //! Rows plugins list into Ducky's own menus: Projects-window tabs ([`project`],
-//! `project_sources.py`) and live @ / / composer rows ([`reference`],
-//! `reference_sources.py`); and the Projects window itself ([`known`],
+//! `project_sources.py`) and live @ / / composer rows ([`reference`]);
+//! and the Projects window itself ([`known`],
 //! `known_projects.py`). The sources are the enabled plugins' `project_sources` /
 //! `reference_sources` contributions; each source's rows are its plugin's panel RPC,
 //! answered in the sidecar.

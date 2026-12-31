@@ -1,4 +1,4 @@
-//! `reference_sources.py`: live @ / / rows plugins add (a Kanban plugin lists its boards).
+//! Live @ / / rows plugins add (a Kanban plugin lists its boards).
 //!
 //! A plugin declares `contributes.chat.reference_sources = [{id, rpc, panel, label?, group?,
 //! trigger?, icon?, refresh_on?}]` and registers that panel RPC; `refresh_on` names the

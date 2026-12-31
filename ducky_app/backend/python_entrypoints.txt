@@ -49,19 +49,12 @@ PIL.ImageStat
 PIL.features
 backend.uefn_plugins.release_platforms  # python -m ...: the documented way to release a plugin
 impacted_tests  # dev tool: runs only the tests a change needs
+backend.agent.no_gates  # the package its tests live in: no gate may stop an agent
+backend.uefn_plugins.appearance_vars  # old import paths released plugins may still use
+backend.uefn_plugins.chat_view
+backend.uefn_plugins.one_module
+backend.uefn_plugins.plugin_app_events
+frontend.remote_tunnel  # the Account plugin up to 1.0.52 imports it
+frontend.native_host.inventory  # read by crates/shim/tests/routing_table.rs
 
-# pending-delete: no entry point imports these (re-checked at 9fc214ab)
-backend.agent.no_gates  # docstring only
-backend.store.migrate_export  # Rust panel_rest/move_pc.rs serves move_to_linux
-backend.store.repos.local_chats  # Rust api/chats.rs serves list/adopt/delete_local_chats
-backend.uefn_plugins.appearance_vars  # old-path alias; no plugin repo imports it
-backend.uefn_plugins.chat_view  # old-path alias; no plugin repo imports it
-backend.uefn_plugins.one_module  # old-path alias; no plugin repo imports it
-backend.uefn_plugins.plugin_app_events  # old-path alias; no plugin repo imports it
-backend.uefn_plugins.reference_sources
-frontend.native_host.inventory
-frontend.native_host.protocol
-frontend.remote_tunnel
-frontend.shared_mcp_adapter  # Rust mcp/passthrough.rs replaced it
-frontend.soak_budget
-frontend.store_cli
+# pending-delete: no entry point imports these

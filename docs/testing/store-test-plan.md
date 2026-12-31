@@ -53,7 +53,7 @@ test_validate_uefn_asset_tool` ×2, `tools/verse/test_wire_preflight` ×1,
 | 2 | repo parity on both backends | existing public-behaviour tests + `store_backend` |
 | 3 | importers on golden fixtures: counts, hashes, projection equality, idempotent, resumable | `backend/store/importers/test_*.py` |
 | 4 | migration phases and sealed leftovers | `backend/store/test_phase1.py` … `test_phase56.py`, `test_sealed_leftovers.py` |
-| 5 | repos: chats, messages, ledger, accounts, search | `backend/store/repos/test_*.py`, `test_local_chats.py`, `test_message_parts.py`, `test_message_rev.py`, `test_ledger_*.py`, `test_account_rows.py`, `test_search_store.py` |
+| 5 | repos: chats, messages, ledger, accounts, search | `backend/store/repos/test_*.py`, `test_message_parts.py`, `test_message_rev.py`, `test_ledger_*.py`, `test_account_rows.py`, `test_search_store.py` |
 | 6 | RPC contract: frozen `PanelApi` method list + DTO fixtures | `ui_web/test_panel_api_methods.py`, `test_panel_api_dtos.py` |
 | 7 | 103 `ducky_*` MCP tools from a bridge with no panel | `backend/tools/panel/test_*.py` |
 | 8 | React on regenerated DTO fixtures | `ui_web/web/src/**/*.test.ts(x)` |
@@ -140,11 +140,11 @@ regenerated and vitest green.
 | `backend/store/test_db.py` | connect/migrate, pragmas, capabilities, snapshots, integrity restore, trace |
 | `backend/store/test_fitness.py` | only the store package imports sqlite3; the listener never imports the store |
 | `backend/store/test_phase1.py` … `test_phase4.py` | each store's repo + importer against real legacy layouts |
-| `backend/store/test_phase56.py` | mcp rows + export, captures, diagnostics rows, digest trigram index, paged loads, catalog cache, perf rows, skill manifest cache, `db` CLI, legacy retirement, extra logs |
+| `backend/store/test_phase56.py` | mcp rows + export, captures, diagnostics rows, digest trigram index, paged loads, catalog cache, perf rows, skill manifest cache, legacy retirement, extra logs |
 | `backend/store/test_upgrade_boot.py` | first boot over a populated pre-database AppData (checked-in samples the old release wrote): every store imported, no stray files, `legacy/` gone after three clean boots |
 | `frontend/test_store_admin.py` | Settings → App Data → Database backend: overview, masked previews, every action, staged restore, project row deletion |
 | `web/src/views/settings/AppDataDatabase.test.tsx` | the Database tab renders health/tables/snapshots/leftovers and routes every button through `store_action` |
-| `build/upgrade_proof/` | end-to-end: the old code generates a real AppData, the new code and the frozen EXE (`db import`, `db stats`) upgrade it |
+| `build/upgrade_proof/` | end-to-end: the old code generates a real AppData, the new code upgrades it |
 
 Isolation: `pytest.ini` pins rootdir so the per-test AppData fixture always
 loads, and `db.connect()` refuses the real `%LOCALAPPDATA%/UEFN-Ducky` under pytest.

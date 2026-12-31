@@ -1,7 +1,6 @@
-"""Plugin-listed rows from both backends (``sources/project.rs`` against
-``project_sources.py``, ``sources/reference.rs`` against ``reference_sources.py``), on fake
-sources and fake plugin replies; project paths are temp folders. Skips until the backend
-serves ``/__rs/sources/...``."""
+"""Plugin-listed rows (``sources/project.rs`` against ``project_sources.py``;
+``sources/reference.rs`` against the rows written out here), on fake sources and fake
+plugin replies; project paths are temp folders."""
 
 from __future__ import annotations
 
@@ -9,7 +8,6 @@ import pytest
 
 from backend.uefn_plugins.plugin_host.testing import patch_host
 from backend.uefn_plugins.project_sources import list_plugin_projects
-from backend.uefn_plugins.reference_sources import list_plugin_references, refresh_events
 
 from .parity_harness import plain
 
@@ -60,16 +58,27 @@ REF_REPLIES = {
 }
 
 
-def test_refresh_events_are_pythons(rust_store, monkeypatch) -> None:
-    _patch(monkeypatch, "get_reference_sources", REF_SOURCES, REF_REPLIES)
-    assert _rust(rust_store, "refresh_events", sources=REF_SOURCES) == refresh_events()
+def _ref(where: str, label: str, group: str, *, trigger: str = "/", **more) -> dict:
+    link = f"plugin:{where}"
+    return {"trigger": trigger, "id": link, "label": label, "group": group, "href": link,
+            "plugin_id": where.split("/")[0], **more}
 
 
-def test_plugin_references_are_pythons(rust_store, monkeypatch) -> None:
-    _patch(monkeypatch, "get_reference_sources", REF_SOURCES, REF_REPLIES)
-    want = plain(list_plugin_references())
-    assert len(want) > 200  # the 200-row cap is per source
-    assert _rust(rust_store, "references", sources=REF_SOURCES, replies=REF_REPLIES) == want
+def test_refresh_events_are_the_sources_own(rust_store) -> None:
+    assert _rust(rust_store, "refresh_events", sources=REF_SOURCES) == ["a:b.c-d", "kanban_changed", "notes_changed"]
+
+
+def test_plugin_references(rust_store) -> None:
+    svg = "data:image/svg+xml;base64,AA"
+    assert _rust(rust_store, "references", sources=REF_SOURCES, replies=REF_REPLIES) == [
+        _ref("kanban/board:b123", "Limo backlog", "Kanban", description="12 cards", icon_url=svg),
+        _ref("kanban/board:b9", "Art", "Kanban", icon_url="🎨"),
+        _ref("kanban/board:padded", "Spaces", "Kanban", description="x" * 200, icon_url="HTTPS://e.com/i.png"),
+        _ref("kanban/board:42", "Number id", "Kanban", icon_url=svg),
+        _ref("people/main:p1", "Mr Apple", "Plugins", trigger="@"),
+        _ref("notes/main:n.1", "Note", "notes", icon_url="📝"),
+        *(_ref(f"odd/p:i{n}", f"Item {n}", "Odd label") for n in range(200)),  # the cap is per source
+    ]
 
 
 def test_plugin_projects_are_pythons(rust_store, monkeypatch, tmp_path) -> None:

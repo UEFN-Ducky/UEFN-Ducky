@@ -2,7 +2,7 @@ import { useState } from "react";
 import { getApi } from "../hooks/usePanelApi";
 
 /** Settings > App Data > Move to Linux: one passphrase-locked archive of chats, settings,
- * plans, workflows and keys (`backend/store/migrate_export.py`, route `move_to_linux`). */
+ * plans, workflows and keys (`panel_rest/move_pc.rs`, route `move_to_linux`). */
 
 type Mode = "export" | "import";
 type Result = {
@@ -18,7 +18,7 @@ type MoveApi = {
   pick_workflow_files: (accept?: string, multiple?: boolean) => Promise<{ ok: boolean; files: { path: string }[]; error?: string }>;
 };
 
-export const MIN_PASSPHRASE = 8; // migrate_export.MIN_PASSPHRASE
+export const MIN_PASSPHRASE = 8; // move_pc.rs MIN_PASSPHRASE
 
 /** What is wrong with the passphrase fields, or "" when the action can run. */
 export function passphraseProblem(mode: Mode, pass: string, confirm: string): string {

@@ -292,19 +292,6 @@ def test_old_perf_session_reports_are_pruned(quiet_perf, monkeypatch) -> None:
     assert kv.get_doc("cache_docs", "perf_report_latest") == {"keep": True}
 
 
-def test_cli_check_stats_and_snapshot(capsys) -> None:
-    from frontend import store_cli
-
-    assert store_cli.main(["db", "check"]) == 0
-    assert store_cli.main(["db", "stats"]) == 0
-    out = json.loads(capsys.readouterr().out.split("\n", 2)[2]) if False else None
-    del out
-    assert store_cli.main(["db", "snapshot"]) == 0
-    assert db.newest_snapshot() is not None
-    assert store_cli.main(["db", "export", "settings"]) == 0
-    assert store_cli.main(["db", "export", "nope"]) == 2
-
-
 def test_legacy_dir_is_retired_after_three_clean_boots(appdata: Path) -> None:
     from frontend import appdata_maintenance as am
 

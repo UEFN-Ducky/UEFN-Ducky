@@ -1,4 +1,4 @@
-//! Settings > Move to Linux (`backend/store/migrate_export.py`, `move_to_linux`): one
+//! Settings > Move to Linux (`move_to_linux`): one
 //! passphrase-locked zip that carries a Ducky from one PC to another.
 //!
 //! `ducky-move-<date>.zip` holds `manifest.json` (format, app version, OS, KDF salt,

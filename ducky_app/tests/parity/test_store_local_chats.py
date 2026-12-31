@@ -1,8 +1,5 @@
-"""Chats made signed out, as the account that signs in sees them: listed, taken, deleted.
-
-Every chat exists twice, ``r-…`` and ``p-…``: Rust acts on the first set, Python on the
-second, and the answers and the rows left behind must be the same.
-"""
+"""Chats made signed out, as the account that signs in sees them: listed, taken, deleted
+(``store/local_chats.rs``). Python's store reads back what the move left behind."""
 
 from __future__ import annotations
 
@@ -10,37 +7,34 @@ import copy
 
 import pytest
 
-from backend.store.repos import chats, duckies, local_chats
+from backend.store.repos import chats, duckies
 from backend.uefn_plugins import data_crypto
 
 from .conftest import LOGIN
 from .parity_harness import plain
-from .test_store_chat_messages import _ALL, _payloads, _rows
+from .test_store_chat_messages import _ALL, _payloads
 from .test_store_chats import _doc, _sql
 
-_SETS = ("r", "p")
-_NAMES = ("hub", "seat-1", "seat-2", "alone", "child", "arch")
+_CHATS = {
+    "hub": {"folder_id": "team", "updated": 5.0, "title": "Build team é"},
+    "seat-1": {"folder_id": "team", "parent_conv_id": "hub", "updated": 6.0},
+    "seat-2": {"folder_id": "sub", "parent_conv_id": "hub", "updated": 7.0},
+    "alone": {"folder_id": "work", "updated": 9.0},
+    "child": {"folder_id": "work", "parent_conv_id": "alone", "updated": 3.0},
+    "arch": {"folder_id": "archive", "updated": 4.0},
+}
 
 
 def _world() -> None:
     """Signed out: a group of three, a chat with a sub-agent chat, an archived chat."""
-    folders = [{"id": "archive", "name": "Archive"}]
-    for x in _SETS:
-        for name, fields in (
-            ("hub", {"folder_id": f"{x}-team", "updated": 5.0, "title": "Build team é"}),
-            ("seat-1", {"folder_id": f"{x}-team", "parent_conv_id": f"{x}-hub", "updated": 6.0}),
-            ("seat-2", {"folder_id": f"{x}-sub", "parent_conv_id": f"{x}-hub", "updated": 7.0}),
-            ("alone", {"folder_id": f"{x}-work", "updated": 9.0}),
-            ("child", {"folder_id": f"{x}-work", "parent_conv_id": f"{x}-alone", "updated": 3.0}),
-            ("arch", {"folder_id": "archive", "updated": 4.0}),
-        ):
-            chats.conv_save("p1", _doc(f"{x}-{name}", **fields), messages=copy.deepcopy(_ALL))
-        folders += [
-            {"id": f"{x}-team", "name": "Build team", "group_hub_id": f"{x}-hub", "sort_order": 2.0},
-            {"id": f"{x}-sub", "name": "Helpers é", "parent_id": f"{x}-team"},
-            {"id": f"{x}-work", "name": "Work"},
-        ]
-    chats.folders_replace("p1", folders)
+    for name, fields in _CHATS.items():
+        chats.conv_save("p1", _doc(name, **fields), messages=copy.deepcopy(_ALL))
+    chats.folders_replace("p1", [
+        {"id": "archive", "name": "Archive"},
+        {"id": "team", "name": "Build team", "group_hub_id": "hub", "sort_order": 2.0},
+        {"id": "sub", "name": "Helpers é", "parent_id": "team"},
+        {"id": "work", "name": "Work"},
+    ])
 
 
 @pytest.fixture
@@ -53,59 +47,46 @@ def signed_in(rust_store, login) -> str:
 
 
 def _waiting(rust_store) -> list:
-    got = rust_store.store("local_chats", "waiting")
-    assert got == plain(local_chats.waiting())
-    return [row["id"] for row in got]
+    return [row["id"] for row in rust_store.store("local_chats", "waiting")]
 
 
-def _bare(ids) -> list:
-    """Chat ids without their set."""
-    return [conv_id[2:] for conv_id in ids]
-
-
-def _take(rust_store, names) -> dict:
-    """Rust takes the ``r`` chats named, Python the ``p`` ones: the same answer."""
-    ours = rust_store.store("local_chats", "adopt", conv_ids=names and [f"r-{n}" for n in names])
-    theirs = local_chats.adopt(names and [f"p-{n}" for n in names])
-    assert (_bare(ours["moved"]), _bare(ours["failed"])) == (_bare(theirs["moved"]), _bare(theirs["failed"]))
-    return ours
-
-
-def _same_rows(rust_store, account: str, names) -> None:
+def _moved_whole(rust_store, account: str, names) -> None:
     for name in names:
-        r, p = f"r-{name}", f"p-{name}"
-        assert _rows(r) == _rows(p) and _payloads(r) == _payloads(p)
-        assert _sql("SELECT DISTINCT account_id FROM messages WHERE conv_id IN (?, ?)", r, p) == [(account,)]
-        assert chats.messages_get(r) == _ALL and chats.messages_get(p) == _ALL
-        for conv_id in (r, p):
-            got = rust_store.store("chats", "conv_get", conv_id=conv_id, with_messages=True)
-            assert got == plain(chats.conv_get(conv_id)) and got["messages"] == plain(_ALL)
+        assert _sql("SELECT DISTINCT account_id FROM messages WHERE conv_id=?", name) == [(account,)]
+        assert chats.messages_get(name) == _ALL and _payloads(name)
+        got = rust_store.store("chats", "conv_get", conv_id=name, with_messages=True)
+        assert got == plain(chats.conv_get(name)) and got["messages"] == plain(_ALL)
+        assert got["title"] == _CHATS[name].get("title", "Chat é")
     assert rust_store.store("chats", "folders_get", project_id="p1") == plain(chats.folders_get("p1"))
 
 
 def test_signed_out_nothing_waits(rust_store, login) -> None:
     _world()
-    assert rust_store.store("local_chats", "waiting") == [] == local_chats.waiting()
-    assert rust_store.store("local_chats", "adopt") == {"moved": [], "failed": []} == local_chats.adopt()
-    assert rust_store.store("local_chats", "remove", conv_ids=["r-hub"]) == [] == local_chats.remove(["p-hub"])
-    assert len(chats.conv_list("p1")) == 12
+    assert rust_store.store("local_chats", "waiting") == []
+    assert rust_store.store("local_chats", "adopt") == {"moved": [], "failed": []}
+    assert rust_store.store("local_chats", "remove", conv_ids=["hub"]) == []
+    assert len(chats.conv_list("p1")) == len(_CHATS)
 
 
 def test_they_are_listed_and_move_whole(rust_store, signed_in) -> None:
-    assert _waiting(rust_store) == ["p-alone", "r-alone", "p-hub", "r-hub"]  # newest first; archived ones left out
+    # Newest first; archived ones left out; a group is as new as its newest chat.
+    assert rust_store.store("local_chats", "waiting") == [
+        {"id": "alone", "title": "Chat é", "updated": 9.0, "chats": 2, "group": False},
+        {"id": "hub", "title": "Build team é", "updated": 7.0, "chats": 3, "group": True},
+    ]
     assert chats.conv_list("p1") == []
 
-    out = _take(rust_store, ["seat-2"])  # any chat of the group brings the group
-    assert sorted(out["moved"]) == ["r-hub", "r-seat-1", "r-seat-2"] and out["failed"] == []
-    _same_rows(rust_store, signed_in, ["hub", "seat-1", "seat-2"])
+    out = rust_store.store("local_chats", "adopt", conv_ids=["seat-2"])  # any chat of the group brings the group
+    assert sorted(out["moved"]) == ["hub", "seat-1", "seat-2"] and out["failed"] == []
+    _moved_whole(rust_store, signed_in, ["hub", "seat-1", "seat-2"])
     mine = {f["id"]: f for f in chats.folders_get("p1")}
-    assert mine["r-team"] == {**mine["p-team"], "id": "r-team", "group_hub_id": "r-hub"}
-    assert mine["r-sub"] == {**mine["p-sub"], "id": "r-sub", "parent_id": "r-team"}
-    assert _waiting(rust_store) == ["p-alone", "r-alone"]
+    assert (mine["team"]["name"], mine["team"]["group_hub_id"], mine["team"]["sort_order"]) == ("Build team", "hub", 2.0)
+    assert (mine["sub"]["name"], mine["sub"]["parent_id"]) == ("Helpers é", "team")
+    assert _waiting(rust_store) == ["alone"]
 
-    out = _take(rust_store, ["child", "arch"])  # a sub-agent chat brings its parent
-    assert sorted(out["moved"]) == ["r-alone", "r-arch", "r-child"]
-    _same_rows(rust_store, signed_in, _NAMES)
+    out = rust_store.store("local_chats", "adopt", conv_ids=["child", "arch"])  # a sub-agent chat brings its parent
+    assert sorted(out["moved"]) == ["alone", "arch", "child"]
+    _moved_whole(rust_store, signed_in, _CHATS)
     assert _waiting(rust_store) == []
     # Nothing is left under this PC's own key but its Archive folder; no payload is orphaned.
     assert _sql("SELECT count(*) FROM conversations WHERE account_id='_local'") == [(0,)]
@@ -115,56 +96,64 @@ def test_they_are_listed_and_move_whole(rust_store, signed_in) -> None:
     ) == [(0,)]
     # A moved chat saves like any chat of the account, from either backend.
     more = [*_ALL, {"role": "user", "text": "and the lighthouse?", "ts": 9.0}]
-    assert not rust_store.store("chats", "conv_save", project_id="p1", doc=_doc("p-hub"), messages=more).get("skipped")
-    assert not chats.conv_save("p1", _doc("r-hub"), messages=copy.deepcopy(more)).get("skipped")
-    assert chats.messages_get("p-hub") == more == chats.messages_get("r-hub")
+    assert not rust_store.store("chats", "conv_save", project_id="p1", doc=_doc("hub"), messages=more).get("skipped")
+    assert not chats.conv_save("p1", _doc("alone"), messages=copy.deepcopy(more)).get("skipped")
+    assert chats.messages_get("hub") == more == chats.messages_get("alone")
+
+
+def test_a_shared_folder_stays_for_the_chat_that_stays(rust_store, login) -> None:
+    for name in ("one", "two"):
+        chats.conv_save("p1", _doc(name, folder_id="work"), messages=[])
+    chats.folders_replace("p1", [{"id": "work", "name": "Work"}])
+    account = login(LOGIN)
+    assert data_crypto.adk(account)
+    assert rust_store.store("local_chats", "adopt", conv_ids=["one"])["moved"] == ["one"]
+    owners = "SELECT account_id FROM folders WHERE id='work' ORDER BY account_id"
+    assert _sql(owners) == sorted([("_local",), (account,)])
+    assert rust_store.store("local_chats", "adopt", conv_ids=["two"])["moved"] == ["two"]
+    assert _sql(owners) == [(account,)]
 
 
 def test_taking_everything_brings_the_archived_ones_too(rust_store, signed_in) -> None:
     out = rust_store.store("local_chats", "adopt")
-    assert sorted(out["moved"]) == sorted(f"{x}-{name}" for x in _SETS for name in _NAMES) and out["failed"] == []
-    assert local_chats.adopt() == {"moved": [], "failed": []} and _waiting(rust_store) == []
-    _same_rows(rust_store, signed_in, _NAMES)
-    assert chats.conv_get("r-arch", with_messages=False)["folder_id"] == "archive"
+    assert sorted(out["moved"]) == sorted(_CHATS) and out["failed"] == []
+    assert rust_store.store("local_chats", "adopt") == {"moved": [], "failed": []} and _waiting(rust_store) == []
+    _moved_whole(rust_store, signed_in, _CHATS)
+    assert chats.conv_get("arch", with_messages=False)["folder_id"] == "archive"
 
 
 def test_deleting_one_removes_it_for_good(rust_store, signed_in) -> None:
-    ours = rust_store.store("local_chats", "remove", conv_ids=["r-seat-1"])
-    theirs = plain(local_chats.remove(["p-seat-1"]))
-    assert sorted(ours) == [["r-hub", "p1"], ["r-seat-1", "p1"], ["r-seat-2", "p1"]]
-    assert sorted(_bare(i for i, _ in ours)) == sorted(_bare(i for i, _ in theirs))
-    assert _waiting(rust_store) == ["p-alone", "r-alone"]
-    left = {i for (i,) in _sql("SELECT id FROM conversations")}
-    assert left == {f"{x}-{name}" for x in _SETS for name in ("alone", "child", "arch")}
+    gone = rust_store.store("local_chats", "remove", conv_ids=["seat-1"])
+    assert sorted(gone) == [["hub", "p1"], ["seat-1", "p1"], ["seat-2", "p1"]]
+    assert _waiting(rust_store) == ["alone"]
+    left = {"alone", "child", "arch"}
+    assert {i for (i,) in _sql("SELECT id FROM conversations")} == left
     assert {c for (c,) in _sql("SELECT DISTINCT conv_id FROM messages")} == left
-    assert {i for (i,) in _sql("SELECT id FROM folders")} == {"archive", "r-work", "p-work"}
-    # A turn still holding a deleted chat never brings it back, whoever deleted it.
-    for conv_id in ("r-hub", "p-hub"):
-        assert chats.conv_save("p1", _doc(conv_id), messages=[]).get("skipped") == 1
-        assert rust_store.store("chats", "conv_save", project_id="p1", doc=_doc(conv_id), messages=[]).get("skipped") == 1
+    assert {i for (i,) in _sql("SELECT id FROM folders")} == {"archive", "work"}
+    # A turn still holding a deleted chat never brings it back.
+    assert chats.conv_save("p1", _doc("hub"), messages=[]).get("skipped") == 1
+    assert rust_store.store("chats", "conv_save", project_id="p1", doc=_doc("hub"), messages=[]).get("skipped") == 1
 
 
 def test_a_row_no_read_could_open_goes_along(rust_store, login) -> None:
-    for conv_id in ("r-odd", "p-odd"):
-        chats.conv_save("p1", _doc(conv_id), messages=copy.deepcopy(_ALL))
-        _sql("UPDATE messages SET body='not json' WHERE conv_id=? AND seq=0", conv_id)
-        chats._opened_forget(conv_id)
+    chats.conv_save("p1", _doc("odd"), messages=copy.deepcopy(_ALL))
+    _sql("UPDATE messages SET body='not json' WHERE conv_id=? AND seq=0", "odd")
+    chats._opened_forget("odd")
     account = login(LOGIN)
     assert data_crypto.adk(account)
-    assert _take(rust_store, ["odd"])["moved"] == ["r-odd"]
-    for conv_id in ("r-odd", "p-odd"):
-        assert chats.messages_get(conv_id) == _ALL[1:]
-        assert rust_store.store("chats", "messages_get", conv_id=conv_id) == plain(_ALL[1:])
-        (body,) = _sql("SELECT body FROM messages WHERE conv_id=? AND seq=0", conv_id)[0]
-        assert data_crypto.open_text(body, account) == "not json"
+    assert rust_store.store("local_chats", "adopt", conv_ids=["odd"])["moved"] == ["odd"]
+    assert chats.messages_get("odd") == _ALL[1:]
+    assert rust_store.store("chats", "messages_get", conv_id="odd") == plain(_ALL[1:])
+    (body,) = _sql("SELECT body FROM messages WHERE conv_id=? AND seq=0", "odd")[0]
+    assert data_crypto.open_text(body, account) == "not json"
 
 
 def test_the_chats_own_ducky_comes_along_as_a_copy(rust_store, login) -> None:
     duckies.save("my-ducky", "custom", {"name": "Harbour pilot", "system_prompt": "pelican harbour"})
-    chats.conv_save("p1", _doc("r-with-ducky", profile_id="my-ducky"), messages=[])
+    chats.conv_save("p1", _doc("with-ducky", profile_id="my-ducky"), messages=[])
     account = login(LOGIN)
     assert data_crypto.adk(account) and duckies.get("my-ducky") is None
-    assert rust_store.store("local_chats", "adopt", conv_ids=["r-with-ducky"])["moved"] == ["r-with-ducky"]
+    assert rust_store.store("local_chats", "adopt", conv_ids=["with-ducky"])["moved"] == ["with-ducky"]
     mine = duckies.get("my-ducky")
     assert mine["kind"] == "custom" and mine["data"] == {"name": "Harbour pilot", "system_prompt": "pelican harbour"}
     assert rust_store.store("duckies", "get", ducky_id="my-ducky")["data"] == mine["data"]
