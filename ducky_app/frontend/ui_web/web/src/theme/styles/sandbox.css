@@ -695,6 +695,9 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab__row.is-running:not(.is-nested) > .sandbox-tab__row-line .sandbox-tab__sub {
   color: var(--green);
 }
+.sandbox-tab__row.is-running.is-stopping:not(.is-nested) > .sandbox-tab__row-line .sandbox-tab__sub {
+  color: var(--amber);
+}
 .sandbox-tab__use {
   display: flex;
   flex-direction: column;

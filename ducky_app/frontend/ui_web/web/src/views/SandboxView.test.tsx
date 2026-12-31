@@ -212,6 +212,19 @@ it("a service row's Logs tab shows its log, never 'A service has no logs'", asyn
   expect(screen.queryByText(/has no logs/)).toBeNull();
 });
 
+it("a row says it is stopping until its Stop ends, also while another row's action ends", async () => {
+  let ended: (v: Reply) => void = () => {};
+  api.sandbox_action.mockImplementationOnce((() => new Promise((r) => (ended = r))) as never);
+  render(<SandboxView />);
+  fireEvent.click(await screen.findByRole("button", { name: "Stop shop" }));
+  expect(screen.getByText(/^stack · .*stopping…$/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Stop ducky-ui-dev" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Stop ducky-ui-dev" })).toHaveProperty("disabled", false));
+  expect(screen.getByRole("button", { name: "Stop shop" })).toHaveProperty("disabled", true);
+  await act(async () => ended({ ok: true }));
+  await waitFor(() => expect(screen.queryByText(/stopping…/)).toBeNull());
+});
+
 it("stops an app and a stack with their own methods", async () => {
   render(<SandboxView />);
   fireEvent.click(await screen.findByRole("button", { name: "Stop ducky-ui-dev" }));

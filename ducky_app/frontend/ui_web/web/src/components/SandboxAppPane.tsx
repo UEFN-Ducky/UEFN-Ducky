@@ -4,6 +4,7 @@ import { Icons } from "../icons/Icons";
 import { openSandboxAppWindow, parseSandboxAppTabId } from "../navigation/openSandboxAppTab";
 import { requestOpenSandboxTab } from "../navigation/openSandboxTab";
 import type { SandboxApp } from "../types/panel";
+import { stopKey, useStopping } from "../utils/sandboxStopping";
 import { setVisibleInterval } from "../utils/visibleInterval";
 import { setZen, useZen } from "../utils/zen";
 
@@ -49,7 +50,8 @@ export function SandboxAppPane({ tabId, title, visible, ownWindow }: {
     if (!zen || !visible) setAlone(false);
   }, [zen, visible]);
 
-  const port = row?.running ? (row.open_ports ?? row.ports ?? [])[0] : undefined;
+  const stopping = useStopping().has(stopKey(conv_id, name)) && !!row?.running;
+  const port = row?.running && !stopping ? (row.open_ports ?? row.ports ?? [])[0] : undefined;
   // Its keys go to the app at once, as in a program of its own.
   useEffect(() => {
     if (visible && port) frameRef.current?.focus();
@@ -72,6 +74,7 @@ export function SandboxAppPane({ tabId, title, visible, ownWindow }: {
   if (!port) {
     const text = row === undefined ? "Looking for the app…"
       : row === null ? "This app's sandbox is gone."
+      : stopping ? `${title} is stopping…`
       : row.running ? "It runs, but its port can't be reached from this PC."
       : `${title} is stopped.`;
     return (

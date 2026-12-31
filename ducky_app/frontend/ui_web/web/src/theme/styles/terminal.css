@@ -500,6 +500,10 @@
   color: var(--green);
 }
 
+.sandbox-app-row.is-stopping .terminal-header-item-owner {
+  color: var(--amber);
+}
+
 .sandbox-app-row .terminal-header-item-main:disabled {
   cursor: default;
 }

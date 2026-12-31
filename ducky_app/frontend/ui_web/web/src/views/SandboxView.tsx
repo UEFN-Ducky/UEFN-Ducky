@@ -28,6 +28,7 @@ import { getFocusedChatForAsk } from "../ask-user/focusedChatForAsk";
 import { requestOpenChatTab } from "../navigation/openChatReference";
 import { sandboxLimitsInfo } from "../navigation/openSandboxTab";
 import { requestOpenSandboxAppTab } from "../navigation/openSandboxAppTab";
+import { stopKey, useStopping, whileStopping } from "../utils/sandboxStopping";
 import { setVisibleInterval } from "../utils/visibleInterval";
 import type {
   SandboxApp,
@@ -321,13 +322,16 @@ export function withoutRows(rows: readonly SandboxRow[], gone: readonly string[]
   return left.filter((r) => !(r.id.startsWith(STACK_ID) && emptied.has(r.id)));
 }
 
+/** What a row's Stop is known by: one service of a stack by its own id, as `web` is in many stacks. */
+const rowStopKey = (r: SandboxRow): string => (r.parent_id && r.project ? r.id : stopKey(r.conv_id ?? "", r.name));
+
 /** The row's second line: "stack · 3 services · running · :8080". */
-function rowLine(r: SandboxRow, app?: SandboxApp, services = 0): string {
+function rowLine(r: SandboxRow, app?: SandboxApp, services = 0, stopping = false): string {
   const parts: string[] = r.kind === "container" || r.kind === "service" ? [] : [r.kind];
   if (services) parts.push(plural(services, "service"));
-  parts.push(r.state);
+  parts.push(stopping ? "stopping…" : r.state);
   const port = r.ports?.[0] ?? app?.ports[0];
-  if (isRunning(r) && port) parts.push(`:${port}`);
+  if (isRunning(r) && !stopping && port) parts.push(`:${port}`);
   if (r.stale) parts.push("not live");
   return parts.join(" · ");
 }
@@ -1408,7 +1412,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           });
         }
       }
-      void load();
+      await load();
     },
     [load],
   );
@@ -1567,13 +1571,15 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     row?.focus();
   }, [selection]);
 
+  const stoppingNow = useStopping();
+  const isStopping = (r: SandboxRow) => isRunning(r) && stoppingNow.has(rowStopKey(r));
   /** `sandbox_action` on a row; a project row (`stack:<chat>/<project>`) is one compose job. */
   const rowAction = (r: SandboxRow, action: "start" | "stop" | "delete") => getApi()?.sandbox_action?.(r.id, action, generation.current);
   const stopRow = (r: SandboxRow) =>
-    act(r.id, `Stop ${r.name}`, () =>
+    whileStopping([rowStopKey(r)], () => act(r.id, `Stop ${r.name}`, () =>
       r.kind === "app"
         ? getApi()?.sandbox_stop_program?.(r.conv_id ?? "", appOf(r)?.pid)
-        : rowAction(r, "stop"));
+        : rowAction(r, "stop")));
   const startRow = (r: SandboxRow) =>
     act(r.id, `${r.kind === "app" ? "Run" : "Start"} ${r.name}`, () =>
       r.kind === "app"
@@ -1670,12 +1676,14 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       return Promise.allSettled(named);
     });
   };
-  const stopGroups = (picked: SandboxGroup[]) =>
-    act("bulk", "Stop", () =>
-      Promise.allSettled(picked.flatMap((g) => g.rows.filter((r) => isRunning(r) && LIFECYCLE.has(r.kind))).map((r) =>
+  const stopGroups = (picked: SandboxGroup[]) => {
+    const running = picked.flatMap((g) => g.rows.filter((r) => isRunning(r) && LIFECYCLE.has(r.kind) && !isStopping(r)));
+    return whileStopping(running.map(rowStopKey), () => act("bulk", "Stop", () =>
+      Promise.allSettled(running.map((r) =>
         r.kind === "app"
           ? getApi()?.sandbox_stop_program?.(r.conv_id ?? "", appOf(r)?.pid)
-          : getApi()?.sandbox_action?.(r.id, "stop", generation.current))));
+          : getApi()?.sandbox_action?.(r.id, "stop", generation.current)))));
+  };
 
   const q = query.trim().toLowerCase();
   const stateOk = (r: SandboxRow) => filter === "all" || isRunning(r) === (filter === "running");
@@ -1740,7 +1748,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     const port = isRunning(r) ? r.ports?.[0] ?? app?.ports[0] : undefined;
     const expanded = !folded.has(r.id) || (narrowing && services.length > 0);
     const selected = selection?.kind === "row" && selection.id === r.id;
-    const off = busy === r.id || busy === "bulk";
+    const stopping = isStopping(r);
+    const off = busy === r.id || busy === "bulk" || stopping;
     const use = isRunning(r) ? useOf(r, services) : null;
     const secondary: RowAction[] = [];
     if (port) secondary.push({ label: `Open ${r.name}`, title: `Open localhost:${port}`, icon: <Icons.Globe />, run: () => openRow(r, port) });
@@ -1751,7 +1760,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     }
     const rare = rareActions(r, off);
     return (
-      <li key={r.id} className={`sandbox-tab__row${selected ? " is-selected" : ""}${isRunning(r) ? " is-running" : ""}${nested ? " is-nested" : ""}`}
+      <li key={r.id} className={`sandbox-tab__row${selected ? " is-selected" : ""}${isRunning(r) ? " is-running" : ""}${stopping ? " is-stopping" : ""}${nested ? " is-nested" : ""}`}
         aria-current={selected ? "true" : undefined}>
         <div className="sandbox-tab__row-line">
           {r.kind === "stack" ? (
@@ -1765,7 +1774,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             {nested ? <span className="sandbox-tab__dot" aria-hidden="true" /> : <KindIcon kind={r.kind} />}
             <span className="sandbox-tab__text">
               <span className="sandbox-tab__name">{r.name}</span>
-              <span className="sandbox-tab__sub">{rowLine(r, app, services.length)}</span>
+              <span className="sandbox-tab__sub">{rowLine(r, app, services.length, stopping)}</span>
             </span>
             {isRunning(r) ? <RowUse row={r} use={use} services={services} /> : null}
           </button>
@@ -1782,7 +1791,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           ) : null}
           <span className="sandbox-tab__actions">
             {LIFECYCLE.has(r.kind) && isRunning(r) && (r.kind === "app" || supports("stop")) ? (
-              <button type="button" className="icon-btn" title="Stop" aria-label={`Stop ${r.name}`} disabled={off}
+              <button type="button" className="icon-btn" title={stopping ? "Stopping…" : "Stop"} aria-label={`Stop ${r.name}`} disabled={off}
                 onClick={() => void stopRow(r)}><Icons.Stop /></button>
             ) : null}
             {LIFECYCLE.has(r.kind) && !isRunning(r) && (r.kind === "app" || supports("start")) ? (
@@ -1824,7 +1833,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     paneUse?.memory_mb ? fmtMb(paneUse.memory_mb) : "",
     paneUse?.memory_mb ? `${Math.round(paneUse.cpu_percent)}% CPU` : "",
   ].filter(Boolean).join(" · ");
-  const paneBusy = !!paneRow && (busy === paneRow.id || busy === "bulk");
+  const paneStopping = !!paneRow && isStopping(paneRow);
+  const paneBusy = !!paneRow && (busy === paneRow.id || busy === "bulk" || paneStopping);
   const osChat = env.chatId();
   const osApi = useMemo(() => makeOsPickerApi(osChat), [osChat]);
   const ownApi = useMemo(() => makeOwnMachineApi(osChat), [osChat]);
@@ -1847,7 +1857,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           <h3 className="sandbox-tab__pane-title">
             {paneStack ? <>{paneStack.name} <span className="sandbox-tab__crumb">›</span> </> : null}{paneName}
           </h3>
-          {paneRow ? <span className={`sandbox-tab__chip${isRunning(paneRow) ? " is-running" : paneRow.state === "failed" ? " is-failed" : ""}`}>{paneRow.state}</span> : null}
+          {paneRow ? <span className={`sandbox-tab__chip${paneStopping ? "" : isRunning(paneRow) ? " is-running" : paneRow.state === "failed" ? " is-failed" : ""}`}>{paneStopping ? "stopping…" : paneRow.state}</span> : null}
           <span className="sandbox-tab__pane-facts">{paneFacts}</span>
         </>) : null}
         <span className="sandbox-tab__pane-actions">
@@ -1855,7 +1865,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             <button type="button" className="sandbox-tab__btn" onClick={() => openRow(paneRow, panePort)}><Icons.Globe /> Open</button>
           ) : null}
           {paneRow && LIFECYCLE.has(paneRow.kind) && isRunning(paneRow) && (paneRow.kind === "app" || supports("stop")) ? (
-            <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void stopRow(paneRow)}><Icons.Stop /> Stop</button>
+            <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void stopRow(paneRow)}><Icons.Stop /> {paneStopping ? "Stopping…" : "Stop"}</button>
           ) : null}
           {paneRow && LIFECYCLE.has(paneRow.kind) && !isRunning(paneRow) && (paneRow.kind === "app" || supports("start")) ? (
             <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void startRow(paneRow)}>

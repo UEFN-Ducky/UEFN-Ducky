@@ -72,7 +72,8 @@ it("runs a stopped app, stops, opens and deletes a running one", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Stop web" }));
   expect(api.sandbox_stop_program).toHaveBeenCalledWith("c1", 42);
 
-  fireEvent.click(screen.getByRole("button", { name: "Open web in your browser" }));
+  // It can't be opened while it stops; this list still has it running afterwards.
+  fireEvent.click(await screen.findByRole("button", { name: "Open web in your browser" }));
   expect(api.open_external_url).toHaveBeenCalledWith("http://localhost:5173");
 
   fireEvent.click(screen.getByRole("button", { name: "Delete web" }));
@@ -370,6 +371,28 @@ it("stops a stack with sandbox_stop_container", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Stop shop" }));
   await waitFor(() => expect(api.sandbox_stop_container).toHaveBeenCalledWith("c9", "shop"));
   expect(api.sandbox_stop_program).not.toHaveBeenCalled();
+});
+
+it("says a slow stop is under way from the click until the list has it stopped, and takes no second click", async () => {
+  let ended: (value: { ok: boolean }) => void = () => {};
+  api.sandbox_stop_container.mockImplementationOnce(() => new Promise<{ ok: boolean }>((resolve) => { ended = resolve; }));
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop({ name: "ducky-7d4f8670-shop" }), app({ name: "web", running: true, pid: 3, ports: [5173] })] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop shop" }));
+  expect(screen.getByRole("status").textContent).toBe("stopping…");
+  // Another row's action ends meanwhile: the first one still says so.
+  fireEvent.click(screen.getByRole("button", { name: "Stop web" }));
+  await waitFor(() => expect(screen.getAllByRole("status")).toHaveLength(1));
+  const button = screen.getByRole("button", { name: "Stop shop" });
+  expect(button).toHaveProperty("disabled", true);
+  fireEvent.click(button);
+  expect(api.sandbox_stop_container).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("button", { name: "Open shop in your browser" })).toBeNull();
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop({ name: "ducky-7d4f8670-shop", running: false })] });
+  ended({ ok: true });
+  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  expect(screen.getByText(/services · stopped/)).toBeTruthy();
 });
 
 it("Logs opens the Sandbox tab on that row", async () => {

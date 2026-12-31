@@ -8,6 +8,7 @@ import { canShowSandboxApp, openSandboxAppWindow, requestOpenSandboxAppTab } fro
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { Icons } from "../icons/Icons";
 import type { SandboxApp as PanelSandboxApp } from "../types/panel";
+import { stopKey, useStopping, whileStopping } from "../utils/sandboxStopping";
 import { plainName } from "../views/sandbox/plainName";
 import { LocalServersSwitch, WallsFixButton, canAllowLocal, wallsFix, type SandboxWallsInfo } from "./SandboxSection";
 
@@ -122,6 +123,8 @@ export function SandboxAppsDropdown() {
   const [apps, setApps] = useState<SandboxApp[]>([]);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState("");
+  const stoppingNow = useStopping();
+  const isStopping = (a: SandboxApp) => a.running && stoppingNow.has(stopKey(a.conv_id, a.name));
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   /** Ticked apps (`conv:name`) for Stop / Delete on several at once. */
@@ -202,6 +205,12 @@ export function SandboxAppsDropdown() {
     isApp(a)
       ? getApi()?.sandbox_stop_program?.(a.conv_id, a.pid)
       : (getApi() as ContainerApi | null | undefined)?.sandbox_stop_container?.(a.conv_id, a.name);
+  /** Its rows say "stopping" until the list has their new state. */
+  const stopAll = (key: string, rows: SandboxApp[], work: () => Promise<unknown> | undefined) =>
+    void whileStopping(rows.map((a) => stopKey(a.conv_id, a.name)), async () => {
+      await act(key, work);
+      await refresh();
+    });
   /** The Sandbox tab on this row: its logs, or its project on the dashboard (S8.36). */
   const openInTab = (a: SandboxApp, pane: "logs" | "stacks") => {
     requestOpenSandboxTab({ conv_id: a.conv_id, name: a.name, pane });
@@ -251,17 +260,15 @@ export function SandboxAppsDropdown() {
     });
   };
 
-  const stopMany = (picked: SandboxApp[]) =>
-    void act("bulk", async () => {
-      const bad: string[] = [];
-      for (const a of picked) {
-        if (!canStop(a)) continue;
-        const got = (await Promise.resolve(stopRow(a)).catch((e: Error) => ({ ok: false, error: e.message }))) as Reply;
-        if (got?.ok === false) bad.push(`${shownName(a)}: ${got.error || "it failed"}`);
-        void refresh();
-      }
+  const stopMany = (picked: SandboxApp[]) => {
+    const rows = picked.filter((a) => canStop(a) && !isStopping(a));
+    // Together: one that takes long to end never holds up the rest.
+    stopAll("bulk", rows, async () => {
+      const results = await Promise.allSettled(rows.map(async (a) => (await stopRow(a)) as Reply));
+      const bad = results.flatMap((r, i) => (failed(r) ? [`${shownName(rows[i])}: ${why(r)}`] : []));
       if (bad.length) setProblem(`Couldn't stop ${bad.length}: ${bad.join("; ")}`);
     });
+  };
   // Named data (volumes) outlives a delete from this menu; the Sandbox tab removes it.
   const keptNote = (rows: SandboxApp[]) =>
     rows.some((a) => !isApp(a)) ? " Named volumes stay: remove them in the Sandbox tab." : "";
@@ -362,17 +369,18 @@ export function SandboxAppsDropdown() {
         ) : !shown.length ? <p className="terminal-header-empty">No apps match.</p> : null}
         {shown.map((app) => {
           const id = appId(app);
-          const port = openPort(app);
+          const stopping = isStopping(app);
+          const port = stopping ? undefined : openPort(app);
           const label = kindLabel(app);
           return (
             <div key={id}
-              className={`terminal-header-item sandbox-app-row${app.running ? " is-running" : ""}${selected.has(id) ? " is-selected" : ""}${picked.length ? " is-selecting" : ""}`}>
+              className={`terminal-header-item sandbox-app-row${app.running ? " is-running" : ""}${stopping ? " is-stopping" : ""}${selected.has(id) ? " is-selected" : ""}${picked.length ? " is-selecting" : ""}`}>
               <input type="checkbox" className="sandbox-app-check" checked={selected.has(id)}
                 aria-label={`Select ${shownName(app)}`}
                 onChange={(e) => toggle(id, (e.nativeEvent as MouseEvent).shiftKey)} />
               <button type="button" className="terminal-header-item-main" disabled={!port}
                 title={port ? (ownTab ? "Open in its own tab" : `Open localhost:${port} in the Browser tab`)
-                  : app.running ? "Its port can't be reached from this PC" : "Run it to open it"}
+                  : stopping ? "Stopping…" : app.running ? "Its port can't be reached from this PC" : "Run it to open it"}
                 onClick={() => {
                   if (!port) return;
                   if (!requestOpenSandboxAppTab(refOf(app), shownName(app))) openHere(port);
@@ -397,7 +405,7 @@ export function SandboxAppsDropdown() {
                   </span>
                   <span className="terminal-header-item-owner">
                     {label ? `${label} · ` : ""}
-                    {app.running ? `running${app.ports?.[0] ? ` · :${app.ports[0]}` : ""}` : "stopped"}
+                    {stopping ? <span role="status">stopping…</span> : app.running ? `running${app.ports?.[0] ? ` · :${app.ports[0]}` : ""}` : "stopped"}
                     {app.chat ? ` · ${app.chat}` : ""}
                   </span>
                 </span>
@@ -431,9 +439,9 @@ export function SandboxAppsDropdown() {
               ) : null}
               {app.running ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag"
-                  title={app.kind === "cluster" ? CLUSTER_STOP : "Stop"}
-                  aria-label={`Stop ${shownName(app)}`} disabled={busy === id || app.kind === "cluster"}
-                  onClick={() => void act(id, () => stopRow(app))}>
+                  title={app.kind === "cluster" ? CLUSTER_STOP : stopping ? "Stopping…" : "Stop"}
+                  aria-label={`Stop ${shownName(app)}`} disabled={busy === id || stopping || app.kind === "cluster"}
+                  onClick={() => stopAll(id, [app], () => stopRow(app))}>
                   <Icons.Stop />
                 </button>
               ) : isApp(app) ? (

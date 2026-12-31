@@ -17,6 +17,7 @@ import {
   canShowSandboxApp, parseSandboxAppTabId, registerOpenSandboxAppTab, requestOpenSandboxAppTab, sandboxAppTab, sandboxAppTabId,
 } from "../navigation/openSandboxAppTab";
 import { createDefaultLayout } from "../utils/editorLayoutOps";
+import { stopKey, whileStopping } from "../utils/sandboxStopping";
 import { getZen, setZen } from "../utils/zen";
 import { SandboxAppPane } from "./SandboxAppPane";
 
@@ -87,6 +88,18 @@ describe("the pane", () => {
     expect(container.querySelector(".is-alone")).toBeTruthy();
     act(() => setZen(false));
     expect(container.querySelector(".is-alone")).toBeNull();
+  });
+
+  it("says it is stopping while a Stop from the menu or the Sandbox tab is under way", async () => {
+    api.sandbox_apps.mockResolvedValue({ ok: true, apps: [row({})] });
+    render(<SandboxAppPane tabId={ID} title="Omarchy" visible ownWindow={false} />);
+    await waitFor(() => expect(frame()).toBeTruthy());
+    let ended = () => {};
+    act(() => void whileStopping([stopKey("c1", "omarchy")], () => new Promise<void>((done) => { ended = done; })));
+    expect(screen.getByText("Omarchy is stopping…")).toBeTruthy();
+    expect(frame()).toBeNull();
+    await act(async () => ended());
+    expect(frame()).toBeTruthy();
   });
 
   it("a stopped app can be run; a stack is started in the Sandbox tab; a gone one says so", async () => {
