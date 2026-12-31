@@ -106,11 +106,11 @@ def test_the_keys_survive_restoring_a_backup_from_before_them(who: _Who, tmp_pat
 def _attach(conv_id: str, text: bytes = b"the pelican plans") -> tuple[object, str]:
     from frontend.ui_web import conversation_attachments as ca
 
-    saved = ca.save_chat_file(conv_id, "plans.txt", text)
-    assert saved["ok"], saved
-    from pathlib import Path
-
-    return Path(saved["path"]), Path(saved["path"]).name
+    folder = ca.chat_attachments_dir(conv_id, create=True)
+    assert folder is not None
+    path = folder / "1700000000000_plans.txt"
+    path.write_bytes(text)
+    return path, path.name
 
 
 def test_attachments_are_sealed_while_their_owner_is_away(who: _Who) -> None:
@@ -291,8 +291,6 @@ def test_a_handle_open_only_for_a_moment_is_not_another_process(monkeypatch) -> 
 
 
 def test_backups_from_before_are_sealed_for_the_account_the_rows_went_to(who: _Who, monkeypatch) -> None:
-    from frontend import store_admin
-
     who.key = ALICE
     _database_from_before(monkeypatch)
     alice = account_rows.current()
@@ -306,16 +304,8 @@ def test_backups_from_before_are_sealed_for_the_account_the_rows_went_to(who: _W
     assert out["backups"] == 2
     for p in (snap, replaced):
         assert sealed_files.sealed_for(p) == alice and b"pelican" not in p.read_bytes()
-    # Alice can still check and restore it; Bob can't.
-    assert db.check_db_file(snap) == "ok"
-    assert store_admin.stage_restore(snap.name)["ok"]
-    store_admin.cancel_restore()
-    who.be(BOB)
-    staged = store_admin.stage_restore(snap.name)
-    assert not staged["ok"] and "another Ducky account" in staged["error"]
-    assert not (db.db_path().parent / db.RESTORE_PENDING_NAME).exists()
+    assert db.check_db_file(snap) == "ok"  # Alice can still check it
     # The snapshot taken once everything was sealed stays plain, and so does a later one.
-    who.be(ALICE)
     [kept] = list(db.snapshot_dir().glob("ducky-*-sealed.db"))
     assert out["plain_snapshot"] == 1 and not sealed_files.is_sealed_file(kept)
     fresh = db.snapshot(label="after")
@@ -341,8 +331,6 @@ def test_a_backup_too_fresh_to_seal_is_sealed_once_settled_not_at_the_next_start
 
 
 def test_a_restored_sealed_backup_goes_to_its_owner_whoever_is_signed_in(who: _Who, monkeypatch) -> None:
-    from frontend import store_admin
-
     who.key = ALICE
     _database_from_before(monkeypatch)
     alice = account_rows.current()
@@ -350,7 +338,9 @@ def test_a_restored_sealed_backup_goes_to_its_owner_whoever_is_signed_in(who: _W
     _age(snap)
     account_rows.seal_pending(alice, pause_s=0)
     assert sealed_files.sealed_for(snap) == alice
-    assert store_admin.stage_restore(snap.name)["ok"]
+    pending = db.app_root() / db.RESTORE_PENDING_NAME  # as Rust stages a restore
+    db.copy_backup(snap, pending)
+    db.bind_restore_owner(pending, alice)
     # Bob signs in before the restart that swaps it in: the old rows still go to Alice.
     who.key = BOB
     db.reset_for_tests()

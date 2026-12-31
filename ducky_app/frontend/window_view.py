@@ -1,13 +1,5 @@
-"""Look at other desktop windows through the remote panel tunnel.
-
-ponytail: WebRTC crops a getDisplayMedia screen track to this window
-(primary-monitor assumption — fit_window moves it onto the work area and
-keeps the viewer's aspect so the video fills the phone with no bars).
-No JPEG path: a stream that cannot go peer-to-peer reports why. Covered
-windows show whatever is on top; the stream brings the target to the
-front so clicks hit the same pixels. Windows Graphics Capture if they need
-occluded GPU windows. STUN-only — TURN is the upgrade for strict NATs.
-"""
+"""Desktop windows for the UEFN tools: find UEFN's, start and close it, bring a window to the
+front, click and type into it. The launcher streams windows to the phone itself."""
 
 from __future__ import annotations
 
@@ -15,37 +7,10 @@ import json
 import os
 import shlex
 import sys
-import threading
 from pathlib import Path
 from typing import Any
 
-_KIND_ORDER = {"desktop": 0, "monitor": 1, "uefn": 2, "blender": 3, "app": 4}
-_JUNK_TITLES = frozenset({"Program Manager", "DWM Notification Window", "Windows Input Experience"})
-_MIN_VIEW = 100
-_TEXT_CAP = 2000
 _KEYEVENTF_KEYUP = 0x0002
-_KEYEVENTF_UNICODE = 0x0004
-_GUI_CARETBLINKING = 0x00000001
-
-
-def window_fit_size(
-    width: int,
-    height: int,
-    max_w: int = 3840,
-    max_h: int = 2160,
-) -> tuple[int, int]:
-    """Viewer pixels → window size: at least 400×300, scaled down to fit the
-    work area while keeping the viewer's aspect (a portrait phone must not
-    push the window off-screen — the capture only sees on-screen pixels)."""
-    w = max(400, int(width or 0))
-    h = max(300, int(height or 0))
-    max_w = max(400, int(max_w or 0))
-    max_h = max(300, int(max_h or 0))
-    scale = min(1.0, max_w / w, max_h / h)
-    if scale < 1.0:
-        w = max(400, int(w * scale))
-        h = max(300, int(h * scale))
-    return min(w, max_w), min(h, max_h)
 
 
 def kind_for(title: str, exe: str = "") -> str:
@@ -56,35 +21,6 @@ def kind_for(title: str, exe: str = "") -> str:
     if "blender" in base or "blender" in blob:
         return "blender"
     return "app"
-
-
-def _keep_window(
-    *,
-    title: str,
-    owned: bool,
-    toolwindow: bool,
-    cloaked: bool,
-    iconic: bool,
-    width: int,
-    height: int,
-) -> bool:
-    """Alt-Tab-ish: titled, unowned, not a tool/cloaked/tiny shell HWND."""
-    if not title or title in _JUNK_TITLES:
-        return False
-    if owned or toolwindow or cloaked:
-        return False
-    if not iconic and (width < _MIN_VIEW or height < _MIN_VIEW):
-        return False
-    return True
-
-
-def _screen_view_rows(monitors: list[tuple[int, int, int, int]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = [{"id": "desktop", "title": "Entire desktop", "kind": "desktop"}]
-    if len(monitors) < 2:
-        return rows
-    for i, (_l, _t, w, h) in enumerate(monitors):
-        rows.append({"id": f"monitor:{i}", "title": f"Display {i + 1} ({w}\u00d7{h})", "kind": "monitor"})
-    return rows
 
 
 def _view_rect(
@@ -117,14 +53,6 @@ def _as_hwnd(view: object) -> int:
     if s.isdigit() or (s.startswith("-") and s[1:].isdigit()):
         return int(s)
     return 0
-
-
-def list_window_views() -> list[dict[str, Any]]:
-    if sys.platform != "win32":
-        return []
-    rows = _screen_view_rows(_monitors()) + _enum_windows()
-    rows.sort(key=lambda r: (_KIND_ORDER.get(str(r.get("kind") or "app"), 9), str(r.get("title") or "").lower()))
-    return rows
 
 
 _UEFN_EDITOR_EXE = "UnrealEditorFortnite.exe"
@@ -264,10 +192,6 @@ def uefn_editor_launch() -> tuple[str, list[str]]:
     raise RuntimeError(_UEFN_NOT_FOUND)
 
 
-def uefn_editor_exe() -> str:
-    return uefn_editor_launch()[0]
-
-
 def _kill_uefn_editor() -> bool:
     if sys.platform != "win32":
         return False
@@ -319,15 +243,6 @@ def uefn_on_pc() -> dict[str, Any] | None:
         pass  # signed out or offline: the message still says where to go
     pc = pcs[0]["name"] if len(pcs) == 1 else "your PC"
     return {"ok": False, "error": UEFN_ON_PC.format(pc=pc), "open_remote": pcs}
-
-
-def launch_uefn() -> dict[str, Any]:
-    """Editor hub only — no island argv."""
-    if (away := uefn_on_pc()) is not None:
-        return away
-    exe, extra = uefn_editor_launch()
-    _start_uefn(exe, None, extra)
-    return {"ok": True, "exe": exe, "path": ""}
 
 
 def launch_uefn_project(root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -581,58 +496,6 @@ def bring_to_front(hwnd: int) -> bool:
     return _raise_window(hwnd)
 
 
-def set_window_topmost(hwnd: int, on: bool) -> bool:
-    """Pin (or unpin) the window above all others for the stream's lifetime.
-
-    getDisplayMedia captures on-screen pixels, so an always-on-top occluder
-    (a pinned Discord, a media overlay) would cover the watched window even
-    after we raise it. Holding the target TOPMOST while a viewer is connected
-    guarantees the capture sees it; teardown clears the flag.
-    """
-    if sys.platform != "win32" or hwnd <= 0 or _is_our_hwnd(hwnd):
-        return False
-    import ctypes
-
-    user32 = ctypes.windll.user32
-    if not user32.IsWindow(hwnd):
-        return False
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    insert_after = -1 if on else -2  # HWND_TOPMOST / HWND_NOTOPMOST
-    flags = 0x0001 | 0x0002 | 0x0010  # NOSIZE | NOMOVE | NOACTIVATE
-    user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags)
-    if on and _foreground_hwnd() != hwnd and _raise_allowed(hwnd):
-        _raise_window(hwnd)
-    return True
-
-
-def fit_window(hwnd: int, width: int, height: int) -> bool:
-    if sys.platform != "win32" or hwnd <= 0 or _is_our_hwnd(hwnd):
-        return False
-    box = _window_box(hwnd)
-    if not box:
-        return False
-    left, top, right, bottom = box
-    ox, oy, aw, ah = _primary_work_area()
-    w, h = window_fit_size(width, height, aw, ah)
-    if (
-        abs((right - left) - w) < 8
-        and abs((bottom - top) - h) < 8
-        and abs(left - ox) < 8
-        and abs(top - oy) < 8
-    ):
-        return False
-    import ctypes
-
-    # SWP_NOZORDER | SWP_NOACTIVATE — resize without a focus fight that hitchs UEFN.
-    ctypes.windll.user32.SetWindowPos(hwnd, 0, int(ox), int(oy), int(w), int(h), 0x0014)
-    # A just-fitted window can land behind whatever occupied that spot; the
-    # capture would then stream the wrong window. Surface it once.
-    if _foreground_hwnd() != hwnd:
-        _raise_window(hwnd)
-    return True
-
-
 # MOVE | ABSOLUTE | VIRTUALDESK — click at a pixel without SetCursorPos (which
 # un-hides the cursor and a later button event can miss by a move).
 _ABS = 0x0001 | 0x8000 | 0x4000
@@ -867,177 +730,6 @@ def inject_key(hwnd: int, key: str, *, down: bool = True) -> None:
     _send_key(vk, down=down)
 
 
-def text_focus(hwnd: object) -> bool:
-    """True when this window's thread is showing a text caret.
-
-    ponytail: caret-only. Apps that draw their own caret (Slate) report
-    nothing here — upgrade is UI Automation GetFocusedElement control type Edit.
-    """
-    if sys.platform != "win32":
-        return False
-    import ctypes
-    from ctypes import wintypes
-
-    class _Rect(ctypes.Structure):
-        _fields_ = [
-            ("left", ctypes.c_long),
-            ("top", ctypes.c_long),
-            ("right", ctypes.c_long),
-            ("bottom", ctypes.c_long),
-        ]
-
-    class _Gui(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", wintypes.DWORD),
-            ("flags", wintypes.DWORD),
-            ("hwndActive", wintypes.HWND),
-            ("hwndFocus", wintypes.HWND),
-            ("hwndCapture", wintypes.HWND),
-            ("hwndMenuOwner", wintypes.HWND),
-            ("hwndMoveSize", wintypes.HWND),
-            ("hwndCaret", wintypes.HWND),
-            ("rcCaret", _Rect),
-        ]
-
-    user32 = ctypes.windll.user32
-    info = _Gui()
-    info.cbSize = ctypes.sizeof(_Gui)
-    hid = _as_hwnd(hwnd)
-    tid = 0
-    if hid > 0:
-        pid = wintypes.DWORD()
-        tid = int(user32.GetWindowThreadProcessId(int(hid), ctypes.byref(pid)) or 0)
-        if not tid:
-            return False
-    if not user32.GetGUIThreadInfo(int(tid), ctypes.byref(info)):
-        return False
-    return bool(info.hwndCaret) or bool(int(info.flags) & _GUI_CARETBLINKING)
-
-
-def handle_stream_message(view: object, payload: bytes) -> None:
-    try:
-        event = json.loads(payload.decode("utf-8"))
-    except Exception:
-        return
-    if not isinstance(event, dict):
-        return
-    kind = str(event.get("type") or "")
-    hid = _as_hwnd(view)
-    screen = _is_screen_view(view)
-    if kind == "size":
-        if hid:
-            fit_window(hid, int(event.get("w") or 0), int(event.get("h") or 0))
-        return
-    if kind == "move" and event.get("pad"):
-        from frontend.ui_web.trackpad_cursor import nudge
-
-        nudge()
-    if kind in ("down", "up", "move", "wheel", "dblclick"):
-        rel = "dx" in event
-        has_xy = "x" in event
-        dx = int(event.get("dx") or 0) if rel else None
-        dy = int(event.get("dy") or 0) if rel else None
-        nx = float(event.get("x") or 0) if has_xy else 0.0
-        ny = float(event.get("y") or 0) if has_xy else 0.0
-        button = int(event.get("button") or 0)
-        delta = int(event.get("delta") or 0)
-        # A phone finger: touch input, so the PC's mouse pointer stays where it is, hidden.
-        touch = bool(event.get("touch")) and has_xy and button == 0
-        if screen:
-            if sys.platform != "win32":
-                return
-            if not has_xy and kind in ("down", "up", "wheel"):
-                _pointer_on_box(None, kind, 0.0, 0.0, button=button, delta=delta)
-                return
-            box = _view_rect(
-                str(view).strip(),
-                desktop=_screen_metrics()[:4],
-                monitors=_monitors(),
-            )
-            _pointer_on_box(box, kind, nx, ny, button=button, delta=delta, dx=dx, dy=dy, touch=touch)
-        else:
-            inject_pointer(hid, kind, nx, ny, button=button, delta=delta, dx=dx, dy=dy, xy=has_xy, touch=touch)
-        return
-    if kind == "text":
-        # One raise, then the whole string. Newlines are dropped in _send_text
-        # so Enter on the phone commits text without submitting on the PC.
-        if not screen and hid:
-            bring_to_front(hid)
-        _send_text(str(event.get("text") or ""))
-        return
-    if kind in ("key", "keydown", "keyup"):
-        key = str(event.get("key") or "")
-        if screen:
-            if sys.platform != "win32":
-                return
-            vk = _vk_for_key(key)
-            if vk:
-                _send_key(vk, down=kind != "keyup")
-        else:
-            inject_key(hid, key, down=kind != "keyup")
-
-
-def _enum_windows() -> list[dict[str, Any]]:
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.windll.user32
-    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
-    user32.EnumWindows.restype = wintypes.BOOL
-    mine = _our_pids()
-    out: list[dict[str, Any]] = []
-
-    def _text(hwnd: int) -> str:
-        n = int(user32.GetWindowTextLengthW(hwnd) or 0)
-        if n <= 0:
-            return ""
-        buf = ctypes.create_unicode_buffer(n + 1)
-        user32.GetWindowTextW(hwnd, buf, n + 1)
-        return (buf.value or "").strip()
-
-    def _callback(hwnd, _lparam):
-        hwnd = int(hwnd)
-        if not user32.IsWindow(hwnd):
-            return True
-        iconic = bool(user32.IsIconic(hwnd))
-        visible = bool(user32.IsWindowVisible(hwnd))
-        if not visible and not iconic:
-            return True
-        pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if int(pid.value) in mine:
-            return True
-        exe = _exe_name(int(pid.value))
-        title = _text(hwnd)
-        owner = bool(user32.GetWindow(hwnd, 4))  # GW_OWNER
-        get_long = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
-        ex = int(get_long(hwnd, -20) or 0)  # GWL_EXSTYLE
-        rect = wintypes.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        if not _keep_window(
-            title=title,
-            owned=owner,
-            toolwindow=bool(ex & 0x00000080),  # WS_EX_TOOLWINDOW
-            cloaked=_hwnd_cloaked(hwnd),
-            iconic=iconic,
-            width=int(rect.right - rect.left),
-            height=int(rect.bottom - rect.top),
-        ):
-            return True
-        out.append(
-            {
-                "id": str(int(hwnd)),
-                "title": title[:80],
-                "kind": kind_for(title, exe),
-            }
-        )
-        return True
-
-    user32.EnumWindows(WNDENUMPROC(_callback), 0)
-    return out
-
-
 def _foreground_hwnd() -> int:
     if sys.platform != "win32":
         return 0
@@ -1097,35 +789,6 @@ def _raise_window(hwnd: int) -> bool:
     return True
 
 
-def _primary_work_area() -> tuple[int, int, int, int]:
-    """(left, top, width, height) of the primary monitor minus the taskbar."""
-    if sys.platform != "win32":
-        return 0, 0, 1920, 1080
-    import ctypes
-    from ctypes import wintypes
-
-    rect = wintypes.RECT()
-    if not ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
-        return 0, 0, 1920, 1080
-    return (
-        int(rect.left),
-        int(rect.top),
-        max(400, int(rect.right - rect.left)),
-        max(300, int(rect.bottom - rect.top)),
-    )
-
-
-def _hwnd_cloaked(hwnd: int) -> bool:
-    import ctypes
-
-    v = ctypes.c_int(0)
-    try:
-        ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(v), ctypes.sizeof(v))
-    except Exception:
-        return False
-    return bool(v.value)
-
-
 def _monitors() -> list[tuple[int, int, int, int]]:
     """(left, top, width, height), primary first, then left-to-right."""
     if sys.platform != "win32":
@@ -1142,8 +805,8 @@ def _monitors() -> list[tuple[int, int, int, int]]:
         ]
 
     # Its own user32: the shared ctypes.windll one carries argtypes other modules set for
-    # their own MONITORINFO (win_frameless when a window maximizes, window_spotlight), and
-    # this struct then failed the type check, so every PC looked like one 1920x1080 screen.
+    # their own MONITORINFO, and this struct then failed the type check, so every PC looked
+    # like one 1920x1080 screen.
     user32 = ctypes.WinDLL("user32")
     MONITORENUMPROC = ctypes.WINFUNCTYPE(
         wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
@@ -1224,62 +887,7 @@ def _is_our_hwnd(hwnd: int) -> bool:
         return True
 
 
-# getDisplayMedia makes Chromium list every titled window and thumbnail each one with
-# PrintWindow on its own thread. On our window that call needs the WebView2 browser's
-# UI thread (it owns the page's HWND inside our window), and that UI thread waits for
-# the thumbnail thread to stop once the screen is picked: a deadlock. The window keeps
-# animating but takes no clicks, and the browser grows ~10 MB/s until it dies out of
-# memory (0xE0000008 on Oct 22 and Oct 23 2026, both while a phone stream reconnected).
-# WebRTC never lists an untitled window, so our titles are blank while a capture starts.
-_SHIELD_MAX_S = 60.0
-_shield_lock = threading.Lock()
-_shield_titles: dict[int, str] = {}
-_shield_holds = 0
-_shield_timer: threading.Timer | None = None
 _user32_private = None
-
-
-def shield_capture_list(on: bool) -> bool:
-    """Blank (on) or restore (off) the titles of our visible windows. Holds nest; the
-    titles come back on their own after a minute if the page never says off."""
-    global _shield_holds, _shield_timer
-    if sys.platform != "win32":
-        return False
-    with _shield_lock:
-        if not on:
-            _shield_holds = max(0, _shield_holds - 1)
-            if not _shield_holds:
-                _restore_titles_locked()
-            return True
-        _shield_holds += 1
-        for hwnd, title in _our_titled_windows():
-            if hwnd not in _shield_titles and _set_title(hwnd, ""):
-                _shield_titles[hwnd] = title
-        if _shield_timer is not None:
-            _shield_timer.cancel()
-        _shield_timer = threading.Timer(_SHIELD_MAX_S, _shield_expire)
-        _shield_timer.daemon = True
-        _shield_timer.start()
-        return True
-
-
-def _shield_expire() -> None:
-    global _shield_holds
-    with _shield_lock:
-        _shield_holds = 0
-        _restore_titles_locked()
-
-
-def _restore_titles_locked() -> None:
-    global _shield_timer
-    if _shield_timer is not None:
-        _shield_timer.cancel()
-        _shield_timer = None
-    for hwnd, title in _shield_titles.items():
-        # A title the app set in the meantime wins.
-        if not _window_title(hwnd):
-            _set_title(hwnd, title)
-    _shield_titles.clear()
 
 
 def _user32():
@@ -1306,27 +914,6 @@ def _user32():
     return _user32_private
 
 
-def _our_titled_windows() -> list[tuple[int, str]]:
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = _user32()
-    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    mine = _our_pids()
-    out: list[tuple[int, str]] = []
-
-    def _cb(hwnd, _lparam):
-        h = int(hwnd or 0)
-        if h and user32.IsWindowVisible(h) and _hwnd_pid(h) in mine:
-            title = _window_title(h)
-            if title:
-                out.append((h, title))
-        return True
-
-    user32.EnumWindows(proc(_cb), 0)
-    return out
-
-
 def _window_title(hwnd: int) -> str:
     # Not GetWindowText: for our own windows that sends WM_GETTEXT to the UI thread.
     import ctypes
@@ -1334,16 +921,6 @@ def _window_title(hwnd: int) -> str:
     buf = ctypes.create_unicode_buffer(512)
     n = int(_user32().InternalGetWindowText(hwnd, buf, 512) or 0)
     return buf.value[:n]
-
-
-def _set_title(hwnd: int, text: str) -> bool:
-    """WM_SETTEXT with a timeout, so a busy UI thread can't hang the caller."""
-    import ctypes
-
-    result = ctypes.c_size_t(0)
-    # WM_SETTEXT, SMTO_ABORTIFHUNG, 2 s
-    sent = _user32().SendMessageTimeoutW(hwnd, 0x000C, 0, text, 0x0002, 2000, ctypes.byref(result))
-    return bool(sent) and bool(result.value)
 
 
 def _input_structs():
@@ -1401,36 +978,6 @@ def _send_key(vk: int, *, down: bool) -> None:
     inp.type = 1
     inp.union.ki = Key(int(vk) & 0xFFFF, 0, 0 if down else _KEYEVENTF_KEYUP, 0, ctypes.pointer(extra))
     ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(Input))
-
-
-def _unicode_events(text: str) -> list[tuple[int, int]]:
-    """(wScan, dwFlags) pairs. Newlines stripped so a paste cannot press Enter."""
-    cleaned = text.replace("\r", "").replace("\n", "")[:_TEXT_CAP]
-    events: list[tuple[int, int]] = []
-    raw = cleaned.encode("utf-16-le")
-    for i in range(0, len(raw), 2):
-        unit = raw[i] | (raw[i + 1] << 8)
-        events.append((unit, _KEYEVENTF_UNICODE))
-        events.append((unit, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP))
-    return events
-
-
-def _send_text(text: str) -> None:
-    if sys.platform != "win32":
-        return
-    events = _unicode_events(text)
-    if not events:
-        return
-    ctypes, _extra, _Mouse, Key, Input = _input_structs()
-    n = len(events)
-    arr = (Input * n)()
-    extras = []
-    for i, (scan, flags) in enumerate(events):
-        extra = ctypes.c_ulong(0)
-        extras.append(extra)
-        arr[i].type = 1
-        arr[i].union.ki = Key(0, int(scan) & 0xFFFF, int(flags), 0, ctypes.pointer(extra))
-    ctypes.windll.user32.SendInput(n, ctypes.byref(arr), ctypes.sizeof(Input))
 
 
 _NAMED_VK = {

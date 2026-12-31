@@ -12,9 +12,6 @@ from backend.agent.coding_agents.runner import _CHECKPOINT_EVERY_S, _TurnCheckpo
 from frontend.settings import PanelSettings
 from frontend.ui_web.chats.conversations import create_conversation, load_conversation
 from frontend.ui_web.chats.saves import (
-    KILLED_TURN_ERROR,
-    heal_killed_coding_turn,
-    heal_usage_orphaned_turn,
     upsert_in_flight_assistant,
 )
 
@@ -216,58 +213,6 @@ def test_turn_checkpoint_does_not_flush_on_text_delta():
         blocks = done.messages[-1].get("blocks") or []
         assert any(b.get("type") == "text" and "x" in (b.get("text") or "") for b in blocks)
         assert blocks[-1].get("name") == "ping"
-
-
-def test_heal_killed_turn_adds_stub_when_only_user_left():
-    with tempfile.TemporaryDirectory() as tmp:
-        root = str(Path(tmp))
-        conv = create_conversation(PanelSettings.load(), "", title="Gone", project_root=root)
-        conv.messages = [{"role": "user", "text": "hello", "content": "hello", "ts": 1}]
-        from frontend.ui_web.chats.saves import save_conversation
-
-        save_conversation(conv, root)
-        assert heal_killed_coding_turn(conv.id, "dead-run", project_root=root) is True
-        fresh = load_conversation(conv.id, project_root=root)
-        assert fresh is not None
-        last = fresh.messages[-1]
-        assert last["incomplete"] is True
-        assert last["error"] == KILLED_TURN_ERROR
-        assert last["run_id"] == "dead-run"
-
-
-def test_heal_usage_orphaned_turn_when_calls_outran_transcript():
-    with tempfile.TemporaryDirectory() as tmp:
-        root = str(Path(tmp))
-        conv = create_conversation(PanelSettings.load(), "", title="Ollama", project_root=root)
-        conv.messages = [{"role": "user", "text": "city", "content": "city", "ts": 10}]
-        conv.token_usage = {"calls": [{"ts": 20, "step": 1, "input_tokens": 100, "output_tokens": 8}]}
-        from frontend.ui_web.chats.saves import save_conversation
-
-        save_conversation(conv, root)
-        loaded = load_conversation(conv.id, project_root=root)
-        assert loaded is not None
-        assert heal_usage_orphaned_turn(loaded, project_root=root) is True
-        fresh = load_conversation(conv.id, project_root=root)
-        assert fresh is not None
-        last = fresh.messages[-1]
-        assert last["role"] == "assistant"
-        assert last["incomplete"] is True
-        assert last["error"] == KILLED_TURN_ERROR
-        assert heal_usage_orphaned_turn(fresh, project_root=root) is False
-
-
-def test_boot_heal_leaves_a_turn_sent_since_launch_alone():
-    with tempfile.TemporaryDirectory() as tmp:
-        root = str(Path(tmp))
-        conv = create_conversation(PanelSettings.load(), "", title="Live", project_root=root)
-        conv.messages = [{"role": "user", "text": "build it", "content": "build it", "ts": 110}]
-        conv.token_usage = {"calls": [{"ts": 120, "step": 1, "input_tokens": 100, "output_tokens": 8}]}
-        from frontend.ui_web.chats.saves import heal_usage_orphaned_turns_for_project, save_conversation
-
-        save_conversation(conv, root)
-        assert heal_usage_orphaned_turns_for_project(root, sent_before=100) == []
-        assert load_conversation(conv.id, project_root=root).messages[-1]["role"] == "user"
-        assert heal_usage_orphaned_turns_for_project(root, sent_before=200) == [conv.id]
 
 
 def test_the_final_reply_is_stored_before_the_app_hears_final(monkeypatch):

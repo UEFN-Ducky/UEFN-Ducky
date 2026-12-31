@@ -202,10 +202,3 @@ def test_the_link_is_only_for_this_pcs_own_windows() -> None:
     for method in ("ducky_link_list", "ducky_link_call", "ducky_link_rtc_connect", "ducky_link_open"):
         assert remote_denied(method, on_this_pc=False), method
         assert not remote_denied(method, on_this_pc=True), method
-
-
-def test_the_other_duckys_window_is_this_bundle_under_its_own_path() -> None:
-    from frontend.ui_web.remote_ducky_window import remote_ducky_url
-
-    url = remote_ducky_url("http://127.0.0.1:4199/", "key_2", "Laptop Ducky")
-    assert url == "http://127.0.0.1:4199/remote-ducky/?direct=ducky&to=key_2&name=Laptop%20Ducky"

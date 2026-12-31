@@ -129,16 +129,3 @@ def test_read_ext_binary_still_hex(tmp_path):
     result = read_project_file(_ext(b))
     assert result.get("binary_preview") == "true"
     assert result["kind"] == "binary"
-
-
-def test_resolve_project_media_path_sandbox(tmp_path):
-    from frontend.ui_web.project_media import resolve_project_media_path
-    from urllib.parse import quote
-
-    f = tmp_path / "ok.png"
-    f.write_bytes(_PNG_BYTES)
-    path = resolve_project_media_path(quote(_ext(f), safe=""))
-    assert path == f.resolve()
-
-    with pytest.raises(ValueError):
-        resolve_project_media_path(quote(_ext(tmp_path / "nope.txt"), safe=""))

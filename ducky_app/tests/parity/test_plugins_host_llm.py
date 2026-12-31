@@ -31,7 +31,8 @@ def _no_id(answer: dict) -> dict:
 
 def test_the_start_checks_are_pythons(rust_store, enabled) -> None:
     assert _rust(rust_store, "llm_request", plugin_id="p", user="  ") == plugin_host_api.llm_start("p", system="", user="  ")
-    assert _rust(rust_store, "translate_check", plugin_id="other") == plugin_host_api.translate_batch_start("other", language="fr", strings={})
+    assert _rust(rust_store, "translate_check", plugin_id="other") == {
+        "ok": False, "error": "translate_batch is only for the translation plugin"}
     asked = _rust(rust_store, "llm_request", plugin_id="P", user="hi", system="s", model="m")
     assert asked == {"model": "m", "system": "s", "prompt": "hi", "usage_agent": "plugin", "plugin_id": "p"}
 

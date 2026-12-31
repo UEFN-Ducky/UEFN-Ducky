@@ -1,5 +1,5 @@
 """The panel's OS calls in Rust (``panel_rest/os.rs``): the files and links a launch
-handed over, the tabs a crashed page gets back and a sound copied in match Python. The
+handed over, the tabs a crashed page gets back and a sound copied in. The
 browser, file manager and clipboard are never touched: under the tests the backend only
 records the program it would start."""
 
@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import sys
 from typing import Any
-
-from .parity_harness import PythonBackend
 
 
 def _os(rust, what: str, **body: Any) -> Any:
@@ -33,38 +31,26 @@ def test_pending_files_and_links_are_taken_once(rust_store):
 
 
 def test_a_crash_reload_gets_its_tabs_back_once(rust_store):
-    from frontend.ui_web import panel_api
-
-    python = PythonBackend()
+    call = rust_store.call
     tabs = ["chat:450a3ccd", "chat:80fcc09e", ""]
     _os(rust_store, "reset")
 
-    def story(call, crash) -> list:
-        out = [_result(call("report_open_tabs", "main", tabs)), _result(call("get_restore_tabs", "main"))]
-        crash()
-        out += [_result(call("report_open_tabs", "main", [])), _result(call("get_restore_tabs", "main")), _result(call("get_restore_tabs", "main"))]
-        return out
-
-    ours = story(python.call, panel_api.mark_crash_reload)
-    assert story(rust_store.call, lambda: _os(rust_store, "crash_reload")) == ours
-    assert ours == [None, [], None, tabs[:2], []]
+    assert _result(call("report_open_tabs", "main", tabs)) is None and _result(call("get_restore_tabs", "main")) == []
+    _os(rust_store, "crash_reload")
+    assert _result(call("report_open_tabs", "main", [])) is None
+    assert [_result(call("get_restore_tabs", "main")) for _ in range(2)] == [tabs[:2], []]
 
 
 def test_a_sound_is_copied_in_under_a_safe_name(rust_store, tmp_path):
-    from frontend.ui_web.sound_import import copy_into_sounds
-
     (tmp_path / "My Song!.MP3").write_bytes(b"ID3")
     (tmp_path / "notes.txt").write_text("x")
     (tmp_path / "noext").write_text("x")
-    for picked in ("", str(tmp_path / "missing.wav"), str(tmp_path / "notes.txt"), str(tmp_path / "noext"), str(tmp_path / "My Song!.MP3")):
-        ours = copy_into_sounds(picked, tmp_path / "py_sounds")
-        theirs = _os(rust_store, "copy_into_sounds", picked=picked, sounds=str(tmp_path / "rs_sounds"))
-        if ours.get("ok"):
-            assert theirs["ok"] is True
-            assert ours["filename"][:-12] == theirs["filename"][:-12] == "My_Song__"
-            assert (tmp_path / "rs_sounds" / theirs["filename"]).read_bytes() == b"ID3"
-        else:
-            assert theirs == ours
+    for picked in ("", "missing.wav", "notes.txt", "noext"):
+        got = _os(rust_store, "copy_into_sounds", picked=picked and str(tmp_path / picked), sounds=str(tmp_path / "sounds"))
+        assert got["ok"] is False and got["error"], picked
+    got = _os(rust_store, "copy_into_sounds", picked=str(tmp_path / "My Song!.MP3"), sounds=str(tmp_path / "sounds"))
+    assert got["ok"] is True and got["filename"][:-12] == "My_Song__"
+    assert (tmp_path / "sounds" / got["filename"]).read_bytes() == b"ID3"
 
 
 def test_import_sound_file_takes_the_picked_path(rust_store, tmp_path):

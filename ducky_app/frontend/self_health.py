@@ -1044,45 +1044,6 @@ def _close_idle_terminals(running: set[str] | None) -> list[str]:
     return list(get_terminal_manager().close_idle_agent_terminals(**kwargs) or [])
 
 
-def _webview_window() -> Any:
-    try:
-        import webview
-
-        return webview.windows[0] if webview.windows else None
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _trim_webview(beat: dict[str, Any] | None) -> str:
-    """Ask WebView2 to give memory back: reload it when bloated (webview_memory's own rules),
-    or set the low memory target while the window isn't focused. What it did, or ''."""
-    from frontend.ui_web import webview_memory
-
-    window = _webview_window()
-    if window is None or not webview_memory.enabled():
-        return ""
-    if webview_memory.trim_if_bloated(window, dict(beat or {})):
-        return "reloaded the window's browser engine"
-    native = getattr(window, "native", None)
-    try:
-        if native is None or native.IsDisposed or bool(native.ContainsFocus):
-            return ""
-        from System import Action, EventHandler
-
-        def low() -> None:
-            for control in native.Controls:
-                webview_memory.update_control(control, active=False)
-            if not getattr(native, "_ducky_low_ram_hook", False):
-                # Back to normal the moment the person uses the window again.
-                native.Activated += EventHandler(lambda _s, _e: webview_memory.update_form(native))
-                native._ducky_low_ram_hook = True
-
-        native.BeginInvoke(Action(low))
-        return "set the browser engine to low memory"
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
@@ -1126,12 +1087,6 @@ def free_ducky_memory(beat: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         _trim_caches()
         gc.collect()
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        web = _trim_webview(beat)
-        if web:
-            did.append(web)
     except Exception:  # noqa: BLE001
         pass
     try:

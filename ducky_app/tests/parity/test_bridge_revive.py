@@ -1,5 +1,4 @@
-"""Restart listener, Rust's (``src/bridge/revive.rs``) against Python's ``backend.bridge.revive``
-outcomes. Everything talks to stand-ins on 127.0.0.1: a listener whose health a test turns on
+"""Restart listener (``src/bridge/revive.rs``). Everything talks to stand-ins on 127.0.0.1: a listener whose health a test turns on
 and a nested Epic MCP that answers ``call_tool``."""
 
 from __future__ import annotations
@@ -11,9 +10,12 @@ from typing import Any
 
 import pytest
 
-from backend.bridge import revive
-
 from .test_bridge import _free_port, _rust_backend
+
+_LAUNCH_HINT = (
+    "In UEFN: Tools → Execute Python Script → %LOCALAPPDATA%/UEFN-Ducky/listener/launch_listener.py, "
+    "or restart UEFN."
+)
 
 
 class _Server:
@@ -157,7 +159,16 @@ def test_python_on_starts_the_listener_in_the_open_editor(stand_ins, tmp_path) -
     assert out == {"ok": True, "action": "listener_started", "message": "Listener started in the open UEFN."}
     assert epic.calls == ["IsPythonReadyForMainProject", "execute_python"]
     script = epic.state["script"]
-    assert script == revive._boot_script(str(tmp_path / "UEFN-Ducky" / "listener"))
+    # What launch_listener.py does, as top-level code for Epic's execute_python.
+    assert script == (
+        "import sys\n"
+        f"d = {str(tmp_path / 'UEFN-Ducky' / 'listener')!r}\n"
+        "if d not in sys.path:\n"
+        "    sys.path.insert(0, d)\n"
+        "from listener.bootstrap import run as boot\n"
+        "boot()\n"
+        "print('started')\n"
+    )
     compile(script, "boot", "exec")
 
 
@@ -166,8 +177,8 @@ def test_python_on_with_no_health_names_the_step(stand_ins) -> None:
     epic.state.update(python="true")
     out, source = run()
     assert out == {"ok": False, "action": "python_already_on", "step": "no_health", "reason": "",
-                   "message": "Python is on in UEFN but the listener did not start (no_health). " + revive._LAUNCH_HINT}
-    assert source == revive.error_source("listener_restart", out) == "listener_restart.python_already_on.no_health"
+                   "message": "Python is on in UEFN but the listener did not start (no_health). " + _LAUNCH_HINT}
+    assert source == "listener_restart.python_already_on.no_health"
 
 
 def test_python_on_script_refused_names_it(stand_ins) -> None:
@@ -191,12 +202,12 @@ def test_no_island_and_python_really_off_says_why(stand_ins) -> None:
     out, source = run()
     assert out["ok"] is False and out["action"] == "failed" and out["first_step"] == "python_enable"
     assert source == "listener_restart.failed.boot_refused.editor_error"
-    assert "No active UEFN project" in out["message"] and out["message"].endswith(revive._LAUNCH_HINT)
+    assert "No active UEFN project" in out["message"] and out["message"].endswith(_LAUNCH_HINT)
 
 
 def test_uefn_closed(stand_ins) -> None:
     run, _listener, epic = stand_ins
     out, _ = run(epic_url=f"http://127.0.0.1:{_free_port()}/mcp")
     assert out == {"ok": False, "action": "uefn_offline",
-                   "message": "UEFN MCP is offline — open a project in UEFN first. " + revive._LAUNCH_HINT}
+                   "message": "UEFN MCP is offline — open a project in UEFN first. " + _LAUNCH_HINT}
     assert epic.calls == []

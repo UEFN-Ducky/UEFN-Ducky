@@ -1,7 +1,7 @@
 """The Store, plugin data, scope and live panel methods the Rust backend sends to the plugin
 host (``panel_methods.rs`` -> the sidecar's ``panel_method`` op) answer and push as the app's
-``PanelApiStoreMixin`` did. Each side runs in its own process on its own temp app data,
-signed out: nothing reaches a site or the person's plugins."""
+panel did (recorded). The host runs in its own process on its own temp app data, signed out:
+nothing reaches a site or the person's plugins."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from .parity_harness import PythonBackend
 
 APP = Path(__file__).resolve().parents[2]
 
@@ -35,28 +37,16 @@ CALLS = [
 
 DRIVER = r"""
 import json, sys
-calls = json.loads(sys.argv[2])
+from backend.uefn_plugins.plugin_host import panel_methods
+
+calls = json.loads(sys.argv[1])
 pushed = []
-if sys.argv[1] == "app":
-    import frontend.ui_web.panel_api  # noqa: F401 - it imports the mixin last
-    from frontend.ui_web.panel_api_store import PanelApiStoreMixin
-
-    class Panel(PanelApiStoreMixin):
-        def _push_panel(self, event):
-            pushed.append(event)
-
-    panel = Panel()
-    run = lambda name, args: getattr(panel, name)(**args)
-else:
-    from backend.uefn_plugins.plugin_host import panel_methods
-
-    panel_methods.emit = pushed.append
-    run = lambda name, args: panel_methods.call({"method": name, "args": args})
+panel_methods.emit = pushed.append
 rows = []
 for name, args in calls:
     pushed.clear()
     try:
-        answer = run(name, args)
+        answer = panel_methods.call({"method": name, "args": args})
     except Exception as exc:
         answer = {"raised": type(exc).__name__, "error": str(exc)}
     rows.append({"call": name, "answer": answer, "pushed": list(pushed)})
@@ -70,8 +60,8 @@ def _env(tmp: Path) -> dict[str, str]:
             "PYTHONPATH": str(APP), "DUCKYOS_BASE_URL": "https://127.0.0.1:9"}
 
 
-def _run(side: str, tmp: Path) -> list[dict]:
-    done = subprocess.run([sys.executable, "-c", DRIVER, side, json.dumps(CALLS)], cwd=APP, env=_env(tmp),
+def _run(tmp: Path) -> list[dict]:
+    done = subprocess.run([sys.executable, "-c", DRIVER, json.dumps(CALLS)], cwd=APP, env=_env(tmp),
                           capture_output=True, text=True, timeout=120)
     line = next((ln for ln in done.stdout.splitlines() if ln.startswith("ROWS")), "")
     assert line, done.stderr[-2000:]
@@ -79,7 +69,8 @@ def _run(side: str, tmp: Path) -> list[dict]:
 
 
 def test_the_host_answers_and_pushes_as_the_app_did(tmp_path) -> None:
-    app, host = _run("app", tmp_path / "app"), _run("host", tmp_path / "host")
+    host = _run(tmp_path / "host")
+    app = PythonBackend().old("app")
     for was, now in zip(app, host, strict=True):
         assert now == was, was["call"]
     # The calls did something: a cache round trip and a refused switch.

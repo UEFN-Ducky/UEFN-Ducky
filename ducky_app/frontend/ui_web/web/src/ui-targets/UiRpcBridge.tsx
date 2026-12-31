@@ -114,11 +114,11 @@ async function withGlow<T>(work: () => Promise<T>): Promise<T> {
 /** What Ducky's own backend may ask the launcher's browser panes through this page. */
 const PANE_CALLS = new Set([
   "browser_pane_list", "browser_pane_state", "browser_pane_navigate", "browser_pane_command",
-  "browser_site_security", "browser_clear_browsing_data", "browser_runtime_info",
+  "browser_pane_close", "browser_site_security", "browser_clear_browsing_data", "browser_runtime_info",
 ]);
 
 /** `browser_pane` {fn, args}: the Browser tab's pages are the launcher window's own since Dec 2
- * 2026, so no backend process holds them; this page can ask the launcher (`launcher_panes.py`).
+ * 2026, so no backend process holds them; this page can ask the launcher (`browser_overlay.py`).
  * Until Dec 10 2026 the Browser plugin's tools, the Apps menu's Open and the workflow node saw
  * no pane and gave up after 20 s. */
 type PaneApi = Record<string, ((...args: unknown[]) => Promise<unknown>) | undefined>;

@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import sys
-import types
 import warnings
 
 import pytest
@@ -99,32 +97,3 @@ def test_viewer_and_page_connect_over_loopback_signaling(monkeypatch) -> None:
         assert asyncio.run(run()) == '{"id":1,"method":"pong"}'
     finally:
         _drop_leftovers()
-
-
-@pytest.mark.parametrize("platform, frameless", [("linux", False), ("darwin", False), ("win32", True)])
-def test_remote_window_keeps_native_frame_off_windows(monkeypatch, platform, frameless) -> None:
-    """Cocoa (WKWebView) and GTK keep their native frame: win_frameless is Windows-only."""
-    import frontend.ui_web.remote_ducky_window as rdw
-
-    made: dict = {}
-
-    class _Events:
-        def __init__(self) -> None:
-            self.shown = self.closed = self
-
-        def __iadd__(self, fn):
-            made.setdefault("handlers", []).append(fn)
-            return self
-
-    def create_window(title, **kw):
-        made.update(kw, title=title)
-        return types.SimpleNamespace(events=_Events())
-
-    monkeypatch.setitem(sys.modules, "webview", types.SimpleNamespace(create_window=create_window))
-    monkeypatch.setattr("frontend.ui_web.panel_httpd.panel_ui_http_url", lambda: "http://127.0.0.1:1")
-    monkeypatch.setattr(sys, "platform", platform)
-    monkeypatch.setattr(rdw, "_open", {})
-    rdw.open_remote_ducky("k1", "Desktop-PC")
-    assert made["title"] == "Desktop-PC · UEFN Ducky"
-    assert made["frameless"] is frameless
-    assert made["url"].startswith("http://127.0.0.1:1/")

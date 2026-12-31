@@ -76,14 +76,10 @@ def test_panel_api_init_does_not_await_plugins() -> None:
         boot._LOADED = False
         boot._UI_READY = False
         t0 = time.perf_counter()
-        api = panel_api.PanelApi()
+        panel_api.PanelApi()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 2000.0, f"PanelApi() blocked too long: {elapsed_ms:.0f}ms"
         assert async_calls, "PanelApi() should kick ensure_plugins_loaded_async"
-        contrib = api.get_uefn_plugin_contributions()
-        assert contrib.get("ok") is False
-        assert contrib.get("error") == "plugins_loading"
-        print(f"ok PanelApi() {elapsed_ms:.0f}ms without awaiting plugins")
     finally:
         async_patch.__exit__(None, None, None)
         panel_api._warm_model_cache = original_warm  # type: ignore[attr-defined]

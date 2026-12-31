@@ -35,7 +35,6 @@ def test_group_stop_cancels_the_members_but_not_the_lead(monkeypatch) -> None:
     monkeypatch.setattr(group_orchestrator, "is_group_conversation", lambda conv: conv.is_group)
     monkeypatch.setattr(group_orchestrator, "group_and_nested_ids", lambda gid: [gid])
     monkeypatch.setattr(group_orchestrator, "group_members", lambda conv: rows)
-    monkeypatch.setattr(group_orchestrator, "cancel_group_run", lambda gid: None)
     patch_turns(monkeypatch, "is_agent_running", lambda cid: True)
     api = PanelApiChatsMixin()
     cancelled: list[str] = []

@@ -198,31 +198,6 @@ def test_refresh_inits_writes_islands_only(tmp_path: Path, monkeypatch) -> None:
     assert _snapshot(repo) == before
 
 
-def test_startup_deploy_skips_folders(tmp_path: Path, monkeypatch) -> None:
-    from frontend.ui_web import project_deploy
-
-    repo = _repo(tmp_path)
-    island = _island(tmp_path)
-    deployed: list[str] = []
-    monkeypatch.setattr(project_deploy, "known_project_roots", lambda rescan=False: [str(repo), str(island)])
-    monkeypatch.setattr(
-        project_deploy, "deploy_listener", lambda root, _port, **_kw: deployed.append(str(root)) or []
-    )
-    lines = project_deploy.deploy_all_recent_projects()
-    assert deployed == [str(island.resolve())]
-    assert not any("Deploy skipped" in line for line in lines)
-
-
-def test_removing_a_folder_project_keeps_its_files(tmp_path: Path, monkeypatch) -> None:
-    from frontend.ui_web import project_switch
-
-    repo = _repo(tmp_path)
-    project_switch.set_panel_project_root(str(repo), push_ui=False)
-    before = _snapshot(repo)
-    project_switch.delete_panel_project(str(repo), push_ui=False)
-    assert _snapshot(repo) == before
-
-
 # --------------------------------------------------------------------------- write rules
 
 

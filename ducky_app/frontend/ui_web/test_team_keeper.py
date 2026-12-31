@@ -861,7 +861,6 @@ def test_stopping_a_team_never_stops_its_lead(monkeypatch) -> None:
     monkeypatch.setattr(group_orchestrator, "is_group_conversation", lambda conv: conv.is_group)
     monkeypatch.setattr(group_orchestrator, "group_and_nested_ids", lambda gid: [gid, "sub"])
     monkeypatch.setattr(group_orchestrator, "group_members", lambda conv: rows[conv.id])
-    monkeypatch.setattr(group_orchestrator, "cancel_group_run", lambda gid: None)
     patch_turns(monkeypatch, "is_agent_running", lambda cid: True)
     cancelled: list[str] = []
     res = keeper.stop_team("team", cancelled.append)

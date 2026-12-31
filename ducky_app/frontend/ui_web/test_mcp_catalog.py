@@ -1,46 +1,7 @@
 from types import SimpleNamespace as NS
 
-import pytest
 from backend.uefn_plugins.plugin_host.testing import patch_host
 from frontend.ui_web import mcp_catalog as catalog
-
-
-@pytest.fixture
-def host(monkeypatch):
-    rows = [NS(name="sample", description="old", parameters={"type": "object", "properties": {"x": {"type": "string"}}}, is_async=False)]
-    monkeypatch.setattr("backend.agent.tools._ensure_mcp", lambda: NS(_tool_manager=NS(list_tools=lambda: rows)))
-    patch_host(monkeypatch, "plugins_ready", lambda: False)
-    catalog._WORKFLOW_CACHE.clear()
-    return rows
-
-
-def test_workflow_same_count_schema_and_registration_changes(host):
-    first = catalog.build_workflow_tool_catalog()
-    host[0].parameters["properties"] = {"new": {"type": "number"}}
-    host[0].description = "new description"
-    second = catalog.build_workflow_tool_catalog()
-    assert second["tools"][0]["parameters"][0]["name"] == "new"
-    assert second["tools"][0]["inputSchema"] == host[0].parameters
-    assert second["revision"] != first["revision"]
-    host[0].name = "replacement"
-    assert catalog.build_workflow_tool_catalog()["tools"][0]["name"] == "replacement"
-    host[0].is_async = True
-    assert catalog.build_workflow_tool_catalog()["total"] == 0
-
-
-def test_workflow_caller_cannot_poison_cache(host):
-    first = catalog.build_workflow_tool_catalog()
-    first["tools"][0]["parameters"].clear()
-    assert catalog.build_workflow_tool_catalog()["tools"][0]["parameters"]
-
-
-def test_workflow_refreshes_inventory_metadata(host):
-    before = catalog.build_workflow_tool_catalog()
-    host[0].meta = {"ducky_availability": {"state": "unavailable", "reason": "Retry pending."}}
-    after = catalog.build_workflow_tool_catalog()
-    assert after["revision"] != before["revision"]
-    assert after["tools"][0]["connection_state"] == "unavailable"
-    assert after["tools"][0]["reason"] == "Retry pending."
 
 
 def test_settings_catalog_preserves_schema_state_and_ranked_paging(monkeypatch):

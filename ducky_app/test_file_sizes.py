@@ -24,8 +24,6 @@ SPLITTING: dict[str, int] = {
     'backend/tools/panel/ducky_panel.py': 2730,
     'backend/workspace/journal.py': 1932,
     'frontend/duckyos_account.py': 2732,
-    'frontend/ui_web/browser_overlay.py': 1624,
-    'frontend/ui_web/group_orchestrator.py': 1895,
     'frontend/ui_web/panel_api_settings.py': 2029,
     'frontend/ui_web/panel_api_store.py': 2020,
     'frontend/ui_web/project_files.py': 1595,

@@ -6,7 +6,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import itertools
 import json
 import os
 import re
@@ -18,7 +17,7 @@ import pytest
 
 from backend.search import sealed_records
 from backend.store import account_rows, db, sealed_files
-from backend.store.repos import chat_display, chats, duckies, ducky_mirrors
+from backend.store.repos import chats, duckies, ducky_mirrors
 from backend.store.repos import search as search_repo
 from backend.uefn_plugins import data_crypto, scopes
 
@@ -361,21 +360,14 @@ def test_seal_pending_runs_once_a_sign_in_brought_the_data_key(settling, fake, r
     assert [folder["name"] for folder in chats.folders_get("p1") if folder["id"] == "f-old"] == ["Pelican folder"]
 
 
-def _full(message):
-    """A chat view message with every field it would open on demand."""
-    if isinstance(message, dict):
-        return {key: _full(message[key]) for key in list(message)}
-    return [_full(item) for item in message] if isinstance(message, list) else message
-
-
-def test_the_chat_view_page_is_the_same(rust_store, account: str) -> None:
+def test_the_chat_view_page(rust_store, account: str) -> None:
     messages = [{"role": "user", "text": f"message {index}", "ts": float(index)} for index in range(40)]
     messages[37] = {"role": "assistant", "content": "big", "ts": 37.0, "extra": "y" * 9000, "blocks": [
         {"name": "read", "arguments": {"path": "a é"}, "result": _RESULT}, {"name": "small", "result": {"ok": True}}]}
     chats.conv_save("p1", _doc("c1"), messages=messages)
     for before, limit in ((None, 32), (None, 5), (38, 3), (2, 32), (0, 1), (500, 4), (-1, 5)):
-        with contextlib.closing(chat_display.display_messages("c1", before_seq=before)) as page:
-            theirs = [[seq, last, _full(message)] for seq, last, message in itertools.islice(page, limit)]
+        older = [index for index in reversed(range(40)) if before is None or index <= before]
+        theirs = [[index, 39, messages[index]] for index in older[:limit]]
         assert rust_store.store("chats", "display_messages", conv_id="c1", before_seq=before, limit=limit) == plain(theirs)
     assert theirs == [] and rust_store.store("chats", "display_messages", conv_id="none", limit=5) == []
     newest = rust_store.store("chats", "display_messages", conv_id="c1", before_seq=37, limit=1)

@@ -136,22 +136,6 @@ def test_a_command_from_no_chat_saves_nothing(monkeypatch, chat_rules) -> None:
     assert chat_rules == {}
 
 
-def test_the_panel_api_passes_the_answer_and_lists_waiting_cards(monkeypatch, chat_rules) -> None:
-    from frontend.ui_web import terminal
-    from frontend.ui_web.panel_api import PanelApi
-
-    mgr, _session, events = _manager(monkeypatch)
-    monkeypatch.setattr(terminal, "get_terminal_manager", lambda: mgr)
-    api = PanelApi()
-    card, worker = _ask(mgr, events, "npm test")
-    assert [row["request_id"] for row in api.terminal_pending_commands()] == [card["request_id"]]
-    assert api.terminal_approve_command(f" {card['request_id']} ", "always")["saved"] == "always"
-    worker.join(5)
-    assert api.terminal_pending_commands() == []
-    decided = [e for e in events if e["type"] == "terminal_command_decided"]
-    assert decided == [{"type": "terminal_command_decided", "request_id": card["request_id"], "conv_id": "c1"}]
-
-
 def test_an_answer_before_the_agent_waits_still_reaches_it(monkeypatch, chat_rules) -> None:
     mgr, _session, events = _manager(monkeypatch)
     req = mgr.request_command("s1", "npm test", conv_id="c1", runner_waits=True)

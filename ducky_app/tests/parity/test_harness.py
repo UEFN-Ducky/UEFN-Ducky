@@ -8,7 +8,7 @@ from .parity_harness import backend_exe, check_same
 
 
 def test_python_answers_in_the_panel_api_envelope(python) -> None:
-    assert python.call("get_restore_tabs", "main") == (200, {"ok": True, "result": []})
+    assert python.call("has_any_api_key") in [(200, {"ok": True, "result": has}) for has in (True, False)]
     assert python.call("no_such_method") == (404, {"ok": False, "error": "method not allowed"})
 
 
@@ -68,8 +68,8 @@ def test_a_different_answer_fails_and_shows_both(python) -> None:
         def call(self, method, *args):
             return 200, {"ok": True, "result": ["chat:1"]}
 
-    with pytest.raises(AssertionError, match=r"get_restore_tabs\('main',\): rust .* != python "):
-        check_same(python, Wrong(), "get_restore_tabs", "main")
+    with pytest.raises(AssertionError, match=r"has_any_api_key\(\): rust .* != python "):
+        check_same(python, Wrong(), "has_any_api_key")
 
 
 def test_ignored_result_keys_do_not_count() -> None:

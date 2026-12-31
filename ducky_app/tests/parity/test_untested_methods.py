@@ -54,19 +54,18 @@ def _only_portable(rust: Any) -> str:
 
 
 def _whisper_in_place(_rust: Any) -> str:
-    """Whisper as installed, in the temp app data: the files ``installed()`` checks, the
-    model at its full size (sparse), so ``voice_whisper_install`` downloads nothing."""
-    from backend.voice import local_whisper as lw
+    """Whisper as installed, in the temp app data: the files ``installed`` (voice/whisper.rs)
+    checks, the model at its full size (sparse), so ``voice_whisper_install`` downloads nothing."""
+    from frontend.app_paths import resolve_app_data_dir
 
     if sys.platform != "win32":
-        return ""  # both refuse off Windows before looking
-    root = lw._folder()
+        return ""  # refused off Windows before looking
+    root = resolve_app_data_dir() / "tools" / "whisper" / "1.9.2"
     root.mkdir(parents=True, exist_ok=True)
-    for name in lw._REQUIRED:
+    for name in ("whisper-server.exe", "ggml-silero-v5.1.2.bin", "whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll"):
         (root / name).write_bytes(b"")
-    with (root / lw._MODEL).open("wb") as model:
-        model.truncate(lw._MODEL_BYTES)
-    assert lw.installed()
+    with (root / "ggml-large-v3-turbo-q5_0.bin").open("wb") as model:
+        model.truncate(574_041_195)
     return ""
 
 

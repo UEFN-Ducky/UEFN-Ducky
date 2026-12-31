@@ -174,15 +174,12 @@ def test_a_pair_request_toasts_on_this_pc_only(monkeypatch) -> None:
     toasts: list[dict] = []
     events: list[dict] = []
     monkeypatch.setattr(panel_httpd, "publish_panel_events", lambda evs: events.extend(evs))
-    monkeypatch.setattr(notifications, "_app_in_front", lambda: False)
     monkeypatch.setattr(notifications, "_queue_toast", toasts.append)
     monkeypatch.setattr(notifications, "_queue_site", lambda item: pytest.fail("a pair request must not reach the site"))
     _, pub = _viewer()
     _REAL_ANNOUNCE("v1", {"label": "Pixel 9", "code": "K4M9QZ", "pub": pub})
     assert events == [{"type": "remote_pair_request", "id": "v1", "label": "Pixel 9", "code": "K4M9QZ"}]
     assert len(toasts) == 1 and "K4M9QZ" in toasts[0]["text"] and toasts[0]["kind"] == ""
-    monkeypatch.setattr(notifications, "_app_in_front", lambda: True)
-    assert notifications.local_alert("t", "x") is False and len(toasts) == 1  # window in front: the modal is enough
 
 
 def test_sas_is_stable_six_crockford_chars_and_order_matters() -> None:

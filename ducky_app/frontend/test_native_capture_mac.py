@@ -1,15 +1,13 @@
-"""macOS capture with fake Quartz / ScreenCaptureKit / mss: grabs, the snip, the permission note."""
+"""macOS capture with fake Quartz / ScreenCaptureKit / mss: grabs, the permission prompt."""
 
 from __future__ import annotations
 
-import io
 import sys
 import types
 
 import pytest
 
 from frontend import native_capture as nc
-from frontend.ui_web import snip_overlay
 
 
 def _quartz(monkeypatch, allowed: bool, asked: list) -> None:
@@ -56,44 +54,3 @@ def test_grabber_refuses_without_screen_recording(monkeypatch):
     with pytest.raises(PermissionError, match="Screen Recording"):
         nc.MacGrabber()
     assert asked == [True]  # macOS was asked to show its own prompt
-
-
-def test_snip_without_permission_offers_the_settings_pane(monkeypatch):
-    _quartz(monkeypatch, False, [])
-    opened, asked = [], []
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(snip_overlay.platform_info, "IS_LINUX", False)
-    import frontend.mac_alert as mac_alert
-
-    monkeypatch.setattr(mac_alert, "ask", lambda title, msg, buttons=("OK",), **kw: asked.append(buttons) or 0)
-    monkeypatch.setattr(nc.subprocess, "run", lambda cmd, **kw: opened.append(cmd))
-    got = snip_overlay.snip_screen_interactive()
-    assert got["ok"] is False and got["reason"] == "permission" and got["settings_url"] == nc.SCREEN_RECORDING_SETTINGS
-    assert asked == [("Open System Settings", "Not now")]
-    assert opened == [["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]]
-
-
-@pytest.mark.parametrize("picked", [True, False])
-def test_snip_returns_the_picked_region_or_cancelled(monkeypatch, picked):
-    from PIL import Image
-
-    _quartz(monkeypatch, True, [])
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(snip_overlay.platform_info, "IS_LINUX", False)
-    runs = []
-
-    def screencapture(cmd, **kw):
-        runs.append(cmd[:3])
-        if picked:  # the person dragged a box; Esc leaves the file empty
-            buf = io.BytesIO()
-            Image.new("RGB", (30, 20), "red").save(buf, "PNG")
-            with open(cmd[-1], "wb") as f:
-                f.write(buf.getvalue())
-
-    monkeypatch.setattr(snip_overlay.subprocess, "run", screencapture)
-    got = snip_overlay.snip_screen_interactive()
-    assert runs == [["/usr/sbin/screencapture", "-i", "-x"]]
-    if picked:
-        assert got["ok"] and (got["width"], got["height"]) == (30, 20) and got["mime"] == "image/png"
-    else:
-        assert got == {"ok": False, "reason": "cancelled"}

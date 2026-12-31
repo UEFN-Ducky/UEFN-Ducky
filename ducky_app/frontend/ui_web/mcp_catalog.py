@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import re
 import sys
@@ -28,7 +27,7 @@ from backend.agent.tool_router import CORE_TOOLS
 from backend.agent.toolsets.mcp_plugins import plugin_destructive_tool_names
 from backend.agent.tools import is_host_only_tool, list_mcp_tools
 from backend.mcp_plugins.registry import is_plugin_tool
-from backend.agent.toolsets.tool_index import catalog_revision, search_tool_catalog, tool_catalog_row
+from backend.agent.toolsets.tool_index import search_tool_catalog
 
 
 def _tool_in_plan(name: str) -> bool:
@@ -203,29 +202,6 @@ def build_mcp_diagnostics(server_id: str = "", mode: str = "agent") -> dict[str,
     }
 
 
-def build_server_catalog(server_id: str) -> dict[str, Any]:
-    """One MCP server's tools for its Settings page. A nested server connects only itself
-    (the full catalog connects every one, ~1 min, and one dead server stalled the page);
-    the app's own tool groups list the app's tools with no nested connects."""
-    from backend.agent.builtin_toolsets import filter_builtin_tools, is_builtin_group
-    from backend.agent.tools import _ensure_mcp
-    from backend.uefn_plugins.plugin_host.tool_registry import filter_uefn_plugin_tools, is_uefn_agent_tool_plugin
-
-    sid = (server_id or "").strip()
-    if is_builtin_group(sid.lower()) or is_uefn_agent_tool_plugin(sid.lower()):
-        core = asyncio.run(_ensure_mcp().list_tools())
-        return {"ok": True, **_catalog_from_tools(filter_uefn_plugin_tools(filter_builtin_tools(core)))}
-    from backend.mcp_plugins.client_pool import get_plugin_pool
-
-    pool = get_plugin_pool()
-    try:
-        tools = pool.run_sync(pool.list_tools_for_plugin(sid))
-    except Exception as exc:  # noqa: BLE001 - the page shows why
-        detail = str(exc).strip() or type(exc).__name__
-        return {"ok": False, "error": f"Could not list this server's tools: {detail}", "total": 0, "categories": [], "tools": []}
-    return {"ok": True, **_catalog_from_tools(list(tools or []))}
-
-
 def _catalog_from_tools(tools: list[Any], *, query: str = "", offset: int = 0,
                         limit: int | None = None) -> dict[str, Any]:
     page = search_tool_catalog(tools, query, offset=offset, limit=limit)
@@ -320,92 +296,6 @@ def _catalog_from_tools(tools: list[Any], *, query: str = "", offset: int = 0,
         "categories": ordered_categories,
         "tools": rows,
     }
-
-
-_WORKFLOW_CACHE: dict[str, Any] = {}
-
-
-def build_workflow_tool_catalog() -> dict[str, Any]:
-    """Tools a workflow "Call tool" node can run — host MCP tools only.
-
-    The runner calls ``mcp._tool_manager.get_tool(name)`` directly, so nested
-    MCP plugin tools (``blender__…``) are never callable from a node. Listing
-    them through ``build_mcp_catalog`` connected every enabled nested server
-    (45s timeout each, serial, no cache after one failure) and sync-waited on
-    desktop plugin load — the "Loading tools…" hang. This path touches neither.
-    """
-    import inspect
-
-    from backend.agent.tools import _ensure_mcp
-    from backend.uefn_plugins.plugin_host.boot import plugins_ready
-
-    mcp = _ensure_mcp()
-    tools = list(mcp._tool_manager.list_tools())
-    ready = plugins_ready()
-    key = (catalog_revision(tools), ready,
-           tuple((t.name, bool(getattr(t, "is_async", False) or inspect.iscoroutinefunction(getattr(t, "fn", None)))) for t in tools))
-    if _WORKFLOW_CACHE.get("key") == key:
-        return copy.deepcopy(_WORKFLOW_CACHE["rows"])
-
-    by_cat = _tool_category_map()
-    uefn_owner: dict[str, str] = {}
-    if ready:
-        # Already loaded → these return without blocking on plugin register().
-        try:
-            from backend.uefn_plugins.plugin_host.tool_registry import uefn_agent_tool_rows, uefn_plugin_tool_group_rows
-
-            for row in list(uefn_agent_tool_rows()) + list(uefn_plugin_tool_group_rows()):
-                label = str(row.get("label") or row.get("id") or "").strip()
-                for name in row.get("tool_names") or []:
-                    if isinstance(name, str) and name.strip() and label:
-                        uefn_owner[name.strip()] = label
-        except Exception:
-            pass
-
-    rows: list[dict[str, Any]] = []
-    categories: dict[str, dict[str, Any]] = {}
-    for tool in sorted(tools, key=lambda t: t.name):
-        fn = getattr(tool, "fn", None)
-        if getattr(tool, "is_async", False) or (fn is not None and inspect.iscoroutinefunction(fn)):
-            continue  # the runner refuses async tools
-        if tool.name in uefn_owner:
-            label = uefn_owner[tool.name]
-            cat_id, cat_label = f"uefn_plugin_{label.lower().replace(' ', '_')}", f"Desktop plugin: {label}"
-        else:
-            cat_id, cat_label = by_cat.get(tool.name, ("other", "Other MCP tools"))
-        schema = dict(getattr(tool, "parameters", None) or {"type": "object", "properties": {}})
-        row = {
-            **tool_catalog_row(tool),
-            "name": tool.name,
-            "description": (tool.description or tool.name).strip(),
-            "category_id": cat_id,
-            "category_label": cat_label,
-            "in_agent": tool.name in CORE_TOOLS and tool.name not in EXCLUDED_TOOLS,
-            "in_plan": False,  # plan-safety lookup sync-waits on plugin load; not needed here
-            "agent_excluded": tool.name in EXCLUDED_TOOLS,
-            "destructive": tool.name in DESTRUCTIVE_TOOLS,
-            "host_only": is_host_only_tool(tool.name),
-            "is_plugin": False,
-            "parameters": [p for p in _schema_parameters(schema) if p["name"] != "pretty"],
-        }
-        rows.append(row)
-        categories.setdefault(cat_id, {"id": cat_id, "label": cat_label, "tools": []})["tools"].append(row)
-
-    order = [cat_id for cat_id, _label, _tools in _CATEGORY_MODULES] + ["other"]
-    ordered = [categories[c] for c in order if c in categories]
-    ordered += sorted((b for c, b in categories.items() if c not in order), key=lambda c: c["label"])
-    out = {
-        "revision": key[0],
-        "total": len(rows),
-        "agent_tools": sum(1 for r in rows if r["in_agent"]),
-        "plan_tools": sum(1 for r in rows if r["in_plan"]),
-        "categories": ordered,
-        "tools": rows,
-        "host_only_catalog": True,
-    }
-    _WORKFLOW_CACHE["key"] = key
-    _WORKFLOW_CACHE["rows"] = out
-    return copy.deepcopy(out)
 
 
 def _merge_installed_plugin_tools(full: dict[str, Any]) -> None:

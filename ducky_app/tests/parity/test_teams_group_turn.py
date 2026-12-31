@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 from typing import Any
 
 import pytest
@@ -77,36 +76,6 @@ def _transcripts() -> dict:
     return {cid: list(conv.messages) if conv is not None else [] for cid, conv in convs.items()}
 
 
-def _python_round(monkeypatch, group_id: str, text: str, replies: dict, busy: tuple = ()) -> dict:
-    from frontend.ui_web import group_orchestrator as go
-    from frontend.ui_web.agent_turns import routing, state
-
-    asked: list = []
-    events: list = []
-    done = threading.Event()
-
-    def wait(member_id, prompt, mode="agent", model="", timeout_sec=0.0, push=None, cancel_on_timeout=True, parent="", attachments=None):
-        asked.append([member_id, prompt, mode])
-        return dict(replies.get(member_id) or {"status": "done", "assistant_text": ""})
-
-    def queue(member_id, prompt, mode="agent", model="", **_kw):
-        asked.append([member_id, prompt, mode])
-        return "queued"
-
-    def push(event: dict) -> None:
-        events.append(event)
-        if event.get("type") == "agent_stopped":
-            done.set()
-
-    monkeypatch.setattr(routing, "run_message_and_wait", wait)
-    monkeypatch.setattr(routing, "run_message", queue)
-    monkeypatch.setattr(state, "is_agent_running", lambda cid: cid in busy)
-    run_id = go.run_group_turn(group_id, text, mode="agent", push=push, timeout_sec=5.0)
-    if run_id:
-        assert done.wait(10), "the Python round never ended"
-    return {"run_id": bool(run_id), "asked": asked, "events": events}
-
-
 def _rust_round(rust, group_id: str, text: str, replies: dict, busy: tuple = ()) -> dict:
     status, out = rust.request("/__rs/agent/teams/group_turn", {
         "op": "run", "group_id": group_id, "text": text, "mode": "agent", "timeout_sec": 5.0,
@@ -151,12 +120,10 @@ _ROUNDS = [
 
 
 @pytest.mark.parametrize("case", _ROUNDS, ids=[f"{i}-{c[1].strip() or 'blank'}" for i, c in enumerate(_ROUNDS)])
-def test_a_group_round_is_pythons(group, rust_store, monkeypatch, case) -> None:
+def test_a_group_round_is_pythons(group, rust_store, python, case) -> None:
     group_id, text, replies, busy = case
     any_order = text == "Who's here?"
-    group()
-    theirs = _seen(_python_round(monkeypatch, group_id, text, replies, busy), group_id, any_order)
-    group()
+    theirs = python.old("group_round")
     ours = _seen(_rust_round(rust_store, group_id, text, replies, busy), group_id, any_order)
     assert ours == theirs, f"{text!r}: rust {json.dumps(ours)[:3000]} != python {json.dumps(theirs)[:3000]}"
 
@@ -178,17 +145,9 @@ _ANNOUNCED = [
 
 
 @pytest.mark.parametrize("case", _ANNOUNCED, ids=[str(i) for i in range(len(_ANNOUNCED))])
-def test_a_members_own_turn_leaves_pythons_note(group, rust_store, case) -> None:
-    from frontend.ui_web import group_orchestrator as go
-
+def test_a_members_own_turn_leaves_pythons_note(group, rust_store, python, case) -> None:
     member, messages, late = case
-    group(messages)
-    go._announced_turns.clear()
-    if late:
-        go._track_group_turn(late[0], late[1], late=True)
-    events: list = []
-    posted = go.announce_private_member_talk(member, push=events.append)
-    theirs = plain(_stable({"posted": posted, "events": events, "chats": _transcripts()}))
+    theirs = python.old("announce")
     group(messages)
     status, out = rust_store.request("/__rs/agent/teams/group_turn", {"op": "announce", "member_id": member, "late": late})
     assert status == 200, out

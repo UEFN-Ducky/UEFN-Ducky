@@ -23,7 +23,7 @@ use crate::{event_message, result_message, PageCall};
 /// Ids of the launcher's refresh calls; `page_message_from_backend` ignores them.
 pub const REFRESH_ID_PREFIX: &str = "cache-";
 
-/// Read-only js_api getters (names from `frontend/native_host/inventory.py`) the page
+/// Read-only js_api getters (names from `rust_methods.txt`) the page
 /// makes before it paints, limited to those whose stale value the page fully re-reads in
 /// place on `startup-refresh` (web `hooks/startupRefresh.ts` maps each one; a test checks).
 /// `get_version` needs no refresh: the file is keyed by app version. Anything else

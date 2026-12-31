@@ -1,7 +1,6 @@
-"""AppData housekeeping: sweep old backups, prune orphans, background startup sweep.
-
-Also the Settings → App Data inventory (sizes, clear, delete).
-"""
+"""AppData housekeeping: empty project folders go when a project opens. The full sweep and the
+folder inventory run in Rust (``api/maintenance.rs``); theirs here serve the upgrade proof and
+the Account plugin's engine tests."""
 
 from __future__ import annotations
 
@@ -9,14 +8,13 @@ import json
 import logging
 import os
 import shutil
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from frontend.atomic_json import BACKUPS_DIR_NAME, MAX_BACKUP_AGE_SEC, prune_all_backups
 from frontend.settings import PanelSettings, default_app_data_dir
-from frontend.ui_web.chats.store import project_display_name, project_slug
+from frontend.ui_web.chats.store import project_slug
 from frontend.ui_web.recent_projects import load_saved_projects
 
 _log = logging.getLogger(__name__)
@@ -215,16 +213,6 @@ def _retire_legacy_after_clean_boots(app_root: Path, *, needed: int = 3) -> int:
         return 0
 
 
-# (rel_parent, size-label) — folders that hold one dir per project slug.
-_PROJECT_AREAS: tuple[tuple[str, str], ...] = (
-    ("chats/projects", "Chats"),
-    ("workspace/projects", "Workspace"),
-    ("file_history", "File history"),
-    ("verse_diagnostics", "Diagnostics"),
-    ("changesets", "Changesets"),
-    ("memory/projects", "Memory"),
-)
-
 _CHILD_LIMIT = 80
 
 # name -> (label, description, kind)
@@ -310,31 +298,6 @@ _PROTECTED_NAMES = frozenset(
         "browser_extensions",
     }
 )
-
-
-def delete_project_appdata(slug: str, app_root: Path | None = None) -> int:
-    """Remove all AppData for a project slug (chats, workspace, history, diagnostics, …)."""
-    # One plain folder name: ".." or "C:" here would name the whole area, or all of AppData.
-    if not (slug or "").rstrip(". ") or any(c in slug for c in "/\\:"):
-        return 0
-    if app_root is None:
-        app_root = default_app_data_dir()
-    removed = 0
-    for area, _label in _PROJECT_AREAS:
-        project_dir = app_root / Path(area) / slug
-        if project_dir.is_dir() and _safe_rmtree(project_dir):
-            removed += 1
-    # ADR 0003: the project's rows (chats, ledger, history, plans, memory, diagnostics).
-    try:
-        from backend.store.switch import use_db
-
-        if use_db("settings"):
-            from frontend.store_admin import delete_project_rows
-
-            removed += sum(delete_project_rows(slug).values())
-    except Exception:
-        _log.exception("deleting project rows for %s failed", slug)
-    return removed
 
 
 def prune_empty_project_dirs(app_root: Path | None = None) -> int:
@@ -626,45 +589,6 @@ def _maintain_store(app_root: Path, *, count_boot: bool = True) -> dict[str, int
     return out
 
 
-def compact_chat_history() -> dict[str, int]:
-    """Seal the signed-in account's chats and duckies still stored in plaintext (saved
-    before they were per account), giving older large rows the compact form on the way.
-
-    Runs after the boot snapshot, a few rows per transaction; picks up where it
-    stopped on the next boot. Never raises.
-    """
-    try:
-        from backend.store.switch import use_db
-
-        if not use_db("chats"):
-            return {}
-        from backend.store import account_rows
-
-        result = account_rows.seal_pending()
-        if result:
-            _log.info("ducky.db: older chats and duckies sealed for this account: %s", result)
-        return result
-    except Exception:
-        _log.exception("compacting older chat messages failed")
-        return {}
-
-
-def start_appdata_maintenance_async(app_root: Path | None = None, *, count_boot: bool = True) -> None:
-    """Run maintenance in a background thread (panel / bridge startup)."""
-
-    def _run() -> None:
-        try:
-            maintain_appdata(app_root, count_boot=count_boot)
-        except Exception:
-            _log.exception("AppData maintenance failed")
-        if count_boot:
-            # The panel only: one process at a time is enough, and a bridge lives
-            # for a single turn.
-            compact_chat_history()
-
-    threading.Thread(target=_run, daemon=True, name="appdata-maintenance").start()
-
-
 def resolve_appdata_rel(rel: str, app_root: Path | None = None) -> Path | None:
     """Resolve ``rel`` under AppData. None if it escapes the root."""
     root = (app_root or default_app_data_dir()).resolve()
@@ -904,89 +828,3 @@ def appdata_delete(rel: str, app_root: Path | None = None) -> dict[str, Any]:
         return {"ok": True, "removed": 1}
     except OSError:
         return {"ok": False, "error": "busy", "removed": 0}
-
-
-def appdata_clear_caches(app_root: Path | None = None) -> dict[str, Any]:
-    """Clear every top-level item whose kind is cache (not chats, plugins, settings)."""
-    overview = appdata_overview(app_root)
-    removed = 0
-    cleared: list[str] = []
-    for row in overview["items"]:
-        if row["kind"] != "cache" or not row["clearable"]:
-            continue
-        result = appdata_clear(str(row["rel"]), app_root)
-        if result.get("ok"):
-            removed += int(result.get("removed") or 0)
-            cleared.append(str(row["rel"]))
-    return {"ok": True, "removed": removed, "cleared": cleared}
-
-
-def appdata_projects(app_root: Path | None = None) -> dict[str, Any]:
-    root = (app_root or default_app_data_dir()).resolve()
-    slug_to_path: dict[str, str] = {}
-    for project_path, _ in load_saved_projects():
-        if project_path.strip():
-            slug_to_path[project_slug(project_path)] = project_path
-    current = PanelSettings.load().uefn_project_root.strip()
-    if current:
-        slug_to_path.setdefault(project_slug(current), current)
-
-    slugs: set[str] = set(slug_to_path)
-    row_counts: dict[str, dict[str, int]] = {}
-    try:
-        from backend.store.switch import use_db
-
-        if use_db("settings"):
-            from frontend.store_admin import project_row_counts
-
-            row_counts = project_row_counts()
-            slugs.update(row_counts)
-    except Exception:
-        _log.exception("project row counts failed")
-    for area, _label in _PROJECT_AREAS:
-        area_root = root / Path(area)
-        if not area_root.is_dir():
-            continue
-        try:
-            for child in area_root.iterdir():
-                if child.is_dir():
-                    slugs.add(child.name)
-        except OSError:
-            continue
-
-    projects: list[dict[str, Any]] = []
-    for slug in slugs:
-        areas: list[dict[str, Any]] = []
-        total = 0
-        for area, label in _PROJECT_AREAS:
-            project_dir = root / Path(area) / slug
-            if not project_dir.is_dir():
-                continue
-            size, files, dirs = _walk_stats(project_dir)
-            areas.append(
-                {
-                    "name": label,
-                    "rel": _rel_to_root(project_dir, root),
-                    "bytes": size,
-                    "files": files,
-                    "dirs": dirs,
-                }
-            )
-            total += size
-        rows = row_counts.get(slug, {})
-        if not areas and not rows:
-            continue
-        project_path = slug_to_path.get(slug, "")
-        label = project_display_name(project_path) if project_path else slug
-        projects.append(
-            {
-                "slug": slug,
-                "label": label,
-                "path": project_path,
-                "bytes": total,
-                "areas": areas,
-                "rows": rows,
-            }
-        )
-    projects.sort(key=lambda row: (-int(row["bytes"]), str(row["label"]).lower()))
-    return {"projects": projects, "bytes": sum(int(p["bytes"]) for p in projects)}

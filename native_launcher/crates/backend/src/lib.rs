@@ -1390,11 +1390,6 @@ mod tests {
         }
     }
 
-    /// The panel methods (`api_contract.json`) only Python serves. Port one, then take it off.
-    /// These were the deleted Python window's own (its wiring, and a sidebar-only layout the
-    /// page no longer has), never called by the page (`test_no_orphan_methods.py` holds that).
-    const STILL_PYTHON_METHODS: &[&str] = &["bind_tk_root", "bind_window", "get_sidebar_only_saved_bounds", "set_sidebar_only_layout"];
-
     /// Every panel method Rust answers: this backend's table, the UI port's routes, and the
     /// launcher's own window and pane methods.
     fn rust_served_methods() -> std::collections::HashSet<String> {
@@ -1415,15 +1410,13 @@ mod tests {
     }
 
     #[test]
-    fn every_panel_method_is_served_by_rust_or_on_the_still_python_list() {
+    fn every_panel_method_is_served_by_rust() {
         let contract: serde_json::Map<String, Value> = serde_json::from_str(include_str!("../../../../ducky_app/frontend/ui_web/api_contract.json")).unwrap();
         assert!(contract.len() > 500, "found only {} panel methods", contract.len());
         let served = rust_served_methods();
-        let mut unported: Vec<&str> = contract.keys().map(String::as_str).filter(|n| !served.contains(*n) && !STILL_PYTHON_METHODS.contains(n)).collect();
+        let mut unported: Vec<&str> = contract.keys().map(String::as_str).filter(|n| !served.contains(*n)).collect();
         unported.sort_unstable();
-        assert!(unported.is_empty(), "{} of {} panel methods only Python serves; port them or add to STILL_PYTHON_METHODS: {unported:?}", unported.len(), contract.len());
-        let stale: Vec<&str> = STILL_PYTHON_METHODS.iter().copied().filter(|n| served.contains(*n) || !contract.contains_key(*n)).collect();
-        assert!(stale.is_empty(), "served by Rust or gone, take off STILL_PYTHON_METHODS: {stale:?}");
+        assert!(unported.is_empty(), "{} of {} panel methods Rust does not serve: {unported:?}", unported.len(), contract.len());
     }
 
     #[test]

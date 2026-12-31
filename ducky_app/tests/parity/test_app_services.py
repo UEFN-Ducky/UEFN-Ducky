@@ -1,10 +1,9 @@
 """App services (``native_launcher/crates/backend/src/app_services``) against the Python
-modules they replace: ``frontend/uefn_project_beta.py`` and ``frontend/feedback_submit.py``."""
+modules they replace: ``frontend/uefn_project_beta.py``, and what the feedback form sent."""
 
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 import pytest
@@ -53,65 +52,60 @@ def test_beta_access_without_a_project_file_or_with_a_broken_one(rust_store, tmp
         assert _probe(rust_store, "uefn_beta", root=root) == read_uefn_beta_access(root), root
 
 
-def test_feedback_payload_is_the_same(rust_store):
-    from frontend.feedback_submit import build_payload
-    from frontend.support_dump import _redact
-
+def test_feedback_payload(rust_store):
     long_log = "é" * 4001 + " tail"  # cut inside a two-byte character
+    form = {"formId": "uefn-ducky-feedback", "source": "desktop", "_hp": ""}
     cases = [
-        {"message": "  hi  ", "email": "", "error_log": "", "app_log": "", "app_version": "1.2.3", "platform": "windows-x64"},
-        {"message": "x", "email": " a@b.c ", "error_log": "Bearer abc.def sk-12345678abcd api_key=zzz", "app_log": long_log,
-         "app_version": " 9 ", "platform": ""},
-        {"message": "y", "email": "", "error_log": "", "app_log": "   ", "app_version": "", "platform": ""},
+        ({"message": "  hi  ", "email": "", "error_log": "", "app_log": "", "app_version": "1.2.3", "platform": "windows-x64"},
+         {**form, "message": "hi", "app_version": "1.2.3", "error_log": "Platform: windows-x64"}),
+        ({"message": "x", "email": " a@b.c ", "error_log": "Bearer abc.def sk-12345678abcd api_key=zzz", "app_log": long_log,
+          "app_version": " 9 ", "platform": ""},
+         {**form, "message": "x", "app_version": "9", "email": "a@b.c", "error_log": "[redacted] [redacted] [redacted]", "app_log": "é" * 4000}),
+        ({"message": "y", "email": "", "error_log": "", "app_log": "   ", "app_version": "", "platform": ""},
+         {**form, "message": "y", "app_version": ""}),
     ]
-    for case in cases:
-        assert _probe(rust_store, "feedback_payload", **case) == build_payload(**case), case
-    keys = ("AIzaSyA1b2C3d4E5f6G7h8I9j0KlmnOPQrs", "ghp_" + "a1B2" * 9, "github_pat_" + "x1_" * 10, "xoxb-1234567890-abcdef")
-    for text in ("Bearer token123 and SK-abcdefghij", "api-key: hunter2", "C:/Users/someone/x.txt", *(f"key {k} end" for k in keys)):
-        assert _probe(rust_store, "redact", text=text) == _redact(text)
-    for key in keys:
-        assert key not in _redact(f"key {key} end"), key
+    for case, sent in cases:
+        assert _probe(rust_store, "feedback_payload", **case) == sent, case
+    for text, said in (("Bearer token123 and SK-abcdefghij", "[redacted] and [redacted]"), ("api-key: hunter2", "[redacted]"),
+                       ("C:/Users/someone/x.txt", "C:/Users/<user>/x.txt")):
+        assert _probe(rust_store, "redact", text=text) == said
+    for key in ("AIzaSyA1b2C3d4E5f6G7h8I9j0KlmnOPQrs", "ghp_" + "a1B2" * 9, "github_pat_" + "x1_" * 10, "xoxb-1234567890-abcdef"):
+        assert _probe(rust_store, "redact", text=f"key {key} end") == "key [redacted] end"
 
 
-def _sent(fake) -> list:
-    """What each backend sent, with the PC's memory and the start's seconds masked: each
-    measures its own."""
-    steady = lambda text: re.sub(r"\d+(?:\.\d+)?(?= [GM]B|s\b)", "#", text)  # noqa: E731
-    bodies = [c["body"] for c in fake.calls if c["path"] == _SUBMIT]
-    return [{**body, "error_log": steady(body["error_log"])} for body in bodies]
+_UNREACHED = "Could not send feedback — check your connection."
 
 
-@pytest.mark.parametrize("answer", [
-    (200, b"{}"), (200, b""), (200, b"<html>"), (403, b"{}"), (429, b"{}"),
-    (400, b'{"error": "Message too long"}'), (422, b'{"message": "no"}'), (400, b"nope"), (502, b"{}"),
+@pytest.mark.parametrize(("status", "body", "error"), [
+    (200, b"{}", ""), (200, b"", ""), (200, b"<html>", _UNREACHED), (502, b"{}", _UNREACHED),
+    (403, b"{}", "Could not reach the feedback form (blocked)."), (429, b"{}", "Too many submissions — try again in a minute."),
+    (400, b'{"error": "Message too long"}', "Message too long"), (422, b'{"message": "no"}', "no"),
+    (400, b"nope", "The form rejected that message."),
 ])
-def test_submit_feedback_answers_and_sends_the_same(fake, login, rust_store, python, monkeypatch, answer):
-    from frontend import feedback_submit
-
+def test_submit_feedback_says_what_the_form_answered(fake, login, rust_store, status, body, error):
     login({"base_url": fake.url + "/", "device_key": "device-token-1", "email": "ducky@example.com"})
-    monkeypatch.setattr(feedback_submit, "COLLECT_URL", fake.url + _SUBMIT)
-    fake.says(answer[1], status=answer[0], path=_SUBMIT)
+    fake.says(body, status=status, path=_SUBMIT)
     payload = {"message": " Something broke ", "email": "me@example.com", "include_errors": False, "include_log": False}
     wait_for_boot_record()  # its start-up stages go with the feedback
     fake.calls.clear()
-    theirs = check_same(python, rust_store, "submit_feedback", payload)
-    bodies = _sent(fake)
-    assert len(bodies) == 2 and bodies[0] == bodies[1]
-    assert theirs[1]["result"]["ok"] is (answer[0] == 200 and answer[1] != b"<html>")
+    said = rust_store.call("submit_feedback", payload)[1]["result"]
+    sent = [c["body"] for c in fake.calls if c["path"] == _SUBMIT]
+    assert sent and all((b["message"], b["email"]) == ("Something broke", "me@example.com") for b in sent)
+    assert said == ({"ok": False, "error": error} if error else {"ok": True})
 
 
-def test_submit_feedback_with_the_logs_sends_the_same(fake, login, rust_store, python, monkeypatch):
-    from frontend import error_log, feedback_submit
+def test_submit_feedback_sends_the_logs_redacted(fake, login, rust_store):
+    from frontend import error_log
 
     login({"base_url": fake.url + "/", "device_key": "device-token-1", "email": "ducky@example.com"})
-    monkeypatch.setattr(feedback_submit, "COLLECT_URL", fake.url + _SUBMIT)
     error_log.record_error("tool", "it failed with Bearer secret-token")
     error_log.record_activity("panel", "opened settings")
     wait_for_boot_record()  # its start-up stages go with the feedback
     fake.calls.clear()
-    check_same(python, rust_store, "submit_feedback", {"message": "logs", "include_errors": True, "include_log": True})
-    first, second = _sent(fake)
-    assert first == second and "Platform: " in first["error_log"] and "opened settings" in first["app_log"]
+    rust_store.call("submit_feedback", {"message": "logs", "include_errors": True, "include_log": True})
+    (sent,) = [c["body"] for c in fake.calls if c["path"] == _SUBMIT]
+    assert "Platform: " in sent["error_log"] and "opened settings" in sent["app_log"]
+    assert "secret-token" not in repr(sent)
 
 
 def test_an_empty_message_is_refused_the_same(rust_store, python):

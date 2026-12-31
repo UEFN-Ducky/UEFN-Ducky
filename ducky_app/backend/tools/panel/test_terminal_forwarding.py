@@ -12,8 +12,38 @@ from backend.tools.panel import ducky_panel_terminal as tools
 from backend.tools.panel import permission_prompt as permissions
 from frontend.ui_web import terminal
 from frontend.ui_web.agent_turns.testing import patch_turns
-from frontend.ui_web.panel_api import PanelApi
 from frontend.ui_web.terminal.manager import TerminalManager
+
+
+class Window:
+    """Ducky-Backend's terminal methods, answered by a Python manager."""
+
+    def __init__(self, mgr):
+        self.mgr = mgr
+
+    def terminal_spawn(self, shell, cwd="", **kw):
+        return self.mgr.spawn(shell=shell, cwd=cwd or None, **kw)
+
+    def terminal_kill(self, session_id):
+        return self.mgr.kill(session_id)
+
+    def terminal_hold(self, session_id):
+        self.mgr.hold(session_id)
+        return {"ok": True}
+
+    def terminal_let_go(self, session_id):
+        self.mgr.let_go(session_id)
+        return {"ok": True}
+
+    def terminal_list(self):
+        return {"sessions": self.mgr.list_sessions()}
+
+    def terminal_read_output(self, session_id, max_chars=8000):
+        return self.mgr.read_output(session_id, max_chars=max_chars)
+
+    def terminal_request_command(self, session_id, command, agent_run=False, **kw):
+        run = self.mgr.run_agent_command if agent_run else self.mgr.request_command
+        return run(session_id, command, **kw)
 
 
 @pytest.fixture
@@ -34,7 +64,7 @@ def forwarded(monkeypatch):
     from backend.automations import runner
     monkeypatch.setattr(runner, "typed_command_approved", lambda command: False)
     calls = []
-    api = PanelApi()
+    api = Window(mgr)
 
     def urlopen(request, timeout):
         name = request.full_url.rsplit("/", 1)[1]
@@ -273,7 +303,7 @@ def test_real_loopback_background_output_after_sixty_seconds(monkeypatch, tmp_pa
     monkeypatch.setattr(tools, "tool_json", lambda value, **kw: json.dumps(value))
     monkeypatch.setattr(tools, "_terminal_chat", lambda conv: "test-chat")
     monkeypatch.setattr(permissions, "allows_everything", lambda chat: True)
-    api = PanelApi()
+    api = Window(mgr)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):

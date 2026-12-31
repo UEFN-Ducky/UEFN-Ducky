@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from backend.agent.model_fetch import ModelInfo
 from backend.uefn_plugins.plugin_host.testing import host_patched
-from frontend.ui_web import call_pools, gateway_accounts_changed, panel_api as pa
+from frontend.ui_web import gateway_accounts_changed, panel_api as pa
 from frontend.ui_web.panel_api_settings import accounts_call
 
 
@@ -81,23 +81,3 @@ def test_a_read_or_a_refused_change_refreshes_nothing(monkeypatch) -> None:
     assert accounts_call(refuse, "anthropic", api) == {"ok": False, "error": "no such account"}
     assert gateway_accounts_changed.accounts_changed(api, {"ok": False, "error": "x"}, "anthropic")["ok"] is False
     assert kicks == [] and api.pushed == []
-
-
-def test_the_change_drops_the_cached_login_list(monkeypatch) -> None:
-    """list_coding_agents answers from a one-second cache: the picker's re-read must not get it."""
-    calls: list[int] = []
-
-    def agents() -> dict:
-        calls.append(1)
-        return {"agents": []}
-
-    call_pools.call_shared("list_coding_agents", agents, [])
-    call_pools.call_shared("list_coding_agents", agents, [])
-    assert len(calls) == 1
-    call_pools.on_push("gateway_accounts_changed")
-    call_pools.call_shared("list_coding_agents", agents, [])
-    assert len(calls) == 2
-    # Each agent's probe lands with its own event, two often within the cache's second.
-    call_pools.on_push("coding_agents_updated")
-    call_pools.call_shared("list_coding_agents", agents, [])
-    assert len(calls) == 3

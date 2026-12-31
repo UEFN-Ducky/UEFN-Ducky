@@ -28,8 +28,6 @@ from frontend.settings import PanelSettings, apply_workspace_env
 from frontend.ui_web.chats.store import project_display_name, project_slug
 from frontend.ui_web.recent_projects import (
     add_recent_project,
-    load_recent_projects,
-    remove_recent_project,
 )
 
 # Roots whose one-time deploy (Python quarantine + skill sync) already ran in this
@@ -216,18 +214,6 @@ def _run_project_deploy(root: str, on_log: Callable[[str], None] | None = None) 
             _deployed_roots.discard(root)
 
 
-def mark_deployed(root: str) -> None:
-    """Boot's all-islands deploy did ``root``: a switch or rescan this process skips it."""
-    with _deploy_lock:
-        _deployed_roots.add(root)
-
-
-def deploy_new_islands(roots: list[str]) -> None:
-    """Islands that showed up since boot (a rescan found them) get the listener now."""
-    for root in roots:
-        _deploy_project_once(root, background=True)
-
-
 def _deploy_project_once(
     root: str, *, background: bool, on_log: Callable[[str], None] | None = None
 ) -> None:
@@ -306,36 +292,3 @@ def resolve_panel_project_ref(*, path: str = "", name: str = "") -> str:
         if item.get("kind") == UEFN and is_island_identity(str(item.get("path", "")), raw_name):
             return str(item["path"])
     raise ValueError(f"Unknown project {name!r} — call ducky_list_projects for recent paths")
-
-
-def delete_panel_project(path: str, *, push_ui: bool = True) -> dict[str, str]:
-    """Remove a project from recents, AppData, and the Ducky init script (not the project folder).
-
-    Folder projects only leave the list: the island cleanup below checks for a real
-    ``*.uefnproject`` and does nothing to a plain folder.
-    """
-    norm = normalize_project_path(path)
-    if not norm:
-        raise ValueError("Invalid project path")
-
-    slug = project_slug(norm)
-    current = normalize_project_path(PanelSettings.load().uefn_project_root)
-    was_active = norm == current
-
-    remove_recent_project(norm)
-    with _deploy_lock:
-        _deployed_roots.discard(norm)
-
-    from frontend.appdata_maintenance import delete_project_appdata
-    from frontend.deploy import remove_project_init
-
-    delete_project_appdata(slug)
-    remove_project_init(Path(norm))
-
-    if was_active:
-        next_path = load_recent_projects()[0] if load_recent_projects() else ""
-        info = set_panel_project_root(next_path, push_ui=push_ui)
-    else:
-        info = get_panel_project_info()
-
-    return info

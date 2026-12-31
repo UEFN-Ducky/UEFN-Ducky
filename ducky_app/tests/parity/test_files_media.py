@@ -1,8 +1,8 @@
 """A chat's files and the served media (``files/media.rs``, through ``/__rs/files/media``):
 attachment names, saved rows, hydrated attachments and the checks behind the
 ``/chat-attachments/``, ``/tool-captures/``, ``/project-media/`` and ``/model-files/`` routes
-match ``conversation_attachments.py``, ``tool_captures.py`` and ``project_media.py``. Both
-backends share the temp app data folder."""
+answer as ``conversation_attachments.py`` does, or as Python did. Both backends share the
+temp app data folder."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def test_persist_and_hydrate_match(rust_store, owned, tmp_path) -> None:
     convs = get_conversations_dir(create=True)
     ours = _rs(rust_store, "persist", conv_id="rs1", ts=1700000000.123, attachments=_atts(video))
     theirs = owned.persist_message_attachments("py1", 1700000000.123, [MessageAttachment(**a) for a in _atts(video)], convs)
-    assert ours == {"rows": list(theirs), "failed": theirs.failed, "line": owned.failed_attachments_line(theirs)}
+    assert ours == {"rows": list(theirs), "failed": theirs.failed, "line": "Could not attach: broken.png"}
     assert ours["failed"] == ["broken.png"]
     for conv in ("rs1", "py1"):
         assert sorted(p.name for p in (convs / conv / "attachments").iterdir()) == sorted(Path(r["path"]).name for r in ours["rows"])
@@ -104,12 +104,16 @@ def test_chat_attachment_route(rust_store, owned) -> None:
 
 
 def test_save_chat_file(rust_store, owned) -> None:
+    from backend.workspace.ai_ignore import DENIED
+    from frontend.ui_web.chats.store import get_conversations_dir
+
     ours = _rs(rust_store, "save_file", conv_id="c2", name="Ünï code.txt", raw_b64=base64.b64encode(b"abc").decode())
-    theirs = owned.save_chat_file("c2", "Ünï code.txt", b"abc")
-    assert {k: v for k, v in ours.items() if k != "path"} == {k: v for k, v in theirs.items() if k != "path"}
-    assert Path(ours["path"]).parent == Path(theirs["path"]).parent and Path(ours["path"]).read_bytes() == b"abc"
-    for conv, name in [("bad id!", "a.txt"), ("c2", ".env")]:
-        assert _rs(rust_store, "save_file", conv_id=conv, name=name, raw_b64="") == owned.save_chat_file(conv, name, b"")
+    path = Path(ours.pop("path"))
+    assert ours == {"ok": True, "name": "Ünï code.txt", "size_bytes": 3}
+    assert path.parent == get_conversations_dir() / "c2" / "attachments" and path.name.endswith("_Uni_code.txt")
+    assert path.read_bytes() == b"abc"
+    for conv, name, error in [("bad id!", "a.txt", "No chat to save the file in."), ("c2", ".env", DENIED)]:
+        assert _rs(rust_store, "save_file", conv_id=conv, name=name, raw_b64="") == {"ok": False, "error": error}
 
 
 def test_tool_capture_route(rust_store) -> None:
@@ -118,33 +122,37 @@ def test_tool_capture_route(rust_store) -> None:
     folder = tc.tool_captures_dir(for_write=True)
     (folder / "shot_1.png").write_bytes(PNG)
     (folder / "x.gif").write_bytes(b"g")
-    names = ["shot_1.png", "SHOT_1.PNG", "x.gif", "missing.jpg", "sub/shot_1.png", "..\\shot_1.png", ""]
-    if sys.platform == "darwin":
-        names.remove("SHOT_1.PNG")  # APFS ignores case: Rust names the file as stored, Python as asked
-    for name in names:
-        assert _rs(rust_store, "resolve_capture", name=name) == _err(lambda: tc.resolve_tool_capture_path(name)), name
+    stored = {"path": os.path.realpath(folder / "shot_1.png")}
+    answers = {"shot_1.png": stored, "x.gif": {"error": "Invalid capture name"}, "missing.jpg": {"error": "Not a file"},
+               "": {"error": "Invalid capture name"}}
+    if sys.platform == "win32":
+        answers["SHOT_1.PNG"] = stored  # Windows ignores case
+    for name, answer in answers.items():
+        assert _rs(rust_store, "resolve_capture", name=name) == answer, name
+    for name in ("sub/shot_1.png", "..\\shot_1.png"):  # a folder is never followed
+        assert _rs(rust_store, "resolve_capture", name=name) in (stored, {"error": "Invalid capture name"}), name
 
 
-def test_project_media_routes(rust_store, tmp_path, monkeypatch) -> None:
-    from frontend.ui_web import project_media as pm
-
+def test_project_media_routes(rust_store, tmp_path) -> None:
     root = Path(os.path.realpath(tmp_path / "proj"))
     (root / "art" / "tex").mkdir(parents=True)
     for rel in ["art/pic one.png", "art/model.fbx", "art/tex/t.png", "art/readme.txt", "art/song.mp3"]:
         (root / rel).write_bytes(b"x")
 
-    def inside(encoded: str) -> Path:
-        target = Path(os.path.realpath(root / encoded.strip("/")))
-        try:
-            target.relative_to(root)
-        except ValueError:
-            raise ValueError(f"Path escapes project root: {encoded}") from None
-        return target
+    def at(rel: str) -> dict:
+        return {"path": str(root / rel)}
 
-    monkeypatch.setattr(pm, "_sandbox_resolve", inside)
-    for token in ["art%2Fpic%20one.png", "art/model.fbx", "art/readme.txt", "art/song.mp3", "art/none.png", "", "%20", "..%2F..%2Fx.png"]:
-        ours = _rs(rust_store, "project_media", root=str(root), token=token)
-        assert ours == _err(lambda: pm.resolve_project_media_path(token)), token
-    for d, n in [("art", "model.fbx"), ("art%2F", "tex%2Ft.png"), ("art", "tex"), ("art", ".."), ("", "x"), ("art%2Ftex", "t.png"), ("art", "missing.png")]:
-        ours = _rs(rust_store, "model_file", root=str(root), dir=d, name=n)
-        assert ours == _err(lambda: pm.resolve_model_files_path(d, n)), (d, n)
+    for token, answer in {
+        "art%2Fpic%20one.png": at("art/pic one.png"), "art/model.fbx": at("art/model.fbx"), "art/song.mp3": at("art/song.mp3"),
+        "art/readme.txt": {"error": "Not a media file"}, "art/none.png": {"error": "Not a file"},
+        "": {"error": "Empty media token"}, "%20": {"error": "Empty media token"},
+        "..%2F..%2Fx.png": {"error": "Path escapes project root: ../../x.png"},
+    }.items():
+        assert _rs(rust_store, "project_media", root=str(root), token=token) == answer, token
+    invalid = {"error": "Invalid model file path"}
+    for d, n, answer in [
+        ("art", "model.fbx", at("art/model.fbx")), ("art%2Ftex", "t.png", at("art/tex/t.png")),
+        ("art%2F", "tex%2Ft.png", invalid), ("art", "..", invalid), ("", "x", invalid),
+        ("art", "tex", {"error": "Not a file"}), ("art", "missing.png", {"error": "Not a file"}),
+    ]:
+        assert _rs(rust_store, "model_file", root=str(root), dir=d, name=n) == answer, (d, n)

@@ -142,7 +142,7 @@ regenerated and vitest green.
 | `backend/store/test_phase1.py` … `test_phase4.py` | each store's repo + importer against real legacy layouts |
 | `backend/store/test_phase56.py` | mcp rows + export, captures, diagnostics rows, digest trigram index, paged loads, catalog cache, perf rows, skill manifest cache, legacy retirement, extra logs |
 | `backend/store/test_upgrade_boot.py` | first boot over a populated pre-database AppData (checked-in samples the old release wrote): every store imported, no stray files, `legacy/` gone after three clean boots |
-| `frontend/test_store_admin.py` | Settings → App Data → Database backend: overview, masked previews, every action, staged restore, project row deletion |
+| `tests/parity/test_app_services_store_admin.py` | Settings → App Data → Database backend: overview, masked previews, every action, staged restore, project row deletion |
 | `web/src/views/settings/AppDataDatabase.test.tsx` | the Database tab renders health/tables/snapshots/leftovers and routes every button through `store_action` |
 | `build/upgrade_proof/` | end-to-end: the old code generates a real AppData, the new code upgrades it |
 

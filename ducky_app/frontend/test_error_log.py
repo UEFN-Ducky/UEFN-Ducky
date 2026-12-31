@@ -1,4 +1,4 @@
-"""24h rolling log — age trim and support dump redact."""
+"""24h rolling log: age trim, and no home folder in it."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import pytest
 
 import frontend.error_log as error_log
 from backend.util import privacy
-from frontend.support_dump import _redact, format_support_dump
 
 
 def test_trim_drops_older_than_24h(tmp_path: Path, monkeypatch) -> None:
@@ -87,21 +86,3 @@ def test_scrub_home_on_read_legacy(home: str, tmp_path: Path, monkeypatch) -> No
     assert home not in msg
     assert msg.startswith("~") or "~\\" in msg
     assert "Documents\\Fortnite Projects\\Tycoony\\Content\\Python\\init_unreal.py" in msg
-
-
-def test_redact_strips_keys() -> None:
-    assert "[redacted]" in _redact("Authorization Bearer sk-abc123456789")
-    assert "sk-abc123456789" not in _redact("key sk-abc123456789 leftover")
-
-
-def test_support_dump_has_header(monkeypatch) -> None:
-    monkeypatch.setattr("frontend.support_dump._listener_line", lambda: "offline")
-    monkeypatch.setattr("frontend.support_dump._plugin_lines", lambda: ["  openai 1.0.29 on"])
-    monkeypatch.setattr("frontend.support_dump._agent_lines", lambda: ["  Codex: available"])
-    monkeypatch.setattr("frontend.support_dump._key_line", lambda: "openai=no")
-    text = format_support_dump(max_chars=4000)
-    assert text.startswith("UEFN-Ducky support dump")
-    assert "no chats, keys, or personal files" in text
-    assert "Plugins:" in text
-    assert "openai 1.0.29 on" in text
-    assert "Agents:" in text

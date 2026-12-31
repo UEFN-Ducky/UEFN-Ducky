@@ -5,27 +5,21 @@ import sys
 import pytest
 
 from frontend.window_view import (
+    _view_rect,
+    _vk_for_key,
     bring_to_front,
+    close_uefn,
     fortnite_roots_from_launcher_dat,
     fortnite_studio_launch_from_item,
-    handle_stream_message,
-    kind_for,
-    close_uefn,
     kill_uefn_cmd,
-    launch_uefn,
+    kind_for,
     launch_uefn_cmd,
     launch_uefn_project,
     map_norm_to_screen,
     restart_uefn_project,
-    uefn_editor_exe,
     uefn_editor_launch,
     uefnproject_path,
     window_box,
-    window_fit_size,
-    _keep_window,
-    _screen_view_rows,
-    _view_rect,
-    _vk_for_key,
 )
 
 
@@ -43,23 +37,6 @@ def test_map_norm_to_screen_corners() -> None:
     assert map_norm_to_screen(box, -1, 2) == (100, 399)
     x, y = map_norm_to_screen(box, 0.5, 0.5)
     assert 100 <= x <= 299 and 200 <= y <= 399
-
-
-def test_window_fit_size_clamps() -> None:
-    assert window_fit_size(80, 80) == (400, 300)
-    assert window_fit_size(1600, 900) == (1600, 900)
-
-
-def test_window_fit_size_keeps_aspect_inside_work_area() -> None:
-    # 16:9 viewer on a 1920x1040 work area: width-bound.
-    w, h = window_fit_size(3840, 2160, 1920, 1040)
-    assert w <= 1920 and h <= 1040
-    assert abs(w / h - 16 / 9) < 0.02
-    # Portrait phone (3x DPR): height-bound, never taller than the screen.
-    w, h = window_fit_size(1170, 2532, 1920, 1040)
-    assert h == 1040
-    assert abs(w / h - 1170 / 2532) < 0.02
-    assert w >= 400
 
 
 def test_bring_to_front_skips_when_already_foreground(monkeypatch) -> None:
@@ -116,139 +93,6 @@ def test_window_box_empty_for_bad_hwnd() -> None:
     assert window_box(0) == {}
 
 
-@pytest.fixture
-def fake_titles(monkeypatch):
-    """Our windows' titles, with the Win32 calls swapped for a dict."""
-    import frontend.window_view as wv
-
-    titles = {10: "UEFN Ducky", 11: "Remote Ducky"}
-
-    def _set(hwnd: int, text: str) -> bool:
-        titles[hwnd] = text
-        return True
-
-    monkeypatch.setattr(wv.sys, "platform", "win32")
-    monkeypatch.setattr(wv, "_our_titled_windows", lambda: [(h, t) for h, t in titles.items() if t])
-    monkeypatch.setattr(wv, "_window_title", lambda hwnd: titles.get(hwnd, ""))
-    monkeypatch.setattr(wv, "_set_title", _set)
-    monkeypatch.setattr(wv, "_shield_holds", 0)
-    monkeypatch.setattr(wv, "_shield_titles", {})
-    yield titles
-    if wv._shield_timer is not None:
-        wv._shield_timer.cancel()
-        wv._shield_timer = None
-
-
-def test_capture_shield_blanks_our_titles_until_the_last_hold_ends(fake_titles) -> None:
-    """Oct 22 + 23 2026: Chromium's screen picker thumbnailed the Ducky window with
-    PrintWindow while WebView2's UI thread waited on that thumbnail thread. Clicks died,
-    the page kept animating, and the browser ran out of memory 20 minutes later. WebRTC
-    never lists an untitled window, so a capture starts with our titles blank."""
-    from frontend.window_view import shield_capture_list
-
-    assert shield_capture_list(True) is True
-    assert fake_titles == {10: "", 11: ""}
-    assert shield_capture_list(True) is True
-    shield_capture_list(False)
-    assert fake_titles == {10: "", 11: ""}
-    fake_titles[11] = "Renamed meanwhile"
-    shield_capture_list(False)
-    assert fake_titles == {10: "UEFN Ducky", 11: "Renamed meanwhile"}
-    shield_capture_list(False)
-    assert fake_titles == {10: "UEFN Ducky", 11: "Renamed meanwhile"}
-
-
-def test_capture_shield_restores_itself_when_the_page_never_says_off(fake_titles) -> None:
-    import frontend.window_view as wv
-
-    wv.shield_capture_list(True)
-    assert wv._shield_timer is not None and wv._shield_timer.interval == wv._SHIELD_MAX_S
-    wv._shield_expire()
-    assert fake_titles == {10: "UEFN Ducky", 11: "Remote Ducky"}
-    assert wv._shield_holds == 0 and wv._shield_timer is None
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Win32 window titles")
-def test_capture_shield_on_a_real_window() -> None:
-    """The real Win32 calls: a visible window of this process loses its title and gets it back."""
-    import ctypes
-    from ctypes import wintypes
-
-    import frontend.window_view as wv
-
-    user32 = ctypes.WinDLL("user32")
-    user32.CreateWindowExW.restype = wintypes.HWND
-    user32.CreateWindowExW.argtypes = [
-        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
-    ]
-    user32.DestroyWindow.argtypes = [wintypes.HWND]
-    # A "Static" control as a top-level popup: visible, never activated, off-screen.
-    hwnd = user32.CreateWindowExW(
-        0x08000000 | 0x00000080, "Static", "Ducky shield probe", 0x80000000 | 0x10000000,
-        -32000, -32000, 120, 120, None, None, None, None,
-    )
-    assert hwnd
-    try:
-        h = int(hwnd)
-        assert (h, "Ducky shield probe") in wv._our_titled_windows()
-        assert wv.shield_capture_list(True)
-        assert wv._window_title(h) == ""
-        assert all(win != h for win, _t in wv._our_titled_windows())
-        assert wv.shield_capture_list(False)
-        assert wv._window_title(h) == "Ducky shield probe"
-    finally:
-        user32.DestroyWindow(hwnd)
-
-
-def test_stream_text_is_unicode_without_enter(monkeypatch) -> None:
-    import frontend.window_view as wv
-
-    raised: list[int] = []
-    sent: list[list[tuple[int, int]]] = []
-    keys: list[tuple[str, bool]] = []
-    monkeypatch.setattr(wv, "bring_to_front", lambda hwnd: raised.append(int(hwnd)) or True)
-    monkeypatch.setattr(wv, "inject_key", lambda hwnd, key, down=True: keys.append((key, down)))
-    monkeypatch.setattr(wv, "_send_text", lambda text: sent.append(wv._unicode_events(text)))
-    handle_stream_message(9, b'{"type":"text","text":"Hi!\\n"}')
-    assert raised == [9]
-    assert keys == []
-    events = sent[0]
-    assert [scan for scan, _flags in events] == [
-        ord("H"),
-        ord("H"),
-        ord("i"),
-        ord("i"),
-        ord("!"),
-        ord("!"),
-    ]
-    assert all(flags & 0x0004 for _scan, flags in events)
-    assert all(scan != 0x0D for scan, _flags in events)
-
-
-def test_look_move_sends_relative_dx(monkeypatch) -> None:
-    import frontend.window_view as wv
-
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        wv,
-        "inject_pointer",
-        lambda hwnd, kind, nx, ny, **kw: calls.append((hwnd, kind, nx, ny, kw)),
-    )
-    handle_stream_message(9, b'{"type":"move","dx":4,"dy":-2}')
-    assert calls[0][1] == "move" and calls[0][4]["dx"] == 4
-    handle_stream_message(9, b'{"type":"down","x":0.5,"y":0.5,"button":2}')
-    assert calls[-1][4]["dx"] is None
-    assert calls[-1][4]["button"] == 2
-    handle_stream_message(9, b'{"type":"dblclick","x":0.5,"y":0.5}')
-    assert calls[-1][1] == "dblclick"
-    assert calls[-1][4]["dx"] is None
-    handle_stream_message(9, b'{"type":"down","button":2}')
-    assert calls[-1][4]["xy"] is False
-    assert calls[-1][4]["button"] == 2
-
-
 def test_phone_finger_is_touch_and_never_moves_the_mouse(monkeypatch) -> None:
     import frontend.window_view as wv
 
@@ -287,16 +131,6 @@ def test_refused_touch_falls_back_to_the_mouse_for_the_session(monkeypatch) -> N
     wv._pointer_on_box(box, "up", 0.5, 0.5, touch=True)
     assert len(mice) == 2  # the press and its release both reach the mouse
     assert wv._touch_ready is False
-
-
-def test_stream_touch_flag_reaches_the_pointer(monkeypatch) -> None:
-    import frontend.window_view as wv
-
-    calls: list[dict] = []
-    monkeypatch.setattr(wv, "inject_pointer", lambda hwnd, kind, nx, ny, **kw: calls.append(kw))
-    handle_stream_message(9, b'{"type":"down","x":0.5,"y":0.5,"button":0,"touch":true}')
-    handle_stream_message(9, b'{"type":"down","x":0.5,"y":0.5,"button":0}')
-    assert [c["touch"] for c in calls] == [True, False]
 
 
 def test_inject_pointer_uses_window_box(monkeypatch) -> None:
@@ -445,28 +279,6 @@ def test_bring_to_front_has_a_cooldown(monkeypatch) -> None:
     assert raised == [9, 9]
 
 
-def test_keep_window_drops_shell_junk() -> None:
-    keep = dict(owned=False, toolwindow=False, cloaked=False, iconic=False, width=800, height=600)
-    assert not _keep_window(title="", **keep)
-    assert not _keep_window(title="Notes", owned=True, toolwindow=False, cloaked=False, iconic=False, width=800, height=600)
-    assert not _keep_window(title="Notes", owned=False, toolwindow=True, cloaked=False, iconic=False, width=800, height=600)
-    assert not _keep_window(title="Notes", owned=False, toolwindow=False, cloaked=True, iconic=False, width=800, height=600)
-    assert not _keep_window(title="Notes", owned=False, toolwindow=False, cloaked=False, iconic=False, width=1, height=1)
-    assert not _keep_window(title="Program Manager", **keep)
-    assert not _keep_window(title="DWM Notification Window", **keep)
-    assert _keep_window(title="Documents", **keep)
-    assert _keep_window(title="Notes", owned=False, toolwindow=False, cloaked=False, iconic=True, width=0, height=0)
-
-
-def test_screen_view_rows_single_and_multi() -> None:
-    assert _screen_view_rows([(0, 0, 1920, 1080)]) == [
-        {"id": "desktop", "title": "Entire desktop", "kind": "desktop"}
-    ]
-    rows = _screen_view_rows([(0, 0, 3840, 1080), (3840, 0, 1920, 1080)])
-    assert [r["id"] for r in rows] == ["desktop", "monitor:0", "monitor:1"]
-    assert rows[2]["title"] == "Display 2 (1920\u00d71080)"
-
-
 def test_view_rect_desktop_and_monitor() -> None:
     desktop = (0, 0, 5760, 1080)
     mons = [(0, 0, 3840, 1080), (3840, 0, 1920, 1080)]
@@ -486,59 +298,6 @@ def test_window_box_desktop_and_monitor(monkeypatch) -> None:
     mon = window_box("monitor:1")
     assert mon["left"] == 3840 and mon["right"] == 5760 and mon["bottom"] == 1080
     assert window_box("monitor:9") == {}
-
-
-def test_desktop_size_does_not_fit(monkeypatch) -> None:
-    import frontend.window_view as wv
-
-    calls: list[tuple] = []
-    monkeypatch.setattr(wv, "fit_window", lambda *a: calls.append(a))
-    handle_stream_message("desktop", b'{"type":"size","w":800,"h":600}')
-    handle_stream_message("monitor:0", b'{"type":"size","w":800,"h":600}')
-    assert calls == []
-
-
-def test_desktop_pointer_skips_raise(monkeypatch) -> None:
-    import frontend.window_view as wv
-
-    monkeypatch.setattr(wv.sys, "platform", "win32")
-    monkeypatch.setattr(wv, "_screen_metrics", lambda: (0, 0, 5760, 1080, 3840, 1080))
-    monkeypatch.setattr(wv, "_monitors", lambda: [(0, 0, 3840, 1080), (3840, 0, 1920, 1080)])
-    boxes: list[object] = []
-    monkeypatch.setattr(wv, "_pointer_on_box", lambda box, *_a, **_k: boxes.append(box))
-    raised: list[int] = []
-    monkeypatch.setattr(wv, "bring_to_front", lambda h: raised.append(h))
-    handle_stream_message("desktop", b'{"type":"down","x":0.5,"y":0.5}')
-    assert boxes == [(0, 0, 5760, 1080)]
-    assert raised == []
-
-
-@pytest.mark.windows_only("GetSystemMetrics screen size")
-def test_trackpad_scroll_and_buttons_leave_the_cursor_where_it_is(monkeypatch) -> None:
-    import frontend.window_view as wv
-
-    monkeypatch.setattr(wv.sys, "platform", "win32")
-    sent: list[list[tuple]] = []
-    monkeypatch.setattr(wv, "_send_mice", sent.append)
-    handle_stream_message("desktop", b'{"type":"wheel","delta":-2}')
-    handle_stream_message("desktop", b'{"type":"move","dx":5,"dy":-3}')
-    handle_stream_message("desktop", b'{"type":"down","button":2}')
-    assert sent == [[(0, 0, -240, 0x0800)], [(5, -3, 0, 0x0001)], [(0, 0, 0, 0x0008)]]
-
-
-@pytest.mark.windows_only("GetSystemMetrics screen size")
-def test_only_trackpad_moves_show_the_big_pointer(monkeypatch) -> None:
-    import frontend.window_view as wv
-    from frontend.ui_web import trackpad_cursor
-
-    monkeypatch.setattr(wv.sys, "platform", "win32")
-    monkeypatch.setattr(wv, "_send_mice", lambda _events: None)
-    nudges: list[int] = []
-    monkeypatch.setattr(trackpad_cursor, "nudge", lambda: nudges.append(1))
-    handle_stream_message("desktop", b'{"type":"move","dx":5,"dy":-3}')
-    assert nudges == []
-    handle_stream_message("desktop", b'{"type":"move","dx":5,"dy":-3,"pad":true}')
-    assert nudges == [1]
 
 
 def test_uefnproject_path_finds_file(tmp_path) -> None:
@@ -668,7 +427,7 @@ def test_uefn_editor_launch_prefers_studio_item(tmp_path, monkeypatch) -> None:
     found, extra = uefn_editor_launch()
     assert found == str(exe)
     assert extra == ["-obfuscationid=abc"]
-    assert uefn_editor_exe() == str(exe)
+    assert uefn_editor_launch()[0] == str(exe)
 
 
 def test_uefn_editor_launch_shipping_on_root(tmp_path, monkeypatch) -> None:
@@ -682,7 +441,7 @@ def test_uefn_editor_launch_shipping_on_root(tmp_path, monkeypatch) -> None:
     )
     monkeypatch.setenv("PROGRAMFILES", str(pf))
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "empty-pd"))
-    assert uefn_editor_exe() == str(exe)
+    assert uefn_editor_launch()[0] == str(exe)
 
 
 def test_uefn_editor_launch_legacy_engine_exe(tmp_path, monkeypatch) -> None:
@@ -696,7 +455,7 @@ def test_uefn_editor_launch_legacy_engine_exe(tmp_path, monkeypatch) -> None:
     )
     monkeypatch.setenv("PROGRAMFILES", str(pf))
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "empty-pd"))
-    assert uefn_editor_exe() == str(exe)
+    assert uefn_editor_launch()[0] == str(exe)
 
 
 def test_uefn_editor_launch_shipping_beats_legacy(tmp_path, monkeypatch) -> None:
@@ -712,7 +471,7 @@ def test_uefn_editor_launch_shipping_beats_legacy(tmp_path, monkeypatch) -> None
     _touch_editor(root, "Engine", "Binaries", "Win64", "UnrealEditorFortnite.exe")
     monkeypatch.setenv("PROGRAMFILES", str(pf))
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "empty-pd"))
-    assert uefn_editor_exe() == str(shipping)
+    assert uefn_editor_launch()[0] == str(shipping)
 
 
 @pytest.mark.pc_only("UEFN launches on the PC")
@@ -735,23 +494,6 @@ def test_launch_uefn_project_uses_editor(tmp_path, monkeypatch) -> None:
     )
     assert launch_uefn_project() == {"ok": True, "exe": exe, "path": str(island)}
     assert started == [(exe, str(island), extra)]
-
-
-@pytest.mark.pc_only("UEFN launches on the PC")
-def test_launch_uefn_hub_skips_project(monkeypatch) -> None:
-    import frontend.window_view as wv
-
-    exe = r"C:\Epic\Fortnite\FortniteGame\Binaries\Win64\UnrealEditorFortnite-Win64-Shipping.exe"
-    extra = ["-obfuscationid=abc"]
-    started: list[tuple] = []
-    monkeypatch.setattr(wv, "uefn_editor_launch", lambda: (exe, extra))
-    monkeypatch.setattr(
-        wv,
-        "_start_uefn",
-        lambda editor, project=None, extra=None: started.append((editor, project, extra)),
-    )
-    assert launch_uefn() == {"ok": True, "exe": exe, "path": ""}
-    assert started == [(exe, None, extra)]
 
 
 @pytest.mark.pc_only("UEFN runs on the PC")
@@ -820,9 +562,8 @@ def test_wait_uefn_ready_times_out(monkeypatch) -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows monitors")
 def test_monitors_survive_another_modules_monitorinfo_argtypes():
-    """win_frameless sets the shared user32's GetMonitorInfoW argtypes to its own struct
-    when a window maximizes; the screen list read the same shared function and fell
-    back to one 1920x1080 screen."""
+    """Another module set the shared user32's GetMonitorInfoW argtypes to its own struct;
+    the screen list read the same shared function and fell back to one 1920x1080 screen."""
     import ctypes
     from ctypes import wintypes
 
@@ -841,96 +582,18 @@ def test_monitors_survive_another_modules_monitorinfo_argtypes():
         shared.argtypes = before
 
 
-# --- Linux window host (pywebview GTK) ---------------------------------------------------
-
-
-_GTK_SMOKE = r"""
-import functools, http.server, json, os, tempfile, threading, time
-import webview
-from frontend.ui_web.ui_dispatch import ensure_started
-from frontend.tray_icon import resolve_status_png_path
-from frontend.ui_web.win_frameless import install_pywebview_chrome_patches, install_sync_drag_bridge
-
-install_pywebview_chrome_patches()
-install_sync_drag_bridge()
-ensure_started()
-root = tempfile.mkdtemp()
-with open(os.path.join(root, "index.html"), "w") as f:
-    f.write("<!doctype html><html><head><script>window.__first = !!window.__uefnLinuxChrome;"
-            "window.addEventListener('pywebviewready', function () {"
-            " window.pywebview.api.ping().then(function (v) { window.__pong = v; }); });"
-            "</script></head><body><header class='app-header drag-region'>UEFN Ducky</header></body></html>")
-handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-
-
-class Api:
-    def ping(self):
-        return "pong"
-
-
-w = webview.create_window("UEFN Ducky", url=f"http://127.0.0.1:{srv.server_port}/", js_api=Api(),
-                          frameless=True, easy_drag=False, background_color="#0a0a0a")
-result = {}
-
-
-def probe():
-    if not w.events.loaded.wait(60):
-        result["error"] = "page never loaded"
-    else:
-        result["chrome_first"] = w.evaluate_js("window.__first")
-        for _ in range(100):
-            result["api"] = w.evaluate_js("window.__pong || null")
-            if result["api"]:
-                break
-            time.sleep(0.1)
-        result["native_drag"] = hasattr(w.native, "begin_move_drag")
-    w.destroy()
-
-
-# A .ico here made GTK create no window at all.
-webview.start(probe, gui="gtk", icon=str(resolve_status_png_path("offline")))
-print("RESULT " + json.dumps(result), flush=True)
-"""
-
-
-def _gtk_stack_missing() -> str:
+def test_launcher_windows_are_ours_under_backend(monkeypatch) -> None:
     import os
 
-    if not sys.platform.startswith("linux"):
-        return "Linux window host only"
-    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-        return "no display (run under xvfb-run)"
-    try:
-        import gi
-        import webview  # noqa: F401
+    import frontend.window_view as wv
 
-        gi.require_version("Gtk", "3.0")
-        try:
-            gi.require_version("WebKit2", "4.1")
-        except ValueError:
-            gi.require_version("WebKit2", "4.0")
-    except Exception as exc:  # PyGObject, WebKitGTK typelib or pywebview not installed
-        return f"GTK/WebKitGTK/pywebview not installed: {exc}"
-    return ""
-
-
-@pytest.mark.skipif(bool(_gtk_stack_missing()), reason=_gtk_stack_missing() or "ok")
-def test_gtk_main_window_opens_reports_ready_and_closes() -> None:
-    import json
-    import os
-    import subprocess
-    from pathlib import Path
-
-    app_root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ, PYTHONPATH=str(app_root), WEBKIT_DISABLE_COMPOSITING_MODE="1")
-    proc = subprocess.run([sys.executable, "-c", _GTK_SMOKE], cwd=app_root, env=env,
-                          capture_output=True, text=True, timeout=120)
-    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
-    assert proc.returncode == 0 and lines, proc.stdout + proc.stderr
-    result = json.loads(lines[-1][len("RESULT "):])
-    assert result == {"chrome_first": True, "api": "pong", "native_drag": True}
+    parent = os.getppid()
+    monkeypatch.setattr(wv, "_hwnd_pid", lambda hwnd: parent if hwnd == 77 else 1)
+    monkeypatch.delenv("UEFN_DUCKY_NATIVE_CHILD", raising=False)
+    assert not wv._is_our_hwnd(77)
+    monkeypatch.setenv("UEFN_DUCKY_NATIVE_CHILD", "1")
+    assert wv._is_our_hwnd(77)  # the launcher's window is the panel's
+    assert not wv._is_our_hwnd(5)
 
 
 # --------------------------------------------------------------------------- macOS: UEFN is on the PC
@@ -956,7 +619,7 @@ def mac(monkeypatch):
     monkeypatch.setattr(subprocess, "run", no_process)
 
 
-@pytest.mark.parametrize("call", [launch_uefn, launch_uefn_project, close_uefn, restart_uefn_project])
+@pytest.mark.parametrize("call", [launch_uefn_project, close_uefn, restart_uefn_project])
 def test_on_a_mac_uefn_calls_point_to_the_pcs_ducky(mac, call) -> None:
     out = call()
     assert out["ok"] is False

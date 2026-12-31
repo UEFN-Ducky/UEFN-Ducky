@@ -1,13 +1,12 @@
-"""Folders, conversations, groups, profiles, duckies, send/cancel. Mixin for PanelApi — methods stay on the PyWebView JS object.
+"""Folders, conversations, groups, stop. Mixin for PanelApi.
 
 Each method is a plain function in ``frontend.ui_web.panel_chats`` that takes the PanelApi
-as ``self``; binding it here keeps its name and signature on the JS API.
+as ``self``.
 """
 
 from __future__ import annotations
 
-from frontend.ui_web.panel_chats import conversations, folders, groups, messages, send, voice
-from frontend.ui_web.panel_chats.send import _sync_composer_selection  # noqa: F401
+from frontend.ui_web.panel_chats import conversations, folders, groups, messages, send
 from frontend.ui_web.panel_chats.messages import TOOL_RESULT_CAP, _cap_tool_results  # noqa: F401
 from frontend.ui_web.panel_chats.groups import _copy_name, _leader_agent_ok  # noqa: F401
 from frontend.ui_web.panel_chats.conversations import _conversation_row  # noqa: F401
@@ -58,31 +57,6 @@ class PanelApiChatsMixin:
     # -- messages and context (panel_chats/messages.py) -------------------------
     load_messages = messages.load_messages
 
-    # -- send and stop (panel_chats/send.py) ------------------------------------
-    send_message = send.send_message
-    run_held_messages = send.run_held_messages
-    held_for_model = send.held_for_model
-    continue_interrupted = send.continue_interrupted
-    resend_last_user_message = send.resend_last_user_message
-    rewind_to_message = send.rewind_to_message
+    # -- stop (panel_chats/send.py) ---------------------------------------------
     cancel_agent = send.cancel_agent
-    steer_message = send.steer_message
     list_running_agents = send.list_running_agents
-    wait_for_agent_idle = send.wait_for_agent_idle
-
-    # -- voice (panel_chats/voice.py) -------------------------------------------
-    voice_whisper_installed = voice.voice_whisper_installed
-    voice_whisper_install = voice.voice_whisper_install
-    voice_whisper_transcribe = voice.voice_whisper_transcribe
-    voice_transcribe_audio = voice.voice_transcribe_audio
-    voice_create_realtime_token = voice.voice_create_realtime_token
-    voice_win_tts_start = voice.voice_win_tts_start
-    voice_win_tts_voices_start = voice.voice_win_tts_voices_start
-    voice_win_tts_poll = voice.voice_win_tts_poll
-    voice_win_stt_prewarm = voice.voice_win_stt_prewarm
-    voice_win_stt_start = voice.voice_win_stt_start
-    voice_win_stt_poll = voice.voice_win_stt_poll
-    voice_win_stt_stop = voice.voice_win_stt_stop
-    voice_win_stt_cancel = voice.voice_win_stt_cancel
-    voice_open_windows_settings = voice.voice_open_windows_settings
-    voice_summarize_reply = voice.voice_summarize_reply

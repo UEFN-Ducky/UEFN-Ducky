@@ -201,7 +201,7 @@ step 1 without reloading the page; RPC calls queue for up to 30 s.
   channels and the signaling above are unchanged (same `rtc_connect`,
   same `direct_rtc_answer`, same site session check for the logged-in user).
 - A Linux Ducky opens another Ducky of the account (e.g. a Windows PC) in a
-  `remote_ducky_window` with a native window frame: `win_frameless` is
+  `remote_ducky_window` with a native window frame: the frameless window is
   Windows-only, so the page's own title bar buttons are not wired there.
 - The UEFN listener stays loopback-only on every OS; nothing in this
   protocol exposes it.

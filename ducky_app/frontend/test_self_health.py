@@ -264,7 +264,6 @@ def test_free_ducky_memory_stops_leftovers_and_spares_live_work(monkeypatch):
     monkeypatch.setattr(self_health, "_terminate", lambda pid, name: (stopped.append(pid), True)[1])
     monkeypatch.setattr(self_health, "_running_chats", lambda: {"busy-chat"})
     monkeypatch.setattr(self_health, "_trim_caches", lambda: 0.0)
-    monkeypatch.setattr(self_health, "_trim_webview", lambda beat: "")
     monkeypatch.setattr(self_health, "_stop_idle_plugin_workers", lambda: [])
 
     class _Terms:
@@ -329,7 +328,6 @@ def test_idle_plugin_workers_are_stopped_and_busy_or_foreign_ones_are_not(monkey
     monkeypatch.setattr(self_health, "_trim_caches", lambda: 0.0)
     monkeypatch.setattr(self_health, "_close_idle_terminals", lambda running: [])
     monkeypatch.setattr(self_health, "_stop_abandoned_sandboxes", lambda running: [])
-    monkeypatch.setattr(self_health, "_trim_webview", lambda beat: "")
     out = self_health.free_ducky_memory()
     assert stopped == [11, 12]
     assert out["did"] == ["2 idle Forge workers"] and out["freed_mb"] >= 1750

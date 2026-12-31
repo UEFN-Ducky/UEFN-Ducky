@@ -3,7 +3,7 @@ import base64
 from types import SimpleNamespace
 
 from backend.store import db
-from backend.store.repos import chat_display, chats
+from backend.store.repos import chats
 from frontend.ui_web import chat_rows
 from frontend.ui_web.chats import conversations as pc, saves
 from frontend.ui_web.panel_api import PanelApi
@@ -57,38 +57,6 @@ def test_large_single_turn_pages_do_not_open_offscreen_parts():
         db.connect().set_trace_callback(None)
 
 
-def test_read_snapshot_survives_concurrent_writer():
-    import threading
-    chats.conv_save('_no_project', {'id': 'snapshot'}, messages=[{'role': 'user', 'text': str(i)} for i in range(70)])
-    ready, go, written = threading.Event(), threading.Event(), threading.Event()
-    errors = []
-    def write():
-        try:
-            from backend.store import account_rows
-            account_rows.ready(account_rows.current())
-            db.connect()
-            ready.set()
-            assert go.wait(10)
-            chats.conv_save('_no_project', {'id': 'snapshot'}, messages=[{'role': 'user', 'text': 'new'}])
-            written.set()
-        except Exception as exc:
-            errors.append(exc)
-        finally:
-            db.close_thread_connections()
-    worker = threading.Thread(target=write)
-    worker.start()
-    assert ready.wait(10)
-    reader = chat_display.display_messages('snapshot')
-    assert next(reader)[2]['text'] == '69'
-    go.set()
-    assert written.wait(5)
-    rest = [m['text'] for _, _, m in reader]
-    worker.join(5)  # test teardown's TRUNCATE waits for readers, unlike the write
-    assert not worker.is_alive() and not errors
-    assert rest == [str(i) for i in range(68, -1, -1)]
-    assert api().load_messages('snapshot', limit=50)[0]['text'] == 'new'
-
-
 def test_display_image_uses_url_but_provider_and_resend_receive_original(tmp_path, monkeypatch):
     from frontend.ui_web import conversation_attachments as att
     from backend.agent.attachments import parse_attachment_dict
@@ -123,11 +91,3 @@ def test_page_keeps_live_checkpoint_and_flushes_queued_save(monkeypatch):
     assert rows[-1]['live_run'] and not rows[-1].get('incomplete')
     assert [r['role'] for r in rows] == ['user', 'tool', 'assistant']
     assert len(pc.load_conversation(conv.id).messages) == 2
-
-
-def test_display_does_not_read_another_accounts_messages(monkeypatch):
-    from backend.store import account_rows
-    chats.conv_save('_no_project', {'id': 'private'}, messages=[{'role': 'user', 'text': 'private'}])
-    monkeypatch.setattr(account_rows, 'current', lambda: 'different-account')
-    monkeypatch.setattr(chat_display, '_display_message', lambda *a: (_ for _ in ()).throw(AssertionError('decoded private row')))
-    assert list(chat_display.display_messages('private')) == []

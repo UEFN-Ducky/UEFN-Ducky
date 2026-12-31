@@ -87,54 +87,6 @@ def test_prune_drops_old_entries(monkeypatch, tmp_path):
     assert report["total_input"] == 20
 
 
-def test_ducky_usage_report(monkeypatch, tmp_path):
-    monkeypatch.setattr(pul, "default_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(pul, "_conv_lookup", lambda: {})
-    monkeypatch.setattr(
-        "frontend.ui_web.chats.conversations.list_all_conversation_metadata",
-        lambda: [
-            SimpleNamespace(
-                id="c1",
-                title="Build",
-                ducky_name="Builder",
-                updated=100.0,
-                group_members=[],
-            ),
-            SimpleNamespace(
-                id="c2",
-                title="Other",
-                ducky_name="Coder",
-                updated=50.0,
-                group_members=[],
-            ),
-        ],
-    )
-    now = time.time()
-    pul.log_call(
-        provider="anthropic",
-        model="m",
-        input_tokens=100,
-        output_tokens=10,
-        conv_id="c1",
-        ducky_label="Builder",
-        ts=now,
-    )
-    pul.log_call(
-        provider="anthropic",
-        model="m",
-        input_tokens=50,
-        output_tokens=5,
-        conv_id="c2",
-        ducky_label="Coder",
-        ts=now,
-    )
-    report = pul.ducky_usage_report("Builder", days=7)
-    assert report["chat_count"] == 1
-    assert report["call_count"] == 1
-    assert report["total_input"] == 100
-    assert report["chats"][0]["conv_id"] == "c1"
-
-
 def test_record_coding_agent_usage_writes_ledger(monkeypatch, tmp_path):
     """CLI coding agents skip make_provider — record_coding_agent_usage writes the ledger."""
     from backend.agent.coding_agents.runner import record_coding_agent_usage

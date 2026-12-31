@@ -1,7 +1,7 @@
 """A plugin's Settings rows (its secrets, Allowed models, the secret Test button) answer and
 push from the plugin host (``panel_methods.rs`` -> the sidecar's ``panel_method`` op) as the
-app's ``PanelApiStoreMixin`` did, and stay this-PC only. Each side runs in its own process on
-its own temp app data, signed out."""
+app's panel did (recorded), and stay this-PC only. The host runs in its own process on its own
+temp app data, signed out."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .parity_harness import PythonBackend
 from .test_plugins_panel_methods import APP, DRIVER, _env
 
 CALLS = [
@@ -27,13 +28,13 @@ CALLS = [
 ]
 
 
-def _run(side: str, tmp: Path) -> list[dict]:
+def _run(tmp: Path) -> list[dict]:
     env = _env(tmp)
     folder = tmp / "UEFN-Ducky" / "uefn_plugins" / "kit"
     folder.mkdir(parents=True, exist_ok=True)
     manifest = {"id": "kit", "label": "kit", "version": "1.0.0", "secret_keys": ["KIT_KEY", "duckyos_account"]}
     (folder / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
-    done = subprocess.run([sys.executable, "-c", DRIVER, side, json.dumps(CALLS)], cwd=APP, env=env,
+    done = subprocess.run([sys.executable, "-c", DRIVER, json.dumps(CALLS)], cwd=APP, env=env,
                           capture_output=True, text=True, timeout=120)
     line = next((ln for ln in done.stdout.splitlines() if ln.startswith("ROWS")), "")
     assert line, done.stderr[-2000:]
@@ -41,7 +42,8 @@ def _run(side: str, tmp: Path) -> list[dict]:
 
 
 def test_the_host_answers_and_pushes_as_the_app_did(tmp_path) -> None:
-    app, host = _run("app", tmp_path / "app"), _run("host", tmp_path / "host")
+    host = _run(tmp_path / "host")
+    app = PythonBackend().old("app")
     for was, now in zip(app, host, strict=True):
         assert now == was, was["call"]
     # The calls did something: a saved key with its push, and both refusals.

@@ -1,6 +1,6 @@
-"""``panel_chats/{saves,errors}.rs`` against ``chats/saves.py``'s heals and
-``agent_turns/errors.py``'s auto-resume: the same chats, healed by each backend in turn on
-one shared ducky.db, end with the same rows. Skips until the backend serves
+"""``panel_chats/{saves,errors}.rs`` against the heals Python did and
+``agent_turns/errors.py``'s auto-resume: the same chats, healed, end with the rows Python
+left. Skips until the backend serves
 ``/__rs/panel_chats``."""
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import pytest
 
 from backend.store.repos import chats
 from frontend.ui_web.agent_turns import errors, routing
-from frontend.ui_web.chats import saves
 
 _LIST = "_no_project"
 
@@ -62,24 +61,18 @@ def _rows() -> dict:
     """Every chat's rows, with the time a heal wrote left out."""
     out = {}
     for cid in _CHATS:
-        saves.flush_chat_saves(cid)  # Python's heal row goes through the chat writer
         doc = chats.conv_get(cid, with_messages=True) or {}
         out[cid] = [{k: ("T" if k == "ts" and float(v or 0) > 1e6 else v) for k, v in m.items()} for m in doc.get("messages") or []]
     return out
 
 
-def test_dead_turns_heal_alike(rust_store) -> None:
+def test_dead_turns_heal_alike(rust_store, python) -> None:
+    theirs = python.old("heal")
     _seed()
     healed = _rust(rust_store, "heal_orphans", {"project_id": _LIST, "sent_before": 40.0})
     killed = [_rust(rust_store, "heal_killed", {"conv_id": cid, "run_id": rid}) for cid, rid in _KILLED]
-    ours = _rows()
-
-    _seed()
-    theirs_healed = saves.heal_usage_orphaned_turns_for_project(None, sent_before=40.0)
-    theirs_killed = [saves.heal_killed_coding_turn(cid, rid) for cid, rid in _KILLED]
-    assert sorted(healed) == sorted(theirs_healed) == ["orphan"]
-    assert killed == theirs_killed
-    assert ours == _rows()
+    assert healed == ["orphan"]
+    assert [healed, killed, _rows()] == theirs
 
 
 def test_one_automatic_continue_per_ten_minutes(rust_store, monkeypatch) -> None:

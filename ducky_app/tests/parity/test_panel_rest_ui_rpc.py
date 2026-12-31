@@ -31,10 +31,10 @@ def _ids(value: Any, rids: list[str]) -> Any:
 
 
 class _PyTool:
-    """The tool side of the broker in this process."""
+    """Both sides of the broker in this process."""
 
-    def __init__(self, python: Any) -> None:
-        self.python = python
+    def __init__(self, pushed: list[dict]) -> None:
+        self.pushed = pushed
 
     def tool(self, what: str, **body: Any) -> Any:
         from frontend.ui_web import ui_rpc
@@ -53,7 +53,17 @@ class _PyTool:
         return plain(getattr(ui_rpc, what)(*(body[a] for a in args)))
 
     def panel(self, method: str, *args: Any) -> Any:
-        return plain(self.python.call(method, *args))
+        from frontend.ui_web import ui_rpc
+
+        if method == "ui_rpc_active":
+            answer: Any = ui_rpc.mark_active(*args) or True
+        elif method == "ui_rpc_respond":
+            answer = ui_rpc.respond(args[0], args[1] or {})
+            if answer:  # every window hears it is settled
+                self.pushed.append({"type": "ui_rpc_settled", "request_id": args[0]})
+        else:
+            answer = getattr(ui_rpc, method.removeprefix("ui_rpc_"))(*args)
+        return plain((200, {"ok": True, "result": answer}))
 
 
 class _RsTool:
@@ -69,7 +79,7 @@ class _RsTool:
         return plain(self.rust.call(method, *args))
 
 
-def test_requests_claims_answers_and_kept_questions(rust_store, python, monkeypatch):
+def test_requests_claims_answers_and_kept_questions(rust_store, monkeypatch):
     from backend.store.repos import kv
     from frontend.ui_web.agent_turns import push
 
@@ -144,7 +154,7 @@ def test_requests_claims_answers_and_kept_questions(rust_store, python, monkeypa
         kv.delete_doc("workspace_state", "deleted_chat:c3")
         return {"out": _ids(out, rids), "events": _ids(events, rids)}
 
-    theirs = story(_PyTool(python))
+    theirs = story(_PyTool(pushed))
     rust_store.request("/__rs/notify/reset", {})
     ours = story(_RsTool(rust_store))
     assert len(ours["out"]) == len(theirs["out"])
@@ -164,11 +174,12 @@ def test_requests_claims_answers_and_kept_questions(rust_store, python, monkeypa
     assert theirs["events"] == [{"type": "ui_rpc_settled", "request_id": "rid0"}, {"type": "ui_rpc_settled", "request_id": "rid2"}]
 
 
-def test_perf_samples_are_taken(rust_store, python):
+def test_perf_samples_are_taken(rust_store):
     samples = [
         {"kind": "ui_stall", "name": "frame", "duration_ms": 12.5, "panel": "chat", "extra": None},
         {"duration_ms": "7"},
         "not a sample",
     ]
-    for entries in (samples, None, [], "text", {"a": 1}, 5, [{"duration_ms": "slow"}]):
-        assert plain(rust_store.call("report_ui_perf", entries)) == plain(python.call("report_ui_perf", entries)), entries
+    for entries, taken in ((samples, True), (None, True), ([], True), ("text", True), ({"a": 1}, True), (5, False),
+                           ([{"duration_ms": "slow"}], False)):
+        assert rust_store.call("report_ui_perf", entries) == (200, {"ok": True, "result": taken}), entries

@@ -78,9 +78,10 @@ def main() -> None:
             assert pha.prefs_all_get()["translation"]["language"] == "Spanish"
             assert pha.prefs_all_get()["discord"]["showInHeader"] is True
 
-        # llm_start returns immediately; llm_poll finishes without holding bridge .result().
+        # llm_start returns immediately; its job finishes without holding bridge .result().
         import time
         from backend.uefn_plugins.plugin_host.testing import host_patched
+        from frontend.ui_web.bridge_jobs import job_poll
 
         with host_patched("is_plugin_enabled", return_value=True), patch.object(
             pha, "_llm_work", return_value={"ok": True, "text": '{"Hi":"Hola"}'}
@@ -91,13 +92,13 @@ def main() -> None:
             deadline = time.monotonic() + 2.0
             polled: dict = {"pending": True}
             while time.monotonic() < deadline:
-                polled = pha.llm_poll(jid)
+                polled = job_poll(jid)
                 if not polled.get("pending"):
                     break
                 time.sleep(0.01)
             assert polled.get("ok") is True
             assert polled.get("text") == '{"Hi":"Hola"}'
-            assert pha.llm_poll(jid).get("ok") is False  # consumed
+            assert job_poll(jid).get("ok") is False  # consumed
 
     print("test_plugin_host_api: ok")
 

@@ -7,8 +7,6 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from frontend.ui_web.call_pools import CACHE_TTL_S
-
 from .parity_harness import plain
 from .test_workflows_run import _summary
 
@@ -80,7 +78,7 @@ def test_folder_copy_and_move_are_alike(python, rust_store, account):
     _both(python, rust, "copy_workflow_folder", "local", "", "local")
     _both(python, rust, "copy_workflow_folder", "elsewhere", "Tests", "local")
     _both(python, rust, "export_workflow_folder", "local", "")
-    time.sleep(CACHE_TTL_S)  # the app keeps a list read for a second
+    time.sleep(1.0)  # the app keeps a list read for a second
     _both(python, rust, "list_workflows")
 
 
@@ -160,7 +158,7 @@ def test_create_list_run_and_disable_alike(python, rust_store):
     _ok(python, "clear_workflow_runs", "wf-now")
     _ok(rust, "save_workflow", {"id": "wf-off", "name": "Off", "enabled": False, "graph": _cron_graph(1)})
     assert _tick_python() == [] and _tick_rust(rust) == []  # wf-now ran just now; wf-off is off
-    time.sleep(CACHE_TTL_S)
+    time.sleep(1.0)
     _both(python, rust, "list_workflows")
 
 

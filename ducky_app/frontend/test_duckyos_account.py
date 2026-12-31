@@ -109,30 +109,6 @@ def test_auto_apply_store_updates_skips_local() -> None:
     assert calls == ["openai"]
 
 
-def test_store_item_versions_strips_empty_and_keeps_changelog() -> None:
-    from unittest.mock import patch
-
-    from frontend import duckyos_account as acc
-
-    with patch.object(
-        acc,
-        "_store_collect",
-        return_value={
-            "versions": [
-                {"version": "1.1.14", "changelog": "Bot tools.", "created_at": "2026-09-01T00:00:00Z"},
-                {"version": "", "changelog": "skip me"},
-                "nope",
-            ]
-        },
-    ):
-        out = acc.store_item_versions("discord")
-    assert out["ok"] is True
-    assert out["slug"] == "discord"
-    assert out["versions"] == [
-        {"version": "1.1.14", "changelog": "Bot tools.", "created_at": "2026-09-01T00:00:00Z"},
-    ]
-
-
 def test_dispatch_desktop_rpc_allowlist() -> None:
     from frontend.duckyos_account import dispatch_desktop_rpc
 
@@ -698,14 +674,6 @@ def test_waiting_on_the_channel_sends_the_cursor_and_reads_the_answer() -> None:
             acc.wait_desktop_rpc(3)
 
 
-def test_store_item_versions_needs_slug() -> None:
-    from frontend.duckyos_account import store_item_versions
-
-    out = store_item_versions("  ")
-    assert out["ok"] is False
-    assert out["versions"] == []
-
-
 def test_set_agent_caps_stays_on_desktop() -> None:
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -1102,8 +1070,6 @@ def test_a_connection_the_site_closed_is_replaced_not_an_error() -> None:
 if __name__ == "__main__":
     test_pkce_pair_s256()
     test_device_login_polls_until_token()
-    test_store_item_versions_strips_empty_and_keeps_changelog()
-    test_store_item_versions_needs_slug()
     test_set_agent_caps_stays_on_desktop()
     test_tool_blocked_by_caps_see_toggles()
     test_dispatch_desktop_rpc_allowlist()

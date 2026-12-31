@@ -406,20 +406,6 @@ def llm_start(
     return job_start(lambda: _llm_work(pid, system_t, user_t, model_t))
 
 
-def llm_poll(job_id: str) -> dict[str, Any]:
-    """Non-blocking status check for ``llm_start``. Bridge-safe (returns in ms)."""
-    from frontend.ui_web.bridge_jobs import job_poll
-
-    return job_poll(job_id)
-
-
-def llm_cancel(job_id: str) -> dict[str, Any]:
-    """Cancel a pending/running ``llm_start`` job (stops poll waiters)."""
-    from frontend.ui_web.bridge_jobs import job_cancel
-
-    return job_cancel(job_id)
-
-
 def llm_complete(
     plugin_id: str,
     *,
@@ -427,57 +413,13 @@ def llm_complete(
     user: str,
     model: str = "",
 ) -> dict[str, Any]:
-    """Sync wrapper — prefer ``llm_start`` + ``llm_poll`` so the bridge stays free.
-
-    Kept for older callers; still blocks the bridge until done (up to 90s).
-    """
+    """``llm_start`` and wait for its answer: blocks the caller until done (up to 180 s)."""
     from frontend.ui_web.bridge_jobs import job_wait
 
     started = llm_start(plugin_id, system=system, user=user, model=model)
     if not started.get("ok") or not started.get("job_id"):
         return {"ok": False, "error": started.get("error") or "LLM start failed"}
     return job_wait(str(started["job_id"]), timeout=180.0)
-
-
-def translate_batch_start(
-    plugin_id: str,
-    *,
-    language: str,
-    strings: dict[str, Any] | list[Any] | str,
-    model: str = "",
-) -> dict[str, Any]:
-    """Start a UI translate batch on a worker (same path as MCP ``translate_ui_batch``)."""
-    from backend.tools.integrations.translation_service import PLUGIN_ID, run_translate_ui_batch
-    from backend.uefn_plugins.plugin_host.lifecycle import is_plugin_enabled
-    from frontend.ui_web.bridge_jobs import job_start
-
-    pid = _safe_plugin_id(plugin_id)
-    if pid != PLUGIN_ID:
-        return {"ok": False, "error": "translate_batch is only for the translation plugin"}
-    if not is_plugin_enabled(pid):
-        return {"ok": False, "error": f"Plugin {pid!r} disabled"}
-
-    lang = str(language or "").strip()
-    model_t = str(model or "").strip()
-    payload = strings
-
-    def _work() -> dict[str, Any]:
-        return run_translate_ui_batch(
-            lang,
-            payload,
-            model=model_t,
-            write_cache=True,
-            require_enabled=True,
-        )
-
-    return job_start(_work)
-
-
-def translate_batch_poll(job_id: str) -> dict[str, Any]:
-    """Poll ``translate_batch_start`` (non-blocking)."""
-    from frontend.ui_web.bridge_jobs import job_poll
-
-    return job_poll(job_id)
 
 
 def _tts_work(plugin_id: str, text: str, voice_id: str) -> dict[str, Any]:
@@ -503,22 +445,6 @@ def _tts_work(plugin_id: str, text: str, voice_id: str) -> dict[str, Any]:
     out = dict(result)
     out.setdefault("ok", True)
     return out
-
-
-def tts_start(plugin_id: str, *, text: str, voice_id: str = "") -> dict[str, Any]:
-    """Kick off plugin TTS on a worker; returns immediately with job_id."""
-    from frontend.ui_web.bridge_jobs import job_start
-
-    pid = str(plugin_id or "")
-    text_t = str(text or "")
-    voice_t = str(voice_id or "")
-    return job_start(lambda: _tts_work(pid, text_t, voice_t))
-
-
-def tts_poll(job_id: str) -> dict[str, Any]:
-    from frontend.ui_web.bridge_jobs import job_poll
-
-    return job_poll(job_id)
 
 
 def _tts_voices_work(plugin_id: str) -> dict[str, Any]:
@@ -547,17 +473,3 @@ def _tts_voices_work(plugin_id: str) -> dict[str, Any]:
         label = str(item.get("label") or vid).strip()
         voices.append({"id": vid, "label": label or vid})
     return {"ok": True, "voices": voices}
-
-
-def tts_voices_start(plugin_id: str) -> dict[str, Any]:
-    """Kick off dynamic voice listing on a worker; returns immediately with job_id."""
-    from frontend.ui_web.bridge_jobs import job_start
-
-    pid = str(plugin_id or "")
-    return job_start(lambda: _tts_voices_work(pid))
-
-
-def tts_voices_poll(job_id: str) -> dict[str, Any]:
-    from frontend.ui_web.bridge_jobs import job_poll
-
-    return job_poll(job_id)

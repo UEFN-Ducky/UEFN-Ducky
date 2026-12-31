@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import threading
 import uuid
 from types import SimpleNamespace
@@ -71,19 +70,3 @@ def test_checkpoints_save_in_the_host_and_tell_the_app(monkeypatch):
     finally:
         app.close()
         box[0].close()
-
-
-def test_saved_reloads_only_chats_on_screen(monkeypatch):
-    from frontend.ui_web.agent_turns.testing import patch_turns
-
-    reloads: list[str] = []
-    patch_turns(monkeypatch, "notify_context_changed", lambda cid, **kw: reloads.append(cid))
-    panel = SimpleNamespace(_visible_by_viewer={"main": {"shown"}}, _visible_union=lambda: {"shown"})
-    monkeypatch.setitem(sys.modules, "frontend.ui_web.panel_api", panel)
-    for conv_id in ("shown", "hidden"):
-        turns.on_app_frame(None, {"op": "saved", "conv_id": conv_id, "final": True})
-    turns.on_app_frame(None, {"op": "saved", "conv_id": "shown", "final": False})
-    assert reloads == ["shown"]
-    panel._visible_by_viewer = {}  # no window reported yet: every chat counts as shown
-    turns.on_app_frame(None, {"op": "saved", "conv_id": "hidden", "final": True})
-    assert reloads == ["shown", "hidden"]

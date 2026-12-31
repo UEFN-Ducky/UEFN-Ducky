@@ -36,7 +36,5 @@ def test_queue_file_pick_matches(rust_store, tmp_path):
 
 
 @pytest.mark.parametrize("family", ["", "   ", "Bad<Font>", "x" * 81, "'\"'"])
-def test_cache_font_refuses_like_python(rust_store, family):
-    from frontend.ui_web import font_cache
-
-    assert _rust(rust_store, "cache_font", family) == font_cache.cache_google_font(family)
+def test_cache_font_refuses_what_is_no_font_name(rust_store, family):
+    assert _rust(rust_store, "cache_font", family) == {"ok": False, "error": "not a font family name"}

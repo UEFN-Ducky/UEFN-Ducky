@@ -1,9 +1,7 @@
 """A chat's edited files (``files/session_files.rs``, through ``/__rs/files/session_files``):
-the per-message stats, the chat's counts and its file list match ``session_files.py``."""
+the per-message stats and the chat's counts match ``session_files.py``; and its file list."""
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 
 def _call(name: str, args: object, status: str = "success") -> dict:
@@ -33,15 +31,20 @@ _MESSAGES = [
 ]
 
 
-def test_session_files_match_python(rust_store, monkeypatch) -> None:
+def test_session_files_match_python(rust_store) -> None:
     from frontend.ui_web import session_files
-    from frontend.ui_web.chats import conversations
 
-    monkeypatch.setattr(conversations, "load_conversation", lambda _cid: SimpleNamespace(messages=_MESSAGES))
     theirs = {
         "per": [[n, sorted(paths)] for n, paths in map(session_files.message_stats, _MESSAGES)],
         "stats": session_files.session_stats_from_messages(_MESSAGES),
-        "files": session_files.compute_session_files("c1"),
+        "files": [
+            {"path": "Verse/a.verse", "kind": "move"},
+            {"path": "b.md", "kind": "write", "lines_added": 2},
+            {"path": "c.txt", "kind": "create", "lines_added": 1},
+            {"path": "d.verse", "kind": "create"},
+            {"path": "e.txt", "kind": "rename"},
+            {"path": "f/g.txt", "kind": "move"},
+        ],
     }
     status, ours = rust_store.request("/__rs/files/session_files", {"messages": _MESSAGES})
     assert status == 200, ours

@@ -8,7 +8,6 @@ import ctypes
 import pytest
 
 from frontend import busy_pc, gpu_memory, low_memory
-from frontend.ui_web import webview_memory
 
 GB = 1024**3
 
@@ -122,10 +121,3 @@ def test_amd_card_95_percent_full_draws_light(monkeypatch, tmp_path):
     # Light stays on above ROOM_SHARE and ends under it, as on Windows.
     assert busy_pc.light_draw(0.85) is True
     assert busy_pc.light_draw(busy_pc.ROOM_SHARE - 0.01) is False
-
-
-def test_webview_memory_is_a_no_op_on_linux(monkeypatch):
-    monkeypatch.setattr(webview_memory.sys, "platform", "linux")
-    assert not webview_memory.enabled()
-    assert webview_memory.trim_now(object()) is False
-    assert webview_memory.trim_if_bloated(object(), {"webview_gb": 3.0}) is False

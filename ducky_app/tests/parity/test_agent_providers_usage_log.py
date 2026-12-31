@@ -52,6 +52,18 @@ DUCKIES = [
     {"name": "", "profile_id": "", "days": 1},
 ]
 
+# What one ducky's report says of _rows: its chats, or its name on a call, or a group it is in.
+_C1 = {"conv_id": "c1", "title": "Builder chat", "updated": 50.0}
+_C2 = {"conv_id": "c2", "title": "builder", "updated": 70.0}
+_C3 = {"conv_id": "c3", "title": "Team", "updated": 10.0}
+DUCKY_REPORTS = [
+    {"call_count": 4, "total_input": 557, "total_output": 980, "total_cache_read": 233, "total_cache_write": 4, "cost_usd": 0.75, "chats": [_C1, _C3]},
+    {"call_count": 3, "total_input": 507, "total_output": 930, "total_cache_read": 33, "total_cache_write": 4, "cost_usd": 0.75, "chats": [_C2, _C1]},
+    {"call_count": 1, "total_input": 50, "total_output": 50, "total_cache_read": 200, "total_cache_write": 0, "cost_usd": None, "chats": [_C3]},
+    {"call_count": 0, "total_input": 0, "total_output": 0, "total_cache_read": 0, "total_cache_write": 0, "cost_usd": None, "chats": []},
+    {"call_count": 0, "total_input": 0, "total_output": 0, "total_cache_read": 0, "total_cache_write": 0, "cost_usd": None, "chats": []},
+]
+
 
 def _rows(now: float) -> list[dict[str, Any]]:
     """Calls over the last month; no model has a price, so only reported costs count."""
@@ -112,7 +124,6 @@ def test_ledger_rows_and_reports_match(rust, monkeypatch) -> None:  # noqa: F811
             log.reset_usage_context(tokens)
         gateway.append(_no_ts(repo.inserted[0] if repo.inserted else None))
     reports = [log.usage_report(r["provider"], r["days"]) for r in REPORTS]
-    duckies = [log.ducky_usage_report(d["name"], profile_id=d["profile_id"], days=d["days"]) for d in DUCKIES]
 
     status, got = rust.request(
         "/__rs/providers/usage_log",
@@ -123,8 +134,10 @@ def test_ledger_rows_and_reports_match(rust, monkeypatch) -> None:  # noqa: F811
     assert [_no_ts(row) for row in got["gateway"]] == gateway
     for mine, theirs in zip(got["reports"], reports, strict=True):
         assert mine == theirs
-    for mine, theirs in zip(got["duckies"], duckies, strict=True):
-        assert mine == theirs
+    for mine, asked, totals in zip(got["duckies"], DUCKIES, DUCKY_REPORTS, strict=True):
+        assert mine == {
+            "ducky_name": asked["name"].strip(), "profile_id": asked["profile_id"], "days": asked["days"],
+            "chat_count": len(totals["chats"]), "total_tokens": totals["total_input"] + totals["total_output"], **totals}
     # The reports saw calls, costs and cache reads, not only empty days.
     assert reports[0]["call_count"] == 4 and reports[0]["cost_usd"] == 0.75 and reports[0]["cache_hit_rate"] > 0
-    assert reports[1]["call_count"] == 2 and duckies[0]["chat_count"] == 2
+    assert reports[1]["call_count"] == 2

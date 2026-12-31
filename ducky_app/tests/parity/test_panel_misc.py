@@ -121,57 +121,27 @@ def test_no_project_answers_the_same(island, python) -> None:
 
 
 _DOWN = {"online": False, "epic_mcp_online": True}
-_ROUNDS: list[dict[str, Any]] = [
-    {"running": False, "status": {}, "now": 0.0},
-    {"running": False, "status": {}, "now": 5.0},
-    {"running": True, "status": {}, "now": 10.0},
-    {"running": True, "status": _DOWN, "now": 15.0},
-    {"running": True, "status": _DOWN, "now": 20.0},
-    {"running": True, "status": _DOWN, "now": 75.0},
-    {"running": True, "status": _DOWN, "now": 80.0},
-    {"running": True, "status": _DOWN, "now": 195.0},
-    {"running": True, "status": {"online": 1, "epic_mcp_online": True}, "now": 200.0},
-    {"running": True, "status": {"online": True}, "now": 225.0},
-    {"running": True, "status": {"online": True}, "now": 230.0},
-    {"running": True, "status": _DOWN, "now": 235.0},
-    {"running": False, "status": _DOWN, "now": 240.0},
-    {"running": True, "status": _DOWN, "now": 245.0},
-    {"running": True, "status": _DOWN, "now": 305.0},
+# (UEFN runs, the last status, the clock, (asked the listener, status observed, restarts it))
+_ROUNDS: list[tuple[bool, dict[str, Any], float, tuple[bool, dict[str, Any] | None, bool]]] = [
+    (False, {}, 0.0, (True, {}, False)),
+    (False, {}, 5.0, (False, None, False)),
+    (True, {}, 10.0, (True, {}, False)),
+    (True, _DOWN, 15.0, (False, _DOWN, False)),
+    (True, _DOWN, 20.0, (True, _DOWN, False)),
+    (True, _DOWN, 75.0, (True, _DOWN, True)),
+    (True, _DOWN, 80.0, (False, _DOWN, False)),
+    (True, _DOWN, 195.0, (True, _DOWN, True)),
+    (True, {"online": 1, "epic_mcp_online": True}, 200.0, (False, {"online": 1, "epic_mcp_online": True}, False)),
+    (True, {"online": True}, 225.0, (True, {"online": True}, False)),
+    (True, {"online": True}, 230.0, (False, {"online": True}, False)),
+    (True, _DOWN, 235.0, (False, _DOWN, False)),
+    (False, _DOWN, 240.0, (True, {}, False)),
+    (True, _DOWN, 245.0, (True, _DOWN, False)),
+    (True, _DOWN, 305.0, (True, _DOWN, True)),
 ]
 
 
-def _python_rounds(monkeypatch: Any) -> list[dict[str, Any]]:
-    from backend.bridge import revive
-    from frontend.ui_web.lag.uefn_watch import UefnWatch
-
-    class Now:  # the restart runs at once and ends at once
-        def __init__(self, target: Any, args: tuple[Any, ...] = (), **_: Any) -> None:
-            self.run = lambda: target(*args)
-
-        def start(self) -> None:
-            self.run()
-
-    monkeypatch.setattr(revive.threading, "Thread", Now)
-    monkeypatch.setattr(revive.AutoRevive, "_run", staticmethod(lambda port: None))
-    auto, round_ = revive.AutoRevive(), {}
-    seen: list[Any] = []
-    revived: list[bool] = []
-
-    def observe(status: dict[str, Any]) -> None:
-        seen.append(status)
-        revived.append(auto.observe(status, 0, now=round_["now"]))
-
-    watch = UefnWatch(running=lambda: round_["running"], last_status=lambda: round_["status"], refresh=lambda: None, observe=observe, now=lambda: round_["now"])
-    out = []
-    for round_ in _ROUNDS:
-        seen.clear()
-        revived.clear()
-        asked = watch.tick()
-        out.append({"asked": asked, "observed": seen[0] if seen else None, "revive": bool(revived and revived[0])})
-    return out
-
-
-def test_the_uefn_watch_asks_and_restarts_on_the_same_rounds(rust, monkeypatch) -> None:
-    status, ours = rust.request("/__rs/uefn_watch/rounds", {"rounds": _ROUNDS})
-    assert status == 200, ours
-    assert ours == _python_rounds(monkeypatch)
+def test_the_uefn_watch_asks_and_restarts_on_the_right_rounds(rust) -> None:
+    status, rounds = rust.request("/__rs/uefn_watch/rounds", {"rounds": [{"running": r, "status": s, "now": n} for r, s, n, _ in _ROUNDS]})
+    assert status == 200, rounds
+    assert [(r["asked"], r["observed"], r["revive"]) for r in rounds] == [want for *_, want in _ROUNDS]

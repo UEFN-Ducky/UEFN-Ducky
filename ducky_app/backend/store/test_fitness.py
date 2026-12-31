@@ -14,10 +14,6 @@ STORE_DIR = "backend/store"
 
 # path -> reason. Add only with a reason a reviewer accepts.
 ALLOWLIST: dict[str, str] = {
-    "frontend/ui_web/test_shutdown_signals.py": (
-        "a test: its child process holds an uncommitted write on a throwaway WAL database, then "
-        "the test reads it back raw to prove shutdown checkpointed it; ducky.db is never opened"
-    ),
     "tests/parity/test_store_migrate.py": (
         "a test: reads raw the throwaway databases the Python and the Rust migrator each leave, at "
         "every schema version, to compare them"

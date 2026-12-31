@@ -54,14 +54,7 @@ def test_a_failed_beat_retries_soon_not_a_whole_interval() -> None:
     assert beat.beat_once() == pr.beat_interval(SITE_LIVE_S) and beat.failures == 0
 
 
-def test_beats_run_on_their_own_thread_under_300_busy_agents(monkeypatch) -> None:
-    """300 calls of agent work hold every shared pool; the beat still goes out at once."""
-    from frontend.ui_web import call_pools
-
-    monkeypatch.setattr(call_pools, "_pools", {})
-    stop = threading.Event()
-    for _ in range(300):
-        call_pools.submit("list_project_file_paths", stop.wait, 5.0)
+def test_beats_run_on_their_own_thread() -> None:
     beats: list[str] = []
     got = threading.Event()
 
@@ -79,4 +72,3 @@ def test_beats_run_on_their_own_thread_under_300_busy_agents(monkeypatch) -> Non
         assert beats[0] == "remote-presence"
     finally:
         beat.stop()
-        stop.set()

@@ -1142,12 +1142,7 @@ def stop_team(group_id: str, cancel: Callable[[str], Any]) -> dict[str, Any]:
     group's lead (it is often the one stopping its team). Oct 24 2026: stopping a team also
     stopped its lead. Nothing is deleted; members can be started again."""
     from frontend.ui_web.agent_turns.state import is_agent_running
-    from frontend.ui_web.group_orchestrator import (
-        cancel_group_run,
-        group_and_nested_ids,
-        group_members,
-        is_group_conversation,
-    )
+    from frontend.ui_web.group_orchestrator import group_and_nested_ids, group_members, is_group_conversation
     from frontend.ui_web.chats.conversations import load_conversation
 
     gid = (group_id or "").strip()
@@ -1158,7 +1153,6 @@ def stop_team(group_id: str, cancel: Callable[[str], Any]) -> dict[str, Any]:
     ids = group_and_nested_ids(gid)
     stopped: list[str] = []
     for hub_id in ids:
-        cancel_group_run(hub_id)
         hub = load_conversation(hub_id)
         if hub is None:
             continue

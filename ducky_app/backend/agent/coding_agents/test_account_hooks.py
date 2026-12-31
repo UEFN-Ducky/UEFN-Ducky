@@ -60,52 +60,40 @@ def test_env_never_raises(reg, monkeypatch):
     assert runner._account_env("codex") == {}
 
 
-def test_rpc_round_trip(reg, monkeypatch):
+def test_account_round_trip(reg):
     api = PanelApi.__new__(PanelApi)  # the RPCs touch no instance state
-    out = api.add_gateway_account("Codex", "Work", "login")
-    assert out["ok"]
-    work = out["id"]
-    assert api.rename_gateway_account("codex", work, "Office") == {"ok": True}
-    assert api.set_gateway_account("codex", work) == {"ok": True}
-    assert api.set_gateway_account_key("codex", work, "sk-1") == {"ok": True}
+    work = accounts.add_account("codex", "Work", "login")
+    accounts.rename_account("codex", work, "Office")
+    accounts.set_active_account("codex", work)
+    accounts.set_account_key("codex", work, "sk-1")
     assert reg.keys == {f"codex@{work}": "sk-1"}
-    assert api.reorder_gateway_accounts("codex", [work])["ok"]
-    assert api.set_gateway_auto_switch("codex", False)["ok"]
-    listed = api.list_gateway_accounts("codex")
-    assert [a["id"] for a in listed["accounts"]] == [work, "default"]
-    assert listed["accounts"][0]["label"] == "Office" and listed["accounts"][0]["active"]
-    assert listed["auto_switch"] is False
+    accounts.reorder_accounts("codex", [work])
+    accounts.set_auto_switch("codex", False)
+    listed = accounts.list_accounts("codex")
+    assert [a["id"] for a in listed] == [work, "default"]
+    assert listed[0]["label"] == "Office" and listed[0]["active"]
+    assert accounts.auto_switch_enabled("codex") is False
 
     assert api.gateway_account_status("codex", work) == {"ok": True, "status": {"loggedIn": True, "email": "w@x"}}
     assert api.logout_gateway_account("codex", work)["ok"]
     assert reg.calls == [("logout", reg.tmp / "coding_agents" / "accounts" / "codex" / work)]
 
-    spawned: dict = {}
+    login = accounts.account_login("codex", work)
+    assert login["argv"] == ["codex", "login"] and login["env"]["CODEX_HOME"].endswith(work)
 
-    class Mgr:
-        def spawn(self, **kw):
-            spawned.update(kw)
-            return {"ok": True, "session_id": "t1"}
-
-    import frontend.ui_web.terminal as terminal
-
-    monkeypatch.setattr(terminal, "get_terminal_manager", lambda: Mgr())
-    monkeypatch.setattr("frontend.ui_web.panel_api.PanelSettings.load", lambda: SimpleNamespace(uefn_project_root=""))
-    assert api.login_gateway_account("codex", work) == {"ok": True, "session_id": "t1"}
-    assert spawned["command"] == ["codex", "login"] and spawned["env_extra"]["CODEX_HOME"].endswith(work)
-
-    assert api.remove_gateway_account("codex", "default") == {"ok": True}
+    accounts.remove_account("codex", "default")
     assert reg.calls[-1] == ("logout", None)  # the CLI's own login is signed out
-    assert api.set_gateway_account("codex", "nope")["ok"] is False
+    with pytest.raises(KeyError):
+        accounts.set_active_account("codex", "nope")
     assert api.gateway_account_status("openai", "default")["ok"] is False  # no hook
-    assert api.list_gateway_accounts("")["ok"] is False
-    assert api.remove_gateway_account("codex", work) == {"ok": True}
+    assert api.gateway_account_status("", "default")["ok"] is False
+    accounts.remove_account("codex", work)
     assert reg.keys == {}
 
 
 def test_usage_per_account_calls_the_right_hook(reg, monkeypatch):
     api = PanelApi.__new__(PanelApi)
-    work = api.add_gateway_account("codex", "Work", "login")["id"]
+    work = accounts.add_account("codex", "Work", "login")
     out = api.gateway_account_usage("codex", work)
     assert out == {"ok": True, "windows": [{"id": "5h", "label": "5-hour limit", "used": 21.0, "limit": 100.0}]}
     folder = reg.tmp / "coding_agents" / "accounts" / "codex" / work
@@ -120,8 +108,8 @@ def test_usage_per_account_calls_the_right_hook(reg, monkeypatch):
     gw = {"fetch_usage": lambda key, **kw: seen.append((key, kw.get("account"))) or {
         "windows": [{"id": "rpm", "label": "Requests", "used": 1, "limit": 10}]}}
     patch_host(monkeypatch, "get_llm_provider_registration", lambda n: gw if n == "openai" else None)
-    team = api.add_gateway_account("openai", "Team", "key")["id"]
-    api.set_gateway_account_key("openai", team, "sk-team")
+    team = accounts.add_account("openai", "Team", "key")
+    accounts.set_account_key("openai", team, "sk-team")
     assert api.gateway_account_usage("openai", team)["windows"][0]["label"] == "Requests"
     assert seen == [("sk-team", team)]
     gw["fetch_usage"] = lambda key, **kw: 1 / 0
@@ -130,18 +118,15 @@ def test_usage_per_account_calls_the_right_hook(reg, monkeypatch):
     assert api.gateway_account_usage("openai", team)["ok"] is False  # never raises
 
 
-def test_list_shows_login_status_cached_and_keys(reg, monkeypatch):
-    api = PanelApi.__new__(PanelApi)
-    work = api.add_gateway_account("codex", "Work", "login")["id"]
+def test_login_statuses_are_cached_and_never_block(reg, monkeypatch):
+    ids = ["default", accounts.add_account("codex", "Work", "login")]
     asked: list = []
     real = accounts.account_status
     monkeypatch.setattr(accounts, "account_status", lambda a, i: asked.append(i) or real(a, i))
-    listed = api.list_gateway_accounts("codex")
-    assert listed["default"] == "default"
-    status = {a["id"]: a["status"] for a in listed["accounts"]}
-    assert status == {"default": {"loggedIn": False, "email": "w@x"}, work: {"loggedIn": True, "email": "w@x"}}
-    api.list_gateway_accounts("codex")
-    assert sorted(asked) == sorted(["default", work])  # cached: asked once each
+    status = accounts.login_statuses("codex", ids)
+    assert status == {"default": {"loggedIn": False, "email": "w@x"}, ids[1]: {"loggedIn": True, "email": "w@x"}}
+    accounts.login_statuses("codex", ids)
+    assert sorted(asked) == sorted(ids)  # cached: asked once each
 
     import threading
 
@@ -151,16 +136,9 @@ def test_list_shows_login_status_cached_and_keys(reg, monkeypatch):
     import time
 
     t0 = time.monotonic()
-    slow = api.list_gateway_accounts("codex")
-    assert time.monotonic() - t0 < 3 and all(a["status"] is None for a in slow["accounts"])
+    slow = accounts.login_statuses("codex", ids)
+    assert time.monotonic() - t0 < 3 and list(slow.values()) == [None, None]
     gate.set()
-
-    team = api.add_gateway_account("openai", "Team", "key")["id"]
-    api.set_gateway_account("openai", team)
-    api.set_gateway_account_key("openai", team, "sk-team")
-    keys = api.list_gateway_accounts("openai")
-    assert {a["id"]: a["has_key"] for a in keys["accounts"]} == {"default": False, team: True}
-    assert keys["default"] == team
 
 
 def test_browser_login_hook_opens_no_terminal(reg, monkeypatch):
@@ -172,17 +150,15 @@ def test_browser_login_hook_opens_no_terminal(reg, monkeypatch):
         "account_status": lambda d: {"loggedIn": False, "pending": True},
     }
     patch_host(monkeypatch, "get_coding_agent_registration", lambda aid: row if aid == "gemini_cli" else None)
-    import frontend.ui_web.terminal as terminal
-
-    monkeypatch.setattr(terminal, "get_terminal_manager", lambda: 1 / 0)  # never a terminal
     api = PanelApi.__new__(PanelApi)
-    out = api.login_gateway_account("gemini_cli", "default")
-    assert out == {"ok": True, "waiting": True, "message": "Waiting for Google sign-in…"}
+    out = accounts.account_login("gemini_cli", "default")
+    assert out == {"browser": True, "message": "Waiting for Google sign-in…"}
     assert seen == [None]
     assert api.gateway_account_status("gemini_cli", "default")["status"]["pending"] is True
     assert accounts._STATUS[("gemini_cli", "default")][1]["pending"] is True  # the next list sees it
     row["account_browser_login"] = lambda d: {"error": "Gemini CLI isn't installed yet."}
-    assert api.login_gateway_account("gemini_cli", "default") == {"ok": False, "error": "Gemini CLI isn't installed yet."}
+    with pytest.raises(ValueError, match="Gemini CLI isn't installed yet"):
+        accounts.account_login("gemini_cli", "default")
 
 
 def test_the_default_login_opens_the_code_box_not_a_terminal(reg, monkeypatch):
@@ -194,12 +170,8 @@ def test_the_default_login_opens_the_code_box_not_a_terminal(reg, monkeypatch):
         "account_status": lambda d: {"loggedIn": False},
     }
     patch_host(monkeypatch, "get_coding_agent_registration", lambda aid: row if aid == "claude_code" else None)
-    import frontend.ui_web.terminal as terminal
-
-    monkeypatch.setattr(terminal, "get_terminal_manager", lambda: 1 / 0)  # never a terminal
-    api = PanelApi.__new__(PanelApi)
-    assert api.login_gateway_account("claude_code", "default") == {"ok": True, "code_modal": True}
-    other = api.add_gateway_account("claude_code", "Account 2", "login")["id"]
+    assert accounts.account_login("claude_code", "default") == {"code_modal": True}
+    other = accounts.add_account("claude_code", "Account 2", "login")
     assert accounts.account_login("claude_code", other)["argv"] == ["claude"]
     # One sign-in per PC (Antigravity: a code login, no per-account login): every row, and its
     # Default row is a login, not a key (the table read "Antigravity logins (0)").

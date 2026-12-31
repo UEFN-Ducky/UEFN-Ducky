@@ -324,6 +324,16 @@ class PythonBackend:
             _record(self.test_id, key, (0, value))
         return value
 
+    def old(self, name: str, read: Any = None) -> Any:
+        """What a Python function that is gone from the app answered in this test: its golden.
+        ``read()`` asks the function while it is still there (``PARITY_RECORD`` records it)."""
+        self._calls[f"{name}:old"] = n = self._calls.get(f"{name}:old", 0) + 1
+        if read is not None and os.environ.get("PARITY_RECORD"):
+            _record(self.test_id, f"{name}:old#{n}", (0, read()))
+        answer = _replay(self.test_id, f"{name}:old#{n}")
+        assert answer is not None
+        return answer[1]
+
 
 class RustBackend:
     name = "rust"

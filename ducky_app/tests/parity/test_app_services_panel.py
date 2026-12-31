@@ -4,7 +4,6 @@ and ``frontend/support_dump.py``."""
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 import pytest
@@ -115,21 +114,13 @@ def test_welcome_ducky_says_the_same(rust_store):
     assert _probe(rust_store, "welcome_ducky") == {"title": starter.WELCOME_DUCKY_TITLE, "text": starter.WELCOME_DUCKY_TEXT, "tours": list(starter.WELCOME_DUCKY_TOURS)}
 
 
-def _dump_lines(text: str) -> list[str]:
-    # The first line is the clock; the keys line differs on purpose (see support_dump.rs);
-    # ducky.db's size on disk moves with each WAL checkpoint, between the two reads too.
-    lines = [line for line in text.splitlines()[1:] if not line.startswith("Keys: ")]
-    return [re.sub(r", \d+ KB$", ", N KB", line) if line.startswith("Database: ") else line for line in lines]
-
-
-def test_support_dump_says_the_same(rust_store):
+def test_support_dump_holds_the_logs_without_their_keys(rust_store):
     from frontend import error_log
-    from frontend.support_dump import format_support_dump
 
     error_log.record_error("tool", "it failed with Bearer secret-token sk-123456789")
     error_log.record_activity("panel", "opened settings")
-    theirs = _probe(rust_store, "support_dump", max_chars=0)
-    assert _dump_lines(theirs) == _dump_lines(format_support_dump(max_chars=0))
-    assert "secret-token" not in theirs and "[redacted]" in theirs
+    said = _probe(rust_store, "support_dump", max_chars=0)
+    assert "opened settings" in said and "Database: " in said
+    assert "secret-token" not in said and "[redacted]" in said
     cut = _probe(rust_store, "support_dump", max_chars=300)
     assert len(cut) <= 300 and cut.endswith("… truncated — copy Log / Errors for the rest.")

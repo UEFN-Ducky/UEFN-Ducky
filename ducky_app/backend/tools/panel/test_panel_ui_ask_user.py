@@ -115,7 +115,6 @@ def test_a_members_question_also_shows_in_its_leads_chat(monkeypatch):
 
     sent: list[dict] = []
     monkeypatch.setattr(panel_ui, "_resolve_ask_user_conv_id", lambda: "member")
-    monkeypatch.setattr("frontend.ui_web.group_orchestrator.lookup_member_hub", lambda cid: (["group-core"], {}))
     monkeypatch.setattr(permission_prompt, "starter_root", lambda cid: "lead" if cid == "member" else "")
     monkeypatch.setattr("frontend.ui_web.chats.conversations.load_conversation",
                         lambda cid, **_k: SimpleNamespace(ducky_name="Verse Coder", title="Verse Coder"))
@@ -123,10 +122,9 @@ def test_a_members_question_also_shows_in_its_leads_chat(monkeypatch):
     out = json.loads(panel_ui.ducky_ask_user([{"id": "q", "prompt": "Which date format?"}]))
     assert out["ok"] is True
     assert sent[0]["conv_id"] == "member" and sent[0]["lead_conv_id"] == "lead"
-    assert sent[0]["group_ids"] == ["group-core", "lead"]
+    assert sent[0]["group_ids"] == ["lead"]
     assert sent[0]["author"] == {"name": "Verse Coder", "member_conv_id": "member"}
 
     monkeypatch.setattr(panel_ui, "_resolve_ask_user_conv_id", lambda: "lead")
-    monkeypatch.setattr("frontend.ui_web.group_orchestrator.lookup_member_hub", lambda cid: None)
     panel_ui.ducky_ask_user([{"id": "q", "prompt": "Ship it?"}])
     assert "lead_conv_id" not in sent[1] and "group_ids" not in sent[1]

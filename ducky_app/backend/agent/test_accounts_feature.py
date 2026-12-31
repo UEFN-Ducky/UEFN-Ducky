@@ -1,7 +1,7 @@
 """Several accounts and API keys, the way a person uses them.
 
 Each test is one thing someone does or expects, end to end through the real code:
-Settings buttons (PanelApi RPCs) → the key a chat uses (resolve_gateway_credential) →
+Settings buttons (the account store) → the key a chat uses (resolve_gateway_credential) →
 a chat turn (make_provider) → the model picker's buttons (fetch_usage) → a coding
 agent's login folder (runner._account_env). Only the key store and the two plugins
 (an "openai" API gateway, a "codex" CLI) are stand-ins.
@@ -23,9 +23,37 @@ from backend.agent.model_fetch import fetch_usage, reset_usage_cache
 from backend.agent.providers.base import StreamEvent, StreamEventKind
 from backend.uefn_plugins.plugin_host import gateways
 from backend.uefn_plugins.plugin_host.testing import patch_host
-from frontend.ui_web.panel_api import PanelApi
 
 QUOTA = "Error code: 429 - insufficient_quota"
+
+
+def _ok(_nothing: None = None) -> dict:
+    return {"ok": True}
+
+
+class AccountPage:
+    """What each button of the account page and the model picker does to the store."""
+
+    def add_gateway_account(self, provider: str, label: str, kind: str) -> dict:
+        return {"ok": True, "id": accounts.add_account(provider, label, kind)}
+
+    def list_gateway_accounts(self, provider: str) -> dict:
+        return {"accounts": accounts.list_accounts(provider)}
+
+    def set_gateway_account_key(self, provider: str, account: str, key: str) -> dict:
+        return _ok(accounts.set_account_key(provider, account, key))
+
+    def set_gateway_account(self, provider: str, account: str) -> dict:
+        return _ok(accounts.set_active_account(provider, account))
+
+    def set_gateway_auto_switch(self, provider: str, on: bool) -> dict:
+        return _ok(accounts.set_auto_switch(provider, on))
+
+    def remove_gateway_account(self, provider: str, account: str) -> dict:
+        return _ok(accounts.remove_account(provider, account))
+
+    def set_chat_account(self, conv_id: str, provider: str, account: str) -> dict:
+        return _ok(accounts.set_chat_account(provider, conv_id, account))
 
 
 class FakeOpenAI:
@@ -70,7 +98,7 @@ def ducky(tmp_path, monkeypatch):
     monkeypatch.setattr(providers, "gateway_providers", lambda: ("openai",))
     monkeypatch.setattr("frontend.ui_web.provider_usage_log.log_gateway_usage", lambda **_k: None)
     world.codex_home = codex_home
-    world.settings = PanelApi.__new__(PanelApi)  # the account RPCs keep no instance state
+    world.settings = AccountPage()
     return world
 
 
@@ -239,21 +267,21 @@ def test_10_new_chats_use_the_default_and_the_picker_changes_only_this_chat(duck
     work = add_key(ducky, "Work", "sk-work")
     team = add_key(ducky, "Team", "sk-team")
     ducky.settings.set_gateway_account("openai", work)  # Settings: default for new chats
-    assert ducky.settings.get_chat_account("new", "openai") == {
-        "ok": True, "account": work, "label": "Work", "follows_default": True}
+    assert accounts.chat_account("openai", "new") is None  # it follows the default
     assert chat_turn("new") == "reply from sk-work"
 
     assert ducky.settings.set_chat_account("mine", "openai", team) == {"ok": True}  # picker in one chat
-    assert ducky.settings.get_chat_account("mine", "openai")["follows_default"] is False
+    assert accounts.chat_account("openai", "mine") == team
     assert chat_turn("mine") == "reply from sk-team"
     assert chat_turn("other") == "reply from sk-work"  # other chats keep the default
     assert picker_selected() == work
 
     assert ducky.settings.set_chat_account("mine", "openai", "") == {"ok": True}  # follow default
     assert chat_turn("mine") == "reply from sk-work"
-    assert ducky.settings.set_chat_account("mine", "openai", "nope")["ok"] is False
+    with pytest.raises(KeyError):
+        ducky.settings.set_chat_account("mine", "openai", "nope")
 
     ducky.settings.set_chat_account("mine", "openai", team)
     ducky.settings.remove_gateway_account("openai", team)  # removing clears chats on it
-    assert ducky.settings.get_chat_account("mine", "openai")["follows_default"] is True
+    assert accounts.chat_account("openai", "mine") is None
     assert "mine" not in accounts._load().get("chat_accounts", {})

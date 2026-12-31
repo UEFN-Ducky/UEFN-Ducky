@@ -1,4 +1,4 @@
-"""An MCP server's Settings page: its own tools only, each once, and a switch that answers at once."""
+"""MCP servers: each tool is listed once, and a server's switch answers at once."""
 
 from __future__ import annotations
 
@@ -11,42 +11,11 @@ import time
 
 from mcp.types import Tool
 
-from frontend.ui_web import mcp_catalog
-
 pytestmark = pytest.mark.usefixtures("unrestricted_tools")
 
 
 def _tool(name: str) -> Tool:
     return Tool(name=name, description=f"{name} does a thing", inputSchema={"type": "object", "properties": {}})
-
-
-class _Pool:
-    def __init__(self, tools=None, error: Exception | None = None) -> None:
-        self.tools, self.error, self.asked = tools or [], error, []
-
-    async def list_tools_for_plugin(self, plugin_id: str):
-        self.asked.append(plugin_id)
-        if self.error:
-            raise self.error
-        return self.tools
-
-    def run_sync(self, coro, timeout=None):
-        return asyncio.run(coro)
-
-
-def test_a_nested_server_lists_only_its_own_tools(monkeypatch) -> None:
-    pool = _Pool([_tool("site__acl_can"), _tool("site__ops_health")])
-    monkeypatch.setattr("backend.mcp_plugins.client_pool.get_plugin_pool", lambda: pool)
-    out = mcp_catalog.build_server_catalog("site")
-    assert out["ok"] is True and pool.asked == ["site"]
-    assert [t["name"] for t in out["tools"]] == ["site__acl_can", "site__ops_health"] and out["total"] == 2
-
-
-def test_a_server_that_does_not_answer_says_why(monkeypatch) -> None:
-    pool = _Pool(error=TimeoutError("no answer in 45 s"))
-    monkeypatch.setattr("backend.mcp_plugins.client_pool.get_plugin_pool", lambda: pool)
-    out = mcp_catalog.build_server_catalog("site")
-    assert out["ok"] is False and "no answer in 45 s" in out["error"] and out["tools"] == []
 
 
 def test_each_tool_is_listed_once(monkeypatch) -> None:

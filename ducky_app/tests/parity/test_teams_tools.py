@@ -272,34 +272,18 @@ def test_the_swarm_suggestion_is_pythons(rust_store, plan) -> None:
 
 
 def test_a_members_question_card_names_its_hubs_while_its_group_turn_runs(rust_store) -> None:
-    """``panel_ui.ducky_ask_user``'s hub fields: only while the member is registered, and only
-    the parts it has (no answer is made up here: the card itself is the broker's)."""
-    from frontend.ui_web import group_orchestrator as go
-
-    def python_card(conv_id: str) -> dict:
-        payload: dict = {"questions": [{"id": "q"}], "conv_id": conv_id}
-        hub = go.lookup_member_hub(conv_id)
-        if hub:
-            group_ids, author = hub
-            if group_ids:
-                payload["group_ids"] = group_ids
-            if author:
-                payload["author"] = author
-        return payload
-
+    """Only while the member is registered, and only the parts it has (no answer is made up
+    here: the card itself is the broker's)."""
     author = {"name": "Seat", "member_conv_id": "m1", "group_path": ["Kit"]}
-    for member, ids, badge in (("m1", [" hub ", "", "inner"], author), ("m2", [], {})):
-        go.register_member_hub(member, ids, badge)
-        try:
-            theirs = python_card(member)
-        finally:
-            go.unregister_member_hub(member)
+    for member, ids, badge, extra in (("m1", [" hub ", "", "inner"], author, {"group_ids": ["hub", "inner"], "author": author}),
+                                      ("m2", [], {}, {})):
+        payload = {"questions": [{"id": "q"}], "conv_id": member}
         status, ours = rust_store.request("/__rs/agent/teams/hub", {
             "register": {"member_id": member, "group_ids": ids, "author": badge}, "unregister": True,
-            "conv_id": member, "payload": {"questions": [{"id": "q"}], "conv_id": member}})
-        assert status == 200 and ours == theirs, f"rust {ours} != python {theirs}"
+            "conv_id": member, "payload": payload})
+        assert status == 200 and ours == {**payload, **extra}, ours
     status, ours = rust_store.request("/__rs/agent/teams/hub", {"conv_id": "m1", "payload": {"conv_id": "m1"}})
-    assert go.lookup_member_hub("m1") is None and ours == {"conv_id": "m1"}, "a member in no group turn adds nothing"
+    assert status == 200 and ours == {"conv_id": "m1"}, "a member in no group turn adds nothing"
 
 
 def test_the_refusals_are_pythons_words(team, rust_store) -> None:

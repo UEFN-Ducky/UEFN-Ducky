@@ -211,19 +211,11 @@ def on_app_frame(host: Any, frame: dict[str, Any]) -> None:
             turn.done.set()
 
 
-def _on_screen(conv_id: str) -> bool:
-    """Whether some window shows this chat (no window reported yet: all of them do)."""
-    panel = sys.modules.get("frontend.ui_web.panel_api")
-    if panel is None or not getattr(panel, "_visible_by_viewer", None):
-        return True
-    return conv_id in panel._visible_union()
-
-
 def _on_saved(conv_id: str, final: bool) -> None:
     """The host saved this chat. Mid-turn checkpoints need nothing (the window streams the
     turn live; a closed chat reads the database when opened); the turn's final save reloads
     the chat in the windows that show it."""
-    if not final or not conv_id or not _on_screen(conv_id):
+    if not final or not conv_id:
         return
     from frontend.ui_web.agent_turns.push import notify_context_changed
 

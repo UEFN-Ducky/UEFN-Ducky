@@ -38,6 +38,7 @@ frontend.init_unreal  # shipped as data (unified.spec), copied into the island's
 frontend.__main__  # UEFN-Ducky.exe --plugin-host (Rust sidecar.rs)
 backend.plugin_api  # the stable API Store plugins import from
 backend.store.testing  # the store's tests open an older ducky.db with it
+PIL.ImageChops  # Art Studio imports it
 PIL.ImageEnhance  # Ducky's picture library: Store plugins import it (Art Studio, Forge)
 PIL.ImageSequence
 PIL.ImageStat
@@ -50,6 +51,5 @@ backend.uefn_plugins.chat_view
 backend.uefn_plugins.one_module
 backend.uefn_plugins.plugin_app_events
 frontend.remote_tunnel  # the Account plugin up to 1.0.52 imports it
-frontend.native_host.inventory  # read by crates/shim/tests/routing_table.rs
 
 # pending-delete: no entry point imports these

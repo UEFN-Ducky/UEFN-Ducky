@@ -147,7 +147,7 @@ from checked-in samples.
 
 ### Settings → General → App Data → Database
 
-`frontend/store_admin.py` behind three PanelApi methods (`store_overview`,
+`app_services/store_admin.rs` in Ducky-Backend, behind three panel methods (`store_overview`,
 `store_table_preview`, `store_action`): health (size, WAL, schema, SQLite
 version, last integrity result), every table with live row counts and a masked
 row preview (DPAPI blobs, encrypted plugin rows and key-like settings never

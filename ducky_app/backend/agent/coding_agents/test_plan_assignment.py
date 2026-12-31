@@ -290,17 +290,16 @@ print(json.dumps(plans.assigned_plan_view('builder', sys.argv[1])))
 
 def test_open_team_steps_outrank_a_personal_plan(team):
     # Oct 12 2026: a member's private plan hid the step its lead assigned it.
-    from frontend.ui_web.panel_api_settings import PanelApiSettingsMixin
     plans.update_node('coord', 'a', assignee='group-a', project_root=team)
     personal = plans.create_plan('builder', title='Personal', nodes=[
         {'id': 'own', 'content': 'Own work'}
     ], project_root=team, team_check=False)
-    view = PanelApiSettingsMixin().get_plan('builder', project_root=team)['plan']
+    view = plans.load_plan_view('builder', project_root=team)
     assert view['assigned_from']['chat_id'] == 'coord'
     # With no open team step, the personal plan shows.
     plans.update_node('coord', 'a1', status='completed', project_root=team)
     plans.update_node('coord', 'a2', status='completed', project_root=team)
-    view = PanelApiSettingsMixin().get_plan('builder', project_root=team)['plan']
+    view = plans.load_plan_view('builder', project_root=team)
     assert view['id'] == personal['id']
     assert 'assigned_from' not in view
 
@@ -409,7 +408,6 @@ def test_deleted_assigned_node_falls_back_without_changing_master(team, monkeypa
 @pytest.mark.parametrize('backend', ['files', 'db'])
 @pytest.mark.parametrize('binding', ['valid', 'missing', 'deleted_owner', 'ambiguous', 'other_project', 'archived_master'])
 def test_archived_personal_reference_never_masks_canonical_assignment(team, monkeypatch, backend, binding, tmp_path):
-    from frontend.ui_web.panel_api_settings import PanelApiSettingsMixin
     monkeypatch.setenv('DUCKY_STORE_BACKEND_PLANS', backend)
     archived = plans.save_plan({
         'id': 'original-reference-id', 'kind': 'project', 'chat_id': 'builder',
@@ -432,16 +430,16 @@ def test_archived_personal_reference_never_masks_canonical_assignment(team, monk
     root = str(tmp_path / 'separate-project') if binding == 'other_project' else team
     if binding == 'other_project' and backend == 'files':  # the database keeps one per ducky
         plans.save_plan(archived, root)
-    result = PanelApiSettingsMixin().get_plan('builder', project_root=root)
     # The database keeps plans with their duckies: another project finds the same one.
-    if binding == 'valid' or (binding == 'other_project' and plans._use_db()):
-        assert result['plan']['id'] == master['id']
-        assert result['plan']['assigned_from']['node_id'] == 'a'
+    if binding == 'ambiguous':
+        with pytest.raises(ValueError, match='open steps in 2 plans'):
+            plans.load_plan_view('builder', project_root=root)
+    elif binding == 'valid' or (binding == 'other_project' and plans._use_db()):
+        view = plans.load_plan_view('builder', project_root=root)
+        assert view['id'] == master['id']
+        assert view['assigned_from']['node_id'] == 'a'
     else:
-        assert result['plan'] is None
-        if binding == 'ambiguous':
-            assert result['ok'] is False
-            assert 'open steps in 2 plans' in result['error']
+        assert plans.load_plan_view('builder', project_root=root) is None
     assert plans.load_plan('builder', team) == archived
     assert next(p for p in plans.list_plans(team) if p['chat_id'] == 'builder')['status'] == 'archived'
 

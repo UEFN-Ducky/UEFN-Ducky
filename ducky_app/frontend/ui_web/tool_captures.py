@@ -15,7 +15,6 @@ from pathlib import Path
 from frontend.app_paths import resolve_app_data_dir
 from frontend.ui_web.panel_bind import panel_port
 
-_TOOL_CAPTURE_RE = re.compile(r"^tool-captures/([A-Za-z0-9._-]+\.(?:png|jpe?g|webp))$", re.IGNORECASE)
 _MAX_KEEP = 40
 
 
@@ -26,32 +25,11 @@ def tool_captures_dir(*, for_write: bool = False) -> Path:
     return path
 
 
-def tool_captures_re() -> re.Pattern[str]:
-    return _TOOL_CAPTURE_RE
-
-
 def build_tool_capture_url(filename: str) -> str:
     from frontend.ui_web.media_sign import signed_path
 
     name = Path(filename).name
     return f"http://127.0.0.1:{panel_port()}{signed_path('tool-captures', name, name)}"
-
-
-def resolve_tool_capture_path(filename: str) -> Path:
-    name = Path(filename or "").name
-    if not name or name != (filename or "").replace("\\", "/").rsplit("/", 1)[-1]:
-        raise ValueError("Invalid capture name")
-    if not _TOOL_CAPTURE_RE.match(f"tool-captures/{name}"):
-        raise ValueError("Invalid capture name")
-    target = (tool_captures_dir() / name).resolve()
-    root = tool_captures_dir().resolve()
-    try:
-        target.relative_to(root)
-    except ValueError as exc:
-        raise ValueError("Path escapes tool captures") from exc
-    if not target.is_file():
-        raise ValueError("Not a file")
-    return target
 
 
 def _use_db() -> bool:

@@ -24,25 +24,20 @@ def _probe(rust_store: Any, what: str, **body: Any) -> Any:
 
 
 def test_a_voice_is_picked_the_same(rust_store) -> None:
-    from backend.voice.linux_tts import _pick
+    great_britain, eddy = _VOICES
+    for wanted, voice in (("EN-GB", great_britain), ("English (Great Britain) - English (United Kingdom)", great_britain),
+                          ("eddy (english (uk))", eddy), ("Ducky nonexistent voice", None), ("", None)):
+        assert _probe(rust_store, "pick", voices=_VOICES, wanted=wanted) == voice, wanted
 
-    for wanted in ("EN-GB", "English (Great Britain) - English (United Kingdom)", "eddy (english (uk))", "Ducky nonexistent voice", ""):
-        assert _probe(rust_store, "pick", voices=_VOICES, wanted=wanted) == _pick(_VOICES, wanted), wanted
 
-
-def test_say_and_espeak_listings_read_the_same(rust_store, monkeypatch) -> None:
-    import subprocess
-
-    from backend.voice import linux_tts, mac_tts
-
+def test_say_and_espeak_listings_are_read(rust_store) -> None:
     say = "Eddy (English (UK))  en_GB    # Hello! My name is Eddy.\nAlbert              en_US    # Hello!\nnot a voice line\n"
     espeak = ("Pty Language       Age/Gender VoiceName          File                 Other Languages\n"
               " 5  af              --/M      Afrikaans          gmw/af\n 5  en-gb           --/M      English_(Great_Britain) gmw/en\n")
-    listing = {"say": say, "espeak-ng": espeak}
-    # The listing a real engine would print; nothing is run.
-    monkeypatch.setattr(subprocess, "run", lambda argv, **_: subprocess.CompletedProcess(argv, 0, stdout=listing[argv[0]], stderr=""))
-    assert _probe(rust_store, "say_voices", listing=say) == mac_tts._SaySynth().voices()
-    assert _probe(rust_store, "espeak_voices", listing=espeak) == linux_tts._voices("espeak-ng")
+    assert _probe(rust_store, "say_voices", listing=say) == [
+        {"id": "Eddy (English (UK))", "label": "Eddy (English (UK))", "lang": "en-GB"}, {"id": "Albert", "label": "Albert", "lang": "en-US"}]
+    assert _probe(rust_store, "espeak_voices", listing=espeak) == [
+        {"id": "af", "label": "Afrikaans", "lang": "af"}, {"id": "en-gb", "label": "English (Great Britain)", "lang": "en-gb"}]
 
 
 def _wav(channels: int, width: int, rate: int) -> str:
@@ -62,22 +57,23 @@ def test_only_mono_16_khz_pcm_is_taken_for_dictation(rust_store) -> None:
     assert _probe(rust_store, "check_wav", b64=base64.b64encode(b"not audio").decode())["ok"] is False
 
 
-def test_dictation_errors_and_settings_pages_are_pythons(rust_store) -> None:
-    from backend.voice import windows_speech
+def test_dictation_errors_and_settings_pages(rust_store) -> None:
+    unreachable = "Windows speech couldn't reach the speech service."
+    for code, raw, said in (
+        ("mic_privacy", "x", "Windows blocked the microphone. Allow microphone access for desktop apps in Windows Settings."),
+        ("speech_privacy", None, "Windows speech is off. Turn on Online speech recognition in Windows Settings."),
+        ("no_mic", "", "No microphone found. Plug one in or pick it in Windows sound settings."),
+        ("failed", "The text associated with this error code could not be found.\r\n  Boom ", "Boom"),
+        ("failed", None, "Windows speech failed."),
+        ("network", unreachable, unreachable),
+    ):
+        assert _probe(rust_store, "friendly_error", code=code, raw=raw) == said, code
+    for page, uri in (("speech_privacy", "ms-settings:privacy-speech"), ("mic_privacy", "ms-settings:privacy-microphone"),
+                      ("sound_input", "ms-settings:sound"), ("voice_download", "ms-settings:speech"), ("ms-settings:anything", None), ("", None)):
+        assert _probe(rust_store, "settings_uri", page=page) == uri, page
 
-    for code, raw in (("mic_privacy", "x"), ("speech_privacy", None), ("no_mic", ""), ("failed", "The text associated with this error code could not be found.\r\n  Boom "),
-                      ("failed", None), ("network", "Windows speech couldn't reach the speech service.")):
-        assert _probe(rust_store, "friendly_error", code=code, raw=raw) == windows_speech._friendly_error(code, raw), code
-    for page in ("speech_privacy", "mic_privacy", "sound_input", "voice_download", "ms-settings:anything", ""):
-        assert _probe(rust_store, "settings_uri", page=page) == windows_speech._SETTINGS_PAGES.get(page), page
 
-
-def test_the_panel_methods_answer_the_same(rust_store, python, monkeypatch) -> None:
-    from backend.voice import offline_engine
-
-    # Only Rust knows whether its build and this processor can run Parakeet Ultra.
-    available = plain(rust_store.call("voice_whisper_installed"))[1]["result"]["available"]
-    monkeypatch.setattr(offline_engine, "_runs_parakeet", lambda: "parakeet" in available)
+def test_the_panel_methods_answer_the_same(rust_store, python) -> None:
     seen = []
     for backend in (python, rust_store):
         replies = []

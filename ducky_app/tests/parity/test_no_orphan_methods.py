@@ -11,13 +11,9 @@ from pathlib import Path
 
 _APP = Path(__file__).resolve().parents[2]
 _CONTRACT = _APP / "frontend" / "ui_web" / "api_contract.json"
-_WEB = _APP / "frontend" / "ui_web" / "web" / "src"
 _CRATES = _APP.parent / "native_launcher"
 # The launcher answers these itself (window chrome, browser panes, captures).
 _WINDOW_SOURCES = ("crates/shim/src/lib.rs", "app/src/browser_pane.rs", "app/src/capture.rs")
-# The Python window's own wiring (its Tk root and pywebview window) and the sidebar-only layout
-# it had, never called by the page.
-_PYTHON_WINDOW_ONLY = {"bind_tk_root", "bind_window", "get_sidebar_only_saved_bounds", "set_sidebar_only_layout"}
 
 
 def _window_methods() -> set[str]:
@@ -30,7 +26,7 @@ def _window_methods() -> set[str]:
 def test_every_method_the_panel_calls_is_served(rust) -> None:
     assert not rust.serves("no_such_method")
     contract = json.loads(_CONTRACT.read_text(encoding="utf-8"))
-    missing = sorted(m for m in set(contract) - _window_methods() - _PYTHON_WINDOW_ONLY if not rust.serves(m))
+    missing = sorted(m for m in set(contract) - _window_methods() if not rust.serves(m))
     assert missing == [], f"{len(missing)} panel methods answer 404: {missing}"
 
 
@@ -67,8 +63,3 @@ def test_every_method_sent_to_the_plugin_host_has_a_handler() -> None:
     assert {"update_installed_plugins", "tick_plugin_checks", "media_makers"} <= set(sent)  # and the json!({"method" ones
     unknown = sorted(f"{name} ({where})" for name, where in sent.items() if name not in panel_methods.METHODS)
     assert unknown == [], f"the plugin host has no handler for: {unknown}"
-
-
-def test_the_python_window_only_methods_are_never_called_by_the_page() -> None:
-    called = [p.name for p in _WEB.rglob("*.ts*") if any(n in p.read_text(encoding="utf-8") for n in _PYTHON_WINDOW_ONLY)]
-    assert called == [], f"the page calls a method only the deleted Python window had: {called}"

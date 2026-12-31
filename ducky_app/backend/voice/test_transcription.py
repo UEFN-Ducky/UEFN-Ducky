@@ -18,6 +18,13 @@ def _engines(monkeypatch, *, openai_first: bool, offline: dict, openai: dict):
     return seen
 
 
+def test_a_plugins_wav_asks_for_ready_not_for_an_answer(monkeypatch):
+    from backend.uefn_plugins.plugin_host import rust
+
+    monkeypatch.setattr(rust, "call", lambda method, args, timeout: {"ready": False} if method == "voice_whisper_installed" else {"ok": True})
+    assert t._offline_transcribe("AA", False)["code"] == "not_installed"
+
+
 def test_wav_tries_offline_first_and_openai_after(monkeypatch):
     seen = _engines(monkeypatch, openai_first=False, offline={"ok": False, "error": "x"}, openai={"ok": True, "text": "hi"})
     assert t.transcribe_audio("AA", "audio/wav")["text"] == "hi"

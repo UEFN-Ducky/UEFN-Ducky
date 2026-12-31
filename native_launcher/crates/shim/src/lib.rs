@@ -24,7 +24,7 @@ pub const MAX_CALL_LINE: usize = 64 * 1024 * 1024;
 /// Call ids minted by `shim.js`. Backend results with this prefix belong to the page.
 pub const PAGE_ID_PREFIX: &str = "js-";
 
-/// js_api names (from `frontend/ui_web/panel_api_window.py`) that act on the native window,
+/// js_api names (in `frontend/ui_web/api_contract.json`) that act on the native window,
 /// so the launcher answers them without a round trip to the backend.
 pub const WINDOW_NAMES: &[&str] = &[
     "get_window_bounds",

@@ -222,17 +222,6 @@ def test_window_bounds_dock_and_editor_workspace_rows(tmp_path: Path) -> None:
     assert (root / "legacy" / "workspace_state" / "workspace" / "projects" / "Island_abc" / "editor.json").exists()
 
 
-def test_editor_workspace_round_trip(tmp_path: Path, monkeypatch) -> None:
-    from frontend.ui_web import editor_workspace as ew
-
-    monkeypatch.setattr(ew, "_merge_live_focus_windows", lambda snap: snap)
-    payload = {"version": 1, "openTabs": [{"id": "chat:abc", "kind": "chat", "name": "Chat", "chatId": "abc"}],
-               "layout": None, "focusWindows": []}
-    ew.save_editor_workspace(payload, project_root=str(tmp_path / "Proj"))
-    loaded = ew.load_editor_workspace(ew.project_slug(str(tmp_path / "Proj")))
-    assert [t["id"] for t in loaded["openTabs"]] == ["chat:abc"]
-
-
 # --------------------------------------------------------------------------- cache docs
 
 

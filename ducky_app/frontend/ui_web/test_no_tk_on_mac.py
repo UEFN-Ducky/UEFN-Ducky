@@ -8,9 +8,6 @@ import sys
 import pytest
 
 from frontend import boot_report, mac_alert
-from frontend.ui_web import sound_import
-from frontend.ui_web import panel_api  # noqa: F401  (loads panel_api_window without the cycle)
-from frontend.ui_web.panel_api_window import PanelApiWindowMixin
 
 
 @pytest.fixture
@@ -35,9 +32,6 @@ def mac(monkeypatch):
 
 
 def test_no_tkinter_import_on_darwin(mac):
-    assert PanelApiWindowMixin._pick_project_path_standalone(object()) is None
-    with pytest.raises(RuntimeError):
-        sound_import._pick_with_tk()
     assert boot_report._ask_to_send({"message": "x"}) is True
     boot_report.show_now(None, {"message": "the window got stuck"}, reload=lambda: None)
     assert mac["tried"] == []

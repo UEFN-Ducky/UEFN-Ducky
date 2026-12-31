@@ -10,8 +10,6 @@ from typing import Any
 
 import pytest
 
-from frontend.ui_web.call_pools import CACHE_TTL_S
-
 from .parity_harness import plain
 
 _GRAPH = {
@@ -190,8 +188,8 @@ def test_a_workflow_saved_by_one_opens_in_the_other(python, rust_store, account)
     made = _ok(rust, "save_workflow", {"name": "", "graph": {"nodes": [{"id": "c", "type": "start.chat"}]}})["workflow"]
     assert made["name"] == "Untitled"
     _both(python, rust, "get_workflow", made["id"])
-    # The app keeps a list read for a second (call_pools / api::shared); the harness's Python call skips it.
-    time.sleep(CACHE_TTL_S)
+    # The app keeps a list read for a second (api::shared); the harness's Python call skips it.
+    time.sleep(1.0)
     _both(python, rust, "list_workflows")
 
 

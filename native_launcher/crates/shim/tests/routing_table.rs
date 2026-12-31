@@ -1,6 +1,5 @@
-//! The routing table against the Python js_api: every window name the launcher answers
-//! natively must be a real method of `PanelApiWindowMixin`, and the shim must expose the
-//! pywebview surface the page relies on.
+//! The routing table: every window name the launcher answers natively has a native op, and
+//! the shim exposes the pywebview surface the page relies on.
 
 use std::path::PathBuf;
 
@@ -9,24 +8,6 @@ use shim::{is_window_name, native_op, SHIM_JS, WINDOW_NAMES};
 fn repo_file(rel: &str) -> String {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").join(rel);
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-}
-
-fn python_methods(src: &str) -> Vec<String> {
-    src.lines()
-        .filter_map(|l| l.strip_prefix("    def "))
-        .filter_map(|rest| rest.split('(').next())
-        .filter(|n| !n.starts_with('_'))
-        .map(str::to_string)
-        .collect()
-}
-
-#[test]
-fn window_names_are_js_api_methods() {
-    let methods = python_methods(&repo_file("ducky_app/frontend/ui_web/panel_api_window.py"));
-    assert!(methods.len() > 50, "parsed too few methods: {}", methods.len());
-    for name in WINDOW_NAMES {
-        assert!(methods.iter().any(|m| m == name), "{name} is not a js_api method in panel_api_window.py");
-    }
 }
 
 #[test]
@@ -48,15 +29,12 @@ fn backend_names_are_not_window_names() {
 }
 
 #[test]
-fn cacheable_names_are_python_getters_in_the_inventory() {
-    let inv = repo_file("ducky_app/frontend/native_host/inventory.py");
-    // A getter Python gave up when Rust took it is in Rust's method list instead.
+fn cacheable_names_are_backend_methods() {
     let rust = repo_file("native_launcher/crates/server/src/rust_methods.txt");
-    let tokens: std::collections::HashSet<&str> = inv.split_whitespace().chain(rust.split_whitespace()).collect();
+    let tokens: std::collections::HashSet<&str> = rust.split_whitespace().collect();
     for name in shim::cache::CACHEABLE {
-        assert!(tokens.contains(name), "{name} is in neither native_host/inventory.py nor rust_methods.txt");
+        assert!(tokens.contains(name), "{name} is not in rust_methods.txt");
         assert!(!is_window_name(name), "{name}");
-        assert!(!inv.contains(&format!("\"{name}\": \"")), "{name} is a launcher handler");
     }
 }
 

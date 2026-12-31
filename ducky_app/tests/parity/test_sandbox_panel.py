@@ -191,12 +191,15 @@ NOT_CALLED = {
 }
 
 
-def _tab_methods() -> set[str]:
-    """The contract's sandbox and walls methods that Python no longer has."""
-    from frontend.ui_web.panel_api import PanelApi
+# The first Sandbox tab's methods: test_sandbox.py and test_untested_methods.py replay Python's answers.
+_REPLAYED = {"sandbox_status", "sandbox_call", "sandbox_delete", "sandbox_apps", "sandbox_open_folder", "sandbox_relaunch",
+             "sandbox_stop_program"}
 
+
+def _tab_methods() -> set[str]:
+    """The contract's sandbox and walls methods Python never had."""
     names = json.loads(_CONTRACT.read_text(encoding="utf-8"))
-    return {n for n in names if n.startswith(("sandbox_", "walls_", "wsl_")) and not hasattr(PanelApi, n)}
+    return {n for n in names if n.startswith(("sandbox_", "walls_", "wsl_"))} - _REPLAYED
 
 
 def test_every_tab_method_is_called_or_named_with_its_reason() -> None:

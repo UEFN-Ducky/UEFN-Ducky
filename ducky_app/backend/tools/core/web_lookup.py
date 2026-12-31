@@ -710,7 +710,7 @@ def _conversation_settings() -> Any:
     are 50 MB and more. Never saved."""
     try:
         from backend.tools.panel.panel_ui import _resolve_ask_user_conv_id
-        from frontend.chat_store import load_conversation_meta
+        from frontend.ui_web.chats.conversations import load_conversation_meta
 
         cid = _resolve_ask_user_conv_id()
         return load_conversation_meta(cid) if cid else None

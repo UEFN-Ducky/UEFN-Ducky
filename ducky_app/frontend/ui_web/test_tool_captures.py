@@ -4,11 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from frontend.ui_web.tool_captures import (
     build_tool_capture_url,
-    resolve_tool_capture_path,
     save_capture_for_agents,
     save_tool_capture_png,
     tool_captures_dir,
@@ -34,21 +31,8 @@ def test_save_tool_capture_png_returns_media_url_not_base64(tmp_path, monkeypatc
     assert str(saved["media_url"]).startswith("http://127.0.0.1:")
     assert "/tool-captures/" in str(saved["media_url"])
     name = str(saved["filename"])
-    resolved = resolve_tool_capture_path(name)
-    assert resolved.read_bytes() == _PNG
+    assert (tool_captures_dir() / name).read_bytes() == _PNG
     assert build_tool_capture_url(name).endswith(name)
-
-
-def test_resolve_tool_capture_rejects_path_escape(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        "frontend.ui_web.tool_captures.resolve_app_data_dir",
-        lambda for_write=False: tmp_path,
-    )
-    tool_captures_dir(for_write=True)
-    with pytest.raises(ValueError):
-        resolve_tool_capture_path("../secret.png")
-    with pytest.raises(ValueError):
-        resolve_tool_capture_path("not-a-png.txt")
 
 
 def test_save_capture_for_agents_writes_the_chat_folder_only(tmp_path, monkeypatch):

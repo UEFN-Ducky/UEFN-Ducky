@@ -43,9 +43,6 @@ def test_each_builder_is_signed_with_a_secret(secret: None) -> None:
         f"/generated-images/~{_sig('generated-images', 'cat.png')}/cat.png"
     )
     assert _path(tool_captures.build_tool_capture_url("shot.png")) == f"/tool-captures/~{_sig('tool-captures', 'shot.png')}/shot.png"
-    assert _path(project_media.build_project_thumb_url("a b_1")) == (
-        f"/project-thumb/~{_sig('project-thumb', 'a%20b_1')}/a%20b_1"
-    )
     assert _path(project_media.build_project_media_url("art/pic one.png")) == (
         f"/project-media/~{_sig('project-media', 'art%2Fpic%20one.png')}/art%2Fpic%20one.png"
     )
@@ -59,6 +56,5 @@ def test_each_builder_is_unchanged_without_one(no_secret: None) -> None:
     assert _path(conversation_attachments.build_chat_attachment_url("c1", "shot.png")) == "/chat-attachments/c1/shot.png"
     assert _path(generated_images.build_generated_image_url("cat.png")) == "/generated-images/cat.png"
     assert _path(tool_captures.build_tool_capture_url("shot.png")) == "/tool-captures/shot.png"
-    assert _path(project_media.build_project_thumb_url("a b_1")) == "/project-thumb/a%20b_1"
     assert _path(project_media.build_project_media_url("art/pic one.png")) == "/project-media/art%2Fpic%20one.png"
     assert _path(project_media.build_model_media_urls("art/mesh.glb")["media_base_url"]) == "/model-files/art/"

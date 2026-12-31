@@ -191,10 +191,9 @@ def test_a_kept_report_is_sent_once_and_any_report_is_deleted(crash) -> None:
     # A site that says no, or is away: the report stays kept.
     for status in (500, 404, 302):
         crash.site.says({}, status=status, path=ROUTE)
-        for call in crash.calls:
-            crash.fill()
-            assert plain(call("crash_report_send", "kept-20261101-101010")) == [200, {"ok": True, "result": refused}], status
-            assert "kept-20261101-101010.json" in crash.names()
+        crash.fill()
+        assert plain(crash.calls[1]("crash_report_send", "kept-20261101-101010")) == [200, {"ok": True, "result": refused}], status
+        assert "kept-20261101-101010.json" in crash.names()
 
 
 @pytest.fixture

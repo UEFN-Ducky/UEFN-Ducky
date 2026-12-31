@@ -1,6 +1,6 @@
-"""Alerts (``frontend/notifications.py``, ``PanelApi.notify_activity``): both backends
-dedupe the same alerts, show the same notifications (the first at once, the rest as one) and
-send the account the same batch. Neither can tell here whether the person is away, so every
+"""Alerts (``frontend/notifications.py``, the panel's ``notify_activity``): both backends
+dedupe the same alerts and send the account the same batch; Ducky-Backend alone shows them
+(the first at once, the rest as one). Neither can tell here whether the person is away, so every
 alert may push the phone."""
 
 from __future__ import annotations
@@ -29,19 +29,22 @@ def _story(alert, activity, flush) -> list:
     return out
 
 
+def _activity(job: dict) -> bool:
+    """What ``notify_activity`` alerts about: a failure, or work of 20 seconds and more."""
+    from frontend import notifications
+
+    failed = job["phase"] == "error"
+    if not failed and (job["phase"] != "done" or float(job["seconds"]) < notifications.LONG_WORK_S):
+        return False
+    return notifications.alert(job.get("title") or "UEFN Ducky", "Failed." if failed else "Finished.",
+                               level="error" if failed else "ok", detail=job.get("detail") or "")
+
+
 def test_alerts_dedupe_and_batch_the_same(fake, login, rust_store, monkeypatch):
     from frontend import notifications
-    from frontend.ui_web.panel_api import PanelApi
 
     monkeypatch.setattr(notifications, "_idle_seconds", lambda: None)
-    monkeypatch.setattr(notifications, "_app_in_front", lambda: False)
-    toasts: list = []
-    show = lambda title, text, _click: toasts.append([title, text]) or True  # noqa: E731 - nothing on this PC's screen
-    monkeypatch.setattr(notifications, "mac_toast", show)  # macOS binds its own over any other
-    monkeypatch.setattr(notifications, "_toast_fn", None)
-    notifications.bind_desktop(show, None)
     login({"base_url": fake.url + "/", **_DEVICE})
-    panel = PanelApi.__new__(PanelApi)
 
     def rs(what: str, **body: Any) -> Any:
         status, reply = rust_store.request(f"/__rs/notify/{what}", body)
@@ -54,14 +57,14 @@ def test_alerts_dedupe_and_batch_the_same(fake, login, rust_store, monkeypatch):
 
     notifications.reset_for_tests()
     fake.calls.clear()
-    ours = _story(lambda **a: notifications.alert(a.pop("title"), a.pop("status"), **a), panel.notify_activity, notifications.flush_for_tests)
+    ours = _story(lambda **a: notifications.alert(a.pop("title"), a.pop("status"), **a), _activity, notifications.flush_for_tests)
     our_batches = sent()
     rs("reset")
     fake.calls.clear()
     theirs = _story(lambda **a: rs("alert", **a), lambda job: rs("notify_activity", job=job), lambda: rs("flush"))
     assert theirs == ours
     assert sent() == our_batches
-    assert [[t["title"], t["text"]] for t in rs("shown")] == toasts
+    toasts = [[t["title"], t["text"]] for t in rs("shown")]
     assert toasts[0] == ["Chat one", "Which map?"] and toasts[1][0] == "7 updates" and len(toasts) == 2, toasts
     assert ours == [True, False, True, True, True, True, False, True, True, True, False]
     items = our_batches[0]["items"]
@@ -69,4 +72,3 @@ def test_alerts_dedupe_and_batch_the_same(fake, login, rust_store, monkeypatch):
     assert items[1]["level"] == "info" and len(items[1]["title"]) == 80
     rs("reset")
     notifications.reset_for_tests()
-    notifications.bind_desktop(None, None)

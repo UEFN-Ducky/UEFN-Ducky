@@ -69,15 +69,7 @@ def test_children_never_run_the_launcher_or_carry_backend(install, monkeypatch) 
 
 
 def test_agent_hosts_start_through_the_one_supervisor_entry() -> None:
-    """Both modes reach agent hosts by ``turns._supervisor`` -> ``supervisor.start``; the backend
-    never builds a supervisor or host argv of its own."""
+    """Agent hosts are reached by ``turns._supervisor`` -> ``supervisor.start``."""
     here = Path(__file__).resolve().parent
     turns = (here / "agent_host" / "turns.py").read_text(encoding="utf-8")
     assert "supervisor.get() or supervisor.start(" in turns
-    for path in (here / "native_host").glob("*.py"):
-        if path.name.startswith("test_"):
-            continue
-        text = path.read_text(encoding="utf-8")
-        assert "Supervisor(" not in text, path.name
-        assert "agent-host" not in text, path.name
-        assert "host_argv" not in text, path.name

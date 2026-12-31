@@ -1,17 +1,11 @@
-"""The window, focus windows and tabs in Rust (``port_window/``): tab ownership matches
-``tab_registry.py`` and ``PanelApi.focus_tab``/``claim_tab``; a window's text caret matches
-``window_view.text_focus``; focus windows keep their tab groups in Rust; what only the window
-can do is sent to it as an event, read here from the backend's own output. No stand-in for a
+"""The window, focus windows and tabs in Rust (``port_window/``): tab ownership and
+claims; a window's text caret; focus windows keep their tab groups; what only the window can do is sent to it as an event, read here from the backend's own output. No stand-in for a
 second program: until 1.2.553 one answered here for a Python window the app no longer had."""
 
 from __future__ import annotations
 
 import json
 from typing import Any
-
-import pytest
-
-from .parity_harness import PythonBackend
 
 # Rust's own focus-window calls (``port_window/focus.rs``): any page may make these.
 FOCUS = (
@@ -47,91 +41,37 @@ def _result(answer) -> Any:
     return reply.get("result")
 
 
-@pytest.fixture
-def registry():
-    from frontend.ui_web import tab_registry
-
-    tab_registry._window_tabs.clear()
-    tab_registry._tab_claims.clear()
-    yield tab_registry
-    tab_registry._window_tabs.clear()
-    tab_registry._tab_claims.clear()
-
-
-def test_tab_owners_follow_reports_claims_and_staleness(rust_store, registry):
-    import time
-
+def test_tab_owners_follow_reports_claims_and_staleness(rust_store):
+    owner = lambda tab, exclude="": _probe(rust_store, "owner", tab_id=tab, exclude=exclude)  # noqa: E731
     _probe(rust_store, "reset")
-
-    def python_story() -> list:
-        registry.report_open_tabs("main", ["chat:a", "file:x", ""])
-        registry.report_open_tabs("focus-1", ["chat:b"])
-        out = [registry.find_tab_owner("chat:a"), registry.find_tab_owner("chat:a", "main"), registry.find_tab_owner("chat:b")]
-        registry.claim_tab("chat:a", "focus-1")
-        out += [registry.find_tab_owner("chat:a"), registry.find_tab_owner("chat:a", "focus-1")]
-        registry.report_open_tabs("focus-1", ["chat:b"])  # the claimed tab was closed there
-        out.append(registry.find_tab_owner("chat:a"))
-        registry.report_open_tabs("focus-2", ["chat:c"])
-        registry._window_tabs["focus-2"] = (time.time() - 31, {"chat:c"})
-        out.append(registry.find_tab_owner("chat:c"))
-        registry.drop_window("main")
-        out += [registry.find_tab_owner("file:x"), registry.find_tab_owner("nope")]
-        return out
-
-    def rust_story() -> list:
-        owner = lambda tab, exclude="": _probe(rust_store, "owner", tab_id=tab, exclude=exclude)  # noqa: E731
-        _probe(rust_store, "report", window_id="main", tab_ids=["chat:a", "file:x", ""])
-        _probe(rust_store, "report", window_id="focus-1", tab_ids=["chat:b"])
-        out = [_result(rust_store.call("get_tab_owner", "chat:a")), owner("chat:a", "main"), owner("chat:b")]
-        assert _result(rust_store.call("claim_tab", "chat:a", "focus-1")) is None
-        out += [owner("chat:a"), owner("chat:a", "focus-1")]
-        _probe(rust_store, "report", window_id="focus-1", tab_ids=["chat:b"])
-        out.append(owner("chat:a"))
-        _probe(rust_store, "report", window_id="focus-2", tab_ids=["chat:c"], age=31)
-        out.append(owner("chat:c"))
-        _probe(rust_store, "drop", window_id="main")
-        out += [owner("file:x"), _result(rust_store.call("get_tab_owner", "nope"))]
-        return out
-
-    ours = python_story()
-    assert rust_story() == ours
-    assert ours == ["main", "", "focus-1", "focus-1", "", "main", "", "", ""]
+    _probe(rust_store, "report", window_id="main", tab_ids=["chat:a", "file:x", ""])
+    _probe(rust_store, "report", window_id="focus-1", tab_ids=["chat:b"])
+    assert [_result(rust_store.call("get_tab_owner", "chat:a")), owner("chat:a", "main"), owner("chat:b")] == ["main", "", "focus-1"]
+    assert _result(rust_store.call("claim_tab", "chat:a", "focus-1")) is None
+    assert [owner("chat:a"), owner("chat:a", "focus-1")] == ["focus-1", ""]
+    _probe(rust_store, "report", window_id="focus-1", tab_ids=["chat:b"])  # the claimed tab was closed there
+    assert owner("chat:a") == "main"
+    _probe(rust_store, "report", window_id="focus-2", tab_ids=["chat:c"], age=31)
+    assert owner("chat:c") == ""
+    _probe(rust_store, "drop", window_id="main")
+    assert [owner("file:x"), _result(rust_store.call("get_tab_owner", "nope"))] == ["", ""]
 
 
-def test_focus_tab_and_claim_answer_as_python(rust_store, registry, monkeypatch):
-    from frontend.ui_web import focus_windows
-
-    python = PythonBackend()
-    pushed: list = []
-    python.api._push = pushed.append
-    python.api._window = None
-    monkeypatch.setattr(focus_windows, "raise_window", lambda _wid: None)
+def test_focus_tab_and_claim(rust_store):
     _probe(rust_store, "reset")
-
-    def story(call, report) -> list:
-        report("focus-1", ["chat:b"])
-        out = [
-            _result(call("focus_tab", "chat:b", "main")),
-            _result(call("focus_tab", "chat:b", "focus-1")),
-            _result(call("focus_tab", "chat:z")),
-            _result(call("claim_tab", "chat:z", "")),
-            _result(call("get_tab_owner", "chat:z")),
-            _result(call("focus_tab", "chat:z", "focus-1")),
-        ]
-        return out
-
-    ours = story(python.call, registry.report_open_tabs)
-    theirs = story(rust_store.call, lambda wid, tabs: _probe(rust_store, "report", window_id=wid, tab_ids=tabs))
-    assert theirs == ours
-    assert ours[0] == {"ok": True, "window_id": "focus-1"} and ours[1]["ok"] is False and ours[4] == "main"
-    assert [p["type"] for p in pushed] == ["tab_focus_request", "tab_claimed", "tab_focus_request"]
+    _probe(rust_store, "report", window_id="focus-1", tab_ids=["chat:b"])
+    call = lambda method, *args: _result(rust_store.call(method, *args))  # noqa: E731
+    assert call("focus_tab", "chat:b", "main") == {"ok": True, "window_id": "focus-1"}
+    assert call("focus_tab", "chat:b", "focus-1")["ok"] is False
+    assert call("focus_tab", "chat:z")["ok"] is False
+    call("claim_tab", "chat:z", "")
+    assert call("get_tab_owner", "chat:z") == "main"
+    assert call("focus_tab", "chat:z", "focus-1") == {"ok": True, "window_id": "main"}
 
 
-def test_a_window_caret_reads_as_python(rust_store):
-    from frontend.window_view import text_focus
-
+def test_no_caret_in_a_window_that_is_none(rust_store):
     for hwnd in ("1", "999999999", "-"):
-        assert _result(rust_store.call("window_text_focus", hwnd)) == text_focus(hwnd), hwnd
+        assert _result(rust_store.call("window_text_focus", hwnd)) is False, hwnd
 
 
 def test_exit_reaches_the_window_that_ends_ducky(rust_store):
@@ -141,19 +81,15 @@ def test_exit_reaches_the_window_that_ends_ducky(rust_store):
     assert _sent_to_the_window(rust_store, "exit") == {}
 
 
-def test_window_views_are_rusts_and_list_the_screens_as_python(rust_store):
+def test_window_views_list_the_screens(rust_store):
     """The native app has no desktop shell: a forwarded list reached nobody and the phone
     saw no screens or windows (Dec 2026)."""
     import sys
 
-    from frontend.window_view import list_window_views
-
     got = _result(rust_store.call("list_window_views"))
     assert isinstance(got, list)
     if sys.platform == "win32":
-        screens = [r for r in got if r["kind"] in ("desktop", "monitor")]
-        assert screens == [r for r in list_window_views() if r["kind"] in ("desktop", "monitor")]
-        assert screens[0]["id"] == "desktop"
+        assert got[0] == {"id": "desktop", "title": "Entire desktop", "kind": "desktop"}
 
 
 def test_reach_matches_pythons_deny_lists(rust_store):

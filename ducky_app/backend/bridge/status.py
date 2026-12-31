@@ -323,7 +323,7 @@ def fetch_listener_status(
     else:
         status_text = "Offline — open UEFN + deploy listener"
         if uefn_open:
-            # Ducky links by itself (frontend/ui_web/lag/uefn_watch.py): nothing to press.
+            # Ducky links by itself (Rust: panel_misc/uefn_watch.rs): nothing to press.
             status_text = "Offline — UEFN is open; Ducky links to it by itself about a minute after the island loads"
         if beta.get("listener_init_race"):
             status_text = "Offline — listener init race; stay on workspace_*; reload_listener once"
