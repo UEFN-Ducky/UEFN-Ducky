@@ -173,13 +173,33 @@ async fn ducky_terminal_open(args: Value, who: Value) -> Value {
     reply(&args, &out)
 }
 
+/// A new terminal for a command sent to one Ducky closed by itself: the same chat, shell and
+/// folder. None: it is open, was closed by someone, belongs to another chat, or its folder is
+/// gone.
+async fn reopen(api: &Arc<Api>, session_id: &str, chat: &str) -> Option<String> {
+    if MANAGER.get(session_id).is_some() {
+        return None;
+    }
+    let (shell, folder) = MANAGER.closed_by_ducky(session_id, chat)?;
+    if !tokio::fs::metadata(&folder).await.is_ok_and(|at| at.is_dir()) {
+        return None;
+    }
+    let opened = MANAGER.spawn_with_owner(api, &shell, &folder, "", true, chat, true, false, true, "", &[]).await;
+    opened["session_id"].as_str().filter(|id| !id.is_empty()).map(String::from)
+}
+
 async fn ducky_terminal_run(args: Value, who: Value) -> Value {
-    let session_id = arg_str(&args, "session_id").trim().to_string();
+    let mut session_id = arg_str(&args, "session_id").trim().to_string();
     let command = arg_str(&args, "command");
     let hidden = hides_output(&command);
     if !hidden.is_empty() {
         return reply(&args, &json!({"ok": false, "error": hidden, "session_id": session_id}));
     }
+    let chat = chat(&args, &who);
+    let closed_id = match app() {
+        Ok(api) => reopen(api, &session_id, &chat).await.map(|new| std::mem::replace(&mut session_id, new)),
+        Err(_) => None,
+    };
     let cwd = MANAGER.get(&session_id).map(|session| session.cwd.clone()).unwrap_or_default();
     let sandboxes = crate::sandbox::paths::root();
     let refused = sandbox_refusal(&cwd, &sandboxes, &command);
@@ -190,7 +210,6 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
         Ok(api) => api,
         Err(out) => return reply(&args, &out),
     };
-    let chat = chat(&args, &who);
     let auto = auto_approved(&who, &chat, &command).await;
     let background = arg_bool(&args, "background");
     let wait = args.get("wait").is_none_or(|_| arg_bool(&args, "wait"));
@@ -217,6 +236,12 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
         if !hint.is_empty() {
             out["hint"] = json!(hint);
         }
+    }
+    if let Some(closed_id) = closed_id {
+        out["session_id"] = json!(session_id);
+        out["reopened"] = json!(format!(
+            "Terminal {closed_id} had closed by itself, so this ran in a new one in the same folder: use session_id {session_id} from now on. Variables and an activated environment from before are gone."
+        ));
     }
     if background && !chat.is_empty() && out.get("ok").is_some_and(truthy) {
         out["when_done"] = json!("Ducky messages this chat when it ends and starts you again: go on with other work or end the turn; no waiting loop.");
@@ -308,11 +333,15 @@ async fn ducky_terminal_list(args: Value, _who: Value) -> Value {
     reply(&args, &json!({"sessions": MANAGER.list()}))
 }
 
-async fn ducky_terminal_close(args: Value, _who: Value) -> Value {
-    let out = match app() {
-        Ok(api) => MANAGER.kill(api, arg_str(&args, "session_id").trim(), true),
+async fn ducky_terminal_close(args: Value, who: Value) -> Value {
+    let session_id = arg_str(&args, "session_id").trim().to_string();
+    let mut out = match app() {
+        Ok(api) => MANAGER.kill(api, &session_id, true),
         Err(out) => out,
     };
+    if out["ok"] != true && MANAGER.closed_by_ducky(&session_id, &chat(&args, &who)).is_some() {
+        out = json!({"ok": true, "session_id": session_id, "note": "It had closed by itself already."});
+    }
     reply(&args, &out)
 }
 

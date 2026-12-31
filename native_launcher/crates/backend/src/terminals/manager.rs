@@ -801,8 +801,22 @@ struct BusyPush {
     scheduled: bool,
 }
 
+/// An agent's quiet terminal that Ducky closed by itself. The agent still holds its id and
+/// sends its next command there (Dec 30 2026: 195 of 3123 runs).
+struct Gone {
+    session_id: String,
+    chat: String,
+    shell: String,
+    folder: String,
+}
+
+/// So many closed terminals are remembered, the newest.
+const GONE_KEPT: usize = 200;
+
 #[derive(Default)]
 pub struct Manager {
+    /// The agents' terminals Ducky closed by itself ([`Gone`]).
+    gone: Mutex<Vec<Gone>>,
     sessions: Mutex<Vec<Entry>>,
     pending: Mutex<Vec<Arc<Pending>>>,
     held: Mutex<HashSet<String>>,
@@ -1461,6 +1475,36 @@ impl Manager {
         json!({"ok": true, "session_id": session_id})
     }
 
+    /// Close an agent's quiet terminal, and remember where it was for its chat's next command
+    /// ([`Self::closed_by_ducky`]). One without a reuse key (an online or service one) is not
+    /// opened again by itself.
+    fn close_quiet(&self, api: &Api, session_id: &str) -> bool {
+        let was = locked(&self.sessions).iter().find(|entry| entry.session.id == session_id).and_then(|entry| {
+            let (chat, shell, folder, ..) = entry.reuse_key.as_ref()?;
+            Some(Gone { session_id: session_id.to_string(), chat: chat.clone(), shell: shell.clone(), folder: folder.clone() })
+        });
+        if self.kill(api, session_id, true)["ok"] != true {
+            return false;
+        }
+        if let Some(was) = was {
+            let mut gone = locked(&self.gone);
+            if gone.len() >= GONE_KEPT {
+                gone.remove(0);
+            }
+            gone.push(was);
+        }
+        true
+    }
+
+    /// The (shell, folder) of a terminal of `chat` that Ducky closed by itself. None for one the
+    /// person or the agent closed, and for another chat's.
+    pub fn closed_by_ducky(&self, session_id: &str, chat: &str) -> Option<(String, String)> {
+        if chat.is_empty() {
+            return None;
+        }
+        locked(&self.gone).iter().find(|was| was.session_id == session_id && was.chat == chat).map(|was| (was.shell.clone(), was.folder.clone()))
+    }
+
     /// Close every terminal whose start folder `doomed` picks, with what each started (a folder
     /// about to be deleted: Windows keeps one that is a live shell's current folder). Their
     /// sessions, to wait on.
@@ -2021,7 +2065,7 @@ impl Manager {
             // with an hour of its limit left (an outside agent's call, a run left to go on).
             let held = held.contains(&session.id) || session.in_its_time(at);
             let closes = rule(asked.contains(&session.id), held, done, quiet, session.is_busy(), background, children);
-            if closes && self.kill(api, &session.id, true)["ok"] == true {
+            if closes && self.close_quiet(api, &session.id) {
                 closed.push(session.id.clone());
             }
         }
@@ -2063,7 +2107,7 @@ impl Manager {
             if asked.contains(&session.id) || held.contains(&session.id) || session.is_busy() || session.background_alive(procs) != Some(false) {
                 continue;
             }
-            if self.kill(api, &session.id, true)["ok"] == true {
+            if self.close_quiet(api, &session.id) {
                 closed.push(session.id.clone());
             }
         }
@@ -2988,6 +3032,11 @@ mod tests {
         let ended = mgr.close_for_turn_end_with(&api, "chat-a", &empty_procs);
         assert_eq!(ended, vec![sid_chat_idle.clone()]);
         assert!(mgr.get(&sid_chat_idle).is_none());
+        // Its own chat can go on where it was; another chat and a terminal someone closed can't.
+        let (shell, folder) = mgr.closed_by_ducky(&sid_chat_idle, "chat-a").expect("remembered");
+        assert!(!shell.is_empty() && std::path::Path::new(&folder).is_dir(), "{shell} in {folder}");
+        assert!(mgr.closed_by_ducky(&sid_chat_idle, "chat-b").is_none() && mgr.closed_by_ducky(&sid_chat_idle, "").is_none());
+        assert!(mgr.closed_by_ducky(&sid_chat_held, "chat-a").is_none(), "it is still open");
         assert!(mgr.get(&sid_chat_held).is_some());
         assert!(mgr.get(&sid_chat_card).is_some());
         assert!(mgr.get(&sid_chat_busy).is_some(), "a running command survives the turn's end");
