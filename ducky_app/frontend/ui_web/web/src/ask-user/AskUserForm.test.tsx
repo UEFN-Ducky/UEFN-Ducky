@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AskUserForm } from "./AskUserForm";
 import { parseAskUserQuestions } from "./types";
 
-vi.mock("../hooks/usePanelApi", () => ({
-  getApi: () => ({ save_chat_file: vi.fn(async () => ({ ok: true, path: "C:/chat/a.png" })) }),
+const gpu = vi.hoisted(() => ({ allowed: false, call: vi.fn() }));
+vi.mock("../hooks/usePanelApi", async (original) => ({
+  ...(await original<object>()),
+  getApi: () => ({ save_chat_file: vi.fn(async () => ({ ok: true, path: "C:/chat/a.png" })), sandbox_gpu: gpu.call }),
 }));
 
 afterEach(cleanup);
@@ -68,6 +70,30 @@ it("Attach sits in the footer bar, not under the answer box", () => {
   const attach = screen.getByRole("button", { name: /Attach/ });
   expect(attach.closest(".ask-user-footer")).toBeTruthy();
   expect(container.querySelector(".ask-user-options .ask-user-attach-btn")).toBeNull();
+});
+
+it("a GPU question shows the project's own switch, and only the person's Turn on answers it as on", async () => {
+  gpu.call.mockImplementation(async (action: string) => {
+    if (action === "on") gpu.allowed = true;
+    return { ok: true, allowed: gpu.allowed, state: "ready", gpu: "NVIDIA RTX 4070" };
+  });
+  const done = vi.fn();
+  const ask = parseAskUserQuestions([{ id: "gpu_switch", prompt: "May the desktop use your GPU?", options: [{ id: "no", label: "Not now" }] }]);
+  render(<AskUserForm questions={ask} title="" captureKeys={false} chatId="c1" onComplete={done} />);
+  fireEvent.click(await screen.findByRole("switch", {}, { timeout: 4000 }));
+  // The switch alone asks first, in Ducky's words and not the agent's.
+  expect(screen.getByRole("alertdialog").textContent).toContain("outside the sandbox's walls");
+  expect(gpu.call.mock.calls.every(([action]) => action === "look")).toBe(true);
+  expect(done).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
+  await waitFor(() => expect(done).toHaveBeenCalledOnce());
+  expect(gpu.call).toHaveBeenCalledWith("on", "c1");
+  expect(done.mock.calls[0][0].answers.gpu_switch).toMatchObject({ selected: ["on"], skipped: false });
+});
+
+it("any other question has no GPU switch", () => {
+  render(<AskUserForm questions={questions} title="" captureKeys={false} chatId="c1" onComplete={() => {}} />);
+  expect(screen.queryByLabelText("GPU access")).toBeNull();
 });
 
 it("Cancel closes a required question without an answer", () => {

@@ -29,7 +29,10 @@ ARM): say its reason in one sentence and go on without it.
 
 Changes show the person an Allow card first. These are never yours, card or not; name the place
 and go on with other work:
-- **Off until they turn it on:** GPU and devices (the project's Details), a port on the home
+- **GPU:** ask with `ducky_ask_user`, the question's `id` = `gpu_switch` and one option "Not now": the
+  card has the project's GPU switch and only their click turns it on. Answered `on`: start the
+  containers again, they get the GPU when they are made (`/dev/dxg`).
+- **Off until they turn it on:** devices (the project's Details), a port on the home
   network (Ports), one more read-only folder, their own WSL distros, their own kubectl, their own
   tools on the engine (Settings).
 - **Rules:** which addresses a project may reach (Networks), which images are allowed. Refused by

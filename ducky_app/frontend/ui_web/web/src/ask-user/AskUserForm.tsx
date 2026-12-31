@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 
 import {
   canSubmitQuestion,
@@ -13,6 +13,10 @@ import {
 import type { MessageAuthorDto } from "../types/panel";
 import { Icons } from "../icons/Icons";
 import { getApi } from "../hooks/usePanelApi";
+
+const AskGpu = lazy(() => import("./AskGpu"));
+/** A question with this id shows the project's GPU switch: only the person may turn it on. */
+const GPU_QUESTION = "gpu_switch";
 
 type Props = {
   questions: AskUserQuestion[];
@@ -248,6 +252,12 @@ export const AskUserForm = memo(function AskUserForm({
 
   const showOther = Boolean(question.allow_free_text && question.options.length > 0);
   const freeTextOnly = Boolean(!question.options.length && question.allow_free_text);
+  const asksGpu = Boolean(question.id === GPU_QUESTION && chatId && getApi()?.sandbox_gpu);
+  const gpuIsOn = () => {
+    const on = { selected: ["on"], text: "The GPU is on for this project." };
+    if (total === 1) finish({ [question.id]: { ...on, skipped: false } });
+    else setDraft({ ...on, other: false });
+  };
   // A written answer can carry files: Ducky saves them in the asking chat and the answer
   // tells the agent where. The button lives in the footer; attaching picks "Other".
   const canAttach = Boolean(chatId && getApi()?.save_chat_file && (freeTextOnly || showOther));
@@ -365,6 +375,11 @@ export const AskUserForm = memo(function AskUserForm({
         </p>
       ) : null}
       {question.detail ? <pre className="ask-user-detail">{question.detail}</pre> : null}
+      {asksGpu ? (
+        <Suspense fallback={null}>
+          <AskGpu chatId={chatId} onAllowed={gpuIsOn} />
+        </Suspense>
+      ) : null}
       <div
         className="ask-user-options"
         role={multiple ? "group" : "radiogroup"}
