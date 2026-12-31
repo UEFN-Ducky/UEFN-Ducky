@@ -9,6 +9,7 @@
 // Pages (view-link): a tab strip mounts each dashboard page lazily through `definePage`, with its
 // own API object built here from the panel API, and the pane shows the owners' Logs, Terminal,
 // Stats and Details for the selected row.
+import "../theme/styles/sandbox.css"; // first: the pages' own module styles come after it and win a tie
 import {
   Fragment,
   Suspense,

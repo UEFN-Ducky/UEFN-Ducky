@@ -1,6 +1,7 @@
 // Sandbox budgets and per-row caps (S8.28): the engine bar's use line with its
 // 'Limits…' button, the budgets popover (three groups, budgets per project, idle
 // minutes, the total), and a row's own 'Limits' popover. Native inputs only.
+import "../../theme/styles/sandbox.css"; // it also opens without the Sandbox tab
 import { useEffect, useId, useRef, useState } from "react";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import { requestOpenSandboxTab } from "../../navigation/openSandboxTab";

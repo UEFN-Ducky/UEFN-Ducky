@@ -96,51 +96,6 @@
   color: var(--red);
 }
 
-/* One sandbox app in a tab of its own (SandboxAppPane): a thin bar, and the app in all the rest. */
-.sandbox-app-pane {
-  display: flex;
-  flex: 1 1 0%;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  background: var(--bg);
-}
-.sandbox-app-pane.is-empty {
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  color: var(--text-muted);
-}
-.sandbox-app-pane-actions {
-  display: flex;
-  gap: 8px;
-}
-.sandbox-app-pane-bar {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 2px;
-  height: 28px;
-  padding: 0 8px 0 12px;
-}
-.sandbox-app-pane-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-muted);
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.sandbox-app-pane-frame {
-  flex: 1 1 0%;
-  width: 100%;
-  min-height: 0;
-  border: 0;
-}
-body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
-  display: none;
-}
 :where(.sandbox-tab) input:where([type="text"], [type="number"], [type="search"], [type="password"], [type="url"], :not([type])),
 :where(.sandbox-tab) select,
 :where(.sandbox-tab) textarea {

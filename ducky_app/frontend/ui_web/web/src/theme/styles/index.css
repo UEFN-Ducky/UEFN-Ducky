@@ -13,7 +13,7 @@
 @import "./components-inline.css";
 @import "../../verse-editor/verse-editor.css";
 @import "./terminal.css";
-@import "./sandbox.css";
+@import "./sandbox-app-pane.css";
 @import "./ask-user.css";
 @import "./waiting.css";
 @import "./provider-usage.css";

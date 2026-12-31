@@ -22,6 +22,14 @@ it("each lazy view imports its own stylesheet", () => {
   }
 });
 
+it("the Sandbox tab brings its own styles, ahead of its pages' module styles", () => {
+  expect(read("./index.css")).not.toContain('"./sandbox.css"');
+  for (const [view, path] of [["SandboxView", "../theme"], ["sandbox/LimitsPopover", "../../theme"]]) {
+    const first = /^import .*$/m.exec(read(`../../views/${view}.tsx`))?.[0];
+    expect(first).toContain(`import "${path}/styles/sandbox.css";`);
+  }
+});
+
 it("both halves hold real rules", () => {
   for (const [name] of VIEWS) {
     expect(read(`./${name}.css`).length).toBeGreaterThan(4000);
