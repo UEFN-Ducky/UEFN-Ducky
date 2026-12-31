@@ -80,6 +80,10 @@ static COUNTED: AtomicBool = AtomicBool::new(false);
 /// This session's checks: how many ended, and whether one failed since the last that worked.
 static CHECKS: AtomicU32 = AtomicU32::new(0);
 static CHECK_FAILED: AtomicBool = AtomicBool::new(false);
+/// Update checks in a row that found no network at all.
+static NO_NETWORK: AtomicU32 = AtomicU32::new(0);
+/// So many checks in a row without a network are counted as one failure.
+const NO_NETWORK_COUNTS: u32 = 3;
 /// The (what, stage) failures to reach the site this session already counted.
 static NET_FAILS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
@@ -610,6 +614,7 @@ async fn check_done(api: &Api, ok: bool) {
         CHECK_FAILED.store(true, Ordering::Relaxed);
         return;
     }
+    NO_NETWORK.store(0, Ordering::Relaxed);
     let (true, Ok(store)) = (CHECK_FAILED.swap(false, Ordering::Relaxed), api.repos.store().await) else { return };
     let today = network::utc_day(now());
     if kv::meta_get(store, META_RECOVERED.to_string()).await.ok().flatten().as_deref() != Some(today.as_str()) {
@@ -618,10 +623,23 @@ async fn check_done(api: &Api, ok: bool) {
     }
 }
 
+/// Whether a failed update check is worth a count. A PC that is offline or just waking up
+/// (no DNS answer, no connection) is no fault of Ducky or the Store: only a session that stays
+/// without a network counts, once. Dec 28 2026: 5 of 6 "failed checks" were such PCs.
+fn check_counts(stage: &str, without_network: &AtomicU32) -> bool {
+    if !["dns", "connect"].contains(&stage) {
+        return true;
+    }
+    without_network.fetch_add(1, Ordering::Relaxed) + 1 == NO_NETWORK_COUNTS
+}
+
 /// `usage_stats.net_fail`: the app couldn't reach the site (`code`: what it tried). Once
 /// per UTC day per PC per code and stage: the day is kept in ducky.db, which every
 /// process on the PC shares. `status` is the site's answer when it did answer.
 pub async fn net_fail(api: &Api, code: &str, stage: &str, status: u16) {
+    if code == "update_check" && !check_counts(stage, &NO_NETWORK) {
+        return;
+    }
     {
         let mut counted = NET_FAILS.lock().unwrap_or_else(|e| e.into_inner());
         let this = (code.to_string(), stage.to_string());
@@ -764,6 +782,16 @@ mod tests {
         assert!(offered(&state), "a version marked bad offers it at once");
         record(&mut state, Ended::Staged);
         assert!(!offered(&state));
+    }
+
+    #[test]
+    fn a_pc_that_is_offline_for_a_moment_is_no_failed_check() {
+        let without = AtomicU32::new(0);
+        let counted: Vec<bool> = (0..5).map(|_| check_counts("dns", &without)).collect();
+        assert_eq!(counted, [false, false, true, false, false], "a session that stays offline counts once");
+        for stage in ["timeout", "http", "tls", "proxy"] {
+            assert!(check_counts(stage, &AtomicU32::new(0)), "{stage}: the Store or this PC's set-up");
+        }
     }
 
     #[test]
