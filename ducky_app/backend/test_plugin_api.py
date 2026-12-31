@@ -32,15 +32,8 @@ SHIMS = {"backend.skills.store", "frontend.ui_web.verse_editor.editor_state_regi
 # Plugins still import these past plugin_api. Only take lines out: a new one gets a name in
 # plugin_api instead.
 NOT_COVERED_YET = {
-    "backend.uefn_plugins.plugin_host.auto_storage",  # OpenAI
-    "backend.uefn_plugins.plugin_host.lifecycle",  # Hand Mouse
-    "backend.uefn_plugins.plugin_host.llm",  # Hand Mouse
-    "backend.uefn_plugins.plugin_host.rust",  # Hand Mouse
-    "backend.uefn_plugins.plugin_host.state",  # Hand Mouse
-    "frontend.ducky_link",  # Account
-    "frontend.native_capture",  # Island Media Kit (Wayland)
-    "frontend.ssl_boot",  # Account
-    "frontend.usage_stats",  # Account
+    "backend.uefn_plugins.plugin_host.lifecycle",  # Hand Mouse: is_plugin_enabled is in plugin_api
+    "backend.uefn_plugins.plugin_host.state",  # Hand Mouse: get_contributions, get_tts_voices_lister are
     # From a plugin's own tests only:
     "backend.uefn_plugins.plugin_host.events",
     "backend.uefn_plugins.plugin_host.general_storage",

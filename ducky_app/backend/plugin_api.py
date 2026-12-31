@@ -385,10 +385,17 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     "panel_presence": ("backend.uefn_plugins.panel_presence", None),
     "panel_state": ("backend.uefn_plugins.panel_presence", "panel_state"),
     "plugin_local_dir": ("backend.uefn_plugins.panel_presence", "plugin_local_dir"),
+    # backend.uefn_plugins.plugin_host.auto_storage
+    "after_plugin_tool": ("backend.uefn_plugins.plugin_host.auto_storage", "after_plugin_tool"),
     # backend.uefn_plugins.plugin_host.backends
     "backends": ("backend.uefn_plugins.plugin_host.backends", None),
     # backend.uefn_plugins.plugin_host.gateways
     "get_coding_agent_registration": ("backend.uefn_plugins.plugin_host.gateways", "get_coding_agent_registration"),
+    # backend.uefn_plugins.plugin_host.llm
+    "tts_voices_work": ("backend.uefn_plugins.plugin_host.llm", "tts_voices_work"),
+    "tts_work": ("backend.uefn_plugins.plugin_host.llm", "tts_work"),
+    # backend.uefn_plugins.plugin_host.rust (a panel method of Ducky-Backend, by name)
+    "backend_call": ("backend.uefn_plugins.plugin_host.rust", "call"),
     # backend.uefn_plugins.plugin_host.testing
     "patch_host": ("backend.uefn_plugins.plugin_host.testing", "patch_host"),
     # backend.uefn_plugins.plugin_version
@@ -465,6 +472,8 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     # frontend.atomic_json
     "read_json_object": ("frontend.atomic_json", "read_json_object"),
     "write_json_atomic": ("frontend.atomic_json", "write_json_atomic"),
+    # frontend.ducky_link
+    "ducky_link": ("frontend.ducky_link", None),
     # frontend.duckyos_account
     "DuckyOSAccountError": ("frontend.duckyos_account", "DuckyOSAccountError"),
     "_USER_AGENT": ("frontend.duckyos_account", "_USER_AGENT"),
@@ -483,6 +492,8 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     "auto_apply_skip_reason": ("frontend.ide_apply", "auto_apply_skip_reason"),
     # frontend.install_info
     "_read_uninstall_entry": ("frontend.install_info", "_read_uninstall_entry"),
+    # frontend.native_capture
+    "PortalBus": ("frontend.native_capture", "PortalBus"),
     # frontend.net_access
     "Answer": ("frontend.net_access", "Answer"),
     # frontend.notifications
@@ -496,6 +507,8 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     "PANEL_LISTENER_PORT": ("frontend.settings", "PANEL_LISTENER_PORT"),
     "PanelSettings": ("frontend.settings", "PanelSettings"),
     "default_app_data_dir": ("frontend.settings", "default_app_data_dir"),
+    # frontend.ssl_boot
+    "https_context": ("frontend.ssl_boot", "https_context"),
     # frontend.ui_web.agent_modes
     "agent_modes": ("frontend.ui_web.agent_modes", None),
     # frontend.ui_web.agent_turns.push
@@ -581,6 +594,8 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     "download_resumable": ("frontend.update_network", "download_resumable"),
     # frontend.usage_events
     "kind_of": ("frontend.usage_events", "kind_of"),
+    # frontend.usage_stats
+    "track_usage": ("frontend.usage_stats", "track"),
 }
 
 __all__ = sorted(_NAMES)
