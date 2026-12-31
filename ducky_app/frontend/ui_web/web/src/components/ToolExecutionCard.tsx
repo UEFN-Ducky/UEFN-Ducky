@@ -109,7 +109,7 @@ function FullResultButton({ convId, rowId, tool, onLoaded }: {
   const what = tool?.resultTruncated ? "result" : "call";
   return (
     <div className="tool-execution-card-hint">
-      <button type="button" className="ds-btn" disabled={busy} onClick={() => void load()}>
+      <button type="button" className="tool-execution-card-full-btn" disabled={busy} onClick={() => void load()}>
         {busy ? "Loading…" : `Show full ${what}${size}`}
       </button>
       {error ? <span role="alert"> {error}</span> : null}

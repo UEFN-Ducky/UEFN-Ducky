@@ -7,8 +7,8 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ConfirmModalProvider } from "../contexts/ConfirmModalContext";
 import type { DuckyOSStoreItemDto } from "../types/panel";
+import "../theme/styles/index.css"; // ahead of the Store, as in the app
 import { StoreTab } from "../views/settings/StoreTab";
-import "../theme/styles/index.css";
 
 const svg = (body: string, bg: string) =>
   `data:image/svg+xml;base64,${btoa(

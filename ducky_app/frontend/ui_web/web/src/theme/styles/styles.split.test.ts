@@ -30,6 +30,12 @@ it("the Sandbox tab brings its own styles, ahead of its pages' module styles", (
   }
 });
 
+it("the Store brings its own styles, and nothing outside it wears them", () => {
+  expect(read("./index.css")).not.toContain('"./store.css"');
+  expect(read("../../views/settings/StoreTab.tsx")).toContain('import "../../theme/styles/store.css";');
+  expect(read("../../components/ToolExecutionCard.tsx")).not.toMatch(/["'` ]ds-/);
+});
+
 it("both halves hold real rules", () => {
   for (const [name] of VIEWS) {
     expect(read(`./${name}.css`).length).toBeGreaterThan(4000);

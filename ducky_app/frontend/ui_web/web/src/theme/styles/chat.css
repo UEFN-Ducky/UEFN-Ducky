@@ -5432,6 +5432,18 @@
   color: var(--red);
 }
 
+.tool-execution-card-full-btn {
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tool-execution-card-full-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .tool-execution-card-hint {
   margin-top: 6px;
   font-size: 11px;
