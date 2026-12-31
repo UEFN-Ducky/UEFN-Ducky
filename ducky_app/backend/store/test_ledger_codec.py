@@ -26,6 +26,21 @@ def test_ledger_blob_codec_reads_plain_and_zlib() -> None:
     assert codec == ledger_repo.CODEC_ZLIB and isinstance(stored, bytes) and size == len(stored) < 1000
 
 
+def test_ledger_compresses_before_it_takes_the_write_lock(monkeypatch) -> None:
+    conn = db.connect()
+    pack, held = ledger_repo._pack, []
+    monkeypatch.setattr(ledger_repo, "_pack", lambda text: held.append(conn.in_transaction) or pack(text))
+    ledger_repo.blob_put("zipped " * 1000)
+    script = "print('hi')\n" * 20_000
+    run = {"run_id": "r", "started": 1.0, "entries": [{"seq": 1, "path": "a", "script": script}], "seen": {"a": {"h": 1}, "b": {"h": 1}}}
+    ledger_repo.run_put("isle", run)
+    assert held == [False, False]
+    before = conn.total_changes
+    ledger_repo.run_put("isle", {**run, "seen": {"a": {"h": 1}, "b": {"h": 2}}})
+    assert conn.total_changes - before == 2, "the run row and the one seen row that changed"
+    assert ledger_repo.run_get("isle", "r")["seen"] == {"a": {"h": 1}, "b": {"h": 2}}
+
+
 def test_ledger_repeated_big_field_is_one_blob_and_survives_the_sweep() -> None:
     script = "print('hi')\n" * 20_000
     entries = [

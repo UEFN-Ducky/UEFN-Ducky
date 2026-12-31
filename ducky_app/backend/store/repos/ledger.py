@@ -40,13 +40,16 @@ _DOC_INLINE_MAX = 16 * 1024
 _BLOB_REF = "$blob"
 
 
-def _spill(conn, value: Any) -> Any:
+def _spill(value: Any, blobs: dict[str, str]) -> Any:
+    """*value* with its big strings as stubs; their texts go into *blobs* by hash."""
     if isinstance(value, str) and len(value.encode("utf-8")) > _DOC_INLINE_MAX:
-        return {_BLOB_REF: _put_blob(conn, value, _hash(value))}
+        digest = _hash(value)
+        blobs[digest] = value
+        return {_BLOB_REF: digest}
     if isinstance(value, list):
-        return [_spill(conn, v) for v in value]
+        return [_spill(v, blobs) for v in value]
     if isinstance(value, dict):
-        return {k: _spill(conn, v) for k, v in value.items()}
+        return {k: _spill(v, blobs) for k, v in value.items()}
     return value
 
 
@@ -63,10 +66,12 @@ def _fill(conn, value: Any) -> Any:
     return value
 
 
-def _stored_doc(conn, entry: dict[str, Any], body: str) -> str:
+def _stored_doc(entry: dict[str, Any], body: str) -> tuple[str, dict[str, str]]:
+    """The entry doc as stored, and the texts it keeps as blobs."""
     if len(body.encode("utf-8")) <= _DOC_INLINE_MAX:
-        return body
-    return _dumps(_spill(conn, entry))
+        return body, {}
+    blobs: dict[str, str] = {}
+    return _dumps(_spill(entry, blobs)), blobs
 
 
 def _entry_doc(conn, doc: str) -> dict[str, Any]:
@@ -195,12 +200,33 @@ def runs_brief(project_id: str) -> list[dict[str, Any]]:
     ]
 
 
+def _entry_hashes(conn, run_id: str) -> dict[int, str]:
+    return {int(r[0]): str(r[1]) for r in conn.execute("SELECT seq, hash FROM run_entries WHERE run_id=?", (run_id,))}
+
+
 def run_put(project_id: str, run: dict[str, Any]) -> None:
-    """Upsert the run row; sync entries by content hash; replace the seen map."""
+    """Upsert the run row; sync entries and the seen map, touching only rows that changed.
+    JSON, hashes and compression are made before the write lock is taken: every other
+    write in every process waits for it."""
     _close_stale_once()
     conn = db.connect()
-    doc = {k: v for k, v in run.items() if k not in _RUN_DOC_EXCLUDED}
+    doc = _dumps({k: v for k, v in run.items() if k not in _RUN_DOC_EXCLUDED})
     run_id = str(run["run_id"])
+    entries = []
+    packed: dict[str, bytes] = {}
+    before = _entry_hashes(conn, run_id)
+    for entry in run.get("entries") or []:
+        body = _dumps(entry)
+        seq, h = int(entry.get("seq") or 0), _hash(body)
+        stored = None
+        if before.get(seq) != h:
+            stored = _stored_doc(entry, body)
+            for digest, text in stored[1].items():
+                if digest not in packed and not blob_exists(digest):
+                    packed[digest] = _pack(text)
+        entries.append((seq, h, entry, stored))
+    raw_seen = run.get("seen") or {}
+    seen = {str(p): _dumps(v) for p, v in raw_seen.items()} if isinstance(raw_seen, dict) else {}
     with db.write_txn(conn):
         owner = conn.execute("SELECT project_id FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if owner is not None and owner["project_id"] != project_id:
@@ -219,18 +245,17 @@ def run_put(project_id: str, run: dict[str, Any]) -> None:
                 run.get("ended"),
                 str(run.get("status") or "running"),
                 1 if run.get("archived") else 0,
-                _dumps(doc),
+                doc,
             ),
         )
-        existing = {int(r[0]): str(r[1]) for r in conn.execute("SELECT seq, hash FROM run_entries WHERE run_id=?", (run_id,))}
-        wanted: set[int] = set()
-        for entry in run.get("entries") or []:
-            seq = int(entry.get("seq") or 0)
-            wanted.add(seq)
-            body = _dumps(entry)
-            h = _hash(body)
+        existing = _entry_hashes(conn, run_id)
+        for seq, h, entry, stored in entries:
             if existing.get(seq) == h:
                 continue
+            # None: another process changed this row since `before` was read.
+            entry_doc, texts = stored or _stored_doc(entry, _dumps(entry))
+            for digest, text in texts.items():
+                _put_blob(conn, text, digest, packed.get(digest))
             conn.execute(
                 "INSERT INTO run_entries(run_id, seq, path, ts, outcome, before_blob, after_blob, hash, doc) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, seq) DO UPDATE SET path=excluded.path, "
@@ -245,19 +270,22 @@ def run_put(project_id: str, run: dict[str, Any]) -> None:
                     str(entry.get("before_blob") or ""),
                     str(entry.get("after_blob") or ""),
                     h,
-                    _stored_doc(conn, entry, body),
+                    entry_doc,
                 ),
             )
+        wanted = {seq for seq, *_ in entries}
         gone = [s for s in existing if s not in wanted]
         if gone:
             conn.executemany("DELETE FROM run_entries WHERE run_id=? AND seq=?", [(run_id, s) for s in gone])
-        conn.execute("DELETE FROM run_seen WHERE run_id=?", (run_id,))
-        seen = run.get("seen") or {}
-        if isinstance(seen, dict) and seen:
-            conn.executemany(
-                "INSERT INTO run_seen(run_id, path, doc) VALUES (?, ?, ?)",
-                [(run_id, str(p), _dumps(v)) for p, v in seen.items()],
-            )
+        old_seen = {str(p): d for p, d in conn.execute("SELECT path, doc FROM run_seen WHERE run_id=?", (run_id,))}
+        conn.executemany(
+            "DELETE FROM run_seen WHERE run_id=? AND path=?", [(run_id, p) for p in old_seen if p not in seen]
+        )
+        conn.executemany(
+            "INSERT INTO run_seen(run_id, path, doc) VALUES (?, ?, ?) "
+            "ON CONFLICT(run_id, path) DO UPDATE SET doc=excluded.doc",
+            [(run_id, p, d) for p, d in seen.items() if old_seen.get(p) != d],
+        )
 
 
 def run_delete(project_id: str, run_id: str) -> bool:
@@ -348,10 +376,15 @@ def _read_blob(conn, digest: str) -> str | None:
     return None if row is None else blob_text(row[0], row[1])
 
 
-def _put_blob(conn, text: str, h: str) -> str:
-    """Inside a write: *text* zlib-compressed under *h*; ``size`` is the stored bytes."""
+def _pack(text: str) -> bytes:
+    return zlib.compress(text.encode("utf-8"))
+
+
+def _put_blob(conn, text: str, h: str, packed: bytes | None = None) -> str:
+    """Inside a write: *text* zlib-compressed under *h*; ``size`` is the stored bytes.
+    *packed*: the compressed text, made before the write lock was taken."""
     if conn.execute("SELECT 1 FROM blobs WHERE hash=?", (h,)).fetchone() is None:
-        packed = zlib.compress(text.encode("utf-8"))
+        packed = packed or _pack(text)
         conn.execute(
             "INSERT OR IGNORE INTO blobs(hash, text, size, created, codec) VALUES (?, ?, ?, ?, ?)",
             (h, packed, len(packed), time.time(), CODEC_ZLIB),
@@ -363,8 +396,12 @@ def blob_put(text: str, *, digest: str | None = None) -> str:
     from backend.workspace.paths import content_hash
 
     conn = db.connect()
+    digest = digest or content_hash(text)
+    if blob_exists(digest):
+        return digest
+    packed = _pack(text)
     with db.write_txn(conn):
-        return _put_blob(conn, text, digest or content_hash(text))
+        return _put_blob(conn, text, digest, packed)
 
 
 def blob_get(digest: str) -> str | None:

@@ -118,10 +118,11 @@ def put_file_row(
     disagree. The temp file is gone afterwards either way."""
     conn = db.connect()
     try:
+        Path(target_path).parent.mkdir(parents=True, exist_ok=True)  # before the write lock
         with db.write_txn(conn):
             upsert(conn, account, scope, plugin, "asset", key, value=None, size=size, sha256=sha256, dirty=dirty,
                    group_id=group_id)
-            _replace(temp_path, target_path)
+            os.replace(temp_path, target_path)
     finally:
         Path(temp_path).unlink(missing_ok=True)
 
