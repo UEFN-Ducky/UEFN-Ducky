@@ -33,7 +33,7 @@ def _jobs():
 def test_the_builds_people_install_take_no_crates_from_a_cache():
     """A cache other runs write to would put their compiled code into a signed release."""
     jobs = _jobs()
-    for name in ("linux-build", "macos-build", "windows-build", "windows-arm64"):
+    for name in ("linux-rust", "linux-build", "macos-build", "windows-build", "windows-arm64"):
         used = [step.get("uses", "") for step in jobs[name]["steps"]]
         assert used and not [action for action in used if "rust-cache" in action], (name, used)
 
@@ -47,7 +47,7 @@ def test_bumps_skip_with_a_warning_when_their_secret_is_missing():
 
 
 def test_no_other_linux_job_is_skipped_or_soft_failed():
-    for name in ("linux-version", "security-gate", "linux-build", "linux-repo"):
+    for name in ("linux-version", "security-gate", "linux-rust", "linux-build", "linux-repo"):
         job = _jobs()[name]
         assert not job.get("continue-on-error"), name
         for step in job["steps"]:
@@ -158,6 +158,35 @@ def test_verse_grammar_unpacks_and_a_real_release_needs_the_secret(tmp_path):
     assert (lang / "verse.tmGrammar.json").read_bytes() == data
 
 
+def test_linux_packs_only_the_rust_programs_its_own_jobs_built_and_tested():
+    """The Rust tests, the launcher and the backend build side by side on the chips linux-build
+    packs. linux-build needs all three (a failed test still stops the release) and refuses to
+    pack anything but their programs for this source and version."""
+    jobs, gb = _jobs(), _builds()
+    rust, pack = jobs["linux-rust"], jobs["linux-build"]
+    assert set(pack["needs"]) == {"linux-version", "linux-rust"} and rust["if"] == pack["if"]
+    assert not any(f in str(pack["if"]) for f in ("failure()", "cancelled()", "always()"))  # a failed part skips it
+    assert "linux-build" in gb.RELEASE_JOBS["linux-x64"] and "linux-build" in gb.RELEASE_JOBS["linux-arm64"]
+    assert rust["strategy"]["matrix"]["part"] == ["tests", "launcher", "backend"]
+    assert gb.platform_of(rust["name"].replace("${{ matrix.part }}", "tests")) == "linux"  # its failure is Linux's
+    for build in ("linux-x64", "linux-arm64", gb.ALL_PLATFORMS):
+        hosts = [(h["runner"], h["arch"]) for h in _gh(rust["strategy"]["matrix"]["host"], build)]
+        assert hosts == [(r["runner"], r["arch"]) for r in _gh(pack["strategy"]["matrix"]["include"], build)], build
+    steps = {s.get("name"): s for s in rust["steps"]}
+    assert "p.write_version(os.environ['VERSION'])" in steps["Set the release version"]["run"] and "if" not in steps["Set the release version"]
+    assert steps["Tests"]["env"]["LINUX_BUILD_STEPS"] == "tests" and steps["Build"]["env"]["LINUX_BUILD_STEPS"] == "launcher"
+    assert "secrets." not in str(rust)
+    script = (ROOT / "native_launcher" / "linux-build.sh").read_text(encoding="utf-8")
+    assert '${LINUX_BUILD_STEPS:-tests launcher}' in script  # everyone else still tests before it builds
+    names = [s.get("name") or s.get("uses", "") for s in pack["steps"]]
+    freeze = names.index("Freeze (PyInstaller) + runtime smoke")
+    assert pack["steps"][freeze]["env"] == {"DUCKY_RUST_PREBUILT": "1"}
+    fetch = pack["steps"][freeze - 1]
+    upload = next(s for s in rust["steps"] if s.get("uses", "").startswith("actions/upload-artifact"))
+    assert fetch["with"]["pattern"] == "linux-rust-${{ matrix.arch }}-*"
+    assert upload["with"]["name"] == "linux-rust-${{ matrix.host.arch }}-${{ matrix.part }}"
+
+
 def test_flatpak_builds_on_24_04_and_the_release_waits_for_it():
     jobs = _jobs()
     flatpak = jobs["linux-flatpak"]
@@ -258,7 +287,9 @@ def _runs(build: str, tests_run: str = "", mode: str = "release") -> set[str]:
         status = any(f in cond for f in ("failure()", "cancelled()", "always()"))
         if (not cond or _gh(cond, build, tests_run, mode, out)) and (status or chain(name) <= out):
             out.add(name)
-    return out
+    # linux-rust is linux-build's first half: it runs whenever that does, and never alone.
+    assert ("linux-rust" in out) == ("linux-build" in out)
+    return out - {"linux-rust"}
 
 
 def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
@@ -585,7 +616,7 @@ def test_the_release_passes_walls_all_to_each_os():
                                            "arch": "${{ endsWith(inputs.platforms, '-x64') && 'x64' || 'arm64' }}"}
     assert jobs["walls-windows"]["with"] == {"suite": "walls", "wsl": True, "commit": "${{ github.sha }}", "arch": arch}
     # github.sha is what the builds test: none of them checks out another ref.
-    for name in ("linux-build", "macos-build", "windows-build", "windows-arm64"):
+    for name in ("linux-rust", "linux-build", "macos-build", "windows-build", "windows-arm64"):
         for step in jobs[name]["steps"]:
             if step.get("uses", "").startswith("actions/checkout"):
                 assert "ref" not in (step.get("with") or {}), name
