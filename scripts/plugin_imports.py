@@ -13,7 +13,8 @@ from pathlib import Path
 
 APP_ROOTS = ("backend.", "frontend.", "uefn_plugins.")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
-DEFAULT_OUT = Path(__file__).resolve().parents[1] / "ducky_app" / "backend" / "uefn_plugins" / "plugin_imports.txt"
+APP = Path(__file__).resolve().parents[1] / "ducky_app"
+DEFAULT_OUT = APP / "backend" / "uefn_plugins" / "plugin_imports.txt"
 
 
 def _py_files(repo: Path):
@@ -33,11 +34,13 @@ def _targets(source: str) -> set[str]:
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             found.add(node.module)
+            # `from package import module` names a module too, not only the package.
+            found.update(m for m in (f"{node.module}.{a.name}" for a in node.names) if _is_file(APP, m))
     return {t for t in found if t.startswith(APP_ROOTS)}
 
 
-def _plugin_local(repo: Path, module: str) -> bool:
-    base = repo.joinpath(*module.split("."))
+def _is_file(root: Path, module: str) -> bool:
+    base = root.joinpath(*module.split("."))
     return base.with_suffix(".py").is_file() or base.is_dir()
 
 
@@ -46,7 +49,7 @@ def scan(plugins_dir: Path) -> list[str]:
     for repo in sorted(p for p in plugins_dir.iterdir() if p.is_dir() and p.name not in SKIP_DIRS):
         for path in _py_files(repo):
             text = path.read_text(encoding="utf-8", errors="replace")
-            modules.update(m for m in _targets(text) if not _plugin_local(repo, m))
+            modules.update(m for m in _targets(text) if not _is_file(repo, m))
     return sorted(modules)
 
 

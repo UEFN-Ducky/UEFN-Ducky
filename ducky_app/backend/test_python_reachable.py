@@ -76,7 +76,7 @@ def _refs(path: Path, name: str, modules: dict[str, Path]) -> set[str]:
         elif isinstance(node, ast.JoinedStr) and node.values:
             head = node.values[0]
             if isinstance(head, ast.Constant) and isinstance(head.value, str) and head.value.endswith("."):
-                out.update(m for m in modules if m.startswith(head.value))
+                out.update(m for m in modules if m.startswith(head.value) and not _is_test(m))
     return out
 
 
@@ -116,7 +116,7 @@ def unreachable() -> tuple[list[str], dict[str, set[str]]]:
     modules = _modules()
     listed = _listed(ENTRYPOINTS.read_text(encoding="utf-8"))
     plugin = {ln.strip() for ln in PLUGIN_IMPORTS.read_text(encoding="utf-8").splitlines() if ln.strip()}
-    todo = {m for m in modules if m.startswith(SEED_PREFIXES)}
+    todo = {m for m in modules if m.startswith(SEED_PREFIXES) and not _is_test(m)}
     todo |= set(SEED_MODULES) | plugin | listed[""] | listed["keep"] | _external_seeds(modules)
     seen: set[str] = set()
     while todo:
@@ -138,6 +138,23 @@ def test_every_module_is_reached_or_listed():
         "No entry point imports these. Delete them, or list them in python_entrypoints.txt under "
         "'# keep:' (loaded some other way) or '# pending-delete:':\n" + "\n".join(unlisted)
     )
+
+
+def _still_used() -> list[str]:
+    dead, listed = unreachable()
+    return sorted(listed["pending-delete"] - set(dead))
+
+
+def test_nothing_marked_for_deletion_is_still_imported():
+    used = _still_used()
+    assert not used, "Still imported (or gone already): take these off '# pending-delete:':\n" + "\n".join(used)
+
+
+def test_a_module_a_plugin_imports_cannot_be_marked_for_deletion(tmp_path, monkeypatch):
+    marked = tmp_path / "entrypoints.txt"
+    marked.write_text(ENTRYPOINTS.read_text(encoding="utf-8") + "\n# pending-delete:\nbackend.uefn_plugins.json_merge\n", encoding="utf-8")
+    monkeypatch.setitem(globals(), "ENTRYPOINTS", marked)
+    assert _still_used() == ["backend.uefn_plugins.json_merge"]
 
 
 if __name__ == "__main__":
