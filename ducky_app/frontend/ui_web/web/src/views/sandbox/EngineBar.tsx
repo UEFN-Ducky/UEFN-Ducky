@@ -1,8 +1,10 @@
 // Engine line under the Sandboxes and Images pages: the sandbox VM's state, its
-// sizes and the sandboxes' total, with Start / Stop / Remove and the WSL fix.
+// sizes and the sandboxes' total, with Start / Stop and the WSL fix. What is rarely
+// needed (limits, the check, Remove) waits in the menu at its end.
 // It reads `vm` and `totals` from the sandbox_overview reply the view already
 // holds (no second request) and never starts the machine by itself.
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
+import { Icons } from "../../icons/Icons";
 import type { SandboxOverview } from "../../types/panel";
 import { CheckDialog, type CheckApi, type WslCeilingProps } from "./CheckDialog";
 import type { ResetDialogApi } from "./ResetDialog";
@@ -76,16 +78,16 @@ export interface EngineUse {
   cpu_percent: number;
   budget_mb: number;
   cores: number;
-  enforced_by?: "os" | "watchdog";
 }
 
-const HOLDER: Record<EngineBarOverview["os"], string> = { windows: "Windows", macos: "macOS", linux: "Linux" };
 const gb = (mb: number) => String(Math.round((mb / 1024) * 10) / 10);
 
 export interface EngineBarProps {
   overview: EngineBarOverview | null;
   actions: EngineBarActions;
   use?: EngineUse | null;
+  /** The memory the machine itself takes from this PC now. */
+  holdsMb?: number | null;
   /** Opens the budgets dialog: shows 'Limits…'. */
   onLimits?: () => void;
   /** From SandboxPageProps: call on opening a confirm, call the result on close. */
@@ -174,7 +176,7 @@ export function ConfirmBox({ title, confirmLabel, children, onConfirm, onCancel 
 
 type Pending = "stop" | "remove" | "migrate" | "revive" | null;
 
-export function EngineBar({ overview, actions, use, onLimits, captureFocus, checks, wsl, reset, health }: EngineBarProps) {
+export function EngineBar({ overview, actions, use, holdsMb, onLimits, captureFocus, checks, wsl, reset, health }: EngineBarProps) {
   const [confirm, setConfirm] = useState<Pending>(null);
   const [checking, setChecking] = useState(false);
   const [restore, setRestore] = useState<null | (() => void)>(null);
@@ -185,6 +187,8 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
   const [told, setTold] = useState<string | null>(null);
   /** A start that is still on its way says so: no fault, and over once the VM runs. */
   const [coming, setComing] = useState<string | null>(null);
+  const [menu, setMenu] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
 
   if (!overview) return null;
   const { os, vm, totals } = overview;
@@ -252,6 +256,15 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
   const running = vm?.running ?? [];
   const live = use && (linux || vm?.state === "running") ? use : null;
   const full = live?.budget_mb ? Math.min(1, live.memory_mb / live.budget_mb) : 0;
+  const removable = !linux && !!vm && vm.state !== "setting_up" && vm.state !== "stopping" && !!actions.removeVm;
+  /** One entry of the menu: it closes the menu, and the focus goes back to its button first. */
+  const entry = (label: string, act: () => void, danger = false, disabled = false) => (
+    <button type="button" className={danger ? styles.menuDanger : undefined} disabled={disabled} onClick={() => {
+      setMenu(false);
+      menuButton.current?.focus();
+      act();
+    }}>{label}</button>
+  );
 
   return (
     <section className={styles.bar} aria-label="Sandbox engine" data-os={os}>
@@ -266,11 +279,11 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
             <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
               aria-label="Memory budget" />
             <span>CPU <b>{Math.round(live.cpu_percent)}%</b> of {live.cores} cores</span>
-            <span className={live.enforced_by === "watchdog" ? styles.heldByDucky : styles.held}>
-              held by {live.enforced_by === "watchdog" ? "Ducky" : HOLDER[os]}
-            </span>
           </span>
         )}
+        {!linux && vm?.state === "running" && holdsMb ? (
+          <span title={`Memory of this PC the machine holds now${os === "windows" ? ", together with your own WSL" : ""}`}>holds <b>{formatSize(holdsMb)}</b></span>
+        ) : null}
         {sizes && !live && (
           <span data-testid="vm-sizes">
             {sizes}
@@ -279,23 +292,6 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
         )}
         {totals && !live && <span data-testid="sandbox-total">sandboxes {formatSize(totals.sandboxes_mb)}</span>}
         <span className={styles.buttons}>
-          {onLimits && (
-            <button type="button" className={styles.ghost} onClick={onLimits}>
-              Limits…
-            </button>
-          )}
-          {checks && (
-            <button
-              type="button"
-              className={styles.ghost}
-              onClick={() => {
-                setRestore(() => captureFocus?.() ?? null);
-                setChecking(true);
-              }}
-            >
-              Check this PC
-            </button>
-          )}
         {/* The first start sets the VM up; without it nothing in the tab could. */}
         {!linux && !vm && actions.start && (
           <button type="button" disabled={busy} onClick={() => run(actions.start)}>
@@ -304,11 +300,6 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
         )}
         {!linux && vm && (
           <>
-            {vm.state !== "setting_up" && vm.state !== "stopping" && actions.removeVm && (
-              <button type="button" className={styles.ghost} disabled={busy} onClick={() => open("remove")}>
-                Remove the sandbox VM…
-              </button>
-            )}
             {vm.state === "stopped" && actions.start && (
               <button type="button" disabled={busy} onClick={() => run(actions.start)}>
                 {busy ? "Starting…" : "Start"}
@@ -327,6 +318,27 @@ export function EngineBar({ overview, actions, use, onLimits, captureFocus, chec
             Stop
           </button>
         )}
+        {onLimits || checks || removable ? (
+          <span className={`${styles.more}${menu ? ` ${styles.isOpen}` : ""}`}
+            onBlur={(e) => void (!e.currentTarget.contains(e.relatedTarget) && setMenu(false))}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape" || !menu) return;
+              e.stopPropagation();
+              setMenu(false);
+              menuButton.current?.focus();
+            }}>
+            <button ref={menuButton} type="button" className={styles.moreButton} title="More" aria-label="More for the sandbox engine" aria-expanded={menu}
+              onClick={() => setMenu((o) => !o)}><Icons.MoreHorizontal /></button>
+            <span className={styles.menu}>
+              {onLimits ? entry("Limits…", onLimits) : null}
+              {checks ? entry("Check this PC", () => {
+                setRestore(() => captureFocus?.() ?? null);
+                setChecking(true);
+              }) : null}
+              {removable ? entry("Remove the sandbox VM…", () => open("remove"), true, busy) : null}
+            </span>
+          </span>
+        ) : null}
         </span>
       </div>
 

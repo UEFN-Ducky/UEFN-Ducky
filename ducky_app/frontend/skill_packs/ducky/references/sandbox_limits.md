@@ -12,7 +12,7 @@ metadata:
 1. **Slow, or something died:** `sandbox_stats()` first, before blaming the code. Exit 137 with
    'stopped by its memory cap' is the cap, not a bug.
 2. **One cap** for a service, an app or a cluster: `sandbox_limits(name, memory_mb, cpus)`, no need
-   to ask. The budgets, one per project too, are the person's (Sandbox tab, Limits…): ask before
+   to ask. The budgets, one per project too, are the person's (Sandbox tab, Limits… in the bottom bar's … menu): ask before
    raising one with `ducky_settings_set`.
 3. **Cheap habits:** `sandbox_kube_apply` before a real cluster; `sandbox_stack_down` and
    `sandbox_k8s_stop` when done; `-alpine` or `-slim` base images; `mem_limit` in the compose file

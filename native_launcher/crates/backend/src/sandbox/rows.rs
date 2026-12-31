@@ -217,14 +217,28 @@ fn depends_on(labels: &Value) -> Vec<String> {
     label(labels, "com.docker.compose.depends_on").split(',').filter_map(|d| d.split(':').next()).map(str::trim).filter(|d| !d.is_empty()).map(String::from).collect()
 }
 
+/// What an image run does, for its row (`run-5` says nothing): the first line of its
+/// `sh -c <command>`, secrets out. Any other container's command stays unsaid.
+fn runs(c: &Value, name: &str) -> Value {
+    let words: Vec<&str> = c["Command"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match words[..] {
+        ["sh", "-c", command] if crate::sandbox::vm::run_image::is_run_name(name) => {
+            let line = command.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            json!(super::tools::agent_reads::clean(line).chars().take(RUNS_CHARS).collect::<String>())
+        }
+        _ => Value::Null,
+    }
+}
+const RUNS_CHARS: usize = 160;
+
 /// The container listing [`parse_ps`] reads. `--pod`: Podman fills `PodName` only when asked
 /// (macOS's VM left it empty, so a Kubernetes file's pod listed as loose `service` rows with no
 /// chat and no pod row; Windows' Podman filled it anyway).
 pub const PS_ALL: [&str; 5] = ["ps", "-a", "--pod", "--format", "json"];
 
 /// `podman ps -a --pod --format json` as inventory rows (kind `service`). Only vetted fields
-/// go into `detail`: never environment, mounts or the full label set. `exit_code` is there only
-/// for one that ended.
+/// go into `detail`: never environment, mounts or the full label set. `exit_code` and `ended`
+/// (Unix seconds) are there only for one that ended.
 pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
     let list: Vec<Value> = serde_json::from_str(text).map_err(|e| format!("podman ps answered something unreadable: {e}"))?;
     Ok(list
@@ -247,6 +261,7 @@ pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
             let ended = matches!(c["State"].as_str().unwrap_or_default().to_lowercase().as_str(), "exited" | "stopped" | "dead");
             let detail = json!({
                 "exit_code": c["ExitCode"].as_i64().filter(|_| ended),
+                "ended": c["ExitedAt"].as_i64().filter(|at| ended && *at > 0), "runs": runs(c, &name),
                 // How often a crash may be tried again (`containers::TRIES_LABEL`); 0 = not at all.
                 "tries": label(labels, super::containers::TRIES_LABEL).parse::<u32>().unwrap_or(0),
                 "network_details": network_details(c, &name, service), "container_ports": container_ports(c), "depends_on": depends_on(labels),
@@ -695,6 +710,21 @@ mod tests {
         let acts = |name: &str| page["items"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no {name}: {page}"))["actions"].clone();
         assert_eq!(acts("ducky-chat-a-run-3"), json!(["stop", "logs"]));
         assert_eq!(acts("plain"), json!(["stop", "restart", "logs"]));
+    }
+
+    #[test]
+    fn an_image_run_says_what_it_does_without_secrets_and_when_it_ended() {
+        let ps = r#"[
+          {"Id":"r","Names":["ducky-chat-a-run-5"],"Image":"node:24","State":"exited","ExitCode":1,"ExitedAt":1700000900,
+           "Command":["sh","-c","\n  NPM_TOKEN=abc123 npm test\nnpm run build"],"Labels":{"ducky.chat":"chat-a"}},
+          {"Id":"u","Names":["ducky-chat-a-run-6"],"Image":"node:24","State":"running","ExitedAt":-62135596800,"Command":["sh","-c","sleep 9"],"Labels":{"ducky.chat":"chat-a"}},
+          {"Id":"p","Names":["plain"],"Image":"redis","State":"exited","ExitCode":0,"ExitedAt":-62135596800,"Command":["sh","-c","redis --requirepass hunter2"],"Labels":{"ducky.chat":"chat-a"}}
+        ]"#;
+        let rows = parse_ps(ps).unwrap();
+        let d = |id: &str| -> Value { serde_json::from_str(&rows.iter().find(|r| r.id == id).unwrap().detail).unwrap() };
+        assert_eq!((&d("r")["runs"], &d("r")["ended"]), (&json!("NPM_TOKEN=[redacted] npm test"), &json!(1700000900)));
+        assert_eq!((&d("u")["runs"], &d("u")["ended"]), (&json!("sleep 9"), &Value::Null), "it still runs");
+        assert_eq!((&d("p")["runs"], &d("p")["ended"]), (&Value::Null, &Value::Null), "only a run's command is said; no time is no time");
     }
 
     #[test]

@@ -5,7 +5,7 @@
   flex-direction: column;
   flex-shrink: 0;
   gap: 6px;
-  padding: 8px 16px;
+  padding: 5px 16px;
   border-top: 1px solid var(--border);
   background: var(--panel-header);
   color: var(--fg-dim);
@@ -47,7 +47,7 @@
 }
 
 .title,
-.use b {
+.line b {
   color: var(--fg);
   font-weight: 600;
 }
@@ -63,45 +63,76 @@
   width: 90px;
 }
 
-.held,
-.heldByDucky {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--blue-dim);
-  color: var(--blue);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.heldByDucky {
-  background: var(--amber-dim);
-  color: var(--amber);
-}
-
 .buttons {
   display: inline-flex;
   flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  gap: 6px;
   margin-left: auto;
 }
 
 .buttons button {
-  padding: 5px 13px;
-  border-radius: 8px;
+  padding: 3px 12px;
+  border-radius: 7px;
 }
 
-.ghost {
-  border: 1px solid var(--border-light);
+.more {
+  position: relative;
+  display: inline-flex;
+}
+
+.buttons .moreButton {
+  display: inline-flex;
+  padding: 4px 6px;
+  border: 0;
   background: none;
   color: var(--fg-dim);
-  font: inherit;
-  font-size: 12px;
   cursor: pointer;
 }
 
-.ghost:hover:not(:disabled) {
+.buttons .moreButton:hover,
+.isOpen .moreButton {
   background: var(--tab-hover);
   color: var(--fg);
+}
+
+/* The bar is the last thing in the tab: its menu opens upwards. */
+.menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 15;
+  display: none;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  background: var(--dropdown-bg);
+  box-shadow: 0 8px 24px var(--overlay);
+}
+
+.isOpen .menu {
+  display: flex;
+}
+
+.buttons .menu button {
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  text-align: left;
+}
+
+.buttons .menu button:hover:not(:disabled),
+.buttons .menu button:focus-visible {
+  background: var(--tab-hover);
+}
+
+.buttons .menu .menuDanger {
+  color: var(--red);
 }
 
 /* A narrow tab: the bar keeps to its words and buttons, close together. */
@@ -129,7 +160,7 @@
   margin-left: 0;
 }
 
-:global(.sandbox-tab[data-layout="single"]) .line .buttons button {
+:global(.sandbox-tab[data-layout="single"]) .line .buttons > button {
   padding: 2px 8px;
   font-size: 11.5px;
 }

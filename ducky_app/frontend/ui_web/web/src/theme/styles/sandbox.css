@@ -1,8 +1,9 @@
-/* Sandbox tab (SandboxView): a header (page switch, search, filters), one line of totals, the
-   list beside the detail pane, and the engine bar at the bottom. The list and the pane scroll;
-   the header and the bar stay. data-layout: split (900 px and up, pane beside the list), stacked
-   (pane under it), single (narrow tab or 200% zoom: list and pane take turns). Theme variables
-   only, so dark and light both hold. Scoped under .sandbox-tab. */
+/* Sandbox tab (SandboxView): a header (page switch, search), one line of live figures and filters,
+   the list, the detail pane once something is picked, and the engine bar at the bottom. The list
+   and the pane scroll; the header and the bar stay. data-layout: split (860 px and up, pane beside
+   the list), stacked (pane under it), single (narrow tab or 200% zoom: list and pane take turns).
+   A row lays itself out by the list's own width (container sandbox-list), not the tab's. Theme
+   variables only, so dark and light both hold. Scoped under .sandbox-tab. */
 .sandbox-tab {
   position: relative; /* the check and limits dialogs cover the tab, not the app */
   display: flex;
@@ -52,8 +53,8 @@
 }
 /* The chosen filter of a row of them. */
 :where(.sandbox-tab) button:where(:not([class]), [class=""])[aria-pressed="true"] {
-  border-color: var(--accent);
   background: var(--tab-active);
+  font-weight: 500; /* a weight too, not only a color */
 }
 /* A column's name that sorts reads as a heading, not as an action. */
 .sandbox-tab th > button:where(:not([class]), [class=""]) {
@@ -207,9 +208,8 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   flex-shrink: 0;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 12px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
+  gap: 8px 12px;
+  padding: 8px 16px;
 }
 .sandbox-tab__title {
   display: flex;
@@ -287,8 +287,9 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   display: flex;
 }
 .sandbox-tab__more-list .sandbox-tab__page-tab {
-  padding: 7px 10px;
+  padding: 5px 10px;
   border-radius: 6px;
+  color: var(--fg);
   font-size: 12.5px;
 }
 .sandbox-tab__more-list .sandbox-tab__page-tab:hover {
@@ -296,16 +297,24 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 }
 .sandbox-tab__field {
   display: flex;
-  flex: 1 1 200px;
+  flex: 1 1 160px;
   align-items: center;
   gap: 8px;
-  max-width: 360px;
+  max-width: 320px;
+  margin-left: auto;
   min-width: 0;
   padding: 0 10px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
   color: var(--muted);
+}
+/* One search in sight: beside the page's own field the search over everything waits for Ctrl+K. */
+.sandbox-tab__field ~ .icon-btn {
+  display: none;
+}
+.sandbox-tab__top > .icon-btn {
+  margin-left: auto;
 }
 .sandbox-tab__field:focus-within {
   border-color: var(--accent);
@@ -329,20 +338,77 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab__search::placeholder {
   color: var(--muted);
 }
+/* One line: what everything uses now, and which rows to show. */
+.sandbox-tab__glance {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  min-height: 36px;
+  padding: 0 16px 6px;
+  border-bottom: 1px solid var(--border);
+  container: sandbox-glance / inline-size;
+}
+/* Little room: the numbers stay, their graphs and the PC's own figure go. */
+@container sandbox-glance (width < 860px) {
+  .sandbox-tab__figure .sandbox-tab__trail,
+  .sandbox-tab__figure.is-pc {
+    display: none;
+  }
+}
+.sandbox-tab__figures {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 18px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.sandbox-tab__figure {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.sandbox-tab__figure b {
+  color: var(--fg);
+  font-weight: 600;
+}
+.sandbox-tab__trail {
+  flex-shrink: 0;
+  width: 64px;
+  height: 18px;
+  overflow: visible;
+}
+.sandbox-tab__trail polygon {
+  fill: var(--green-dim);
+}
+.sandbox-tab__trail polyline,
+.sandbox-tab__trail line {
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 1.3;
+  vector-effect: non-scaling-stroke;
+}
+.sandbox-tab__trail line {
+  stroke: var(--border-light);
+}
 .sandbox-tab__filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
   margin-left: auto;
 }
 .sandbox-tab__filter {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 11px;
-  border: 1px solid var(--border-light);
-  border-radius: 999px;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 7px;
   background: none;
   color: var(--fg-dim);
   font: inherit;
@@ -354,27 +420,93 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   color: var(--fg);
 }
 .sandbox-tab__filter.is-active {
-  border-color: var(--accent);
   background: var(--tab-active);
   color: var(--fg);
+  font-weight: 500; /* a weight too, not only a color */
 }
-.sandbox-tab .sandbox-tab__totals {
+
+/* ── How sandboxes work: four steps in a line ── */
+.sandbox-how {
   display: flex;
   flex-shrink: 0;
-  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sandbox-how__steps {
+  display: grid;
+  flex: 1;
+  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+  gap: 14px 26px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sandbox-how__step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 2px 8px;
   align-items: center;
-  padding: 6px 16px;
+  align-content: start;
+}
+/* An arrow to the next step, in the gap between them. */
+.sandbox-how__step:not(:last-child)::after {
+  content: "\2192";
+  position: absolute;
+  top: 0;
+  right: -20px;
+  color: var(--muted);
+}
+.sandbox-how__icon {
+  display: inline-flex;
+  color: var(--accent);
+}
+.sandbox-how__icon svg {
+  width: 16px;
+  height: 16px;
+}
+.sandbox-how__title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.sandbox-how__now {
+  margin-left: 8px;
+  color: var(--green);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.sandbox-how__text {
+  grid-column: 2;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.sandbox-how__now {
+  white-space: nowrap;
+}
+/* The empty tab's own content. */
+.sandbox-tab__list > .sandbox-how {
+  padding: 10px 8px;
+  border-bottom: 0;
+}
+
+/* ── What was open and is gone: one line, never an empty pane ── */
+.sandbox-tab__missing {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 16px;
   border-bottom: 1px solid var(--border);
   color: var(--fg-dim);
   font-size: 12px;
 }
-.sandbox-tab__totals > span + span::before {
-  content: "·";
-  margin: 0 6px;
-}
-.sandbox-tab__totals b {
-  color: var(--fg);
-  font-weight: 600;
+.sandbox-tab__missing > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .sandbox-tab__toolbar {
   flex-shrink: 0;
@@ -441,8 +573,8 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   gap: 0;
   padding: 0;
 }
-.sandbox-tab[data-layout="split"] .sandbox-tab__body.is-overview {
-  grid-template-columns: minmax(400px, min(500px, 46%)) minmax(0, 1fr);
+.sandbox-tab[data-layout="split"] .sandbox-tab__body.is-overview.has-pane {
+  grid-template-columns: minmax(330px, min(500px, 44%)) minmax(0, 1fr);
 }
 .sandbox-tab[data-layout="split"] .sandbox-tab__body.has-pane:not(.is-overview) {
   grid-template-columns: minmax(0, 1fr) minmax(360px, 46%);
@@ -456,46 +588,127 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  padding: 6px 8px;
+  container: sandbox-list / inline-size;
 }
 .sandbox-tab__list > .sandbox-tab__muted {
-  padding: 16px;
+  padding: 10px 8px;
 }
 .sandbox-tab__group {
-  padding: 10px 12px 8px;
-  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.sandbox-tab__group.is-open {
+  padding-bottom: 8px;
 }
 .sandbox-tab__group-head {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 26px;
-  margin-bottom: 4px;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 8px 0 4px;
+  border-radius: 7px;
+}
+.sandbox-tab__group-head:hover {
+  background: var(--tab-hover);
+}
+.sandbox-tab__group.is-selected > .sandbox-tab__group-head {
+  background: var(--tab-active);
 }
 .sandbox-tab__group-title {
   flex: 0 1 auto;
   min-width: 96px;
   margin: 0;
-  overflow: hidden;
   font-size: 13px;
   font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.sandbox-tab__chat-link {
+/* The whole name opens and closes what is in it. */
+.sandbox-tab .sandbox-tab__group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   max-width: 100%;
-  padding: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: bottom;
+  padding: 4px 0;
   border: 0;
   background: none;
   color: inherit;
   font: inherit;
+  text-align: left;
   cursor: pointer;
 }
-.sandbox-tab__chat-link:hover {
-  text-decoration: underline;
+.sandbox-tab__group-toggle > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sandbox-tab .sandbox-tab__group-toggle svg {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+.sandbox-tab .sandbox-tab__group-toggle.is-bare {
+  padding-left: 19px; /* in line with the names that have an arrow */
+  color: var(--fg-dim);
+  font-weight: 500;
+}
+.sandbox-tab .sandbox-tab__band {
+  margin: 12px 0 2px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+/* Many of one kind in one line, with the one thing to do with all of them. */
+.sandbox-tab__fold {
+  display: flex;
+  align-items: center;
+  border-radius: 7px;
+}
+.sandbox-tab__fold:hover {
+  background: var(--tab-hover);
+}
+.sandbox-tab .sandbox-tab__fold-main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--fg-dim);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sandbox-tab .sandbox-tab__fold-main svg {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+.sandbox-tab__fold-main .sandbox-tab__sub {
+  margin-left: 6px;
+}
+.sandbox-tab .sandbox-tab__fold-main > .sandbox-tab__name {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.sandbox-tab .sandbox-tab__fold-act {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.sandbox-tab .sandbox-tab__fold-act:hover:not(:disabled) {
+  color: var(--red);
+}
+.sandbox-tab__runs .sandbox-tab__fold-main {
+  padding-left: 20px;
 }
 .sandbox-tab__meta {
   display: inline-flex;
@@ -507,6 +720,10 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   color: var(--fg-dim);
   font-size: 12px;
   white-space: nowrap;
+}
+.sandbox-tab__meta > span:not([class]) {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .sandbox-tab__walls,
 .sandbox-tab__chip,
@@ -532,16 +749,29 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   width: 11px;
   height: 11px;
 }
-.sandbox-tab__walls:hover {
-  border-color: currentColor;
+/* As it should be: a quiet shield. The word stays for a screen reader. */
+.sandbox-tab__walls:is(.is-native, .is-linux_vm) {
+  flex-shrink: 0;
+  padding: 3px;
+  background: none;
+  color: var(--muted);
 }
-.sandbox-tab__walls.is-linux_vm {
-  background: var(--blue-dim);
-  color: var(--blue);
+.sandbox-tab__walls:is(.is-native, .is-linux_vm):hover {
+  color: var(--green);
+}
+.sandbox-tab__walls:is(.is-native, .is-linux_vm) .sandbox-tab__walls-word {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 .sandbox-tab__walls.is-none {
   background: var(--amber-dim);
   color: var(--amber);
+}
+.sandbox-tab__walls.is-none:hover {
+  border-color: currentColor;
 }
 .sandbox-tab__tag {
   display: block;
@@ -575,9 +805,10 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab__group-head > .sandbox-tab__actions {
   position: absolute;
   top: 50%;
-  right: 0;
-  padding-left: 10px;
-  background: var(--bg);
+  right: 4px;
+  padding: 0 4px 0 10px;
+  border-radius: 7px;
+  background: var(--card);
   opacity: 0;
   pointer-events: none;
   transform: translateY(-50%);
@@ -604,9 +835,12 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 8px;
-  border-radius: 8px;
+  gap: 8px;
+  padding: 0 8px 0 24px;
+  border-radius: 7px;
+}
+.sandbox-tab__row.is-nested > .sandbox-tab__row-line {
+  padding-left: 48px;
 }
 .sandbox-tab__row-line:hover {
   background: var(--tab-hover);
@@ -618,14 +852,17 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab__row.is-selected > .sandbox-tab__row-line .sandbox-tab__name {
   font-weight: 600;
 }
+/* Wide: every fact in a column of its own. */
 .sandbox-tab__row-main {
   display: grid;
   flex: 1;
-  grid-template-columns: 28px minmax(0, 1fr) 160px;
+  grid-template-areas: "dot kind name what state use";
+  grid-template-columns: 8px 18px minmax(110px, 1.4fr) minmax(80px, 1fr) minmax(136px, 1fr) 236px;
   align-items: center;
-  gap: 10px;
+  gap: 0 8px;
   min-width: 0;
-  padding: 6px 0;
+  min-height: 30px;
+  padding: 0;
   border: 0;
   background: none;
   color: inherit;
@@ -634,7 +871,16 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   cursor: pointer;
 }
 .sandbox-tab__row.is-nested .sandbox-tab__row-main {
-  padding: 3px 0;
+  grid-template-areas: "dot name what state use";
+  grid-template-columns: 8px minmax(110px, 1.4fr) minmax(80px, 1fr) minmax(136px, 1fr) 236px;
+  min-height: 26px;
+}
+.sandbox-tab__row-main > .sandbox-tab__kind {
+  grid-area: kind;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  background: none;
 }
 .sandbox-tab__kind {
   display: inline-flex;
@@ -653,25 +899,74 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   height: 15px;
 }
 .sandbox-tab__dot {
-  justify-self: center;
+  grid-area: dot;
+  flex-shrink: 0;
+  box-sizing: border-box;
   width: 7px;
   height: 7px;
   border: 1.5px solid var(--muted);
   border-radius: 50%;
 }
-.sandbox-tab__row.is-running > .sandbox-tab__row-line .sandbox-tab__dot {
+[data-tone="ok"] > .sandbox-tab__dot,
+[data-tone="ok"] > .sandbox-tab__row-line .sandbox-tab__dot {
   border-color: var(--green);
   background: var(--green);
 }
-.sandbox-tab__text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+[data-tone="wait"] > .sandbox-tab__row-line .sandbox-tab__dot {
+  border-color: var(--amber);
+  background: var(--amber);
 }
-.sandbox-tab__row.is-nested .sandbox-tab__text {
-  flex-direction: row;
-  align-items: baseline;
-  gap: 5px;
+[data-tone="bad"] > .sandbox-tab__row-line .sandbox-tab__dot {
+  border-color: var(--red);
+  background: var(--red);
+}
+.sandbox-tab__row-main > .sandbox-tab__name {
+  grid-area: name;
+}
+/* Two columns while there is room; one line under the name when there isn't. */
+.sandbox-tab__row-main > .sandbox-tab__sub {
+  display: contents;
+}
+.sandbox-tab__what,
+.sandbox-tab__state {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sandbox-tab__what {
+  grid-area: what;
+}
+.sandbox-tab__state {
+  grid-area: state;
+}
+[data-tone="ok"] > .sandbox-tab__row-line .sandbox-tab__state {
+  color: var(--green);
+}
+[data-tone="wait"] > .sandbox-tab__row-line .sandbox-tab__state {
+  color: var(--amber);
+}
+[data-tone="bad"] > .sandbox-tab__row-line .sandbox-tab__state {
+  color: var(--red);
+}
+.sandbox-tab__port {
+  display: inline-flex;
+  flex: 0 0 62px;
+  justify-content: flex-end;
+}
+.sandbox-tab .sandbox-tab__port-btn {
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--blue-dim);
+  color: var(--blue);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.sandbox-tab .sandbox-tab__port-btn:hover {
+  text-decoration: underline;
 }
 .sandbox-tab__name,
 .sandbox-tab__sub {
@@ -682,9 +977,8 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab__name {
   font-weight: 500;
 }
-.sandbox-tab__row.is-nested .sandbox-tab__name {
-  flex-shrink: 0; /* "web" was cut to "w…" beside its own state */
-  max-width: 75%;
+.sandbox-tab__row.is-nested .sandbox-tab__name,
+.sandbox-tab__fold-main .sandbox-tab__name {
   font-weight: 400;
 }
 .sandbox-tab__sub,
@@ -692,20 +986,86 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   color: var(--muted);
   font-size: 12px;
 }
-.sandbox-tab__row.is-running:not(.is-nested) > .sandbox-tab__row-line .sandbox-tab__sub {
-  color: var(--green);
-}
-.sandbox-tab__row.is-running.is-stopping:not(.is-nested) > .sandbox-tab__row-line .sandbox-tab__sub {
-  color: var(--amber);
-}
 .sandbox-tab__use {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  display: grid;
+  grid-area: use;
+  grid-template-columns: 52px 62px minmax(0, 1fr);
+  align-items: center;
+  gap: 0 8px;
   min-width: 0;
   color: var(--fg-dim);
   font-size: 11.5px;
-  white-space: normal; /* a number that is cut reads as another number */
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sandbox-tab__use.is-unmeasured {
+  display: block;
+  color: var(--muted);
+}
+.sandbox-tab__use .sandbox-tab__trail {
+  width: 52px;
+}
+.sandbox-tab__memory {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.sandbox-tab__memory .sandbox-tab__meter {
+  height: 3px;
+}
+/* Beside an open pane: two short lines instead of columns. */
+@container sandbox-list (width < 720px) {
+  .sandbox-tab__row-main {
+    grid-template-areas: "dot kind name use" "dot kind sub use";
+    grid-template-columns: 8px 18px minmax(0, 1fr) auto;
+    padding: 4px 0;
+  }
+  .sandbox-tab__row.is-nested .sandbox-tab__row-main {
+    grid-template-areas: "dot name use" "dot sub use";
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+    padding: 3px 0;
+  }
+  .sandbox-tab__row.is-nested > .sandbox-tab__row-line {
+    padding-left: 44px;
+  }
+  .sandbox-tab__row-main > .sandbox-tab__sub {
+    display: flex;
+    grid-area: sub;
+    gap: 0 8px;
+    min-width: 0;
+  }
+  /* How it is doing is read first: what it is gives way. */
+  .sandbox-tab__what {
+    flex: 0 100 auto;
+    min-width: 0;
+  }
+  .sandbox-tab__state {
+    flex: 0 1 auto;
+  }
+  .sandbox-tab__use {
+    grid-template-columns: 44px auto;
+    justify-items: end;
+  }
+  .sandbox-tab__use .sandbox-tab__trail {
+    grid-row: span 2;
+    width: 44px;
+  }
+  .sandbox-tab__memory .sandbox-tab__meter {
+    display: none; /* its number stands there */
+  }
+  .sandbox-tab__port {
+    flex-basis: 54px;
+  }
+}
+@container sandbox-list (width < 470px) {
+  .sandbox-tab__use .sandbox-tab__trail,
+  .sandbox-tab__row.is-running > .sandbox-tab__row-line .sandbox-tab__what {
+    display: none;
+  }
+  .sandbox-tab__use {
+    grid-template-columns: auto;
+  }
 }
 .sandbox-tab__meter {
   display: block;
@@ -760,9 +1120,9 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab__row-line > .sandbox-tab__actions {
   position: absolute;
   top: 50%;
-  right: 62px;
-  padding: 1px 2px;
-  border-radius: 8px;
+  right: 74px; /* the port stays in reach */
+  padding: 1px 4px;
+  border-radius: 7px;
   background: var(--card);
   opacity: 0;
   pointer-events: none;
@@ -772,9 +1132,14 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
   right: 8px;
 }
 .sandbox-tab__row-line:hover > .sandbox-tab__actions,
-.sandbox-tab__row-line:focus-within > .sandbox-tab__actions {
+.sandbox-tab__row-line:focus-within > .sandbox-tab__actions,
+.sandbox-tab__row-line > .sandbox-tab__actions:has([aria-expanded="true"]) {
   opacity: 1;
   pointer-events: auto;
+}
+/* Its figures make room for its buttons: half a number behind them reads as another number. */
+.sandbox-tab:not([data-layout="single"]) .sandbox-tab__row-line:is(:hover, :focus-within, :has(> .sandbox-tab__actions [aria-expanded="true"])) .sandbox-tab__use {
+  visibility: hidden;
 }
 .sandbox-tab[data-layout="single"] .sandbox-tab__group-head > .sandbox-tab__actions,
 .sandbox-tab[data-layout="single"] .sandbox-tab__row-line > .sandbox-tab__actions {
@@ -786,26 +1151,21 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 }
 .sandbox-tab__disclose.icon-btn {
   position: absolute;
-  left: -11px;
+  left: 3px;
   width: 18px;
   height: 18px;
   padding: 0;
-  opacity: 0;
 }
-.sandbox-tab__row-line:hover > .sandbox-tab__disclose,
-.sandbox-tab__disclose:focus-visible,
-.sandbox-tab__disclose[aria-expanded="false"] {
-  opacity: 1;
-}
-.sandbox-tab__empty {
-  padding: 2px 8px 6px;
+.sandbox-tab .sandbox-tab__disclose svg {
+  width: 13px;
+  height: 13px;
 }
 .sandbox-tab__more-rows {
   align-self: flex-start;
-  margin: 8px;
+  margin: 4px 8px 4px 24px;
 }
 .sandbox-tab__page > .sandbox-tab__more-rows {
-  margin: 12px;
+  margin: 4px 16px 16px;
 }
 
 /* ── More actions (narrow) ── */
@@ -860,21 +1220,14 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab[data-layout="single"] .sandbox-tab__pane {
   border-left: 0;
 }
-.sandbox-tab .sandbox-tab__pane.is-empty {
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  color: var(--muted);
-  text-align: center;
-}
 .sandbox-tab__pane-head {
   display: flex;
   flex-shrink: 0;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 10px;
-  min-height: 54px;
-  padding: 10px 16px;
+  gap: 6px 10px;
+  min-height: 44px;
+  padding: 6px 16px;
 }
 .sandbox-tab__pane-title {
   min-width: 0;
@@ -983,6 +1336,18 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab[data-layout="single"] .sandbox-tab__top {
   padding: 8px 10px;
 }
+.sandbox-tab[data-layout="single"] .sandbox-tab__field {
+  max-width: none;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__glance {
+  padding: 0 10px 6px;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__filters {
+  margin-left: 0;
+}
+.sandbox-tab[data-layout="single"] .sandbox-how__step::after {
+  content: none;
+}
 /* The page switch keeps inside the tab: a long page name takes a second line. */
 .sandbox-tab[data-layout="single"] .sandbox-tab__pages {
   flex-shrink: 1;
@@ -1006,15 +1371,35 @@ body:is(.app-zen, .focus-zen) .sandbox-app-pane-bar {
 .sandbox-tab[data-layout="single"] .sandbox-tab__group-head {
   flex-wrap: wrap;
 }
+.sandbox-tab[data-layout="single"] .sandbox-tab__group-title {
+  flex-basis: 100%;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__group-head > .sandbox-tab__meta {
+  flex: 1 1 100px;
+  margin-left: 12px;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__row-main > .sandbox-tab__sub {
+  display: flex;
+  flex-wrap: wrap;
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__row .sandbox-tab__what {
+  display: inline;
+}
 .sandbox-tab[data-layout="single"] .sandbox-tab__row-main {
-  grid-template-columns: 28px minmax(0, 1fr);
+  grid-template-areas: "dot kind name" "dot kind sub" "dot kind use";
+  grid-template-columns: 8px 18px minmax(0, 1fr);
+}
+.sandbox-tab[data-layout="single"] .sandbox-tab__row.is-nested .sandbox-tab__row-main {
+  grid-template-areas: "dot name" "dot sub" "dot use";
+  grid-template-columns: 8px minmax(0, 1fr);
 }
 .sandbox-tab[data-layout="single"] .sandbox-tab__use {
-  grid-column: 2;
+  display: flex;
 }
 .sandbox-tab[data-layout="single"] .sandbox-tab__name,
-.sandbox-tab[data-layout="single"] .sandbox-tab__sub,
-.sandbox-tab[data-layout="single"] .sandbox-tab__group-title {
+.sandbox-tab[data-layout="single"] .sandbox-tab__what,
+.sandbox-tab[data-layout="single"] .sandbox-tab__state,
+.sandbox-tab[data-layout="single"] .sandbox-tab__group-toggle > span {
   overflow-wrap: anywhere;
   white-space: normal;
 }

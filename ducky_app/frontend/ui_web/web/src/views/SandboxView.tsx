@@ -1,6 +1,8 @@
 // The Sandbox tab's main screen (S8.13): a group per sandbox with what runs and what is kept in
 // it, the buttons to act on each row, and a detail pane (Logs, Terminal, Details) for the
 // selected row or sandbox. The pane's tabs are filled by their owners through `detail`.
+// The list says one thing per line: what runs stands first with its live graph, ended commands
+// are one line together, and with many sandboxes the idle and the empty ones are stacked away.
 // Keyboard and small screens (S8.49): arrows move between rows, closing the pane puts focus
 // back where it was opened, and under NARROW_WIDTH_PX (a narrow tab or 200% zoom) the list and
 // the pane take turns, with Back, and secondary row actions move into a "More actions" menu.
@@ -65,6 +67,9 @@ import { useNoticesFront } from "./sandbox/ActivityPane";
 import type { AllLogsPageApi } from "./sandbox/AllLogsPage";
 import type { BuildsPageProps } from "./sandbox/BuildsPage";
 import type { EngineHealth, SandboxTotals } from "./sandbox/EngineBar";
+import { HowItWorks, useHowItWorks } from "./sandbox/HowItWorks";
+import { CROWD, isRun, lastUsed, rowDetail, rowState, rowTitle, rowWhat, span, splitRuns, stackGroups } from "./sandbox/listModel";
+import { Trail, sumTrails, useTrails, type TrailPoint } from "./sandbox/RowTrail";
 import type { ComposeProjectProps } from "./sandbox/ComposeProject";
 import { PageBoundary } from "./sandbox/detailCards";
 import { IMAGE_REMOVE_COMMAND, VM_START_COMMAND, type SandboxImageRow } from "./sandbox/ImagesPage";
@@ -168,7 +173,9 @@ const HEALTH_MS = 60_000;
 /** Rows drawn per sandbox before "Show more": 500 rows never render at once. */
 export const SANDBOX_ROWS_PAGE = 100;
 /** From this width the pane sits beside the list; below it, under it. */
-export const SPLIT_WIDTH_PX = 900;
+export const SPLIT_WIDTH_PX = 860;
+/** From this width the header has room for more than two pages. */
+const WIDE_SWITCH_PX = 760;
 
 const FILTERS = [
   { id: "all", label: "All" },
@@ -201,8 +208,9 @@ const KIND_ICON: Record<SandboxRowKind, keyof typeof Icons> = {
 const OWN_PAGE = new Set<SandboxRowKind>(["image", "volume", "network"]);
 /** A stack leads its sandbox, then what runs beside it. */
 const KIND_ORDER: readonly SandboxRowKind[] = ["stack", "cluster", "container", "service", "app", "terminal"];
-/** Pages that stand in the header's switch (Sandboxes, Images); the rest are under its More. */
-const PAGES_IN_SWITCH = 2;
+/** Pages that stand in the header's switch, as many as there is room for; the rest are under its More. */
+const SWITCH_PAGES: readonly SandboxPageId[] = ["overview", "images"];
+const WIDE_SWITCH_PAGES: readonly SandboxPageId[] = [...SWITCH_PAGES, "stacks", "volumes", "builds"];
 /** The pages under More, by what they are about, in the order the arrows walk them. */
 const PAGE_GROUPS: readonly { label: string; pages: readonly SandboxPageId[] }[] = [
   { label: "Apps", pages: ["containers", "stacks", "clusters", "templates"] },
@@ -211,6 +219,8 @@ const PAGE_GROUPS: readonly { label: string; pages: readonly SandboxPageId[] }[]
   { label: "Network", pages: ["networks"] },
   { label: "System", pages: ["budgets", "usage", "all-logs", "tools", "settings"] },
 ];
+/** A question before a Clear names this many sandboxes, then counts. */
+const NAMED = 8;
 const SORTS = ["name", "memory", "cpu"] as const;
 type Sort = (typeof SORTS)[number];
 /** What each kind can do; a button a kind doesn't have is left out. A service is a container. */
@@ -325,17 +335,6 @@ export function withoutRows(rows: readonly SandboxRow[], gone: readonly string[]
 /** What a row's Stop is known by: one service of a stack by its own id, as `web` is in many stacks. */
 const rowStopKey = (r: SandboxRow): string => (r.parent_id && r.project ? r.id : stopKey(r.conv_id ?? "", r.name));
 
-/** The row's second line: "stack · 3 services · running · :8080". */
-function rowLine(r: SandboxRow, app?: SandboxApp, services = 0, stopping = false): string {
-  const parts: string[] = r.kind === "container" || r.kind === "service" ? [] : [r.kind];
-  if (services) parts.push(plural(services, "service"));
-  parts.push(stopping ? "stopping…" : r.state);
-  const port = r.ports?.[0] ?? app?.ports[0];
-  if (isRunning(r) && !stopping && port) parts.push(`:${port}`);
-  if (r.stale) parts.push("not live");
-  return parts.join(" · ");
-}
-
 interface Use {
   memory_mb: number;
   cpu_percent: number;
@@ -373,36 +372,53 @@ export function budgetsInUse(budgets: SandboxOverview["budgets"], groups: readon
   return budgets?.map((b) => ({ ...b, used_memory_mb: b.used_memory_mb ?? Math.round(of[b.kind] ?? 0) }));
 }
 
+/** What a stack of ended commands says: how many failed, and when the last one ended. */
+function endedFacts(ended: readonly SandboxRow[]): string {
+  const failed = ended.filter((r) => rowState(r).tone === "bad").length;
+  const last = lastUsed(ended);
+  return [failed ? `${failed} failed` : "", last ? `last ${span(last, Date.now() / 1000)} ago` : ""].filter(Boolean).join(" · ");
+}
+
 /** The rows the Sandboxes list shows of a sandbox. */
 const listed = (g: SandboxGroup) => g.rows.filter((r) => !OWN_PAGE.has(r.kind));
 
-/** A row's use against its cap with a thin bar: "CPU 6% · 471 MB of 512 MB". A stack has no cap of
- *  its own: its bar is against its services' caps together. */
-function RowUse({ row, use, services }: { row: SandboxRow; use: Use | null; services: readonly SandboxRow[] }) {
-  if (!use) return <span className="sandbox-tab__use">—</span>;
+/** What a row uses: its CPU over the last ten minutes and now, then its memory against its cap with
+ *  a thin bar. A stack has no cap of its own: its bar is against its services' caps together. */
+function RowUse({ row, use, services, trail }: { row: SandboxRow; use: Use | null; services: readonly SandboxRow[]; trail?: readonly TrailPoint[] }) {
+  if (!use) return <span className="sandbox-tab__use is-unmeasured" title="Not measured yet">—</span>;
   const own = row.limits?.memory_mb;
   const cap = own ?? services.reduce((n, s) => n + (s.limits?.memory_mb ?? 0), 0);
   const full = cap ? Math.min(1, use.memory_mb / cap) : 0;
   return (
     <span className="sandbox-tab__use">
-      <span>{`CPU ${Math.round(use.cpu_percent)}% · ${own ? fmtOf(use.memory_mb, own) : fmtMb(use.memory_mb)}`}</span>
-      <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
-        aria-label={`Memory of ${row.name}`} />
+      <Trail points={trail} of="cpu_percent" floor={25} />
+      <span className="sandbox-tab__cpu" title="CPU now; the graph shows the last 10 minutes">{`${Math.round(use.cpu_percent)}% CPU`}</span>
+      <span className="sandbox-tab__memory">
+        <span>{own ? fmtOf(use.memory_mb, own) : fmtMb(use.memory_mb)}</span>
+        <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
+          aria-label={`Memory of ${row.name}`} />
+      </span>
     </span>
   );
 }
 
 const WALL_LABEL: Record<SandboxWall, string> = { native: "Walled", linux_vm: "Walled · Linux VM", none: "Not walled" };
+const WALL_HINT: Record<SandboxWall, string> = {
+  native: "Walled: what runs in it can't reach your files. Click for the details.",
+  linux_vm: "Walled in Ducky's Linux VM: what runs in it can't reach your files. Click for the details.",
+  none: "Not walled: what runs in it can reach your files. Click for the details.",
+};
 
 /** A sandbox's own walls, as its row names them (`walls_tag`). */
 const wallOf = (r?: SandboxRow): SandboxWall | undefined =>
   r?.walls === "native" ? "native" : r?.walls === "vm" ? "linux_vm" : r?.walls === "off" || r?.walls === "none" ? "none" : undefined;
 
-/** The walls chip; pressing it opens the sandbox's details (what its walls allow). */
+/** The walls; pressing it opens the sandbox's details (what its walls allow). As it should be, it
+ *  is a quiet shield; only a sandbox without walls says so in words. */
 function WallsBadge({ wall, title, onOpen }: { wall?: SandboxWall; title: string; onOpen: () => void }) {
   return (
-    <button type="button" className={`sandbox-tab__walls is-${wall ?? "none"}`} title="Details" aria-label={`Details for ${title}`} onClick={onOpen}>
-      <Icons.Shield /> {wall ? WALL_LABEL[wall] ?? "Not walled" : "Details"}
+    <button type="button" className={`sandbox-tab__walls is-${wall ?? "none"}`} title={wall ? WALL_HINT[wall] : "Details"} aria-label={`Details for ${title}`} onClick={onOpen}>
+      <Icons.Shield /> <span className="sandbox-tab__walls-word">{wall ? WALL_LABEL[wall] ?? "Not walled" : "Details"}</span>
     </button>
   );
 }
@@ -558,16 +574,6 @@ function keptFor<T>(make: (chat: string, project: string) => T): (chat: string, 
   };
 }
 
-/** What a wire row carries as JSON text in `detail`; every field is checked where it is read. */
-function rowDetail(r: SandboxRow): Record<string, unknown> {
-  const raw = (r as { detail?: unknown }).detail;
-  try {
-    return typeof raw === "string" ? ((JSON.parse(raw) as Record<string, unknown> | null) ?? {}) : {};
-  } catch {
-    return {};
-  }
-}
-
 /** The names in a detail's list; undefined when it has none. */
 function namesIn(value: unknown): string[] | undefined {
   const names = Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && !!v) : [];
@@ -644,7 +650,8 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
       });
     case "stacks":
       return all
-        .filter((r) => r.kind === "stack" || (r.kind === "container" && (!r.parent_id || byId.get(r.parent_id)?.kind === "sandbox")))
+        // A command run once in an image is no project: it stands under its chat, and can't be started.
+        .filter((r) => r.kind === "stack" || (r.kind === "container" && !isRun(r) && (!r.parent_id || byId.get(r.parent_id)?.kind === "sandbox")))
         .map((r): ProjectRow => ({
           ...(r.kind === "stack" ? stackFacts(all.filter((s) => s.parent_id === r.id)) : containerFacts(r)),
           id: r.id,
@@ -1245,8 +1252,14 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
-  /** Stacks whose services are folded away; a stack shows them until then. */
+  /** Stacks the person folded (a stack of one: opened); a stack shows its services until then. */
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
+  /** Sandboxes the person opened or closed; the others stand as the list decides. */
+  const [groupOpen, setGroupOpen] = useState<Readonly<Record<string, boolean>>>({});
+  /** Whether the empty sandboxes are shown, and whose ended commands are. */
+  const [emptyOpen, setEmptyOpen] = useState(false);
+  const [runsOpen, setRunsOpen] = useState<ReadonlySet<string>>(new Set());
+  const [how, setHow] = useHowItWorks();
   const [sort, setSort] = useState<Sort>("name");
   /** What runs uses now (`sandbox_metrics`), asked with each poll. */
   const [now, setNow] = useState<MetricsNow | null>(null);
@@ -1419,6 +1432,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
 
   const groups = useMemo(() => groupSandboxRows(withMeters(rows ?? [], now)), [rows, now]);
   const allRows = useMemo(() => groups.flatMap((g) => [...g.rows, ...[...g.services.values()].flat()]), [groups]);
+  const trails = useTrails(allRows, now ? Math.floor((now.at_ms ?? 0) / 1000) || undefined : undefined, panelMetrics);
   const appOf = (r: SandboxRow) => apps.find((a) => a.conv_id === r.conv_id && a.name === r.name);
   // An older backend's overview had no `supports`: no list means no action, never a crash.
   const supports = (action: "start" | "stop" | "delete") => !overview || (overview.supports ?? []).includes(action);
@@ -1472,6 +1486,11 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   // Pages reach the shell through one stable env that reads the latest state.
   const live = useRef({ rows, overview, pick, load, target: null as SandboxTarget | null, selection, refusedImage });
   live.current = { rows, overview, pick, load, target, selection, refusedImage };
+  /** Rows the person removes: the pane closes with them, and nobody is told that they are gone. */
+  const leaving = useRef(new Set<string>());
+  useEffect(() => {
+    if (rows && selection?.kind === "row" && !target && leaving.current.has(selection.id)) setSelection(null);
+  }, [rows, selection, target]);
   /** The row buttons' own Start and Stop, for the pages that offer them too. */
   const rowActs = useRef<Partial<Record<"start" | "stop", (r: SandboxRow) => Promise<void>>>>({});
   const env = useMemo<ShellEnv>(() => ({
@@ -1575,6 +1594,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const isStopping = (r: SandboxRow) => isRunning(r) && stoppingNow.has(rowStopKey(r));
   /** `sandbox_action` on a row; a project row (`stack:<chat>/<project>`) is one compose job. */
   const rowAction = (r: SandboxRow, action: "start" | "stop" | "delete") => getApi()?.sandbox_action?.(r.id, action, generation.current);
+  /** A command run once in an image is never started again: the backend refuses it. */
+  const startable = (r: SandboxRow) => LIFECYCLE.has(r.kind) && !isRunning(r) && !isRun(r) && (r.kind === "app" || supports("start"));
   const stopRow = (r: SandboxRow) =>
     whileStopping([rowStopKey(r)], () => act(r.id, `Stop ${r.name}`, () =>
       r.kind === "app"
@@ -1593,7 +1614,9 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       confirmLabel: "Remove",
       danger: true,
     }).catch(() => false);
-    if (ok) await act(r.id, `Remove ${r.name}`, () => rowAction(r, "delete"));
+    if (!ok) return;
+    leaving.current.add(r.id);
+    await act(r.id, `Remove ${r.name}`, () => rowAction(r, "delete"));
   };
   rowActs.current = { start: startRow, stop: stopRow };
   const killRow = async (r: SandboxRow) => {
@@ -1610,7 +1633,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const rareActions = (r: SandboxRow, off: boolean): RowAction[] => {
     if (r.kind !== "container") return [];
     const paused = (r.state as string) === "paused";
-    const lone = !r.project;
+    const lone = !r.project && !isRun(r);
     const change = (what: "rename" | "save-image" | "edit") => () => setRowDialog({ what, row: r });
     const all: (RowAction | false)[] = [
       isRunning(r) && { label: `Pause ${r.name}`, title: "Pause", icon: <Icons.Pause />, disabled: off, run: () => void act(r.id, `Pause ${r.name}`, () => containersApi.state(r.id, "pause")) },
@@ -1629,6 +1652,18 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     void load();
     return null;
   };
+  /** Ended commands go together; what they printed goes with them. */
+  const removeRuns = async (ended: readonly SandboxRow[]) => {
+    const ok = await confirmFromHost({
+      title: `Remove ${plural(ended.length, "finished command")}?`,
+      message: "Removes them with what they printed. The sandbox and its files stay.",
+      confirmLabel: "Remove",
+      danger: true,
+    }).catch(() => false);
+    if (!ok) return;
+    for (const r of ended) leaving.current.add(r.id);
+    await act("bulk", "Remove", () => Promise.allSettled(ended.map((r) => Promise.resolve(rowAction(r, "delete")))));
+  };
   /** In a tab of its own; one service of a stack, and a window that can't, get the Browser tab. */
   const openRow = (r: SandboxRow, port: number) => {
     const own = !r.parent_id && !!r.conv_id && ["app", "container", "stack"].includes(r.kind);
@@ -1643,7 +1678,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     const ok = await confirmFromHost({
       title: picked.length === 1 ? `Clear ${picked[0].title}?` : `Clear ${picked.length} sandboxes?`,
       message: [
-        picked.length > 1 ? `Clears ${picked.map((g) => g.title).join(", ")}.` : "",
+        picked.length > 1 ? `Clears ${picked.slice(0, NAMED).map((g) => g.title).join(", ")}${picked.length > NAMED ? ` and ${picked.length - NAMED} more` : ""}.` : "",
         `Stops what runs and deletes ${mb ? `${fmtMb(mb)} of ` : ""}files, apps and containers.`,
         kept.length ? `Keeps ${plural(kept.length, "named volume")}: ${kept.join(", ")}.` : "No named volumes to keep.",
         "Your projects don't change.",
@@ -1687,7 +1722,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
 
   const q = query.trim().toLowerCase();
   const stateOk = (r: SandboxRow) => filter === "all" || isRunning(r) === (filter === "running");
-  const textHit = (r: SandboxRow) => r.name.toLowerCase().includes(q) || (r.image ?? "").toLowerCase().includes(q);
+  const textHit = (r: SandboxRow) => [r.name, rowTitle(r), r.image ?? "", ...(r.ports ?? []).map((p) => `:${p}`)].some((t) => t.toLowerCase().includes(q));
   const narrowing = !!q || filter !== "all";
   const shown = groups
     .map((g) => {
@@ -1703,6 +1738,15 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       return { g, visible, services, keep: visible.length > 0 || (filter === "all" && !!(g.convId || g.sandbox) && (!q || titleHit)) };
     })
     .filter((x) => x.keep);
+  const crowded = groups.length > CROWD;
+  const allOf = (g: SandboxGroup) => [...listed(g), ...[...g.services.values()].flat()];
+  const stacked = stackGroups(shown, ({ g }) => {
+    const use = sort === "name" ? null : sumOf(g.rows.filter(isRunning).map((r) => useOf(r, g.services.get(r.id))));
+    return {
+      running: allOf(g).some(isRunning), empty: !listed(g).length, last: lastUsed(allOf(g)),
+      weight: !use ? 0 : sort === "memory" ? use.memory_mb : use.cpu_percent,
+    };
+  });
   const topRows = groups.flatMap(listed);
   const runningCount = topRows.filter(isRunning).length;
   const counts: Record<Filter, number> = { all: topRows.length, running: runningCount, stopped: topRows.length - runningCount };
@@ -1743,16 +1787,32 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     all[next].focus();
   };
 
+  /** A row's graph; a stack's is its services' together. */
+  const trailOf = (r: SandboxRow, services: readonly SandboxRow[]) => (r.kind === "stack" ? sumTrails(services.map((s) => trails.get(s.id))) : trails.get(r.id));
+  /** Which page of the pane a click on a row opens: the one being read, else what the row is opened for. */
+  const tabFor = (r: SandboxRow): SandboxDetailTab => {
+    if (selection?.kind === "row" && (tab === "logs" || tab === "stats") && LOG_KINDS.has(r.kind)) return tab;
+    return LOG_KINDS.has(r.kind) && (isRun(r) || rowState(r).tone === "bad") ? "logs" : "details";
+  };
+
   const renderRow = (r: SandboxRow, services: readonly SandboxRow[], nested = false): ReactNode => {
     const app = r.kind === "app" ? appOf(r) : undefined;
     const port = isRunning(r) ? r.ports?.[0] ?? app?.ports[0] : undefined;
-    const expanded = !folded.has(r.id) || (narrowing && services.length > 0);
     const selected = selection?.kind === "row" && selection.id === r.id;
+    // A stack of one says it all in its own line: its service is folded away at first.
+    const twin = services.length === 1 && isRunning(services[0]) === isRunning(r);
+    const holds = twin && selection?.kind === "row" && selection.id === services[0].id;
+    const expanded = folded.has(r.id) === twin || holds || (narrowing && services.length > 0);
     const stopping = isStopping(r);
     const off = busy === r.id || busy === "bulk" || stopping;
     const use = isRunning(r) ? useOf(r, services) : null;
+    const state = rowState(r, stopping);
+    const title = rowTitle(r);
+    // Open, a stack's services stand under it: their names once are enough.
+    const what = r.kind === "stack" && expanded && services.length ? plural(services.length, "service") : rowWhat(r, services);
     const secondary: RowAction[] = [];
-    if (port) secondary.push({ label: `Open ${r.name}`, title: `Open localhost:${port}`, icon: <Icons.Globe />, run: () => openRow(r, port) });
+    // Wide, the port itself is the button.
+    if (port && narrow) secondary.push({ label: `Open ${r.name}`, title: `Open localhost:${port}`, icon: <Icons.Globe />, run: () => openRow(r, port) });
     if (HAS_LOGS.has(r.kind)) secondary.push({ label: `Logs for ${r.name}`, title: "Logs", icon: <Icons.List />, run: () => pick({ kind: "row", id: r.id }, "logs") });
     if (HAS_TERMINAL.has(r.kind)) secondary.push({ label: `Terminal for ${r.name}`, title: "Terminal", icon: <Icons.Terminal />, run: () => pick({ kind: "row", id: r.id }, "terminal") });
     if (REMOVABLE.has(r.kind) && !nested && supports("delete")) {
@@ -1760,7 +1820,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     }
     const rare = rareActions(r, off);
     return (
-      <li key={r.id} className={`sandbox-tab__row${selected ? " is-selected" : ""}${isRunning(r) ? " is-running" : ""}${stopping ? " is-stopping" : ""}${nested ? " is-nested" : ""}`}
+      <li key={r.id} className={`sandbox-tab__row${selected ? " is-selected" : ""}${isRunning(r) ? " is-running" : ""}${stopping ? " is-stopping" : ""}${nested ? " is-nested" : ""}`} data-tone={state.tone}
         aria-current={selected ? "true" : undefined}>
         <div className="sandbox-tab__row-line">
           {r.kind === "stack" ? (
@@ -1770,31 +1830,41 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             </button>
           ) : null}
           <button type="button" className="sandbox-tab__row-main" data-row-id={r.id}
-            onClick={() => pick({ kind: "row", id: r.id }, "details")}>
-            {nested ? <span className="sandbox-tab__dot" aria-hidden="true" /> : <KindIcon kind={r.kind} />}
-            <span className="sandbox-tab__text">
-              <span className="sandbox-tab__name">{r.name}</span>
-              <span className="sandbox-tab__sub">{rowLine(r, app, services.length, stopping)}</span>
+            onClick={() => pick({ kind: "row", id: r.id }, tabFor(r))}>
+            <span className="sandbox-tab__dot" aria-hidden="true" />
+            {nested ? null : <KindIcon kind={r.kind} />}
+            <span className="sandbox-tab__name" title={title}>{title}</span>
+            <span className="sandbox-tab__sub">
+              {what ? <span className="sandbox-tab__what" title={what}>{what}</span> : null}
+              <span className="sandbox-tab__state" title={state.why}>{state.text}</span>
             </span>
-            {isRunning(r) ? <RowUse row={r} use={use} services={services} /> : null}
+            {isRunning(r) ? <RowUse row={r} use={use} services={services} trail={trailOf(r, services)} /> : null}
           </button>
-          {isRunning(r) && LIFECYCLE.has(r.kind) ? (
-            <Suspense fallback={null}>
-              {r.kind === "stack" ? (
-                <button type="button" className="sandbox-tab__limits" aria-label={`Limits for ${r.name}`} disabled={!overview}
-                  onClick={() => void openLimits()}>Limits</button>
-              ) : (
-                <RowLimitsButton row={r} setLimits={panelSetLimits} className="sandbox-tab__limits"
-                  title={nested && r.project ? `${plainName(r.project, r.conv_id)} › ${r.name}` : r.name} />
-              )}
-            </Suspense>
+          {!narrow ? (
+            <span className="sandbox-tab__port">
+              {port ? (
+                <button type="button" className="sandbox-tab__port-btn" title={`Open localhost:${port}${(r.ports?.length ?? 0) > 1 ? ` (also ${r.ports!.slice(1).map((p) => `:${p}`).join(", ")})` : ""}`}
+                  aria-label={`Open ${r.name}`} onClick={() => openRow(r, port)}>:{port}</button>
+              ) : null}
+            </span>
           ) : null}
           <span className="sandbox-tab__actions">
+            {isRunning(r) && LIFECYCLE.has(r.kind) ? (
+              <Suspense fallback={null}>
+                {r.kind === "stack" ? (
+                  <button type="button" className="sandbox-tab__limits" aria-label={`Limits for ${r.name}`} disabled={!overview}
+                    onClick={() => void openLimits()}>Limits</button>
+                ) : (
+                  <RowLimitsButton row={r} setLimits={panelSetLimits} className="sandbox-tab__limits"
+                    title={nested && r.project ? `${plainName(r.project, r.conv_id)} › ${r.name}` : r.name} />
+                )}
+              </Suspense>
+            ) : null}
             {LIFECYCLE.has(r.kind) && isRunning(r) && (r.kind === "app" || supports("stop")) ? (
               <button type="button" className="icon-btn" title={stopping ? "Stopping…" : "Stop"} aria-label={`Stop ${r.name}`} disabled={off}
                 onClick={() => void stopRow(r)}><Icons.Stop /></button>
             ) : null}
-            {LIFECYCLE.has(r.kind) && !isRunning(r) && (r.kind === "app" || supports("start")) ? (
+            {startable(r) ? (
               <button type="button" className="icon-btn" title={r.kind === "app" ? "Run" : "Start"}
                 aria-label={`${r.kind === "app" ? "Run" : "Start"} ${r.name}`} disabled={off}
                 onClick={() => void startRow(r)}><Icons.Play /></button>
@@ -1819,7 +1889,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
 
   // Another page says itself why it couldn't read, with its own Retry: the same words never stand twice.
   const failure = actionFailure ?? (page === "overview" ? loadFailure : null);
-  const paneName = target ? (target.kind === "row" ? target.row.name : target.group.title) : "";
+  const paneName = target ? (target.kind === "row" ? rowTitle(target.row) : target.group.title) : "";
   const paneRow = target?.kind === "row" ? target.row : undefined;
   const paneServices = paneRow ? groups.flatMap((g) => g.services.get(paneRow.id) ?? []) : [];
   const paneStack = paneRow?.parent_id ? allRows.find((r) => r.id === paneRow.parent_id && r.kind === "stack") : undefined;
@@ -1838,8 +1908,9 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const osChat = env.chatId();
   const osApi = useMemo(() => makeOsPickerApi(osChat), [osChat]);
   const ownApi = useMemo(() => makeOwnMachineApi(osChat), [osChat]);
-  const pane = selection && paneHome === page ? (
-    <section className="sandbox-tab__pane" aria-label={target ? `Details for ${paneName}` : "Missing item"}
+  const paneState = paneRow ? rowState(paneRow, paneStopping) : null;
+  const pane = selection && target && paneHome === page ? (
+    <section className="sandbox-tab__pane" aria-label={`Details for ${paneName}`}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           e.stopPropagation();
@@ -1852,14 +1923,12 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             <Icons.ChevronLeft /> Back to the list
           </button>
         ) : null}
-        {target ? (<>
-          <KindIcon kind={paneRow?.kind ?? "sandbox"} />
-          <h3 className="sandbox-tab__pane-title">
-            {paneStack ? <>{paneStack.name} <span className="sandbox-tab__crumb">›</span> </> : null}{paneName}
-          </h3>
-          {paneRow ? <span className={`sandbox-tab__chip${paneStopping ? "" : isRunning(paneRow) ? " is-running" : paneRow.state === "failed" ? " is-failed" : ""}`}>{paneStopping ? "stopping…" : paneRow.state}</span> : null}
-          <span className="sandbox-tab__pane-facts">{paneFacts}</span>
-        </>) : null}
+        <KindIcon kind={paneRow?.kind ?? "sandbox"} />
+        <h3 className="sandbox-tab__pane-title" title={paneName}>
+          {paneStack ? <>{paneStack.name} <span className="sandbox-tab__crumb">›</span> </> : null}{paneName}
+        </h3>
+        {paneState ? <span className={`sandbox-tab__chip${paneState.tone === "ok" ? " is-running" : paneState.tone === "bad" ? " is-failed" : ""}`} title={paneState.why}>{paneState.text}</span> : null}
+        <span className="sandbox-tab__pane-facts">{paneFacts}</span>
         <span className="sandbox-tab__pane-actions">
           {paneRow && panePort ? (
             <button type="button" className="sandbox-tab__btn" onClick={() => openRow(paneRow, panePort)}><Icons.Globe /> Open</button>
@@ -1867,7 +1936,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           {paneRow && LIFECYCLE.has(paneRow.kind) && isRunning(paneRow) && (paneRow.kind === "app" || supports("stop")) ? (
             <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void stopRow(paneRow)}><Icons.Stop /> {paneStopping ? "Stopping…" : "Stop"}</button>
           ) : null}
-          {paneRow && LIFECYCLE.has(paneRow.kind) && !isRunning(paneRow) && (paneRow.kind === "app" || supports("start")) ? (
+          {paneRow && startable(paneRow) ? (
             <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void startRow(paneRow)}>
               <Icons.Play /> {paneRow.kind === "app" ? "Run" : "Start"}
             </button>
@@ -1882,54 +1951,49 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           )}
         </span>
       </div>
-      {target ? (
-          <div role="tablist" aria-label="Detail views" className="sandbox-tab__pane-tabs">
-            {DETAIL_TABS.map((t, i) => (
-              <button key={t.id} ref={(el) => void (tabRefs.current[i] = el)} type="button" role="tab"
-                id={`sandbox-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="sandbox-tab-panel"
-                tabIndex={tab === t.id ? 0 : -1} className={`sandbox-tab__pane-tab${tab === t.id ? " is-active" : ""}`}
-                onClick={() => setTab(t.id)} onKeyDown={(e) => onTabKey(e, i)}>
-                <TabIcon id={t.id} /> {t.label}
-              </button>
-            ))}
-          </div>
-      ) : null}
-      {target ? (
-        <div role="tabpanel" id="sandbox-tab-panel" aria-labelledby={`sandbox-tab-${tab}`} className="sandbox-tab__pane-body">
-          {/* A container or a cluster has its own system: this one is the sandbox's, for its apps and terminals. */}
-          {osChat && (!paneRow || paneRow.kind === "app" || paneRow.kind === "terminal") ? (
-            <OsPicker key={osChat} api={osApi} own={ownApi}
-              setUpVm={overview?.os === "windows" ? () => unwrap(panelCall("walls_enable_wsl")) : undefined} />
-          ) : null}
-          {detail?.(target, tab, detailSignal.signal) ?? (
-            <PaneDetail key={`${selKey}:${tab}`} target={target} tab={tab} wall={overview?.wall} tick={tick}
-              services={paneServices} />
-          )}
-        </div>
-      ) : (
-        <p className="sandbox-tab__pane-body sandbox-tab__muted" role="status">
-          {selection.kind !== "row" ? "This sandbox" : /^[0-9a-f]{32,}$/.test(selection.id) ? "The container you had open" : selection.id.split("/").pop() || "This sandbox"} is no longer listed. Nothing else was selected in its place.
-        </p>
-      )}
+      <div role="tablist" aria-label="Detail views" className="sandbox-tab__pane-tabs">
+        {DETAIL_TABS.map((t, i) => (
+          <button key={t.id} ref={(el) => void (tabRefs.current[i] = el)} type="button" role="tab"
+            id={`sandbox-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="sandbox-tab-panel"
+            tabIndex={tab === t.id ? 0 : -1} className={`sandbox-tab__pane-tab${tab === t.id ? " is-active" : ""}`}
+            onClick={() => setTab(t.id)} onKeyDown={(e) => onTabKey(e, i)}>
+            <TabIcon id={t.id} /> {t.label}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" id="sandbox-tab-panel" aria-labelledby={`sandbox-tab-${tab}`} className="sandbox-tab__pane-body">
+        {/* A container or a cluster has its own system: this one is the sandbox's, for its apps and terminals. */}
+        {osChat && (!paneRow || paneRow.kind === "app" || paneRow.kind === "terminal") ? (
+          <OsPicker key={osChat} api={osApi} own={ownApi}
+            setUpVm={overview?.os === "windows" ? () => unwrap(panelCall("walls_enable_wsl")) : undefined} />
+        ) : null}
+        {detail?.(target, tab, detailSignal.signal) ?? (
+          <PaneDetail key={`${selKey}:${tab}`} target={target} tab={tab} wall={overview?.wall} tick={tick}
+            services={paneServices} />
+        )}
+      </div>
     </section>
   ) : null;
+  /** What was open and is gone: one line says so, the list keeps its room. Nothing else is selected in its place. */
+  const missing = selection && !target && rows !== null && paneHome === page ? selection : null;
   // Narrow: the list and the pane take turns.
   const showList = !(narrow && pane);
   const onOverview = page === "overview";
-  // Sandboxes and Images stand in the switch; every other page sits under its More.
-  const pageTabs: { id: PageTabId; title: string; count?: number }[] = [
-    { id: "overview", title: "Sandboxes", count: groups.filter((g) => g.convId).length },
-    { id: "images", title: "Images", count: imagesOnce(rows ?? []).length },
-    ...PAGE_GROUPS.flatMap((g) => g.pages).flatMap((id) => mounts.filter((m) => m.id === id).map((m) => ({ id, title: m.title }))),
-  ];
+  // The pages a person needs most stand in the switch; every other one sits under its More.
+  const inSwitch = width >= WIDE_SWITCH_PX ? WIDE_SWITCH_PAGES : SWITCH_PAGES;
+  const titleOf = (id: PageTabId) => (id === "overview" ? "Sandboxes" : mounts.find((m) => m.id === id)?.title);
+  const pageTabs: { id: PageTabId; title: string; count?: number }[] = [...inSwitch, ...PAGE_GROUPS.flatMap((g) => g.pages).filter((id) => !inSwitch.includes(id))].flatMap((id) => {
+    const title = titleOf(id);
+    return title ? [{ id, title, count: id === "images" ? imagesOnce(rows ?? []).length : undefined }] : [];
+  });
   const mount = mounts.find((m) => m.id === page);
-  const underMore = pageTabs.slice(PAGES_IN_SWITCH).find((p) => p.id === page);
+  const underMore = pageTabs.slice(inSwitch.length).find((p) => p.id === page);
   const onPageKey = (e: KeyboardEvent, index: number) => {
     const next = rovingIndex(e.key, index, pageTabs.length);
     if (next === null) return;
     e.preventDefault();
     setPage(pageTabs[next].id);
-    setMorePages(next >= PAGES_IN_SWITCH);
+    setMorePages(next >= inSwitch.length);
     // A page under More is drawn once its menu is open.
     requestAnimationFrame(() => pageTabRefs.current[next]?.focus());
     pageTabRefs.current[next]?.focus();
@@ -1942,7 +2006,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
         setPage(p.id);
         setMorePages(false);
         // Its own button goes out of sight with the menu.
-        if (i >= PAGES_IN_SWITCH) moreRef.current?.focus();
+        if (i >= inSwitch.length) moreRef.current?.focus();
       }} onKeyDown={(e) => onPageKey(e, i)}>
       {p.title}{p.count ? <span className="sandbox-tab__count">{p.count}</span> : null}
     </button>
@@ -1950,9 +2014,110 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const running = topRows.filter(isRunning);
   const useNow = (r: SandboxRow) => useOf(r, groups.flatMap((g) => g.services.get(r.id) ?? []));
   const total = sumOf(running.map(useNow));
+  const totalTrail = sumTrails([...trails.values()]);
   const appsMb = sumOf(running.filter((r) => r.kind === "app").map(useNow)).memory_mb;
   const containersNow = sumOf(running.filter((r) => r.kind !== "app" && r.kind !== "cluster").map(useNow));
   const budget = overview?.budgets?.find((b) => b.kind === "containers");
+  const emptyMb = stacked.empty.reduce((n, x) => n + (x.g.sandbox?.disk_mb ?? 0), 0);
+  const howNow = {
+    chats: groups.filter((g) => g.convId).length,
+    apps: running.filter((r) => r.kind === "app").length,
+    containers: allRows.filter((r) => isRunning(r) && (r.kind === "container" || r.kind === "service")).length,
+    port: running.flatMap((r) => r.ports ?? [])[0],
+    vm: overview?.os !== "linux",
+  };
+
+  /** One sandbox: its own line, and what is in it while it stands open. */
+  const renderGroup = ({ g, visible, services }: (typeof shown)[number], openAtFirst: boolean): ReactNode => {
+    const selected = selection?.kind === "group" && selection.key === g.key;
+    const holds = selection?.kind === "row" && allOf(g).some((r) => r.id === selection.id);
+    const open = visible.length > 0 && (narrowing || (groupOpen[g.key] ?? (openAtFirst || holds)));
+    const size = g.sandbox?.disk_mb;
+    const live = listed(g).filter(isRunning);
+    const inUse = live.length > 1 ? sumOf(live.map((r) => useOf(r, g.services.get(r.id)))).memory_mb : 0;
+    const last = live.length ? 0 : lastUsed(allOf(g));
+    const { rest, ended } = splitRuns(visible);
+    const limit = shownCount[g.key] ?? SANDBOX_ROWS_PAGE;
+    const left = rest.length - limit;
+    const facts = [
+      live.length ? `${live.length} running` : visible.length ? `${visible.length} stopped` : `nothing in it${g.sandbox?.project ? ` · ${g.sandbox.project}` : ""}`,
+      size ? `${fmtMb(size)} on disk` : "",
+      inUse ? `${fmtMb(inUse)} in use` : "",
+      last ? `used ${span(last, Date.now() / 1000)} ago` : "",
+    ].filter(Boolean).join(" · ");
+    const runsShown = runsOpen.has(g.key) || narrowing || (selection?.kind === "row" && ended.some((r) => r.id === selection.id));
+    return (
+      <section key={g.key} className={`sandbox-tab__group${selected ? " is-selected" : ""}${open ? " is-open" : ""}`} aria-label={g.title}>
+        <header className="sandbox-tab__group-head">
+          <h3 className="sandbox-tab__group-title">
+            {visible.length ? (
+              <button type="button" className="sandbox-tab__group-toggle" aria-expanded={open} title={g.title}
+                onClick={() => setGroupOpen((s) => ({ ...s, [g.key]: !open }))}>
+                {open ? <Icons.ChevronDown /> : <Icons.ChevronRight />}<span>{g.title}</span>
+              </button>
+            ) : (
+              <button type="button" className="sandbox-tab__group-toggle is-bare" title={g.title}
+                onClick={() => pick({ kind: "group", key: g.key }, "details")}><span>{g.title}</span></button>
+            )}
+          </h3>
+          <span className="sandbox-tab__meta">
+            <WallsBadge wall={wallOf(g.sandbox) ?? overview?.wall} title={g.title} onOpen={() => pick({ kind: "group", key: g.key }, "details")} />
+            <span>{facts}</span>
+            {g.shared.map((name) => <span key={name} className="sandbox-tab__tag" title={`shared: ${name}`}>shared: {name}</span>)}
+          </span>
+          <span className="sandbox-tab__actions">
+            <input type="checkbox" className={`sandbox-tab__tick${ticked.size ? " is-on" : ""}`} checked={ticked.has(g.key)} title="Select"
+              aria-label={`Select ${g.title}`} onChange={() => toggleTick(g.key)} />
+            {g.convId ? (<>
+              <button type="button" className="icon-btn" title="Open the chat" aria-label={`Open the chat ${g.title}`}
+                onClick={() => requestOpenChatTab(g.convId, g.title)}><Icons.Chat /></button>
+              <button type="button" className="icon-btn" title="Terminal" aria-label={`Terminal for ${g.title}`}
+                onClick={() => pick({ kind: "group", key: g.key }, "terminal")}><Icons.Terminal /></button>
+              <button type="button" className="icon-btn" title="Open folder" aria-label={`Open folder of ${g.title}`}
+                onClick={() => void act(g.key, "Open folder", () => getApi()?.sandbox_open_folder?.(g.convId))}>
+                <Icons.Folder />
+              </button>
+              <button type="button" className="icon-btn is-danger" title="Clear" aria-label={`Clear ${g.title}`}
+                disabled={busy === "bulk"} onClick={() => void clear([g])}><Icons.Trash /></button>
+            </>) : null}
+          </span>
+        </header>
+        {open ? (
+          <ul className="sandbox-tab__rows" aria-label={`In ${g.title}`}>
+            {rest.slice(0, limit).map((r) => renderRow(r, services.get(r.id) ?? []))}
+            {ended.length ? (
+              <li className="sandbox-tab__runs">
+                <div className="sandbox-tab__fold">
+                  <button type="button" className="sandbox-tab__fold-main" aria-expanded={runsShown}
+                    onClick={() => setRunsOpen((s) => {
+                      const next = new Set(s);
+                      if (runsShown) next.delete(g.key);
+                      else next.add(g.key);
+                      return next;
+                    })}>
+                    {runsShown ? <Icons.ChevronDown /> : <Icons.ChevronRight />}
+                    <span className="sandbox-tab__name">{ended.length} finished commands</span>
+                    <span className="sandbox-tab__sub">{endedFacts(ended)}</span>
+                  </button>
+                  {supports("delete") ? (
+                    <button type="button" className="sandbox-tab__fold-act" disabled={busy === "bulk"} aria-label={`Remove the finished commands of ${g.title}`}
+                      onClick={() => void removeRuns(ended)}>Remove…</button>
+                  ) : null}
+                </div>
+                {runsShown ? <ul className="sandbox-tab__rows" aria-label={`Finished commands of ${g.title}`}>{ended.map((r) => renderRow(r, []))}</ul> : null}
+              </li>
+            ) : null}
+          </ul>
+        ) : null}
+        {open && left > 0 ? (
+          <button type="button" className="sandbox-tab__more-rows"
+            onClick={() => setShownCount((c) => ({ ...c, [g.key]: limit + SANDBOX_ROWS_PAGE }))}>
+            Show {Math.min(left, SANDBOX_ROWS_PAGE)} more of {left} in {g.title}
+          </button>
+        ) : null}
+      </section>
+    );
+  };
 
   return (
     <div ref={rootRef} className={`${SANDBOX_ROOT_CLASS} sandbox-tab${narrow ? ` ${SANDBOX_ROOT_CLASS}--narrow` : ""}`}
@@ -1961,7 +2126,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       <div className="sandbox-tab__top">
         <h2 className="sandbox-tab__title"><Icons.Grid /> Sandbox</h2>
         <div role="tablist" aria-label="Sandbox pages" className="sandbox-tab__pages">
-          {pageTabs.slice(0, PAGES_IN_SWITCH).map(pageTab)}
+          {pageTabs.slice(0, inSwitch.length).map(pageTab)}
           <span className={`sandbox-tab__more-pages${morePages ? " is-open" : ""}`} role="presentation"
             onBlur={(e) => void (!e.currentTarget.contains(e.relatedTarget) && setMorePages(false))}
             onKeyDown={(e) => {
@@ -1981,44 +2146,56 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                   <span aria-hidden="true" className="sandbox-tab__muted" style={{ padding: "6px 10px 2px", fontSize: 11 }}>{g.label}</span>
                   {g.pages.map((id) => {
                     const i = pageTabs.findIndex((p) => p.id === id);
-                    return i < 0 ? null : pageTab(pageTabs[i], i);
+                    return i < inSwitch.length ? null : pageTab(pageTabs[i], i);
                   })}
                 </Fragment>
               ))}
             </span>
           </span>
         </div>
-        <Suspense fallback={null}><QuickSearch api={quickApi} /></Suspense>
         {onOverview || page === "images" ? (
           <label className="sandbox-tab__field">
             <Icons.Search />
-            <input className="sandbox-tab__search" type="search" placeholder="Search apps, chats or images…" value={query}
+            <input className="sandbox-tab__search" type="search" placeholder={onOverview ? "Name, chat, image or :port" : "Image name"} value={query}
               aria-label="Search sandboxes" onChange={(e) => setQuery(e.target.value)} />
           </label>
         ) : null}
-        {onOverview ? (
+        <Suspense fallback={null}><QuickSearch api={quickApi} /></Suspense>
+      </div>
+      ) : null}
+      {showList && onOverview ? (
+        <div className="sandbox-tab__glance">
+          <div className="sandbox-tab__figures" role="group" aria-label="What sandboxes use">
+            <span className="sandbox-tab__figure" data-tone={running.length ? "ok" : "off"}>
+              <span className="sandbox-tab__dot" aria-hidden="true" /> {running.length ? <><b>{running.length}</b> running</> : "Nothing runs"}
+            </span>
+            {running.length && total.memory_mb ? (<>
+              <span className="sandbox-tab__figure" title="CPU of everything that runs, over the last 10 minutes">
+                CPU <Trail points={totalTrail} of="cpu_percent" floor={25} /> <b>{Math.round(total.cpu_percent)}%</b>
+              </span>
+              <span className="sandbox-tab__figure" title={[
+                budget ? `Containers use ${fmtOf(containersNow.memory_mb, budget.memory_mb)}` : "", appsMb ? `apps on this PC ${fmtMb(appsMb)}` : "",
+              ].filter(Boolean).join(", ") || undefined}>
+                Memory <Trail points={totalTrail} of="memory_mb" floor={64} /> <b>{fmtMb(total.memory_mb)}</b>
+              </span>
+            </>) : null}
+            {now?.pc ? <span className="sandbox-tab__figure is-pc">PC <b>{fmtMb(now.pc.free_mb)}</b> free</span> : null}
+          </div>
           <div className="sandbox-tab__filters" role="group" aria-label="Filter rows">
-            <button type="button" className="sandbox-tab__filter" title="Change the order"
-              onClick={() => setSort((s) => SORTS[(SORTS.indexOf(s) + 1) % SORTS.length])}>
-              Sort: {sort === "cpu" ? "CPU" : sort}
-            </button>
             {FILTERS.map((f) => (
               <button key={f.id} type="button" aria-pressed={filter === f.id}
                 className={`sandbox-tab__filter${filter === f.id ? " is-active" : ""}`} onClick={() => setFilter(f.id)}>
                 {f.label} <span className="sandbox-tab__count">{counts[f.id]}</span>
               </button>
             ))}
+            <button type="button" className="sandbox-tab__filter" title="Change the order"
+              onClick={() => setSort((s) => SORTS[(SORTS.indexOf(s) + 1) % SORTS.length])}>
+              Sort: {sort === "cpu" ? "CPU" : sort}
+            </button>
+            <button type="button" className="icon-btn" title="How sandboxes work" aria-label="How sandboxes work" aria-pressed={how}
+              onClick={() => setHow(!how)}><Icons.Help /></button>
           </div>
-        ) : null}
-      </div>
-      ) : null}
-      {showList && onOverview && (total.memory_mb || now?.vm || now?.pc) ? (
-        <p className="sandbox-tab__totals" aria-label="What sandboxes use">
-          <span>Sandboxes use <b>{fmtMb(total.memory_mb)}</b> and <b>{Math.round(total.cpu_percent)}% CPU</b></span>
-          {now?.vm ? <span>Linux VM <b>{fmtMb(now.vm.memory_mb)}</b>{overview?.os === "windows" ? " (shared with your own WSL)" : ""}</span> : null}
-          {appsMb ? <span>apps on this PC <b>{fmtMb(appsMb)}</b></span> : null}
-          {now?.pc ? <span>PC <b>{fmtMb(now.pc.free_mb)} free</b></span> : null}
-        </p>
+        </div>
       ) : null}
       {showList && onOverview && picked.length ? (
         <div className="sandbox-tab__toolbar">
@@ -2061,6 +2238,15 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
         </div>
       ) : null}
 
+      {missing ? (
+        <section className="sandbox-tab__missing" aria-label="Missing item">
+          <span role="status">
+            {missing.kind !== "row" ? "This sandbox" : /^[0-9a-f]{32,}$/.test(missing.id) ? "The container you had open" : missing.id.split("/").pop() || "This sandbox"} is no longer listed.
+          </span>
+          <button type="button" className="icon-btn" title="Close" aria-label="Close this note" onClick={() => setSelection(null)}><Icons.Close /></button>
+        </section>
+      ) : null}
+
       <div className={`sandbox-tab__body${onOverview ? " is-overview" : ""}${pane ? " has-pane" : ""}`}>
         {showList ? (
           <div ref={listRef} role="tabpanel" id="sandbox-page-panel" aria-labelledby={`sandbox-page-${page}`} className="sandbox-tab__page">
@@ -2068,63 +2254,29 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             // One host per page: another page's rows are never drawn while this one's are read.
             <PageHost key={mount.id} mount={mount} transport={transport} overview={overview} narrow={narrow} revision={revision} query={page === "images" ? q : ""} />
           ) : (<>
+          {how && groups.length ? <HowItWorks {...howNow} onClose={() => setHow(false)} /> : null}
           <div className="sandbox-tab__list" onKeyDown={onListKey}>
             {rows === null && !loadFailure ? <p className="sandbox-tab__muted" role="status">Loading sandboxes…</p> : null}
-            {rows !== null && !groups.length ? (
+            {rows !== null && !groups.length ? (<>
               <p className="sandbox-tab__muted">No sandboxes yet. When a chat runs an app or a container, it shows up here.</p>
-            ) : null}
+              <HowItWorks {...howNow} />
+            </>) : null}
             {groups.length && !shown.length ? <p className="sandbox-tab__muted" role="status">Nothing matches.</p> : null}
-            {shown.map(({ g, visible, services }) => {
-              const selected = selection?.kind === "group" && selection.key === g.key;
-              const size = g.sandbox?.disk_mb;
-              const inUse = sumOf(g.rows.filter(isRunning).map((r) => useOf(r, g.services.get(r.id)))).memory_mb;
-              const limit = shownCount[g.key] ?? SANDBOX_ROWS_PAGE;
-              const left = visible.length - limit;
-              return (
-                <section key={g.key} className={`sandbox-tab__group${selected ? " is-selected" : ""}`} aria-label={g.title}>
-                  <header className="sandbox-tab__group-head">
-                    <h3 className="sandbox-tab__group-title">
-                      {g.convId ? (
-                        <button type="button" className="sandbox-tab__chat-link" title="Open the chat"
-                          onClick={() => requestOpenChatTab(g.convId, g.title)}>{g.title}</button>
-                      ) : g.title}
-                    </h3>
-                    <span className="sandbox-tab__meta">
-                      <WallsBadge wall={wallOf(g.sandbox) ?? overview?.wall} title={g.title} onOpen={() => pick({ kind: "group", key: g.key }, "details")} />
-                      {size || inUse ? <span>{[size ? fmtMb(size) : "", inUse ? `${fmtMb(inUse)} in use` : ""].filter(Boolean).join(" · ")}</span> : null}
-                      {g.shared.map((name) => <span key={name} className="sandbox-tab__tag" title={`shared: ${name}`}>shared: {name}</span>)}
-                    </span>
-                    <span className="sandbox-tab__actions">
-                      <input type="checkbox" className={`sandbox-tab__tick${ticked.size ? " is-on" : ""}`} checked={ticked.has(g.key)} title="Select"
-                        aria-label={`Select ${g.title}`} onChange={() => toggleTick(g.key)} />
-                      {g.convId ? (<>
-                        <button type="button" className="icon-btn" title="Terminal" aria-label={`Terminal for ${g.title}`}
-                          onClick={() => pick({ kind: "group", key: g.key }, "terminal")}><Icons.Terminal /></button>
-                        <button type="button" className="icon-btn" title="Open folder" aria-label={`Open folder of ${g.title}`}
-                          onClick={() => void act(g.key, "Open folder", () => getApi()?.sandbox_open_folder?.(g.convId))}>
-                          <Icons.Folder />
-                        </button>
-                        <button type="button" className="icon-btn" title="Clear" aria-label={`Clear ${g.title}`}
-                          disabled={busy === "bulk"} onClick={() => void clear([g])}><Icons.Trash /></button>
-                      </>) : null}
-                    </span>
-                  </header>
-                  {visible.length ? (
-                    <ul className="sandbox-tab__rows" aria-label={`In ${g.title}`}>
-                      {visible.slice(0, limit).map((r) => renderRow(r, services.get(r.id) ?? []))}
-                    </ul>
-                  ) : (
-                    <p className="sandbox-tab__muted sandbox-tab__empty">Nothing running{g.sandbox?.project ? ` · ${g.sandbox.project}` : ""}</p>
-                  )}
-                  {left > 0 ? (
-                    <button type="button" className="sandbox-tab__more-rows"
-                      onClick={() => setShownCount((c) => ({ ...c, [g.key]: limit + SANDBOX_ROWS_PAGE }))}>
-                      Show {Math.min(left, SANDBOX_ROWS_PAGE)} more of {left} in {g.title}
-                    </button>
-                  ) : null}
-                </section>
-              );
-            })}
+            {stacked.active.map((x) => renderGroup(x, true))}
+            {crowded && stacked.active.length && stacked.idle.length ? <p className="sandbox-tab__band">Not running</p> : null}
+            {stacked.idle.map((x) => renderGroup(x, !crowded))}
+            {crowded && !narrowing && stacked.empty.length > 1 ? (
+              <div className="sandbox-tab__fold">
+                <button type="button" className="sandbox-tab__fold-main" aria-expanded={emptyOpen} onClick={() => setEmptyOpen((o) => !o)}>
+                  {emptyOpen ? <Icons.ChevronDown /> : <Icons.ChevronRight />}
+                  <span className="sandbox-tab__name">{stacked.empty.length} sandboxes with nothing in them</span>
+                  {emptyMb ? <span className="sandbox-tab__sub">{fmtMb(emptyMb)} on disk</span> : null}
+                </button>
+                <button type="button" className="sandbox-tab__fold-act" disabled={busy === "bulk"}
+                  onClick={() => void clear(stacked.empty.map((x) => x.g))}>Clear all…</button>
+              </div>
+            ) : null}
+            {!crowded || narrowing || emptyOpen || stacked.empty.length === 1 ? stacked.empty.map((x) => renderGroup(x, true)) : null}
           </div>
           <button type="button" className="sandbox-tab__more-rows" aria-expanded={showActivity}
             onClick={() => setShowActivity((s) => !s)}>{showActivity ? "Hide activity" : "Show activity"}</button>
@@ -2138,9 +2290,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           </>)}
           </div>
         ) : null}
-        {pane ?? (onOverview && layout === "split" && groups.length ? (
-          <p className="sandbox-tab__pane is-empty">Pick an app to see its logs, terminal, use and details.</p>
-        ) : null)}
+        {pane}
       </div>
       {overview?.os === "linux" ? (
         <PageBoundary name="The slow VM notice">
@@ -2151,7 +2301,9 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
         <Suspense fallback={null}>
           <EngineBar overview={overview ? { os: overview.os, vm: containersCounted(overview), totals: (overview as { totals?: SandboxTotals | null }).totals } : null}
             captureFocus={captureFocusReturn} checks={checkApi} reset={resetApi} health={vmHealth}
-            use={budget ? { memory_mb: containersNow.memory_mb, cpu_percent: containersNow.cpu_percent, budget_mb: budget.memory_mb, cores: budget.cpus, enforced_by: budget.enforced_by } : null}
+            // The Sandboxes page says what they use in its own figures, with their graphs.
+            use={budget && !onOverview ? { memory_mb: containersNow.memory_mb, cpu_percent: containersNow.cpu_percent, budget_mb: budget.memory_mb, cores: budget.cpus } : null}
+            holdsMb={now?.vm?.memory_mb}
             onLimits={overview?.budgets?.length ? () => void openLimits() : undefined}
             actions={{
               start: () => startVm().finally(() => {

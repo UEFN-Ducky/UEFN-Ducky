@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { fuzzyScore } from "../../components/quick-open/quickOpenUtils";
 import { Icons } from "../../icons/Icons";
 import type { SandboxRow, SandboxRowKind } from "../../types/panel";
+import { isRun, rowTitle } from "./listModel";
 import type { SandboxPageId } from "./pageContract";
 
 export type QuickKind = "app" | "container" | "project" | "cluster" | "image" | "volume" | "network" | "build" | "chat" | "setting";
@@ -92,17 +93,19 @@ export function itemsFromRows(rows: readonly SandboxRow[], chatName: (row: Sandb
     if (!is) continue;
     const parent = r.parent_id ? byId.get(r.parent_id) : undefined;
     const up = r.state === "running" || r.state === "starting";
+    // A command run once in an image is never started again.
+    const turn = up ? [{ id: "stop", label: "Stop" }] : isRun(r) ? [] : [{ id: "start", label: "Start" }];
     out.push({
       id: r.id,
       kind: is.kind,
-      name: parent?.kind === "stack" ? `${parent.name}/${r.name}` : r.name,
+      name: parent?.kind === "stack" ? `${parent.name}/${r.name}` : rowTitle(r),
       sub: [RUNS.has(is.kind) ? r.state : "", chat ?? ""].filter(Boolean).join(" · ") || undefined,
       image: r.image,
       chat,
       ports: r.ports,
       page: is.page,
       actions: RUNS.has(is.kind)
-        ? [up ? { id: "stop", label: "Stop" } : { id: "start", label: "Start" }, { id: "logs", label: "Logs" }, { id: "terminal", label: "Terminal" }, { id: "details", label: "Details" }]
+        ? [...turn, { id: "logs", label: "Logs" }, { id: "terminal", label: "Terminal" }, { id: "details", label: "Details" }]
         : undefined,
     });
   }

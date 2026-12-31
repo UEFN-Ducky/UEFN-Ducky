@@ -152,20 +152,122 @@ it("lists a group per sandbox, also one without rows", async () => {
   render(<SandboxView />);
   const group = await screen.findByRole("region", { name: "Chat padding and bullets" });
   expect(within(group).getByText("Walled")).toBeTruthy();
-  // Its size on disk, and what its running rows use together.
-  expect(within(group).getByText("212 MB · 524 MB in use")).toBeTruthy();
+  // What runs, its size on disk, and what its running rows use together.
+  expect(within(group).getByText("2 running · 212 MB on disk · 524 MB in use")).toBeTruthy();
   expect(within(group).getByText("shared: shopnet")).toBeTruthy();
-  expect(within(group).getByText("app · running · :63466")).toBeTruthy();
-  expect(within(group).getByText("stack · 1 service · running")).toBeTruthy();
-  expect(within(group).getByText("CPU 1% · 212 MB of 2 GB")).toBeTruthy();
+  const line = (name: string) => within(group).getByText(name).closest("li")!;
+  expect(within(line("ducky-ui-dev")).getByText("app on this PC")).toBeTruthy();
+  expect(within(line("ducky-ui-dev")).getByText("running")).toBeTruthy();
+  expect(within(line("ducky-ui-dev")).getByRole("button", { name: "Open ducky-ui-dev" }).textContent).toBe(":63466");
+  expect(within(line("ducky-ui-dev")).getByText("212 MB of 2 GB")).toBeTruthy();
+  expect(within(line("ducky-ui-dev")).getByText("1% CPU")).toBeTruthy();
+  // A stack counts its services while they stand under it, and names them once it is folded.
+  const what = () => line("shop").querySelector(".sandbox-tab__what")?.textContent;
+  expect(what()).toBe("1 service");
+  fireEvent.click(within(group).getByRole("button", { name: "Hide services of shop" }));
+  expect(what()).toBe("shop-db");
   // Volumes, images and networks have pages of their own.
   expect(screen.queryByText("pgdata")).toBeNull();
 
   const empty = screen.getByRole("region", { name: "Empty chat" });
-  expect(within(empty).getByText("Nothing running · Demo")).toBeTruthy();
+  expect(within(empty).getByText("nothing in it · Demo")).toBeTruthy();
 
-  fireEvent.click(within(group).getByRole("button", { name: "Chat padding and bullets" }));
+  fireEvent.click(within(group).getByRole("button", { name: "Open the chat Chat padding and bullets" }));
   expect(openChat).toHaveBeenCalledWith("c1", "Chat padding and bullets");
+  // Its name folds it.
+  fireEvent.click(within(group).getByRole("button", { name: "Chat padding and bullets" }));
+  expect(within(group).queryByText("ducky-ui-dev")).toBeNull();
+});
+
+// ── Many sandboxes: what runs stands first, the rest is stacked away ──
+
+const box = (id: string, name: string, disk_mb = 0) => fixtureRow({ id: `sb-${id}`, kind: "sandbox", name, conv_id: id, ports: [], image: undefined, meter: undefined, disk_mb });
+const engineRow = (id: string, container: string, conv_id: string, state: string, detail: Record<string, unknown>) =>
+  ({ ...fixtureRow({ id, kind: "service", name: container, conv_id, meter: undefined }), state, detail: JSON.stringify(detail) }) as SandboxRow;
+const CROWD_ROWS = [
+  ...[1, 2, 3, 4, 5].map((n) => box(`e${n}`, `Empty ${n}`, 100)),
+  box("old", "Old work"), engineRow("o1", "ducky-old-redis", "old", "exited", { image: "redis:7", exit_code: 0, ended: 1000 }),
+  box("new", "Newer work", 41),
+  engineRow("r5", "ducky-new-run-5", "new", "exited", { image: "docker.io/library/node:24", runs: "npm test", exit_code: 1, ended: 5000 }),
+  engineRow("r6", "ducky-new-run-6", "new", "exited", { image: "node:24", exit_code: 0, ended: 6000 }),
+  box("live", "Live work"), engineRow("l1", "ducky-live-web", "live", "running", { image: "nginx", ports: [8080] }),
+];
+
+it("what runs stands first and open; idle sandboxes are one line each, the empty ones one line together", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: CROWD_ROWS, next_cursor: null });
+  render(<SandboxView widthPx={1200} />);
+  expect(await screen.findByText("web")).toBeTruthy();
+  expect(screen.getAllByRole("region").map((r) => r.getAttribute("aria-label")).filter((n) => /^(Live|Newer|Old) /.test(n ?? ""))).toEqual(["Live work", "Newer work", "Old work"]);
+  expect(screen.queryByText("redis")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Empty 1" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Old work" }));
+  expect(screen.getByText("redis")).toBeTruthy();
+  // Found by a search although it is stacked away.
+  fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "empty 3" } });
+  expect(screen.getByRole("region", { name: "Empty 3" })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "" } });
+
+  const fold = screen.getByRole("button", { name: /5 sandboxes with nothing in them/ });
+  expect(fold.textContent).toContain("500 MB on disk");
+  fireEvent.click(screen.getByRole("button", { name: "Clear all…" }));
+  await waitFor(() => expect(api.sandbox_delete).toHaveBeenCalledTimes(5));
+  fireEvent.click(fold);
+  expect(screen.getByRole("region", { name: "Empty 1" })).toBeTruthy();
+});
+
+it("finished commands are one line that says what they ran, open on their logs, and are never offered a Start", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: CROWD_ROWS.slice(5), next_cursor: null });
+  render(<SandboxView widthPx={1200} />);
+  const group = await screen.findByRole("region", { name: "Newer work" });
+  const fold = within(group).getByRole("button", { name: /2 finished commands/ });
+  expect(fold.textContent).toContain("1 failed");
+  expect(within(group).queryByText("npm test")).toBeNull();
+  fireEvent.click(fold);
+  expect(within(group).getByText("npm test").closest("li")?.textContent).toMatch(/one-off · node:24failed with exit 1, \d+ d ago/);
+  expect(within(group).getByText("Command in node:24").closest("li")?.textContent).toMatch(/finished, \d+ d ago/);
+  expect(within(group).queryByRole("button", { name: /^Start / })).toBeNull();
+  fireEvent.click(within(group).getByText("npm test").closest("button")!);
+  const pane = screen.getByRole("region", { name: "Details for npm test" });
+  expect(within(pane).getByRole("tab", { name: "Logs" }).getAttribute("aria-selected")).toBe("true");
+  expect(within(pane).queryByRole("button", { name: "Start" })).toBeNull();
+  // A container that is kept can be started.
+  expect(screen.getByRole("button", { name: "Start redis" })).toBeTruthy();
+
+  // Removed by the person: the pane closes, and nobody is told that it is gone.
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 8, items: CROWD_ROWS.slice(5).filter((r) => !/^r\d/.test(r.id)), next_cursor: null });
+  fireEvent.click(within(group).getByRole("button", { name: "Remove the finished commands of Newer work" }));
+  await waitFor(() => expect(api.sandbox_action.mock.calls).toEqual([["r5", "delete", 7], ["r6", "delete", 7]]));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Details for npm test" })).toBeNull());
+  expect(screen.queryByRole("region", { name: "Missing item" })).toBeNull();
+});
+
+it("a stack of one service is one line; its service shows when it is opened or picked", async () => {
+  const one = engineRow("d1", "ducky-1a2b3c4d-omarchy-desktop-1", "c1", "running", { project: "ducky-1a2b3c4d-omarchy", service: "desktop", image: "omarchy:full", ports: [6080] });
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [ROWS[0], one], next_cursor: null });
+  const first = render(<SandboxView widthPx={1200} />);
+  const list = await screen.findByRole("list", { name: "In Chat padding and bullets" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Open omarchy" }).textContent).toBe(":6080");
+  fireEvent.click(screen.getByRole("button", { name: "Show services of omarchy" }));
+  expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+  first.unmount();
+  render(<SandboxView widthPx={1200} route={{ tab: "sandboxes", view: "rows", row_id: "d1" }} />);
+  expect(await screen.findByRole("region", { name: "Details for desktop" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Open desktop" })).toBeTruthy();
+});
+
+it("the picture of how it works stays closed once it is closed, and its button brings it back", async () => {
+  window.localStorage.clear();
+  const first = render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  expect(screen.getByRole("region", { name: "How sandboxes work" }).textContent).toContain("2 so far");
+  fireEvent.click(screen.getByRole("button", { name: "Close how sandboxes work" }));
+  first.unmount();
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  expect(screen.queryByRole("region", { name: "How sandboxes work" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "How sandboxes work" }));
+  expect(screen.getByRole("region", { name: "How sandboxes work" })).toBeTruthy();
 });
 
 it("renders rows from the backend's own overview shape, also an older one without supports", async () => {
@@ -217,7 +319,7 @@ it("a row says it is stopping until its Stop ends, also while another row's acti
   api.sandbox_action.mockImplementationOnce((() => new Promise((r) => (ended = r))) as never);
   render(<SandboxView />);
   fireEvent.click(await screen.findByRole("button", { name: "Stop shop" }));
-  expect(screen.getByText(/^stack · .*stopping…$/)).toBeTruthy();
+  expect(screen.getByText("stopping…")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Stop ducky-ui-dev" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Stop ducky-ui-dev" })).toHaveProperty("disabled", false));
   expect(screen.getByRole("button", { name: "Stop shop" })).toHaveProperty("disabled", true);
@@ -234,11 +336,12 @@ it("stops an app and a stack with their own methods", async () => {
   expect(api.sandbox_action).toHaveBeenCalledWith("stack-1", "stop", 7);
 
   // A stack shows its services until it is folded.
-  expect(screen.getByText("shop-db")).toBeTruthy();
+  const services = () => screen.queryByRole("list", { name: "Services of shop" });
+  expect(services()?.textContent).toContain("shop-db");
   fireEvent.click(screen.getByRole("button", { name: "Hide services of shop" }));
-  expect(screen.queryByText("shop-db")).toBeNull();
+  expect(services()).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Show services of shop" }));
-  expect(screen.getByText("shop-db")).toBeTruthy();
+  expect(services()?.textContent).toContain("shop-db");
 });
 
 it("filters and searches", async () => {
@@ -334,7 +437,7 @@ it("selects the row a target names", async () => {
   const pane = await screen.findByRole("region", { name: "Details for shop-db" });
   expect(within(pane).getByRole("tab", { name: "Details" }).getAttribute("aria-selected")).toBe("true");
   // The stack it sits in opened, and the row is marked current.
-  expect(screen.getByText("shop-db").closest("li")?.getAttribute("aria-current")).toBe("true");
+  expect(within(screen.getByRole("list", { name: "Services of shop" })).getByText("shop-db").closest("li")?.getAttribute("aria-current")).toBe("true");
 
   // Arrow keys move between the pane's tabs.
   fireEvent.keyDown(within(pane).getByRole("tab", { name: "Details" }), { key: "ArrowLeft" });
@@ -504,6 +607,8 @@ it("shows a missing item instead of selecting another row, and remembers the sel
   const { unmount } = render(<SandboxView route={{ tab: "sandboxes", view: "rows", row_id: "gone-1" }} />);
   const missing = await screen.findByRole("region", { name: "Missing item" });
   expect(missing.textContent).toContain("gone-1 is no longer listed");
+  // One line: the list keeps the room a pane would take.
+  expect(document.querySelector(".sandbox-tab__pane, .has-pane")).toBeNull();
   expect(within(missing).queryAllByRole("button", { name: /Remove|Stop|Clear/ })).toHaveLength(0);
   unmount();
 
@@ -1871,7 +1976,8 @@ it("a service in the list says its state in words", async () => {
   api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [ROWS[0], ...SHOP.slice(0, 3)], next_cursor: null });
   render(<SandboxView widthPx={1200} />);
   const line = async (name: string) => (await screen.findByText(name)).closest("li")!;
-  expect((await line("web")).textContent).toContain("running · :8080");
+  expect((await line("web")).querySelector(".sandbox-tab__state")?.textContent).toBe("running");
+  expect((await line("web")).querySelector(".sandbox-tab__port")?.textContent).toBe(":8080");
   expect((await line("db")).textContent).toContain("stopped");
   expect((await line("db")).querySelector(".sandbox-tab__dot")?.getAttribute("aria-hidden")).toBe("true");
 });
@@ -1881,7 +1987,7 @@ it("a use against its cap names both units", async () => {
     ROWS[0], fixtureRow({ id: "small", kind: "container", name: "small", conv_id: "c1", ports: [], meter: meter(10), limits: { memory_mb: 256, cpus: 1, enforced_by: "os" } }),
   ] });
   render(<SandboxView widthPx={1200} />);
-  expect(await screen.findByText("CPU 1% · 10 MB of 256 MB")).toBeTruthy();
+  expect(await screen.findByText("10 MB of 256 MB")).toBeTruthy();
 });
 
 it("More pages by keyboard: opening goes to its pages, Escape and a pick go back to the button", async () => {
