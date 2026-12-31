@@ -6,6 +6,8 @@
 //! "lease" for an Epic call; Python's await chain and pool-thread stacks are not here.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -81,6 +83,61 @@ async fn report(api: &Api, inner: &str, seconds: f64, identity: &Value) -> bool 
     counts
 }
 
+/// How long a call has waited on the person's answer to a card it put up itself.
+#[derive(Default)]
+struct Asked {
+    /// The waits that ended, and when the one going on began.
+    waits: Mutex<(Duration, Option<Instant>)>,
+}
+
+impl Asked {
+    fn set(&self, change: impl FnOnce(&mut (Duration, Option<Instant>))) {
+        change(&mut self.waits.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn waited(&self) -> Duration {
+        let waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        waits.0 + waits.1.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
+
+tokio::task_local! {
+    static ASKED: Arc<Asked>;
+}
+
+/// Await the person's answer inside a watched call: this time is theirs, so it counts neither
+/// toward the call's limit nor as a hang. Dec 31 2026: three file writes outside the projects
+/// read as stuck for up to hours, and a read's 30 s limit ended it under its open card.
+pub async fn while_the_person_decides<F: Future>(answer: F) -> F::Output {
+    /// Ends the wait also when the call is dropped.
+    struct Ends(Option<Arc<Asked>>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            if let Some(asked) = &self.0 {
+                asked.set(|waits| waits.0 += waits.1.take().map_or(Duration::ZERO, |since| since.elapsed()));
+            }
+        }
+    }
+    let asked = ASKED.try_with(Arc::clone).ok();
+    if let Some(asked) = &asked {
+        asked.set(|waits| waits.1 = waits.1.or(Some(Instant::now())));
+    }
+    let _ends = Ends(asked);
+    answer.await
+}
+
+/// Await `work` until it has run `seconds` of its own time since `began`; None: not done yet.
+async fn until<F: Future<Output = Value>>(mut work: Pin<&mut F>, asked: &Asked, began: Instant, seconds: f64) -> Option<Value> {
+    let limit = Duration::from_secs_f64(seconds);
+    loop {
+        let left = limit.checked_sub(began.elapsed().saturating_sub(asked.waited())).filter(|left| !left.is_zero())?;
+        // At least a beat: a wait on the person keeps `left` where it is.
+        if let Ok(done) = tokio::time::timeout(left.max(Duration::from_millis(20)), work.as_mut()).await {
+            return Some(done);
+        }
+    }
+}
+
 /// `_watched`: await one call. Past `limit` it is dropped and `None` comes back (the caller
 /// says why); past the first check it is recorded; when it counts, `agent.stuck` is sent
 /// as it ends, with the whole run's seconds.
@@ -88,19 +145,22 @@ pub async fn watched<F: Future<Output = Value>>(api: &Api, name: &str, arguments
     let inner = limits::inner_name(name, arguments).to_string();
     let first = first_check(&inner, limit, arguments);
     let began = Instant::now();
-    let mut work = std::pin::pin!(work);
-    if let Ok(done) = tokio::time::timeout(Duration::from_secs_f64(first), &mut work).await {
+    // `ducky_call_tool` is watched around the tool it runs: both read one clock.
+    let asked = ASKED.try_with(Arc::clone).unwrap_or_default();
+    let mut work = std::pin::pin!(ASKED.scope(Arc::clone(&asked), work));
+    if let Some(done) = until(work.as_mut(), &asked, began, first).await {
         return Some(done);
     }
     let place = if inner.starts_with("unreal__") { "lease" } else { "" };
     let counted = report(api, &inner, first, identity).await;
     let out = match limit {
-        Some(limit) if limit > first => tokio::time::timeout(Duration::from_secs_f64(limit - first), &mut work).await.ok(),
+        Some(limit) if limit > first => until(work.as_mut(), &asked, began, limit).await,
         Some(_) => None,
         None => Some(work.await),
     };
     if counted {
-        crate::api::usage::app_events::stuck(api, &field(identity, "coding_agent"), began.elapsed().as_secs_f64(), &inner, place).await;
+        let ran = began.elapsed().saturating_sub(asked.waited()).as_secs_f64();
+        crate::api::usage::app_events::stuck(api, &field(identity, "coding_agent"), ran, &inner, place).await;
     }
     out
 }
@@ -108,6 +168,36 @@ pub async fn watched<F: Future<Output = Value>>(api: &Api, name: &str, arguments
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_persons_time_to_answer_is_not_the_calls() {
+        let slept = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        let run = |asked: Arc<Asked>, work: Pin<Box<dyn Future<Output = Value> + Send>>, seconds: f64| async move {
+            let mut work = std::pin::pin!(ASKED.scope(Arc::clone(&asked), work));
+            until(work.as_mut(), &asked, Instant::now(), seconds).await
+        };
+        // Longer than the limit, but the person was asked: it goes on and answers.
+        let asks = Box::pin(async move {
+            while_the_person_decides(slept(400)).await;
+            json!("written")
+        });
+        assert_eq!(run(Arc::default(), asks, 0.15).await, Some(json!("written")));
+        // The same time spent working is over its limit.
+        let works = Box::pin(async move {
+            slept(400).await;
+            json!("late")
+        });
+        assert_eq!(run(Arc::default(), works, 0.15).await, None);
+        // After the answer its own time runs again.
+        let hangs = Box::pin(async move {
+            while_the_person_decides(slept(200)).await;
+            slept(5_000).await;
+            json!("never")
+        });
+        assert_eq!(run(Arc::default(), hangs, 0.15).await, None);
+        // Outside a watched call it is only the answer.
+        assert_eq!(while_the_person_decides(async { 7 }).await, 7);
+    }
 
     #[test]
     fn the_first_check_is_the_limit_or_two_minutes_and_epic_gets_its_deadline() {

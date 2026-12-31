@@ -23,6 +23,14 @@ pub const EPIC_HEAVY_LIMIT_S: f64 = 300.0;
 /// builds ran past 5 min on Dec 11 2026.
 pub const VERSE_CALL_LIMIT_S: f64 = 240.0;
 const VERSE_BUILD_TOOLS: &[&str] = &["workspace_compile_verse", "workspace_push_verse_changes"];
+/// Saving one file (`call_limits.FILE_WRITE_LIMIT_S`): two writes and an edit had no limit and
+/// ran past 5 and 20 min on Dec 31 2026.
+pub const FILE_WRITE_LIMIT_S: f64 = 120.0;
+pub const FILE_WRITES: &[&str] = &["workspace_write_file", "workspace_edit_file", "workspace_multi_edit", "workspace_replace_lines"];
+/// Opening UEFN (`call_limits.UEFN_START_LIMIT_S`): 5 of these calls ran past 20 min on Dec 30
+/// and 31 2026, with no word on what UEFN was showing.
+pub const UEFN_START_LIMIT_S: f64 = 1200.0;
+pub const UEFN_STARTS: &[&str] = &["ducky_restart_uefn", "ducky_launch_uefn"];
 pub const EPIC_BACKSTOP_EXTRA_S: f64 = 150.0;
 pub const EDITOR_HEAVY_TOOLS: &[&str] = &["import_asset", "execute_python", "take_high_res_screenshot"];
 pub const WAITS_BY_DESIGN: &[&str] = &[
@@ -66,6 +74,12 @@ pub fn call_limit(name: &str, inner: &str, unreal_editor: bool) -> Option<f64> {
     }
     if VERSE_BUILD_TOOLS.contains(&inner) {
         return Some(VERSE_CALL_LIMIT_S);
+    }
+    if FILE_WRITES.contains(&inner) {
+        return Some(FILE_WRITE_LIMIT_S);
+    }
+    if UEFN_STARTS.contains(&inner) {
+        return Some(UEFN_START_LIMIT_S);
     }
     if inner.starts_with("unreal__") {
         return (!unreal_editor).then_some(EPIC_HEAVY_LIMIT_S + EPIC_BACKSTOP_EXTRA_S);
@@ -116,6 +130,18 @@ pub fn timed_out_message(inner: &str, limit: f64) -> String {
     if drives_the_editor(inner) {
         return no_answer_message(inner, limit);
     }
+    if FILE_WRITES.contains(&inner) {
+        return format!(
+            "{inner} did not answer within {limit:.0} s: the file may still be saved. Read it first, and send the \
+             change again only if it is not there."
+        );
+    }
+    if UEFN_STARTS.contains(&inner) {
+        return format!(
+            "{inner} did not answer within {limit:.0} s: UEFN may still be opening. Call uefn_popups, then \
+             ducky_wait_uefn_ready. Do not start it again while its window is there."
+        );
+    }
     format!(
         "{inner} did not answer within {limit:.0} s and was stopped. If this chat asked the person a question, \
          tools wait for that answer first. Otherwise call it once more; if it stops again, carry on without it \
@@ -147,6 +173,19 @@ mod tests {
         assert!(timed_out_message("unreal__call_tool", 450.0).contains("Call uefn_popups first"));
         let billed = canvas_billed_no_answer_message("unreal__call_tool", 300.0);
         assert!(billed.contains("Do NOT rerun") && billed.contains("ListCards") && billed.contains("GetItemResult"));
+    }
+
+    #[test]
+    fn a_file_write_and_a_uefn_start_end_with_the_next_step() {
+        for tool in FILE_WRITES {
+            assert_eq!(call_limit(tool, tool, false), Some(120.0), "{tool}");
+            assert_eq!(call_limit("ducky_call_tool", tool, false), Some(120.0), "{tool}");
+            assert!(timed_out_message(tool, 120.0).contains("Read it first"), "never: write it again blindly");
+        }
+        for tool in UEFN_STARTS {
+            assert_eq!(call_limit(tool, tool, false), Some(1200.0), "{tool}");
+            assert!(timed_out_message(tool, 1200.0).contains("uefn_popups"), "{tool}");
+        }
     }
 
     #[test]

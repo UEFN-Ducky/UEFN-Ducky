@@ -76,7 +76,8 @@ pub async fn before(name: &str, args: &Value, identity: &Value) -> Result<(), St
     };
     let (outside, reach) = tokio::task::spawn_blocking(look).await.map_err(|stopped| stopped.to_string())?;
     for path in outside {
-        if let Err(why) = crate::tools::panel::ask::lend_outside_folder(identity, &path).await {
+        let answer = crate::tools::panel::ask::lend_outside_folder(identity, &path);
+        if let Err(why) = crate::bridge::stuck_watch::while_the_person_decides(answer).await {
             return Err(outside_refusal(&path, &why, &reach));
         }
     }

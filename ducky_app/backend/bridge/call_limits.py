@@ -53,6 +53,12 @@ VERSE_POPUP_CHECK_S = 60.0
 # builds ran past 5 min on Dec 11 2026.
 VERSE_CALL_LIMIT_S = 240.0
 VERSE_BUILD_TOOLS = frozenset({"workspace_compile_verse", "workspace_push_verse_changes"})
+# Saving one file: two writes and an edit had no limit and ran past 5 and 20 min on Dec 31 2026.
+FILE_WRITE_LIMIT_S = 120.0
+FILE_WRITES = frozenset({"workspace_write_file", "workspace_edit_file", "workspace_multi_edit", "workspace_replace_lines"})
+# Opening UEFN: 5 of these calls ran past 20 min on Dec 30 and 31 2026.
+UEFN_START_LIMIT_S = 1200.0
+UEFN_STARTS = frozenset({"ducky_restart_uefn", "ducky_launch_uefn"})
 # Calls that wait by design (on the person, or a command / workflow / window with its own
 # timeout): still recorded where they wait, but not counted as an anonymous agent.stuck,
 # which said "stuck" 117 times a day for questions and test suites (Oct 25 2026).
@@ -76,6 +82,10 @@ def call_limit(name: str, inner: str) -> float | None:
         return EPIC_HEAVY_LIMIT_S
     if inner in VERSE_BUILD_TOOLS:
         return VERSE_CALL_LIMIT_S
+    if inner in FILE_WRITES:
+        return FILE_WRITE_LIMIT_S
+    if inner in UEFN_STARTS:
+        return UEFN_START_LIMIT_S
     if inner.startswith("unreal__"):
         # Unreal Editor calls have no deadline of their own (a build or package runs long).
         return None if _epic_is_unreal_editor() else EPIC_HEAVY_LIMIT_S + EPIC_BACKSTOP_EXTRA_S
@@ -244,6 +254,12 @@ def timed_out_message(inner: str, limit: float) -> str:
     only no longer waited for: the agent hears what holds it (a popup, a busy editor)."""
     if inner in EDITOR_HEAVY_TOOLS or inner.startswith("unreal__"):
         return str(stall_reason_bounded(inner, limit).get("message") or f"{inner} did not answer in {limit:.0f} s.")
+    if inner in FILE_WRITES:
+        return (f"{inner} did not answer within {limit:.0f} s: the file may still be saved. Read it first, and send the "
+                "change again only if it is not there.")
+    if inner in UEFN_STARTS:
+        return (f"{inner} did not answer within {limit:.0f} s: UEFN may still be opening. Call uefn_popups, then "
+                "ducky_wait_uefn_ready. Do not start it again while its window is there.")
     return (f"{inner} did not answer within {limit:.0f} s and was stopped. If this chat asked "
             "the person a question, tools wait for that answer first. Otherwise call it once "
             "more; if it stops again, carry on without it and tell the person.")
