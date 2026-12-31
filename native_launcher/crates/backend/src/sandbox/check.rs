@@ -572,13 +572,17 @@ fn engine_step(state: super::vm::EngineState) -> Result<String, Failed> {
 pub const CHECK_PREFIX: &str = "ducky-check-";
 const IMAGE: &str = "docker.io/library/alpine:3.20";
 const JOB_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
-/// The cap must stop the program within this.
+/// The cap must stop the program within this, counted from its container's start: on a
+/// one-CPU Intel Mac VM a start alone took 40 s (Dec 2026), which the cap is not about.
 const CAP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// 137 = killed (SIGKILL): the kernel's OOM killer, or the watchdog.
 const KILLED: i32 = 137;
 
 pub const IMAGE_FIX: &str =
     "Ducky's Linux VM could not run an image: check this PC's internet connection, then check again.";
+/// The cap line's container didn't start, so nothing was learnt about the cap.
+pub const CAP_START_FIX: &str =
+    "Ducky's Linux VM didn't start the cap's test container: check again; if it says this again, restart Ducky's Linux VM from the Sandbox tab.";
 pub const STACK_FIX: &str =
     "Two containers on one network couldn't reach each other by name: restart Ducky's Linux VM from the Sandbox tab, then check again.";
 pub const KUBE_FIX: &str =
@@ -674,16 +678,40 @@ fn no_image(said: &str, else_text: String) -> Failed {
 fn cap_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::OwnerKey, name: &str) -> Result<String, Failed> {
     // `tail` keeps the one 200 MB "line" of zeros in memory.
     let hog = "head -c 209715200 /dev/zero | tail > /dev/null";
-    let ran = podman(
+    // Started detached, so the start has its own time and CAP_LIMIT counts only the program's.
+    let started = podman(
         engine,
         owner,
-        &["run", "--rm", "--name", name, "--memory", "64m", "--memory-swap", "64m", IMAGE, "sh", "-c", hog],
-        CAP_LIMIT,
+        &["run", "-d", "--name", name, "--memory", "64m", "--memory-swap", "64m", IMAGE, "sh", "-c", hog],
+        JOB_LIMIT,
     );
+    let result = match started {
+        Ok(out) if out.exit_code == 0 => cap_wait(engine, owner, name),
+        Ok(out) => Err(Failed::new(
+            format!("the cap's test container didn't start: podman run exited {}: {}", out.exit_code, String::from_utf8_lossy(&out.stderr).trim()),
+            CAP_START_FIX,
+        )),
+        Err(e) => Err(Failed::new(format!("the cap's test container didn't start: {e}"), CAP_START_FIX)),
+    };
     let _ = podman(engine, owner, &["rm", "-f", name], JOB_LIMIT);
-    match ran {
-        Ok(out) if out.exit_code == KILLED => Ok("a 64 MB cap stopped a 200 MB program".into()),
-        Ok(out) => Err(Failed::new(format!("a 200 MB program under a 64 MB cap exited {}", out.exit_code), caps_fix())),
+    result
+}
+
+/// `podman wait` prints the container's exit code; 137 means the cap stopped the program.
+fn cap_wait<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::OwnerKey, name: &str) -> Result<String, Failed> {
+    match podman(engine, owner, &["wait", name], CAP_LIMIT) {
+        Ok(out) if out.exit_code == 0 => match String::from_utf8_lossy(&out.stdout).trim().parse::<i32>() {
+            Ok(KILLED) => Ok("a 64 MB cap stopped a 200 MB program".into()),
+            Ok(code) => Err(Failed::new(format!("a 200 MB program under a 64 MB cap exited {code}"), caps_fix())),
+            Err(_) => Err(Failed::new(
+                format!("podman wait gave no exit code for the cap's program: {:?}", String::from_utf8_lossy(&out.stdout).trim()),
+                caps_fix(),
+            )),
+        },
+        Ok(out) => Err(Failed::new(
+            format!("podman wait exited {} for the cap's program: {}", out.exit_code, String::from_utf8_lossy(&out.stderr).trim()),
+            caps_fix(),
+        )),
         Err(e) => Err(Failed::new(format!("the 64 MB cap didn't stop a 200 MB program: {e}"), caps_fix())),
     }
 }
@@ -1891,7 +1919,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    use super::super::vm::{Commands, FakeEngine, JobResult, JobSpec, OperationKey, OwnerKey, VmResult};
+    use super::super::vm::{Commands, FakeEngine, JobResult, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
 
     /// Records every podman job; `answer` decides its exit code.
     struct Jobs {
@@ -1921,19 +1949,65 @@ mod tests {
         args.iter().any(|a| a == word)
     }
 
+    /// A fake engine for the cap line: `run` answers `start`, `wait` answers `wait`, `rm` exits 0.
+    fn cap_engine(
+        start: fn(&JobSpec) -> VmResult<JobResult>,
+        wait: fn(&JobSpec) -> VmResult<JobResult>,
+    ) -> crate::sandbox::vm::run_image::tests::Recorder {
+        use crate::sandbox::vm::run_image::tests::{said, Recorder};
+        Recorder::with(crate::sandbox::vm::EngineState::Ready, move |job| match job.args[0].as_str() {
+            "run" => start(job),
+            "wait" => wait(job),
+            _ => said(0, ""),
+        })
+    }
+
+    fn started(_: &JobSpec) -> VmResult<JobResult> {
+        crate::sandbox::vm::run_image::tests::said(0, "0123abcd\n")
+    }
+
+    fn waited(code: &'static str) -> VmResult<JobResult> {
+        crate::sandbox::vm::run_image::tests::said(0, code)
+    }
+
     #[test]
     fn the_cap_probe_passes_only_when_the_program_was_killed() {
         let dir = root("cap");
         let ctx = ctx_in(&dir);
-        let killed = Jobs::new(|args| if has(args, "--memory") { 137 } else { 0 });
+        // A start that takes long has the run's own time; the cap's 30 s count from the wait on.
+        let killed = cap_engine(started, |_| waited("137\n"));
         assert_eq!(container_step("cap", &killed, &ctx).unwrap().unwrap(), "a 64 MB cap stopped a 200 MB program");
-        let job = killed.runs.lock().unwrap()[0].clone();
-        assert!(job.windows(2).any(|w| w[0] == "--memory" && w[1] == "64m") && job.iter().any(|a| a.contains("209715200")));
-        // FakeEngine exits 0: the program finished, so the cap didn't hold.
-        let failed = container_step("cap", &FakeEngine::ready(), &ctx).unwrap().unwrap_err();
-        assert!(!failed.fix.is_empty());
-        let oom_other = Jobs::new(|args| if has(args, "--memory") { 1 } else { 0 });
-        assert!(container_step("cap", &oom_other, &ctx).unwrap().is_err());
+        let jobs = killed.jobs();
+        let words: Vec<&str> = jobs.iter().map(|j| j.args[0].as_str()).collect();
+        assert_eq!(words, ["run", "wait", "rm"], "{:?}", killed.argvs());
+        let run = &jobs[0].args;
+        assert!(run.windows(2).any(|w| w[0] == "--memory" && w[1] == "64m") && run.windows(2).any(|w| w[0] == "--memory-swap" && w[1] == "64m"));
+        assert!(run.iter().any(|a| a == "-d") && !run.iter().any(|a| a == "--rm") && run.iter().any(|a| a.contains("209715200")));
+        assert_eq!((jobs[0].timeout, jobs[1].timeout), (JOB_LIMIT, CAP_LIMIT));
+        assert_eq!(jobs[1].args[1], jobs[0].args[3], "the wait is for the container just started");
+        assert_eq!(jobs[2].args, ["rm", "-f", jobs[0].args[3].as_str()]);
+
+        // The program ended by itself: the cap didn't hold.
+        let finished = container_step("cap", &cap_engine(started, |_| waited("0\n")), &ctx).unwrap().unwrap_err();
+        assert!(finished.text.contains("exited 0") && !finished.fix.is_empty(), "{}", finished.text);
+        assert!(container_step("cap", &cap_engine(started, |_| waited("1\n")), &ctx).unwrap().is_err());
+        // Still running when the cap's time is up.
+        let slow = cap_engine(started, |job| Err(VmError::TimedOut { after: job.timeout }));
+        let late = container_step("cap", &slow, &ctx).unwrap().unwrap_err();
+        assert!(late.text.contains("didn't stop") && late.text.contains("30s"), "{}", late.text);
+        assert_eq!(slow.argvs().last().unwrap()[0], "rm", "a late program is removed");
+
+        // A start that fails or runs out of time says so, not that the cap failed.
+        let refused = cap_engine(|_| Ok(JobResult { exit_code: 125, stdout: Vec::new(), stderr: b"no space left".to_vec() }), |_| waited("137\n"));
+        let no_start = container_step("cap", &refused, &ctx).unwrap().unwrap_err();
+        assert!(no_start.text.contains("didn't start") && no_start.text.contains("no space left"), "{}", no_start.text);
+        assert_eq!(no_start.fix, CAP_START_FIX);
+        assert!(!refused.argvs().iter().any(|a| a[0] == "wait"), "no wait for a container that never started");
+        let start_late = cap_engine(|job| Err(VmError::TimedOut { after: job.timeout }), |_| waited("137\n"));
+        let no_start = container_step("cap", &start_late, &ctx).unwrap().unwrap_err();
+        assert!(no_start.text.contains("didn't start") && !no_start.text.contains("cap didn't stop"), "{}", no_start.text);
+        assert_eq!(start_late.argvs().last().unwrap()[0], "rm");
+
         // The same `image` step passes on the fake engine.
         assert_eq!(container_step("image", &FakeEngine::ready(), &ctx).unwrap().unwrap(), "alpine runs");
         std::fs::remove_dir_all(dir).unwrap();
