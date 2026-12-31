@@ -3,7 +3,7 @@
  * that has no gateway outside the first run, the corner card that waits until one is installed.
  * Its pill can be hidden; the same reminder then stays at the top of Settings (SetupReminder).
  */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { Icons } from "../icons/Icons";
 import { onApiReady } from "../hooks/onApiReady";
@@ -22,8 +22,11 @@ import { ensurePopularPlugins, markStarterPluginToursCompleted } from "../walkth
 import { resumeFirstRunTour, saveFirstRunProgress, welcomeAfterSetup } from "../walkthrough/welcomeDucky";
 import { markTourCompleted } from "../walkthrough/WalkthroughService";
 import { SetupRatingModal, WHY_LABELS, type SetupRatingWhy } from "./SetupRatingModal";
-import { SetupWizard, type InstallRow, type SetupStep } from "./SetupWizard";
+import type { InstallRow, SetupStep } from "./SetupWizard";
 import "./gateway-setup.css";
+
+// Its own chunk: most starts never show the setup.
+const SetupWizard = lazy(() => import("./SetupWizard").then((m) => ({ default: m.SetupWizard })));
 
 type SetupStatus = {
   pending_first_run?: boolean;
@@ -316,16 +319,18 @@ export function GatewaySetupNotice() {
 
   if (wizard) {
     return (
-      <SetupWizard
-        step={wizard}
-        onStep={setWizard}
-        plugins={plugins}
-        rows={rows}
-        installing={busy}
-        installError={error}
-        onInstall={install}
-        onFinish={finish}
-      />
+      <Suspense fallback={null}>
+        <SetupWizard
+          step={wizard}
+          onStep={setWizard}
+          plugins={plugins}
+          rows={rows}
+          installing={busy}
+          installError={error}
+          onInstall={install}
+          onFinish={finish}
+        />
+      </Suspense>
     );
   }
 

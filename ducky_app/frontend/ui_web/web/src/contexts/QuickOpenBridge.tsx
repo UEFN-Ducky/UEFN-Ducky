@@ -2,6 +2,10 @@ import {
 
   createContext,
 
+  lazy,
+
+  Suspense,
+
   useCallback,
 
   useContext,
@@ -22,7 +26,6 @@ import type { ChatTab, EditorTab, FolderItem } from "../types/panel";
 
 import type { QuickOpenMode } from "../components/quick-open/quickOpenUtils";
 
-import { QuickOpenPalette } from "../components/quick-open/QuickOpenPalette";
 
 import {
 
@@ -76,6 +79,11 @@ interface QuickOpenBridgeValue {
 
 const QuickOpenBridgeContext = createContext<QuickOpenBridgeValue | null>(null);
 
+// Its own chunk, loaded the first time it opens; it stays mounted after that.
+const QuickOpenPalette = lazy(() =>
+  import("../components/quick-open/QuickOpenPalette").then((m) => ({ default: m.QuickOpenPalette })),
+);
+
 
 
 function normalizeOpenOptions(opts?: QuickOpenMode | QuickOpenLaunchOptions): QuickOpenLaunchOptions {
@@ -97,6 +105,8 @@ export function QuickOpenBridgeProvider({ children }: { children: ReactNode }) {
   const [handlers, setHandlers] = useState<QuickOpenHandlers | null>(null);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+
+  const [paletteUsed, setPaletteUsed] = useState(false);
 
   const [mode, setMode] = useState<QuickOpenMode>("file");
 
@@ -123,6 +133,8 @@ export function QuickOpenBridgeProvider({ children }: { children: ReactNode }) {
     setSeedQuery(next.query);
 
     setPaletteOpen(true);
+
+    setPaletteUsed(true);
 
   }, []);
 
@@ -261,7 +273,7 @@ export function QuickOpenBridgeProvider({ children }: { children: ReactNode }) {
 
       {children}
 
-      <QuickOpenPalette />
+      {paletteUsed ? <Suspense fallback={null}><QuickOpenPalette /></Suspense> : null}
 
     </QuickOpenBridgeContext.Provider>
 

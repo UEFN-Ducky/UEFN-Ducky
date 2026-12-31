@@ -96,7 +96,7 @@ const pause = () => {
   skew += 1000;
 };
 // Setup asks how before any plugin installs: "Let me pick" shows the starter plugins.
-const letMePick = () => fireEvent.click(screen.getByRole("button", { name: "Let me pick" }));
+const letMePick = async () => fireEvent.click(await screen.findByRole("button", { name: "Let me pick" }));
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -243,7 +243,7 @@ describe("GatewaySetupNotice", () => {
     expect(await screen.findByText("Finish setting up Ducky")).toBeTruthy();
     expect(fake.reportFirstRunSetup).toHaveBeenCalledWith(false);
     fireEvent.click(screen.getByRole("button", { name: "Continue setup" }));
-    letMePick();
+    await letMePick();
     expect(screen.getByRole("dialog", { name: "Starter plugins" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Close setup" })).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
@@ -253,7 +253,7 @@ describe("GatewaySetupNotice", () => {
   it("installs the bundle and shows each plugin's progress", async () => {
     render(<GatewaySetupNotice />);
     fireEvent.click(await screen.findByRole("button", { name: /Get started/ }));
-    letMePick();
+    await letMePick();
     pause();
     fireEvent.click(screen.getByRole("button", { name: /Install 2 selected/ }));
     expect(fake.ensurePopularPlugins).toHaveBeenCalledWith(true, ["openai", "uefn"]);
@@ -273,7 +273,7 @@ describe("GatewaySetupNotice", () => {
     fake.ensurePopularPlugins.mockRejectedValue(new Error("unknown method: 'ensure_starter_llm_gateways'"));
     render(<GatewaySetupNotice />);
     fireEvent.click(await screen.findByRole("button", { name: /Get started/ }));
-    letMePick();
+    await letMePick();
     pause();
     fireEvent.click(screen.getByRole("button", { name: /Install 2 selected/ }));
     expect((await screen.findByRole("alert")).textContent).toContain("unknown method");
@@ -291,7 +291,7 @@ describe("GatewaySetupNotice", () => {
     fake.ensurePopularPlugins.mockResolvedValue({ ok: false, errors: [{ slug: "uefn", error: "Store is offline" }] });
     render(<GatewaySetupNotice />);
     fireEvent.click(await screen.findByRole("button", { name: /Get started/ }));
-    letMePick();
+    await letMePick();
     pause();
     fireEvent.click(screen.getByRole("button", { name: /Install 2 selected/ }));
     expect(await screen.findByText("Store is offline")).toBeTruthy();
@@ -359,7 +359,7 @@ describe("hiding the Set up Ducky pill", () => {
     expect(screen.queryByText(/Setup installs it, then helps you connect it/)).toBeNull();
     // Settings' copy is still there and opens the setup.
     fireEvent.click(screen.getByRole("button", { name: "Continue setup" }));
-    letMePick();
+    await letMePick();
     expect(screen.getByRole("dialog", { name: "Starter plugins" })).toBeTruthy();
     unmount();
 
