@@ -192,7 +192,12 @@ that made it, ledgered per run, and checked against the writer's lane.
   map. Keep shared files such as `module_declarations.verse` in the leader's lane.
 - **Members can't change their own lane.** An out-of-lane write is refused (only
   flagged while the `write_lanes_mode` setting is `shadow`): never retry the path; ask
-  the leader in the group chat or stay inside the lane.
+  the leader in the group chat or stay inside the lane. Scratch files in the member's own
+  sandbox are always its own; a git checkout there follows the lane.
+- **What a lane does not stop.** It covers Ducky's file tools. A terminal command, a script
+  in the editor (`execute_python`), Epic's tools and a coding agent's own edit tool
+  (Codex `apply_patch`, Antigravity's own tools) are at most recorded afterwards: see them
+  in `changeset_list`. For real separation give each member its own `sandbox_worktree`.
 - **Changesets.** `changeset_list(group_id=…)` shows what every member wrote,
   members of nested groups included (archived runs too: `archived=true`,
   `revert_locked=true`). Summaries include

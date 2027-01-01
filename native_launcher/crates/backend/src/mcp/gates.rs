@@ -314,28 +314,19 @@ pub async fn lane_refusal(api: &Api, name: &str, arguments: &Value, identity: &V
     if conv_id.is_empty() {
         return None;
     }
-    let saved = settings(api).await.get("write_lanes_mode").map(pystr).unwrap_or_default();
-    if lane_mode(&saved) != lanes::MODE_ENFORCE {
+    let mode = lanes::saved_mode(&settings(api).await);
+    if mode != lanes::MODE_ENFORCE {
         return None;
     }
     let member = crate::tools::core::edit::tick_lane(identity, &conv_id).await;
-    lane_words(&saved, member, name, args, &conv_id, &field(identity, "leader_conv_id"))
-}
-
-/// The writer's lane mode for a saved setting (`Writing::of`): one it doesn't know is shadow.
-fn lane_mode(saved: &str) -> &'static str {
-    match saved.trim().to_lowercase().as_str() {
-        lanes::MODE_OFF => lanes::MODE_OFF,
-        lanes::MODE_ENFORCE => lanes::MODE_ENFORCE,
-        _ => lanes::MODE_SHADOW,
-    }
+    lane_words(mode, member, name, args, &conv_id, &field(identity, "leader_conv_id"))
 }
 
 /// [`lane_refusal`] once the member's lane is looked up (None: no member, or no lane).
 /// Only enforce refuses, as in the writer.
-fn lane_words(saved_mode: &str, member: Option<(Env, Vec<String>)>, name: &str, args: &Map<String, Value>, conv_id: &str, leader: &str) -> Option<String> {
+fn lane_words(mode: &str, member: Option<(Env, Vec<String>)>, name: &str, args: &Map<String, Value>, conv_id: &str, leader: &str) -> Option<String> {
     let (env, lane) = member?;
-    let policy = LanePolicy { mode: lane_mode(saved_mode).into(), env };
+    let policy = LanePolicy { mode: mode.into(), env };
     let ctx = Ctx { lane: Some(lane), leader_conv_id: leader.to_string(), ..Ctx::agent(conv_id) };
     lanes::lane_block_reason(&policy, Some(&ctx), name, args).map(|decision| decision.reason)
 }
@@ -889,9 +880,9 @@ mod tests {
         assert!(lane_words("enforce", lane(), "delete_project_entry", &args(json!({"relative_path": "Content/C"})), "c1", "").is_some());
         assert!(lane_words("enforce", lane(), "create_project_file", &outside, "c1", "").is_some());
         assert!(lane_words("enforce", lane(), "verse_test_scaffold", &Map::new(), "c1", "").is_some(), "its test file is outside the lane");
-        // No lane: never refused. Shadow (also the default) and off: never refused here.
+        // No lane: never refused. Shadow and off: never refused here.
         assert_eq!(lane_words("enforce", None, "create_project_verse_file", &outside, "c1", "lead"), None);
-        for mode in ["shadow", "", "off", "odd"] {
+        for mode in ["shadow", "off"] {
             assert_eq!(lane_words(mode, lane(), "create_project_verse_file", &outside, "c1", "lead"), None, "{mode}");
         }
     }

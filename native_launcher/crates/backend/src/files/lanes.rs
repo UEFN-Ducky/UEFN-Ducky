@@ -12,6 +12,7 @@
 //! module-level sources.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
@@ -19,6 +20,7 @@ use serde_json::{json, Map, Value};
 
 use super::paths::{normalize_rel, pyrepr};
 use super::writer::{Ctx, Decision, Policy, Request};
+use crate::store::pyjson::pystr;
 
 pub const MODE_OFF: &str = "off";
 pub const MODE_SHADOW: &str = "shadow";
@@ -34,6 +36,12 @@ pub fn mode(saved: &str) -> &'static str {
         MODE_SHADOW => MODE_SHADOW,
         _ => MODE_ENFORCE,
     }
+}
+
+/// The lane mode of the settings rows. A save deletes a row that equals its default, and
+/// enforce is the default: no row means enforce, never shadow.
+pub fn saved_mode(settings: &Map<String, Value>) -> &'static str {
+    mode(&settings.get("write_lanes_mode").map(pystr).unwrap_or_default())
 }
 
 /// The person's Ducky projects (the open one first) and the folder of every chat's sandbox.
@@ -76,6 +84,23 @@ pub fn own_sandbox_rest(env: &Env, conv_id: &str, full_path: &str) -> Option<Str
     }
     let (_, rest) = p[work.len() + 1..].split_once('/')?;
     (!rest.is_empty() && !rest.split('/').any(|seg| seg == "..")).then(|| rest.to_string())
+}
+
+/// `path` is the member's own scratch: in its sandbox, in no git checkout there. A lane splits
+/// a project's files between members; nobody else writes in this folder. Looks at the disk
+/// only for a path in that sandbox.
+fn own_scratch(env: &Env, conv_id: &str, path: &str, other_project: &str) -> bool {
+    let cid = conv_id.trim();
+    if cid.is_empty() || cid.contains(['/', '\\']) || cid == "." || cid == ".." || env.sandboxes.is_empty() {
+        return false;
+    }
+    let p = path.replace('\\', "/");
+    let full = if is_abs(&p) { p } else { format!("{}/{}", other_project.replace('\\', "/").trim_end_matches('/'), normalize_rel(&p)) };
+    let own = format!("{}/{cid}", env.sandboxes);
+    if !inside(&full, &own) || full.len() <= own.len() || full.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    !Path::new(&full).ancestors().take_while(|dir| dir.as_os_str().len() > own.len()).any(|dir| dir.join(".git").exists())
 }
 
 /// A lane glob relative to its project (a full-path glob loses its project's root).
@@ -456,12 +481,13 @@ impl Policy for LanePolicy {
 
     fn check(&self, request: &Request) -> Decision {
         let Some(ctx) = request.ctx.as_ref() else { return Decision::allow() };
-        let mode = if self.mode.is_empty() { MODE_SHADOW } else { mode(&self.mode) };
+        let mode = mode(&self.mode);
         if mode == MODE_OFF {
             return Decision::allow();
         }
         let Some(lane) = ctx.lane.as_ref() else { return Decision::allow() };
-        let outside: Vec<String> = request.paths.iter().filter(|p| !in_lane(&self.env, lane, p, &request.other_project, &ctx.conv_id)).cloned().collect();
+        let (other, conv_id) = (&request.other_project, &ctx.conv_id);
+        let outside: Vec<String> = request.paths.iter().filter(|p| !in_lane(&self.env, lane, p, other, conv_id) && !own_scratch(&self.env, conv_id, p, other)).cloned().collect();
         if outside.is_empty() {
             return Decision { policy: POLICY_NAME.into(), ..Decision::allow() };
         }
@@ -650,6 +676,55 @@ mod tests {
         assert!(shadow.allow && shadow.shadow_violation && !shadow.in_lane());
         assert!(LanePolicy { mode: MODE_OFF.into(), env: env() }.check(&request("Content/B/x.verse")).allow);
         assert_eq!(denial_text("a", &[], ""), "Out of lane: \"a\" is not in your write lane [(read-only)]. Only the group leader or the user can widen it — ask in the group chat or continue inside your lane. Do not retry this path.");
+    }
+
+    /// The writer read no row as shadow: every member could write everywhere while Settings
+    /// said the lanes block.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn the_saved_mode_blocks_whether_enforce_was_saved_or_never_touched() {
+        use crate::store::{migrate, settings::Settings, Store};
+        let defaults: Map<String, Value> = serde_json::from_str(include_str!("../../../../../ducky_app/frontend/settings_defaults.json")).unwrap();
+        assert_eq!(json!(saved_mode(&Map::new())), defaults["write_lanes_mode"], "no row is the default");
+        let dir = std::env::temp_dir().join(format!("ducky-lane-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        migrate::ensure(&db).unwrap();
+        let settings = Settings::new(Store::open(&db).unwrap());
+        for picked in [MODE_ENFORCE, MODE_SHADOW, MODE_OFF, MODE_ENFORCE] {
+            let save = Map::from_iter([("write_lanes_mode".to_string(), json!(picked))]);
+            settings.save_fields(save, defaults.clone(), None).await.unwrap();
+            assert_eq!(saved_mode(&settings.load_fields().await.unwrap()), picked);
+        }
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_member_keeps_its_own_scratch_but_a_checkout_in_its_sandbox_follows_the_lane() {
+        let base = std::env::temp_dir().join(format!("ducky-lane-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("c1/work/wt/src")).unwrap();
+        std::fs::write(base.join("c1/work/wt/.git"), "gitdir: x").unwrap();
+        let root = base.to_string_lossy().replace('\\', "/");
+        let policy = LanePolicy { mode: MODE_ENFORCE.into(), env: Env::new(["C:/Proj".to_string()], &root) };
+        let allowed = |lane: &[&str], path: &str, other: &str| {
+            let ctx = Ctx { lane: Some(lane.iter().map(|g| g.to_string()).collect()), ..Ctx::agent("c1") };
+            policy.check(&Request { op: "write".into(), paths: vec![path.into()], tool: String::new(), ctx: Some(ctx), other_project: other.into() }).allow
+        };
+        let own = format!("{root}/c1");
+        for lane in [&["src/a/**"][..], &[]] {
+            assert!(allowed(lane, &format!("{own}/work/try.py"), ""), "scratch beside the worktree");
+            assert!(allowed(lane, "work/probe/deep/try.py", &own), "scratch in a folder of its own");
+            assert!(!allowed(lane, "work/wt/src/b/x.rs", &own), "the worktree outside the lane");
+            assert!(!allowed(lane, &format!("{root}/c2/work/try.py"), ""), "another chat's sandbox");
+            assert!(!allowed(lane, &format!("{own}/../c2/try.py"), ""));
+            assert!(!allowed(lane, "src/b/x.rs", ""), "the project outside the lane");
+        }
+        assert!(allowed(&["src/a/**"], "work/wt/src/a/x.rs", &own), "the worktree inside the lane");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

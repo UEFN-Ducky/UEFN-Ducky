@@ -104,8 +104,7 @@ impl Writing {
         let mut writer = access.writer.clone();
         let roots = std::iter::once(&writer.root).chain(&writer.other_roots).map(|r| r.to_string_lossy().into_owned());
         let env = Env::new(roots.collect::<Vec<_>>(), &sandboxes_root().to_string_lossy());
-        let saved = access.settings.get("write_lanes_mode").map(pystr).unwrap_or_default().trim().to_lowercase();
-        let mode = if [lanes::MODE_OFF, lanes::MODE_SHADOW, lanes::MODE_ENFORCE].contains(&saved.as_str()) { saved } else { lanes::MODE_SHADOW.into() };
+        let mode = lanes::saved_mode(&access.settings).to_string();
         let journaled = access.settings.get("changeset_journal_enabled").is_none_or(truthy);
         if journaled {
             let store = REPOS.store().await.map_err(|err| err.to_string())?.clone();

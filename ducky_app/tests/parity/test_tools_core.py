@@ -624,6 +624,64 @@ def test_a_group_lists_its_runs_and_its_leader_archives_them(project, rust_store
     assert _as(rust_store, project, "changeset_archive", {"run_id": "run-g"}, **lead) == {"ok": True, "updated": 1}
 
 
+def test_every_write_tool_refuses_a_member_outside_its_lane(project, rust_store) -> None:
+    """1.2.555: the setting said Blocks, each answer said in_lane false, and the file was written."""
+    from backend.store.repos import chats
+    from frontend.settings import PanelSettings
+
+    def chat(conv_id: str, **fields: Any) -> None:
+        chats.conv_save("_no_project", {"id": conv_id, "title": conv_id, "folder_id": "", "created": 1.0, "updated": 2.0, "sort_order": 1.0, **fields}, messages=None)
+
+    def mode(pick: str) -> None:
+        settings = PanelSettings.load()
+        settings.write_lanes_mode = pick
+        settings.save()
+
+    def call(who: str, name: str, **args: Any) -> dict[str, Any]:
+        status, reply = rust_store.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"project_root": str(project), "conv_id": who, "run_id": f"run-{who}"}})
+        assert status == 200, reply
+        return reply
+
+    chat("lane-hub", is_group=True, leader_conv_id="lane-lead", group_members=[
+        {"member_conv_id": "lane-lead"},
+        {"member_conv_id": "lane-a", "write_allowed": ["Alpha/**"]},
+        {"member_conv_id": "lane-ro", "write_allowed": []},
+    ])
+    for member in ("lane-lead", "lane-a", "lane-ro"):
+        chat(member, parent_conv_id="lane-hub")
+    for folder in ("Alpha", "Bravo"):
+        (project / folder).mkdir()
+        (project / folder / "a.txt").write_text("one\n", encoding="utf-8")
+    before = _files(project)
+
+    outside = [
+        ("workspace_write_file", {"relative_path": "Bravo/new.txt", "content": "x\n"}),
+        ("workspace_write_file", {"path": str(project / "Bravo" / "a.txt"), "content": "x\n"}),
+        ("workspace_edit_file", {"relative_path": "Bravo/a.txt", "old_text": "one", "new_text": "two"}),
+        ("workspace_multi_edit", {"relative_path": "Bravo/a.txt", "edits": [{"old_text": "one", "new_text": "two"}]}),
+        ("workspace_replace_lines", {"relative_path": "Bravo/a.txt", "start_line": 1, "end_line": 1, "new_text": "two"}),
+        ("workspace_move_file", {"source": "Alpha/a.txt", "destination": "Bravo/b.txt"}),
+        ("workspace_delete_file", {"relative_path": "Bravo/a.txt"}),
+    ]
+    for picked in ("", "enforce"):  # never touched, and picked again: a save of the default leaves no row
+        if picked:
+            mode("shadow")
+            mode(picked)
+        for who in ("lane-a", "lane-ro"):
+            for name, args in outside:
+                reply = call(who, name, **args)
+                assert reply["isError"] and "Out of lane: " in first_text(reply), (picked, who, name, reply)
+    assert call("lane-ro", "workspace_write_file", relative_path="Alpha/a.txt", content="x\n")["isError"]
+    assert _files(project) == before, "a refused write changes nothing on disk"
+
+    inside = json.loads(first_text(call("lane-a", "workspace_write_file", relative_path="Alpha/a.txt", content="two\n")))
+    assert inside["in_lane"] is True and (project / "Alpha" / "a.txt").read_text(encoding="utf-8") == "two\n"
+    assert not call("lane-lead", "workspace_write_file", relative_path="Bravo/a.txt", content="lead\n")["isError"], "no lane: free"
+    mode("shadow")
+    flagged = json.loads(first_text(call("lane-a", "workspace_write_file", relative_path="Bravo/a.txt", content="flag\n")))
+    assert flagged["in_lane"] is False and (project / "Bravo" / "a.txt").read_text(encoding="utf-8") == "flag\n"
+
+
 def test_a_release_script_waits_for_the_release_workflow_holding_its_plugin(project, rust_store, monkeypatch) -> None:
     from types import SimpleNamespace
 
