@@ -834,12 +834,18 @@ pub fn last_seen(saved: Option<&str>) -> Fields {
 /// once. The caller starts [`super::run`] after.
 /// A run before that is `alive` (another Ducky is open, or an update's old copy is on its way
 /// out) has not ended and is no crash: Dec 22 2026, 3 of 5 unclean exits were such starts.
+/// A start beside an open Ducky that no update or rollback made also installed nothing: two
+/// open copies, 1.2.552 and 1.2.556, overwrote each other's version and read as an install at
+/// every start (Jan 1 2027).
 pub async fn app_opened(api: &Api, before: &Before, boot_total_ms: Option<f64>) {
     OPENED.get_or_init(Instant::now);
     *BOOT_MS.lock().unwrap_or_else(|e| e.into_inner()) = boot_total_ms;
     let Ok(store) = api.repos.store().await else { return };
     let meta = |key: &str| kv::meta_get(store, key.to_string());
     let alive = before.how == "alive";
+    // Set by an update's switch, and set empty by a rollback.
+    let switched = std::env::var_os(crate::api::update::switch::SWITCHED_FROM_ENV).is_some();
+    let beside = alive && !switched;
     let unclean = meta(META_RUNNING).await.ok().flatten().as_deref() == Some("1") && before.end.is_empty() && !alive;
     let seen = last_seen(meta(META_LAST_SEEN).await.ok().flatten().as_deref());
     let _ = kv::meta_set(store, META_RUNNING.into(), "1".into()).await;
@@ -867,10 +873,10 @@ pub async fn app_opened(api: &Api, before: &Before, boot_total_ms: Option<f64>) 
     if !before.how.is_empty() && !alive {
         queue(api, "app.ended", json!({"how": before.how, "uptime_s": seen.get("uptime_s"), "v": last})).await;
     }
-    if !last.is_empty() && last != version {
+    if !last.is_empty() && last != version && !beside {
         queue(api, "update.installed", json!({"from": last, "to": version})).await;
     }
-    if last != version {
+    if last != version && !beside {
         let _ = kv::meta_set(store, META_LAST_VERSION.into(), version.to_string()).await;
     }
     let os = tokio::task::spawn_blocking(os_label).await.unwrap_or("other");
@@ -1518,6 +1524,10 @@ mod tests {
         let sent = opened_after(Before { how: "alive".into(), ..Before::default() }).await;
         assert!(!sent.iter().any(|(name, _)| name == "error.code" || name == "app.ended"), "{sent:?}");
         assert!(sent.iter().any(|(name, _)| name == "app.open"), "{sent:?}");
+        // Nor an install: the saved version, 1.2.551, is the open Ducky's. After a run that ended it is.
+        assert!(!sent.iter().any(|(name, _)| name == "update.installed"), "{sent:?}");
+        let after = opened_after(Before { end: "closed".into(), how: "closed".into(), ..Before::default() }).await;
+        assert!(after.iter().any(|(name, props)| name == "update.installed" && props["from"] == "1.2.551"), "{after:?}");
     }
 
     #[tokio::test]

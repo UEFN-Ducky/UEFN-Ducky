@@ -376,7 +376,7 @@ impl Host for UiHost {
             Some(release_gates(srv, &hello.origin))
         })
         .flatten();
-        start::claim_instance(&self.args, &hello.origin);
+        start::claim_instance(&self.args, &hello.origin, ui_port());
         match released {
             Some(false) => Err(format!("backend origin does not parse: {}", hello.origin)),
             _ => Ok(()),

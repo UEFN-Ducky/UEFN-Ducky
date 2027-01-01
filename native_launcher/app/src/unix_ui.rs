@@ -611,7 +611,7 @@ impl App {
                     return;
                 }
                 self.bridge.on_hello(&hello);
-                start::claim_instance(&self.args, &hello.origin);
+                start::claim_instance(&self.args, &hello.origin, UI_PORT.get().copied().unwrap_or(0));
                 self.note_hidden(!self.window.is_visible());
                 // A version newer than current.json (downloaded since): its own UI first.
                 if let Some(dist) = start::hello_dist(&self.app_data, &hello.app_version) {

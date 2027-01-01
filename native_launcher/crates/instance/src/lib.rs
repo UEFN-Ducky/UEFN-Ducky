@@ -91,7 +91,10 @@ pub fn decide_launch(args: &[OsString], cfg: &Config, sys: &dyn System) -> Launc
         return Launch::LeftRunning;
     }
     let body = payload::handoff_body(args, cfg.home.as_deref());
-    if hand_off(pid, cfg.ui_port, &body, sys) {
+    // The usual port was taken when that Ducky started: it is on another one. Asked on the usual
+    // one it never answered, and every further start opened one more window on the same data.
+    let port = pidfile::read_panel_port(&cfg.panel_live_port_path(), pid).unwrap_or(cfg.ui_port);
+    if hand_off(pid, port, &body, sys) {
         Launch::HandedOff
     } else {
         Launch::StartFresh
@@ -204,6 +207,23 @@ mod tests {
         assert_eq!(posts[0].1, br#"{"paths": [], "links": ["uefn-ducky://store/x"]}"#.to_vec());
         assert_eq!(posts[0].2, FIRST_TIMEOUT);
         drop(posts);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_ducky_on_another_port_is_asked_there() {
+        let (cfg, dir) = cfg_with_pid(Some("4242"));
+        let asked = || {
+            let sys = Fake::new(true, Some(1));
+            assert_eq!(decide_launch(&[], &cfg, &sys), Launch::HandedOff);
+            let port = sys.posts.borrow()[0].0;
+            port
+        };
+        pidfile::write_panel_port(&cfg.panel_live_port_path(), 4242, 51000).unwrap();
+        assert_eq!(asked(), 51000);
+        // Left behind by a Ducky that ended without clearing it.
+        pidfile::write_panel_port(&cfg.panel_live_port_path(), 7, 51000).unwrap();
+        assert_eq!(asked(), 4199);
         let _ = std::fs::remove_dir_all(dir);
     }
 

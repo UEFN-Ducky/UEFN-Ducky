@@ -358,8 +358,13 @@ pub fn hello_dist(app_data: &Path, app_version: &str) -> Option<PathBuf> {
 /// The backend at `origin` said hello: this launcher is the living Ducky now. `panel.pid`
 /// names it (later launches hand off to it), and its own files and links go to the
 /// backend's queue as a second launch's do, without raising the window (`?show=0`).
-pub fn claim_instance(args: &[std::ffi::OsString], origin: &str) {
+/// `ui_port`: where this launcher serves the page, 0 when it serves none (the usual port then).
+pub fn claim_instance(args: &[std::ffi::OsString], origin: &str, ui_port: u16) {
     let Some(cfg) = ducky_instance::Config::from_env() else { return };
+    // Before panel.pid: a launch that reads the pid finds its port.
+    if ui_port != 0 {
+        let _ = ducky_instance::pidfile::write_panel_port(&cfg.panel_live_port_path(), std::process::id(), ui_port);
+    }
     let _ = ducky_instance::pidfile::write_panel_pid(&cfg.panel_pid_path(), std::process::id());
     let Some(port) = server::origin_addr(origin).map(|a| a.port()) else { return };
     let body = ducky_instance::payload::handoff_body(args, cfg.home.as_deref());
@@ -371,6 +376,7 @@ pub fn claim_instance(args: &[std::ffi::OsString], origin: &str) {
 pub fn release_instance() {
     if let Some(cfg) = ducky_instance::Config::from_env() {
         ducky_instance::pidfile::clear_panel_pid(&cfg.panel_pid_path(), std::process::id());
+        ducky_instance::pidfile::clear_panel_port(&cfg.panel_live_port_path(), std::process::id());
     }
 }
 

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 pub const APP_DATA_DIR_NAME: &str = "UEFN-Ducky";
 pub const PANEL_PID_FILE: &str = "panel.pid";
+/// Where the Ducky in `panel.pid` serves its page (`pidfile::write_panel_port`).
+pub const PANEL_LIVE_PORT_FILE: &str = "panel.port";
 pub const PANEL_PORT_FILE: &str = "panel_port.json";
 pub const PANEL_PORT_ENV: &str = "UEFN_DUCKY_PANEL_PORT";
 pub const DEFAULT_PANEL_LISTENER_PORT: u16 = 4200;
@@ -34,6 +36,10 @@ impl Config {
 
     pub fn panel_pid_path(&self) -> PathBuf {
         self.app_data.join(PANEL_PID_FILE)
+    }
+
+    pub fn panel_live_port_path(&self) -> PathBuf {
+        self.app_data.join(PANEL_LIVE_PORT_FILE)
     }
 }
 
