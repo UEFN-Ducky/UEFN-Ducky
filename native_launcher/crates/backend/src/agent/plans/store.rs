@@ -23,6 +23,11 @@ pub type Res<T> = Result<T, String>;
 
 pub const BUSY: &str = "another seat is saving this plan right now: send the same edit again";
 const EDIT_WAIT: Duration = Duration::from_secs(30);
+/// One whole edit, once it has its turn.
+const EDIT_LIMIT: Duration = Duration::from_secs(180);
+pub const TOO_LONG: &str = "this plan edit did not end in 3 minutes and may have been saved: read the plan with ducky_get_plan, and send the edit again only if it is not there";
+/// What a save does beside saving (mail, seats, the windows). Past it the save answers without.
+const BESIDE_LIMIT: Duration = Duration::from_secs(45);
 const NOTES_MAX: usize = 2048;
 pub const DEMO_TEMPLATE_ID: &str = "demo-getting-started";
 pub const VERIFY_LOOP_TEMPLATE_ID: &str = "verify-loop";
@@ -131,6 +136,23 @@ async fn my_turn(gate: &tokio::sync::Mutex<()>, wait: Duration) -> Res<tokio::sy
     tokio::time::timeout(wait, gate.lock()).await.map_err(|_| BUSY.to_string())
 }
 
+/// `edit`'s answer, or [`TOO_LONG`] past `limit`: a save that hangs gives its turn back.
+async fn in_time<T>(edit: impl Future<Output = Res<T>>, limit: Duration) -> Res<T> {
+    tokio::time::timeout(limit, edit).await.unwrap_or_else(|_| Err(TOO_LONG.into()))
+}
+
+/// `work` a save does beside saving, or None past [`BESIDE_LIMIT`], written down in the error
+/// list. The plan is saved by then: what is left out is a nudge or a seat's start, which the
+/// team keeper's next pass makes up for.
+async fn beside<T>(api: &Api, what: &str, work: impl Future<Output = T>) -> Option<T> {
+    let done = tokio::time::timeout(BESIDE_LIMIT, work).await.ok();
+    if done.is_none() {
+        let said = format!("After a plan was saved, {what} did not end in {} s.", BESIDE_LIMIT.as_secs());
+        crate::api::reports::record_error(api, "plan_after_save", &said).await;
+    }
+    done
+}
+
 /// `_serialize_plan_edit`: read, check, change and save `key`'s plan one call at a time,
 /// in this process and against Python's (the same lock file).
 async fn one_at_a_time<T>(api: &Api, key: &str, edit: impl Future<Output = Res<T>>) -> Res<T> {
@@ -140,7 +162,7 @@ async fn one_at_a_time<T>(api: &Api, key: &str, edit: impl Future<Output = Res<T
     let path = api.repos.data_dir().join("locks").join(format!("plan-{}.lock", cut(&safe_id(&rest, ""), 120)));
     let held = tokio::task::spawn_blocking(move || hold(&path, EDIT_WAIT)).await.map_err(|_| "the plan lock panicked".to_string())?;
     let Some(held) = held else { return Err(BUSY.into()) };
-    let out = edit.await;
+    let out = in_time(Box::pin(edit), EDIT_LIMIT).await;
     drop(held);
     out
 }
@@ -270,7 +292,9 @@ pub async fn save_plan(api: &Api, plan: Doc, root: &str, caller: &Caller) -> Res
     repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key.clone(), "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
     // The save answers with this plan: Python's hooks change it after its save returned.
     let saved = plan.clone();
-    let next = super::after::after_save(api, &previous, &Value::Object(plan.clone()), &reports, caller).await;
+    let written = Value::Object(plan.clone());
+    let after = Box::pin(super::after::after_save(api, &previous, &written, &reports, caller));
+    let next = beside(api, "the work for its team", after).await.unwrap_or_default();
     if !next.points.is_empty() || !next.assign.is_empty() {
         // Python adds each point with `plans.add_node` and assigns each seat with
         // `ducky_plan_update_node`; this call holds the plan's lock, so both land here.
@@ -290,8 +314,12 @@ pub async fn save_plan(api: &Api, plan: Doc, root: &str, caller: &Caller) -> Res
         repo::plan_put(db(api).await?, ONE_LIST_PROJECT.into(), key, "project".into(), Value::Object(plan.clone())).await.map_err(failed)?;
         push_plan_updated(api, &plan);
     }
-    tell_owners(api, &previous, &Value::Object(plan.clone())).await;
-    crate::agent::teams::keep::keep_members(api, &Value::Object(plan.clone())).await;
+    let plan = Value::Object(plan);
+    let told = Box::pin(async {
+        tell_owners(api, &previous, &plan).await;
+        crate::agent::teams::keep::keep_members(api, &plan).await;
+    });
+    beside(api, "telling its owners", told).await;
     Ok(saved)
 }
 
@@ -670,6 +698,19 @@ mod tests {
         assert_eq!(my_turn(&gate, Duration::from_millis(30)).await.err().as_deref(), Some(BUSY));
         drop(hung);
         assert!(my_turn(&gate, Duration::from_millis(30)).await.is_ok(), "the next edit goes on");
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_never_ends_gives_its_turn_back_and_says_to_read_the_plan() {
+        let gate = tokio::sync::Mutex::new(());
+        {
+            let _turn = my_turn(&gate, Duration::ZERO).await.expect("free");
+            let hung = in_time(std::future::pending::<Res<()>>(), Duration::from_millis(30)).await;
+            assert_eq!(hung.err().as_deref(), Some(TOO_LONG));
+        }
+        assert!(my_turn(&gate, Duration::ZERO).await.is_ok(), "the next edit goes on");
+        assert_eq!(in_time(async { Ok(7) }, Duration::from_secs(5)).await, Ok(7));
+        assert!(BESIDE_LIMIT * 2 < EDIT_LIMIT, "the work beside a save never ends the save itself");
     }
 
     #[test]
