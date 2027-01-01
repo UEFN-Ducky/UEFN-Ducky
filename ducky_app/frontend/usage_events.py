@@ -221,8 +221,9 @@ EVENTS: dict[str, dict[str, Any]] = {
     # and how it ended).
     "error.code": {"code": ("slug",), "where": WHERE, "kind": ERROR_KINDS, "version": ("version",), "at": ("slug",),
                    "stage": BOOT_STAGES, "uptime": ("bucket", DIED_AFTER_S, "uptime_s"), "how": APP_ENDS,
-                   # agent_crash only: whether the reply had started streaming.
-                   "first_token": ("y", "n"),
+                   # agent_crash only: whether the reply had started streaming, and the version of the
+                   # plugin the provider comes from (Ducky Auto), when it is one.
+                   "first_token": ("y", "n"), "plugin_v": ("version",),
                    # net_fail update_check only: the session's first check or a later one.
                    "attempt": ("first", "later"),
                    # app_unclean_exit: the dead run's app and WebView2 memory at its last heartbeat.
@@ -564,13 +565,15 @@ def no_kind(answer: str) -> str:
 _TURN_REASONS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (reason, re.compile(pattern))
     for reason, pattern in (
+        # Ducky Auto kept to the person's logins. First: what it quotes reads as anything.
+        ("logins_only", r"only use my logins is on"),
         # Gemini's 400 when a turn's tool answers do not match its tool calls.
         ("fc_mismatch", r"function response parts"),
         ("tool_restart", r"tool server restarted while this call"),
         ("mcp_connect", r"mcp server .{0,40}fail|mcp (server )?(failed|error)|tools didn.t connect"
                         r"|could not connect to (ducky|mcp)"),
         ("session_resume", r"no conversation found|resum(e|ing) (the )?session|session .{0,20}resume|--resume"),
-        ("context_full", r"context.?(window|length)|prompt is too long|too many tokens|maximum context"),
+        ("context_full", r"context.?(window|length)|prompt is too long|too many tokens|maximum context|longer than they can read"),
         ("cli_exit", r"exit(ed)? (unsuccessfully )?\(?(with )?code:? ?-?(?P<code>\d+)"),
         ("network", r"not reachable|offline|network|connection (refused|reset|aborted)|econnreset|getaddrinfo"
                     r"|winerror 100(54|61)|incompleteread"),
@@ -580,6 +583,8 @@ _TURN_REASONS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         # every one read "other"). The specific ones first; "sdk request failed" is what is left.
         # Ducky Auto with no other AI to pick from (its own words since 1.14.6, and before).
         ("no_model", r"no \w* ?model selected|no ai is connected|no gateway has models"),
+        ("no_models", r"sent no list of models"),
+        ("not_loaded", r"gateway is not loaded"),
         ("sdk_setup", r"sdk was not found|could not be set up|node\.js .{0,40}not found"),
         ("plan", r"payment required|plan does not include|no usage left|used your ducky ai"),
         ("rate_limit", r"\b429\b|rate.?limit|usage limit"),
@@ -596,8 +601,18 @@ _TURN_REASONS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 )
 TURN_REASONS = ("fc_mismatch", "tool_restart", "mcp_connect", "cli_exit", "session_resume", "context_full", "network", "auth", "empty",
                 "no_model", "sdk_setup", "plan", "rate_limit", "model_not_found", "http", "sdk_request",
-                "stuck_start", "no_detail", "no_text", "exc", *(k for k in ERROR_KINDS if k not in ("auth", "rate_limit", "other")),
+                "stuck_start", "no_detail", "no_text", "logins_only", "no_models", "not_loaded", "no_answer", "model_failed", "exc", *(k for k in ERROR_KINDS if k not in ("auth", "rate_limit", "other")),
                 "other")
+
+
+# Read only when neither a reason nor a kind fits: Ducky Auto's own frame around a model's error
+# says at least that much (Jan 1 2027: all its crashes read "other").
+_FRAME_WORDS = (("no_answer", re.compile(r"no model answered|\bempty answer\b")),
+                ("model_failed", re.compile(r"^ducky auto: .{1,200} failed: ")))
+# A slip in code that names its class (KeyError: 'id'). A fixed list: any other word before a
+# colon could be the person's.
+_CLASS_NAMED = re.compile(r"\b((?:key|index|type|value|attribute|name|unboundlocal|assertion|zerodivision|import|modulenotfound"
+                          r"|runtime|os|jsondecode|unicodedecode|unicodeencode|validation|recursion|notimplemented)error): ")
 
 
 def error_word(class_name: str) -> str:
@@ -620,7 +635,12 @@ def turn_reason(detail: str) -> str:
     # No rule: the error's kind is still a word (busy, timeout, server_error, bad_request...).
     # Nov 13 2026: 133 of 228 failed turns read "other", among them every "Ducky AI is busy",
     # "LLM request timed out" and "API Error: 500".
-    return kind_of(text)
+    kind = kind_of(text)
+    if kind != "other":
+        return kind
+    if named := _CLASS_NAMED.search(text):
+        return error_word(named.group(1))
+    return next((word for word, rule in _FRAME_WORDS if rule.search(text)), "other")
 
 
 def throttled(detail: str) -> bool:

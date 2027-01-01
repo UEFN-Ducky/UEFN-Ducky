@@ -389,8 +389,9 @@ def agent_crash(provider: str, error: str = "", first_token: bool | None = None)
         return
     kind = ev.kind_of(error)
     start = "agent_provider_" if kind in ("timeout", "server_error", "offline", "rate_limit") else "agent_crash_"
-    if ev.turn_reason(error) == "no_model":  # the person has not connected an AI yet
-        start, kind = "agent_setup_", "not_found"
+    # No AI connected yet; only logins allowed and none took it; no list of models (no internet, a refused key).
+    start, kind = {"no_model": ("agent_setup_", "not_found"), "logins_only": ("agent_setup_", "auth"),
+                   "no_models": ("agent_provider_", "offline")}.get(ev.turn_reason(error), (start, kind))
     token = {} if first_token is None else {"first_token": "y" if first_token else "n"}
     # `at`: the error as one word (http_400, auth, model_not_found...), never its text.
     track("error.code", code=start + (ev.slug(provider) or "other"), where="agent",

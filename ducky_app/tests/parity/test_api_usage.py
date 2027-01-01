@@ -242,7 +242,10 @@ def test_a_site_that_is_down_keeps_the_queue_bounded(usage):
 
 _WORDS = {
     "turn_reason": ["Claude exited with code 137", "exit code: -1", "HTTP 502 bad gateway", "no conversation found with id x", "Ducky AI is busy",
-                    "", "rate limit hit 429", "function response parts mismatch", "random words", "No GPT model selected"],
+                    "", "rate limit hit 429", "function response parts mismatch", "random words", "No GPT model selected",
+                    "Ducky Auto stopped: Codex isn't signed in. Only use my logins is on", "Ducky Auto: Ga sent no list of models",
+                    "Ducky Auto: ga gateway is not loaded", "Ducky Auto: no model answered the check (1 tried; last a:b said empty answer)",
+                    "Ducky Auto: m-1 failed: odd", "Ducky Auto: KeyError: 'id'", "MyOwnError: x", "it is longer than they can read"],
     "no_kind": ["Path is outside the allowed folders", "old_text appears 3 times", "UEFN listener is not running", "x" * 600 + " refused",
                 "Never do that", "Editor busy", "",
                 "step `b` waits for `a` Editor busy (pending). Nothing to do", "chat_id or template_id required", "Chat c has no plan.",

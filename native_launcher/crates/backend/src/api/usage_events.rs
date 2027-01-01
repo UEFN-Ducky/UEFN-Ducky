@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use super::words::kind_of;
 use super::{enabled, flush, install_id, is_slug, now, track, KIND, LIST, META_INSTALL, META_INSTALL_AT};
+use crate::api::plugin_store::installed;
 use crate::api::reports::boot::Before;
 use crate::api::site::{app_version, text};
 use crate::api::Api;
@@ -170,17 +171,21 @@ pub fn no_kind(answer: &str) -> &'static str {
 
 static TURN_REASONS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
     rules(&[
+        // Ducky Auto kept to the person's logins. First: what it quotes reads as anything.
+        ("logins_only", r"only use my logins is on"),
         ("fc_mismatch", r"function response parts"),
         ("tool_restart", r"tool server restarted while this call"),
         ("mcp_connect", r"mcp server .{0,40}fail|mcp (server )?(failed|error)|tools didn.t connect|could not connect to (ducky|mcp)"),
         ("session_resume", r"no conversation found|resum(e|ing) (the )?session|session .{0,20}resume|--resume"),
-        ("context_full", r"context.?(window|length)|prompt is too long|too many tokens|maximum context"),
+        ("context_full", r"context.?(window|length)|prompt is too long|too many tokens|maximum context|longer than they can read"),
         ("cli_exit", r"exit(ed)? (unsuccessfully )?\(?(with )?code:? ?-?(?P<code>\d+)"),
         ("network", r"not reachable|offline|network|connection (refused|reset|aborted)|econnreset|getaddrinfo|winerror 100(54|61)|incompleteread"),
         ("auth", r"\b40[13]\b|unauthori[sz]ed|not logged in|authentication|invalid api key"),
         ("empty", r"no captured reply|empty (reply|response)|no output"),
         // Ducky Auto with no other AI to pick from (its own words since 1.14.6, and before).
         ("no_model", r"no \w* ?model selected|no ai is connected|no gateway has models"),
+        ("no_models", r"sent no list of models"),
+        ("not_loaded", r"gateway is not loaded"),
         ("sdk_setup", r"sdk was not found|could not be set up|node\.js .{0,40}not found"),
         ("plan", r"payment required|plan does not include|no usage left|used your ducky ai"),
         ("rate_limit", r"\b429\b|rate.?limit|usage limit"),
@@ -194,8 +199,24 @@ static TURN_REASONS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
     ])
 });
 
+/// Read only when neither a reason nor a kind fits: Ducky Auto's own frame around a model's
+/// error says at least that much (Jan 1 2027: all its crashes read `other`).
+static FRAME_WORDS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+    rules(&[
+        ("no_answer", r"no model answered|\bempty answer\b"),
+        ("model_failed", r"^ducky auto: .{1,200} failed: "),
+    ])
+});
+
+/// A slip in code that names its class (`KeyError: 'id'`). A fixed list: any other word before
+/// a colon could be the person's.
+static CLASS_NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b((?:key|index|type|value|attribute|name|unboundlocal|assertion|zerodivision|import|modulenotfound|runtime|os|jsondecode|unicodedecode|unicodeencode|validation|recursion|notimplemented)error): ").expect("a fixed pattern")
+});
+
 /// `turn_reason`: a failed turn's end detail as one word; `cli_exit_<code>` and
-/// `http_<status>` keep their number. No rule: the error's kind.
+/// `http_<status>` keep their number. No rule: the error's kind, then the class it names,
+/// then Ducky Auto's frame around it.
 pub fn turn_reason(detail: &str) -> String {
     let text = detail.to_lowercase();
     if text.trim().is_empty() {
@@ -209,7 +230,13 @@ pub fn turn_reason(detail: &str) -> String {
             };
         }
     }
-    kind_of(&text).to_string()
+    match kind_of(&text) {
+        "other" => match CLASS_NAMED.captures(&text) {
+            Some(class) => error_word(&class[1]),
+            None => first_match(&FRAME_WORDS, &text).unwrap_or("other").to_string(),
+        },
+        kind => kind.to_string(),
+    }
 }
 
 /// `error_word`: an exception's class name as `exc_<name>`, at most 24 characters.
@@ -391,8 +418,11 @@ fn failure_words(error: &str) -> Option<(&'static str, &'static str)> {
     if turn_outcome("error", error) == "limit" {
         return None;
     }
-    if turn_reason(error) == "no_model" {
-        return Some(("agent_setup", "not_found")); // the person has not connected an AI yet
+    match turn_reason(error).as_str() {
+        "no_model" => return Some(("agent_setup", "not_found")), // the person has not connected an AI yet
+        "logins_only" => return Some(("agent_setup", "auth")), // they want no paid model, and no login took it
+        "no_models" => return Some(("agent_provider", "offline")), // no internet, or a key the provider refuses
+        _ => {}
     }
     Some(match kind_of(error) {
         "other" => ("agent_crash", "crash"),
@@ -411,7 +441,19 @@ pub async fn agent_crash(api: &Api, provider: &str, error: &str, first_token: Op
     if let Some(started) = first_token {
         props["first_token"] = if started { "y" } else { "n" }.into();
     }
+    let plugin = gateway_plugin_version(api, provider).await;
+    if !plugin.is_empty() {
+        props["plugin_v"] = plugin.into();
+    }
     queue(api, "error.code", props).await;
+}
+
+/// The version of the plugin a provider comes from (`ducky_auto` is `ducky-auto`), so a crash
+/// says whether the release that fixes it was there. Empty: no such plugin here.
+async fn gateway_plugin_version(api: &Api, provider: &str) -> String {
+    let Some(id) = slug(provider) else { return String::new() };
+    let root = api.repos.data_dir().join("uefn_plugins");
+    tokio::task::spawn_blocking(move || installed::version(&root, &id)).await.unwrap_or_default()
 }
 
 // The gateways (`gateway.*`), a coding agent's login and the Store's installs run in the
@@ -1311,6 +1353,36 @@ mod tests {
         assert_eq!(failure_words("HTTP 429 Too Many Requests"), None, "its chat.turn is a limit already");
     }
 
+    /// Every text Ducky Auto ends a turn with (uefn-plugin-ducky-auto `backend/`): what it is
+    /// counted as, and as whose failure. None may read `other`.
+    #[test]
+    fn every_way_ducky_auto_stops_has_its_reason() {
+        let logins = |why: &str| format!("Ducky Auto stopped: {why}. Only use my logins is on, so nothing was sent to a paid model. Sign in, or change it in Settings → LLMs → Ducky Auto.");
+        let check = |said: &str| format!("Ducky Auto: no model answered the check (3 tried; last openai:gpt-6 said {said}). Pick a model under Settings → LLMs → Ducky Auto.");
+        let cases = [
+            (logins("Claude Code isn't installed or signed in"), "logins_only", "agent_setup"),
+            (logins("Codex would bill CODEX_API_KEY, which is set on this PC, and not your plan"), "logins_only", "agent_setup"),
+            (logins("openai:gpt-6 is not a login"), "logins_only", "agent_setup"),
+            ("Ducky Auto: No AI is connected yet, and Ducky Auto only picks among the AIs you connect. Connect one in Settings → LLMs (an API key, a sign-in or a local model), then send it again.".to_string(), "no_model", "agent_setup"),
+            ("Ducky Auto: Openai, gemini sent no list of models. Check the internet connection and the key in Settings → LLMs, then send it again.".to_string(), "no_models", "agent_provider"),
+            ("Ducky Auto: None of your connected models can take this chat (it is longer than they can read). Start a new chat, or connect a model that reads more in Settings → LLMs.".to_string(), "context_full", "agent_crash"),
+            ("Ducky Auto: gemini gateway is not loaded".to_string(), "not_loaded", "agent_crash"),
+            (check("empty answer"), "no_answer", "agent_crash"),
+            (check("timed out"), "timeout", "agent_provider"),
+            (check("Error code: 401 - invalid key"), "auth", "agent_crash"),
+            ("Ducky Auto: gpt-6 failed: m said 500 internal server error; then gemini-4 also failed: error".to_string(), "server_error", "agent_provider"),
+            ("Ducky Auto: gpt-6 failed: something new".to_string(), "model_failed", "agent_crash"),
+            ("Ducky Auto: gpt-6 failed: KeyError: 'output'".to_string(), "exc_keyerror", "agent_crash"),
+            ("Ducky Auto: AttributeError: 'NoneType' has no 'strip'".to_string(), "exc_attributeerror", "agent_crash"),
+            ("Ducky Auto: no model answered.".to_string(), "no_answer", "agent_crash"),
+        ];
+        for (said, reason, whose) in cases {
+            assert_eq!(turn_reason(&said), reason, "{said}");
+            assert_eq!(failure_words(&said).map(|(start, _)| start), Some(whose), "{said}");
+        }
+        assert_eq!(turn_reason("MySecretProjectError: boom"), "other", "only the listed classes are named");
+    }
+
     #[test]
     fn a_tool_answer_and_a_command_are_one_word_each() {
         assert_eq!((no_kind("Path is outside the allowed folders"), no_kind("Editor busy, try later"), no_kind("")), ("folder", "busy", "other"));
@@ -1402,6 +1474,20 @@ mod tests {
         let waits: Vec<&Value> = sent.iter().filter(|(name, _)| name == "turn.wait").map(|(_, props)| props).collect();
         assert_eq!((waits.len(), &waits[0]["provider"], &waits[0]["why"]), (1, &json!("claude"), &json!("compacting")));
         assert!(waits[0].get("first").is_some() && waits[0].get("quiet").is_some(), "{waits:?}");
+    }
+
+    #[tokio::test]
+    async fn a_gateways_crash_says_why_and_which_release_of_its_plugin_it_was() {
+        let (api, dir) = own_api();
+        let plugin = dir.join("uefn_plugins").join("ducky-auto");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), r#"{"id": "ducky-auto", "version": "1.14.7"}"#).unwrap();
+        agent_crash(&api, "ducky_auto", "Ducky Auto: gemini gateway is not loaded", Some(false)).await;
+        agent_crash(&api, "anthropic", "list index out of range", None).await;
+        let sent: Vec<Value> = queued(&api, &dir).await.into_iter().filter(|(name, _)| name == "error.code").map(|(_, props)| props).collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!((&sent[0]["code"], &sent[0]["at"], &sent[0]["plugin_v"], &sent[0]["first_token"]), (&json!("agent_crash_ducky_auto"), &json!("not_loaded"), &json!("1.14.7"), &json!("n")));
+        assert!(sent[1].get("plugin_v").is_none(), "{sent:?}");
     }
 
     #[tokio::test]

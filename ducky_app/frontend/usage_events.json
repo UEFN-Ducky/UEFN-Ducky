@@ -853,6 +853,9 @@
     "y",
     "n"
    ],
+   "plugin_v": [
+    "version"
+   ],
    "attempt": [
     "enum",
     "first",

@@ -88,6 +88,14 @@ pub fn on_disk(root: &Path) -> Vec<String> {
     folders(root).into_iter().filter_map(id).collect()
 }
 
+/// The version of the plugin in `name`'s folder, where a provider's `ducky_auto` is the plugin
+/// `ducky-auto`. Empty: no such plugin, or one without a version.
+pub fn version(root: &Path, name: &str) -> String {
+    let Some(id) = plugin_id(name) else { return String::new() };
+    let found = [id.replace('_', "-"), id].iter().find_map(|folder| manifest(&root.join(folder)));
+    found.and_then(|manifest| manifest.get("version").map(format_version)).filter(|version| version != "0").unwrap_or_default()
+}
+
 /// `value or fallback`, as text.
 fn text_or(value: Option<&Value>, fallback: &str) -> String {
     value.filter(|value| truthy(value)).map_or_else(|| fallback.to_string(), pystr)
@@ -185,5 +193,7 @@ mod tests {
         assert_eq!(rows[1]["path"], dir.0.join("beta").to_string_lossy().as_ref());
         assert_eq!(list(&dir.0, &json!(["beta"]), &Value::Null)[1]["enabled"], true);
         assert!(list(&dir.0.join("missing"), &Value::Null, &Value::Null).is_empty());
+        put("ducky-auto", r#"{"id": "ducky-auto", "version": "1.14.6"}"#);
+        assert_eq!(["ducky_auto", "ducky-auto", "beta", "broken", "gone", "../beta"].map(|name| version(&dir.0, name)), ["1.14.6", "1.14.6", "7", "", "", ""]);
     }
 }
