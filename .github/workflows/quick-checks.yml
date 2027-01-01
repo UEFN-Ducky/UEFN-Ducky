@@ -1,6 +1,6 @@
 # What a release refuses in its first minutes, on every pull request: Ruff, the window's lint
-# and ship gate, and the repo-root tests/ and release/ (workflow guards, build drift).
-# linux-tests runs the big suites. Free: a standard runner on a public repo.
+# and ship gate, and the publish and release guards. The other files in tests/ need a built
+# Ducky-Backend: linux-tests runs them. Free: a standard runner on a public repo.
 name: quick-checks
 
 on:
@@ -44,6 +44,6 @@ jobs:
       - name: Window lint and ship gate
         if: ${{ !cancelled() }}
         run: npm run lint --prefix ducky_app/frontend/ui_web/web
-      - name: pytest tests release
+      - name: Publish and release guards
         if: ${{ !cancelled() }}
-        run: python -m pytest tests release -q -rfE -m "not slow" -n auto -p no:cacheprovider
+        run: python -m pytest tests/test_publish_*.py tests/test_release_*.py tests/test_update_pack.py release -q -rfE -m "not slow" -n auto -p no:cacheprovider
