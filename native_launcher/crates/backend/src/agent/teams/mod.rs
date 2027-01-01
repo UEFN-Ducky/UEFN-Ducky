@@ -10,6 +10,7 @@ pub mod groups;
 pub mod hubs;
 pub mod keep;
 pub mod lead_wake;
+pub mod login_hold;
 pub mod runaway;
 pub mod orchestrator;
 mod schedule;

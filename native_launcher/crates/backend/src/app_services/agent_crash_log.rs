@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::api::privacy::scrub;
 use crate::api::reports::list_error;
 use crate::api::usage::app_events::agent_crash;
-use crate::api::usage_events::turn_outcome;
+use crate::api::usage_events::{turn_outcome, turn_reason};
 use crate::api::Api;
 use crate::store::{events, importers, now};
 
@@ -62,6 +62,26 @@ pub async fn record_crash(api: &Api, crash: Crash<'_>) {
     }
 }
 
+/// The line of a coding agent's turn that failed; None for an end that is no failure, a plan
+/// limit and a sign-in among them.
+fn failed_line(agent: &str, reason: &str, detail: &str) -> Option<String> {
+    let agent = Some(agent.trim()).filter(|agent| !agent.is_empty()).unwrap_or("coding agent");
+    ["error", "timeout"].contains(&turn_outcome(reason, detail)).then(|| format!("{agent} turn failed ({}): {}", turn_reason(detail), detail.trim()))
+}
+
+/// A coding agent's turn that failed, under Settings → Errors (`ducky_get_errors` reads it too):
+/// it runs in the plugin host, and its `chat.turn` says only `cli_exit_1`. The line stays on this
+/// PC; it is not counted a second time.
+pub async fn coding_turn_failed(api: &Api, conv_id: &str, reason: &str, detail: &str) {
+    if failed_line("", reason, detail).is_none() {
+        return;
+    }
+    let chat = crate::agent::plans::team::chat(api, conv_id).await.unwrap_or_default();
+    if let Some(line) = failed_line(chat["coding_agent"].as_str().unwrap_or_default(), reason, detail) {
+        list_error(api, "agent", &line, false).await;
+    }
+}
+
 /// `read_crashes`: the records, newest first.
 pub async fn read_crashes(api: &Api, limit: i64) -> Vec<Value> {
     let Ok(store) = api.repos.store().await else { return Vec::new() };
@@ -80,5 +100,15 @@ mod tests {
         assert_eq!(error_line(&crash(None)), "turn crashed after 12.3s (first token n/a): Error code: 400 - bad request");
         assert_eq!(error_line(&crash(Some(1.26))), "turn crashed after 12.3s (first token 1.3s): Error code: 400 - bad request");
         assert!(counts("Error code: 400 - bad request") && !counts("HTTP 429 Too Many Requests"));
+    }
+
+    #[test]
+    fn a_coding_agents_failed_turn_keeps_its_last_words() {
+        let said = "Codex exited with code 1: config.toml line 3 | unknown field";
+        assert_eq!(failed_line("codex", "error", said).as_deref(), Some("codex turn failed (cli_exit_1): Codex exited with code 1: config.toml line 3 | unknown field"));
+        assert_eq!(failed_line(" ", "error", "").as_deref(), Some("coding agent turn failed (no_text): "));
+        for (reason, detail) in [("done", ""), ("cancelled", ""), ("needs_login", "Sign in to Codex"), ("error", "You've hit your usage limit")] {
+            assert_eq!(failed_line("codex", reason, detail), None, "{reason}");
+        }
     }
 }

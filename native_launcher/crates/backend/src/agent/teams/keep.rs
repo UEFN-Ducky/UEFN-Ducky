@@ -8,8 +8,8 @@
 //! - `waiting`: ported as "runs a turn now" (`RUNS`) or waits in the seat queue.
 //! - the start a `wake` logs goes through the seat queue (`panel_chats::seat_queue`): first
 //!   turns in waves, under the card's "Run at once" cap.
-//! - `work_blocked`: ported as the person's Stop (`RUNS.stopped_by_person`); account
-//!   cooldowns are the runner's own retry.
+//! - `work_blocked`: ported as the person's Stop (`RUNS.stopped_by_person`); a chat on a
+//!   used-up login is busy until it is free ([`super::login_hold`]).
 //! - `last_reply`: ported (`chat_rows.last_reply`, read before the dispatch).
 //! - `wake`: ported, false when it runs; an idle chat starts its turn (`start_seat`).
 //! - `inherit_lead`: ported (`note_started_by`).
@@ -95,7 +95,8 @@ pub async fn kept_plans(api: &Api, chats: &[Value], now: f64, active: &BTreeSet<
     }
     let dormant = |p: &Value| {
         let updated = float(&p["updated_at"]).unwrap_or(0.0);
-        updated > 0.0 && now - updated > DORMANT_S && !active.contains("*") && team_chats(p, chats).is_disjoint(active)
+        let touched = updated.max(super::login_hold::awake_at(&s(&p["chat_id"])));
+        updated > 0.0 && now - touched > DORMANT_S && !active.contains("*") && team_chats(p, chats).is_disjoint(active)
     };
     let live: Vec<Value> = list_plans(api, &root)
         .await
@@ -204,9 +205,11 @@ impl Team for World {
 }
 
 /// The world as it is now: every chat, the chats running a turn, the members' last replies.
-async fn world(api: &Api, chats: Vec<Value>, plans: &[Value]) -> World {
-    // A seat waiting in the seat queue is busy, not idle: no second wake, no lost try.
-    let running = RUNS.running().into_iter().chain(crate::panel_chats::seat_queue::waiting_seats()).collect();
+/// `held`: the chats that wait for their login.
+async fn world(api: &Api, chats: Vec<Value>, plans: &[Value], held: BTreeSet<String>) -> World {
+    // A seat waiting in the seat queue, or for its login, is busy, not idle: no second wake, no
+    // lost try.
+    let running = RUNS.running().into_iter().chain(crate::panel_chats::seat_queue::waiting_seats()).chain(held).collect();
     let mut world = World { chats: chats.into_iter().map(|c| (s(&c["id"]), c)).collect(), running, ..World::default() };
     world.stopped = world.chats.keys().filter(|c| RUNS.stopped_by_person(c)).cloned().collect();
     world.memory = memory_of(api, plans).await;
@@ -339,7 +342,10 @@ pub async fn keep(api: &Api) {
         LEADS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
         return;
     }
-    let mut world = world(api, chats, &plans).await;
+    let held = super::login_hold::held(api, &chats).await;
+    let teams: Vec<(String, BTreeSet<String>)> = plans.iter().map(|p| (s(&p["chat_id"]), team_chats(p, &chats))).collect();
+    super::login_hold::keep_awake(teams.iter().map(|(lead, chats)| (lead.clone(), chats)), &held, now);
+    let mut world = world(api, chats, &plans, held).await;
     world.jobs = jobs.iter().cloned().chain(crate::sandbox::programs::live_chats()).collect();
     let busy = world.running.clone();
     let members: HashMap<String, BTreeSet<String>> = plans.iter().map(|p| (s(&p["chat_id"]), world.members(std::slice::from_ref(p)))).collect();

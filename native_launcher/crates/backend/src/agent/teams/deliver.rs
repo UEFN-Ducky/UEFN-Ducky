@@ -5,8 +5,9 @@
 //! Every mail the broker queues kicks its receiver ([`kick`]); an idle chat starts a turn
 //! with it, a busy one gets it as its next turn (`RUNS.queue_pending`).
 //!
-//! ponytail: no account cooldowns and no Stop hold (`automatic_work_blocked`): a person's
-//! Stop drops the chat's waiting mail (`on_agent_cancelled_by_user`); new mail wakes it.
+//! A chat on a used-up login starts once the login is free again ([`super::login_hold`]).
+//! ponytail: no Stop hold (`automatic_work_blocked`): a person's Stop drops the chat's
+//! waiting mail (`on_agent_cancelled_by_user`); new mail wakes it.
 //! Mail to a group chat waits (its lead works it through the keeper).
 
 use std::collections::{HashMap, HashSet};
@@ -179,6 +180,10 @@ async fn hand_over(api: &Arc<Api>, mail: &broker::Broker, receiver: &str) {
     if batch.is_empty() {
         return;
     }
+    // Before the ack: what waits for a login stays in the journal too.
+    if super::login_hold::full_until(api, receiver).await.is_some() {
+        return super::login_hold::later(api, receiver);
+    }
     let ids: Vec<String> = batch.iter().map(|e| e.id.clone()).collect();
     if mail.ack(receiver, &ids).await.is_err() {
         return;
@@ -196,6 +201,14 @@ async fn hand_over(api: &Arc<Api>, mail: &broker::Broker, receiver: &str) {
     }
     let text = batch_text(&batch, &teams, &|id| metas.get(id).cloned().unwrap_or_default());
     start_chat(receiver, &text, "");
+}
+
+/// A chat's login is free again: its mail, else its own plan.
+pub(super) async fn go_on(api: &Arc<Api>, conv_id: &str) {
+    deliver(api, conv_id).await;
+    if !crate::agent::turn::state::RUNS.is_running(conv_id) {
+        continue_solo(api, conv_id).await;
+    }
 }
 
 /// `on_agent_stopped`: the chat's run ended (`reason` "done" or "cancelled"). A spawn's
@@ -343,6 +356,10 @@ async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
     if !held_go(&mut HELD.lock().unwrap_or_else(|e| e.into_inner()), conv_id, &step, done, blocked) {
         SOLO.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
         return;
+    }
+    // Not one of its tries: every start would end on the same limit.
+    if super::login_hold::full_until(api, conv_id).await.is_some() {
+        return super::login_hold::later(api, conv_id);
     }
     let tries = {
         let mut solo = SOLO.lock().unwrap_or_else(|e| e.into_inner());

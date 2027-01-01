@@ -168,6 +168,15 @@ impl Snapshot {
         let follows = own.is_none();
         own.or_else(|| rows.iter().find(|a| a.active)).map(|a| (a.clone(), follows))
     }
+
+    /// When an account this chat may run as is free again, as [`Accounts::pick`] chooses: any of
+    /// the provider's, or only its own with auto-switch off. None when one is free now.
+    pub fn full_until(&mut self, provider: &str, conv_id: &str) -> Option<f64> {
+        let switches = provider_ref(&mut self.0, provider).get("auto_switch") != Some(&json!(false));
+        let may: Vec<Account> = if switches { self.accounts(provider) } else { self.of_chat(provider, conv_id).map(|(account, _)| account).into_iter().collect() };
+        let full: Option<Vec<f64>> = may.iter().map(|account| account.exhausted_until).collect();
+        full?.into_iter().reduce(f64::min)
+    }
 }
 
 /// The accounts kept under one data folder.
@@ -338,6 +347,20 @@ impl Accounts {
             let at = until.filter(|t| *t != 0.0).unwrap_or_else(|| now() + EXHAUSTED_S);
             obj(p.entry("exhausted").or_insert_with(|| json!({}))).insert(id, json!(at));
             Ok(())
+        })
+        .await
+    }
+
+    /// A turn of this chat went through though every account it may run as was marked full: the
+    /// one it ran as, the soonest free, is not (its limit was lifted early). True when a mark went.
+    pub async fn works_again(&self, provider: &str, conv_id: &str) -> Result<bool> {
+        let Some(at) = self.snapshot().await?.full_until(provider, conv_id) else { return Ok(false) };
+        let provider = provider.to_string();
+        self.with(true, move |data| {
+            if let Some(full) = provider_mut(data, &provider).get_mut("exhausted").and_then(Value::as_object_mut) {
+                full.retain(|_, until| until.as_f64() != Some(at));
+            }
+            Ok(true)
         })
         .await
     }
@@ -523,6 +546,18 @@ mod tests {
         let rows = accounts.list("openai").await.unwrap();
         assert!(rows.iter().find(|a| a.id == second).unwrap().exhausted_until.is_some());
         assert!(rows.iter().find(|a| a.id == DEFAULT).unwrap().exhausted_until.is_none());
+        // One is free: no chat waits. With auto-switch off a chat waits for its own.
+        assert_eq!(accounts.snapshot().await.unwrap().full_until("openai", "c1"), None);
+        accounts.set_auto_switch("openai", false).await.unwrap();
+        assert!(accounts.snapshot().await.unwrap().full_until("openai", "c1").is_some(), "it follows the default, which is full");
+        accounts.set_auto_switch("openai", true).await.unwrap();
+        // Both full: until the first is free; a turn that goes through clears that one.
+        let soon = now() + 30.0;
+        accounts.mark_exhausted("openai", DEFAULT, Some(soon)).await.unwrap();
+        assert!(accounts.snapshot().await.unwrap().full_until("openai", "c1").is_some_and(|at| (at - soon).abs() < 0.01));
+        assert!(accounts.works_again("openai", "c1").await.unwrap() && !accounts.works_again("openai", "c1").await.unwrap());
+        let rows = accounts.list("openai").await.unwrap();
+        assert_eq!(rows.iter().filter(|a| a.exhausted_until.is_some()).map(|a| a.id.clone()).collect::<Vec<_>>(), [second.clone()]);
         assert!(accounts.set_base_url("openai", DEFAULT, "ftp://x").await.is_err());
         accounts.set_base_url("openai", DEFAULT, " https://proxy.example/v1/ ").await.unwrap();
         assert_eq!(accounts.base_url("openai", DEFAULT).await.unwrap(), "https://proxy.example/v1");

@@ -77,7 +77,13 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
                 let (api, text) = (Arc::clone(&api), |key: &str| event[key].as_str().unwrap_or_default().to_string());
                 let (reason, detail, class) = (text("reason"), text("detail"), text("error_class"));
                 crate::api::usage_events::turn_waits(&run_id, &event["waits"]); // what it waited on (`stall_notice.py`)
-                rt.spawn(async move { crate::api::usage_events::run_end(&api, &run_id, &reason, &detail, &class).await });
+                let conv_id = text("conv_id");
+                // Here, not in the task: the end of the chat's run asks for it right after.
+                crate::agent::teams::login_hold::turn_ended(&api, &conv_id, &reason, &detail);
+                rt.spawn(async move {
+                    crate::api::usage_events::run_end(&api, &run_id, &reason, &detail, &class).await;
+                    crate::app_services::agent_crash_log::coding_turn_failed(&api, &conv_id, &reason, &detail).await;
+                });
             }
             if let Some((run_id, failed)) = host_tool_count(&event) {
                 crate::api::usage_events::turn_tool(&run_id, failed);
