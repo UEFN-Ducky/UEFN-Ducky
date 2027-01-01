@@ -3,6 +3,7 @@
 # unpacks it from VERSE_LANG_ASSETS: base64 of a tar.gz of src/verse-editor/lang, made on the
 # release PC with  tar -czf - -C <that folder> . | base64 -w0
 #   ci_verse_lang.sh <dry_run true|false>
+# The test workflows pass true: empty stand-ins of the same shape are enough for the editor's imports.
 set -euo pipefail
 lang=ducky_app/frontend/ui_web/web/src/verse-editor/lang
 mkdir -p "$lang"

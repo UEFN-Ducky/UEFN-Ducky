@@ -206,22 +206,7 @@ jobs:
       # CI has no UEFN: the Verse editor's grammar imports get empty stand-ins (as in linux-tests).
       - name: Verse language stand-ins
         if: ${{ !cancelled() }}
-        shell: python
-        run: |
-          import json
-          from pathlib import Path
-
-          stand_ins = {
-              "verse.tmGrammar.json": {"scopeName": "source.verse", "patterns": [], "repository": {}},
-              "language-configuration.json": {},
-              "verse-snippets.json": {},
-              "verse-dark.tmTheme.json": {"name": "Verse Dark", "type": "dark", "colors": {}, "tokenColors": []},
-          }
-          lang = Path("ducky_app/frontend/ui_web/web/src/verse-editor/lang")
-          lang.mkdir(parents=True, exist_ok=True)
-          for name, doc in stand_ins.items():
-              if not (lang / name).is_file():
-                  (lang / name).write_text(json.dumps(doc), encoding="utf-8")
+        run: bash build/ci_verse_lang.sh true
 
       - name: vitest
         if: ${{ !cancelled() }}
