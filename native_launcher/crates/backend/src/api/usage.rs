@@ -11,10 +11,11 @@
 //!
 //! The events the app makes itself (open, close, heartbeat, turns, tool calls, errors,
 //! gateways, Remote View, source control, the graphics card) are [`app_events`]; Setup's
-//! install id and the switch's copy in `HKCU\Software\UEFN Ducky` are read and kept there.
+//! install id and the switch's copy in `HKCU\Software\UEFN Ducky` are [`registry`].
 
 #[path = "usage_events.rs"]
 pub mod app_events;
+pub mod registry;
 pub mod words;
 
 use std::collections::HashMap;
