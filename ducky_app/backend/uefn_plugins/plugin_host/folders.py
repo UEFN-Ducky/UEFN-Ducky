@@ -119,7 +119,7 @@ def reload_if_folders_moved(pid: str) -> bool:
 
 
 def reload_moved_plugins(now: float | None = None) -> list[str]:
-    """The app process (each scheduler tick): a plugin loaded here whose folders moved (a
+    """The plugin host (:func:`watch_moved_plugins`): a plugin loaded here whose folders moved (a
     pull, a switch or a project change made in any process) restarts once its epoch has
     stayed moved for :data:`FOLDER_RELOAD_GRACE_S` (a switch restarts it itself first)
     and none of its calls is running in any process; its panels then reload. Returns the
@@ -148,6 +148,21 @@ def reload_moved_plugins(now: float | None = None) -> list[str]:
         threading.Thread(target=_restart_moved, args=(pid,), name=f"uefn-plugin-folders-moved-{pid}",
                          daemon=True).start()
     return out
+
+
+def watch_moved_plugins() -> None:
+    """``sidecar.main``: look for moved folders every few seconds. A pull only raises the epoch:
+    without this look the plugin's panel and jobs keep the old files until its next tool call."""
+
+    def _watch() -> None:
+        while True:
+            time.sleep(PLUGIN_FILES_POLL_S)
+            try:
+                reload_moved_plugins()
+            except Exception:  # noqa: BLE001 — the next look tries again
+                _log.debug("moved plugin folders check failed", exc_info=True)
+
+    threading.Thread(target=_watch, name="uefn-plugin-folders-watch", daemon=True).start()
 
 
 def _restart_moved(pid: str) -> None:
@@ -198,5 +213,6 @@ from backend.uefn_plugins.plugin_host.state import (  # noqa: E402
     _LOADED_SIGNATURE,
     _REGISTERED,
     FOLDER_RELOAD_GRACE_S,
+    PLUGIN_FILES_POLL_S,
     _log,
 )

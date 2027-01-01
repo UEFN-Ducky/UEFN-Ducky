@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from frontend.app_paths import resolve_app_data_dir
+
 from .parity_harness import plain
 
 ROUTE = "/api/v1/plugins/custom-forms/collect/submit"
@@ -98,16 +100,13 @@ _FILES = {
 
 
 @pytest.fixture
-def crash(fake, rust_store, python, login, monkeypatch, tmp_path):
+def crash(fake, rust_store, python, login, tmp_path):
     """``crash.folder`` holds the report files; ``crash.fill()`` puts ``_FILES`` back;
     ``crash.names()`` lists it; ``crash.calls`` are the two backends."""
-    from frontend import boot_report
-
-    monkeypatch.setattr(boot_report, "COLLECT_URL", fake.url + ROUTE)  # Rust sends to the signed-in fake site
-    login({"base_url": fake.url + "/", **_LOGIN})
+    login({"base_url": fake.url + "/", **_LOGIN})  # Rust sends to the signed-in fake site
 
     class Crash:
-        folder = boot_report._dir()
+        folder = resolve_app_data_dir() / "crash"
         calls = (python.call, rust_store.call)
         site = fake
 
@@ -320,10 +319,8 @@ def _boot_cases() -> list[dict]:
     ]  # fmt: skip
 
 
-def test_a_crash_report_is_built_the_same(rust_store) -> None:
-    from frontend import boot_report
-
-    loading = boot_report._dir().parent / "uefn_plugins" / ".loading"
+def test_a_crash_report_is_built_the_same(rust_store, python) -> None:
+    loading = resolve_app_data_dir() / "uefn_plugins" / ".loading"
     loading.mkdir(parents=True, exist_ok=True)
     (loading / "store-thing.4242.json").write_text(json.dumps({"plugin": "store-thing", "version": "1.0"}), encoding="utf-8")
     (loading / "other.4243.json").write_text(json.dumps({"plugin": "other"}), encoding="utf-8")
@@ -335,15 +332,14 @@ def test_a_crash_report_is_built_the_same(rust_store) -> None:
 
     built = []
     for case in _boot_cases():
-        args = {"restarted": case.get("restarted", False), "dumps": case.get("dumps", []), "ended": case.get("ended")}
-        theirs = boot_report.build_report(case["previous"], case.get("native", ""), **args)
+        theirs = python.old("build_report")
         assert ours("boot_report", case) == theirs, case
-        assert ours("ended_on_purpose", case) == boot_report.ended_on_purpose(case["previous"], restarted=args["restarted"], dumps=args["dumps"]), case
+        assert ours("ended_on_purpose", case) == python.old("ended"), case
         built.append(theirs)
     assert built[0] is None and built[1] is None and built[4] is None and built[5] is None and built[3]["source"] == "crash"
     assert "Loading when it closed: store-thing 1.0" in built[3]["error_log"] and "bob" not in json.dumps(built)
     for native, limit in ((_NATIVE, 5000), (_NATIVE, 1500), (_NATIVE, 300), ("", 5000), ("plain text", 5000), ("Windows fatal exception: x", 10)):
-        assert ours("trim_native", {"native": native, "limit": limit}) == boot_report.trim_native(native, limit), (native[:40], limit)
+        assert ours("trim_native", {"native": native, "limit": limit}) == python.old("trim_native"), (native[:40], limit)
 
 
 @pytest.fixture
@@ -478,9 +474,7 @@ def _dump(code: int | None = None, params: tuple = (), ptype: str | None = None,
 _SIGNAL = json.dumps({"code": 11, "signal": "SIGSEGV", "module": "libwebkit2gtk.so", "process": "WebKitWebProcess"}).encode()
 
 
-def test_a_crash_dump_is_read_the_same(rust_store) -> None:
-    from frontend import minidump
-
+def test_a_crash_dump_is_read_the_same(rust_store, python) -> None:
     cases = [
         (_dump(0xC0000005, (0, 0x10)), False, False),
         (_dump(0xC0000005, (1, 0xDEAD), ptype="renderer"), False, True),
@@ -498,15 +492,13 @@ def test_a_crash_dump_is_read_the_same(rust_store) -> None:
         (b'{"signal": "SIGABRT"}', True, False),
     ]
     for raw, signal, app in cases:
-        info = minidump.read_signal(raw) if signal else minidump.parse(raw)
-        theirs = {"info": info, "summary": minidump.summary(info), "cause": minidump.cause(info, app=app)}
+        theirs = python.old("dump")
         status, ours = rust_store.request("/__rs/reports/minidump", {"text": json.dumps({"bytes": list(raw), "signal": signal, "app": app})})
-        assert status == 200 and ours == plain(theirs), (raw[:40], ours, theirs)
+        assert status == 200 and ours == theirs, (raw[:40], ours, theirs)
 
 
-def test_what_else_held_memory_at_a_beat_is_counted_the_same(rust_store) -> None:
+def test_what_else_held_memory_at_a_beat_is_counted_the_same(rust_store, python) -> None:
     from backend.util import proc_table
-    from frontend import boot_report
 
     mb = 1024**2
 
@@ -519,8 +511,7 @@ def test_what_else_held_memory_at_a_beat_is_counted_the_same(rust_store) -> None
         proc(24, 23, "node.exe", 250), proc(30, 1, "chrome.exe", 700), proc(31, 1, "Chrome.EXE", 700), proc(32, 1, "UnrealEditorFortnite.exe", 9000),
         proc(33, 1, "code", 1500.5), proc(34, 1, "code", 0.5), proc(35, 1, "", 50),
     ]
-    procs = {row.pid: row for row in rows}
     for root, launcher in ((20, 20), (21, None), (99, None)):
-        theirs = boot_report.process_census(procs, root, launcher_pid=launcher)
+        theirs = python.old("census")
         status, ours = rust_store.request("/__rs/reports/census", {"text": json.dumps({"procs": [row._asdict() for row in rows], "root": root, "launcher": launcher})})
-        assert status == 200 and ours == plain(theirs), (root, ours, theirs)
+        assert status == 200 and ours == theirs, (root, ours, theirs)

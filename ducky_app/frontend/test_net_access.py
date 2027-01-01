@@ -137,50 +137,6 @@ def test_resolver_failure_or_hang_means_direct(monkeypatch):
     gate.set()
 
 
-def test_errors_become_a_stage_and_a_plain_sentence():
-    import ssl
-    import urllib.error
-
-    cases = {
-        urllib.error.URLError(TimeoutError("timed out")): "timeout",
-        urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")): "dns",
-        urllib.error.URLError(ConnectionRefusedError(10061, "refused")): "connect",
-        urllib.error.URLError(ssl.SSLError("certificate verify failed")): "tls",
-        urllib.error.URLError(OSError("Tunnel connection failed: 403 Forbidden")): "proxy",
-        urllib.error.HTTPError("https://x", 503, "busy", {}, None): "http",
-    }
-    for exc, stage in cases.items():
-        assert na.stage_of(exc) == stage, exc
-    stage, text = na.explain(urllib.error.URLError(TimeoutError("timed out")), "uefnducky.org")
-    assert stage == "timeout" and "uefnducky.org" in text and "Test network" in text and "(timed out)" in text
-
-
-def test_diagnose_reports_each_hop_without_raising(monkeypatch):
-    import urllib.error
-
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [V6A, V4A])
-
-    def conn(addr, timeout=None, *a, **k):
-        if ":" in addr[0]:
-            raise TimeoutError("timed out")
-        return socket.socket()
-
-    monkeypatch.setattr(na, "_orig_create_connection", conn)
-    monkeypatch.setattr(na, "_HANDLER", _handler(lambda *_: "", cfg={}))
-    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
-
-    class Opener:
-        def open(self, req, timeout=None):
-            raise urllib.error.URLError(TimeoutError("timed out"))
-
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *h: Opener())
-    out = na.diagnose("https://uefnducky.org/")
-    assert out["dns"]["ipv4"] == 1 and out["dns"]["ipv6"] == 1
-    assert out["ipv4"]["ok"] is True and out["ipv6"]["ok"] is False
-    assert out["https"] == {"ok": False, "stage": "timeout", "error": out["https"]["error"]}
-    assert out["ok"] is False and out["proxy"] == "direct" and out["proxy_mode"] == "none"
-
-
 def test_an_address_that_cut_a_secure_handshake_is_tried_last_for_a_while(monkeypatch):
     """Nov 13 2026: the storage host's first address (IPv6) cut every handshake and the retries
     went back to it five times."""
@@ -219,34 +175,6 @@ def test_only_a_cut_handshake_counts_never_a_certificate():
     assert na.handshake_cut(ConnectionResetError(10054, "reset"))
     assert not na.handshake_cut(ssl.SSLCertVerificationError(1, "certificate verify failed"))
     assert not na.handshake_cut(TimeoutError("timed out"))
-
-
-def test_the_network_test_checks_the_host_the_download_comes_from(monkeypatch):
-    """The site answered and plugins installed while every update download died on storage."""
-    import urllib.error
-
-    def leg(url, timeout=5.0):
-        second = "alt=1" in url
-        cut = {"ok": False, "stage": "cut", "error": "EOF occurred in violation of protocol"}
-        return {"host": "bucket.t3.storage.dev" if second else "bucket.fly.storage.tigris.dev", "ok": second,
-                "ipv4": {"ok": True, "ms": 80} if second else cut, "ipv6": {"ok": None}}
-
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [V4A])
-    monkeypatch.setattr(na, "_orig_create_connection", lambda addr, timeout=None, *a, **k: socket.socket())
-    monkeypatch.setattr(na, "_HANDLER", _handler(lambda *_: "", cfg={}))
-    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
-
-    class Opener:
-        def open(self, req, timeout=None):
-            raise urllib.error.HTTPError(req.full_url, 405, "no HEAD", {}, None)  # the site answered
-
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *h: Opener())
-    monkeypatch.setattr(na, "download_leg", leg)
-    out = na.diagnose("https://uefnducky.org/", download_url="https://uefnducky.org/api/v1/files/app-release/latest")
-    assert out["ok"] is True  # the site is fine
-    assert out["download"]["ok"] is False and out["download"]["ipv4"]["stage"] == "cut"
-    assert out["download_alt"]["host"] == "bucket.t3.storage.dev" and out["download_alt"]["ok"] is True
-    assert "download" not in na.diagnose("https://uefnducky.org/")  # asked for the site only
 
 
 def test_macos_has_no_winhttp_and_takes_the_system_proxy(monkeypatch):

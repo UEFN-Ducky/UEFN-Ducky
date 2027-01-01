@@ -13,7 +13,7 @@ FRONTEND = DUCKY_APP / "frontend"
 
 # collect_submodules runs at spec parse time — before Analysis pathex. Without
 # ducky_app on sys.path it can miss `backend.*`, and Store gateway plugins that
-# import host helpers (cli_shared / cli_pty / proc_exec) then fail to register.
+# import host helpers (cli_shared / proc_exec) then fail to register.
 import sys
 
 for _p in (str(ROOT), str(DUCKY_APP)):
@@ -72,7 +72,6 @@ mcp_hidden = collect_submodules("mcp")
 # Always ship coding-agent host helpers used only via Store plugins (no core import).
 _PLUGIN_HOST_CODING = [
     "backend.agent.coding_agents.cli_shared",
-    "backend.agent.coding_agents.cli_pty",
     "backend.agent.coding_agents.proc_exec",
     "backend.agent.coding_agents.mcp_inject",
     "backend.agent.coding_agents.settings_helpers",

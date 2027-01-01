@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -395,16 +394,6 @@ def mac_screen_access() -> bool:
         return True
     Quartz.CGRequestScreenCaptureAccess()
     return False
-
-
-def offer_screen_recording_settings() -> bool:
-    """The permission note with a button to System Settings' Screen Recording pane; True when opened."""
-    from frontend.mac_alert import ask
-
-    if ask("Screen Recording is off", SCREEN_RECORDING_NOTE, ("Open System Settings", "Not now")) != 0:
-        return False
-    subprocess.run(["open", SCREEN_RECORDING_SETTINGS], check=False, timeout=10)
-    return True
 
 
 def _sck_image(left: int, top: int, w: int, h: int) -> Any:

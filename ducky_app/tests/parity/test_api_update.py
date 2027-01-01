@@ -68,10 +68,6 @@ def update(fake, rust_store, python, monkeypatch):
     from frontend import usage_stats
 
     def fresh() -> None:
-        monkeypatch.setattr(usage_stats, "_update_check_sent", False)
-        monkeypatch.setattr(usage_stats, "_net_fail_sent", set())
-        monkeypatch.setattr(usage_stats, "_update_checks_done", 0)
-        monkeypatch.setattr(usage_stats, "_update_check_failed", False)
         monkeypatch.setattr(usage_stats, "_enabled_cache", None)
         settings.replace_all({}, {})
         usage_stats.clear_queue()
@@ -216,7 +212,7 @@ _PAYLOADS = [_feed(), _feed(assets=None), _feed(NOW), _feed("next"), _feed(downl
 def test_a_linux_copys_update_status_is_the_same_for_every_install_kind(update):
     from frontend import app_versions
 
-    failed = app_versions.appimage_swap_paths()[2]
+    failed = app_versions.versions_dir() / "appimage_swap.failed"
     failed.parent.mkdir(parents=True, exist_ok=True)
     update.site.says({"payload": _feed()})
     for report in ("", '{"from": "9.9.9", "to": "1.0.0", "at": 5}', "[1]", "{broken"):

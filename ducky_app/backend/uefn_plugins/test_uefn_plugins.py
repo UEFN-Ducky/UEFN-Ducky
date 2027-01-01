@@ -403,58 +403,15 @@ def main() -> None:
         assert not any(t.get("id") == "bad_pack_path" for t in verse_templates), verse_templates
         assert not any(t.get("id") == "bad_pack_file" for t in verse_templates), verse_templates
 
-        from backend.uefn_plugins.webview import (
-            panel_post_origin_allowed,
-            plugin_ui_csp,
-            sanitize_entry,
-            send_plugin_ui_error,
-        )
+        from backend.uefn_plugins.webview import PLUGIN_UI_HTML_CSP, sanitize_entry
 
         demo_root = Path(tmp) / "UEFN-Ducky" / "uefn_plugins" / "demo"
         assert sanitize_entry("ui/index.html", demo_root) == "ui/index.html"
         assert sanitize_entry("../escape.html", demo_root) is None
         assert sanitize_entry("/abs.html", demo_root) is None
-        assert panel_post_origin_allowed(None, "http://127.0.0.1:4199/")
-        assert not panel_post_origin_allowed("null", "http://127.0.0.1:4199/")
-        assert not panel_post_origin_allowed("http://evil.example", "http://127.0.0.1:4199/")
-        assert panel_post_origin_allowed("http://127.0.0.1:4199/", "http://127.0.0.1:4199/")
-        assert panel_post_origin_allowed(
-            "https://u-1.app.uefnducky.org",
-            "http://127.0.0.1:4199/",
-            request_host="u-1.app.uefnducky.org",
-        )
-        assert not panel_post_origin_allowed(
-            "https://evil.example",
-            "http://127.0.0.1:4199/",
-            request_host="u-1.app.uefnducky.org",
-        )
-
-        class _Err:
-            def __init__(self) -> None:
-                self.status = 0
-                self.headers: list[tuple[str, str]] = []
-
-            def send_response(self, code: int) -> None:
-                self.status = code
-
-            def send_header(self, name: str, value: str) -> None:
-                self.headers.append((name, value))
-
-            def end_headers(self) -> None:
-                pass
-
-        err = _Err()
-        send_plugin_ui_error(err, 404)
-        assert err.status == 404
-        assert ("Access-Control-Allow-Origin", "*") in err.headers
-        html_csp = plugin_ui_csp("text/html")
-        assert html_csp
-        assert "static.cloudflareinsights.com" not in html_csp
         # No outside code: plugins ship every library inside their package.
-        for cdn in ("unpkg.com", "cdn.jsdelivr.net", "cdnjs.cloudflare.com", "esm.sh"):
-            assert cdn not in html_csp, cdn
-        assert plugin_ui_csp("application/javascript") is None
-        assert plugin_ui_csp("text/css") is None
+        for cdn in ("static.cloudflareinsights.com", "unpkg.com", "cdn.jsdelivr.net", "cdnjs.cloudflare.com", "esm.sh"):
+            assert cdn not in PLUGIN_UI_HTML_CSP, cdn
 
         from backend.uefn_plugins.plugin_host.tool_registry import (
             filter_uefn_plugin_tools,

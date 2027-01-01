@@ -1,6 +1,6 @@
-"""Anonymous usage stats: both backends keep the same events from the same reports, queue
-them in the same table, and send a fake site on this PC the same batch from the same
-queue, with nothing of the account in it. Nothing here reaches the real Store."""
+"""Anonymous usage stats: the plugin host (Python) and the app (Rust) keep the same events
+from the same reports and queue them in the same table; the app sends a fake site on this PC
+one batch from that queue, with nothing of the account in it. Nothing here reaches the real Store."""
 
 from __future__ import annotations
 
@@ -35,18 +35,15 @@ _THREE = (
 
 @pytest.fixture
 def usage(fake, rust_store, python, login, monkeypatch):
-    """``usage.each(run, rows)``: ``run(backend)`` for each backend from the same queue
-    (``rows``), login and settings; the answer, the site's calls, the queue left (name and
-    props per row) and the login row after. ``arm()`` runs before each backend's turn."""
+    """``usage.each(run, rows)``: ``run(backend)`` from the queue ``rows`` for the app's backend
+    (``both``: for Python too, and the two must agree); the answer, the site's calls, the queue
+    left (name and props per row) and the login row after. ``arm()`` runs before each turn."""
     from backend.agent import secrets
     from backend.store.repos import events, settings
     from backend.store.repos.secrets import LOGIN_NAME
     from frontend import duckyos_account, usage_events, usage_stats
 
-    monkeypatch.setattr(usage_stats, "_test_copy", lambda: False)  # the site here is the fake one
-    monkeypatch.setattr(usage_stats, "send_override", None)
     monkeypatch.setattr(usage_stats, "_enabled_cache", None)
-    monkeypatch.setattr(usage_stats, "_refused_in_a_row", 0)
 
     def forget() -> None:
         secrets.forget_login_stamp()
@@ -68,8 +65,8 @@ def usage(fake, rust_store, python, login, monkeypatch):
             return rust_store.request("/__rs/usage/track", {"name": name, "props": props})[1]
 
         @staticmethod
-        def flush(backend: Any) -> Any:
-            return usage_stats.flush() if backend is python else rust_store.request("/__rs/usage/flush", {})[1]
+        def flush(_backend: Any) -> Any:
+            return rust_store.request("/__rs/usage/flush", {})[1]
 
         @staticmethod
         def answers(*answers: tuple[int, Any]) -> Any:
@@ -77,9 +74,10 @@ def usage(fake, rust_store, python, login, monkeypatch):
             return lambda: fake.paths.__setitem__(ROUTE, [(status, {}, json.dumps(body).encode()) for status, body in answers])
 
         @staticmethod
-        def each(run: Any, rows: Any = (), signed_in: bool = True, on: bool = True, arm: Any = None) -> tuple[Any, list, list, dict]:
+        def each(run: Any, rows: Any = (), signed_in: bool = True, on: bool = True, arm: Any = None,
+                 both: bool = False) -> tuple[Any, list, list, dict]:
             seen = []
-            for backend in (python, rust_store):
+            for backend in (python, rust_store) if both else (rust_store,):
                 if signed_in:
                     login({"base_url": fake.url + "/", **_LOGIN})
                 else:
@@ -87,7 +85,6 @@ def usage(fake, rust_store, python, login, monkeypatch):
                     forget()
                 settings.replace_all({} if on else {"usage_stats": False}, {})
                 usage_stats._enabled_cache = None
-                usage_stats._refused_in_a_row = 0
                 usage_stats.clear_queue()
                 events.insert_many(KIND, list(rows))
                 fake.calls.clear()
@@ -99,12 +96,12 @@ def usage(fake, rust_store, python, login, monkeypatch):
                 forget()
                 row = json.loads(secrets.get_key_fresh(LOGIN_NAME) or "{}")
                 seen.append((answer, list(fake.calls), left, row))
-            theirs, ours = seen
-            for name, mine, yours in zip(("answer", "calls", "queue", "login row"), ours, theirs):
+            ours = seen[-1]
+            for name, mine, yours in zip(("answer", "calls", "queue", "login row"), ours, seen[0]):
                 assert mine == yours, f"{name}:\n rust   {mine}\n python {yours}"
             for secret in _SECRETS:
-                assert secret not in json.dumps(theirs[1]), "the account went with a batch"
-            return theirs
+                assert secret not in json.dumps(ours[1]), "the account went with a batch"
+            return ours
 
     return Usage
 
@@ -275,7 +272,7 @@ def test_the_word_rules_read_the_same(rust_store):
 
 
 # One of every helper the Rust app calls where a thing happens, in order: a turn, a skill
-# read, crashes, Remote View, source control, the graphics card.
+# read, crashes, Remote View, source control.
 _STEPS = [
     ("run_begin", {"run_id": "r1", "conv_id": "c1", "coding_agent": "claude_code", "model": "claude-x"}),
     ("skill_used", {"name": "skill_read_subskill", "args": {"pack_id": "Verse"}}),
@@ -291,11 +288,6 @@ _STEPS = [
     ("agent_crash", {"provider": "!!", "error": "HTTP 429 rate limit"}),
     ("workflow_done", {"ok": False, "stopped": False, "nodes": 12}),
     ("popup", {"kind": "save"}),
-    ("uefn_mode", {"mode": "offline"}),
-    ("uefn_mode", {"mode": "online"}),
-    ("uefn_mode", {"mode": "wedged"}),
-    ("gpu_full", {"info": {"total_gb": 8, "ducky_gb": 0.3, "top": [{"name": "UnrealEditor.exe", "gb": 5.5}, {"name": "chrome", "gb": 1}]}, "muted": False}),
-    ("gpu_full", {"info": {"total_gb": 12, "ducky_gb": 2, "top": [{"name": "Discord", "gb": 1}]}, "muted": True}),
     ("revision", {"op": "push", "out": {"ok": False, "error": "3 changes upstream: pull them first"}, "took_s": 4}),
     ("revision", {"op": "pull", "out": {"ok": False, "error": "Saving the dirty packages failed: C:/Users/me"}, "took_s": 90}),
     ("revision", {"op": "pull", "out": {"ok": True, "up_to_date": True}, "took_s": 1}),
@@ -318,8 +310,6 @@ def _python_step(helper: str, b: dict) -> Any:
         "agent_crash": lambda: us.agent_crash(b["provider"], b.get("error", ""), b.get("first_token")),
         "workflow_done": lambda: us.workflow_done(ok=b["ok"], stopped=b["stopped"], nodes=b["nodes"]),
         "popup": lambda: us.popup(b["kind"]),
-        "uefn_mode": lambda: us.uefn_mode(b["mode"]),
-        "gpu_full": lambda: us.gpu_full(b["info"], muted=b["muted"]),
         "revision": lambda: us.revision(b["op"], b["out"], b["took_s"]),
         "remote_connect": lambda: us.remote_connect(b["out"]),
         "remote_link": lambda: us.remote_link(b["report"]),
@@ -328,22 +318,34 @@ def _python_step(helper: str, b: dict) -> Any:
     return calls[helper]()
 
 
-def test_the_app_s_own_events_are_queued_the_same(usage, python, rust_store, monkeypatch):
-    from backend.store.repos.kv import meta_set
-    from frontend import usage_stats
+def test_the_uefn_link_and_a_full_graphics_card_are_counted(usage, rust_store):
+    steps = [
+        ("uefn_mode", {"mode": "offline"}), ("uefn_mode", {"mode": "online"}), ("uefn_mode", {"mode": "wedged"}),
+        ("gpu_full", {"info": {"total_gb": 8, "ducky_gb": 0.3, "top": [{"name": "UnrealEditor.exe", "gb": 5.5}, {"name": "chrome", "gb": 1}]}, "muted": False}),
+        ("gpu_full", {"info": {"total_gb": 12, "ducky_gb": 2, "top": [{"name": "Discord", "gb": 1}]}, "muted": True}),
+    ]  # fmt: skip
+    run = lambda _backend: [rust_store.request("/__rs/usage/event", {"helper": helper, **body})[1] is True for helper, body in steps]  # noqa: E731
+    answers, calls, queue, _ = usage.each(run)
+    assert all(answers) and calls == []
+    assert queue == [
+        ("uefn.connect", {"ok": "yes"}), ("uefn.connect", {"ok": "no", "reason": "timeout"}),
+        ("pc.gpu_full", {"total": "8gb", "top": "uefn", "uefn": "<6gb", "ducky": "<0.5gb", "muted": "n"}),
+        ("pc.gpu_full", {"total": "12gb", "top": "ducky", "uefn": "<2gb", "ducky": "more", "muted": "y"}),
+    ]
 
-    monkeypatch.setattr(usage_stats, "_uefn_window_open", lambda: None)
+
+def test_the_app_s_own_events_are_queued_the_same(usage, python, rust_store):
+    from backend.store.repos.kv import meta_set
 
     def arm() -> None:
         meta_set("usage.first_message_done", "1")  # a PC's first message is not this test's
-        usage_stats._last_uefn_mode = None
 
     def run(backend: Any) -> list:
         if backend is python:
             return [_python_step(helper, body) is None for helper, body in _STEPS]
         return [rust_store.request("/__rs/usage/event", {"helper": helper, **body})[1] is True for helper, body in _STEPS]
 
-    answers, calls, queue, _ = usage.each(run, arm=arm)
+    answers, calls, queue, _ = usage.each(run, arm=arm, both=True)
     assert all(answers) and calls == []
     names = [name for name, _ in queue]
     assert names.count("chat.turn") == 2 and names.count("turn.wait") == 1 and "skill.used" in names and "remote.quality" in names

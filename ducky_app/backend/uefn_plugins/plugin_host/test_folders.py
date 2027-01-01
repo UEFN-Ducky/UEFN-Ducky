@@ -12,6 +12,36 @@ def test_a_plugin_without_folders_never_reloads() -> None:
     assert folders.reload_if_folders_moved("no-folders-probe") is False
 
 
+def test_the_plugin_host_keeps_looking_for_moved_folders(monkeypatch) -> None:
+    """The old window's scheduler did it; with the window gone nobody did, and a teammate's
+    pull left the plugin's panel on the old files."""
+    from pathlib import Path
+
+    from backend.uefn_plugins.plugin_host import sidecar
+
+    looks: list[int] = []
+
+    def look() -> None:
+        looks.append(1)
+        if len(looks) == 1:
+            raise RuntimeError("the database was busy")  # one failed look never ends the watch
+        raise SystemExit
+
+    class Now:
+        def __init__(self, target, **kw) -> None:
+            self.start = target
+
+    monkeypatch.setattr(folders, "time", types.SimpleNamespace(sleep=lambda s: None))
+    monkeypatch.setattr(folders, "threading", types.SimpleNamespace(Thread=Now))
+    monkeypatch.setattr(folders, "reload_moved_plugins", look)
+    try:
+        folders.watch_moved_plugins()
+    except SystemExit:
+        pass
+    assert len(looks) == 2
+    assert "watch_moved_plugins()" in Path(sidecar.__file__).read_text(encoding="utf-8")
+
+
 def test_a_moved_epoch_waits_out_the_grace_then_restarts_once(monkeypatch) -> None:
     import backend.store.repos.folder_files as folder_files
     import backend.uefn_plugins.team_folders as team_folders

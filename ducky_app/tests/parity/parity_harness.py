@@ -4,6 +4,10 @@ A call moves to Rust only when a test gets the same ``(status, reply)`` from bot
 ``PythonBackend`` runs the call the way the ``/__panel_api/<method>`` route does, in this
 process; ``RustBackend`` posts it to a Ducky-Backend it started. Build that with
 ``cargo build -p backend --features parity-tests`` in native_launcher/, or point DUCKY_BACKEND_EXE at one.
+
+Most files here test Rust: against Python's saved answers (``goldens/``) or answers written in
+the test. They stay when Python goes. Only the files in ``LIVE_PYTHON`` run a Python store
+module beside Rust; a comparison is deleted in the same commit as its module.
 """
 
 from __future__ import annotations
@@ -26,6 +30,10 @@ _REPO = Path(__file__).resolve().parents[3]
 _EXE = "Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend"
 
 Answer = tuple[int, Any]
+
+# the test files that still run Python's store next to Rust's (through callers())
+LIVE_PYTHON = {"test_store_docs", "test_store_kv", "test_store_plugin_data", "test_store_plugin_kv",
+               "test_store_usage_history_projects"}
 
 
 def backend_exe() -> Path | None:

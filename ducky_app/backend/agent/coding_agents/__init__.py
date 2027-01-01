@@ -16,7 +16,6 @@ from backend.agent.coding_agents.runner import run_coding_agent_message
 
 # Keep host helpers in the freeze graph — Store gateway plugins import these;
 # without a core reference PyInstaller can omit them and register() fails.
-from backend.agent.coding_agents import cli_pty as _cli_pty  # noqa: F401
 from backend.agent.coding_agents import cli_shared as _cli_shared  # noqa: F401
 from backend.agent.coding_agents import proc_exec as _proc_exec  # noqa: F401
 

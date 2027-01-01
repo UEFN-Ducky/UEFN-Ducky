@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from .parity_harness import backend_exe, check_same
+from .parity_harness import LIVE_PYTHON, backend_exe, check_same
+
+
+def test_the_live_comparisons_are_listed() -> None:
+    here = Path(__file__).resolve()
+    live = {p.stem for p in here.parent.glob("test_*.py") if p != here and "callers(" in p.read_text(encoding="utf-8")}
+    assert live == LIVE_PYTHON, "a new test of Rust states its answers; drop a file here when its comparison goes"
 
 
 def test_python_answers_in_the_panel_api_envelope(python) -> None:

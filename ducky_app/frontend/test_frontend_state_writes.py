@@ -5,11 +5,10 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import threading
 from pathlib import Path
 
 import impacted_tests
-from frontend import boot_report, opencode_mcp
+from frontend import opencode_mcp
 from frontend.ui_web import plugin_host_api, provider_usage_log
 from frontend.ui_web.verse_editor.lsp import diagnostics_cache
 
@@ -84,21 +83,3 @@ def test_impacted_tests_cache_bytes_match_old_code(tmp_path: Path) -> None:
                 "graph": {"a.py": ["b.py", "c.py"]}}
     assert path.read_bytes() == json.dumps(expected).encode()
     assert _names(path.parent) == ["graph.json"]
-
-
-def test_two_reports_written_at_once_both_succeed(tmp_path: Path) -> None:
-    results: list[bool] = []
-
-    def worker(pid: int) -> None:
-        for _ in range(50):
-            results.append(boot_report.mark_stopped(pid, local_appdata=tmp_path))
-
-    threads = [threading.Thread(target=worker, args=(n,)) for n in (101, 202)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert results == [True] * 100
-    folder = tmp_path / "UEFN-Ducky" / "crash"
-    assert json.loads((folder / "stopped.json").read_text(encoding="utf-8"))["pid"] in (101, 202)
-    assert _names(folder) == ["stopped.json"]

@@ -152,7 +152,6 @@ frontend.agent_profiles
 frontend.app_paths
 frontend.appdata_maintenance
 frontend.atomic_json
-frontend.boot_report
 frontend.chat_store
 frontend.ducky_link
 frontend.duckyos_account

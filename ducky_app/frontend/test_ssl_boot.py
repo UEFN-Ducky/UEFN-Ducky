@@ -142,9 +142,3 @@ def test_packaged_smoke_refuses_an_exe_without_windows_https():
     from frontend import runtime_smoke
 
     assert "isinstance(https_context(), truststore.SSLContext)" in inspect.getsource(runtime_smoke._run)
-
-
-def test_every_https_user_waits():
-    from frontend import boot_report
-
-    assert "wait_for_ssl_boot()" in inspect.getsource(boot_report._send)

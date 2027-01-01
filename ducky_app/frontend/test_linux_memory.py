@@ -59,7 +59,6 @@ def test_heap_trim_on_linux_measures_rss_anon(monkeypatch):
 
 @_LINUX
 def test_real_linux_trim_and_report():
-    assert heap_trim.heap_free_mb() >= 0.0
     got = heap_trim.trim()
     assert "error" not in got and got["freed_mb"] >= 0.0
     proc = memory_report._process()

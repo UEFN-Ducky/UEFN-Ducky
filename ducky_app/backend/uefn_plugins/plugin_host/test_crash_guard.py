@@ -93,15 +93,13 @@ def test_records_made_by_older_rules_are_dropped_once(markers, monkeypatch, old)
 
 
 def test_quitting_or_updating_while_a_plugin_loads_is_no_crash(markers, monkeypatch) -> None:
-    # Quit, an update and a newer version taking over end the process at once (TerminateProcess),
-    # with the start's loads still running: boot_report.mark("closed") says so first.
-    from frontend import boot_report
-
+    # Quit, an update and a newer version taking over end the process with the start's loads
+    # still running: the plugin host says so first (sidecar.main, once Ducky closed its pipe).
     path = crash_guard._load_marker_begin("account", "1.1.82")
     other = markers / "account.4242.json"  # another window's load: not this exit's to end
     other.write_text(json.dumps({"plugin": "account", "version": "1.1.82", "process": 4242, "role": "app"}))
     assert path is not None and path.exists()
-    boot_report.mark("closed")
+    crash_guard.closing_on_purpose()
     assert not path.exists() and other.exists()
     assert crash_guard._load_marker_begin("kanban", "1.0.4") is None  # the exit is running: nothing new is left
     # The next start: this process is gone, and nothing blames the plugin it was loading.

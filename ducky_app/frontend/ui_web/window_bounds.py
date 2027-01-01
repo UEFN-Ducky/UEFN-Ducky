@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -77,54 +76,3 @@ def save_bounds(key: str, x: int, y: int, width: int, height: int) -> None:
             path.write_text(json.dumps(data), encoding="utf-8")
         except OSError:
             pass
-
-
-def track(window: Any, key: str) -> None:
-    """Save bounds on every move/resize (debounced) and on close — reopening the app
-    or the same focus window restores it exactly where it was."""
-    settle = 0.8
-    # Moves and resizes arrive once per mouse move. One timer per drag pushes its
-    # own deadline back; a new Timer thread per event was ~100 thread starts a second.
-    lock = threading.Lock()
-    state = {"due": 0.0, "armed": False}
-
-    def snap() -> None:
-        try:
-            save_bounds(key, window.x, window.y, window.width, window.height)
-        except Exception:
-            pass
-
-    def arm(delay: float) -> None:
-        timer = threading.Timer(delay, fire)
-        timer.daemon = True
-        timer.start()
-
-    def fire() -> None:
-        with lock:
-            wait = state["due"] - time.monotonic()
-            if wait > 0.05:
-                arm(wait)
-                return
-            state["armed"] = False
-        snap()
-
-    def schedule(*_args: object) -> None:
-        with lock:
-            state["due"] = time.monotonic() + settle
-            if state["armed"]:
-                return
-            state["armed"] = True
-        arm(settle)
-
-    try:
-        window.events.moved += schedule
-    except Exception:
-        pass
-    try:
-        window.events.resized += schedule
-    except Exception:
-        pass
-    try:
-        window.events.closing += snap
-    except Exception:
-        pass

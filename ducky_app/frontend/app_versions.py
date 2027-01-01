@@ -7,7 +7,7 @@
         app.next.partial\\       that download in progress
         app.previous\\           the version before, the rollback
         boot.json               starts per version that never reached ready, and bad versions
-        handover.json           window state left by the version that switched to a newer one
+        handover.json           window state left by the version that switched (update_versions.rs)
         current.json            the folder a start lands on, for Ducky-Launcher.exe (no Python)
 
 Whatever EXE gets started (the installed one, a pin, ``ducky.cmd``, an IDE's MCP config)
@@ -41,7 +41,6 @@ STABLE_DIR_NAME = "app"  # the version that runs
 NEXT_DIR_NAME = "app.next"  # the downloaded update, until the switch moves it into app
 PREVIOUS_DIR_NAME = "app.previous"  # the version before, the rollback
 BOOT_FILE = "boot.json"
-HANDOVER_FILE = "handover.json"
 # {"version", "dir", "written", "installed"}: "dir" is relative to versions_dir().parent
 # for a downloaded version, or the installed EXE's absolute folder. Older versions never
 # read it: a new, additive file.
@@ -62,8 +61,6 @@ BACKEND_ARG = "--backend"
 # frontend.autostart's names (this module stays stdlib only): a start hidden in the tray.
 START_HIDDEN_ENV = "UEFN_DUCKY_START_HIDDEN"
 BACKGROUND_ARG = "--background"
-# launcher.py's ``--after-update <pid>``: wait for that process to end first.
-AFTER_UPDATE_ARG = "--after-update"
 # The programs an app folder runs; a running one keeps the folder from being swapped.
 EXE_NAMES = (APP_EXE, "UEFN-Ducky-Bridge.exe", NATIVE_LAUNCHER_EXE)
 # Set by wait_for_exit: this start follows a version that closed for an update or rollback.
@@ -338,20 +335,10 @@ def is_bad(version: str, boot: dict[str, Any] | None = None) -> bool:
     return bool(_boot_row(read_boot() if boot is None else boot, version).get("bad"))
 
 
-def mark_bad(version: str, reason: str) -> None:
-    boot = read_boot()
-    row = _boot_row(boot, version)
-    row.update(bad=True, reason=str(reason)[:200], at=time.time())
-    boot[version] = row
-    try:
-        _write_json(versions_dir() / BOOT_FILE, boot)
-    except OSError:
-        pass
-
-
 def record_start(version: str) -> bool:
-    """Count a start of ``version`` (one that ends at :func:`mark_ready`). False, and the
-    version is marked bad, when it already failed to start :data:`MAX_UNREADY_STARTS` times."""
+    """Count a start of ``version``; the Rust backend sets the count back once the app is up
+    (``update_versions.rs``, ``clear_starts``). False, and the version is marked bad, when it
+    already failed to start :data:`MAX_UNREADY_STARTS` times."""
     boot = read_boot()
     row = _boot_row(boot, version)
     if row.get("bad"):
@@ -369,150 +356,6 @@ def record_start(version: str) -> bool:
     except OSError:
         pass
     return ok
-
-
-def refresh_root_launcher() -> None:
-    """Put this version's Ducky-Launcher.exe in the install folder (shortcuts, the Run key and
-    uefn-ducky:// start that one, and updates only ever add version folders): an old root
-    launcher keeps its old rules, e.g. 1.2.475 ran every start in the slow Python window.
-    Only from a version folder that reached ready; never raises."""
-    if not getattr(sys, "frozen", False) or os.environ.get(NO_HOP_ENV) or not running_from_versions():
-        return
-    root = _installed_exe()
-    if root is not None and copy_launcher_files(Path(sys.executable).parent, root.parent):
-        from frontend import install_health
-
-        install_health.record("refresh", root.parent)  # Ducky's own change, not one while off
-
-
-# The launcher and the one DLL it loads. Only files the install already has are replaced.
-LAUNCHER_FILES = (NATIVE_LAUNCHER_EXE, "WebView2Loader.dll")
-
-
-def copy_launcher_files(src_dir: Path, dst_dir: Path) -> list[str]:
-    """Replace each of :data:`LAUNCHER_FILES` in ``dst_dir`` that differs from ``src_dir``'s.
-    A running (locked) EXE is renamed aside first, Windows allows that, and removed next time.
-    Returns the names replaced; a failure leaves that file as it was.
-
-    Every agent host used to run this at once: one shared ``.new`` name let one process
-    rename another's half-written copy into place, a root launcher Windows refused ("This
-    app can't run on your PC"). So each process copies to its own name, and only a copy
-    that reads back identical to a source starting with MZ is swapped in."""
-    done: list[str] = []
-    for name in LAUNCHER_FILES:
-        src, dst = src_dir / name, dst_dir / name
-        old = dst.with_name(name + ".old")
-        tmp = dst.with_name(f"{name}.{os.getpid()}.new")
-        try:
-            old.unlink(missing_ok=True)
-        except OSError:
-            pass
-        try:
-            if not src.is_file() or not dst.is_file():
-                continue
-            data = src.read_bytes()
-            if name.endswith(".exe") and data[:2] != b"MZ":
-                _log.warning("not refreshing %s: %s is not a Windows program", name, src)
-                continue
-            if len(data) == dst.stat().st_size and data == dst.read_bytes():
-                continue
-            shutil.copy2(src, tmp)
-            # A restart right after the rename kept the new name but not its bytes (an EXE
-            # of zeros: "This app can't run on your PC"), so the data is on disk first.
-            with open(tmp, "rb+") as fh:
-                os.fsync(fh.fileno())
-            if tmp.read_bytes() != data:
-                raise OSError(f"{tmp.name} does not match {src}")
-            try:
-                os.replace(tmp, dst)
-            except PermissionError:
-                os.replace(dst, old)
-                os.replace(tmp, dst)
-            done.append(name)
-        except OSError:
-            _log.warning("could not refresh %s in %s", name, dst_dir, exc_info=True)
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-    return done
-
-
-def mark_ready(version: str) -> None:
-    """The panel of ``version`` came up: its failed-start count goes back to zero, and the
-    install's root launcher becomes this version's (:func:`refresh_root_launcher`).
-    An AppImage swap is confirmed later, at page_started."""
-    write_current(version)
-    try:
-        refresh_root_launcher()
-    except Exception:
-        _log.warning("root launcher refresh failed", exc_info=True)
-    try:
-        from frontend import install_health
-
-        install_health.after_ready()
-    except Exception:
-        pass
-    clear_starts(version)
-
-
-# --- Linux AppImage self-update (Ducky-Backend) ---------------------------------------
-APPIMAGE_SWAP_FILE = "appimage_swap.json"
-
-
-def appimage_swap_paths() -> tuple[Path, Path, Path]:
-    """(state, ok mark, failure report) of the last AppImage swap."""
-    state = versions_dir() / APPIMAGE_SWAP_FILE
-    return state, state.with_suffix(".ok"), state.with_suffix(".failed")
-
-
-def begin_appimage_swap(version: str, *, from_version: str, app: Path, previous: Path) -> None:
-    state, ok, failed = appimage_swap_paths()
-    for mark in (ok, failed):
-        try:
-            mark.unlink(missing_ok=True)
-        except OSError:
-            pass
-    _write_json(state, {"version": version, "from": from_version, "app": str(app),
-                        "previous": str(previous), "at": time.time()})
-
-
-def confirm_appimage_swap(version: str) -> bool:
-    """The swapped-in AppImage's page started: its watchdog stops waiting."""
-    state, ok, _failed = appimage_swap_paths()
-    try:
-        if json.loads(state.read_text(encoding="utf-8")).get("version") != version:
-            return False
-        ok.write_text(str(time.time()), encoding="utf-8")
-        return True
-    except (OSError, ValueError, AttributeError):
-        return False
-
-
-def appimage_swap_failure() -> dict[str, Any] | None:
-    """``{from, to, at}`` when the last AppImage update didn't start and was rolled back
-    ("Update failed, back on <to>")."""
-    try:
-        data = json.loads(appimage_swap_paths()[2].read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def clear_starts(version: str) -> None:
-    """``version`` started fine: its failed-start count goes back to zero. Nothing else, so
-    agent hosts (one per agent turn, maybe an older version's) never repoint current.json
-    or rewrite the root launcher."""
-    boot = read_boot()
-    row = _boot_row(boot, version)
-    if not row.get("starts"):
-        return
-    row["starts"] = 0
-    boot[version] = row
-    try:
-        _write_json(versions_dir() / BOOT_FILE, boot)
-    except OSError:
-        pass
 
 
 def newest_usable(current: str) -> tuple[str, Path] | None:
@@ -558,13 +401,6 @@ def write_current(version: str, installed: str = "") -> None:
         _write_json(versions_dir() / CURRENT_FILE, {**data, "written": time.time()})
     except Exception:
         _log.warning("versions/current.json could not be written", exc_info=True)
-
-
-def repoint_to_installed_pick() -> None:
-    """Rewrite current.json to what the installed EXE would start now (after a rollback)."""
-    installed = str(read_current().get("installed") or "")
-    target = newest_usable(installed) if installed else None
-    write_current(target[0] if target else installed, installed)
 
 
 def backend_mode(argv: list[str] | None = None) -> bool:
@@ -620,25 +456,6 @@ def _installed_exe() -> Path | None:
     return exe if exe is not None and exe.is_file() else None
 
 
-def own_install_exe() -> Path | None:
-    """The registered install's UEFN-Ducky.exe when this process runs from that install (its
-    folder, ``host`` inside it, or a version it downloaded), else None. Only that copy writes
-    what Windows keeps for every copy on the PC (Start with Windows, Open with,
-    ``uefn-ducky://``). Any other copy never does, with or without ``DUCKY_SANDBOX``: Dec 2026,
-    a test copy started without it pointed the owner's sign-in start at a sandbox folder that
-    was later deleted, and Ducky stopped starting with Windows."""
-    exe = _installed_exe()
-    if exe is None:
-        return None
-    try:
-        exe = exe.resolve()
-        if Path(sys.executable).resolve().is_relative_to(exe.parent) or running_from_versions():
-            return exe
-    except (OSError, ValueError):
-        pass
-    return None
-
-
 def stable_exe(name: str | None = None) -> Path:
     """The EXE saved paths should name: the started one, or its sibling ``name``."""
     exe = launcher_exe()
@@ -683,16 +500,6 @@ def own_start_env() -> dict[str, str]:
     for name in LAUNCHER_CHILD_ENV:
         env.pop(name, None)
     return env
-
-
-def drop_inherited_launcher_marks(argv: list[str] | None = None) -> bool:
-    """This process's own environment, for a start that is no launcher's backend: only
-    ``--backend`` is the launcher's child, so any other start that still carries the
-    launcher's marks inherited them (1.2.494 and 1.2.495 pass their whole environment to
-    the version they switch to). True when something was dropped."""
-    if BACKEND_ARG in (sys.argv if argv is None else argv)[1:]:
-        return False
-    return bool([name for name in LAUNCHER_CHILD_ENV if os.environ.pop(name, None) is not None])
 
 
 def _kill_with_me(proc: subprocess.Popen) -> None:
@@ -865,71 +672,6 @@ def _detached_args(args: list[str]) -> list[str]:
     if os.environ.get(START_HIDDEN_ENV) == "1" and BACKGROUND_ARG not in args:
         args.append(BACKGROUND_ARG)
     return args
-
-
-def failed_while_starting(version: str) -> bool:
-    """True while ``version``'s start is still open: started by a hand-off
-    (:func:`record_start`) and its panel not up yet (:func:`mark_ready`)."""
-    try:
-        return int(_boot_row(read_boot(), version).get("starts") or 0) > 0
-    except (TypeError, ValueError):
-        return False
-
-
-def fall_back_after_failed_start(current: str, reason: str) -> bool:
-    """A downloaded version crashed while starting: mark it bad and start the version
-    before it (app.previous, which moves back into app), else the EXE that was launched,
-    which hands off to the next version down. True when the fallback started.
-
-    A rollback never starts Ducky-Launcher.exe. As its backend, this only marks the
-    version bad: the launcher then exits with an error and the UEFN-Ducky.exe that
-    started it falls back on its own, so there is one window, not two."""
-    if not running_from_versions():
-        return False
-    mark_bad(current, reason)
-    repoint_to_installed_pick()
-    if backend_mode():
-        return False
-    # --after-update: the EXE waits for this process to end before it starts (every version
-    # reads it). Started at once, it saw this pid alive in boot.json and turned its own crash
-    # record off for the whole session.
-    wait_for_me = _detached_args([AFTER_UPDATE_ARG, str(os.getpid())])
-    previous = previous_dir()
-    before = folder_version(previous)
-    if (
-        before
-        and before != current
-        and is_ready(previous)
-        and not is_bad(before)
-        and Path(sys.executable).parent != previous
-        and record_start(before)
-        and start_detached(previous / APP_EXE, wait_for_me)
-    ):
-        return True
-    exe = launcher_exe()
-    if not exe.is_file():
-        return False
-    return start_detached(exe, wait_for_me)
-
-
-def write_handover(state: dict[str, Any]) -> None:
-    _write_json(versions_dir() / HANDOVER_FILE, {**state, "at": time.time()})
-
-
-def take_handover(max_age_s: float = 120.0) -> dict[str, Any]:
-    """Window state the previous version left when it switched to this one (read once)."""
-    path = versions_dir() / HANDOVER_FILE
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    if not isinstance(data, dict) or time.time() - float(data.get("at") or 0) > max_age_s:
-        return {}
-    return data
 
 
 def wait_for_exit(pid: int, timeout_s: float = 60.0) -> None:

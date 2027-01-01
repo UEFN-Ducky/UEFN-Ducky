@@ -38,7 +38,6 @@ NOT_COVERED_YET = {
     "backend.uefn_plugins.plugin_host.events",
     "backend.uefn_plugins.plugin_host.general_storage",
     "frontend.appdata_maintenance",
-    "frontend.boot_report",
     "frontend.chat_store",
 }
 

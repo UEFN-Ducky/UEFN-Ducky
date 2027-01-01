@@ -41,31 +41,13 @@ def _expected(installed: str, stub: Path) -> tuple[str, str]:
     return installed, str(stub.parent)
 
 
-def test_written_on_mark_ready() -> None:
+def test_names_the_version_folder() -> None:
     _version("1.2.412")
-    av.mark_ready("1.2.412")
+    av.write_current("1.2.412")
     got = _current()
     assert (got["version"], got["dir"]) == ("1.2.412", "versions/app-1.2.412")
     assert got["written"] > 0
     assert (av.versions_dir().parent / got["dir"] / "UEFN-Ducky.exe").is_file()
-
-
-def test_rewritten_on_rollback(monkeypatch, _frozen) -> None:
-    _version("1.2.410")
-    _version("1.2.412")
-    av.write_current("1.2.412", "1.2.409")
-    monkeypatch.setattr(av, "running_from_versions", lambda: True)
-    monkeypatch.setattr(av, "start_detached", lambda exe, args, env=None: True)
-    _frozen.parent.mkdir(parents=True)
-    _frozen.write_bytes(b"MZ")
-    assert av.fall_back_after_failed_start("1.2.412", "crashed")
-    got = _current()
-    assert (got["version"], got["dir"]) == ("1.2.410", "versions/app-1.2.410")
-    # The last downloaded version turns bad too: back to the installed EXE.
-    av.mark_bad("1.2.410", "crashed")
-    av.repoint_to_installed_pick()
-    got = _current()
-    assert (got["version"], got["dir"]) == ("1.2.409", str(_frozen.parent))
 
 
 @pytest.mark.parametrize(
@@ -82,7 +64,7 @@ def test_equal_to_newest_usable_across_layouts(monkeypatch, _frozen, installed, 
     for version, state in layout.items():
         _version(version, ready=state != "partial")
         if state == "bad":
-            av.mark_bad(version, "crashed")
+            av._write_json(av.versions_dir() / av.BOOT_FILE, {version: {"bad": True}})
     started: list[Path] = []
     monkeypatch.setattr(av, "start_detached", lambda exe, args, env=None: started.append(exe) or True)
     monkeypatch.setattr(av.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
@@ -104,22 +86,20 @@ def test_unwritable_folder_does_not_fail_the_start(monkeypatch) -> None:
     monkeypatch.setattr(av, "_write_json", boom)
     _version("1.2.412")
     av.write_current("1.2.412", "1.2.409")
-    av.mark_ready("1.2.412")
     assert not (av.versions_dir() / av.CURRENT_FILE).exists()
 
 
 def test_dev_runs_never_write(monkeypatch) -> None:
     monkeypatch.setattr(sys, "frozen", False)
     _version("1.2.412")
-    av.mark_ready("1.2.412")
+    av.write_current("1.2.412", "1.2.409")
     assert not (av.versions_dir() / av.CURRENT_FILE).exists()
 
 
 def test_additive_file_older_versions_ignore() -> None:
-    """Older versions only list app-<v> folders and read boot.json / handover.json."""
+    """Older versions only list app-<v> folders and read boot.json."""
     _version("1.2.412")
     av.write_current("1.2.412", "1.2.409")
     assert [v for v, _ in av.ready_versions()] == ["1.2.412"]
     assert av.read_boot() == {}
-    assert av.take_handover() == {}
     assert av.newest_usable("1.2.409")[0] == "1.2.412"

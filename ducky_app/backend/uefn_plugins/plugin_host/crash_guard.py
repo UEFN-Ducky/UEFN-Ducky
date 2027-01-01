@@ -23,8 +23,8 @@ load that finishes clears the first strike. A real crasher costs one more crash.
 made by the one-strike rule are dropped once, like the Nov 12 ones.
 
 Exiting on purpose is no crash either: Quit, an update and a newer version taking over end
-the process at once, with the start's loads possibly still running. ``boot_report.mark``
-calls :func:`closing_on_purpose` first, which drops this process's markers.
+the process with the start's loads possibly still running. The plugin host's ``main`` calls
+:func:`closing_on_purpose` when Ducky closes its pipe, which drops this process's markers.
 """
 
 from __future__ import annotations

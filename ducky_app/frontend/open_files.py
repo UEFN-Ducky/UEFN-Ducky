@@ -1,11 +1,9 @@
-"""Files the person opened from outside a project, and how Python opens links and files."""
+"""Files the person opened from outside a project, and how Python shows a file in the editor."""
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
-import subprocess
 import sys
 import threading
 import urllib.request
@@ -67,89 +65,6 @@ def dispatch_open_files(paths: list[str]) -> bool:
             return True
     except OSError:
         return False
-
-
-# --- Linux desktop: D-Bus and xdg-open ------------------------------------------
-
-
-def _clean_env() -> dict[str, str]:
-    """The AppImage's own library paths would load into xdg-open's programs and break them."""
-    env = dict(os.environ)
-    if env.get("APPIMAGE"):
-        for key in ("LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH", "GDK_PIXBUF_MODULE_FILE"):
-            env.pop(key, None)
-    return env
-
-
-def gdbus_call(dest: str, path: str, method: str, *args: str, timeout_s: float = 5.0) -> str | None:
-    """One session-bus call through glib's ``gdbus`` (on every GTK/KDE desktop). ``args`` are
-    GVariant text. Returns gdbus's printed reply, None when it failed or gdbus is missing."""
-    exe = shutil.which("gdbus")
-    if not exe:
-        return None
-    try:
-        out = subprocess.run(
-            [exe, "call", "--session", "--dest", dest, "--object-path", path, "--method", method, *args],
-            capture_output=True, text=True, errors="replace", timeout=timeout_s, env=_clean_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return out.stdout.strip() if out.returncode == 0 else None
-
-
-def gdbus_monitor(dest: str, path: str = ""):
-    """Signals from ``dest`` as gdbus prints them (``/obj: iface.Signal (args)``), one per line
-    on the process's ``stdout``. The running process, or None. Start it before the call whose
-    answer it waits for; ``terminate()`` it when done."""
-    exe = shutil.which("gdbus")
-    if not exe:
-        return None
-    cmd = [exe, "monitor", "--session", "--dest", dest] + (["--object-path", path] if path else [])
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                errors="replace", env=_clean_env())
-    except OSError:
-        return None
-    return proc
-
-
-def gv_str(text: str) -> str:
-    """A GVariant string literal."""
-    return "'" + str(text).replace("\\", "\\\\").replace("'", "\\'") + "'"
-
-
-def xdg_open(target: str) -> bool:
-    """``xdg-open`` a file, folder or URL, detached (it can block until the program exits)."""
-    exe = shutil.which("xdg-open")
-    if not exe:
-        return False
-    try:
-        subprocess.Popen([exe, target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, env=_clean_env())
-        return True
-    except OSError:
-        return False
-
-
-def mac_open(*args: str) -> bool:
-    """macOS ``open`` (LaunchServices): a file, folder or URL; ``-R`` reveals in Finder."""
-    try:
-        subprocess.Popen(["open", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-        return True
-    except OSError:
-        return False
-
-
-def open_url(url: str) -> bool:
-    """Open a link in the default browser."""
-    if sys.platform == "win32":
-        import webbrowser
-
-        return bool(webbrowser.open(url))
-    if sys.platform == "darwin":
-        return mac_open(url)
-    return xdg_open(url)
 
 
 def panel_process_alive(pid: int) -> bool:

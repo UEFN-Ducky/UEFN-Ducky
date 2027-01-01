@@ -134,9 +134,9 @@ _HELD_SLOTS = threading.local()  # plugin ids this thread already holds a slot f
 # Plugins that keep declared folders (team_folders): the reload epoch each was loaded at
 # in this process. Their folders are junctions any process can re-point (a switch, a
 # pull, a project change); a moved epoch means this process reloads the plugin before
-# its next tool call, and the app restarts it (reload_moved_plugins).
+# its next tool call, and the plugin host restarts it (reload_moved_plugins).
 _FOLDER_EPOCH: dict[str, int] = {}
-_FOLDER_MOVED: dict[str, tuple[int, float]] = {}  # app: epoch seen moved, and since when
+_FOLDER_MOVED: dict[str, tuple[int, float]] = {}  # plugin host: epoch seen moved, and since when
 _FOLDER_RELOAD_LOCKS: dict[str, threading.Lock] = {}
 _FOLDER_RELOAD_GUARD = threading.Lock()
 FOLDER_RELOAD_GRACE_S = 3.0  # an explicit restart (a switch) gets this long to start first

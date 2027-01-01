@@ -26,7 +26,6 @@ backend.agent.prompt
 backend.agent.runner
 backend.agent.hard_rules
 backend.agent.coding_agents.cli_shared
-backend.agent.coding_agents.cli_pty
 backend.agent.coding_agents.proc_exec
 backend.agent.coding_agents.mcp_inject
 backend.agent.coding_agents.settings_helpers
@@ -46,7 +45,6 @@ backend.uefn_plugins.release_platforms  # python -m ...: the documented way to r
 impacted_tests  # dev tool: runs only the tests a change needs
 backend.agent.no_gates  # the package its tests live in: no gate may stop an agent
 backend.uefn_plugins.appearance_vars  # old import paths released plugins may still use
-backend.uefn_plugins.chat_view
 backend.uefn_plugins.one_module
 backend.uefn_plugins.plugin_app_events
 frontend.remote_tunnel  # the Account plugin up to 1.0.52 imports it

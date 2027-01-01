@@ -419,10 +419,6 @@ def test_presence_and_usage_never_tie_stats_to_the_account() -> None:
     headers = {k.lower(): v for k, v in opened.call_args[0][0].header_items()}
     assert "authorization" not in headers and "cookie" not in headers
 
-    with patch.object(us, "_test_copy", return_value=False), patch.object(acc, "api_request", return_value=(200, {}, "")) as req:
-        us._send({"installId": "a" * 32, "appVersion": "1", "events": []})
-    assert req.call_args.kwargs.get("anonymous") is True
-
 
 def test_website_mailbox_carries_signaling_only() -> None:
     """The site relays commands in plain JSON: from it, only WebRTC signaling runs."""

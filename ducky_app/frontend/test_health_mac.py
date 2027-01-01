@@ -32,8 +32,6 @@ def mac(monkeypatch):
 def test_heap_trim_is_a_noop(mac, monkeypatch):
     monkeypatch.setattr(heap_trim, "_malloc_trim", lambda: pytest.fail("malloc_trim on macOS"))
     assert heap_trim.trim()["skipped"]
-    assert heap_trim.maybe_trim(now=1e6) is False
-    assert heap_trim.heap_free_mb() == 0.0
 
 
 def test_gpu_memory_is_unknown(mac):

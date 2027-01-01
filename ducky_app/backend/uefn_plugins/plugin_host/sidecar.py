@@ -718,6 +718,9 @@ def main(argv: list[str] | None = None) -> int:
     # (private_stdin below), so nothing waits on its lock either.
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     _short_thread_waits()
+    from frontend.error_log import install_crash_hooks
+
+    install_crash_hooks()  # what kills a plugin's own thread shows in Settings → Errors
     only, skip = _ids(argv, "--only"), _ids(argv, "--skip")
     out = sys.stdout
     sys.stdout = sys.stderr
@@ -745,6 +748,9 @@ def main(argv: list[str] | None = None) -> int:
         # started ("Ducky's tools didn't start"). Loaded once here, both threads find them ready.
         import backend.tools.panel  # noqa: F401
     ensure_plugins_loaded_async()
+    from backend.uefn_plugins.plugin_host.folders import watch_moved_plugins
+
+    watch_moved_plugins()  # a teammate's pull moved a plugin's folders: it restarts on the new files
     if not only:
         threading.Thread(target=_start_tool_server, daemon=True, name="plugin-host-tool-server").start()
         from backend.uefn_plugins.plugin_host import team_sync
@@ -758,6 +764,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pipe = private_stdin()
     host.serve(io.TextIOWrapper(pipe, encoding="utf-8") if pipe is not None else sys.stdin)
+    from backend.uefn_plugins.plugin_host import crash_guard
+
+    crash_guard.closing_on_purpose()  # Ducky closed the pipe: a plugin still loading crashed nothing
     return 0
 
 
