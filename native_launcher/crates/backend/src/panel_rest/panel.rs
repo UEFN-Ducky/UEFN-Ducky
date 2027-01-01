@@ -48,8 +48,50 @@ pub async fn ui_rpc_claim(_api: Arc<Api>, args: Fields) -> Result<Value, String>
     Ok(ui_rpc::claim(&arg(&args, "request_id")).await.into())
 }
 
-/// How long after `hello` a page that said nothing is written down as `page_missing`.
-pub const PAGE_LIMIT: Duration = Duration::from_secs(120);
+/// The first look at a page that said nothing since `hello`: one that finished loading and
+/// never started is loaded again this early (Jan 1 2027: 4 of 9 unclean exits never got past
+/// `hello`, all ended by the person before the two minutes were over).
+const PAGE_FIRST_LOOK: Duration = Duration::from_secs(30);
+/// How long after `hello` a page that said nothing is written down as `page_missing`, and is
+/// loaded again also while it still loads (Dec 16 2026: 95 s to the page on a slow PC).
+const PAGE_LIMIT: Duration = Duration::from_secs(120);
+/// How long a page that did start gets to answer a look.
+const PAGE_ANSWER: Duration = Duration::from_secs(10);
+/// What the page gets after it was loaded again, before the person is asked.
+const PAGE_SECOND_CHANCE: Duration = Duration::from_secs(60);
+
+/// What the window asks when its page never started.
+const EMPTY_TEXT: &str = "Ducky's window did not load.\n\nRestart Ducky now? Running chats pause and go on after the restart.\n\nYes restarts Ducky, No keeps waiting.";
+
+/// Run in the main window's page. One that started says so again: a backend that came back
+/// after a crash never heard it. One that loaded without starting loads again, once per window;
+/// with `LATE` also one that still loads. A window still on its blank first page is left alone.
+const LOOK_JS: &str = r#"(function(){
+if(location.protocol!=="http:")return;
+var started=window.__duckyStarted,key="ducky-loaded-again";
+if(!started&&((!LATE&&document.readyState!=="complete")||sessionStorage.getItem(key)))return;
+var headers=window.__duckyLocalSecret?{"X-Ducky-Local-Secret":window.__duckyLocalSecret}:{};
+fetch("/__panel_boot",{method:"POST",headers:headers,body:started?'{"started":true}':'{"error":"The page never started: loaded again"}'}).catch(function(){});
+if(started)return;
+sessionStorage.setItem(key,"1");
+setTimeout(function(){location.reload()},300);
+})()"#;
+
+/// What the watch asks of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// Look at the page ([`LOOK_JS`]).
+    Look { late: bool },
+    /// Ask the person whether Ducky restarts.
+    Restart,
+}
+
+fn ask_window(ask: Ask) {
+    match ask {
+        Ask::Look { late } => crate::launcher_event("window_js", json!({"wid": "main", "js": LOOK_JS.replace("LATE", if late { "true" } else { "false" })})),
+        Ask::Restart => crate::launcher_event("page_empty", json!({"text": EMPTY_TEXT})),
+    }
+}
 
 /// What the run's page has said about its start, so each boot stage is written once.
 struct PageWatch {
@@ -74,16 +116,39 @@ impl PageWatch {
         !self.started.load(Ordering::SeqCst) && !self.failed.swap(true, Ordering::SeqCst)
     }
 
-    /// After `limit`: true once when the page said nothing at all by then.
-    async fn silent_after(&self, limit: impl Future<Output = ()>) -> bool {
-        limit.await;
-        !self.started.load(Ordering::SeqCst) && !self.failed.load(Ordering::SeqCst) && !self.missing.swap(true, Ordering::SeqCst)
+    fn is_up(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
     }
 
-    /// [`Self::silent_after`], but never for a start in the tray: it has no page until the
-    /// person opens the window, so its silence is no blank window.
-    async fn missing_after(&self, limit: impl Future<Output = ()>, in_tray: bool) -> bool {
-        !in_tray && self.silent_after(limit).await
+    /// True once, when the page said nothing at all.
+    fn silent(&self) -> bool {
+        !self.is_up() && !self.failed.load(Ordering::SeqCst) && !self.missing.swap(true, Ordering::SeqCst)
+    }
+
+    /// One run's watch, over as soon as the page started: look early, look again at
+    /// [`PAGE_LIMIT`], write `page_missing`, then ask the person, if the window is `shown`.
+    async fn follow<F: Future<Output = ()>>(&self, wait: impl Fn(Duration) -> F, ask: impl Fn(Ask), note: impl Fn(&'static str), shown: impl Fn() -> bool) {
+        wait(PAGE_FIRST_LOOK).await;
+        if self.is_up() {
+            return;
+        }
+        ask(Ask::Look { late: false });
+        wait(PAGE_LIMIT - PAGE_FIRST_LOOK).await;
+        if self.is_up() {
+            return;
+        }
+        ask(Ask::Look { late: true });
+        wait(PAGE_ANSWER).await;
+        if self.silent() {
+            note("page_missing");
+        }
+        if self.is_up() {
+            return;
+        }
+        wait(PAGE_SECOND_CHANCE).await;
+        if !self.is_up() && shown() {
+            ask(Ask::Restart);
+        }
     }
 }
 
@@ -121,13 +186,25 @@ pub async fn page_error(message: &str) {
     let _ = tokio::task::spawn_blocking(move || crate::api::reports::boot::stage_note("page_error", &note)).await;
 }
 
-/// Started with the run: a page that said nothing within `limit` is written down as
-/// `page_missing`, once. It only writes the record; the window is left as it is. A start in
-/// the tray is not watched; its page still writes `page_started` when the window opens.
-pub async fn watch_for_page(limit: impl Future<Output = ()>) {
-    let in_tray = started_in_tray(std::env::var(autostart::START_HIDDEN_ENV).ok().as_deref());
-    if PAGE.missing_after(limit, in_tray).await {
-        let _ = tokio::task::spawn_blocking(|| crate::api::reports::boot::stage("page_missing")).await;
+fn write_stage(name: &'static str) {
+    drop(tokio::task::spawn_blocking(move || crate::api::reports::boot::stage(name)));
+}
+
+/// Started with the run: [`PageWatch::follow`]. A start in the tray has no page until the
+/// person opens the window: its record says `in_tray`, so a run that ends there does not read as
+/// one that hung at `hello`, and its page still writes `page_started` later.
+pub async fn watch_for_page() {
+    if started_in_tray(std::env::var(autostart::START_HIDDEN_ENV).ok().as_deref()) {
+        return write_stage("in_tray");
+    }
+    PAGE.follow(tokio::time::sleep, ask_window, write_stage, || !crate::api::update::switch::in_tray()).await;
+}
+
+/// How far the main window got without its page's help (`__window_stage`): its own record is
+/// written only when it ends, so a run that is killed had none.
+pub fn window_stage(name: &str) {
+    if let Some(name) = crate::api::reports::boot::WINDOW_STAGES.into_iter().find(|known| *known == name) {
+        write_stage(name);
     }
 }
 
@@ -204,39 +281,70 @@ mod tests {
     use super::*;
     use crate::api::reports::boot::window_memory;
 
-    #[tokio::test]
-    async fn an_error_before_the_start_is_kept_once_and_a_good_start_is_no_error() {
+    #[test]
+    fn an_error_before_the_start_is_kept_once_and_a_good_start_is_no_error() {
         let page = PageWatch::new();
         assert!(page.fail(), "the first error is written");
         assert!(!page.fail(), "a second one is not");
         assert!(page.start(), "a later good report still writes page_started");
         assert!(!page.start());
-        assert!(!page.silent_after(std::future::ready(())).await, "the page spoke: nothing is missing");
+        assert!(!page.silent(), "the page spoke: nothing is missing");
         let good = PageWatch::new();
         assert!(good.start());
         assert!(!good.fail(), "an error after the start is no start-up error");
     }
 
-    #[tokio::test]
-    async fn a_page_silent_past_the_limit_is_written_down_once() {
-        // The limit is the future given: ready at once, no waiting.
+    /// A whole watch without waiting; the page starts (or fails) once `after` has passed. What
+    /// was asked and written, each with the second it happened.
+    async fn watched(after: Option<(u64, bool)>, shown: bool) -> Vec<(u64, String)> {
         let page = PageWatch::new();
-        assert!(page.silent_after(std::future::ready(())).await);
-        assert!(!page.silent_after(std::future::ready(())).await, "once");
-        // A limit that never ends never writes anything.
-        let waiting = PageWatch::new();
-        let never = tokio::time::timeout(Duration::from_millis(20), waiting.silent_after(std::future::pending())).await;
-        assert!(never.is_err());
-        assert_eq!(PAGE_LIMIT, Duration::from_secs(120));
+        let (at, said) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+        let wait = |time: Duration| {
+            at.set(at.get() + time.as_secs());
+            match after {
+                Some((second, true)) if at.get() >= second => page.start(),
+                Some((second, false)) if at.get() >= second => page.fail(),
+                _ => false,
+            };
+            std::future::ready(())
+        };
+        let add = |what: String| said.borrow_mut().push((at.get(), what));
+        page.follow(wait, |ask| add(format!("{ask:?}")), |stage| add(stage.into()), || shown).await;
+        said.into_inner()
     }
 
     #[tokio::test]
-    async fn a_start_in_the_tray_writes_no_page_missing_and_its_page_still_starts() {
-        let page = PageWatch::new();
-        assert!(!page.missing_after(std::future::ready(()), true).await, "no window: no page_missing");
-        assert!(page.start(), "a page opened later still writes page_started");
-        let shown = PageWatch::new();
-        assert!(shown.missing_after(std::future::ready(()), false).await, "a shown window still is watched");
+    async fn a_page_that_never_starts_is_loaded_again_and_then_the_person_is_asked() {
+        let all = [(30, "Look { late: false }"), (120, "Look { late: true }"), (130, "page_missing"), (190, "Restart")].map(|(at, what)| (at, what.to_string()));
+        assert_eq!(watched(None, true).await, all);
+        // In the tray nobody looks at it: no box.
+        assert_eq!(watched(None, false).await, all[..3]);
+        // One that said why it failed is no silent one, and the person still is asked.
+        assert_eq!(watched(Some((30, false)), true).await, [all[0].clone(), all[1].clone(), all[3].clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_starts_ends_the_watch() {
+        assert!(watched(Some((3, true)), true).await.is_empty());
+        assert_eq!(watched(Some((95, true)), true).await.len(), 1, "a slow PC's page: one look, no box");
+        // A backend that came back after a crash: the page is up and answers the look.
+        assert_eq!(watched(Some((130, true)), true).await.len(), 2, "no page_missing, no box");
+        assert_eq!(watched(Some((190, true)), true).await.len(), 3, "the second load worked: no box");
+    }
+
+    #[test]
+    fn a_look_never_reloads_a_page_that_started_and_reloads_only_once() {
+        let started = LOOK_JS.find("if(started)return;").expect("a started page is left alone");
+        assert!(started < LOOK_JS.find("location.reload()").unwrap());
+        assert!(LOOK_JS.find("sessionStorage.getItem(key)").unwrap() < LOOK_JS.find("sessionStorage.setItem(key").unwrap());
+        assert_eq!(LOOK_JS.matches("LATE").count(), 1);
+        // The page's own mark, set before it reports its start.
+        let main = include_str!("../../../../../ducky_app/frontend/ui_web/web/src/main.tsx");
+        assert!(main.contains(").__duckyStarted = true;"));
+    }
+
+    #[test]
+    fn only_a_start_in_the_tray_counts_as_one() {
         assert!(started_in_tray(Some("1")));
         assert!(!started_in_tray(Some("0")) && !started_in_tray(Some("")) && !started_in_tray(None));
     }

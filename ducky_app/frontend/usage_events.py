@@ -96,12 +96,12 @@ ERROR_KINDS = ("session_dead", "busy", "timeout", "offline", "rate_limit", "auth
                "bad_request", "server_error", "memory", "permission", "not_found", "crash", "port_blocked",
                "other")
 # boot_report stages (the old Python window's names; the Rust backend's are launch, hello and
-# page_started, then the window's own: WebView2 up, the page loaded, failed or never there);
-# a run's last one is sent with app_unclean_exit.
+# page_started, then the window's own: WebView2 up, the page loaded, failed or never there, or
+# no window yet, in the tray); a run's furthest one is sent with app_unclean_exit.
 BOOT_STAGES = ("launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches",
                "import_panel_api", "db_backup", "panel_api_init", "http_server", "hello", "create_window",
                "ready_for_webview_start", "window_shown", "page_started", "webview_ready", "page_loaded",
-               "page_error", "page_missing", "other")
+               "page_error", "page_missing", "in_tray", "other")
 # Why a tool call failed: run_agent_command's "fail" word, refused = answered {"ok": false} / "ERROR".
 TOOL_FAILS = ("exit_nonzero", "busy", "not_approved", "timeout", "not_found", "refused", "error")
 # What a refused or failed call's answer was about (tool.call no; no_kind reads it on the PC,

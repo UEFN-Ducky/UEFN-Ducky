@@ -147,6 +147,21 @@ fn stage_rows(stages: Option<&Value>) -> Vec<(String, f64)> {
     rows.iter().filter_map(|row| Some((pystr(row.as_array().filter(|row| row.len() >= 2)?.first()?), num(&row[1])?))).collect()
 }
 
+/// What the main window says of itself (`__window_stage`): its browser is there, its page's
+/// files are in.
+pub const WINDOW_STAGES: [&str; 2] = ["webview_ready", "page_loaded"];
+
+/// The stage a run is counted by: the last one. The window's own come in any order with the
+/// backend's (a page reports its start before its load is over), so among those the furthest
+/// counts, and `hello` or `page_missing` give way to where the window stood.
+fn furthest(rows: &[(String, f64)]) -> String {
+    let last = rows.last().map(|(name, _)| name.as_str()).unwrap_or_default();
+    if !["hello", "page_missing"].contains(&last) && !WINDOW_STAGES.contains(&last) {
+        return last.into();
+    }
+    ["page_started", "page_error", "page_loaded", "webview_ready"].into_iter().find(|name| rows.iter().any(|(known, _)| known == name)).unwrap_or(last).into()
+}
+
 fn stage_list(rows: &[(String, f64)]) -> String {
     rows[rows.len().saturating_sub(25)..].iter().map(|(name, at)| format!("{name} {at:.1}s")).collect::<Vec<_>>().join(", ")
 }
@@ -688,7 +703,7 @@ pub struct Before {
     pub end: String,
     /// One word (`usage_events.APP_ENDS`); `alive` while it still runs, `""` with no record.
     pub how: String,
-    /// The last startup stage it reached (`launch`, `hello`, `page_started`).
+    /// The startup stage it reached (`launch`, `hello`, `page_started`; [`furthest`]).
     pub stage: String,
     /// The `kept-` report this start saved, if any.
     pub report: String,
@@ -785,7 +800,7 @@ pub fn begin(version: &str) -> Before {
                 _ => "starting".into(),
             }
         };
-        before.stage = stage_rows(previous.get("stages")).pop().map(|(name, _)| name).unwrap_or_default();
+        before.stage = furthest(&stage_rows(previous.get("stages")));
         if before.how == "native" {
             before.code = native_code(&native, &dumps);
         }
@@ -1258,6 +1273,21 @@ mod tests {
         assert_eq!(build_report(&record, "", false, &[], None), None, "no crash counted");
         DIR.with(|at| *at.borrow_mut() = None);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_is_counted_by_how_far_its_window_got() {
+        let of = |names: &[&str]| furthest(&names.iter().map(|name| (name.to_string(), 0.0)).collect::<Vec<_>>());
+        assert_eq!(of(&["launch", "hello"]), "hello");
+        // The window speaks before or after the backend's own `hello`.
+        assert_eq!(of(&["launch", "webview_ready", "hello"]), "webview_ready");
+        assert_eq!(of(&["launch", "hello", "webview_ready", "page_loaded", "page_missing"]), "page_loaded");
+        assert_eq!(of(&["launch", "hello", "page_missing"]), "page_missing", "no browser at all");
+        // A page reports its start before its load is over, and its error too.
+        assert_eq!(of(&["hello", "webview_ready", "page_started", "page_loaded"]), "page_started");
+        assert_eq!(of(&["hello", "webview_ready", "page_error", "page_loaded"]), "page_error");
+        assert_eq!(of(&["launch", "hello", "in_tray"]), "in_tray");
+        assert_eq!(of(&[]), "");
     }
 
     #[test]

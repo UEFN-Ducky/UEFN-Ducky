@@ -68,6 +68,11 @@ pub fn window_hidden(api: &Arc<Api>, hidden: bool) {
     }
 }
 
+/// The main window is in the tray: nobody looks at it.
+pub fn in_tray() -> bool {
+    IN_TRAY.load(Ordering::SeqCst)
+}
+
 /// `failure_message`: what the update row says when a download stopped.
 pub fn failure_message(fail: &Fail) -> String {
     let raw: String = fail.to_string().chars().take(160).collect();
@@ -280,6 +285,11 @@ async fn relaunch(api: &Arc<Api>, seam: &dyn Seam, exe: &Path, version: Option<&
     crate::terminals::manager::MANAGER.shutdown_all(api);
     finish_switch(seam);
     json!({"ok": true})
+}
+
+/// The person asked for a restart of this version: as a switch, running chats go on after it.
+pub async fn restart(api: &Arc<Api>, seam: &dyn Seam) -> Value {
+    relaunch(api, seam, &launcher_exe(), None).await
 }
 
 /// Why `switch_target` refused a version.

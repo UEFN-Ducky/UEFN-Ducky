@@ -659,6 +659,13 @@ fn window_said(api: &Arc<api::Api>, name: &str, id: &Value, args: &Value) -> boo
         "__toast_clicked" => notify::clicked(api, &args[0], &args[1]),
         // The main window went to the tray, started there, or came back.
         "__window_hidden" => api::update::switch::window_hidden(api, args[0] == true),
+        // How far the main window got before its page could say anything.
+        "__window_stage" => panel_rest::panel::window_stage(args[0].as_str().unwrap_or_default()),
+        // Yes in the box of a window that stayed empty.
+        "__restart_ducky" => {
+            let api = Arc::clone(api);
+            tokio::spawn(async move { api::update::switch::restart(&api, &api::update::switch::Real).await });
+        }
         // A Show me on another program's window is up or closed: whoever asked hears it.
         "__spotlight_closed" => {
             use panel_rest::ui_rpc::{spotlight_answer, SPOTLIGHT_CLOSED};
@@ -854,8 +861,8 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             // read `Stages: launch 0.0s` with no heartbeat, so a start-up death and one hours
             // in looked the same. The page itself adds `page_started` ([`page_boot`]).
             let _ = tokio::task::spawn_blocking(|| api::reports::boot::stage("hello")).await;
-            // A window that stays blank and never reports leaves `page_missing` in the record.
-            tokio::spawn(panel_rest::panel::watch_for_page(tokio::time::sleep(panel_rest::panel::PAGE_LIMIT)));
+            // A window that stays blank is loaded again once; then the person is asked.
+            tokio::spawn(panel_rest::panel::watch_for_page());
             // This version started: reset its failed-start count in versions/boot.json
             // (Python's app_versions.clear_starts), or the next hops mark it bad.
             let versions = api::update::versions::Versions::of(api.repos.data_dir());

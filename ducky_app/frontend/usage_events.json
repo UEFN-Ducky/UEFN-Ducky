@@ -801,6 +801,7 @@
     "page_loaded",
     "page_error",
     "page_missing",
+    "in_tray",
     "other"
    ],
    "uptime": [

@@ -59,6 +59,8 @@ enum UserEvent {
     ToastClick(crate::unix_notify::Click),
     /// A file dialog's answer for the backend: its call id and pywebview's value.
     DialogAnswer(String, Value),
+    /// Yes in the box of a window that stayed empty.
+    RestartAsked,
     /// A pick in the tray icon's menu, or a click on the icon.
     #[cfg(target_os = "linux")]
     Tray(tray::MenuAction),
@@ -208,6 +210,20 @@ fn error_box(text: &str) {
     dialogs::portal::message(TITLE, text, false);
     #[cfg(not(target_os = "linux"))]
     crate::console::print_line(text);
+}
+
+/// The same dialog as a question: true when the person chose Yes.
+/// ponytail: no message box of its own on macOS yet: it is not asked there.
+fn ask_box(text: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        dialogs::portal::message(TITLE, text, true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::console::print_line(text);
+        false
+    }
 }
 
 fn resize_direction(edge: &str) -> Option<ResizeDirection> {
@@ -560,6 +576,16 @@ impl App {
                     }
                 });
             }
+            // The page never started, and loading it again did not help. As "dialog": off the
+            // window's thread.
+            "page_empty" => {
+                let answers = std::sync::Mutex::new(self.proxy.clone());
+                let _ = std::thread::Builder::new().name("page-empty".into()).spawn(move || {
+                    if ask_box(data["text"].as_str().unwrap_or_default()) {
+                        let _ = answers.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::RestartAsked);
+                    }
+                });
+            }
             // A focus window's page hook (`window.__uefnFocusTabOpen(...)`), or the main page's.
             "window_js" => {
                 let js = data.get("js").and_then(Value::as_str).unwrap_or_default();
@@ -644,6 +670,9 @@ impl App {
             UserEvent::ToastClick(click) => self.on_toast_click(click),
             UserEvent::DialogAnswer(id, value) => {
                 self.send_call(id, "__dialog_result".into(), vec![value]);
+            }
+            UserEvent::RestartAsked => {
+                self.send_call("page-empty".into(), "__restart_ducky".into(), Vec::new());
             }
             #[cfg(target_os = "linux")]
             UserEvent::Tray(tray::MenuAction::Open) => self.show_main(),

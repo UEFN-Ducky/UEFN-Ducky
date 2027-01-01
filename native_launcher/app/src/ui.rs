@@ -136,11 +136,13 @@ fn low_memory_answer(record: &report::LauncherRecord) -> Option<String> {
 }
 
 /// Stage `name` unless the record has it: `webview_ready` and `page_loaded` say when the
-/// first control and the first page were there, not a rebuilt one's.
-fn stage_once(record: &mut report::LauncherRecord, name: &str) {
-    if !record.stages.iter().any(|(n, _)| n == name) {
+/// first control and the first page were there, not a rebuilt one's. True when it is new.
+fn stage_once(record: &mut report::LauncherRecord, name: &str) -> bool {
+    let new = !record.stages.iter().any(|(n, _)| n == name);
+    if new {
         record.stage(name);
     }
+    new
 }
 
 /// `UEFN_DUCKY_BACKEND_EXE`, else `UEFN-Ducky.exe` beside this EXE: the install's anchor
@@ -735,6 +737,12 @@ fn on_event(name: &str, data: Value) {
                 send_call(id, "__dialog_result".into(), vec![value]);
             }
         }
+        // The page never started, and loading it again did not help: Yes restarts Ducky.
+        "page_empty" => {
+            if ask_box(data["text"].as_str().unwrap_or_default()) {
+                send_call("page-empty".into(), "__restart_ducky".into(), Vec::new());
+            }
+        }
         "window_open" | "window_close" | "window_raise" | "window_js" => wins::on_window_event(name, &data),
         "account" => panes::account_is(data.get("id").and_then(Value::as_str).unwrap_or_default()),
         "browser_sites" => panes::sites_are(&data),
@@ -757,6 +765,15 @@ pub(super) fn note_hidden(hidden: bool) {
     let id = format!("hidden-{}", u8::from(hidden));
     if send_call(id, "__window_hidden".into(), vec![json!(hidden)]) {
         with(|u| u.hidden_told = Some(hidden));
+    }
+}
+
+/// How far the page got, in this launch's record and, the first time, in the backend's too:
+/// this one is written only when the launch ends, so a Ducky that is killed had none.
+fn page_stage(name: &str) {
+    let first = with(|u| stage_once(&mut u.record, name)).unwrap_or(false);
+    if first {
+        send_call(format!("stage-{name}"), "__window_stage".into(), vec![json!(name)]);
     }
 }
 
@@ -928,10 +945,10 @@ fn on_page_host(webview: ICoreWebView2) -> windows::core::Result<()> {
         }));
         webview.add_NavigationCompleted(&nav, &mut token)?;
     }
+    // The control is there: `window` → `webview_ready` is WebView2's own start-up time
+    // (Dec 16: 94.9 s to the page on a 16 GB PC, and no way to say which part was slow).
+    page_stage("webview_ready");
     let splash = with(|u| {
-        // The control is there: `window` → `webview_ready` is WebView2's own start-up time
-        // (Dec 16: 94.9 s to the page on a 16 GB PC, and no way to say which part was slow).
-        stage_once(&mut u.record, "webview_ready");
         u.webview = Some(webview);
         u.page_host_ready = true;
         u.splash_hwnd
@@ -1158,6 +1175,10 @@ fn navigate_when_ready() {
 }
 
 fn on_page_painted() {
+    if with(|u| u.navigated) == Some(true) {
+        // `webview_ready` → `page_loaded`: the page's own load.
+        page_stage("page_loaded");
+    }
     let splash = with(|u| {
         if !u.navigated {
             return None;
@@ -1166,8 +1187,6 @@ fn on_page_painted() {
             u.painted_ms = Some(ms_since(u.t0));
             u.record.stage("painted");
         }
-        // `webview_ready` → `page_loaded`: the page's own load.
-        stage_once(&mut u.record, "page_loaded");
         u.splash.on_painted();
         u.splash_hwnd.take()
     })
@@ -1323,11 +1342,9 @@ mod tests {
     fn the_record_holds_webview_ready_then_page_loaded_once() {
         let mut r = report::LauncherRecord::new("1.2.553");
         r.stage("window");
-        super::stage_once(&mut r, "webview_ready");
-        super::stage_once(&mut r, "page_loaded");
+        assert!(super::stage_once(&mut r, "webview_ready") && super::stage_once(&mut r, "page_loaded"));
         // A rebuilt control and its page load again: the first times stay the only ones.
-        super::stage_once(&mut r, "webview_ready");
-        super::stage_once(&mut r, "page_loaded");
+        assert!(!super::stage_once(&mut r, "webview_ready") && !super::stage_once(&mut r, "page_loaded"));
         let names: Vec<&str> = r.stages.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["launch", "window", "webview_ready", "page_loaded"]);
         let at: Vec<f64> = r.stages.iter().map(|(_, s)| *s).collect();

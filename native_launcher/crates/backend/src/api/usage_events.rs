@@ -43,9 +43,9 @@ const PERF_SAMPLE_EVERY_S: f64 = 86400.0;
 const PERF_SETTLE: Duration = Duration::from_secs(300);
 /// The WebView2 tree scan walks the whole process table: not every heartbeat.
 const WEBVIEW_SCAN: Duration = Duration::from_secs(900);
-const BOOT_STAGES: [&str; 19] = [
+const BOOT_STAGES: [&str; 20] = [
     "launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches", "import_panel_api", "db_backup", "panel_api_init", "http_server", "hello", "create_window",
-    "ready_for_webview_start", "window_shown", "page_started", "webview_ready", "page_loaded", "page_error", "page_missing", "other",
+    "ready_for_webview_start", "window_shown", "page_started", "webview_ready", "page_loaded", "page_error", "page_missing", "in_tray", "other",
 ];
 const COMMAND_TOOLS: [&str; 2] = ["ducky_terminal_run", "sandbox_run"];
 const SKILL_TOOLS: [&str; 2] = ["skill_read_subskill", "uefn_skill"];
@@ -1552,7 +1552,7 @@ mod tests {
             assert!(knows("setup.rating", "why", why), "{why}");
             assert_eq!(validate("setup.rating", &fields(json!({"stars": "2", "why": why}))), Some(fields(json!({"stars": "2", "why": why}))));
         }
-        for stage in ["webview_ready", "page_loaded", "page_error", "page_missing"] {
+        for stage in ["webview_ready", "page_loaded", "page_error", "page_missing", "in_tray"] {
             assert!(knows("error.code", "stage", stage) && BOOT_STAGES.contains(&stage), "{stage}");
             assert_eq!(validate("error.code", &fields(json!({"code": "app_unclean_exit", "stage": stage})))
                 .and_then(|kept| kept.get("stage").cloned()), Some(json!(stage)));
