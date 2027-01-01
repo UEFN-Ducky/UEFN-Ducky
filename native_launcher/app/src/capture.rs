@@ -1642,9 +1642,10 @@ mod tests {
 
     #[test]
     fn every_method_is_one_the_page_calls() {
-        let panel = include_str!("../../../ducky_app/frontend/ui_web/web/src/types/panel.ts");
+        let system = include_str!("../../../ducky_app/frontend/ui_web/web/src/types/panel/api/system.ts");
+        let library = include_str!("../../../ducky_app/frontend/ui_web/web/src/types/panel/api/library.ts");
         for name in METHODS {
-            assert!(panel.contains(name), "{name}");
+            assert!(system.contains(name) || library.contains(name), "{name}");
         }
     }
 }

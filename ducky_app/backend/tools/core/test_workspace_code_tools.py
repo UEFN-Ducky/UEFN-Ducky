@@ -831,7 +831,7 @@ def test_search_and_find_on_this_repo_are_fast(monkeypatch) -> None:
     _, git_grep = timed(git("grep", "-I", "--untracked", "-i", "-c", "--null", "-F", "-e", "settings_changed", "--", "."))
     out, took = timed(lambda: json.loads(wc.workspace_search("settings_changed", output_mode="files", format="json")))
     assert out["complete"] is True
-    assert any(f["path"].endswith("web/src/types/panel.ts") for f in out["files"]), out
+    assert any(f["path"].endswith("web/src/types/panel/agents.ts") for f in out["files"]), out
     _, ls_files = timed(git("ls-files", "-co", "--exclude-standard", "-z", "--", "."))
     found, took_find = timed(lambda: json.loads(wc.workspace_find("*.verse", max_results=2000)))
     assert found["complete"] is True and found["count"] > 0

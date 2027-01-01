@@ -7,7 +7,8 @@ import { HOST_TOUR_CATALOG_IDS } from "../walkthrough/WalkthroughService";
 import { setCurrentWorkflow } from "./workflowTour";
 import { FIRST_BUILD_TEMPLATE, WORKFLOWS_EDITOR_TOUR, WORKFLOWS_FIRST_BUILD_TOUR, WORKFLOWS_INTRO_TOUR, WORKFLOWS_TOURS } from "./workflowsTours";
 
-const SOURCES = ["AutomationsView.tsx", "WorkflowInspector.tsx", "WorkflowList.tsx", "AutomationTemplatePicker.tsx", "NodeSettings.tsx"]
+const SOURCES = ["AutomationsView.tsx", "WorkflowInspector.tsx", "WorkflowList.tsx", "AutomationTemplatePicker.tsx", "NodeSettings.tsx",
+  "editor/EditorToolbar.tsx", "editor/CanvasGraph.tsx", "editor/SpawnMenu.tsx", "editor/useEditorTours.ts"]
   .map((name) => readFileSync(join(process.cwd(), "src", "automations", name), "utf8"))
   .join("\n");
 

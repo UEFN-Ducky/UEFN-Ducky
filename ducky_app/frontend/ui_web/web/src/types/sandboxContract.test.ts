@@ -165,7 +165,7 @@ describe("sandbox method list", () => {
     expect(SANDBOX_PANEL_METHODS.sandbox_change_apply).toEqual(["project", "service", "preview_id"]);
     expect(SANDBOX_PANEL_METHODS.sandbox_change_undo).toEqual(["project", "service"]);
     // stale_preview is a known refusal code (tsconfig leaves tests out: check the union's source).
-    expect(read("./panel.ts")).toMatch(/export type SandboxErrorCode =[^;]*\| "stale_preview"/);
+    expect(read("./panel/sandbox.ts")).toMatch(/export type SandboxErrorCode =[^;]*\| "stale_preview"/);
     expect(sandboxReplyState({ ok: false, code: "stale_preview", error: "Propose again." }, 7)).toBe("refused");
     type Apply = NonNullable<PanelApi["sandbox_change_apply"]>;
     expectTypeOf<Parameters<Apply>>().toEqualTypeOf<[project: string, service: string, preview_id: number]>();
@@ -198,7 +198,7 @@ describe("sandbox method list", () => {
 
   it("has a typed PanelApi method for every name", () => {
     // tsconfig leaves tests out, so check the source: each name is an optional PanelApi member.
-    const src = read("./panel.ts");
+    const src = read("./panel/api/sandbox.ts");
     for (const name of Object.keys(SANDBOX_PANEL_METHODS)) expect(src, name).toMatch(new RegExp(`\\n  ${name}\\?[(:]`));
   });
 });
@@ -215,7 +215,7 @@ describe("the keys the view reads", () => {
     expect(overviewRs).toMatch(/\("vm"\.to_string\(\), vm_info\(/);
     // The bar gets the VM through containersCounted, which hands ov.vm on (running blank until counted).
     expect(view).toMatch(/vm: containersCounted\(overview\)/);
-    expect(view).toMatch(/return ov\.vm && counts\?\.service === null \? \{ \.\.\.ov\.vm, running: undefined \} : ov\.vm;/);
+    expect(read("../views/sandbox/viewModel.ts")).toMatch(/return ov\.vm && counts\?\.service === null \? \{ \.\.\.ov\.vm, running: undefined \} : ov\.vm;/);
   });
 });
 
@@ -352,7 +352,7 @@ describe("sandbox tab", () => {
     const kind: EditorTabKind = "sandbox";
     expectTypeOf(kind).toMatchTypeOf<EditorTabKind>();
     // tsconfig leaves tests out: check the union in the source too.
-    expect(readFileSync(new URL("./panel.ts", import.meta.url), "utf-8")).toMatch(/EditorTabKind =[^;]*\| "sandbox"/);
+    expect(readFileSync(new URL("./panel/tabs.ts", import.meta.url), "utf-8")).toMatch(/EditorTabKind =[^;]*\| "sandbox"/);
   });
 });
 

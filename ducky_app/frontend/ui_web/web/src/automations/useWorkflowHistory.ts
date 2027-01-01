@@ -24,6 +24,8 @@ function changeLabel(before: AutomationDto, after: AutomationDto): string {
   return "Edit node";
 }
 
+export type WorkflowHistory = ReturnType<typeof useWorkflowHistory>;
+
 /** One pointer gesture or focused field edit is one undo step. Server acknowledgements are neutral. */
 export function useWorkflowHistory() {
   const [draft, render] = useState<AutomationDto | null>(null);

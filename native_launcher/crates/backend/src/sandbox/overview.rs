@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn the_overview_answers_every_field_the_tabs_contract_requires() {
-        let ts = include_str!("../../../../../ducky_app/frontend/ui_web/web/src/types/panel.ts");
+        let ts = include_str!("../../../../../ducky_app/frontend/ui_web/web/src/types/panel/sandbox.ts");
         let body = ts.split("export interface SandboxOverview {").nth(1).and_then(|rest| rest.split("\n}").next()).expect("the contract");
         let required: Vec<&str> = body
             .lines()

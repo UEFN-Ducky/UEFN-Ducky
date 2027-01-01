@@ -13,7 +13,7 @@ from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[2]
 _WEB = _REPO / "ducky_app" / "frontend" / "ui_web" / "web" / "src"
-_TYPES = _WEB / "types" / "panel.ts"
+_TYPES = _WEB / "types" / "panel"
 _LAUNCHER = _REPO / "native_launcher"
 _BACKEND = _LAUNCHER / "crates" / "backend" / "src"
 _SERVER_LIB = _LAUNCHER / "crates" / "server" / "src" / "lib.rs"
@@ -25,6 +25,7 @@ _SHELL = "port_window/shell.rs"
 # Window calls the page makes that nothing answers yet. It only shrinks.
 ALLOWED: frozenset[str] = frozenset()
 
+_API = re.compile(r"^export interface \w+Api \{\n(.*?)^\}", re.M | re.S)
 _MEMBER = re.compile(r"^  (\w+)\??\(", re.M)
 _CALL = re.compile(r"\.(\w+)\s*(?:\?\.)?\s*\(")
 _QUOTED = re.compile(r"""["'](\w+)["']""")
@@ -53,14 +54,12 @@ def _is_page_code(path: Path) -> bool:
         return False
     if {"__tests__", "__mocks__", "test", "tests"} & set(path.parts):
         return False
-    return path != _TYPES
+    return _TYPES not in path.parents
 
 
 def panel_methods(types_text: str) -> set[str]:
-    """The `PanelApi` members: the names the page can call on the window."""
-    start = types_text.index("export interface PanelApi {")
-    end = types_text.index("\n}\n", start)
-    return set(_MEMBER.findall(types_text[start:end]))
+    """The members of `PanelApi`'s parts (types/panel/api): the names the page can call on the window."""
+    return {name for body in _API.findall(types_text) for name in _MEMBER.findall(body)}
 
 
 def page_calls(sources: dict[str, str], methods: set[str]) -> dict[str, str]:
@@ -122,7 +121,7 @@ def shell_forwards(files: dict[str, str]) -> list[str]:
 
 
 def test_every_window_call_the_page_makes_is_answered() -> None:
-    methods = panel_methods(_read(_TYPES))
+    methods = panel_methods("\n".join(_read(path) for path in sorted((_TYPES / "api").glob("*.ts"))))
     assert len(methods) > 300, f"read only {len(methods)} PanelApi methods: the interface moved"
     sources = {path.relative_to(_WEB).as_posix(): _read(path) for path in sorted(_WEB.rglob("*.ts*")) if _is_page_code(path)}
     calls = page_calls(sources, methods)

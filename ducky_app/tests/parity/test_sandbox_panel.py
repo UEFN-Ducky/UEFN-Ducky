@@ -209,9 +209,9 @@ def test_every_tab_method_is_called_or_named_with_its_reason() -> None:
 
 
 def test_the_panel_codes_are_the_pages() -> None:
-    source = (_CONTRACT.parent / "web" / "src" / "types" / "panel.ts").read_text(encoding="utf-8")
+    source = (_CONTRACT.parent / "web" / "src" / "types" / "panel" / "sandbox.ts").read_text(encoding="utf-8")
     union = re.search(r"export type SandboxErrorCode =\n((?:  \| .*\n)+)", source)
-    assert union, "SandboxErrorCode not found in panel.ts"
+    assert union, "SandboxErrorCode not found in types/panel/sandbox.ts"
     assert set(re.findall(r'^  \| "([a-z_]+)"', union.group(1), re.M)) == set(PANEL_ERRORS)
 
 

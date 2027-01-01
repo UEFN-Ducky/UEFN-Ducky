@@ -6,7 +6,8 @@ import { useUndoShortcuts } from "../navigation/useUndoShortcuts";
 import { subscribeAppHooks } from "../sfx/appHooks";
 import type { ProjectFileEntry } from "../types/panel";
 import { setProjectContentRoot } from "../verse-editor/utils/isVerseFile";
-import { outermostPaths, SidebarFileTree, trashEach, withPendingMoves } from "./SidebarFileTree";
+import { outermostPaths, trashEach, withPendingMoves } from "./sidebar/fileTreeEntries";
+import { SidebarFileTree } from "./SidebarFileTree";
 
 vi.mock("../contexts/ConfirmModalContext", () => ({ useConfirmModal: () => ({ confirm: async () => true }) }));
 vi.mock("../hooks/usePluginContributions", () => ({ usePluginContributions: () => ({}), pluginContributesSettingsTab: () => false }));

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clampLogHeight } from "./AutomationsView";
+import { clampLogHeight } from "./editor/savedView";
 import { formatRunLog, runLogHasContent } from "./runLog";
 
 describe("clampLogHeight", () => {

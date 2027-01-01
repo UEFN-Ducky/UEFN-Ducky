@@ -5,7 +5,7 @@ refusal ``code``) fails even when the human text around it differs.
 
 The codes and tool defaults mirror ``native_launcher/crates/backend/src/mcp/catalog.rs``
 (``FAILURE_CODES``, ``SANDBOX_TOOLS``) and the panel's ``SandboxRefusal`` codes in
-``types/panel.ts``; a parity test pins them so a change on one side shows up here.
+``types/panel/sandbox.ts``; a parity test pins them so a change on one side shows up here.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ TOOL_ERRORS = (
     "needs_preview", "wrong_preview", "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout",
     "cancelled", "internal",
 )  # fmt: skip
-# The same names as ``SandboxErrorCode`` in ``types/panel.ts`` (test_the_panel_codes_are_the_pages).
+# The same names as ``SandboxErrorCode`` in ``types/panel/sandbox.ts`` (test_the_panel_codes_are_the_pages).
 PANEL_ERRORS = (
     "forbidden", "unsupported", "disconnected", "stale_generation", "not_found", "invalid", "busy", "over_budget", "unknown_version",
     "stale_preview", "paused", "exists", "disk_full", "no_room", "no_space", "offline", "too_large", "too_small", "only_grows", "wsl_old",
