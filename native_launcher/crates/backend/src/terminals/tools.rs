@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock};
 use regex::Regex;
 use serde_json::{json, Value};
 
+use super::known;
 use super::manager::MANAGER;
 use super::output::plain_terminal_text;
 use super::wait;
@@ -170,21 +171,34 @@ async fn ducky_terminal_open(args: Value, who: Value) -> Value {
     if conv_id.is_empty() {
         MANAGER.set_run_chat(out["session_id"].as_str().unwrap_or_default(), &crate::workflows::grants::run_chat(&who));
     }
+    keep(api, &out, &conv_id, &arg_str(&args, "cwd")).await;
     reply(&args, &out)
 }
 
-/// A new terminal for a command sent to one Ducky closed by itself: the same chat, shell and
-/// folder. None: it is open, was closed by someone, belongs to another chat, or its folder is
+/// The terminal `out` answers, kept for its chat's next command after a restart ([`known`]).
+/// `folder`: as it was asked for. The shell's own can be a sandbox's drive letter.
+async fn keep(api: &Api, out: &Value, chat: &str, folder: &str) {
+    let said = |key: &str| out[key].as_str().unwrap_or_default().to_string();
+    let folder = Some(folder.trim().to_string()).filter(|folder| !folder.is_empty()).unwrap_or_else(|| said("cwd"));
+    known::opened(api, &said("session_id"), chat, &said("shell"), &folder).await;
+}
+
+/// A new terminal for a command sent to one Ducky closed by itself, or that ended when Ducky
+/// restarted: the same chat, shell and folder. None: it is open, was closed by someone, belongs to another chat, or its folder is
 /// gone.
 async fn reopen(api: &Arc<Api>, session_id: &str, chat: &str) -> Option<String> {
     if MANAGER.get(session_id).is_some() {
         return None;
     }
-    let (shell, folder) = MANAGER.closed_by_ducky(session_id, chat)?;
+    let (shell, folder) = match MANAGER.closed_by_ducky(session_id, chat) {
+        Some(was) => was,
+        None => known::ended_with_ducky(api, session_id, chat).await?,
+    };
     if !tokio::fs::metadata(&folder).await.is_ok_and(|at| at.is_dir()) {
         return None;
     }
     let opened = MANAGER.spawn_with_owner(api, &shell, &folder, "", true, chat, true, false, true, "", &[]).await;
+    keep(api, &opened, chat, &folder).await;
     opened["session_id"].as_str().filter(|id| !id.is_empty()).map(String::from)
 }
 
@@ -335,11 +349,15 @@ async fn ducky_terminal_list(args: Value, _who: Value) -> Value {
 
 async fn ducky_terminal_close(args: Value, who: Value) -> Value {
     let session_id = arg_str(&args, "session_id").trim().to_string();
-    let mut out = match app() {
-        Ok(api) => MANAGER.kill(api, &session_id, true),
-        Err(out) => out,
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
     };
-    if out["ok"] != true && MANAGER.closed_by_ducky(&session_id, &chat(&args, &who)).is_some() {
+    let chat = chat(&args, &who);
+    let gone = MANAGER.closed_by_ducky(&session_id, &chat).is_some() || known::ended_with_ducky(api, &session_id, &chat).await.is_some();
+    known::closed(api, &session_id).await;
+    let mut out = MANAGER.kill(api, &session_id, true);
+    if out["ok"] != true && gone {
         out = json!({"ok": true, "session_id": session_id, "note": "It had closed by itself already."});
     }
     reply(&args, &out)

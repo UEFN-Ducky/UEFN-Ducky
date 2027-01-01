@@ -8,6 +8,7 @@ pub mod approval;
 pub mod commit_guard;
 pub mod focus_guard;
 pub mod install_guard;
+pub mod known;
 pub mod manager;
 pub mod output;
 pub mod package_guard;
@@ -75,7 +76,9 @@ pub async fn terminal_spawn(api: Arc<Api>, args: Fields) -> Result<Value, String
 }
 
 pub async fn terminal_kill(api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(MANAGER.kill(&api, text(&args, "session_id").trim(), true))
+    let id = text(&args, "session_id");
+    known::closed(&api, id.trim()).await;
+    Ok(MANAGER.kill(&api, id.trim(), true))
 }
 
 pub async fn terminal_hold(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
