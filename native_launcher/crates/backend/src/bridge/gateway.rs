@@ -65,6 +65,11 @@ pub async fn lease_holder() -> Value {
     lease
 }
 
+/// Another chat holds the lease now, so a call of `chat` would wait for it.
+pub async fn held_by_another(chat: &str) -> bool {
+    !chat.is_empty() && lease_holder().await["chat_id"].as_str().is_some_and(|holder| holder != chat)
+}
+
 /// The lease file's OS lock (released if the process dies), held around each read-then-write:
 /// the tokio lock covers this process only, and every agent's `Ducky-Backend mcp` bridge is
 /// another one, so two could both read "free" and both take the lease. None when the lock
@@ -162,7 +167,7 @@ pub fn keep_lease(chat: &str, op: &str) -> Renewal {
 
 const HEAVY_WORDS: &[&str] = &[
     "compile", "build_verse", "verse_build", "play_in_editor", "start_pie", "start_session", "launch_session",
-    "start_play", "import", "execute_python", "get_all_actors",
+    "start_play", "import", "execute_python", "get_all_actors", "push_changes",
 ];
 const CENSUS_NON_FILTERS: &[&str] = &["limit", "max_results", "offset", "fields", "page", "page_size"];
 
@@ -190,7 +195,8 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// `is_heavy_op`: a Verse build, a play session, an import, `execute_python`, an unfiltered census.
+/// `is_heavy_op`: a Verse build, a play session or a push to it, an import, `execute_python`, an
+/// unfiltered census.
 pub fn is_heavy_op(op: &str, arguments: &Value) -> bool {
     let name = snake(op);
     if HEAVY_WORDS.iter().any(|w| name.contains(w)) || (name.contains("verse") && name.contains("build")) {
@@ -220,7 +226,7 @@ fn generation(toolset: &str, leaf: &str, verbs: &[&str]) -> bool {
 }
 
 /// `(toolset, leaf_tool, inner_arguments)` for an Epic `call_tool` payload.
-fn split_epic_call(arguments: &Value) -> (String, String, Value) {
+pub(crate) fn split_epic_call(arguments: &Value) -> (String, String, Value) {
     let inner = match &arguments["arguments"] {
         Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
         Value::Object(_) => arguments["arguments"].clone(),

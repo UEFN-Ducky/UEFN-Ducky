@@ -797,10 +797,15 @@ async fn nested_call(server: String, url: String, tool: String, args: Value) -> 
     } else {
         (url, false)
     };
-    match nested::pool().call_tool(&server, &url, &tool, &args, uefn, None).await {
+    let epic = server == EPIC_MCP_SERVER_ID;
+    let answer = match super::pushes::Kind::of(&tool, &args).filter(|_| epic && uefn) {
+        Some(kind) => super::pushes::shared(kind, server, url, tool, args).await,
+        None => nested::pool().call_tool(&server, &url, &tool, &args, uefn, None).await,
+    };
+    match answer {
         Ok(out) => text(out),
         // No answer from the editor (its own answers are JSON): why, and what to do instead.
-        Err(why) if server == EPIC_MCP_SERVER_ID && !why.starts_with('{') => failed(format!("{why}\n{}", uefn_next_step().await).trim_end()),
+        Err(why) if epic && !why.starts_with('{') => failed(format!("{why}\n{}", uefn_next_step().await).trim_end()),
         Err(why) => failed(&why),
     }
 }

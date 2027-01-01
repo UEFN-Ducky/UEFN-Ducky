@@ -209,6 +209,14 @@ fn repeat_line(times: u32) -> String {
     format!("This exact call has failed {times} times. Change the arguments, or look for a popup with uefn_popups.")
 }
 
+/// What an Epic call needs first that fails until the game runs; "" for any other. Dec 29 2026:
+/// 50 calls asked for the player's state again and again before there was a player.
+fn needs_first(arguments: &Value) -> &'static str {
+    let words = crate::bridge::gateway::words(&crate::bridge::gateway::split_epic_call(arguments).1);
+    let asks = words.first().is_some_and(|word| word == "get") && words.iter().any(|word| word == "player");
+    if asks { "\nThere is a player only while the game runs: read GetSessionStatus, start the game, then ask again once." } else { "" }
+}
+
 /// [`Repeat`]'s error for a call the editor never answered, whatever was asked.
 const UNANSWERED: &str = "unanswered";
 
@@ -578,7 +586,7 @@ impl NestedPool {
                     if !epic {
                         return Err(said);
                     }
-                    let said = self.noted(&chat, &asked_call, &trimmed, said);
+                    let said = self.noted(&chat, &asked_call, &trimmed, said) + if live_call { needs_first(&arguments) } else { "" };
                     // Epic's reason as a `fail` word, so the failed-call count can tell them apart.
                     return Err(py_dumps(&[("ok", json!(false)), ("fail", json!(epic_fail_word(&trimmed))), ("error", json!(said))]));
                 }
@@ -645,6 +653,16 @@ mod tests {
         for text in ["Toolset 'X' not found", "Invalid argument", "The editor is busy", "Failed to spawn the actor"] {
             let word = epic_fail_word(text);
             assert!(["fail", "no"].iter().any(|prop| crate::api::usage::knows("tool.call", prop, word)), "{word} is on no usage list");
+        }
+    }
+
+    #[test]
+    fn a_refused_question_about_the_player_says_to_start_the_game() {
+        for asks in ["GetLocalPlayerState", "Fortnite.SessionToolset.GetPlayerPosition"] {
+            assert!(needs_first(&json!({"tool_name": asks})).contains("GetSessionStatus"), "{asks}");
+        }
+        for other in ["GetSessionStatus", "SpawnPlayerPad", "GetActors", ""] {
+            assert_eq!(needs_first(&json!({"tool_name": other})), "", "{other}");
         }
     }
 

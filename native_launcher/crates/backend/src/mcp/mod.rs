@@ -21,6 +21,7 @@ pub mod login_path;
 pub mod nested;
 pub mod passthrough;
 pub mod plugin_gate;
+pub mod pushes;
 pub mod registry;
 pub mod server;
 pub mod servers;

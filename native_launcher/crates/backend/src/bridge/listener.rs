@@ -273,6 +273,12 @@ impl Listener {
         body["status"] == "ok"
     }
 
+    /// Nothing accepts a connection on the listener's port. A listener that is only busy does.
+    async fn nobody_listens(&self) -> bool {
+        let connect = tokio::net::TcpStream::connect(("127.0.0.1", self.port()));
+        matches!(tokio::time::timeout(Duration::from_secs(3), connect).await, Ok(Err(_)))
+    }
+
     async fn busy_message(&self, command: &str) -> String {
         let health = self.health(0.5).await.unwrap_or_default();
         let current = health["current_command"].as_str().filter(|c| !c.trim().is_empty()).or_else(|| health["last_command"].as_str()).unwrap_or_default().trim().to_string();
@@ -402,6 +408,11 @@ impl Listener {
         let chat = identity["conv_id"].as_str().unwrap_or_default();
         let mutating = !is_read_command(command);
         if mutating {
+            // Not linked: said at once. Jan 1 2027: 34 scripts first waited up to a minute for another
+            // chat's turn at an editor that was not there.
+            if super::gateway::held_by_another(chat).await && self.nobody_listens().await {
+                return Err(offline_error(self.port()));
+            }
             super::gateway::take_lease(chat, command).await.map_err(BridgeError::Failed)?;
         }
         if SAVE_LISTENER_COMMANDS.contains(&command) && super::save_first::verse_skip_active().await {
@@ -516,7 +527,7 @@ impl Listener {
 }
 
 /// `json.dumps(params, sort_keys=True)`'s role: one key for the same arguments.
-fn canonical(params: &Value) -> String {
+pub(crate) fn canonical(params: &Value) -> String {
     fn sorted(v: &Value) -> Value {
         match v {
             Value::Object(map) => {
@@ -557,6 +568,15 @@ mod tests {
         assert!(said.message().contains("arrived damaged") && said.message().contains("may have run"), "{}", said.message());
         assert!(!said.message().contains("did not answer") && !said.message().contains("not running"), "{}", said.message());
         assert_eq!(Listener::new(at.port()).post(at.port(), "spawn_actor", &json!({}), 5.0).await.unwrap()["success"], true);
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_is_known_at_once_and_a_listener_that_is_only_slow_is_there() {
+        let uefn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = uefn.local_addr().unwrap().port();
+        assert!(!Listener::new(port).nobody_listens().await, "it accepts, though it never answers");
+        drop(uefn);
+        assert!(Listener::new(port).nobody_listens().await);
     }
 
     #[test]

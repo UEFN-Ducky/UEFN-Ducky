@@ -102,6 +102,7 @@ _HEAVY_WORDS = (
     "import",
     "execute_python",
     "get_all_actors",
+    "push_changes",
 )
 # A FindActors census is heavy only without a filter: these arguments do not narrow it.
 _CENSUS_NON_FILTERS = frozenset({"limit", "max_results", "offset", "fields", "page", "page_size"})

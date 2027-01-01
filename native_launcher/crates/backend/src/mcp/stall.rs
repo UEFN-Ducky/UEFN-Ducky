@@ -76,7 +76,12 @@ pub async fn stall_reason(op: &str, limit: f64) -> Value {
     if let Held::Popup { title: window, .. } | Held::Window { command: window, .. } = &held {
         uefn_events::send(uefn_events::popup(window, "call"));
     }
-    said(op, limit, &held)
+    let mut out = said(op, limit, &held);
+    // A push to the play session holds UEFN for minutes: named, so nobody looks for a fault.
+    if let Some(running) = super::pushes::running_line().filter(|_| out["reason"] != "popup") {
+        out["message"] = json!(format!("{} {running}", pystr(&out["message"])));
+    }
+    out
 }
 
 /// `call_limits.timed_out_message`: what an agent hears when a call is no longer waited for.
