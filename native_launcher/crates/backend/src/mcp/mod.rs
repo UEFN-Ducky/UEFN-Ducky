@@ -58,7 +58,7 @@ pub fn routes(api: Arc<Api>) -> Router {
         let name = body["name"].as_str().unwrap_or_default();
         let args = body.get("arguments").cloned().unwrap_or(json!({}));
         let inner = limits::inner_name(name, &args);
-        let limit = limits::call_limit(name, inner, false);
+        let limit = limits::call_limit(inner, false);
         Json(json!({"inner": inner, "limit": limit, "message": limit.map(|l| limits::timed_out_message(inner, l))}))
     };
     // One nested MCP call, on the server a test names (`deadline`: its own limit).

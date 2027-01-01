@@ -29,7 +29,7 @@ use crate::agent::turn::agents;
 use crate::agent::turn::run::Cancel;
 use crate::agent::turn::state::{Runs, RUNS};
 use crate::api::Api;
-use crate::bridge::island_host;
+use crate::bridge::{island_host, stuck_watch};
 use crate::store::chat_messages::Save;
 use crate::store::pyjson::{pystr, repr, truthy};
 use crate::tools::core::{arg_bool, arg_str, error, text as shown, tool_json};
@@ -73,6 +73,20 @@ macro_rules! tool {
     };
 }
 
+/// [`tool!`] for one that seats or starts chats: a call stopped at its limit
+/// (`limits::TEAM_STARTS`) leaves no half-built team, the work goes on to its end.
+macro_rules! starts {
+    ($name:literal, $run:ident) => {
+        ($name, (|args: Value, who: Value| -> Called {
+            let work = async move {
+                let out = $run(&args, &who).await;
+                answered($name, &args, out)
+            };
+            Box::pin(async move { stuck_watch::to_its_end(work).await.unwrap_or_else(|stopped| error($name, stopped.to_string())) })
+        }) as Run)
+    };
+}
+
 /// The team tools that run here, in `tools::table()`'s shape.
 pub fn tools() -> HashMap<&'static str, Run> {
     HashMap::from([
@@ -94,11 +108,11 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_agent_transcript", agent_transcript),
         tool!("ducky_agent_stop", agent_stop),
         tool!("ducky_append_chat_message", append_chat_message),
-        tool!("ducky_send_chat_message", send_chat_message),
-        tool!("ducky_spawn_chat", spawn_chat),
-        tool!("ducky_recycle_member", recycle_member),
+        starts!("ducky_send_chat_message", send_chat_message),
+        starts!("ducky_spawn_chat", spawn_chat),
+        starts!("ducky_recycle_member", recycle_member),
         tool!("ducky_finish_team", finish_team),
-        tool!("ducky_swarm_create", swarm_create_capped),
+        starts!("ducky_swarm_create", swarm_create_capped),
         tool!("ducky_accounts", list_accounts),
         tool!("ducky_set_account", set_account),
         tool!("ducky_edit_agent", change_agent),

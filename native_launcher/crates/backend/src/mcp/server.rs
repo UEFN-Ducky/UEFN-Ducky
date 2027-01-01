@@ -493,7 +493,7 @@ impl Session {
         let Some(upstream) = self.link().await else { return refusal(DOWN) };
         let inner = limits::inner_name(name, &arguments).to_string();
         let work = upstream.request(id, "tools/call", params);
-        let frame = match limits::call_limit_of(name, &inner, &arguments) {
+        let frame = match limits::call_limit_of(&inner, &arguments) {
             Some(limit) => match tokio::time::timeout(Duration::from_secs_f64(limit + limits::BACKSTOP_S), work).await {
                 Ok(frame) => frame,
                 Err(_) => {
@@ -530,7 +530,7 @@ impl Session {
         }
         let started = Instant::now();
         let inner = limits::inner_name(name, arguments).to_string();
-        let limit = limits::call_limit_of(name, &inner, arguments);
+        let limit = limits::call_limit_of(&inner, arguments);
         let watched = crate::bridge::stuck_watch::watched(api, name, arguments, &self.identity, limit, work);
         let (mut result, timed_out, counted) = match gates::counting_inner(watched).await {
             (Some(result), counted) => (result, false, counted),

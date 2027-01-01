@@ -329,7 +329,7 @@ pub fn outside_refusal(asked: &str, why: &str, reach: &str) -> String {
 
 /// Apply one change. Blocking work runs off the async workers.
 pub async fn apply(writer: Arc<Writer>, change: Change) -> Result<WriteResult, WriteError> {
-    tokio::task::spawn_blocking(move || writer.apply_now(change)).await.map_err(|stopped| WriteError::Refused(stopped.to_string()))?
+    crate::bridge::stuck_watch::blocking(move || writer.apply_now(change)).await.map_err(|stopped| WriteError::Refused(stopped.to_string()))?
 }
 
 fn now() -> f64 {

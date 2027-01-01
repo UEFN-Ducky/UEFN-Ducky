@@ -30,6 +30,10 @@ const ENGINES: [&str; 2] = ["DuckDuckGo", "Bing"];
 const PAUSE: Duration = Duration::from_secs(600);
 /// How long Ducky's own browser may take for one page.
 const BROWSER_WAIT: Duration = Duration::from_secs(15);
+/// How long one search looks for the answers, and then for its pictures: together well under the
+/// call's own limit (`mcp::limits::WEB_SEARCH_LIMIT_S`), so what is there is always handed on.
+const SEARCH_TIME: Duration = Duration::from_secs(85);
+const PICTURES_TIME: Duration = Duration::from_secs(15);
 const ENGINE_HOSTS: [&str; 2] = ["duckduckgo.com", "bing.com"];
 const IMAGE_URL: &str = "https://www.bing.com/images/async?first=1&count=6&q=";
 const MAX_QUERY: usize = 200;
@@ -496,6 +500,19 @@ struct Found {
     /// Why the browser couldn't show an engine's page.
     closed: Vec<Closed>,
     error: String,
+    /// Not answered within [`SEARCH_TIME`].
+    late: bool,
+}
+
+/// One question's `find`, given up after `time`: the others' rows still come back.
+async fn in_time(time: Duration, find: impl std::future::Future<Output = Found>) -> Found {
+    let late = || Found { late: true, error: format!("no answer within {} s", time.as_secs()), ..Found::default() };
+    tokio::time::timeout(time, find).await.unwrap_or_else(|_| late())
+}
+
+/// The sentence for a question that got no answer in time.
+fn late_note(q: &str) -> String {
+    format!("Not answered within {} s, which says nothing about what exists: {q}. Ask it again on its own.", SEARCH_TIME.as_secs())
 }
 
 /// `_find`: both engines at once; when no row fits well, their normal pages through Ducky's
@@ -601,12 +618,12 @@ pub async fn run_search(queries: &[String], images: bool, ctx: &mut Ctx, granted
         return json!({"ok": false, "error": limited});
     }
     let left_out = asked.split_off(paid);
-    let found = futures_util::future::join_all(asked.iter().map(|q| find(q, &ctx.conv_id))).await;
+    let found = futures_util::future::join_all(asked.iter().map(|q| in_time(SEARCH_TIME, find(q, &ctx.conv_id)))).await;
     if found.iter().all(|f| f.engines.is_empty() && f.blocked.is_empty()) {
         let error = found.iter().map(|f| f.error.clone()).find(|e| !e.is_empty());
         return json!({"ok": false, "error": error.unwrap_or_else(|| "search failed".into())});
     }
-    let pictures = if images || IMAGE_QUERY.is_match(&asked[0]) { image_hits(&asked[0]).await } else { Vec::new() };
+    let pictures = if images || IMAGE_QUERY.is_match(&asked[0]) { tokio::time::timeout(PICTURES_TIME, image_hits(&asked[0])).await.unwrap_or_default() } else { Vec::new() };
 
     // An engine that asks for a person is only worth a click when a question has no answer.
     let card = browser::needs_person(&ctx.conv_id, found.iter().filter(|f| f.rows.is_empty()).flat_map(|f| &f.closed));
@@ -617,7 +634,10 @@ pub async fn run_search(queries: &[String], images: bool, ctx: &mut Ctx, granted
         if asked.len() > 1 {
             lines.push(format!("== {q}"));
         }
-        if f.rows.is_empty() {
+        if f.late {
+            notes.push(late_note(q));
+            lines.push("(not answered in time)".into());
+        } else if f.rows.is_empty() {
             notes.push(nothing_note(q, &f.blocked));
             lines.push("(no result fits)".into());
         }
@@ -925,6 +945,17 @@ mod tests {
         let kept = chats.messages_get(who, "c".into()).await.unwrap();
         assert_eq!((kept.len(), &kept[1]["content"]), (5, &rows[1]["content"]));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_without_an_answer_in_time_never_holds_the_others() {
+        let quick = async { Found { rows: vec![json!({"title": "a"})], engines: vec!["Bing"], ..Found::default() } };
+        let found = tokio::join!(in_time(Duration::from_millis(50), quick), in_time(Duration::from_millis(50), std::future::pending()));
+        assert!(found.0.rows.len() == 1 && !found.0.late);
+        assert!(found.1.late && found.1.rows.is_empty() && found.1.error.starts_with("no answer within"));
+        assert!(late_note("uefn grass").contains("uefn grass") && !late_note("x").contains("Nothing found"));
+        // The tool answers before its call is stopped.
+        assert!((SEARCH_TIME + PICTURES_TIME).as_secs_f64() + 10.0 <= crate::mcp::limits::WEB_SEARCH_LIMIT_S);
     }
 
     #[test]

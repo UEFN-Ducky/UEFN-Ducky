@@ -126,6 +126,6 @@ mod tests {
         }
         assert!(gates::helper_refusal("ducky_feedback_card").is_some(), "a quick helper only reads");
         assert_eq!(gates::safe_tool_refusal(true, "ducky_feedback_card"), None);
-        assert_eq!(limits::call_limit("ducky_call_tool", "ducky_feedback_card", false), None);
+        assert_eq!(limits::call_limit("ducky_feedback_card", false), None);
     }
 }

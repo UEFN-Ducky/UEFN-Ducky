@@ -20,13 +20,15 @@ QUICK_READS = frozenset({
     "ducky_agent_inbox", "ducky_list_chats", "ducky_read_chat", "ducky_terminal_read_output",
     "ducky_terminal_list", "ducky_get_errors", "workspace_read_file", "workspace_read_files",
     "workspace_search", "workspace_find", "workspace_file_outline", "workspace_list_dir", "workspace_tree",
-    "workspace_git", "project_memory_list", "project_memory_get",
+    "workspace_git", "project_memory_list", "project_memory_get", "uefn_popups", "uefn_window_list",
 })
 QUICK_READ_LIMIT_S = 30.0
 # A Store plugin or nested MCP tool run through ducky_call_tool: Codex waits on an MCP call
 # forever, and 9 of 15 stuck calls on Oct 31 2026 were these. Long enough for a render or
-# a 3D generation; a tool that waits by design (WAITS_BY_DESIGN) has no limit.
-# ponytail: one limit for every plugin tool; a per-tool limit if a real tool needs longer.
+# a 3D generation; a tool that waits by design (WAITS_BY_DESIGN) has no limit. Every other tool
+# has this one too, also called directly: a tool on no list could hang for good (Jan 1 2027:
+# web_search and ducky_swarm_create took more than 5 min with nothing to end them).
+# ponytail: one limit for every such tool; a per-tool limit if a real tool needs longer.
 PLUGIN_CALL_LIMIT_S = 900.0
 # Epic's UEFN MCP (unreal__*) only gets a backstop here (EPIC_BACKSTOP_EXTRA_S): client_pool
 # gives each UEFN call its own deadline (epic_call_limit) and answers with why, without
@@ -59,6 +61,11 @@ FILE_WRITES = frozenset({"workspace_write_file", "workspace_edit_file", "workspa
 # Opening UEFN: 5 of these calls ran past 20 min on Dec 30 and 31 2026.
 UEFN_START_LIMIT_S = 1200.0
 UEFN_STARTS = frozenset({"ducky_restart_uefn", "ducky_launch_uefn"})
+# A web search: the tool answers first with what it has (Rust's tools_web/lookup.rs SEARCH_TIME).
+WEB_SEARCH_LIMIT_S = 120.0
+# Seating or starting chats: the work goes on past it, so a team is never left half built.
+TEAM_START_LIMIT_S = 300.0
+TEAM_STARTS = frozenset({"ducky_swarm_create", "ducky_recycle_member", "ducky_send_chat_message", "ducky_spawn_chat"})
 # Calls that wait by design (on the person, or a command / workflow / window with its own
 # timeout): still recorded where they wait, but not counted as an anonymous agent.stuck,
 # which said "stuck" 117 times a day for questions and test suites (Oct 25 2026).
@@ -67,13 +74,19 @@ WAITS_BY_DESIGN = frozenset({
     "ducky_wait_uefn_ready", "uefn_wait_window", "uefn_logs_wait", "fortnite_client_wait", "playtester_wait",
     "sandbox_image_build", "sandbox_stack_up", "sandbox_kube_apply", "sandbox_k8s_start", "sandbox_k8s_load",
     "sandbox_k8s", "sandbox_models",
+    # The person's feedback card, and Claude Code's Allow card.
+    "ducky_feedback_card", "ducky_permission_prompt",
     # They wait for the person's yes (ask_first.rs).
     "gmail_send", "gmail_draft_send", "gmail_reply", "gmail_forward", "gmail_trash", "gdrive_trash", "gdrive_share",
+    # And for their OK before their screen or mouse is taken (takeover.rs).
+    "ducky_ui_show", "ducky_walkthrough_run", "tour_workflow", "show_workflow", "uefn_window_click", "uefn_window_key",
+    "uefn_popup_press", "dismiss_uefn_modal", "ducky_app_popup_press", "fortnite_client_move", "ducky_app_popups",
 })
 
 
-def call_limit(name: str, inner: str) -> float | None:
-    """Seconds a call may take before it is stopped; None = no limit (it may wait by design)."""
+def call_limit(inner: str) -> float | None:
+    """Seconds a call of the tool ``inner`` may take before it is stopped, called directly or
+    through ducky_call_tool; None = no limit (it waits by design)."""
     if inner in QUICK_READS:
         return QUICK_READ_LIMIT_S
     if inner in QUICK_TOOLS:
@@ -86,12 +99,14 @@ def call_limit(name: str, inner: str) -> float | None:
         return FILE_WRITE_LIMIT_S
     if inner in UEFN_STARTS:
         return UEFN_START_LIMIT_S
+    if inner in TEAM_STARTS:
+        return TEAM_START_LIMIT_S
+    if inner == "web_search":
+        return WEB_SEARCH_LIMIT_S
     if inner.startswith("unreal__"):
         # Unreal Editor calls have no deadline of their own (a build or package runs long).
         return None if _epic_is_unreal_editor() else EPIC_HEAVY_LIMIT_S + EPIC_BACKSTOP_EXTRA_S
-    if name == "ducky_call_tool" and inner != name and inner not in WAITS_BY_DESIGN:
-        return PLUGIN_CALL_LIMIT_S
-    return None
+    return None if inner in WAITS_BY_DESIGN else PLUGIN_CALL_LIMIT_S
 
 
 def _epic_is_unreal_editor() -> bool:
@@ -260,6 +275,9 @@ def timed_out_message(inner: str, limit: float) -> str:
     if inner in UEFN_STARTS:
         return (f"{inner} did not answer within {limit:.0f} s: UEFN may still be opening. Call uefn_popups, then "
                 "ducky_wait_uefn_ready. Do not start it again while its window is there.")
+    if inner in TEAM_STARTS:
+        return (f"{inner} did not answer within {limit:.0f} s: the chats may still be starting. Look with "
+                "ducky_agent_list before you send it again, or they start twice.")
     return (f"{inner} did not answer within {limit:.0f} s and was stopped. If this chat asked "
             "the person a question, tools wait for that answer first. Otherwise call it once "
             "more; if it stops again, carry on without it and tell the person.")

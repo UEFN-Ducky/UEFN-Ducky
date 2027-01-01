@@ -103,7 +103,7 @@ fn current_writer(writing: &Writing, identity: &Value, tool: &str) -> Map<String
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    tokio::task::spawn_blocking(work).await.map_err(|stopped| stopped.to_string())?
+    crate::bridge::stuck_watch::blocking(work).await.map_err(|stopped| stopped.to_string())?
 }
 
 fn allowed(decision: Result<Decision, WriteError>) -> Result<(), String> {

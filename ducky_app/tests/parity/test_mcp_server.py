@@ -236,7 +236,8 @@ def test_a_tool_server_error(client) -> None:
     ("workspace_read_file", {}), ("skill_search", {}), ("execute_python", {}), ("unreal__call_tool", {}),
     ("ducky_call_tool", {"name": "blender_render"}), ("ducky_call_tool", {"name": "ducky_ask_user"}),
     ("ducky_ask_user", {}), ("workspace_find", {}), ("workspace_compile_verse", {}),
-    ("ducky_call_tool", {"name": "workspace_push_verse_changes"}),
+    ("ducky_call_tool", {"name": "workspace_push_verse_changes"}), ("ducky_list_tasks", {}), ("web_search", {}),
+    ("ducky_swarm_create", {}), ("uefn_popups", {}), ("ducky_permission_prompt", {}), ("ducky_ui_show", {}),
 ])
 def test_limits_and_refusals_match(name, arguments, tool_server) -> None:
     """A call past its limit hears the same words from both (Python's own deadline answers
@@ -251,7 +252,7 @@ def test_limits_and_refusals_match(name, arguments, tool_server) -> None:
     # this worker's cache would give Python's unreal__ calls no limit.
     epic.invalidate_epic_mcp_probe()
     inner = arguments.get("name") if name == "ducky_call_tool" else name
-    limit = call_limits.call_limit(name, inner)
+    limit = call_limits.call_limit(inner)
     backend = RustBackend(exe)
     try:
         status, reply = backend.request("/__rs/mcp/limit", {"name": name, "arguments": arguments})

@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::turn::state::RUNS;
 use crate::api::Api;
+use crate::bridge::stuck_watch;
 use crate::panel_rest::ui_rpc;
 use crate::store::pyjson::{dumps, pystr, truthy};
 use crate::store::chat_messages::Save;
@@ -201,15 +202,19 @@ async fn ask_until(api: &Api, cleaned: Vec<Value>, title: &str, conv: &str, unti
     };
     api.publish(vec![event]);
     wake_lead(&payload, &rid, &cleaned).await;
-    let mut out = loop {
-        if let Some(out) = ui_rpc::wait(&rid, left().map_or(LEG, |left| left.min(LEG))).await {
-            break out;
-        }
-        // False: they answered in this very moment, and the next wait hands that over.
-        if left().is_some_and(|left| left.is_zero()) && ui_rpc::expire(api, &rid, NOBODY).await {
-            api.publish(vec![json!({"type": "ui_rpc_settled", "request_id": rid})]);
+    let answer = async {
+        loop {
+            if let Some(out) = ui_rpc::wait(&rid, left().map_or(LEG, |left| left.min(LEG))).await {
+                break out;
+            }
+            // False: they answered in this very moment, and the next wait hands that over.
+            if left().is_some_and(|left| left.is_zero()) && ui_rpc::expire(api, &rid, NOBODY).await {
+                api.publish(vec![json!({"type": "ui_rpc_settled", "request_id": rid})]);
+            }
         }
     };
+    // The person's time, not the call's: no tool's limit ends it under its open card.
+    let mut out = stuck_watch::while_the_person_decides(answer).await;
     let answered = match out.as_object_mut().filter(|o| !o.get("error").is_some_and(truthy)) {
         Some(fields) => {
             fields.insert("questions".into(), Value::Array(cleaned));
@@ -451,7 +456,7 @@ pub async fn approve_program_tool(who: &Value, tool: &'static str, args: &Value)
     let kv = Kv::open().await;
     let handle = tokio::runtime::Handle::current();
     // The rules read ducky.db blocking; the card waits on the broker.
-    let approved = tokio::task::spawn_blocking(move || {
+    let approved = stuck_watch::blocking(move || {
         if !always_asks(tool, &args) && crate::tools::panel::permission::allows_everything(&kv, &conv) {
             return true;
         }
@@ -473,7 +478,7 @@ pub async fn on_card(who: &Value, decide: impl FnOnce(crate::tools::panel::permi
     let Some(api) = app() else { return Err(NO_CARD.into()) };
     let conv = asking_chat(who);
     let handle = tokio::runtime::Handle::current();
-    let asked = tokio::task::spawn_blocking(move || {
+    let asked = stuck_watch::blocking(move || {
         let card = |questions: Value, title: &str| match normalize(&questions) {
             Ok(cleaned) => handle.block_on(ask_until(api, cleaned, title, &conv, || RUNS.cards_until(&conv))),
             Err(err) => json!({"error": err}),
@@ -491,7 +496,7 @@ pub async fn lend_outside_folder(who: &Value, path: &str) -> Result<(), String> 
     let kv = Kv::open().await;
     let handle = tokio::runtime::Handle::current();
     // The rules read and write ducky.db blocking; the card waits on the broker.
-    let asked = tokio::task::spawn_blocking(move || {
+    let asked = stuck_watch::blocking(move || {
         let card = |questions: Value, title: &str| match (api, normalize(&questions)) {
             (Some(api), Ok(cleaned)) => handle.block_on(ask(api, cleaned, title, &conv)),
             (None, _) => json!({"error": NO_CARD}),
@@ -547,7 +552,7 @@ async fn ducky_permission_prompt(args: Value, who: Value) -> Value {
     let kv = Kv::open().await;
     let handle = tokio::runtime::Handle::current();
     // The rules read and write ducky.db blocking; the card waits on the broker.
-    let decided = tokio::task::spawn_blocking(move || {
+    let decided = stuck_watch::blocking(move || {
         let card = |questions: Value, title: &str| match normalize(&questions) {
             Ok(cleaned) => handle.block_on(ask(api, cleaned, title, &conv)),
             Err(err) => json!({"error": err}),

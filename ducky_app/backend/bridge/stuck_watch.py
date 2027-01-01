@@ -51,7 +51,7 @@ async def _watched(work: asyncio.Future[Any], name: str, thread: dict[str, Any],
         from backend.agent.toolsets import effective_tool_name
 
         inner = effective_tool_name(name, arguments if isinstance(arguments, dict) else {})
-    limit = call_limits.call_limit(name, inner)
+    limit = call_limits.call_limit(inner)
     first = _first_check(inner, limit, arguments)
     began = time.monotonic()
     try:

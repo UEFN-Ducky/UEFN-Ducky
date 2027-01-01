@@ -27,11 +27,30 @@ pub const NORMAL_TIME_S: &[(&str, f64)] = &[
     ("workspace_push_verse_changes", 240.0),
     ("ducky_restart_uefn", 300.0),
     ("ducky_launch_uefn", 300.0),
+    // Makers: a sound, a picture, a video, a download. Dec 31 2026: 14 of 29 calls counted as
+    // hangs were these.
+    ("codex_sound", MAKER_TIME_S),
+    ("codex_image", MAKER_TIME_S),
+    ("ducky_generate_image", MAKER_TIME_S),
+    ("imk_export_sequence", MAKER_TIME_S),
+    ("sandbox_setup", MAKER_TIME_S),
+    ("sandbox_clone", MAKER_TIME_S),
+    ("sandbox_fetch", MAKER_TIME_S),
 ];
+const MAKER_TIME_S: f64 = 600.0;
 /// An Epic UEFN call answers at its own deadline: its first check waits that long plus this.
 pub const EPIC_GRACE_S: f64 = 15.0;
 const KEEP_DAYS_S: f64 = 30.0 * 86400.0;
 const KEEP_ROWS: i64 = 200;
+
+/// How long a healthy run of `inner` may take: [`NORMAL_TIME_S`], a Meshy model or a City
+/// Builder street net, or a sandbox tool's own time. Never under [`STUCK_REPORT_S`].
+fn normal_time(inner: &str) -> f64 {
+    let listed = NORMAL_TIME_S.iter().find(|(tool, _)| *tool == inner).map(|(_, seconds)| *seconds);
+    let model = || ["meshy_", "road_network_"].iter().any(|plugin| inner.starts_with(plugin)).then_some(MAKER_TIME_S);
+    let sandbox = || crate::mcp::catalog::sandbox_tool(inner).map(|tool| tool.timeout_s as f64);
+    listed.or_else(model).or_else(sandbox).unwrap_or_default().max(STUCK_REPORT_S)
+}
 
 /// `_first_check`: when a call still running is recorded.
 pub fn first_check(inner: &str, limit: Option<f64>, arguments: &Value) -> f64 {
@@ -47,7 +66,7 @@ pub fn first_check(inner: &str, limit: Option<f64>, arguments: &Value) -> f64 {
     if limits::waits_for(inner, arguments) {
         return limits::WAIT_LIMIT_S;
     }
-    let normal = NORMAL_TIME_S.iter().find(|(tool, _)| *tool == inner).map_or(STUCK_REPORT_S, |(_, seconds)| *seconds);
+    let normal = normal_time(inner);
     limit.map_or(normal, |limit| limit.min(normal))
 }
 
@@ -126,6 +145,27 @@ pub async fn while_the_person_decides<F: Future>(answer: F) -> F::Output {
     answer.await
 }
 
+/// `spawn_blocking` for the blocking half of a tool call: a card that half puts up stops the
+/// call's clock too ([`while_the_person_decides`]), which a thread of its own would not know of.
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    let asked = ASKED.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || match asked {
+        Some(asked) => ASKED.sync_scope(asked, work),
+        None => work(),
+    })
+    .await
+}
+
+/// `work` as a task of its own: it goes on to its end also when the call that waits for it is
+/// stopped at its limit, so nothing is left half done.
+pub async fn to_its_end<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    match ASKED.try_with(Arc::clone) {
+        Ok(asked) => tokio::spawn(ASKED.scope(asked, work)),
+        Err(_) => tokio::spawn(work),
+    }
+    .await
+}
+
 /// Await `work` until it has run `seconds` of its own time since `began`; None: not done yet.
 async fn until<F: Future<Output = Value>>(mut work: Pin<&mut F>, asked: &Asked, began: Instant, seconds: f64) -> Option<Value> {
     let limit = Duration::from_secs_f64(seconds);
@@ -199,6 +239,37 @@ mod tests {
         assert_eq!(while_the_person_decides(async { 7 }).await, 7);
     }
 
+    #[tokio::test]
+    async fn a_card_shown_from_a_thread_stops_the_clock_and_work_of_its_own_goes_on() {
+        let run = |work: Pin<Box<dyn Future<Output = Value> + Send>>| async move {
+            let asked: Arc<Asked> = Arc::default();
+            let mut work = std::pin::pin!(ASKED.scope(Arc::clone(&asked), work));
+            until(work.as_mut(), &asked, Instant::now(), 0.5).await
+        };
+        // The card waits on a blocking thread, as a file write's does.
+        let asks = Box::pin(async {
+            let handle = tokio::runtime::Handle::current();
+            let card = move || handle.block_on(while_the_person_decides(async { tokio::time::sleep(Duration::from_millis(900)).await }));
+            blocking(card).await.unwrap();
+            json!("written")
+        });
+        assert_eq!(run(asks).await, Some(json!("written")));
+        // Stopped at its limit, the work is done all the same.
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let starts = Box::pin(async move {
+            let seats = async move {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                let _ = tell.send("started");
+                json!("late")
+            };
+            to_its_end(seats).await.unwrap()
+        });
+        assert_eq!(run(starts).await, None);
+        assert_eq!(told.await, Ok("started"));
+        // Outside a watched call both only run.
+        assert_eq!((blocking(|| 7).await.unwrap(), to_its_end(async { 8 }).await.unwrap()), (7, 8));
+    }
+
     #[test]
     fn the_first_check_is_the_limit_or_two_minutes_and_epic_gets_its_deadline() {
         assert_eq!(first_check("workspace_read_file", Some(30.0), &json!({})), 30.0);
@@ -219,6 +290,11 @@ mod tests {
             assert_eq!(first_check(start, None, &json!({})), 300.0);
             assert_eq!(first_check(start, Some(900.0), &json!({})), 300.0);
         }
+        for maker in ["codex_sound", "codex_image", "ducky_generate_image", "imk_export_sequence", "meshy_text_to_3d", "road_network_pcg_build", "sandbox_setup", "sandbox_fetch", "sandbox_volume_attach"] {
+            assert_eq!(first_check(maker, Some(900.0), &json!({})), 600.0, "{maker}");
+        }
+        assert_eq!(first_check("sandbox_copy_in", Some(900.0), &json!({})), 300.0, "a sandbox tool's own time");
+        assert_eq!(first_check("sandbox_stats", Some(900.0), &json!({})), STUCK_REPORT_S, "never sooner");
         // No call gets a new limit: a shorter one of its own still ends it there.
         assert_eq!(first_check("ducky_restart_uefn", Some(200.0), &json!({})), 200.0);
         // Every other tool keeps the two-minute check.
