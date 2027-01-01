@@ -59,8 +59,17 @@ export function requestOpenPluginUiTab(
  * window: what shows in them doesn't take the keyboard. */
 const agentsTabs = new Set<string>();
 
+/** The tab of each panel (`plugin:<id>:<panel>`) an agent last worked in. */
+const lastWorked = new Map<string, string>();
+
 export function noteAgentsTab(tabId: string): void {
   agentsTabs.add(tabId);
+  lastWorked.set(tabId.split("~")[0], tabId);
+}
+
+/** Where an agent last worked in this panel ("" when none did since Ducky started). */
+export function lastAgentsTab(pluginId: string, panelId: string): string {
+  return lastWorked.get(`plugin:${pluginId}:${panelId}`) ?? "";
 }
 
 export function isAgentsTab(tabId: string): boolean {

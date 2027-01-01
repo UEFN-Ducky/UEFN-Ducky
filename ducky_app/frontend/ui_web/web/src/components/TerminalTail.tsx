@@ -36,6 +36,9 @@ export function TerminalTail({
 }) {
   const ref = useRef<HTMLPreElement | null>(null);
   const follow = useRef(true);
+  // A terminal Ducky closed after the run: the button says so instead of doing nothing.
+  const [gone, setGone] = useState("");
+  const closed = gone !== "" && gone === sessionId;
   const text = tailText(output);
   useEffect(() => {
     if (open && ref.current && follow.current) ref.current.scrollTop = ref.current.scrollHeight;
@@ -51,11 +54,12 @@ export function TerminalTail({
               type="button"
               className="chat-workflow-run-term-open"
               tabIndex={open ? 0 : -1}
-              onClick={() => requestOpenTerminalTab(sessionId)}
-              title="Open this terminal in a tab"
+              disabled={closed}
+              onClick={() => void requestOpenTerminalTab(sessionId).then((shown) => { if (!shown) setGone(sessionId); })}
+              title={closed ? "This terminal was closed after the command. Its output is below." : "Open this terminal in a tab"}
             >
               <TerminalGlyph />
-              Open terminal
+              {closed ? "Terminal closed" : "Open terminal"}
             </button>
           ) : null}
         </div>
@@ -74,8 +78,8 @@ export function TerminalTail({
   );
 }
 
-/** What a finished terminal command printed, from its tool result (an object or its JSON text). */
-export function terminalRunOutput(result: unknown): string {
+/** A terminal run's result as an object, null when it isn't one. */
+function runRecord(result: unknown): Record<string, unknown> | null {
   let value = result;
   if (Array.isArray(value)) {
     // MCP content blocks: [{type: "text", text: "{...}"}]
@@ -86,11 +90,22 @@ export function terminalRunOutput(result: unknown): string {
     try {
       value = JSON.parse(value);
     } catch {
-      return "";
+      return null;
     }
   }
-  if (!value || typeof value !== "object") return "";
-  const rec = value as Record<string, unknown>;
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+/** The terminal a run was in, when its result names it (a sandbox run does). */
+export function terminalRunSession(result: unknown): string {
+  const id = runRecord(result)?.session_id;
+  return typeof id === "string" ? id : "";
+}
+
+/** What a finished terminal command printed, from its tool result (an object or its JSON text). */
+export function terminalRunOutput(result: unknown): string {
+  const rec = runRecord(result);
+  if (!rec) return "";
   for (const key of ["output_tail", "output_so_far", "output", "stdout"]) {
     const text = rec[key];
     if (typeof text === "string" && tailText(text).trim()) return text;

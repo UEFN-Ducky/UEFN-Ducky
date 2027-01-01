@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const chatToolView = vi.hoisted(() =>
   vi.fn(async (tools: string[], paths: string[]) => ({
-    tools: Object.fromEntries(tools.map((t) => [t, t.startsWith("imk_")
+    tools: Object.fromEntries(tools.map((t) => [t, t.startsWith("browser_")
+      ? { plugin_id: "browser", label: "Web Browser", panel_id: "browser", panel_title: "Browser" }
+      : t.startsWith("imk_")
       ? { plugin_id: "island-media-kit", label: "Island Media Kit", panel_id: "main", panel_title: "Media Kit" }
       : {}])),
     media: paths.filter((p) => /\.(mp4|png)$/.test(p)).map((p) => {
@@ -14,20 +16,23 @@ const chatToolView = vi.hoisted(() =>
   })),
 );
 const openTab = vi.hoisted(() => vi.fn());
+const openPage = vi.hoisted(() => vi.fn());
+const worked = vi.hoisted(() => ({ tab: "" }));
 const openRoute = vi.hoisted(() => vi.fn(() => ({ ok: true })));
 
 vi.mock("../../hooks/usePanelApi", () => ({ getApi: () => ({ chat_tool_view: chatToolView }) }));
-vi.mock("../../plugin-ui/openPluginUiTab", () => ({ requestOpenPluginUiTab: openTab }));
+vi.mock("../../plugin-ui/openPluginUiTab", () => ({ requestOpenPluginUiTab: openTab, lastAgentsTab: () => worked.tab }));
+vi.mock("../../plugin-ui/openPluginPage", async (real) => ({ ...(await real<object>()), openPluginPage: openPage }));
 vi.mock("../../navigation/openPanelRoute", () => ({ openPanelRoute: openRoute }));
 vi.mock("../../hooks/usePluginContributions", () => ({
-  usePluginContributions: () => ({ ui_panels: [{ plugin_id: "island-media-kit", id: "main", title: "Media Kit", entry: "ui/index.html" }] }),
+  usePluginContributions: () => ({ ui_panels: [{ plugin_id: "island-media-kit", id: "main", title: "Media Kit", entry: "ui/index.html" }, { plugin_id: "browser", id: "browser", title: "Browser", entry: "ui/index.html" }] }),
 }));
 
 import type { ChatMessage } from "../../types/panel";
 import type { ActivityItem } from "../../utils/chatMessageGroups";
 import { resetToolViewCache } from "../../hooks/useToolView";
 import { ToolViewStrip } from "./ToolInlineView";
-import { toolViewSpec } from "./toolView";
+import { toolPage, toolViewSpec } from "./toolView";
 
 afterEach(() => {
   cleanup();
@@ -71,6 +76,38 @@ describe("tool results in the chat", () => {
     expect(openTab).toHaveBeenCalledWith("island-media-kit", "main", "Media Kit");
     expect(document.querySelector("video")).toBeNull();
     expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("Open Web Browser goes to the page the agent used last, not to the first Browser tab", async () => {
+    const page = (id: string, url: string) => ({ ok: true, url, pane_id: `plugin:browser:browser~a1::${id}`, chat_view: { title: "UT", open: { panel: "browser" } } });
+    render(<ToolViewStrip items={[
+      call("1", "mcp__uefn__browser_open", { url: "localhost:1" }, page("t1", "http://localhost:1")),
+      call("2", "mcp__uefn__browser_open", { url: "localhost:2" }, page("t2", "http://localhost:2")),
+      call("3", "mcp__uefn__browser_read", {}, { ok: true, text: "hi" }),
+    ]} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open Web Browser/ }));
+    expect(openPage).toHaveBeenCalledWith({ pane: "plugin:browser:browser~a1::t2", url: "http://localhost:2" }, "Browser");
+    expect(openTab).not.toHaveBeenCalled();
+  });
+
+  it("while the Browser still works, Open goes to the tab an agent last worked in", async () => {
+    worked.tab = "plugin:browser:browser~a1";
+    render(<ToolViewStrip items={[call("1", "browser_open", { url: "localhost:1" }, "", "running")]} />);
+    fireEvent.click(await screen.findByText("Web Browser · working…"));
+    expect(openPage).toHaveBeenCalledWith({ pane: "plugin:browser:browser~a1", url: "" }, "Browser");
+    worked.tab = "";
+  });
+
+  it("reads the page from a cut result, a chat_view or the arguments, and takes no other text for one", () => {
+    expect(toolPage({}, '{"ok": true, "pane_id": "plugin:browser:browser::t1", "text": "cut off he')?.pane).toBe("plugin:browser:browser::t1");
+    expect(toolPage({}, { chat_view: { open: { panel: "browser", pane_id: "plugin:browser:browser~b2" } } })?.pane).toBe("plugin:browser:browser~b2");
+    expect(toolPage({ pane_id: "plugin:browser:browser::t4" }, "")?.pane).toBe("plugin:browser:browser::t4");
+    expect(toolPage({ pane_id: "main" }, { pane_id: 7 })).toBeNull();
+  });
+
+  it("an agent that read a picture shows that picture, and reading text shows none", () => {
+    expect(toolViewSpec("view_file", { AbsolutePath: "C:/a/browser_page_1.png" }, "ok")?.media).toEqual(["C:/a/browser_page_1.png"]);
+    expect(toolViewSpec("Read", { file_path: "C:/a/notes.md" }, "see C:/a/x.png")).toBeNull();
   });
 
   it("says the plugin is working while its call runs, and Open goes to navigate's place", async () => {

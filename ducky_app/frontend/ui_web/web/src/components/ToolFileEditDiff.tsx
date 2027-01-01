@@ -153,8 +153,15 @@ export function ToolFileEditDiff({ edit, onOpenFile, defaultExpanded = false, lo
   const replay = (e: MouseEvent | KeyboardEvent) => {
     e.stopPropagation();
     setPopup(false);
-    if (full) verseEditor?.startReplay(full);
-    else void ensureFull().then((got) => (got ? verseEditor?.startReplay(got) : undefined));
+    // No editor for it (the file is gone, a cleared sandbox) or its texts didn't load: the
+    // changes show here instead of a press that does nothing.
+    const show = () => (inline ? setExpanded(true) : setPopup(true));
+    const walk = (got: FileEditData | null) => {
+      if (!got) return show();
+      void Promise.resolve(verseEditor?.startReplay(got)).then((shown) => { if (shown === false) show(); });
+    };
+    if (full) walk(full);
+    else void ensureFull().then(walk);
   };
 
   const stats = hasChanges ? (

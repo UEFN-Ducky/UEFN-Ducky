@@ -4,7 +4,9 @@
  * and, for ducky_ui_navigate, the place its Open button goes. Pure parsing; the links and
  * the owning plugin come from hooks/useToolView.
  */
+import type { PluginPage } from "../../plugin-ui/openPluginPage";
 import type { RichBlock } from "../../types/richContent";
+import { toolFiles } from "../../utils/agentActivity";
 
 export type ToolViewNavigate = { route: string; itemId: string; label: string };
 
@@ -31,6 +33,10 @@ const LOOKUP_TOOLS = new Set([
   "workspace_read_file", "workspace_read_files", "workspace_file_outline", "workspace_git",
 ]);
 
+/** Agents' own file readers: reading a picture shows that picture on the row. */
+const READ_TOOLS = new Set(["read", "read_file", "view_file"]);
+const PICTURE_EXT = /\.(png|jpe?g|webp|gif|bmp|svg)$/i;
+
 const ROUTE_LABELS: Record<string, string> = {
   settings: "Settings",
   "settings.store": "the Store",
@@ -52,6 +58,7 @@ const ROUTE_LABELS: Record<string, string> = {
   files: "Files",
   changes: "the Ledger",
   workflows: "Workflows",
+  sandbox: "the Sandbox",
   skills_studio: "Skills studio",
   terminals: "Terminals",
   plans: "Plans",
@@ -142,11 +149,34 @@ function routeLabel(route: string, itemId: string, title: string): string {
   return ROUTE_LABELS[route] ?? route;
 }
 
+const PANE = /^plugin:[a-z0-9_-]+:[a-z0-9_-]+(?:~[a-z0-9]{1,12})?(?:::[\w-]+)?$/i;
+/** `"pane_id": "plugin:…"` in a result cut on screen or packed as text in text, which doesn't parse. */
+const PANE_IN_TEXT = /\\*"pane_id\\*"\s*:\s*\\*"(plugin:[^"\\]+)/;
+
+/** The page a plugin's tool worked on, from its result (`pane_id`, `url`) or, while it runs or when
+ *  the result doesn't say, from its arguments. Null: the tool names no page. */
+export function toolPage(args: Record<string, unknown>, result: unknown): PluginPage | null {
+  const parsed = parseToolResult(result);
+  const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  const view = obj.chat_view && typeof obj.chat_view === "object" ? (obj.chat_view as { open?: { pane_id?: unknown } }) : {};
+  const inText = typeof result === "string" ? PANE_IN_TEXT.exec(result)?.[1] : undefined;
+  const pane = [obj.pane_id, view.open?.pane_id, inText, args.pane_id].find((v): v is string => typeof v === "string" && PANE.test(v));
+  if (!pane) return null;
+  const url = [obj.url, args.url].find((v): v is string => typeof v === "string" && !!v.trim()) ?? "";
+  return { pane, url: url.trim() };
+}
+
 /** The card's view, or null when it has nothing to add to the plain row. */
 export function toolViewSpec(toolName: string, args: Record<string, unknown>, result: unknown): ToolViewSpec | null {
   const name = bareToolName(toolName);
   // A picture the agent looked at shows only inside its own row; a file search shows none.
   if (LOOKUP_TOOLS.has(name)) return null;
+  if (READ_TOOLS.has(name.toLowerCase())) {
+    const path = toolFiles(name, args)[0]?.path ?? "";
+    return PICTURE_EXT.test(path) && isMediaPath(path)
+      ? { title: "", media: [path], blocks: [], openPanel: "", openLabel: "", navigate: null }
+      : null;
+  }
   const parsed = parseToolResult(result);
   const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
   if (name === "ducky_ui_navigate") {

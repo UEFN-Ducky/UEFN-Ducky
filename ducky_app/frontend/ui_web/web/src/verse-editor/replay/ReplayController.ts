@@ -92,14 +92,14 @@ export class ReplayController {
     return this.runToken === token ? ed : undefined;
   }
 
-  /** Entry point for the replay button. */
-  startFromEdit(edit: FileEditData): void {
+  /** Entry point for the replay button. False when no editor came up for the file (it is gone, or
+   *  isn't one the editor shows): the caller shows the changes another way. */
+  async startFromEdit(edit: FileEditData): Promise<boolean> {
     const { path, steps } = buildReplaySteps(edit);
-    if (!path) return;
-    void this.start(path, steps);
+    return path ? this.start(path, steps) : false;
   }
 
-  private async start(path: string, steps: ReplayStep[]): Promise<void> {
+  private async start(path: string, steps: ReplayStep[]): Promise<boolean> {
     this.stopTimer();
     this.clearDecorations();
     const token = ++this.runToken;
@@ -118,11 +118,16 @@ export class ReplayController {
     this.requestSplit?.();
 
     const ed = await this.waitForEditor(path, token);
-    if (this.runToken !== token) return; // superseded by a newer replay / stopped
-    if (!ed || steps.length === 0) return; // overlay stays up so the user can close it
+    if (this.runToken !== token) return true; // superseded by a newer replay / stopped
+    if (!ed) {
+      this.stop();
+      return false;
+    }
+    if (steps.length === 0) return true; // overlay stays up so the user can close it
 
     this.renderStep(0);
     this.play();
+    return true;
   }
 
   private renderStep(i: number) {

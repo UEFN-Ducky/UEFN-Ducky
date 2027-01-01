@@ -19,6 +19,7 @@ import { dismissCompletionAlert, useCompletionAlertChatIds } from "../hooks/useC
 import { onApiReady } from "../hooks/onApiReady";
 import { registerOpenChatReference } from "../navigation/openChatReference";
 import { registerOpenSettingsEditorTab } from "../navigation/openSettingsTab";
+import { useOpenTabsHere } from "../navigation/openTabsHere";
 import { useOpenPluginTabsHere } from "../plugin-ui/openPluginTabsHere";
 import { openPluginIds, PluginShellBootBridge } from "../plugin-ui/shellBoot";
 import { VerseEditorProvider, useVerseEditorOptional } from "../verse-editor";
@@ -48,7 +49,7 @@ import { DEFAULT_TERMINAL_SHELL, type TerminalShell } from "../terminal/types";
 import { getTerminalsEnabled } from "../contexts/TerminalsSettingsContext";
 import { useDuckyCatalog } from "../components/ducky/DuckyCatalogContext";
 import { DuckyProfileModal, type DuckyProfileModalMode } from "../components/ducky/DuckyProfileModal";
-import { setProjectContentRoot } from "../verse-editor/utils/isVerseFile";
+import { setProjectContentRoot, setProjectFolder } from "../verse-editor/utils/isVerseFile";
 
 interface FocusViewProps {
   focusId: string;
@@ -89,6 +90,7 @@ function FocusViewContent({ focusId }: FocusViewProps) {
     toggleGroupLockInLayout,
     notifyMainFocusTabActive,
     restartTerminalTab,
+    openTerminalSession,
     spawnAndOpen,
   } = useFocusWindowTabs(focusId, titleParam);
 
@@ -116,10 +118,12 @@ function FocusViewContent({ focusId }: FocusViewProps) {
     [openTab],
   );
   useOpenPluginTabsHere(openTab);
+  useOpenTabsHere(openTab, openFileTab, openTerminalSession);
 
   useEffect(() => {
     return onApiReady((api) => {
       void api.get_project_info().then((info) => {
+        setProjectFolder(info.path);
         setProjectContentRoot(info.content_root);
         setProjectPath(info.path || "");
       });

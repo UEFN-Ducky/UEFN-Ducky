@@ -22,7 +22,8 @@ export function RichFileLink({ path, label, onOpenFile, line }: RichFileLinkProp
     <button
       type="button"
       className="rich-file-link"
-      onClick={() => onOpenFile(norm, display, line !== undefined ? { line } : undefined)}
+      // The tab is named after the file, never after the link's own words ("a.verse:12").
+      onClick={() => onOpenFile(norm, basename(norm), line !== undefined ? { line } : undefined)}
       title={norm}
     >
       <span className="rich-file-link-icon">

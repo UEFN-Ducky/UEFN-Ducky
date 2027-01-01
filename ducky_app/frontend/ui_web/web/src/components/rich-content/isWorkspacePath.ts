@@ -1,4 +1,4 @@
-import { isFolderProject } from "../../verse-editor/utils/isVerseFile";
+import { isFolderProject, projectRelativePath } from "../../verse-editor/utils/isVerseFile";
 
 const WORKSPACE_PATH_RE =
   /^(?:content\/)?(?:verse|textures|materials|blueprints|audio|meshes|ui|plugins)[/\\]/i;
@@ -28,6 +28,8 @@ export function localFilePath(href: string): string | null {
 
 export function normalizeWorkspacePath(path: string): string {
   let p = path.replace(/\\/g, "/").trim();
+  // A full path (`C:/…`, `abs:C:/…`): adding Content/ in front made it a file that isn't there.
+  if (/^(?:abs:|ext:|ws:|[a-z]:\/)/i.test(p)) return projectRelativePath(p);
   if (p.startsWith("/")) return p;
   if (isFolderProject()) return p.replace(/^\.\//, "");
   if (/^[^/]+\.verse$/i.test(p)) p = `Verse/${p}`;

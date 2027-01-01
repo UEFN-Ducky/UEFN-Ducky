@@ -1,4 +1,4 @@
-import { isFolderProject } from "../../verse-editor/utils/isVerseFile";
+import { isFolderProject, pathInOpenProject } from "../../verse-editor/utils/isVerseFile";
 import { localFilePath } from "./isWorkspacePath";
 
 export type RichRefKind =
@@ -90,8 +90,16 @@ export function classifyRichRef(raw: string): RichRef {
   }
   const lined = text.match(PATH_LINE);
   const target = lined ? lined[1] : text;
-  // A full path on this PC is not a project file: show it in File Explorer.
+  // A full path inside the open project is that file; any other on this PC shows in File Explorer.
   const local = localFilePath(target);
+  const inside = local && /\.\w+$/.test(local) ? pathInOpenProject(local) : null;
+  if (inside) {
+    const verse = /\.verse/i.test(inside);
+    return withOpen(
+      { text, kind: verse ? "verse" : "file", label: verse ? "Verse file" : "Project file" },
+      { type: "file", path: inside, ...(lined ? { line: Number(lined[2]) } : {}) },
+    );
+  }
   if (local) return withOpen({ text, kind: "file", label: "File on this PC" }, { type: "local", path: local });
   if (text.startsWith("@") || text === "Props") {
     return withOpen({ text, kind: "keyword", label: text.startsWith("@") ? "Verse specifier" : "Editable field" });

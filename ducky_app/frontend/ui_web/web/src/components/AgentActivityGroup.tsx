@@ -250,6 +250,7 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
                 convId={convId}
                 captureKeys={captureAskKeys}
                 embedded
+                startOpen={toolCount === 1}
                 onOpenChat={onOpenChat}
                 onStopLinked={onStopLinked}
                 onOpenFile={onOpenFile}

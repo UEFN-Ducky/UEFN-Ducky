@@ -58,7 +58,8 @@ interface VerseEditorContextValue {
   replayController: ReplayController;
 
   /** Start a stepped, controllable replay of a past agent edit (replay button). */
-  startReplay: (edit: FileEditData) => void;
+  /** False when the file couldn't be shown in an editor. */
+  startReplay: (edit: FileEditData) => Promise<boolean>;
 
   dirtyPaths: Set<string>;
 

@@ -1,6 +1,7 @@
 import { Icons } from "../../../icons/Icons";
 import { ToolPresenterView } from "../../tool-presenters/ToolPresenterView";
 import { resolveToolPresenterBlocks } from "../../tool-presenters/resolveToolPresenter";
+import { SearchHits } from "../SearchHits";
 import type { ToolCardBodyProps } from "../toolCardTypes";
 
 function isEffectivelyEmpty(str: string): boolean {
@@ -185,6 +186,8 @@ export function SearchBody({
                 isSuccess={isSuccess}
                 onOpenFile={onOpenFile}
               />
+            ) : onOpenFile && !registry ? (
+              <SearchHits text={resultText} onOpenFile={onOpenFile} />
             ) : (
               <pre className="tool-card-search-result-pre">{resultText}</pre>
             )}

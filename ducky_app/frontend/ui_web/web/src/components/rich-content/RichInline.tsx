@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { OpenFileHandler } from "../../types/richContent";
-import { basename } from "../../verse-editor/utils/isVerseFile";
+import { basename, pathInOpenProject } from "../../verse-editor/utils/isVerseFile";
 import { isWorkspaceFilePath, localFilePath, normalizeWorkspacePath } from "./isWorkspacePath";
 import { RichCodeBlock } from "./RichCodeBlock";
 import { onActivateKey } from "./RichCodeChip";
@@ -38,6 +38,15 @@ export function RichLink({ href = "", children, onOpenFile }: {
   // Before the reference chips, whose `file:` form is a project file. Not on a phone: the
   // Explorer window would open on the PC.
   const local = localFilePath(href);
+  const inside = local && onOpenFile && /\.\w+$/.test(local) ? pathInOpenProject(local) : null;
+  if (inside && onOpenFile) {
+    const run = () => onOpenFile(inside, basename(inside));
+    return (
+      <span role="button" tabIndex={0} className="rich-md-link" title={inside} onClick={run} onKeyDown={onActivateKey(run)}>
+        {children}
+      </span>
+    );
+  }
   if (local) {
     if (isRemote()) return <span className="rich-md-link rich-md-link--static" title={local}>{children}</span>;
     const run = () => void getApi()?.open_path_in_explorer?.(local);

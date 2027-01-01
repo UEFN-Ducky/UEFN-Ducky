@@ -47,6 +47,49 @@ describe("Show me in a thought group", () => {
   });
 });
 
+describe("opening what a tool worked on", () => {
+  const openGroup = () => fireEvent.click(document.querySelector(".agent-activity-group-header")!);
+
+  it("one tool: one press shows it, and Open brings up its file at the line read", () => {
+    const onOpenFile = vi.fn();
+    render(
+      <ChatCollapseScopeProvider scope="one-tool">
+        <AgentActivityGroup items={[tool("a", "Read", { file_path: "C:/box/web/uwindow.js", offset: 40, limit: 20 })]} onOpenFile={onOpenFile} />
+      </ChatCollapseScopeProvider>,
+    );
+    openGroup();
+    expect(document.querySelector(".tool-execution-card-toggle")?.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Open uwindow.js in a tab" }));
+    expect(onOpenFile).toHaveBeenCalledWith("C:/box/web/uwindow.js", "uwindow.js", { line: 40 });
+  });
+
+  it("several tools stay folded rows, and a read that failed or a deleted file has nothing to open", () => {
+    render(
+      <ChatCollapseScopeProvider scope="two-tools">
+        <AgentActivityGroup
+          items={[tool("a", "Read", { file_path: "C:/a.ts" }, "error"), tool("b", "workspace_delete_file", { path: "b.ts" })]}
+          onOpenFile={vi.fn()}
+        />
+      </ChatCollapseScopeProvider>,
+    );
+    openGroup();
+    const rows = [...document.querySelectorAll(".tool-execution-card-toggle")];
+    expect(rows.map((row) => row.getAttribute("aria-expanded"))).toEqual(["false", "false"]);
+    expect(screen.queryByRole("button", { name: /in a tab/ })).toBeNull();
+  });
+
+  it("a read of several files lists each as a link", () => {
+    const onOpenFile = vi.fn();
+    render(
+      <ChatCollapseScopeProvider scope="many-files">
+        <AgentActivityGroup items={[tool("a", "mcp__uefn__workspace_read_files", { paths: ["C:/r/a.ts", "C:/r/b.ts"] })]} onOpenFile={onOpenFile} />
+      </ChatCollapseScopeProvider>,
+    );
+    openGroup();
+    fireEvent.click(screen.getByRole("button", { name: "b.ts" }));
+    expect(onOpenFile).toHaveBeenCalledWith("abs:C:/r/b.ts", "b.ts", undefined);
+  });
+});
 
 describe("a step reads like talk", () => {
   const thought = (text: string): ActivityItem => ({ kind: "thinking", id: "th", text });

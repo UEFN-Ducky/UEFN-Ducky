@@ -133,6 +133,18 @@ const fileContentPresenter: ToolPresenter = ({ resultText, arguments: args }) =>
   return blocks;
 };
 
+const MAX_FOUND_FILES = 60;
+
+/** workspace_find: each file found is a link. */
+const foundFilesPresenter: ToolPresenter = ({ resultText }) => {
+  const data = unwrapData(parseResultJson(resultText)) as { files?: unknown } | null;
+  const files = (Array.isArray(data?.files) ? data.files : []).filter((f): f is string => typeof f === "string" && !!f.trim());
+  if (files.length === 0) return null;
+  const blocks: RichBlock[] = files.slice(0, MAX_FOUND_FILES).map((path) => ({ type: "file_link", path }));
+  if (files.length > MAX_FOUND_FILES) blocks.push({ type: "paragraph", text: `+${files.length - MAX_FOUND_FILES} more` });
+  return blocks;
+};
+
 const assetListPresenter: ToolPresenter = ({ resultText }) => {
   const data = unwrapData(parseResultJson(resultText));
   let rows: Record<string, unknown>[] = [];
@@ -202,6 +214,7 @@ const verseErrorsPresenter: ToolPresenter = ({ resultText, onOpenFile }) => {
       type: "file_link",
       path: filePath,
       label: line ? `${filePath}:${line}` : filePath,
+      ...(line ? { line } : {}),
     });
   }
   return blocks;
@@ -246,6 +259,7 @@ const PRESENTERS: Record<string, ToolPresenter> = {
   inspect_verse_device: inspectPresenter,
   inspect_creative_device: inspectPresenter,
   workspace_read_file: fileContentPresenter,
+  workspace_find: foundFilesPresenter,
   list_assets: assetListPresenter,
   search_assets: assetListPresenter,
   workspace_list_verse_errors: verseErrorsPresenter,

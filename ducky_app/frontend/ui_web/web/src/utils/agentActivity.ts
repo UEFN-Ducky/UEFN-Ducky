@@ -403,6 +403,31 @@ const FILE_EDIT_TOOLS = new Set([
   "ducky_plugin_delete_file",
 ]);
 
+/** Edits whose file isn't there afterwards, or whose path is inside a plugin's own folder. */
+const NO_FILE_TO_OPEN = new Set(["workspace_move_file", "workspace_delete_file", "ducky_plugin_edit_file", "ducky_plugin_write_file", "ducky_plugin_delete_file", "ducky_plugin_read_file"]);
+
+export type ToolFile = { path: string; line?: number };
+
+/** The files a tool row is about, for its Open button: what it read, looked at or wrote, and
+ *  the line it began at. Empty for every other tool. */
+export function toolFiles(name: string, args: Record<string, unknown>): ToolFile[] {
+  const lower = stripMcpServerPrefix(name).toLowerCase();
+  const one = (from: Record<string, unknown>): ToolFile | null => {
+    const path = pickToolPath(from);
+    const line = posInt(from.start_line ?? from.StartLine ?? from.line_start ?? from.offset);
+    return path ? { path, ...(line && line > 1 ? { line } : {}) } : null;
+  };
+  if (MULTI_READ_TOOLS.has(lower)) {
+    const list = Array.isArray(args.paths) ? args.paths : Array.isArray(args.files) ? args.files : [];
+    return list
+      .map((entry) => (typeof entry === "string" ? one({ path: entry }) : entry && typeof entry === "object" ? one(entry as Record<string, unknown>) : null))
+      .filter((file): file is ToolFile => file !== null);
+  }
+  if (NO_FILE_TO_OPEN.has(lower) || !(lower === "view_image" || FILE_READ_TOOLS.has(lower) || FILE_EDIT_TOOLS.has(lower))) return [];
+  const file = one(args);
+  return file ? [file] : [];
+}
+
 /** Concise target detail shown inline on EVERY ToolExecutionCard row (running & finished):
  *  `Header.tsx #L1-450`, `"pattern" in src`, `git status`, `media.png`, etc. */
 export function toolCardDetail(name: string, args: Record<string, unknown>): string {

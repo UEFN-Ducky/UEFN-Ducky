@@ -18,8 +18,8 @@ import { walkthroughStepsFromTool } from "./tool-cards/bodies/WalkthroughBody";
 import { replayShowMe, showMeLabel, showMeRequestFromTool } from "./tool-cards/bodies/ShowMeBody";
 import { isLookAtPicture, isPictureSearch, resolveToolCategory, webToolIcon } from "./tool-cards/toolCategories";
 import { ToolInlineView, ToolOpenChip, openTargetFor } from "./tool-cards/ToolInlineView";
-import { bareToolName, hasViewContent, toolViewSpec } from "./tool-cards/toolView";
-import { FinishedTerminalTail, LiveTerminalTail, terminalRunOutput } from "./TerminalTail";
+import { bareToolName, hasViewContent, toolPage, toolViewSpec } from "./tool-cards/toolView";
+import { FinishedTerminalTail, LiveTerminalTail, terminalRunOutput, terminalRunSession } from "./TerminalTail";
 import { useToolOwners } from "../hooks/useToolView";
 import { usePluginContributions } from "../hooks/usePluginContributions";
 import { runAgentWalkthrough } from "../walkthrough/agentWalkthrough";
@@ -34,10 +34,12 @@ import {
   linkedAgentFromToolResult,
   pendingLinkedFromChatTool,
 } from "../utils/linkedAgents";
-import { formatToolDuration, humanToolLabel, isWebLookupTool, toolCardDetail, webToolLabel } from "../utils/agentActivity";
+import { formatToolDuration, humanToolLabel, isWebLookupTool, shortPathName, toolCardDetail, toolFiles, webToolLabel } from "../utils/agentActivity";
 import { fmtCompactTokens } from "../utils/contextFormat";
 import { unwrapCodingAgentTool } from "../utils/unwrapCodingAgentTool";
 import { effectiveFileEdits } from "../utils/fileEditDiff";
+import { basename } from "../verse-editor/utils/isVerseFile";
+import { RichFileLink } from "./rich-content/RichFileLink";
 
 type LoadFileEdits = (convId: string, rowId: number | null, toolCallId?: string) =>
   Promise<{ ok: boolean; fileEdits?: FileEditData[]; error?: string }>;
@@ -138,6 +140,8 @@ interface ToolExecutionCardProps {
   externalAgent?: boolean;
   /** Nested inside an activity accordion — denser chrome, no outer margin. */
   embedded?: boolean;
+  /** The only tool of an opened group: one press shows what it did, not a second folded row. */
+  startOpen?: boolean;
 }
 
 function formatPayload(value: unknown): string {
@@ -198,6 +202,7 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
   liveLinkedAgents = [],
   externalAgent = false,
   embedded = false,
+  startOpen = false,
 }: ToolExecutionCardProps) {
   const target = useToolActivityTarget(convId);
   const toolId = toolActivityId(intent.tool);
@@ -293,7 +298,26 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
     () => (isRunning || !isSuccess ? null : toolViewSpec(meta.name, meta.arguments || {}, meta.result)),
     [isRunning, isSuccess, meta.name, meta.arguments, meta.result],
   );
-  const openTarget = useMemo(() => openTargetFor(viewSpec, owner, pluginContrib), [viewSpec, owner, pluginContrib]);
+  const page = useMemo(() => toolPage(meta.arguments || {}, meta.result), [meta.arguments, meta.result]);
+  // What it read or looked at: one file opens from the row, several are listed in the card.
+  const files = useMemo(
+    () => (isSuccess && onOpenFile ? toolFiles(meta.name, meta.arguments || {}) : []),
+    [isSuccess, onOpenFile, meta.name, meta.arguments],
+  );
+  const openTarget = useMemo(() => {
+    const target = openTargetFor(viewSpec, owner, pluginContrib, page);
+    if (target || files.length !== 1 || !onOpenFile) return target;
+    const { path, line } = files[0];
+    const name = basename(path);
+    return {
+      key: `file:${path}`,
+      name,
+      label: `Open ${name}`,
+      title: `Open ${shortPathName(path)} in a tab`,
+      icon: <Icons.File />,
+      open: () => onOpenFile(path, name, line ? { line } : undefined),
+    };
+  }, [viewSpec, owner, pluginContrib, page, files, onOpenFile]);
   const playShowMeAgain = (e: MouseEvent | KeyboardEvent) => {
     e.stopPropagation();
     if (showMe) void replayShowMe(showMe);
@@ -301,7 +325,7 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
   const [walkthroughBusy, setWalkthroughBusy] = useState(false);
 
   const collapseScope = useChatCollapseScope();
-  const [expanded, setExpanded] = useChatCollapseState(chatCollapseKey(collapseScope, "tool-card"), false);
+  const [expanded, setExpanded] = useChatCollapseState(chatCollapseKey(collapseScope, "tool-card"), startOpen);
   const [minimized, setMinimized] = useChatCollapseState(chatCollapseKey(collapseScope, "tool-card-min"), false);
   const [bulkOpen, setBulkOpen] = useChatCollapseState(chatCollapseKey(collapseScope, "bulk-file-edits"), false);
   const bulkEdits = COMMAND_TOOL.test(meta.name) && fileEdits.length > BULK_SHELL_EDIT_THRESHOLD;
@@ -548,7 +572,7 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
         {finishedTerminalOutput ? (
           <FinishedTerminalTail
             output={finishedTerminalOutput}
-            sessionId={bareName === "ducky_terminal_run" ? String(meta.arguments?.session_id ?? "") : ""}
+            sessionId={String(meta.arguments?.session_id ?? "") || terminalRunSession(meta.result)}
           />
         ) : null}
 
@@ -668,6 +692,14 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
                   Skipped — this exact call already ran this turn, so it was not repeated. The result is unchanged.
                 </div>
               ) : !hideArgsForFileEdit && !isCancelled ? (
+                <>
+                {files.length > 1 ? (
+                  <div className="tool-inline-files">
+                    {files.map((file, i) => (
+                      <RichFileLink key={`${i}-${file.path}`} path={file.path} line={file.line} onOpenFile={onOpenFile} />
+                    ))}
+                  </div>
+                ) : null}
                 <Body
                   toolName={meta.name}
                   args={meta.arguments}
@@ -680,6 +712,7 @@ export const ToolExecutionCard = memo(function ToolExecutionCard({
                   hint={!isRunning ? meta.hint : undefined}
                   onOpenFile={onOpenFile}
                 />
+                </>
               ) : null}
               {truncated && convId && !isRunning && !isCancelled && !isGuardBlocked ? (
                 <FullResultButton convId={convId} rowId={result?.id} tool={result?.tool} onLoaded={setWhole} />

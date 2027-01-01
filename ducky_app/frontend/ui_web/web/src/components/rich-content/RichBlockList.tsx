@@ -65,7 +65,7 @@ export function RichBlockView({ block, onOpenFile, collapsePath }: RichBlockView
     case "key_value":
       return <RichKeyValue pairs={block.pairs} />;
     case "file_link":
-      return <RichFileLink path={block.path} label={block.label} onOpenFile={onOpenFile} />;
+      return <RichFileLink path={block.path} label={block.label} line={block.line} onOpenFile={onOpenFile} />;
     case "ducky_link":
       return (
         <button

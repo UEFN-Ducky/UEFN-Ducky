@@ -9,23 +9,27 @@ import { resolvePluginHeaderIcon } from "../../hooks/pluginHeaderActions";
 import { usePluginContributions, type PluginContributions } from "../../hooks/usePluginContributions";
 import { useMediaLinks, useToolOwners, type MediaLink, type ToolOwner } from "../../hooks/useToolView";
 import { openPanelRoute } from "../../navigation/openPanelRoute";
-import { requestOpenPluginUiTab } from "../../plugin-ui/openPluginUiTab";
+import { openPluginPage, tabOfPane, type PluginPage } from "../../plugin-ui/openPluginPage";
+import { lastAgentsTab, requestOpenPluginUiTab } from "../../plugin-ui/openPluginUiTab";
+import { parsePluginUiTabId } from "../../plugin-ui/types";
 import { unwrapCodingAgentTool } from "../../utils/unwrapCodingAgentTool";
 import type { ActivityItem } from "../../utils/chatMessageGroups";
 import { MediaLightbox, type LightboxItem } from "../MediaLightbox";
 import { PreviewImage } from "../PreviewImage";
 import { RichBlockList } from "../rich-content/RichBlockList";
-import { bareToolName, toolViewSpec, type ToolViewSpec } from "./toolView";
+import { bareToolName, toolPage, toolViewSpec, type ToolViewSpec } from "./toolView";
 
 export type OpenTarget = { key: string; name: string; label: string; title: string; icon: ReactNode; open: () => void };
 
 const PLAYABLE = new Set(["image", "svg", "video", "audio"]);
 
-/** Where the card's Open button goes: ducky_ui_navigate's place, else the plugin's panel. */
+/** Where the card's Open button goes: ducky_ui_navigate's place, else the plugin's panel, in the
+ *  tab and on the page the tool worked on (*page*) when it names one. */
 export function openTargetFor(
   spec: ToolViewSpec | null,
   owner: ToolOwner | null,
   contrib: PluginContributions,
+  page: PluginPage | null = null,
 ): OpenTarget | null {
   const nav = spec?.navigate;
   if (nav) {
@@ -52,7 +56,8 @@ export function openTargetFor(
     };
   }
   if (!owner) return null;
-  const panelId = spec?.openPanel || owner.panel_id;
+  const own = page?.pane.toLowerCase().startsWith(`plugin:${owner.plugin_id.toLowerCase()}:`) ? page : null;
+  const panelId = (own && parsePluginUiTabId(tabOfPane(own.pane))?.panelId) || spec?.openPanel || owner.panel_id;
   const panel = contrib.ui_panels.find((p) => p.plugin_id === owner.plugin_id && p.id === panelId);
   if (!panel) return null;
   return {
@@ -61,7 +66,13 @@ export function openTargetFor(
     label: spec?.openLabel || `Open ${owner.label}`,
     title: `Open ${panel.title || owner.label} in a tab`,
     icon: resolvePluginHeaderIcon(panel.icon),
-    open: () => requestOpenPluginUiTab(owner.plugin_id, panel.id, panel.title),
+    open: () => {
+      // No page named (it still runs, or the tool has none): the tab an agent last worked in.
+      const worked = own ? "" : lastAgentsTab(owner.plugin_id, panel.id);
+      if (own) openPluginPage(own, panel.title);
+      else if (worked) openPluginPage({ pane: worked, url: "" }, panel.title);
+      else requestOpenPluginUiTab(owner.plugin_id, panel.id, panel.title);
+    },
   };
 }
 
@@ -206,14 +217,16 @@ export function ToolViewStrip({ items }: { items: ActivityItem[] }) {
     const out: Array<OpenTarget & { busy: boolean }> = [];
     const seen = new Map<string, number>();
     for (const { call, spec } of specs) {
-      const target = openTargetFor(spec, owners[call.name] ?? null, contrib);
+      const page = toolPage(call.args, call.result);
+      const target = openTargetFor(spec, owners[call.name] ?? null, contrib, page);
       if (!target) continue;
       const at = seen.get(target.key);
       if (at === undefined) {
         seen.set(target.key, out.length);
         out.push({ ...target, busy: call.running });
-      } else if (call.running) {
-        out[at] = { ...out[at], busy: true };
+      } else {
+        // One button per plugin: it opens the last page the group worked on, not the first.
+        out[at] = { ...(page ? target : out[at]), busy: out[at].busy || call.running };
       }
     }
     return out;

@@ -164,7 +164,7 @@ export function useFocusWindowTabs(initialFocusId: string, initialTitle: string)
 
   editorRef.current = editor;
 
-  const { restartTerminalTab, spawnAndOpen, parkTerminalTab, killTerminalTab, reopenTerminalTab, parkedTabs } =
+  const { restartTerminalTab, spawnAndOpen, parkTerminalTab, killTerminalTab, reopenTerminalTab, openTerminalSession, parkedTabs } =
     useTerminalTabs(editor);
 
   const { confirm } = useConfirmModal();
@@ -688,6 +688,8 @@ export function useFocusWindowTabs(initialFocusId: string, initialTitle: string)
     notifyMainFocusTabActive,
 
     restartTerminalTab,
+
+    openTerminalSession,
 
     spawnAndOpen,
 

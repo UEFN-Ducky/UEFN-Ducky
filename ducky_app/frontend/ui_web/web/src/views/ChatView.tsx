@@ -723,7 +723,7 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
     openTerminalSession,
   } = useTerminalTabs(editor);
 
-  useEffect(() => registerOpenTerminalTab((sessionId) => void openTerminalSession(sessionId)), [openTerminalSession]);
+  useEffect(() => registerOpenTerminalTab(openTerminalSession), [openTerminalSession]);
 
   const [unsavedPrompt, setUnsavedPrompt] = useState<{
     tabId: string;

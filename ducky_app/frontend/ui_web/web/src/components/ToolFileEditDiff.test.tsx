@@ -5,8 +5,9 @@ import { ToolFileEditDiff } from "./ToolFileEditDiff";
 import { ChatCollapseScopeProvider } from "../hooks/useChatCollapseState";
 import * as diff from "../utils/fileEditDiff";
 
-vi.mock("../verse-editor/VerseEditorProvider", () => ({ useVerseEditorOptional: () => null }));
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+const editor = vi.hoisted(() => ({ now: null as null | { startReplay: (edit: unknown) => Promise<boolean> } }));
+vi.mock("../verse-editor/VerseEditorProvider", () => ({ useVerseEditorOptional: () => editor.now }));
+afterEach(() => { cleanup(); vi.restoreAllMocks(); editor.now = null; });
 
 describe("chat file edit cards", () => {
   const edit = { path: "test.verse", before: "unchanged\nold", after: "unchanged\nnew", linesAdded: 1, linesRemoved: 1, kind: "write" as const };
@@ -40,6 +41,20 @@ describe("chat file edit cards", () => {
     fireEvent.click(view.getByRole("link"));
     expect(onOpenFile).toHaveBeenCalledWith("test.verse", "test.verse", { line: 2 });
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("Walk through plays in the editor, and shows the changes here when no editor can show the file", async () => {
+    const startReplay = vi.fn(async () => true);
+    editor.now = { startReplay };
+    const view = render(<ChatCollapseScopeProvider scope="walk"><ToolFileEditDiff edit={edit} /></ChatCollapseScopeProvider>);
+    const walk = () => fireEvent.click(view.getByRole("button", { name: /Walk through/ }));
+    walk();
+    expect(startReplay).toHaveBeenCalledWith(edit);
+    await Promise.resolve();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    startReplay.mockResolvedValue(false);
+    walk();
+    expect((await screen.findByRole("dialog")).textContent).toContain("new");
   });
 
   it("still renders an initially expanded review inline", () => {

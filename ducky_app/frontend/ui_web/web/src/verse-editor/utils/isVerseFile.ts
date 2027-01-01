@@ -67,6 +67,46 @@ export function subscribeContentRoot(listener: () => void): () => void {
   };
 }
 
+/** The open project's folder, `/` between its parts and none at the end; "" with no project. */
+let projectFolder = "";
+
+export function setProjectFolder(path: string | null | undefined): void {
+  projectFolder = (path ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+const WINDOWS_FULL = /^(?:[a-z]:\/|\/\/[^/]+\/)/i;
+/** On Linux and macOS a full path starts like `/Content/x` does: only the system's own folders count. */
+const UNIX_FULL = /^\/(?:home|Users|root|tmp|var|private|opt|mnt|media|srv|Volumes)\//;
+
+/** The full path in `C:/a/b`, `abs:C:/a/b` or `/home/me/b`; null for a project-relative or `ext:` path. */
+function fullPathIn(path: string): string | null {
+  const p = path.trim().replace(/\\/g, "/");
+  const bare = p.toLowerCase().startsWith(ABS_PATH_PREFIX) ? p.slice(ABS_PATH_PREFIX.length) : p;
+  const inProject = bare.startsWith("/") && !!projectFolder && bare.startsWith(`${projectFolder}/`);
+  return WINDOWS_FULL.test(bare) || UNIX_FULL.test(bare) || inProject ? bare : null;
+}
+
+export function isFullPath(path: string): boolean {
+  return fullPathIn(path) !== null;
+}
+
+/** A full path as the tree names that file: project-relative inside the open project (so it opens in
+ * the same, editable tab), else `abs:` (read-only). An agent's edits and results carry full paths. */
+function treePathOf(full: string): string {
+  if (projectFolder && full.toLowerCase().startsWith(`${projectFolder.toLowerCase()}/`)) {
+    const rel = full.slice(projectFolder.length + 1).replace(/^\/+/, "");
+    if (rel && (isFolderProject() || /^content\//i.test(rel))) return rel;
+  }
+  return `${ABS_PATH_PREFIX}${full}`;
+}
+
+/** The project-relative path of a full path inside the open project, else null. */
+export function pathInOpenProject(path: string): string | null {
+  const full = fullPathIn(path);
+  const tree = full ? treePathOf(full) : ABS_PATH_PREFIX;
+  return tree.startsWith(ABS_PATH_PREFIX) ? null : tree;
+}
+
 /** False until project info has arrived once (the tree waits for it on first load). */
 export function isContentRootKnown(): boolean {
   return contentRootKnown;
@@ -258,6 +298,8 @@ export function normPath(path: string): string {
 
 /** Canonical registry key — Content-relative or abs:/ws: workspace paths. */
 export function registryKey(path: string): string {
+  const full = fullPathIn(path);
+  if (full) return normPath(treePathOf(full));
   const p = normPath(path).replace(/^\/+/, "");
   if (
     p.startsWith(ABS_PATH_PREFIX) ||
@@ -275,8 +317,11 @@ export function registryKey(path: string): string {
   return p;
 }
 
-/** Project-relative path with Content/ prefix (preserves on-disk segment casing). */
+/** Project-relative path with Content/ prefix (preserves on-disk segment casing); `abs:` for a
+ * full path outside the open project. */
 export function projectRelativePath(path: string): string {
+  const full = fullPathIn(path);
+  if (full) return treePathOf(full);
   let p = path.replace(/\\/g, "/").replace(/^\/+/, "");
   const lower = p.toLowerCase();
   if (

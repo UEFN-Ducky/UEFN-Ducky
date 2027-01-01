@@ -4,7 +4,7 @@ import { onApiReady } from "./onApiReady";
 import { subscribePanelPush } from "./usePanelPushBus";
 import { observeProjectRoot } from "./projectSwitchController";
 import type { ProjectInfo } from "../types/panel";
-import { setProjectContentRoot } from "../verse-editor/utils/isVerseFile";
+import { setProjectContentRoot, setProjectFolder } from "../verse-editor/utils/isVerseFile";
 import { setProjectFlavor } from "../components/ProjectFlavorIcon";
 import { setVisibleInterval } from "../utils/visibleInterval";
 
@@ -23,6 +23,7 @@ function applyProjectInfo(
   appliedRef.current = info;
   observeProjectRoot(info.path ?? "");
   // Before the tree re-renders: a folder project's Content pane is the folder itself.
+  setProjectFolder(info.path);
   setProjectContentRoot(info.content_root);
   // The Content pane's icon (an older backend sends only the kind).
   setProjectFlavor(info.path ? info.flavor || info.kind || "uefn" : "");

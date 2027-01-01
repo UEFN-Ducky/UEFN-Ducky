@@ -4,10 +4,12 @@ import {
   isFolderProject,
   isLockedProjectFile,
   isWorkspaceLockedFile,
+  pathInOpenProject,
   projectRelativePath,
   registryKey,
   registryLookupKeys,
   setProjectContentRoot,
+  setProjectFolder,
 } from "../verse-editor/utils/isVerseFile";
 import { ancestorDirPaths, fileMoveDest, parentDirPath, treePathDepth } from "./fileTreeDrag";
 import { fileTreeCreateItems } from "./sidebarContextMenuItems";
@@ -16,7 +18,37 @@ import { parseAskUserQuestions } from "../ask-user/types";
 import { classifyRichRef } from "../components/rich-content/classifyRichRef";
 import { normalizeWorkspacePath } from "../components/rich-content/isWorkspacePath";
 
-afterEach(() => setProjectContentRoot("Content"));
+afterEach(() => {
+  setProjectContentRoot("Content");
+  setProjectFolder("");
+});
+
+describe("full paths, as agents' edits and results carry them", () => {
+  it("are the same file as the tree's, in the same tab", () => {
+    setProjectFolder("C:\\Islands\\Knight\\");
+    for (const path of ["abs:C:/Islands/Knight/Content/Verse/a.verse", "c:\\islands\\knight\\Content\\Verse\\a.verse"]) {
+      expect(projectRelativePath(path)).toBe("Content/Verse/a.verse");
+      expect(registryKey(path)).toBe(registryKey("Verse/a.verse"));
+      expect(normalizeWorkspacePath(path)).toBe("Content/Verse/a.verse");
+    }
+    expect(classifyRichRef("C:/Islands/Knight/Content/Verse/a.verse:12").open).toEqual({ type: "file", path: "Content/Verse/a.verse", line: 12 });
+    setProjectContentRoot(".");
+    expect(projectRelativePath("C:/Islands/Knight/src/a.ts")).toBe("src/a.ts");
+  });
+
+  it("outside the project stay whole and read-only, never under Content/", () => {
+    setProjectFolder("C:/Islands/Knight");
+    expect(projectRelativePath("C:/box/web/uwindow.js")).toBe("abs:C:/box/web/uwindow.js");
+    expect(normalizeWorkspacePath("C:\\box\\web\\uwindow.js")).toBe("abs:C:/box/web/uwindow.js");
+    expect(projectRelativePath("abs:C:/Islands/Knight2/Content/a.verse")).toBe("abs:C:/Islands/Knight2/Content/a.verse");
+    expect(projectRelativePath("/home/me/app/a.ts")).toBe("abs:/home/me/app/a.ts");
+    expect(projectRelativePath("/Content/Verse/a.verse")).toBe("Content/Verse/a.verse");
+    expect(projectRelativePath("ext:c:/drop/a.ts")).toBe("ext:c:/drop/a.ts");
+    expect(pathInOpenProject("C:/box/a.ts")).toBeNull();
+    // An island's own files outside Content open read-only, as in the tree.
+    expect(projectRelativePath("C:/Islands/Knight/Knight.uefnproject")).toBe("abs:C:/Islands/Knight/Knight.uefnproject");
+  });
+});
 
 describe("island paths (unchanged)", () => {
   it("keeps the Content/ model", () => {

@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import { Icons } from "../../../icons/Icons";
 import { assetUrl } from "../../../remote/assetBase";
 import { mediaToken } from "../../../remote/remoteSocket";
+import { basename, isFullPath } from "../../../verse-editor/utils/isVerseFile";
+import { MediaLightbox } from "../../MediaLightbox";
 import { PreviewImage } from "../../PreviewImage";
 import type { ToolCardBodyProps } from "../toolCardTypes";
 
@@ -148,7 +150,9 @@ export function ScreenshotBody({
   showResult = true,
   isError,
   hint,
+  onOpenFile,
 }: ToolCardBodyProps) {
+  const [big, setBig] = useState<number | null>(null);
   const data = showResult ? parseScreenshotResult(resultText) : null;
   const mediaUrl = showResult ? pickScreenshotMediaUrl(data) : "";
   const base64 = showResult && !mediaUrl ? pickScreenshotBase64(data) : "";
@@ -174,13 +178,16 @@ export function ScreenshotBody({
     <div className="tool-card-screenshot-body">
       {showImage ? (
         <div className="tool-card-screenshot-frame tool-card-screenshot-frame--live">
-          <PreviewImage
-            src={src}
-            max={1280}
-            alt={path || "Screenshot"}
-            className="tool-card-screenshot-img"
-            onError={() => setImgFailed(true)}
-          />
+          <button type="button" className="tool-card-screenshot-open" title="Open big" onClick={() => setBig(0)}>
+            <PreviewImage
+              src={src}
+              max={1280}
+              alt={path || "Screenshot"}
+              className="tool-card-screenshot-img"
+              onError={() => setImgFailed(true)}
+            />
+          </button>
+          <MediaLightbox items={[{ kind: "image", name: basename(path) || "Screenshot", url: src }]} index={big} onClose={() => setBig(null)} />
           <div className="tool-card-screenshot-badge tool-card-screenshot-badge--ok">
             <span className="tool-card-screenshot-badge-dot" />
             Capture
@@ -198,9 +205,15 @@ export function ScreenshotBody({
       {showResult && path ? (
         <div className="tool-card-screenshot-path">
           <Icons.File />
-          <span className="tool-card-screenshot-path-text" title={path}>
-            {path}
-          </span>
+          {onOpenFile && isFullPath(path) ? (
+            <button type="button" className="tool-card-screenshot-path-text tool-card-screenshot-path-link" title={`Open ${path}`} onClick={() => onOpenFile(path, basename(path))}>
+              {path}
+            </button>
+          ) : (
+            <span className="tool-card-screenshot-path-text" title={path}>
+              {path}
+            </span>
+          )}
         </div>
       ) : null}
       {showResult && !src && !path && !isError ? (

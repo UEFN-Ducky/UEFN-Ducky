@@ -348,15 +348,26 @@ impl Project {
     }
 
     /// `_is_under_any_workspace_folder`: what an `abs:` path may name: a workspace root,
-    /// another project's content, or a chat's sandbox (its file links open, read-only, also
-    /// while no project is selected).
+    /// another project, or a chat's sandbox or attachments (a chat's file links open, read-only,
+    /// also while no project is selected).
     fn under_any_workspace(&self, target: &Path) -> Result<bool, String> {
         let sandboxes = self.sandboxes.get_or_init(|| sandbox_folders(&self.data_dir));
-        if sandboxes.iter().any(|folder| under(target, folder)) {
+        if sandboxes.iter().any(|folder| under(target, folder)) || self.chat_attachment(target) {
+            return Ok(true);
+        }
+        if self.root().is_ok_and(|root| under(target, root)) || self.known.roots().iter().any(|root| !root.trim().is_empty() && under(target, &resolve(Path::new(root)))) {
             return Ok(true);
         }
         let in_workspace = self.workspace()?.iter().any(|folder| under(target, Path::new(&folder.path)));
         Ok(in_workspace || self.under_other_project(target))
+    }
+
+    /// A file in a chat's `attachments` folder (`chats/projects/<project>/conversations/<chat>/attachments`):
+    /// the pictures and files its tool rows name. Nothing else of a chat.
+    fn chat_attachment(&self, target: &Path) -> bool {
+        let Ok(rest) = target.strip_prefix(resolve(&self.data_dir.join("chats").join("projects"))) else { return false };
+        let parts: Vec<_> = rest.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+        parts.len() > 4 && parts[1] == "conversations" && parts[3] == "attachments"
     }
 
     /// `_abs_to_content_rel`: the project-relative form of a full path (plain or `abs:`)
@@ -764,6 +775,14 @@ mod tests {
         assert_eq!(project.read(&dropped).unwrap()["content"], "s");
         let sandbox = format!("abs:{}", posix(&data.join("sandboxes").join("chat1").join("work").join("note.md")));
         assert_eq!(project.read(&sandbox).unwrap(), json!({"path": sandbox, "content": "n", "kind": "text", "mime": "text/markdown"}));
+        // A chat's attachments too, and nothing else of the chat.
+        temp.file("data/chats/projects/p/conversations/c1/attachments/shot.txt", "a");
+        temp.file("data/chats/projects/p/conversations/c1/chat.json", "{}");
+        let of_chat = |rel: &str| format!("abs:{}", posix(&data.join("chats/projects/p/conversations/c1").join(rel)));
+        assert_eq!(project.read(&of_chat("attachments/shot.txt")).unwrap()["content"], "a");
+        for refused in ["chat.json", "attachments/../chat.json"] {
+            assert!(project.read(&of_chat(refused)).unwrap_err().starts_with("Path escapes workspace folders"), "{refused}");
+        }
         // Text is read as Python reads it; full paths inside the project are its own.
         assert_eq!(project.read("src\\app.py").unwrap(), json!({"path": "src/app.py", "content": "print()\nx\ny\n", "kind": "text", "mime": "text/x-python"}));
         assert!(!project.locked(&posix(&repo.join("src"))) && !project.locked(&posix(&repo)) && project.locked(&outside) && project.locked("ws:0") && project.locked(ROOTS));
