@@ -220,7 +220,8 @@ def test_a_background_command_still_runs_by_the_same_rule(rust_store) -> None:
 def _same_shape(value: Any) -> Any:
     """A result without the ids and folders that differ by nature."""
     if isinstance(value, dict):
-        return {key: _same_shape(item) for key, item in value.items() if key not in _IGNORE}
+        # the saved answers are a Windows PC's: its shell stands for the one opened here
+        return {key: _SHELL if (key, item) == ("shell", "powershell") else _same_shape(item) for key, item in value.items() if key not in _IGNORE}
     if isinstance(value, list):
         return [_same_shape(item) for item in value]
     return value

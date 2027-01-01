@@ -122,7 +122,8 @@ mod disk {
         let named = |entry: fs::DirEntry| id_of(&entry.file_name().to_string_lossy()).map(|id| (id.to_string(), entry.path()));
         let mut found: Vec<(String, PathBuf)> = fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(named).collect();
         let date = |id: &str| id.split_once('-').map_or(String::new(), |(_state, date)| date.to_string());
-        found.sort_by_key(|(id, _path)| std::cmp::Reverse(date(id)));
+        // Two of one second by name: a folder lists its files in any order off Windows.
+        found.sort_by(|(a, _), (b, _)| date(b).cmp(&date(a)).then_with(|| a.cmp(b)));
         let row = |(id, path): (String, PathBuf)| {
             let body = read(&path);
             let written = fs::metadata(&path).and_then(|file| file.modified()).ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());

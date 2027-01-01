@@ -59,7 +59,7 @@ def _whisper_in_place(_rust: Any) -> str:
     from frontend.app_paths import resolve_app_data_dir
 
     if sys.platform != "win32":
-        return ""  # refused off Windows before looking
+        return "golden recorded on Windows; test_voice holds the refusal elsewhere"
     root = resolve_app_data_dir() / "tools" / "whisper" / "1.9.2"
     root.mkdir(parents=True, exist_ok=True)
     for name in ("whisper-server.exe", "ggml-silero-v5.1.2.bin", "whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll"):

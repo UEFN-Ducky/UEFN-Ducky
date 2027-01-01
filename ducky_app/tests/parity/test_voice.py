@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import io
+import sys
 import wave
 from typing import Any
 
@@ -89,6 +90,16 @@ def test_the_panel_methods_answer_the_same(rust_store, python) -> None:
         # Both backends keep one settings file: the next one starts from the defaults too.
         assert plain(python.call("save_voice_lane_settings", {"voice_reply_length": "short", "voice_live_model": ""}))[0] == 200
     theirs, ours = seen
+    # Which engines run is this PC's system, processor and language (voice/offline.rs tests the
+    # choice): those two come from here, the rest of the saved answer holds on every PC.
+    here = {key: ours[3][key] for key in ("available", "offer")}
+    theirs[3].update(here)
+    if sys.platform == "win32":
+        assert "whisper" in here["available"] and here["offer"] in here["available"], here
+    else:
+        assert here["offer"] == "" and "whisper" not in here["available"], here
+        refused = {"ok": False, "error": "Offline dictation installation requires Windows."}
+        assert plain(rust_store.call("voice_whisper_install", "whisper")) == [200, {"ok": True, "result": refused}]
     assert ours == theirs, f"\n rust   {ours}\n python {theirs}"
     # The desktop's own Settings page (REMOTE_DENY): Python's harness reaches it, Rust's HTTP never does.
     assert tuple(plain(python.call("voice_open_windows_settings", "ms-settings:anything"))) == (200, {"ok": True, "result": {"ok": False, "error": "unknown settings page"}})

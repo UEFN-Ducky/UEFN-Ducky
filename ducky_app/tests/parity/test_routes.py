@@ -52,7 +52,8 @@ SAMPLES: list[tuple[str, tuple[Any, ...]]] = [
     ("ui_rpc_pending_questions", ()),
 ]
 # Python's bodies are gone (Rust serves them alone): Rust must answer, Python must not.
-RUST_ONLY = {"list_folders", "list_conversations", "list_agent_profiles", "list_custom_verse_templates", "list_saved_agent_permissions"}
+RUST_ONLY = {"list_folders", "list_conversations", "list_agent_profiles", "list_custom_verse_templates", "list_saved_agent_permissions",
+             "ui_rpc_pending_questions"}
 
 
 def _ui_port_exe() -> Path | None:

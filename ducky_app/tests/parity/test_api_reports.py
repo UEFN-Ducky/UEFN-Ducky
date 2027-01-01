@@ -330,9 +330,11 @@ def test_a_crash_report_is_built_the_same(rust_store, python) -> None:
         assert status == 200, answer
         return answer
 
+    # The report names its start in local time: the recording's clock is the recording PC's.
+    here = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_PREVIOUS["started"]))
     built = []
     for case in _boot_cases():
-        theirs = python.old("build_report")
+        theirs = json.loads(json.dumps(python.old("build_report")).replace("Started 2026-11-18 06:06:40", f"Started {here}"))
         assert ours("boot_report", case) == theirs, case
         assert ours("ended_on_purpose", case) == python.old("ended"), case
         built.append(theirs)
