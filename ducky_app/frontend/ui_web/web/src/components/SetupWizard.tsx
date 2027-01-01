@@ -207,7 +207,7 @@ function WelcomeStep() {
         Anonymous usage counts only{" "}
         <HelpTip
           label="About usage counts"
-          text="Ducky sends anonymous usage counts (which features, which errors by code, how long it was open) under a random install id. Never your chats, files or project names. One switch in Settings → Permissions turns it off."
+          text="Ducky sends anonymous usage counts (which features, which errors by code, how long it was open, signed in or not) under a random install id. Never your chats, files or project names. One switch in Settings → Permissions turns it off."
         />
       </p>
     </div>

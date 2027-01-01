@@ -411,7 +411,7 @@ FIELD_META: dict[str, FieldMeta] = {
         "Send anonymous usage stats",
         "General",
         settable=True,
-        description="Counts which features you use and which errors happen, by code. Never your chats, files or project names.",
+        description="Counts which features you use, whether you are signed in (yes or no) and which errors happen, by code. Never your chats, files or project names.",
     ),
     "keep_plugin_outputs": FieldMeta(
         "Keep what plugins make in Storage",

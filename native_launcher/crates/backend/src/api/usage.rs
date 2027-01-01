@@ -4,7 +4,8 @@
 //! An event is a name and props from `usage_events.json` (enum words and bucket labels
 //! only; anything else is dropped before it is queued), kept in ducky.db (`events`, kind
 //! `usage_queue`) and sent in batches to the Store's `usage` route with a random install
-//! id. A batch never carries the account: no key, no cookie ([`Call::anonymous`]).
+//! id. A batch never carries the account: no key, no cookie ([`Call::anonymous`]), only
+//! whether one is signed in (`signedIn`, yes or no).
 //! The `usage_stats` setting is read for every event and every batch: off queues nothing
 //! and sends nothing.
 //!
@@ -364,7 +365,9 @@ pub async fn flush(api: &Api) -> bool {
     let batch = &groups[..groups.len().min(BATCH_MAX)];
     let wire = |part: &[(Value, Vec<i64>)]| Value::Array(part.iter().map(|(row, _)| row.clone()).collect());
     let ids = |part: &[(Value, Vec<i64>)]| part.iter().flat_map(|(_, ids)| ids.clone()).collect::<Vec<i64>>();
-    let mut body = json!({"installId": install_id(store).await, "appVersion": app_version(), "platform": platform(), "events": wire(batch)});
+    let login = account::login(store).await.unwrap_or_default();
+    let signed_in = truthy(&login["device_key"]) || truthy(&login["session_value"]);
+    let mut body = json!({"installId": install_id(store).await, "appVersion": app_version(), "platform": platform(), "signedIn": signed_in, "events": wire(batch)});
     let (sent, reason) = send(api, &body).await;
     if sent == "refused" && TOO_LARGE.contains(&reason.as_str()) && batch.len() > 1 {
         REFUSED.store(0, Ordering::Relaxed);

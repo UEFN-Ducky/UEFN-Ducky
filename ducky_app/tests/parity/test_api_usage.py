@@ -203,7 +203,8 @@ def test_a_queue_goes_out_as_one_batch_with_no_account_in_it(usage):
     assert call["path"] == ROUTE and call["headers"]["origin"] == usage.site.url
     assert not {"authorization", "cookie", "x-csrf-token"} & call["headers"].keys()
     body = call["body"]
-    assert list(body) == ["installId", "appVersion", "platform", "events"]
+    assert list(body) == ["installId", "appVersion", "platform", "signedIn", "events"]
+    assert body["signedIn"] is True  # a yes or no, never who
     assert len(body["installId"]) == 32 and int(body["installId"], 16) >= 0 and body["platform"] in ev.PLATFORMS
     assert body["events"] == [
         {"name": "feature.open", "props": {"tab": "chat"}, "ts": 100.5, "t0": 99.25, "n": 2},
