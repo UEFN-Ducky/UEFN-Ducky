@@ -33,3 +33,6 @@ d164d29d656439d4f62929793ca4359019851cdb:native_launcher/vendor/mxc-sdk/src/back
 1b3d41314814044742a68be89a18252d42679935:native_launcher/crates/backend/src/sandbox/ssh_door.rs:generic-api-key:672
 52726c3146a382ae2fec09b7c85642be868fbc2d:native_launcher/crates/backend/src/sandbox/vm/build/ssh.rs:private-key:217
 52726c3146a382ae2fec09b7c85642be868fbc2d:native_launcher/crates/backend/src/sandbox/vm/build/ssh.rs:private-key:280
+# feedback_card.rs test keys_never_reach_the_card_and_long_text_is_cut: a made-up
+# "abcdef123456" that the card must redact, never a credential.
+b811e885316039b06a3fa64340f7a5ed75eed97f:native_launcher/crates/backend/src/tools/panel/feedback_card.rs:generic-api-key:100
