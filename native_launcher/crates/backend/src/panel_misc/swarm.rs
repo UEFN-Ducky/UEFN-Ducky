@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use crate::agent::teams::swarm_create::{card, normalize_jobs};
 use crate::agent::teams::swarm_preview::{build_preview, Answers};
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as s, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -22,10 +22,6 @@ const PER_GROUP: i64 = 5;
 
 // ponytail: `swarm_create::listed_files` (Python's `_files`) is private; same regex here.
 static FILES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*(?:\*\*)?files(?:\*\*)?\s*:(?:\*\*)?\s*(.+)$").expect("files"));
-
-fn s(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
-}
 
 /// Python's `int(value or 0)` on an argument; `default` when absent.
 fn int(args: &Fields, name: &str, default: i64) -> Result<i64, String> {

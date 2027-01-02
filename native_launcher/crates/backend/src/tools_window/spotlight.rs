@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use super::{Hwnd, Win};
 use crate::sandbox::capture::{png, Picture};
-use crate::store::pyjson::repr;
+use crate::store::pyjson::{field_text as text_of, repr};
 
 const MIN_PX: f64 = 8.0;
 const RING: [u8; 3] = [124, 92, 255];
@@ -175,11 +175,6 @@ pub fn anchor_box(box_: &Value, win_w: i64, win_h: i64) -> Value {
     let (ax, ox) = if x + w / 2.0 <= width / 2.0 { ("left", x) } else { ("right", width - (x + w)) };
     let (ay, oy) = if y + h / 2.0 <= height / 2.0 { ("top", y) } else { ("bottom", height - (y + h)) };
     json!({"ax": ax, "ay": ay, "ox": ox, "oy": oy, "w": w, "h": h})
-}
-
-/// `str(step.get(key) or "")`.
-fn text_of(step: &Value, key: &str) -> String {
-    step.get(key).filter(|v| crate::store::pyjson::truthy(v)).map(crate::store::pyjson::pystr).unwrap_or_default()
 }
 
 fn spec_of(step: &Value, default_window: &str) -> String {

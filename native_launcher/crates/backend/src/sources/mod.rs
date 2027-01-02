@@ -19,15 +19,8 @@ use serde_json::{json, Value};
 
 use crate::api::project_paths::Known;
 use crate::api::{Api, Method, Reach};
-use crate::store::pyjson::{pystr, truthy};
-
-/// `str(value or "")`.
-pub(crate) fn text(value: Option<&Value>) -> String {
-    match value {
-        Some(value) if truthy(value) => pystr(value),
-        _ => String::new(),
-    }
-}
+pub(crate) use crate::store::pyjson::opt_text as text;
+use crate::store::pyjson::pystr;
 
 /// One contribution's rows (`project_sources` or `reference_sources`) from every host,
 /// once they have loaded their plugins; enabled plugins only, as the hosts list them.

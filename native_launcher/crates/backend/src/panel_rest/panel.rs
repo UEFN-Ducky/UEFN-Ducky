@@ -13,13 +13,9 @@ use serde_json::{json, Map, Value};
 
 use super::ui_rpc;
 use crate::api::Api;
-use crate::store::pyjson::{float, pystr, truthy};
+use crate::store::pyjson::{float, map_text as arg, pystr, truthy};
 
 type Fields = Map<String, Value>;
-
-fn arg(args: &Fields, key: &str) -> String {
-    args.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// A window answers a `ui_rpc_request`; the other windows close it (`ui_rpc_settled`), so
 /// an answer there can't land after this one.

@@ -15,17 +15,12 @@ use super::Api;
 use crate::store::history::{self, File, Version};
 use crate::store::ledger::hash;
 use crate::store::now;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, opt_text as text, truthy};
 
 type Fields = Map<String, Value>;
 
 /// Who wrote a version, as the list names it.
 const ATTRIBUTION: [&str; 8] = ["run_id", "conv_id", "profile_id", "ducky_name", "model", "tool", "group_id", "coding_agent"];
-
-/// `str(value or "")`.
-fn text(value: Option<&Value>) -> String {
-    value.filter(|value| truthy(value)).map(pystr).unwrap_or_default()
-}
 
 /// A text argument as it was sent.
 fn sent(args: &Fields, name: &str) -> String {

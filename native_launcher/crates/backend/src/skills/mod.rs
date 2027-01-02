@@ -31,6 +31,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method, Reach};
 use crate::search::indexer;
+pub(crate) use crate::store::pyjson::map_text as text_arg;
 use crate::store::pyjson::{int, pystr, truthy};
 use crate::store::Store;
 
@@ -49,10 +50,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("get_memory_settings", Method { run: |api, args| Box::pin(get_memory_settings(api, args)), reach: Reach::Anyone }),
     ]);
     all
-}
-
-pub(crate) fn text_arg(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// Run `work` off the async workers on one skills pass (one plugin-tree walk).

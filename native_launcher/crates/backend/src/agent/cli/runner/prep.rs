@@ -11,17 +11,13 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::files::paths::real_path;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as s, truthy};
 
 /// How much of a Claude session log is read: a long chat's log reaches 500+ MB.
 const LOG_TAIL: u64 = 400_000;
 pub const HISTORY_PREFIX_MAX_CHARS: usize = 6000;
 pub const PERMISSION_NOTE: &str =
     "[ducky:permissions] Allow everything is on for this chat: commands and file changes run without approval cards. Never ask the person to approve a command.\n\n";
-
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 /// `permission_note`: a line before the turn's message when the chat allows everything, so
 /// a lead stops asking the person to approve commands that are already allowed.

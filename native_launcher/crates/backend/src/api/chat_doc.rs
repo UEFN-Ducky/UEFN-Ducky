@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use serde_json::{json, Map, Value};
 
+pub(super) use crate::store::pyjson::text_or_empty as text;
 use crate::store::pyjson::{float, int, pystr, truthy};
 
 /// The duckies in the build: `(ids, the default style)` (`frontend/ducky_assets.py`).
@@ -21,11 +22,6 @@ pub(super) static BUNDLED: LazyLock<(HashSet<String>, String)> = LazyLock::new(|
     let default = if default.is_empty() { ids.first().cloned().unwrap_or_else(|| "classic".into()) } else { default };
     (ids.into_iter().collect(), default)
 });
-
-/// `str(value or "")`.
-pub(super) fn text(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 /// `float(raw) if raw is not None and raw != "" else 0.0`.
 pub(super) fn sort_order(raw: &Value) -> f64 {

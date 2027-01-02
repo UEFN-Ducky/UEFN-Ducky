@@ -10,15 +10,10 @@ use crate::agent::turn::context::keep_last_messages;
 use crate::agent::turn::meter::compacted;
 use crate::api::Api;
 use crate::store::chat_messages::Save;
-use crate::store::pyjson::{dumps, int, pystr, repr, truthy};
+use crate::store::pyjson::{dumps, int, pystr, repr, text_or_empty as s, truthy};
 
 fn failed(e: impl std::fmt::Display) -> String {
     e.to_string()
-}
-
-/// `str(value or "")`.
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 /// `set_memory_settings(patch)`: `save_agent_settings`'s clamps (its status ignored), then

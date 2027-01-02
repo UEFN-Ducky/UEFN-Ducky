@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::net;
 use super::text::{cut, fence, quote, sanitize, split, urlencode};
 use super::Ctx;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{field_text as so, pystr, truthy};
 
 const HOSTS: [&str; 2] = ["api.github.com", "raw.githubusercontent.com"];
 const API: &str = "https://api.github.com";
@@ -107,11 +107,6 @@ async fn get(url: &str, raw: bool, limit: usize) -> Result<Value, String> {
 /// `str(d.get(key, default))`.
 fn s(v: &Value, key: &str, default: &str) -> String {
     v.get(key).map_or_else(|| default.to_string(), pystr)
-}
-
-/// `str(d.get(key) or "")`.
-fn so(v: &Value, key: &str) -> String {
-    v.get(key).filter(|x| truthy(x)).map(pystr).unwrap_or_default()
 }
 
 fn row(title: &str, url: &str, snippet: &str) -> Value {

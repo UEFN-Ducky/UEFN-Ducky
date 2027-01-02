@@ -12,15 +12,11 @@ use crate::api::reports::record_error;
 use crate::api::Api;
 use crate::bridge::listener::{listener, BridgeError};
 use crate::store::events;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as text, pystr, truthy};
 
 /// `panel_plugin_check._KEEP` / `_MAX_AGE_S`.
 const KEEP: i64 = 500;
 const MAX_AGE_S: f64 = 30.0 * 86400.0;
-
-fn text(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 fn cut(text: &str, n: usize) -> String {
     text.chars().take(n).collect()

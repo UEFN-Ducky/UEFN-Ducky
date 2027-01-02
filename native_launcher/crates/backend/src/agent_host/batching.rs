@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{opt_text as s, pystr, truthy};
 
 const FOLD_TYPES: [&str; 3] = ["text_delta", "thinking", "status"];
 const HIDDEN_FOLD_TYPES: [&str; 5] = ["text_delta", "thinking", "status", "tool", "tool_done"];
@@ -32,11 +32,6 @@ pub const SILENT_AFTER_S: f64 = 120.0;
 pub const TOOL_CAP_S: f64 = 1800.0;
 
 pub type Emitted = Vec<(String, Vec<Value>)>;
-
-/// `str(value or "")`.
-fn s(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `coalesce`: join adjacent text/thinking chunks of one run; a newer status line replaces the last.
 pub fn coalesce(events: &[Value]) -> Vec<Value> {

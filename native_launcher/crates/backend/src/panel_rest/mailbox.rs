@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use super::{presence, remote_trust};
 use crate::api::site::{self, collect, Call, Collect};
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as text, truthy};
 
 pub const BACKOFF_MIN_S: f64 = 2.0;
 pub const BACKOFF_MAX_S: f64 = 10.0;
@@ -54,15 +54,6 @@ fn running() -> MutexGuard<'static, HashSet<String>> {
 
 fn waiter() -> MutexGuard<'static, Option<JoinHandle<()>>> {
     WAITER.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// `str(value or "")`.
-fn text(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
 }
 
 /// Its id leaves the running set when the job ends, a panicking one included.

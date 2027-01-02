@@ -14,7 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{opt_text as text, truthy};
 
 pub const WINDOWS: &str = "windows";
 pub const LINUX: &str = "linux";
@@ -25,11 +25,6 @@ pub const ANY: &str = "any";
 const FILE_FIELDS: [&str; 3] = ["file", "sha256", "size"];
 /// The error code of a download that is not this PC's build (`refuse_other_build`).
 pub const NO_PLATFORM_BUILD: &str = "no_platform_build";
-
-/// `str(value or "")`.
-fn text(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 pub fn norm_arch(raw: &str) -> String {
     let raw = raw.trim().to_lowercase();

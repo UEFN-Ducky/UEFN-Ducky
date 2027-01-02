@@ -10,14 +10,10 @@ use super::{members, text, Fields};
 use crate::agent::plans::team::{all_chats, chat, load_plan_view};
 use crate::agent::turn::state::RUNS;
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{field_text as field, pystr, truthy};
 
 fn is_group(chat: &Value) -> bool {
     chat.get("is_group").is_some_and(truthy)
-}
-
-fn field(chat: &Value, name: &str) -> String {
-    chat.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `conversation_project_slug`: where the chat is stored.

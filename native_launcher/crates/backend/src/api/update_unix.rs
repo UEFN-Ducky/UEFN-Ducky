@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use super::setup::{download, installer_url_allowed, mismatch, result, sha256_of, stage, stop_agents, Installer};
 use crate::api::site::app_version;
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::field_text as said;
 
 /// The release lane's minisign public key (key id CB88729E70843096); its secret half is the
 /// MINISIGN_SECRET_KEY CI secret. Every AppImage, deb and rpm update carries a matching .minisig.
@@ -81,10 +81,6 @@ exec "$app/Contents/MacOS/$exe"
 /// Waits for this process to end, then starts the installed launcher, which waits for this
 /// one's window too: its single-instance check would otherwise hand the start back to it.
 const RELAUNCH_SH: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2" --after-update "$1""#;
-
-fn said(value: &Value, key: &str) -> String {
-    value.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `versions/` of this app's data folder, where the swap's state and marks live.
 fn versions_dir(api: Option<&Api>) -> PathBuf {

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::bridge::listener::{listener, BridgeError};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{field_text as text_of, pystr, truthy};
 use crate::tools::core::{answer, arg_bool, tool_json};
 use crate::tools::Run;
 use crate::tools_uefn::spec::{coerce, Arg, Ty};
@@ -66,10 +66,6 @@ fn with_remote(ok: bool, state: &Value, rest: Vec<(&str, Value)>) -> Value {
 
 fn failure(error: impl Into<String>) -> Value {
     json!({"ok": false, "error": error.into()})
-}
-
-fn text_of(value: &Value, key: &str) -> String {
-    if truthy(&value[key]) { pystr(&value[key]) } else { String::new() }
 }
 
 fn paths_of(value: &Value) -> Vec<String> {

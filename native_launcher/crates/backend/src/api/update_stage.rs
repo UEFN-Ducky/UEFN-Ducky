@@ -22,7 +22,7 @@ use super::sign::verify;
 use super::switch::failure_message;
 use super::versions::{discard, folder_version, in_use, is_ready, parse_version, Versions, APP_EXE, NEXT_DIR_NAME, PARTIAL_SUFFIX, PREVIOUS_DIR_NAME, READY_MARKER, STABLE_DIR_NAME};
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as text, pystr, truthy};
 
 /// Inside app.next.partial: the version that download is for (another one starts over).
 const PARTIAL_FOR: &str = ".for";
@@ -46,10 +46,6 @@ pub fn feed_update(payload: &Value, current: &str) -> Option<Map<String, Value>>
     let text = |key: &str| update.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default().trim().to_string();
     let (remote, mine) = (parse_version(&text("version"))?, parse_version(current)?);
     (remote > mine && ["packUrl", "manifestUrl", "manifestSha256"].iter().all(|key| !text(key).is_empty())).then(|| update.clone())
-}
-
-fn text(update: &Map<String, Value>, key: &str) -> String {
-    update.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// Python's `int()` of a JSON value: whole numbers and number strings, else None.

@@ -25,7 +25,7 @@ use crate::agent::turn::state::RUNS;
 use crate::api::Api;
 use crate::bridge::stuck_watch;
 use crate::panel_rest::ui_rpc;
-use crate::store::pyjson::{dumps, pystr, truthy};
+use crate::store::pyjson::{dumps, opt_text as text_of, pystr, truthy};
 use crate::store::chat_messages::Save;
 use crate::tools::core::{arg_bool, arg_str, text, tool_json, REPOS};
 use crate::tools::panel::permission::{decide, starter_root, Kv};
@@ -56,11 +56,6 @@ pub fn tools() -> HashMap<&'static str, Run> {
         ("ducky_permission_prompt", |args, who| Box::pin(ducky_permission_prompt(args, who))),
         ("ducky_answer_question", |args, who| Box::pin(ducky_answer_question(args, who))),
     ])
-}
-
-/// `str(x or "")`.
-fn text_of(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn cut(text: &str, chars: usize) -> String {

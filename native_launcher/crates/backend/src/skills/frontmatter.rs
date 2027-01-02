@@ -3,6 +3,7 @@
 
 use serde_json::{json, Map, Value};
 
+pub use crate::store::pyjson::opt_text as text_or_empty;
 use crate::store::pyjson::{dumps, pystr};
 
 /// Python's `str.isspace`.
@@ -87,11 +88,6 @@ pub fn parse(text: &str) -> (Map<String, Value>, String) {
 /// `metadata:` as a map, or empty.
 pub fn meta_map(meta: &Map<String, Value>) -> Map<String, Value> {
     meta.get("metadata").and_then(Value::as_object).cloned().unwrap_or_default()
-}
-
-/// `str(value or "")`.
-pub fn text_or_empty(value: Option<&Value>) -> String {
-    value.filter(|v| crate::store::pyjson::truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn plain_scalar(text: &str) -> bool {

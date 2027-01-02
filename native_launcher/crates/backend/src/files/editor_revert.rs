@@ -11,11 +11,7 @@ use serde_json::{json, Value};
 
 use super::editor::Editor;
 use crate::bridge::listener::BridgeError;
-use crate::store::pyjson::{int, pystr, truthy};
-
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
+use crate::store::pyjson::{int, text_or_empty as s};
 
 fn or(first: String, then: impl FnOnce() -> String) -> String {
     if first.is_empty() { then() } else { first }

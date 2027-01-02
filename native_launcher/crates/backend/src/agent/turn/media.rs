@@ -16,11 +16,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::files::ignore::IgnorePolicy;
-use crate::store::pyjson::{float, pystr, truthy};
-
-fn s(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
-}
+use crate::store::pyjson::{float, pystr, text_or_empty as s, truthy};
 
 fn b64(raw: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(raw)

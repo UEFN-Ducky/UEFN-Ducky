@@ -23,7 +23,7 @@ use crate::agent::turn::state::RUNS;
 use crate::api::{Api, Method, Reach};
 use crate::plugins::panel_methods::{forward, Route};
 use crate::store::chat_messages::Save;
-use crate::store::pyjson::{int, pystr, repr, truthy};
+use crate::store::pyjson::{int, map_text as arg, map_text as text, pystr, repr, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -78,11 +78,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "ensure_starter_llm_gateways", "get_key_status", "has_any_api_key", "test_key", "list_coding_agents",
     });
     out
-}
-
-/// `str(value or "")`.
-fn arg(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `int(days or 7)`.
@@ -329,10 +324,6 @@ async fn save_chat(api: &Api, project_id: &str, mut doc: Fields) -> Result<(), S
     chats.conv_save(who, save).await.map_err(failed)?;
     api.publish(vec![event]);
     Ok(())
-}
-
-fn text(doc: &Fields, name: &str) -> String {
-    doc.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `release_held_for_model`: the messages the chat kept while it had no model run now.

@@ -12,14 +12,10 @@ use serde_json::{json, Value};
 use super::context::splitlines;
 use super::guard::effective_name;
 use super::run::ToolRecord;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{field_text as field, truthy};
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a guard pattern")
-}
-
-fn field(value: &Value, key: &str) -> String {
-    value.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn blocks(message: &Value) -> impl Iterator<Item = &Value> {

@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use super::tools::Call;
 use crate::api::{Api, Method, Reach};
 use crate::store::chat_messages::Save;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as arg, pystr, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -42,10 +42,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
         method.reach = Reach::ThisPc;
     }
     methods
-}
-
-fn arg(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn slashed(path: &str) -> String {

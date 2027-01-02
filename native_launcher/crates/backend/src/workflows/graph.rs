@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+pub use crate::store::pyjson::opt_text as text;
 use crate::store::pyjson::{pystr, truthy};
 
 type Doc = Map<String, Value>;
@@ -21,11 +22,6 @@ pub const RUN_CAP: i64 = 20;
 const RUN_CAP_MAX: i64 = 100;
 pub const BUILTIN_STARTERS: [&str; 4] = ["start.manual", "start.chat", "start.cron", "flow.input"];
 pub const PIN_TYPES: [&str; 13] = ["text", "number", "boolean", "json", "any", "image", "images", "audio", "video", "mesh", "svg", "pdf", "file"];
-
-/// `str(value or "")`.
-pub fn text(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `str(value or "").strip()`.
 pub fn stripped(value: Option<&Value>) -> String {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{opt_text as text, pystr, truthy};
 use crate::workflows::nodes::files::{kind_of, media_url};
 
 const MAX_MEDIA: usize = 12;
@@ -26,10 +26,6 @@ fn bare(name: &str) -> &str {
         }
     }
     text
-}
-
-fn text(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `tool_owner`: `{plugin_id, label, panel_id, panel_title}`, `{}` for Ducky's own tools.

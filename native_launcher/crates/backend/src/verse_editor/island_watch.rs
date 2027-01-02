@@ -32,7 +32,7 @@ use super::lore;
 use crate::api::project_paths::text;
 use crate::api::Api;
 use crate::store::kv;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as word, truthy};
 
 /// The person is at this PC: news shows in ~5 s on average.
 pub const ACTIVE_S: f64 = 10.0;
@@ -109,11 +109,6 @@ async fn write(api: &Api, key: &str, doc: Option<Value>) {
         Some(doc) => kv::set_doc(store, TABLE, key.into(), doc).await,
         None => kv::delete_doc(store, TABLE, key.into()).await,
     };
-}
-
-/// `str(value or "")`.
-fn word(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 fn plural(count: usize) -> &'static str {

@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::api::Api;
-use crate::store::pyjson::{pystr, repr, truthy};
+use crate::store::pyjson::{map_text as arg, pystr, repr, truthy};
 use crate::tools::panel::permission::{self as gate, Kv, Rows, MODE_ALL, MODE_ASK, MODE_EDITS};
 
 type Fields = Map<String, Value>;
@@ -131,10 +131,6 @@ pub fn chat_permissions(rows: &dyn Rows, conv: &str, agent: &Agent) -> Value {
         "modes": modes,
         "rules": gate::allowed_rules(rows, conv),
     })
-}
-
-fn arg(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn failed(e: crate::store::Error) -> String {

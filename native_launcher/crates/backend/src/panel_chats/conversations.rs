@@ -13,16 +13,11 @@ use crate::api::chats::normalize_ducky_style;
 use crate::api::Api;
 use crate::skills::selection;
 use crate::store::chat_messages::Save;
-use crate::store::pyjson::{float, pystr, truthy};
+use crate::store::pyjson::{float, opt_text as text, pystr, truthy};
 use crate::store::settings::Fields;
 
 fn store_err(e: crate::store::Error) -> String {
     e.0
-}
-
-/// `str(value or "")`.
-fn text(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// The chat and its project, None when there is no such chat (`load_conversation`).

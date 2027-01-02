@@ -15,14 +15,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::api::Api;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, text_or_empty as s, truthy};
 
 pub const CHECKPOINT_EVERY: Duration = Duration::from_millis(800);
 const DELTA_CHARS: usize = 80;
-
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 /// When an event's blocks should be saved.
 #[derive(Clone, Copy, Debug, PartialEq)]

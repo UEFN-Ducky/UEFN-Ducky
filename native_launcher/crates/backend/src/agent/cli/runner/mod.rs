@@ -33,7 +33,7 @@ use super::session_refresh;
 use super::shared::{launch_with_ready_tools, LaunchResult, ToolServer};
 use super::stall::{Limits, Push, StallNotice};
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as s, truthy};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -126,10 +126,6 @@ pub struct Request {
 pub struct Turn {
     pub answer: Value,
     pub message: Option<Value>,
-}
-
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 /// `run_coding_agent_message`: the mode checked, Strict protection, the stall notice in

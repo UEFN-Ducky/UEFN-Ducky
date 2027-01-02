@@ -11,13 +11,9 @@ use serde_json::{json, Map, Value};
 use super::remote_trust;
 use crate::api::settings::failed;
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as arg, truthy};
 
 type Fields = Map<String, Value>;
-
-fn arg(args: &Fields, key: &str) -> String {
-    args.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// Approved devices, devices waiting for approval, and how this PC's key is kept.
 pub async fn remote_devices_list(api: Arc<Api>, _args: Fields) -> Result<Value, String> {

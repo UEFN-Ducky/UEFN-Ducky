@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 
 use super::swarm::{seats_from_plan, walk_seats};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as s};
 
 /// Names listed in one finding, at most.
 const MAX_SHOWN: usize = 8;
@@ -23,11 +23,6 @@ const MAX_CHAIN_SHOWN: usize = 12;
 const TESTERS: [&str; 4] = ["tester", "playtester", "qa-review", "qa"];
 /// Seats that judge the tests' results: neither built nor a test run.
 const REVIEWERS: [&str; 1] = ["reviewer"];
-
-/// `str(x or "")`.
-fn s(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
-}
 
 fn walk<'a>(nodes: &'a Value, out: &mut Vec<&'a Value>) {
     for n in nodes.as_array().into_iter().flatten().filter(|n| n.is_object()) {

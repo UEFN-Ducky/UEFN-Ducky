@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::api::Api;
 use crate::store::kv;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, text_or_empty as text};
 
 /// What the plugin gateways registered (`plugin_host/gateways.py`).
 #[derive(Default, Clone)]
@@ -36,10 +36,6 @@ pub const OLLAMA_UNKNOWN_WINDOW: i64 = 8_192;
 
 const KNOWN: [&str; 7] = ["anthropic", "openai", "gemini", "ollama", "cursor", "kimi", "spacexai"];
 const PREFERRED: [&str; 7] = ["ollama", "anthropic", "openai", "gemini", "kimi", "spacexai", "cursor"];
-
-fn text(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 fn price(row: &Value, name: &str) -> Option<f64> {
     row.get(name).and_then(Value::as_f64)

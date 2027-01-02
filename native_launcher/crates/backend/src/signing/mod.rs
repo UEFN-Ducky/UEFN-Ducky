@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::update::sign;
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as text_of, pystr, truthy};
 
 /// The record file written next to an installed plugin (plugin root).
 pub const SIG_FILENAME: &str = ".ducky-sig.json";
@@ -30,11 +30,6 @@ pub const SIGNED_FIELDS: [&str; 7] = ["compiled", "issued_at", "sha256", "slug",
 pub const DEFAULT_STORE_BASE: &str = "https://uefnducky.org";
 /// Every licence refusal but a paused space says only this.
 pub const NOT_LICENSED: &str = "This copy isn't licensed for this PC";
-
-/// `str(record.get(key) or "")`.
-fn text_of(record: &Map<String, Value>, key: &str) -> String {
-    record.get(key).filter(|value| truthy(value)).map(pystr).unwrap_or_default()
-}
 
 /// `verify_signature`: `key_b64` empty means this build's pinned key. A missing or
 /// malformed key or signature is false, never an error. Blocking (reads the pinned key).

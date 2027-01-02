@@ -11,16 +11,12 @@ use crate::files::writer::{Observer, WriteRecord, WriteResult, SOURCE_AGENT, SOU
 use crate::store::history::{self, File, Version};
 use crate::store::ledger::hash;
 use crate::store::now;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as field, pystr};
 
 const TEXT_OPS: [&str; 2] = ["write", "create"];
 const SCHEMA_VERSION: i64 = 2;
 /// `file_history.ATTRIBUTION_KEYS`.
 const ATTRIBUTION: [&str; 8] = ["run_id", "conv_id", "profile_id", "ducky_name", "model", "tool", "group_id", "coding_agent"];
-
-fn field(writer: &Map<String, Value>, key: &str) -> String {
-    writer.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `_preview_line`: the first line that is not blank, cut at 120 characters.
 /// ponytail: the same as `api::file_history::preview`, private there.

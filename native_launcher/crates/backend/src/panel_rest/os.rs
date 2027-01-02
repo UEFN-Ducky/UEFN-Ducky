@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::Api;
 use crate::port_window::pick;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as arg, pystr, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -42,10 +42,6 @@ static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Default::default);
 
 fn kept() -> MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn arg(args: &Fields, key: &str) -> String {
-    args.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn testing() -> bool {

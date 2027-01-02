@@ -14,7 +14,7 @@ use super::panel_methods::{forward, Route};
 use super::store::{normalize_plugin_id, read_manifest};
 use crate::api::Api;
 use crate::bridge::island_host;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{field_text as or_text, pystr, truthy};
 use crate::tools::core::{arg_bool, arg_int, arg_str, error, text as shown, tool_json};
 use crate::tools::{Called, Run};
 
@@ -70,11 +70,6 @@ fn store_tools() -> HashMap<&'static str, Run> {
 
 fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Fields {
     pairs.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
-}
-
-/// `str(raw.get(name) or "")`.
-fn or_text(raw: &Value, name: &str) -> String {
-    raw.get(name).filter(|value| truthy(value)).map(pystr).unwrap_or_default()
 }
 
 fn words(raw: &Value, name: &str) -> Vec<String> {

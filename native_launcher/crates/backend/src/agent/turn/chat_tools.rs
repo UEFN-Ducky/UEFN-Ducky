@@ -26,7 +26,7 @@ use crate::api::Api;
 use crate::bridge::island_host;
 use crate::store::chat_messages::Save;
 use crate::store::kv;
-use crate::store::pyjson::{dumps, int, pystr, repr, truthy};
+use crate::store::pyjson::{dumps, int, pystr, repr, text_or_empty as s, truthy};
 use crate::tools::core::{arg_bool, arg_str, error, text as shown, tool_json};
 use crate::tools::{Called, Run};
 
@@ -90,11 +90,6 @@ pub async fn call(api: Arc<Api>, name: &str, args: &Value, who: &Value) -> Value
 
 fn failed(e: impl std::fmt::Display) -> String {
     e.to_string()
-}
-
-/// `str(value or "")`.
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 /// A chat document's field (`Map`'s `[]` panics on a missing key).

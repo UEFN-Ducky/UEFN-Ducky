@@ -16,7 +16,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::bridge_proxy::normalize_server_id;
-use crate::store::pyjson::{pystr, sorted, truthy};
+use crate::store::pyjson::{pystr, sorted, text_or_empty as text, truthy};
 use crate::store::Store;
 
 const PLUGIN_MANIFEST: &str = "plugin.json";
@@ -35,15 +35,6 @@ const WINDOWS: bool = cfg!(windows);
 static SECRET_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$\{SECRET:([A-Za-z0-9_]+)\}$").expect("a secret pattern"));
 static SECRET_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{SECRET:([A-Za-z0-9_]+)\}").expect("a secret pattern"));
 static NOT_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^A-Z0-9_]+").expect("a name pattern"));
-
-/// `str(x or "")`.
-fn text(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
-}
 
 /// `list(x or [])`.
 fn as_list(value: &Value) -> Value {

@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use crate::api::Api;
 use crate::bridge::listener::{listener, REQUEST_TIMEOUT_S};
 use crate::mcp::nested::EPIC_MCP_DEFAULT_URL;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, opt_text as s, truthy};
 use crate::tools::tester::live::tester_uefn_status;
 use crate::tools::tester::session;
 
@@ -35,10 +35,6 @@ pub(super) fn number(value: Option<&Value>, default: f64) -> f64 {
         Some(Value::Bool(b)) => f64::from(u8::from(*b)),
         _ => default,
     }
-}
-
-fn s(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn on(value: &Value, key: &str) -> bool {

@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::router::Answer;
 use crate::api::{reports, Api, Method, Reach};
+pub(crate) use crate::store::pyjson::map_text as text;
 use crate::store::pyjson::{pystr, truthy};
 
 pub(crate) type Fields = Map<String, Value>;
@@ -111,11 +112,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
     let signal = Method { run: |api, args| -> Answer { Box::pin(remote::rtc_signal(api, args)) }, reach: Reach::ThisPc };
     methods.insert("rtc_signal", signal);
     methods
-}
-
-/// `str(args[name] or "")`.
-pub(crate) fn text(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `bool(args[name])`.

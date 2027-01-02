@@ -16,7 +16,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::agent::plans::tree::can_start;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as text_of};
 
 pub const MEMBER_IDLE_S: f64 = 90.0;
 pub const MEMBER_TRIES: u32 = 2;
@@ -116,10 +116,6 @@ pub static KEEPER: LazyLock<Mutex<Keeper>> = LazyLock::new(Mutex::default);
 pub fn start_members(plans: &[Value], busy: &BTreeSet<String>, now: f64, team: &mut dyn Team) -> Vec<String> {
     let mut keeper = KEEPER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     keeper.dispatch_members(plans, busy, now, team).0
-}
-
-fn text_of(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
 }
 
 fn status_is(node: &Value, wanted: &[&str]) -> bool {

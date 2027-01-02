@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::format::{self, Fmt};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{opt_text as text_of, pystr, truthy};
 
 /// One call the model asked for (`providers.base.ToolCallRequest`).
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -40,11 +40,6 @@ impl ProviderMessage {
 /// What the model reads for a tool already in the system prompt.
 fn stub(name: &str) -> String {
     format!("{{\"ok\":true,\"tool\":\"{name}\",\"data\":\"(content already present in the system prompt — see the operator skill section)\"}}")
-}
-
-/// `str(value or "")`.
-fn text_of(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// A message the person sent into a turn, as the turn's saved block: `after` is the call whose

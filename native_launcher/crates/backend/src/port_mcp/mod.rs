@@ -18,7 +18,7 @@ use crate::agent::turn::toolsets::{CORE_TOOLS, DESTRUCTIVE_TOOLS, EXCLUDED_TOOLS
 use crate::api::{Api, Method, Reach};
 use crate::mcp::{catalog, registry, servers};
 use crate::plugins::panel_methods::{forward, Route};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as text, pystr, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -62,10 +62,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 // ---- arguments and stores -------------------------------------------------------------
-
-fn text(args: &Fields, key: &str) -> String {
-    args.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 fn flag(args: &Fields, key: &str) -> bool {
     args.get(key).is_some_and(truthy)

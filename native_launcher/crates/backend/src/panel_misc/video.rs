@@ -14,7 +14,7 @@ use crate::agent::turn::media::inline_token_budget;
 use crate::agent::turn::pricing::{Gateways, Models};
 use crate::agent::turn::video::{self as limits, FRAMES_PER_VIDEO_RANGE, MAX_IMAGES_PER_MESSAGE_RANGE, VIDEO_MAX_MB_RANGE};
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as field, map_text as text, pystr, truthy};
 use crate::tools_web::media;
 
 const MB: i64 = 1024 * 1024;
@@ -23,14 +23,6 @@ const AUTO_FRAMES_CAP: i64 = 20;
 const FILE_SHARE_OF_CONTEXT: f64 = 0.75;
 
 type Out = Result<Value, String>;
-
-fn text(args: &Map<String, Value>, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
-
-fn field(doc: &Map<String, Value>, name: &str) -> String {
-    doc.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 async fn settings(api: &Api) -> Result<Map<String, Value>, String> {
     api.repos.settings().await.map_err(|e| e.0)?.load_fields().await.map_err(|e| e.0)

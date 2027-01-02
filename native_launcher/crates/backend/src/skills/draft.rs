@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use super::{authoring, catalog, on_pass, text_arg};
 use crate::api::{Api, Method, Reach};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{text_or_empty as s, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -69,11 +69,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("draft_skill_pack", Method { run: |api, args| Box::pin(draft_skill_pack(api, args)), reach: Reach::Anyone }),
         ("draft_subskill", Method { run: |api, args| Box::pin(draft_subskill(api, args)), reach: Reach::Anyone }),
     ])
-}
-
-/// `str(value or "")`.
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 fn first(text: &str, n: usize) -> String {

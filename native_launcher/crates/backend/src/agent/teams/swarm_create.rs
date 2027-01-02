@@ -33,7 +33,7 @@ use crate::agent::turn::agents;
 use crate::agent::turn::keeper::full_body;
 use crate::api::Api;
 use crate::files::lanes::{self, Env};
-use crate::store::pyjson::{dumps_ascii, pystr, repr, truthy};
+use crate::store::pyjson::{dumps_ascii, pystr, repr, text_or_empty as s, truthy};
 use crate::tools::core::arg_bool;
 
 const REPLY_MAX_CHARS: usize = 8_000;
@@ -50,11 +50,6 @@ one last phase whose `after` names every build section, on one revision; shippin
 again, and tell the person the two numbers.";
 const PLAN_EDIT_SHAPES: &str = "{seat, profile?, paths?, model?, thinking?, account?} (seat = section title or id), {seat, rename_step|drop_step, to?}, \
 {seat, to_group}, {rename, to}, {mute|unmute: group}";
-
-/// `str(x or "")`.
-fn s(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
-}
 
 fn list(v: &Value) -> Vec<Value> {
     v.as_array().cloned().unwrap_or_default()

@@ -34,7 +34,7 @@ use crate::agent::turn::state::{Runs, RUNS};
 use crate::api::Api;
 use crate::bridge::{island_host, stuck_watch};
 use crate::store::chat_messages::Save;
-use crate::store::pyjson::{pystr, repr, truthy};
+use crate::store::pyjson::{pystr, repr, text_or_empty as pystr_or, truthy};
 use crate::tools::core::{arg_bool, arg_str, error, text as shown, tool_json};
 use crate::tools::{Called, Run};
 
@@ -1376,11 +1376,6 @@ async fn finish_team(args: &Value, who: &Value) -> Out {
     } else {
         finish_card(&api, &plan).await
     }
-}
-
-/// `str(value or "")`.
-fn pystr_or(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 #[cfg(test)]

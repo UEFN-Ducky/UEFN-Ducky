@@ -20,7 +20,7 @@ use crate::ducky_link;
 use crate::store::account::LOCAL;
 use crate::store::duckies::{self, Who};
 use crate::store::ducky_mirrors::{self, Chat};
-use crate::store::pyjson::{float, pystr, truthy};
+use crate::store::pyjson::{field_text as text, float, map_text as arg, pystr, truthy};
 use crate::store::Store;
 use crate::workflows::services::method;
 
@@ -40,11 +40,6 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 /// Why the last round couldn't sync a Ducky, by its key.
 static LAST_ERRORS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
-
-/// `str(value or "")`.
-fn text(row: &Value, key: &str) -> String {
-    row.get(key).filter(|value| truthy(value)).map(pystr).unwrap_or_default()
-}
 
 /// `float(value or 0)`.
 fn number(row: &Value, key: &str) -> f64 {
@@ -249,10 +244,6 @@ pub fn start(api: Arc<Api>) {
 }
 
 // ------------------------------------------------------------------ panel methods
-
-fn arg(args: &Fields, key: &str) -> String {
-    args.get(key).filter(|value| truthy(value)).map(pystr).unwrap_or_default()
-}
 
 /// Your other UEFN Duckies' chats as copied here (no rows), for the sidebar.
 pub async fn ducky_sync_list(api: Arc<Api>, _args: Fields) -> Result<Value, String> {

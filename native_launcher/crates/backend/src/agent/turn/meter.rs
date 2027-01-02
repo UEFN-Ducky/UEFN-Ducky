@@ -17,7 +17,7 @@ use super::context::{
     breakdown_item, breakdown_item_omitted, count_tokens, mcp_tools_omitted, message_image_tokens, message_item, message_text, split_sections, tool_server, Extra,
 };
 use super::format::{self, Fmt};
-use crate::store::pyjson::{dumps, pystr, repr, truthy};
+use crate::store::pyjson::{dumps, pystr, repr, text_or_empty as s, truthy};
 
 pub const MEMORY_PREFIX: &str = "[Context memory — compressed older turns; full history remains saved in this chat]";
 const KEEP_RECENT_TOOL_RESULTS: usize = 5;
@@ -25,10 +25,6 @@ const EXCLUDE_TOOLS: [&str; 1] = ["ducky_ask_user"];
 const MIN_CLEARABLE_CHARS: usize = 200;
 const CLEARED_MARKER: &str = "[Old tool result cleared";
 const IMAGE_CLEARED: &str = "[image cleared]";
-
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 /// `context_memory_head`: the summary as the first message the model reads.
 pub fn memory_head(summary: &str, conv_id: &str) -> Value {

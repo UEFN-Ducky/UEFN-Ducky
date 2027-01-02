@@ -15,7 +15,7 @@ use crate::skills::catalog::subskills;
 use crate::skills::discovery::{sorted_children, Pass, CORE_ID, PACK_FILE, REFERENCES_DIR};
 use crate::skills::frontmatter::{parse, read, serialize, strip};
 use crate::skills::skill_index::{pack_origin_tag, subskill_origin_tag, tag_label};
-use crate::store::pyjson::{pystr, sorted, truthy};
+use crate::store::pyjson::{opt_text as text, pystr, sorted};
 
 pub const PROJECT_SKILL_FILENAME: &str = "UEFN-Ducky-SKILL.md";
 pub const SKILLS_DIRNAME: &str = "skills";
@@ -23,11 +23,6 @@ pub const MANAGED_BY: &str = "uefn-ducky";
 pub const DEPLOY_LEDGER: &str = ".ducky-skills.json";
 
 type Tree = (BTreeSet<String>, BTreeMap<String, Option<Vec<u8>>>);
-
-/// `str(value or "")`.
-fn text(v: Option<&Value>) -> String {
-    v.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `_pack_source_dir`: the first pack root holding a SKILL.md.
 fn source_dir(pass: &Pass, pack_id: &str) -> Option<PathBuf> {

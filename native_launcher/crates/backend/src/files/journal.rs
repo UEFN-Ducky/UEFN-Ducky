@@ -32,7 +32,7 @@ use tokio::runtime::Handle;
 use super::paths::{content_hash, is_sandbox_path, normalize_rel, normcase, pyrepr, real_path};
 use super::writer::{Change, Journal, Op, WriteRecord, Writer, SOURCE_AGENT, SOURCE_USER};
 use crate::api::project_paths::{has_uefnproject, project_slug};
-use crate::store::pyjson::{float, int, pystr, truthy};
+use crate::store::pyjson::{float, int, pystr, text_or_empty as s, truthy};
 use crate::store::{ledger, Store};
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -58,11 +58,6 @@ const CONCURRENT_WINDOW_S: f64 = 600.0;
 const WRITER_KEYS: [&str; 9] = ["source", "run_id", "conv_id", "profile_id", "ducky_name", "model", "group_id", "coding_agent", "tool"];
 
 use crate::clock::now;
-
-/// Python's `str(value or "")`.
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 fn field(map: &Map<String, Value>, key: &str) -> String {
     map.get(key).map(s).unwrap_or_default()

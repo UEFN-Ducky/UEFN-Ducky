@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::turn::categories::{tool_category, CATEGORIES};
 use crate::agent::turn::toolsets::{is_plan_safe_tool, mode_tool_block_reason, Catalog, CORE_TOOLS, DESTRUCTIVE_TOOLS, EXCLUDED_TOOLS};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as or_empty, truthy};
 
 static IDENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").expect("an identity pattern"));
 
@@ -172,15 +172,6 @@ pub struct Plugins {
     pub plan: BTreeSet<String>,
     pub destructive: BTreeSet<String>,
     pub groups: Vec<Value>,
-}
-
-/// `str(x or "")`: a Python-truthy value as text, else empty.
-fn or_empty(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
 }
 
 /// `_catalog_from_tools`' owner label: the label, else the id.

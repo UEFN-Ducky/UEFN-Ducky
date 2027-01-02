@@ -552,7 +552,7 @@ mod tests {
         assert!(accounts.snapshot().await.unwrap().full_until("openai", "c1").is_some_and(|at| (at - soon).abs() < 0.01));
         assert!(accounts.works_again("openai", "c1").await.unwrap() && !accounts.works_again("openai", "c1").await.unwrap());
         let rows = accounts.list("openai").await.unwrap();
-        assert_eq!(rows.iter().filter(|a| a.exhausted_until.is_some()).map(|a| a.id.clone()).collect::<Vec<_>>(), [second.clone()]);
+        assert_eq!(rows.iter().filter(|a| a.exhausted_until.is_some()).map(|a| &a.id).collect::<Vec<_>>(), [&second]);
         assert!(accounts.set_base_url("openai", DEFAULT, "ftp://x").await.is_err());
         accounts.set_base_url("openai", DEFAULT, " https://proxy.example/v1/ ").await.unwrap();
         assert_eq!(accounts.base_url("openai", DEFAULT).await.unwrap(), "https://proxy.example/v1");

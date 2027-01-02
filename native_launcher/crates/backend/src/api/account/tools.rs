@@ -16,7 +16,7 @@ use crate::agent::providers::models::{resolve_model_strict, Catalog};
 use crate::api::chats::for_teams::{agent_profile, normalize_profile};
 use crate::api::{settings, uuid4, Api};
 use crate::store::duckies;
-use crate::store::pyjson::{pystr, repr, truthy};
+use crate::store::pyjson::{pystr, repr, text_or_empty as s, truthy};
 use crate::tools::core::{arg_bool, arg_str, text, tool_json};
 use crate::tools::Run;
 
@@ -112,15 +112,6 @@ pub fn tools() -> HashMap<&'static str, Run> {
         ducky_profile_set,
         ducky_profile_create,
         ducky_profile_duplicate,
-    }
-}
-
-/// `str(value or "")`.
-fn s(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
     }
 }
 

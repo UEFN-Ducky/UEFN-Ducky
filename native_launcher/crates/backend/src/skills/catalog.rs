@@ -6,14 +6,9 @@ use serde_json::{json, Map, Value};
 
 use super::discovery::{normalize_id, skill_version, Pass, PACK_FILE, REFERENCES_DIR};
 use super::frontmatter::{parse, read};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{opt_text as text, pystr, truthy};
 
 type Fields = Map<String, Value>;
-
-/// `str(value or "")`.
-fn text(v: Option<&Value>) -> String {
-    v.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `str(value or "") or None`.
 fn text_or_null(v: Option<&Value>) -> Value {

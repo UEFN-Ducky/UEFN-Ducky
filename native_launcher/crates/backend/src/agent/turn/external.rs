@@ -14,7 +14,7 @@ use super::format::Fmt;
 use super::meter::{self, Conversation, History};
 use super::pricing::{Gateways, Models};
 use super::usage;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, pystr, text_or_empty as s};
 
 /// What the plugin host knows of the agent.
 pub struct Agent<'a> {
@@ -25,10 +25,6 @@ pub struct Agent<'a> {
     pub enabled: bool,
     /// The configured permission mode, when the registration's defaults have one.
     pub permission_mode: Option<String>,
-}
-
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 fn field<'a>(doc: &'a Map<String, Value>, name: &str) -> &'a Value {

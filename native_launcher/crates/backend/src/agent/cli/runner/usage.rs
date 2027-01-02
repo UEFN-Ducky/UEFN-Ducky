@@ -6,11 +6,7 @@ use serde_json::{json, Map, Value};
 use crate::agent::providers::usage_log;
 use crate::agent::turn::usage::{self, Call};
 use crate::api::Api;
-use crate::store::pyjson::{float, int, pystr, truthy};
-
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
+use crate::store::pyjson::{float, int, text_or_empty as s, truthy};
 
 /// Python's `round(x, 6)`.
 fn round6(x: f64) -> f64 {

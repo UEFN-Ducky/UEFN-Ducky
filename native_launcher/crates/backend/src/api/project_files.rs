@@ -20,15 +20,11 @@ use super::project_paths::{documents_dir, Known};
 use super::settings::{failed, imported, load, Loaded};
 use super::Api;
 use crate::store::projects;
+pub(super) use crate::store::pyjson::map_text as given;
 use crate::store::pyjson::{int, pystr, truthy};
 use disk::Project;
 
 type Fields = Map<String, Value>;
-
-/// `(value or "")` as text.
-pub(super) fn given(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|value| truthy(value)).map(pystr).unwrap_or_default()
-}
 
 /// The settings and the project rows a call starts from (`documents` is not filled in:
 /// finding it reads the disk).

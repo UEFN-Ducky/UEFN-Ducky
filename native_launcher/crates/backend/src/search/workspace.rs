@@ -15,7 +15,7 @@ use crate::api::project_paths::{project_root_path, relative, resolve, text, Know
 use crate::api::{Api, Method, Reach};
 use crate::store::plans::ONE_LIST_PROJECT;
 use crate::store::projects;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, map_text as given, pystr, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -402,10 +402,6 @@ async fn search_history(api: &Arc<Api>, query: &str, max: usize) -> Vec<Value> {
 }
 
 // --------------------------------------------------------------------------- the methods
-
-fn given(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 fn flag(args: &Fields, name: &str) -> bool {
     args.get(name).is_some_and(truthy)

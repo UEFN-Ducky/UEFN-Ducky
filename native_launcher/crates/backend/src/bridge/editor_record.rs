@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use super::editor_ops::{classify, slot_path, usable_ident, OpSpec, MUT_OPAQUE, MUT_READ, REVERT_AUTO, REVERT_MANUAL, REVERT_NONE};
 use crate::files::paths::content_hash;
 use crate::files::writer::{Ctx, Decision, WriteRecord, SOURCE_AGENT};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{field_text as text, pystr, truthy};
 
 pub const OK: &str = "ok";
 pub const BLOCKED: &str = "blocked";
@@ -100,10 +100,6 @@ fn maps(value: &Value) -> Vec<Value> {
         Value::Array(items) => items.iter().filter(|v| v.is_object()).cloned().collect(),
         _ => Vec::new(),
     }
-}
-
-fn text(side: &Value, key: &str) -> String {
-    side.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `build`: one dispatched command as an [`EditorChange`]; None for a read.

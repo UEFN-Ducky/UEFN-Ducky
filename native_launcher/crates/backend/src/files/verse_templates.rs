@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use super::tools::Call;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{opt_text as or_empty, pystr};
 use crate::tools::core::{answer, arg_bool, arg_str, tool_json};
 
 const PREFIX: &str = "custom:";
@@ -51,11 +51,6 @@ fn dir() -> PathBuf {
 
 fn chars(text: &str, n: usize) -> String {
     text.chars().take(n).collect()
-}
-
-/// `str(value or "")`.
-fn or_empty(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `_custom_id_from_style`: the file name of a `custom:[a-z0-9]{8,32}` id.

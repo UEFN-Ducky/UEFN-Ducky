@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use super::swarm::{walk_groups, walk_seats, walk_seats_mut};
 use super::swarm_create::{files_in, step_deps};
 use super::swarm_routing::{area_of, job_kind, split_jobs};
-use crate::store::pyjson::{pystr, repr, truthy};
+use crate::store::pyjson::{pystr, repr, text_or_empty as s, truthy};
 
 pub(super) const SUGGESTED_MAX_AGENTS: i64 = 8;
 pub(super) const SUGGESTED_PER_GROUP: i64 = 5;
@@ -50,10 +50,6 @@ const EDIT_KEYS: &[&str] = &[
 ];
 
 static OUTCOME_SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",\s*(?:and\s+)?|\s+and\s+|\s*[&+]\s*").expect("outcomes"));
-
-fn s(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
-}
 
 fn list(v: &Value) -> Vec<Value> {
     v.as_array().cloned().unwrap_or_default()

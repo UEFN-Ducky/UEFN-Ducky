@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method, Reach};
 use crate::plugins::{pool, PANEL_LIMIT};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::text_or_empty as text;
 
 type Fields = Map<String, Value>;
 
@@ -33,11 +33,6 @@ pub const STATES: [&str; 6] = ["new", "connecting", "connected", "disconnected",
 /// Python's `b64decode(validate=True)`: the standard alphabet, padding required, stray
 /// low bits in the last character accepted.
 const B64: GeneralPurpose = GeneralPurpose::new(&STANDARD, GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true));
-
-/// `str(value or "")`.
-fn text(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 /// `_PEER_RE` (`^[A-Za-z0-9:._-]{1,160}$`; `$` also matches before one final newline).
 pub fn valid_peer(peer: &str) -> bool {

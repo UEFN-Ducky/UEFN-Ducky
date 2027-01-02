@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::turn::pricing::{Gateways, Models};
 use crate::api::Api;
-use crate::store::pyjson::{float, int, pystr, truthy};
+use crate::store::pyjson::{float, int, text_or_empty as s, truthy};
 use crate::store::usage;
 
 pub const RETENTION_DAYS: i64 = 7;
@@ -39,11 +39,6 @@ pub async fn with_context<F: Future>(attribution: Attribution, fut: F) -> F::Out
 
 fn current() -> Attribution {
     CONTEXT.try_with(Attribution::clone).unwrap_or_default()
-}
-
-/// `str(v or "")`.
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 fn tokens(row: &Value) -> [i64; 4] {

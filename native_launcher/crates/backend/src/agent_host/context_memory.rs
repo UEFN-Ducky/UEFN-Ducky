@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 
 use crate::skills::memory::estimate_tokens;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as s, truthy};
 
 const PRUNE_RESULT_CHARS: usize = 160;
 /// One summary call reads this much of the turns it folds; a bigger fold is read in order,
@@ -23,10 +23,6 @@ Always carry the original user goal verbatim. \
 Carry the current state of files and devices touched so the agent does not re-read them. \
 Omit chit-chat and raw code dumps. \
 Keep under ~800 words. Do not invent facts.";
-
-fn s(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
-}
 
 fn head(text: &str, n: usize) -> String {
     text.chars().take(n).collect()

@@ -14,16 +14,12 @@ use crate::agent::turn::media::{file_block, inline_token_budget, media_attachmen
 use crate::agent::turn::pricing::{Gateways, Models};
 use crate::agent::turn::{capabilities, video};
 use crate::files::ignore::IgnorePolicy;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, pystr, text_or_empty as s, truthy};
 
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// Share of the window the files in one message may fill; the rest stays for Ducky's
 /// instructions, the chat so far and the reply.
 pub const FILE_SHARE_OF_CONTEXT: f64 = 0.75;
-
-fn s(v: &Value) -> String {
-    if truthy(v) { pystr(v) } else { String::new() }
-}
 
 /// `f"{n:,}"`.
 fn commas(n: i64) -> String {

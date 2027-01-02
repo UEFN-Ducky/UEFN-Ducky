@@ -21,7 +21,7 @@ use crate::agent::turn::run::{AgentEvent, BoxFuture, Cancel, Tools};
 use crate::agent::turn::state::{HELD_FOR_MODEL, RUNS};
 use crate::api::{uuid4, Api};
 use crate::store::kv;
-use crate::store::pyjson::{float, pystr, truthy};
+use crate::store::pyjson::{float, map_text as field, map_text as s, pystr, truthy};
 
 /// `chat_rows.ROW_ID_STEP`: a message's row id is its index times this.
 pub const ROW_ID_STEP: i64 = 1 << 32;
@@ -46,16 +46,8 @@ static QUEUED: LazyLock<Mutex<HashMap<String, Vec<(String, String)>>>> = LazyLoc
 
 use crate::clock::now;
 
-fn s(args: &Map<String, Value>, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
-
 fn list(args: &Map<String, Value>, name: &str) -> Vec<Value> {
     args.get(name).and_then(Value::as_array).cloned().unwrap_or_default()
-}
-
-fn field(doc: &Map<String, Value>, name: &str) -> String {
-    doc.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// `normalize_coding_agent` without the plugin hosts: the key as typed.

@@ -10,17 +10,13 @@ use super::catalog::{read_subskill_body, subskills};
 use super::discovery::{normalize_id, Pass, CORE_ID};
 use super::selection::{subskill_allowed, Selection};
 use crate::search::chunker::{clen, cut, slug, split_sections, splitlines, FENCE, HEADING};
-use crate::store::pyjson::{pystr, repr, truthy};
+use crate::store::pyjson::{opt_text as text, pystr, repr, truthy};
 
 type Fields = Map<String, Value>;
 type Allow = Option<BTreeMap<String, Vec<String>>>;
 
 const ALWAYS_ON_PROMPT_CAP: usize = 4000;
 const WHOLE_READ_MAX: usize = 12_000;
-
-fn text(v: Option<&Value>) -> String {
-    v.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `_pack_origin_tag`: plugin / shipped / store / user.
 pub fn pack_origin_tag(manifest: &Fields) -> String {

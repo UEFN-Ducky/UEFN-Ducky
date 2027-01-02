@@ -9,7 +9,7 @@
 use serde_json::{json, Value};
 
 use crate::api::Api;
-use crate::store::pyjson::{float, int, pystr, truthy};
+use crate::store::pyjson::{float, int, pystr, text_or_empty as pystr_or_empty, truthy};
 
 pub const FRESH_SESSION_TOKENS: i64 = 2_000_000;
 /// A solo chat on an agent whose `context_tokens` is the last step's window (not a thread
@@ -35,15 +35,6 @@ fn stats(conv: &Value) -> Option<&serde_json::Map<String, Value>> {
 
 fn has_session(conv: &Value) -> bool {
     !pystr_or_empty(&conv["upstream_session_id"]).trim().is_empty()
-}
-
-/// `str(value or "")`.
-fn pystr_or_empty(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
 }
 
 fn turn_tokens(conv: &Value) -> i64 {

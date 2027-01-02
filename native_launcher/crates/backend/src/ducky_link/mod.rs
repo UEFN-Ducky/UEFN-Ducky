@@ -37,7 +37,7 @@ use sha2::Sha256;
 use crate::api::site::{collect, Collect};
 use crate::api::{Api, Method, Reach};
 use crate::panel_rest::{mailbox, remote_trust};
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as text, truthy};
 use crate::store::{account, Store};
 
 type Fields = Map<String, Value>;
@@ -85,15 +85,6 @@ pub const RPC_ALLOWLIST: [&str; 25] = [
 
 /// Every panel method, for the calls another UEFN Ducky asks of this one.
 static PANEL: LazyLock<HashMap<&'static str, Method>> = LazyLock::new(crate::api::methods);
-
-/// `str(value or "")`.
-fn text(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
-}
 
 fn refuse(error: &str) -> Value {
     json!({"ok": false, "error": error})

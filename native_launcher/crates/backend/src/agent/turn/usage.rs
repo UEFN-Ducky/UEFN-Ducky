@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{text_or_empty as text, truthy};
 
 const MAX_CALLS: usize = 500;
 
@@ -30,10 +30,6 @@ fn float(value: &Value) -> f64 {
         Value::String(s) => s.trim().parse().unwrap_or(0.0),
         _ => 0.0,
     }
-}
-
-fn text(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
 }
 
 fn cost(value: &Value) -> Value {

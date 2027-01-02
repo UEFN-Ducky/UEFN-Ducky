@@ -27,7 +27,7 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method, Reach};
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, map_text as text_arg, pystr, truthy};
 use crate::store::search as repo;
 
 type Fields = Map<String, Value>;
@@ -40,10 +40,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
     ]);
     methods.extend(workspace::methods());
     methods
-}
-
-fn text_arg(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// Ranked skills or tools for the app's own search boxes (every installed one).

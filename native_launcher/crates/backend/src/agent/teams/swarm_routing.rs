@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as text, pystr, truthy};
 
 const FALLBACK_KIND: &str = "developer";
 const FALLBACK_PROFILE: &str = "developer";
@@ -203,10 +203,6 @@ fn job_kind_of(job: &Map<String, Value>) -> String {
         return kind;
     }
     pystr(&route(&format!("{}: {}", text(job, "name"), text(job, "task")), "", None, None, "")["kind"])
-}
-
-fn text(job: &Map<String, Value>, key: &str) -> String {
-    job.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 fn paths(job: &Map<String, Value>) -> Vec<Value> {

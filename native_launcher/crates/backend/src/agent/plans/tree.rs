@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+pub use crate::store::pyjson::text_or_empty as s;
 use crate::store::pyjson::{float, pystr, truthy};
 
 pub type Doc = Map<String, Value>;
@@ -20,15 +21,6 @@ const STATUSES: [&str; 4] = ["pending", "in_progress", "completed", "cancelled"]
 /// `_DONE`.
 pub fn is_done(status: &str) -> bool {
     status == "completed" || status == "cancelled"
-}
-
-/// `str(value or "")`.
-pub fn s(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
 }
 
 /// `text[:n]`, by characters as Python slices.

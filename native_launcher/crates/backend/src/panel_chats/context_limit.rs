@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use crate::agent::turn::agents::HANDOFF_PROMPT;
 use crate::api::Api;
-use crate::store::pyjson::{int, pystr, truthy};
+use crate::store::pyjson::{int, opt_text as text, truthy};
 use crate::store::{kv, Store};
 
 pub const DEFAULT_SHARE: f64 = 0.95;
@@ -35,11 +35,6 @@ const TABLE: &str = "workspace_state";
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*([\d.,]+)\s*([km])?\s*$").expect("tokens pattern"));
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^[\s>*_`-]*context\s*:\s*([\d.,]+)\s*([km])?\b").expect("step pattern"));
-
-/// `str(value or "")`.
-fn text(value: Option<&Value>) -> String {
-    value.filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `parse_tokens`: `200k` → 200000, `1.5m` → 1500000, `200,000` → 200000; 0 when unreadable.
 pub fn parse_tokens(value: &str) -> i64 {

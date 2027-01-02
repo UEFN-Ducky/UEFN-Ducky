@@ -17,18 +17,13 @@ use crate::api::site::{collect, Collect, Refused};
 use crate::api::Api;
 use crate::skills::catalog::list_skill_packs;
 use crate::skills::discovery::{sorted_children, Pass};
-use crate::store::pyjson::{py_eq, pystr, truthy};
+use crate::store::pyjson::{opt_text as or_text, py_eq, pystr, truthy};
 
 type Fields = Map<String, Value>;
 
 const CACHE_KEY: &str = "store_catalog";
 /// A test bed's catalog copy is reused this long (`_store_catalog_payload`).
 const TEST_COPY_AGE: Duration = Duration::from_secs(3600);
-
-/// `str(value or "")`.
-fn or_text(value: Option<&Value>) -> String {
-    value.filter(|value| truthy(value)).map(pystr).unwrap_or_default()
-}
 
 /// The first of these that says something, else `fallback`.
 fn first_of<const N: usize>(texts: [String; N], fallback: &str) -> String {

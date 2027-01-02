@@ -24,7 +24,7 @@ use crate::api::settings;
 use crate::api::site::{self, collect, Call, Collect};
 use crate::api::Api;
 use crate::store::account;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as text, truthy};
 
 pub const MISSED_BEATS_OFFLINE: f64 = 3.0;
 /// A site that doesn't say how long it counts a PC online.
@@ -78,15 +78,6 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 use crate::clock::now as now_s;
-
-/// `str(value or "")`.
-fn text(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
-}
 
 /// The login row, `{}` signed out.
 pub(super) async fn login(api: &Api) -> Value {

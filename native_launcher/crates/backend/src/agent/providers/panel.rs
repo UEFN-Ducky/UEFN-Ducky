@@ -13,14 +13,9 @@ use serde_json::{json, Map, Value};
 use super::accounts::Accounts;
 use crate::api::settings::failed;
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as arg, pystr, truthy};
 
 type Fields = Map<String, Value>;
-
-/// `str(value or "")`.
-fn arg(args: &Fields, name: &str) -> String {
-    args.get(name).filter(|value| truthy(value)).map(pystr).unwrap_or_default()
-}
 
 /// An argument with a default in the contract: the default when it was not given at all.
 fn arg_or(args: &Fields, name: &str, default: &str) -> String {

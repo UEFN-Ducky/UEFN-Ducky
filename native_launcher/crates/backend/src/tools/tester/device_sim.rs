@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::files::paths::pyrepr;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{pystr, text_or_empty as s, truthy};
 
 /// `DEVICE_SEMANTICS`, in Python's order (lookups walk it first to last).
 pub static DEVICE_SEMANTICS: LazyLock<Value> = LazyLock::new(|| {
@@ -34,11 +34,6 @@ pub static DEVICE_SEMANTICS: LazyLock<Value> = LazyLock::new(|| {
         "verse_script": entry(&["VerseDevice_C"], &["*"], &["*"], &[("verse", "custom Verse logic — inspect source for exact behavior")]),
     })
 });
-
-/// `str(value or "")`.
-fn s(value: &Value) -> String {
-    if truthy(value) { pystr(value) } else { String::new() }
-}
 
 /// `list(entry.get(key) or [])` as strings.
 fn strings(entry: &Value, key: &str) -> Vec<String> {

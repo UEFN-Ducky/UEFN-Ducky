@@ -21,7 +21,8 @@ use serde_json::{Map, Value};
 use super::settings::{failed, load};
 use super::Api;
 use crate::store::account;
-use crate::store::pyjson::{dumps, pystr, truthy};
+pub(super) use crate::store::pyjson::text_or_empty as text;
+use crate::store::pyjson::{dumps, truthy};
 
 pub const DEFAULT_BASE_URL: &str = "https://uefnducky.org";
 /// How long an auto-config answer is kept per host, and how long a lookup may take
@@ -75,15 +76,6 @@ pub struct Call<'a> {
     pub anonymous: bool,
     /// The longest wait for the site's next bytes.
     pub timeout: Duration,
-}
-
-/// `str(value or "")`.
-pub(super) fn text(value: &Value) -> String {
-    if truthy(value) {
-        pystr(value)
-    } else {
-        String::new()
-    }
 }
 
 /// `urlparse`'s scheme and host part of an address that has `://`.

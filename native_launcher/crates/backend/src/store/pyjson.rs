@@ -4,7 +4,7 @@
 use std::io;
 
 use serde_json::ser::{Formatter, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// `repr(float)`: the same shortest digits Rust prints, with Python's exponent
@@ -169,6 +169,26 @@ pub fn pystr(value: &Value) -> String {
     }
 }
 
+/// `str(value or "")`.
+pub fn text_or_empty(value: &Value) -> String {
+    if truthy(value) { pystr(value) } else { String::new() }
+}
+
+/// [`text_or_empty`] of a value that may be missing.
+pub fn opt_text(value: Option<&Value>) -> String {
+    value.map(text_or_empty).unwrap_or_default()
+}
+
+/// `str(doc.get(key) or "")`; empty too when `doc` is no object.
+pub fn field_text(doc: &Value, key: &str) -> String {
+    opt_text(doc.get(key))
+}
+
+/// [`field_text`] of an object's own fields.
+pub fn map_text(doc: &Map<String, Value>, key: &str) -> String {
+    opt_text(doc.get(key))
+}
+
 /// `repr(value)`: what an f-string prints for a dict or list (`{'path': 'a.txt', 'n': None}`).
 pub fn repr(value: &Value) -> String {
     match value {
@@ -255,6 +275,10 @@ mod tests {
         assert!(!truthy(&json!([])) && !truthy(&json!(0)) && !truthy(&json!("")) && truthy(&json!([0])));
         assert_eq!((int(&json!(7.9)), int(&json!("12")), int(&json!(null)), int(&json!(true))), (7, 12, 0, 1));
         assert_eq!((pystr(&json!("a")), pystr(&json!(null)), pystr(&json!(true)), pystr(&json!(1.5))), ("a".into(), "None".into(), "True".into(), "1.5".into()));
+        let doc = json!({"a": "x", "n": 0, "l": [1]});
+        assert_eq!((text_or_empty(&json!(null)), text_or_empty(&json!(5)), opt_text(None)), ("".into(), "5".into(), "".into()));
+        assert_eq!((field_text(&doc, "a"), field_text(&doc, "n"), field_text(&json!(1), "a")), ("x".into(), "".into(), "".into()));
+        assert_eq!((map_text(doc.as_object().unwrap(), "l"), map_text(&Map::new(), "l")), ("[1]".into(), "".into()));
         let value = json!({"p": "it's", "q": "a\"b'\n\u{1f}\u{a0}é", "n": [1, 2.0, null, false]});
         assert_eq!(repr(&value), r#"{'p': "it's", 'q': 'a"b\'\n\x1f\xa0é', 'n': [1, 2.0, None, False]}"#);
         assert_eq!((float(&json!(null)), float(&json!(" 2.5 ")), float(&json!("x")), float(&json!(3))), (Some(0.0), Some(2.5), None, Some(3.0)));

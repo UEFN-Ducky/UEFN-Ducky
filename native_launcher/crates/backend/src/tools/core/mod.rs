@@ -32,6 +32,7 @@ use crate::files::paths::real_path;
 use crate::files::writer::Writer;
 use crate::store::http::Repos;
 use crate::store::projects;
+pub use crate::store::pyjson::field_text as arg_str;
 use crate::store::pyjson::{pystr, truthy};
 
 /// The store this process's tools read settings and projects from.
@@ -97,11 +98,6 @@ impl serde_json::ser::Formatter for PyIndent<'_> {
     fn end_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
         self.0.end_object_value(w)
     }
-}
-
-/// `str(args.get(name) or "")`.
-pub fn arg_str(args: &Value, name: &str) -> String {
-    args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
 }
 
 /// An `int` argument as pydantic takes it: a number, a bool, or a number's text.

@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use serde_json::{json, Map, Value};
 
 use crate::api::Api;
-use crate::store::pyjson::{pystr, truthy};
+use crate::store::pyjson::{map_text as arg, pystr, truthy};
 
 type Fields = Map<String, Value>;
 
@@ -32,10 +32,6 @@ fn registry() -> MutexGuard<'static, Registry> {
 }
 
 use crate::clock::now;
-
-fn arg(args: &Fields, key: &str) -> String {
-    args.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default()
-}
 
 /// `report_open_tabs(window_id, tab_ids)`: the tabs a window has open now.
 pub fn report(window_id: &str, tab_ids: &[String]) {
