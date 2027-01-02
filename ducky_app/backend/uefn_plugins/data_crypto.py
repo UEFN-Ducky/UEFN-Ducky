@@ -25,6 +25,7 @@ import json
 import logging
 import threading
 import time
+import zlib
 from typing import Any
 
 PREFIX = "enc1:"
@@ -207,12 +208,20 @@ def seal_text(text: str, account: str) -> str:
 
 # Sealed rows longer than this are big docs, memoized apart from the small rows.
 _BIG_CHARS = 64 * 1024
+# A text the Rust backend packed (zlib) before sealing it starts with this (`seal.rs` PACKED).
+_PACKED = b"\0Z"
 
 
 def _unseal(stored: str, entropy: bytes) -> str:
     from backend.agent.secrets import unprotect_bytes
 
-    return unprotect_bytes(base64.b64decode(stored[len(PREFIX):]), entropy).decode("utf-8")
+    plain = unprotect_bytes(base64.b64decode(stored[len(PREFIX):]), entropy)
+    if plain.startswith(_PACKED):
+        try:
+            plain = zlib.decompress(plain[len(_PACKED):])
+        except zlib.error as exc:
+            raise OSError("sealed value does not unpack") from exc
+    return plain.decode("utf-8")
 
 
 @functools.lru_cache(maxsize=512)

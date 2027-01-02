@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import zlib
 
 import pytest
 
@@ -55,6 +56,16 @@ def test_a_big_document_round_trips(rust_store) -> None:
     assert data_crypto._unseal(stored, _ACCOUNT) == text
     by_python = data_crypto.PREFIX + _b64(protect_bytes(text.encode("utf-8"), _ACCOUNT))
     assert rust_store.store("seal", "open_text", stored=by_python, entropy=_b64(_ACCOUNT)) == text
+
+
+def test_a_text_packed_before_sealing_opens_in_both(rust_store) -> None:
+    text = '{"role": "assistant", "text": "héllo 🦆"}' * 200
+    packed = data_crypto.PREFIX + _b64(protect_bytes(data_crypto._PACKED + zlib.compress(text.encode("utf-8")), _ACCOUNT))
+    assert data_crypto._unseal(packed, _ACCOUNT) == text
+    assert rust_store.store("seal", "open_text", stored=packed, entropy=_b64(_ACCOUNT)) == text
+    broken = data_crypto.PREFIX + _b64(protect_bytes(data_crypto._PACKED + b"duck", _ACCOUNT))
+    with pytest.raises(OSError):
+        data_crypto._unseal(broken, _ACCOUNT)
 
 
 def test_another_accounts_key_opens_nothing(rust_store) -> None:

@@ -14,6 +14,7 @@ use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 
 use super::{Error, Result};
 
@@ -54,7 +55,39 @@ pub fn seal_text(text: &str, entropy: &[u8]) -> Result<String> {
 pub fn open_text(stored: &str, entropy: &[u8]) -> Result<String> {
     let sealed = stored.strip_prefix(PREFIX).ok_or_else(|| Error("value is not sealed".into()))?;
     let blob = BASE64.decode(sealed).map_err(|_| Error("sealed value is not base64".into()))?;
-    String::from_utf8(unprotect(&blob, Some(entropy))?).map_err(|_| Error("sealed value is not text".into()))
+    String::from_utf8(unpacked(unprotect(&blob, Some(entropy))?)?).map_err(|_| Error("sealed value is not text".into()))
+}
+
+/// A text packed before it was sealed (sealed bytes don't compress) starts with this, then
+/// zlib (`data_crypto._PACKED`). No JSON and no name starts with a zero byte.
+const PACKED: &[u8] = b"\0Z";
+/// Shorter texts are not worth packing.
+const PACK_MIN_BYTES: usize = 1024;
+/// Off until every Ducky a person may go back to can read packed texts: turn it on one
+/// release after the one that first has [`unpacked`].
+const WRITE_PACKED: bool = false;
+
+/// [`seal_text`] for texts that can be long (chat messages): packed first, once allowed.
+pub fn seal_long_text(text: &str, entropy: &[u8]) -> Result<String> {
+    if WRITE_PACKED { seal_packed(text, entropy) } else { seal_text(text, entropy) }
+}
+
+fn seal_packed(text: &str, entropy: &[u8]) -> Result<String> {
+    use std::io::Write;
+    if text.len() < PACK_MIN_BYTES {
+        return seal_text(text, entropy);
+    }
+    let mut packer = ZlibEncoder::new(PACKED.to_vec(), Compression::new(6));
+    let packed = packer.write_all(text.as_bytes()).and_then(|()| packer.finish()).map_err(|e| Error(format!("packing failed: {e}")))?;
+    Ok(format!("{PREFIX}{}", BASE64.encode(protect(&packed, Some(entropy))?)))
+}
+
+fn unpacked(plain: Vec<u8>) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let Some(packed) = plain.strip_prefix(PACKED) else { return Ok(plain) };
+    let mut text = Vec::new();
+    ZlibDecoder::new(packed).read_to_end(&mut text).map_err(|_| Error("sealed value does not unpack".into()))?;
+    Ok(text)
 }
 
 pub fn seal_bytes(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
@@ -452,6 +485,21 @@ mod tests {
         assert!(keys.iter().all(|k| *k == keys[0]), "every start reads the key that landed");
         assert_eq!(std::fs::read(&path).unwrap(), keys[0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_packed_text_is_much_smaller_and_reads_like_any_other() {
+        let entropy = account_entropy(None);
+        let long = r#"{"role": "assistant", "text": "héllo 🦆"}"#.repeat(200);
+        let (plain, packed) = (seal_text(&long, &entropy).unwrap(), seal_packed(&long, &entropy).unwrap());
+        assert!(packed.len() * 4 < plain.len(), "{} against {}", packed.len(), plain.len());
+        assert_eq!(open_text(&packed, &entropy).unwrap(), long);
+        assert_eq!(open_text(&seal_packed("short", &entropy).unwrap(), &entropy).unwrap(), "short");
+        // What is written today still opens in a Ducky without `unpacked`.
+        let today = BASE64.decode(&seal_long_text(&long, &entropy).unwrap()[PREFIX.len()..]).unwrap();
+        assert_eq!(unprotect(&today, Some(&entropy)).unwrap().starts_with(PACKED), WRITE_PACKED);
+        let broken = format!("{PREFIX}{}", BASE64.encode(protect(b"\0Zduck", Some(&entropy)).unwrap()));
+        assert!(open_text(&broken, &entropy).is_err());
     }
 
     #[test]

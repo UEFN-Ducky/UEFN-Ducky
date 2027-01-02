@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 import types
+import zlib
 
 import pytest
 
@@ -58,6 +60,13 @@ def test_plugin_token_survives_restart(linux_account, monkeypatch) -> None:
     assert data_crypto.open_text(stored, "acct-1") == token
     assert data_crypto.open_bytes(blob, "acct-1") == b"scoped file"
     assert data_crypto.open_text(local, data_crypto._LOCAL) == "signed out"
+
+
+def test_a_text_the_rust_backend_packed_opens(linux_account) -> None:
+    text = json.dumps({"text": "duck " * 500})
+    sealed = sec.protect_bytes(data_crypto._PACKED + zlib.compress(text.encode("utf-8")), b"local")
+    stored = data_crypto.PREFIX + base64.b64encode(sealed).decode("ascii")
+    assert data_crypto.open_text(stored, data_crypto._LOCAL) == text
 
 
 def test_other_account_cannot_open(linux_account) -> None:
