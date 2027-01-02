@@ -13,9 +13,9 @@ if [ "$target" != "$host" ]; then
   export PKG_CONFIG_ALLOW_CROSS=1
   export PKG_CONFIG_PATH="/usr/lib/${target%%-unknown-*}-linux-gnu/pkgconfig"
 elif [[ "$steps" == *" tests "* ]]; then
-  # Line numbers only: full debug info makes the backend's test programs, built side by side,
-  # too heavy for GitHub's 16 GB arm64 runner (shut down in the middle of this step).
-  CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo test --workspace --target "$target"
+  # Cargo.toml's [profile.dev] keeps line numbers only: with full debug info the backend's test
+  # programs, built side by side, shut GitHub's 16 GB arm64 runner down in the middle of this step.
+  cargo test --workspace --target "$target"
 fi
 [[ "$steps" == *" launcher "* ]] || exit 0
 cargo build --release --target "$target" -p ducky-launcher
