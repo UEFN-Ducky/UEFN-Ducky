@@ -4,7 +4,7 @@ import { ownWindow, useHtmlClass } from "../remote/ownWindow";
 import { requestOpenChatTab } from "../navigation/openChatReference";
 import { Icons } from "../icons/Icons";
 import { useRemotePicture } from "../remote/remotePicture";
-import type { ResizeEdge } from "../utils/nativeWindowChrome";
+import { isMacWindow, type ResizeEdge } from "../utils/nativeWindowChrome";
 
 const OPEN_CHAT_TRIES = 30;
 const OPEN_CHAT_EVERY_MS = 500;
@@ -49,6 +49,8 @@ export function RemoteDuckyBar({ name, chat = "" }: { name: string; chat?: strin
   const maximized = useHtmlClass("window-maximized");
   const fullscreen = useHtmlClass("window-fullscreen");
   const picture = useRemotePicture();
+  // A Mac window keeps the system's own buttons, in this bar's left corner; full screen has none.
+  const systemButtons = isMacWindow() && !fullscreen;
   useEffect(() => getDirectTransport()?.onStatus(setStatus), []);
   // Opened at one of that Ducky's chats (a synced copy in the sidebar): open it once the
   // link is up and the app has mounted its chat tabs.
@@ -98,7 +100,7 @@ export function RemoteDuckyBar({ name, chat = "" }: { name: string; chat?: strin
   return (
     <>
       <div
-        className={`remote-ducky-bar is-${line.tone}`}
+        className={`remote-ducky-bar is-${line.tone}${systemButtons ? " has-system-buttons" : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={() => (dragFrom.current = null)}
@@ -143,7 +145,7 @@ export function RemoteDuckyBar({ name, chat = "" }: { name: string; chat?: strin
           >
             {fullscreen ? <Icons.ExitFullScreen /> : <Icons.FullScreen />}
           </button>
-          {fullscreen ? null : (
+          {fullscreen || systemButtons ? null : (
             <>
               <button type="button" className="window-control-btn" title="Minimize" onClick={() => ownWindow.chrome("minimize")}>
                 <Icons.Minimize />
@@ -158,12 +160,14 @@ export function RemoteDuckyBar({ name, chat = "" }: { name: string; chat?: strin
               </button>
             </>
           )}
-          <button type="button" className="window-control-btn is-close" title="Close" onClick={() => ownWindow.chrome("close")}>
-            <Icons.Close />
-          </button>
+          {systemButtons ? null : (
+            <button type="button" className="window-control-btn is-close" title="Close" onClick={() => ownWindow.chrome("close")}>
+              <Icons.Close />
+            </button>
+          )}
         </div>
         {/* The top edge has no OS frame: these grips hand off to its resize loop. */}
-        {fullscreen || maximized
+        {fullscreen || maximized || systemButtons
           ? null
           : TOP_GRIPS.map((edge) => (
               <span

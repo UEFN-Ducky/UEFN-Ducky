@@ -101,6 +101,7 @@ jobs:
           esac
           # run_app <tag>: start the app, screenshot every 10 s for SECONDS_TO_RUN, stop it.
           APP_EXITED=0
+          DRAGGED=
           run_app() {
             "$bin" "${args[@]}" > "$out/stdout-$1.log" 2>&1 &
             local pid=$! t total="${SECONDS_TO_RUN:-40}"
@@ -109,6 +110,11 @@ jobs:
               screencapture -x "$out/$1-$ARCH-$(printf '%03d' "$t")s.png" || echo "screencapture failed at ${t}s"
               kill -0 "$pid" 2>/dev/null || { echo "app exited after ~${t}s"; APP_EXITED=1; break; }
             done
+            # A plain start: the window must follow the mouse by its top strip.
+            if [ "$APP_EXITED" = 0 ] && [ -z "$SCRIPT" ]; then
+              swift build/macos/drag.swift "$pid" && DRAGGED=1 || DRAGGED=0
+              screencapture -x "$out/$1-$ARCH-dragged.png" || true
+            fi
             kill "$pid" 2>/dev/null || true
             sleep 3
             kill -9 "$pid" 2>/dev/null || true
@@ -119,6 +125,7 @@ jobs:
           ls "$out"/*.png >/dev/null 2>&1 || { echo "no screenshot taken"; exit 1; }
           # Arguments like --runtime-smoke may end by themselves; a plain start stays open.
           [ "$APP_EXITED" = 0 ] || [ "${#args[@]}" -gt 0 ] || { echo "the app ended by itself:"; cat "$out/stdout-look.log"; exit 1; }
+          [ "$DRAGGED" != 0 ] || { echo "the window did not move when dragged by its top strip"; exit 1; }
 
       - name: Collect logs, boot.json and crash reports
         if: ${{ always() }}

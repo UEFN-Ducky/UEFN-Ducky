@@ -44,6 +44,25 @@ const WRY_ADAPTER_JS: &str = r#"(function () {
   window.__duckyPost = function (m) { ls.forEach(function (f) { f({ data: m }); }); };
 })();"#;
 
+/// Injected after the shim, which names every window a Windows one. On a Mac the page then
+/// leaves the header's left corner to the system's buttons and shows none of its own
+/// (`nativeWindowChrome.ts` `isMacWindow`), as [`dressed`] makes the window.
+const PAGE_PLATFORM_JS: &str =
+    if cfg!(target_os = "macos") { "if (window.pywebview) window.pywebview.platform = \"cocoa\";" } else { "" };
+
+/// A Mac window without a title bar of its own: Ducky's header is the bar, with the system's
+/// buttons in its left corner.
+#[cfg(target_os = "macos")]
+fn dressed(window: WindowBuilder) -> WindowBuilder {
+    use tao::platform::macos::WindowBuilderExtMacOS;
+    window.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn dressed(window: WindowBuilder) -> WindowBuilder {
+    window
+}
+
 enum UserEvent {
     /// One `postMessage` text from the main page (None) or pop-out `wid`.
     Page(Option<String>, String),
@@ -388,7 +407,7 @@ impl App {
         if let Some((x, y)) = at {
             builder = builder.with_position(tao::dpi::LogicalPosition::new(x, y));
         }
-        let Ok(window) = builder.build(target) else {
+        let Ok(window) = dressed(builder).build(target) else {
             return;
         };
         if let Ok(webview) = build_webview(&window, &url, Some(wid.to_string()), self.proxy.clone()) {
@@ -771,6 +790,7 @@ fn build_webview(window: &Window, url: &str, wid: Option<String>, proxy: EventLo
         .with_initialization_script(local_secret_script(UI_PORT.get().copied(), server::local_secret()))
         .with_initialization_script(WRY_ADAPTER_JS)
         .with_initialization_script(shim::SHIM_JS)
+        .with_initialization_script(PAGE_PLATFORM_JS)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = proxy.send_event(UserEvent::Page(wid.clone(), req.into_body()));
         })
@@ -836,7 +856,8 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     let window = WindowBuilder::new()
         .with_title(TITLE)
         .with_visible(plan.show_window)
-        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0));
+    let window = dressed(window)
         .build(&event_loop)
         .map_err(|e| format!("window: {e}"))?;
     let webview = build_webview(&window, &format!("http://127.0.0.1:{port}/"), None, event_loop.create_proxy()).map_err(|e| format!("web view: {e}"))?;
@@ -1086,6 +1107,13 @@ mod tests {
     fn the_adapter_runs_before_the_shim_and_feeds_it() {
         assert!(WRY_ADAPTER_JS.contains("window.ipc.postMessage") && WRY_ADAPTER_JS.contains("__duckyPost"));
         assert!(shim::SHIM_JS.contains("window.chrome && window.chrome.webview"));
+    }
+
+    #[test]
+    fn only_a_mac_page_is_told_it_is_one() {
+        assert_eq!(PAGE_PLATFORM_JS.contains("\"cocoa\""), cfg!(target_os = "macos"));
+        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ducky_app/frontend/ui_web/web/src/utils/nativeWindowChrome.ts");
+        assert!(std::fs::read_to_string(page).unwrap().contains("platform === \"cocoa\""), "the page asks for another name");
     }
 
     #[test]

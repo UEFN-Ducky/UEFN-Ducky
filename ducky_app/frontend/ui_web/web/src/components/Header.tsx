@@ -583,7 +583,7 @@ export function Header({
   });
 
   // macOS keeps its traffic lights in the header's left corner instead of our buttons.
-  const mac = isMacWindow();
+  const mac = isMacWindow() && !isRemote();
   return (
     <header
       ref={headerTargetRef}

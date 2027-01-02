@@ -32,6 +32,17 @@ it("is this window's own title bar: its buttons reach this window, not the other
   expect(chromeCalls()).toEqual([["minimize"], ["maximize", true], ["fullscreen", true], ["close"]]);
 });
 
+it("leaves the buttons to the system on a Mac, except in full screen, which has none", async () => {
+  Object.assign(window, { pywebview: { platform: "cocoa" } });
+  const { container } = render(<RemoteDuckyBar name="Ashins" />);
+  const bar = container.querySelector(".remote-ducky-bar")!;
+  const shown = () => ["Minimize", "Maximize", "Close"].filter((title) => screen.queryByTitle(title));
+  expect([shown(), bar.classList.contains("has-system-buttons")]).toEqual([[], true]);
+  await act(async () => document.documentElement.classList.add("window-fullscreen"));
+  expect([shown(), bar.classList.contains("has-system-buttons")]).toEqual([["Close"], false]);
+  delete (window as { pywebview?: unknown }).pywebview;
+});
+
 it("F11 toggles full screen before a stream can send it to the PC", async () => {
   render(<RemoteDuckyBar name="Ashins" />);
   // The focused picture: it sends every key it gets to the PC.
