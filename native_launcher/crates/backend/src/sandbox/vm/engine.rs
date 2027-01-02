@@ -1228,7 +1228,14 @@ impl Health for VmEngine {
             return EngineState::Sleeping;
         }
         // No clear answer is not asleep: the last sure state stays until the next one.
-        self.as_known(self.state_looked()).engine_state()
+        let known = self.as_known(self.state_looked());
+        // A Ducky opened while the last one's close still stops the machine has no sure state of
+        // its own yet: the machine is on its way down, and a job waits the stop out under the
+        // start lock, then wakes it. Said as refused, the person was told the VM is not ready.
+        if matches!(known, MachineState::Unknown) && self.driver.bringing_up_elsewhere() {
+            return EngineState::Sleeping;
+        }
+        known.engine_state()
     }
 }
 

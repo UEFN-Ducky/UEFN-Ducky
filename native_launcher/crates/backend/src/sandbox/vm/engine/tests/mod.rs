@@ -508,6 +508,10 @@ fn no_answer_starts_nothing_stops_nothing_and_keeps_the_last_state() {
         other => panic!("{other:?}"),
     }
     assert!(fake.probes.load(Ordering::SeqCst) > 2, "asked again before it gave up");
+    // Another process stops or brings it up meanwhile (a close's stop): on its way, not refused.
+    *fake.elsewhere.lock().unwrap() = 1;
+    assert_eq!(e.state(), EngineState::Sleeping, "a stop under way elsewhere is no refusal");
+    assert!(matches!(e.state(), EngineState::Refused { reason, .. } if reason == NOT_ANSWERING), "once it ended, silence is not answering again");
     // Seen running, then silent: it stays running.
     silent(false);
     assert_eq!(e.ensure_ready(), Ok(()));
