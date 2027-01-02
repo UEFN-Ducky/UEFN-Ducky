@@ -210,7 +210,7 @@ fn run(conn: &Connection, mut queue: queue::Receiver<Job>, opts: &Options, commi
             // One that was slow by its own work made the others wait: named too.
             if Some(at) == slowest || *took >= opts.trace_limit {
                 (opts.on_slow)(&SlowWrite {
-                    caller: *caller,
+                    caller,
                     wait_local_ms: ms(waited.saturating_sub(wait_sqlite)),
                     wait_sqlite_ms: ms(wait_sqlite),
                     held_ms: ms(*took + commit_took),
