@@ -2,7 +2,7 @@
 //! settings ([`agents`]), starting and stopping a chat's CLI ([`exec`]), the git locks a
 //! kill leaves ([`git_locks`]), the MCP config a CLI launches with ([`mcp`]) and what
 //! every CLI turn shares: its result, the tool trim, the tool-server wait ([`shared`]),
-//! the status a quiet turn shows ([`stall`]), a CLI run in a panel terminal ([`pty`]) and
+//! the status a quiet turn shows ([`stall`]) and
 //! the fresh session a too-big thread starts on ([`session_refresh`]), and the undo of plan
 //! ticks a turn that changed nothing claimed ([`tick_claim`]), and what an outside agent
 //! changed on disk ([`file_changes`]).
@@ -24,7 +24,6 @@ pub mod tick_claim;
 // no longer needs them.
 pub mod exec;
 pub mod file_changes;
-pub mod pty;
 pub mod runner;
 pub mod stall;
 
@@ -176,7 +175,6 @@ async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
         }
         "shared" => shared::probe(body).await,
         "stall" => stall::probe(body),
-        "pty" => pty::probe(body),
         "session" => session_refresh::probe(api, body).await,
         "tick_claim" => tick_claim::probe(api, body).await,
         "file_changes" => file_changes::probe(api, body).await,

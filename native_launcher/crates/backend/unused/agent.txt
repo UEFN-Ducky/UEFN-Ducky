@@ -24,7 +24,6 @@ agent/cli/file_changes.rs | host coding_agents/file_changes.py: runner.py wraps 
 agent/cli/git_locks.rs | host coding_agents/git_lock_cleanup.py: proc_exec.py notes the repos of a killed tree's git.exe and cleans their locks, for every agent it stops
 agent/cli/mcp.rs | host coding_agents/mcp_inject.py (write_uefn_mcp_config, write_prompt_file, launch env, identity stamp), called by runner.py each turn
 agent/cli/mod.rs | test the parity probe route /__rs/cli/* and its helpers, built only with DUCKY_TESTS_ISOLATED_APPDATA
-agent/cli/pty.rs | test only tests/parity/test_agent_cli_pty.py; the Python app never called cli_pty.run_cli_in_terminal either
 agent/cli/runner/checkpoint.rs | host coding_agents/runner.py _TurnCheckpoint and checkpoint_coding_turn (sidecar.py calls both)
 agent/cli/runner/mod.rs | host coding_agents/runner.py run_coding_agent_message, which plugin_host/sidecar.py _coding_agent_turn runs for every coding turn
 agent/cli/runner/prep.rs | host coding_agents/runner.py (build_history_prefix, drop_dead_claude_session, collect_image_paths, inject_bootstrap_if_stale, permission_note)
