@@ -562,8 +562,8 @@ mod tests {
         // A copy that reads HOME itself sends one process to another Lima home (CI round 5:
         // the live cases' children made a new machine beside the one set up).
         for (name, source) in [
-            ("engine.rs", include_str!("engine.rs")),
-            ("cluster.rs", include_str!("cluster.rs")),
+            ("engine.rs", super::super::engine::SOURCE),
+            ("cluster.rs", super::super::cluster::SOURCE),
             ("cli.rs", include_str!("../../cli.rs")),
         ] {
             let product = source.split("\nmod tests {").next().unwrap();
@@ -933,7 +933,7 @@ mod tests {
         let set_up = &product[product.find("pub async fn setup_lima").unwrap()..];
         assert!(set_up[..set_up.find("\n}\n").unwrap()].contains("runtimes::setup_pinned(\"lima\")"));
         // The other limactl starters take the path from here and download nothing.
-        for (file, text) in [("engine.rs", include_str!("engine.rs")), ("cluster.rs", include_str!("cluster.rs")), ("uninstall.rs", include_str!("uninstall.rs")), ("compose.rs", include_str!("compose.rs"))] {
+        for (file, text) in [("engine.rs", super::super::engine::SOURCE), ("cluster.rs", super::super::cluster::SOURCE), ("uninstall.rs", include_str!("uninstall.rs")), ("compose.rs", include_str!("compose.rs"))] {
             assert!(!text.contains("setup(\"lima\")") && !text.contains("setup_pinned(\"lima\")"), "{file} downloads Lima");
         }
     }

@@ -17,7 +17,7 @@ use super::support::*;
 /// Every filter the harness runs; `soak_filters_each_match_cases` rejects a zero-test match.
 pub const FILTERS: &[&str] = &["soak_", "soak_judge_", "soak_idle_", "soak_store_", "soak_budget_", "soak_driver_", "soak_live_"];
 pub const CYCLES: usize = 50;
-/// The VM's kept job answers cap: mirrors the private `KEPT_ANSWERS` at `src/sandbox/vm.rs:610`.
+/// The VM's kept job answers cap: mirrors the private `KEPT_ANSWERS` at `src/sandbox/vm/client.rs`.
 pub const KEPT_ANSWERS: usize = 256;
 /// Kept answers one restart cycle surely makes: per image run its `run-image-<name>` job and
 /// its stop's `rm` job, two runs a cycle (`ducky_cycles`). The inventory's `ps` jobs and an

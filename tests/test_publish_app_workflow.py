@@ -1018,7 +1018,8 @@ def test_linux_walls_read_three_apparmor_states_and_install_the_starter_as_the_p
     # which a PC without KVM and QEMU can't use, so the PC's podman never stands in for walls.
     engine_rs = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/engine.rs").read_text(encoding="utf-8")
     assert "Os::MacOs | Os::Linux => limactl(paths)," in engine_rs and "linux_engine_on" not in engine_rs
-    linux_state = engine_rs[engine_rs.index("        Os::Linux => {\n            use super::kvm::{self, Kvm};"):]
+    state_rs = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/engine/machine_state.rs").read_text(encoding="utf-8")
+    linux_state = state_rs[state_rs.index("        Os::Linux => {\n            use super::super::kvm::{self, Kvm};"):]
     assert linux_state.index("kvm::KVM_MISSING") < linux_state.index("machine_state(os, name, probes)")
 
     # 3: the commands of the package's install script, same owner and mode.

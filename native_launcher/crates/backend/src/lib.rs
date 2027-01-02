@@ -1252,6 +1252,9 @@ mod tests {
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display())).flatten() {
                 let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+                if name == "tests" {
+                    continue;
+                }
                 if path.is_dir() {
                     stack.push(path);
                 } else if ends.iter().any(|end| name.ends_with(end)) && !name.contains(".test.") {

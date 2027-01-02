@@ -475,18 +475,20 @@ mod tests {
         ("engine_door.rs", "the person's own tools name no chat"),
         ("health_watch.rs", "the engine card and the address block of the shared machine"),
         ("hub_search.rs", "a search names no chat"),
-        ("mod.rs", "the engine at Ducky's start, its Start button and the walls level of the PC"),
+        ("mod.rs", "the engine at Ducky's start"),
         ("models.rs", "one set of local models for all chats"),
         ("overview.rs", "the engine bar and its updates"),
         ("own_distro.rs", "the person's distro is no chat's"),
         ("own_machine.rs", "what a chat has in the shared machine it leaves"),
         ("place.rs", "where the shared machine's disk is"),
         ("reset.rs", "a reset is the shared machine's"),
+        ("row_jobs.rs", "the engine's Start button and the walls level of the PC"),
         ("tab/settings.rs", "whether this PC has the VM"),
         ("tools.rs", "the one cluster is in the shared machine"),
         ("vm.rs", "defines them"),
-        ("vm/cluster.rs", "the one cluster is in the shared machine"),
+        ("vm/cluster/host.rs", "the one cluster is in the shared machine"),
         ("vm/engine.rs", "defines them"),
+        ("vm/engine/driver.rs", "defines them"),
         ("vm/idle.rs", "the shared machine's watch"),
         ("vm/memory_back.rs", "the shared machine is one of those it asks"),
         ("vm/networks.rs", "sandboxes share networks in the shared machine only"),
@@ -516,6 +518,9 @@ mod tests {
         fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
+                if path.ends_with("tests") {
+                    continue;
+                }
                 if path.is_dir() {
                     walk(&path, out);
                 } else if path.extension().is_some_and(|e| e == "rs") {

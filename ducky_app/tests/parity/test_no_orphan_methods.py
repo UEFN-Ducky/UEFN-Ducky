@@ -40,7 +40,9 @@ def _sent_to_the_plugin_host() -> dict[str, str]:
     )
     sent: dict[str, str] = {}
     for rs in (_CRATES / "crates" / "backend" / "src").rglob("*.rs"):
-        text = rs.read_text(encoding="utf-8").split("#[cfg(test)]")[0]  # tests post to other servers
+        if rs.parent.name == "tests":  # tests post to other servers
+            continue
+        text = rs.read_text(encoding="utf-8").split("#[cfg(test)]")[0]
         # A file with its own `fn forward` (sandbox tools) sends elsewhere, not to the plugin host.
         own_forward = rs.name != "panel_methods.rs" and re.search(r"\bfn forward\b", text)
         for pattern in patterns[1:] if own_forward else patterns:

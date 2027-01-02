@@ -1137,7 +1137,7 @@ mod tests {
         // The same code as the row's Delete: `remove_container` (container gone, volume kept).
         let arms = body_of("answer");
         assert!(arms.contains("click.insert(\"action\".into(), json!(\"delete\"));") && arms.contains("row_action(\"sandbox_action\", click)"), "remove is the row's delete");
-        assert!(include_str!("../mod.rs").contains("actions::remove_container(&ctx, &click, &row.owner_chat, &row.name"));
+        assert!(crate::sandbox::SOURCE.contains("actions::remove_container(&ctx, &click, &row.owner_chat, &row.name"));
     }
 
     #[test]

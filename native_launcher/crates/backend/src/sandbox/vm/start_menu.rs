@@ -396,11 +396,11 @@ mod tests {
     /// Whoever registers a machine hides it: a new place that doesn't shows up here.
     #[test]
     fn every_registration_hides_its_machine() {
-        let flat = |source: &str| source[..source.find("\nmod tests {").unwrap()].split_whitespace().collect::<Vec<_>>().join(" ");
-        let (engine, cluster) = (flat(include_str!("windows.rs")), flat(include_str!("cluster.rs")));
+        let flat = |source: &str| source.split("\nmod tests {").next().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        let (engine, cluster) = (flat(include_str!("windows.rs")), flat(super::super::cluster::SOURCE));
         assert!(engine.contains(r#"let hiding = (!made).then(|| super::start_menu::watch(&format!("podman-{}", podman.name))); let up = if made"#));
         assert!(engine.contains("drop(hiding);"));
-        assert!(cluster.contains(r#"let hiding = super::start_menu::watch(&format!("podman-{}", self.name())); let init = windows::init_run(self.podman(windows_init_args("#));
+        assert!(cluster.contains(r#"let hiding = super::super::start_menu::watch(&format!("podman-{}", self.name())); let init = windows::init_run(self.podman(windows_init_args("#));
         let (place, disk) = (flat(include_str!("../place.rs")), flat(include_str!("../vm_disk.rs")));
         assert_eq!(place.matches(r#""--import"#).count(), 1);
         assert_eq!(place.matches("start_menu::hide(&copy_name)").count(), 1);

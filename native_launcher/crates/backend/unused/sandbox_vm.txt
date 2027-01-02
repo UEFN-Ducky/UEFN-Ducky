@@ -18,22 +18,24 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-sandbox/vm.rs::FakeEngine | test: the in-memory engine for consumers' tests (inventory.rs, mod.rs, panel.rs, storage.rs, logs.rs)
-sandbox/vm.rs::FakeInner | test: FakeEngine's state
+sandbox/vm/fake.rs::FakeEngine | test: the in-memory engine for consumers' tests (inventory.rs, mod.rs, panel.rs, storage.rs, logs.rs)
+sandbox/vm/fake.rs::FakeInner | test: FakeEngine's state
 sandbox/vm.rs::NO_BOX_OS | test: the refusal the box OS answered until Dec 24 2026; nothing names it now, the constant can go
 sandbox/vm.rs::NO_STACKS | test: the refusal stacks answered Dec 14-18 2026; only the live harness's refusal cases still name it
 sandbox/vm.rs::NO_KUBE_FILES | test: the refusal Kubernetes files answered Dec 14-18 2026; only the live harness's refusal cases still name it
-sandbox/vm.rs::executions | test: FakeEngine's counter
+sandbox/vm/fake.rs::executions | test: FakeEngine's counter
 sandbox/vm.rs::leases | old: read only by the Services lease methods nobody calls; idle holds keep the machine up (VmEngine::hold, Commands::hold)
-sandbox/vm.rs::level_check | old: sandbox/mod.rs::vm_req is the walls level's VM check (connect_hooks connects it)
-sandbox/vm.rs::new | test: FakeEngine::new (Vm::new is reached through vm())
-sandbox/vm.rs::ready | test: FakeEngine::ready; the free vm::ready() is old too: jobs wake through Vm::wake_for_job, the tab's start through Vm::set_up_blocking
+sandbox/vm/boxes.rs::level_check | old: sandbox/mod.rs::vm_req is the walls level's VM check (connect_hooks connects it)
+sandbox/vm/fake.rs::new | test: FakeEngine::new
+sandbox/vm/fake.rs::ready | test: FakeEngine::ready
+sandbox/vm.rs::ready | old: jobs wake through Vm::wake_for_job, the tab's start through Vm::set_up_blocking
 sandbox/vm.rs::ready_with | old: vm::ready()'s async path; Vm::ready_blocking and Vm::wake_for_job run the same start, host block and host gate (only tests call it)
-sandbox/vm.rs::refused | test: FakeEngine::refused
-sandbox/vm.rs::sleeping | test: FakeEngine::sleeping
-sandbox/vm.rs::stale | test: FakeEngine::stale
-sandbox/vm.rs::starts | test: FakeEngine's counter
-sandbox/vm.rs::wake | test: FakeEngine's wake helper; Vm::wake is old too: jobs wake through Commands::wake and Vm::wake_for_job
+sandbox/vm/fake.rs::refused | test: FakeEngine::refused
+sandbox/vm/fake.rs::sleeping | test: FakeEngine::sleeping
+sandbox/vm/fake.rs::stale | test: FakeEngine::stale
+sandbox/vm/fake.rs::starts | test: FakeEngine's counter
+sandbox/vm/fake.rs::wake | test: FakeEngine's wake helper
+sandbox/vm.rs::wake | old: jobs wake through Commands::wake and Vm::wake_for_job
 sandbox/vm/apps.rs::which | later: a VM sandbox's box finds an app's program on its own PATH (programs::look_up_in_box, which no launch asks yet)
 sandbox/vm/apps.rs::which_args | later: only apps::which uses it
 sandbox/vm/budget.rs::Applier | old: no ducky.slice cap is set on the machine; each container gets its own --memory/--cpus (caps::limit_flags from resource_control::budgets, kept inside the VM by resource_control::within_vm), the watchdog holds the total, and the machine's fixed size bounds it (windows::init_args, cluster::MEMORY_MB)
@@ -64,11 +66,11 @@ sandbox/vm/contracts.rs::recover | old: the Recovery port; vm::orphans and vm::r
 sandbox/vm/contracts.rs::release_lease | old: see contracts.rs::Lease
 sandbox/vm/engine.rs::end_lease | old: see contracts.rs::Lease
 sandbox/vm/engine.rs::has_machine | old: VmEngine::has_machine; stop_if reads Driver::has_machine itself
-sandbox/vm/engine.rs::holding_containers | old: VmEngine::holding_now calls held_by itself, for the idle stop
-sandbox/vm/engine.rs::idle_report | test: only engine.rs's tests read it
-sandbox/vm/engine.rs::install_podman_fix | old: Linux runs Ducky's Lima VM, not the PC's Podman; a missing QEMU names kvm::install_qemu_fix
+sandbox/vm/engine/driver.rs::holding_containers | old: VmEngine::holding_now calls held_by itself, for the idle stop
+sandbox/vm/engine.rs::idle_report | test: only the engine's own tests read it
+sandbox/vm/engine/machine_state.rs::install_podman_fix | old: Linux runs Ducky's Lima VM, not the PC's Podman; a missing QEMU names kvm::install_qemu_fix
 sandbox/vm/engine.rs::lease | old: see contracts.rs::Lease
-sandbox/vm/engine.rs::set_set_up_hook | old: the built-in set-up runs per OS (windows::ensure_ready, macos); nothing replaces it
+sandbox/vm/engine/driver.rs::set_set_up_hook | old: the built-in set-up runs per OS (windows::ensure_ready, macos); nothing replaces it
 sandbox/vm/engine.rs::stop_now | test: the live cases let their own machine go with it (tests/walls_live/guests.rs vm_to_itself); a close stops it through vm/at_close.rs
 sandbox/vm/exit.rs::kind | old: resource_control.rs names sandbox.cap_hit's kind itself
 sandbox/vm/exit.rs::logs_with_reason | later: for sandbox_stack_logs, to say first that a service ended on memory; stacks came in on Dec 18 2026 without it (image runs say it: run_image.rs MEMORY_CAP; watchdog stops: watchdog::sentence)

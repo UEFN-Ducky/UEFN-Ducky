@@ -73,8 +73,8 @@ mod tests {
     fn every_machine_start_holds_the_name() {
         for (file, source, starter) in [
             ("windows.rs", include_str!("windows.rs"), "async fn run(&self"),
-            ("cluster.rs", include_str!("cluster.rs"), "async fn podman(&self, args: Vec<String>"),
-            ("engine.rs", include_str!("engine.rs"), "fn start_with(&mut self"),
+            ("cluster.rs", super::super::cluster::SOURCE, "async fn podman(&self, args: Vec<String>"),
+            ("engine.rs", super::super::engine::SOURCE, "fn start_with(&mut self"),
         ] {
             let body = &source[source.find(starter).unwrap_or_else(|| panic!("{file}: {starter}"))..];
             let body = &body[..body.find("\n    }\n").unwrap()];

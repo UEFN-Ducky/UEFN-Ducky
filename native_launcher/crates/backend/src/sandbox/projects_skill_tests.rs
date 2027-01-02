@@ -31,7 +31,7 @@ const NUMBERS: &[(&str, &str, &str, u64)] = &[
     ("Published ports in one stack", include_str!("stack_check/limits.rs"), "MAX_PORTS", 1),
     ("Stacks of one chat", include_str!("vm/stacks.rs"), "MAX_STACKS", 1),
     ("Shared networks of one chat", include_str!("vm/networks.rs"), "MAX_NETWORKS", 1),
-    ("Clusters on this PC", include_str!("vm/cluster.rs"), "MAX_CLUSTERS", 1),
+    ("Clusters on this PC", include_str!("vm/cluster/config.rs"), "MAX_CLUSTERS", 1),
     ("Nodes in one cluster", include_str!("cluster_options.rs"), "MAX_NODES", 1),
     ("Documents in one Kubernetes file", include_str!("kube_check.rs"), "MAX_DOCUMENTS", 1),
     ("Size of one Kubernetes file, MB", include_str!("vm/kube_play.rs"), "MAX_FILE_BYTES", 1024 * 1024),
