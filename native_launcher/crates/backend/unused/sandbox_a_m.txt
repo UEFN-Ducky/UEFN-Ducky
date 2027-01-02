@@ -45,7 +45,6 @@ sandbox/cleanup.rs::disposable | old: mod.rs `clear` keeps named data by `vm::st
 sandbox/cleanup.rs::from_json | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
 sandbox/cleanup.rs::load | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
 sandbox/cleanup.rs::locked | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
-sandbox/cleanup.rs::now | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
 sandbox/cleanup.rs::order | old: `vm::stacks::clear` takes a stack down in compose's own order
 sandbox/cleanup.rs::pending_for | old: the pending removal list; the Recovery view (`sandbox_recovery`) shows what an earlier run left running
 sandbox/cleanup.rs::pending_path | old: the pending removal list; mod.rs `clear` and the Recovery view replace it

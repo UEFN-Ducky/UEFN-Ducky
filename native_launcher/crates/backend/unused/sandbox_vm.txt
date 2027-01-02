@@ -35,7 +35,6 @@ sandbox/vm/fake.rs::sleeping | test: FakeEngine::sleeping
 sandbox/vm/fake.rs::stale | test: FakeEngine::stale
 sandbox/vm/fake.rs::starts | test: FakeEngine's counter
 sandbox/vm/fake.rs::wake | test: FakeEngine's wake helper
-sandbox/vm.rs::wake | old: jobs wake through Commands::wake and Vm::wake_for_job
 sandbox/vm/apps.rs::which | later: a VM sandbox's box finds an app's program on its own PATH (programs::look_up_in_box, which no launch asks yet)
 sandbox/vm/apps.rs::which_args | later: only apps::which uses it
 sandbox/vm/budget.rs::Applier | old: no ducky.slice cap is set on the machine; each container gets its own --memory/--cpus (caps::limit_flags from resource_control::budgets, kept inside the VM by resource_control::within_vm), the watchdog holds the total, and the machine's fixed size bounds it (windows::init_args, cluster::MEMORY_MB)

@@ -8,7 +8,6 @@ mcp/catalog.rs::live | test: a SandboxTool field, see access
 mcp/catalog.rs::preview | test: a SandboxTool field, see access
 mcp/catalog.rs::step | test: a SandboxTool field, see access
 mcp/catalog.rs::streams | test: a SandboxTool field, see access
-mcp/catalog.rs::timeout_s | test: a SandboxTool field, see access
 
 sandbox/panel.rs::serves | test: only panel.rs's tests ask which names are served; a call goes through tab::serves
 

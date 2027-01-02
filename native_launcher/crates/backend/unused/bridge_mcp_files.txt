@@ -32,24 +32,14 @@ bridge/listener.rs::since_last_ok | old: no reader in either app; nothing times 
 bridge/mod.rs::routes | test: the parity test routes
 files/access.rs::BY_HAND | test: only access.rs's own test reads it, to hold it to REFUSED_HINT, which carries the same words
 files/diff.rs::line_delta_async | test: only the files test route (files/mod.rs::routes "diff"); the writer counts lines itself, off the async threads
-files/generated_media.rs::EXT_BY_MIME | host: an AI gateway's picture is saved by frontend/ui_web/generated_images.py (save), in the Python plugin host
 files/generated_media.rs::IMAGE_SUFFIXES | host: as note_tool_images, frontend/ui_web/generated_images.py
 files/generated_media.rs::IMAGE_TOOLS | host: as note_tool_images, frontend/ui_web/generated_images.py
-files/generated_media.rs::Meta | host: as save, frontend/ui_web/generated_images.py
 files/generated_media.rs::as_dict | host: as save, frontend/ui_web/generated_images.py
-files/generated_media.rs::hex8 | host: as save, frontend/ui_web/generated_images.py
 files/generated_media.rs::images_in | host: as note_tool_images, frontend/ui_web/generated_images.py
 files/generated_media.rs::is_image_tool | host: as note_tool_images, frontend/ui_web/generated_images.py
 files/generated_media.rs::media_paths_in | host: as note_tool_images, frontend/ui_web/generated_images.py
-files/generated_media.rs::mime_for | host: as save, frontend/ui_web/generated_images.py
-files/generated_media.rs::note_media_file | host: as note_tool_images, frontend/ui_web/generated_images.py
 files/generated_media.rs::note_tool_images | host: a plugin tool's pictures are kept by backend/uefn_plugins/plugin_host/api.py, which calls frontend/ui_web/generated_images.py note_tool_images after each call
-files/generated_media.rs::now | host: as save, frontend/ui_web/generated_images.py
 files/generated_media.rs::paths_in | host: as note_tool_images, frontend/ui_web/generated_images.py
-files/generated_media.rs::save | host: frontend/ui_web/generated_images.py save, called by the AI gateways in the Python plugin host
-files/generated_media.rs::save_index | host: as save, frontend/ui_web/generated_images.py
-files/generated_media.rs::save_inner | host: as save, frontend/ui_web/generated_images.py
-files/generated_media.rs::str_of | host: as save, frontend/ui_web/generated_images.py
 files/journal.rs::delete_runs | old: delete_runs_everywhere does it (panel_misc/changesets.rs); Python's delete_runs had only its tests as callers
 files/lanes.rs::check_answer | old: agent/teams/mod.rs::check_lane answers the lane editor's dry run (group_check_lane)
 files/media.rs::NO_CHAT_CAPTURE_ERROR | old: tools_ext/editor.rs writes the same words itself
