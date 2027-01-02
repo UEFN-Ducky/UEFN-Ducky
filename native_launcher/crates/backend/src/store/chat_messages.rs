@@ -633,6 +633,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// What one save of a running reply costs, each with one more tool call than the last:
+    /// prepared for search at every save, and as it is now. In an optimized build:
+    /// `cargo test --profile backend -p backend --lib what_a_running_reply_costs -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a benchmark: it prints numbers and checks none"]
+    async fn what_a_running_reply_costs() {
+        use crate::tools_web::pdf::limits::used;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const SAVES: usize = 7;
+        let words = |seed: usize, chars: usize| {
+            let mut at = seed as u64 + 1;
+            let mut out = String::with_capacity(chars + 16);
+            while out.len() < chars {
+                at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                out.push_str(&format!("word{} ", (at >> 40) % 9000));
+            }
+            out
+        };
+        // 8 KB of arguments, which search indexes, and 16 KB of result, which it does not.
+        let call = |n: usize| {
+            json!({"type": "tool_call", "id": format!("t{n}"), "name": "write", "status": "success", "duration_ms": 5,
+                "arguments": {"content": words(n, 8 * 1024)}, "result": {"ok": true, "data": words(n + 100_000, 16 * 1024), "hint": ""}})
+        };
+        for mb in [1, 6, 24] {
+            for running in [false, true] {
+                let dir = std::env::temp_dir().join(format!("ducky-reply-cost-{}", crate::api::uuid4()));
+                let repos = crate::store::http::Repos::new(dir.clone());
+                let (who, chats) = (repos.who().await.unwrap(), repos.chats().await.unwrap());
+                let doc = json!({"id": "c", "title": "c", "folder_id": "", "created": 1.0, "updated": 1.0});
+                let asked = vec![json!({"role": "user", "content": "go", "ts": 1.0})];
+                let save = Save { project_id: "p".into(), doc: doc.as_object().cloned().unwrap(), messages: Some(asked), dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+                chats.conv_save(who.clone(), save).await.unwrap();
+                let mut blocks: Vec<Value> = (0..mb * 1024 / 24).map(call).collect();
+                let (base, peak, stop) = (used(), std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicBool::new(false)));
+                let watch = std::thread::spawn({
+                    let (peak, stop) = (peak.clone(), stop.clone());
+                    move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            peak.fetch_max(used(), Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                });
+                let mut took = Vec::new();
+                for n in 0..SAVES {
+                    blocks.push(call(1_000_000 + n));
+                    let started = std::time::Instant::now();
+                    // The checkpoint's own two copies: the row, and the one its writer takes.
+                    let row = json!({"role": "assistant", "content": "", "text": "", "ts": n as f64, "run_id": "r", "incomplete": true, "blocks": blocks});
+                    let message = row.clone();
+                    if running {
+                        chats.upsert_running_reply(who.clone(), "c".into(), "r".into(), message).await.unwrap();
+                    } else {
+                        chats.upsert_run_message(who.clone(), "c".into(), "r".into(), message, 2.0, None).await.unwrap();
+                    }
+                    took.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                stop.store(true, Ordering::Relaxed);
+                watch.join().unwrap();
+                let first = took.remove(0);
+                took.sort_by(f64::total_cmp);
+                println!(
+                    "running reply: {mb} MB, {}: first save {first:.0} ms, then {:.0} ms (median), {:.0} ms (worst), {} MB at its peak",
+                    if running { "as it is now" } else { "indexed at every save" },
+                    took[took.len() / 2], took[took.len() - 1], peak.load(Ordering::Relaxed).saturating_sub(base) >> 20,
+                );
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_newest_reply_is_opened_again_only_after_its_chat_changed() {
         let dir = std::env::temp_dir().join(format!("ducky-last-reply-{}", crate::api::uuid4()));

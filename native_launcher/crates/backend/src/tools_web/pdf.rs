@@ -163,7 +163,7 @@ pub async fn read(body: Vec<u8>) -> Result<Pdf, String> {
 }
 
 #[cfg(unix)]
-mod limits {
+pub(crate) mod limits {
     /// No more than `memory` bytes of its own, and no core file of what it read.
     pub fn set(memory: usize) {
         let to = |bytes: usize| libc::rlimit { rlim_cur: bytes as libc::rlim_t, rlim_max: bytes as libc::rlim_t };
@@ -210,7 +210,7 @@ mod limits {
 }
 
 #[cfg(windows)]
-mod limits {
+pub(crate) mod limits {
     use std::ffi::c_void;
 
     const EXTENDED_LIMIT_INFORMATION: i32 = 9;
