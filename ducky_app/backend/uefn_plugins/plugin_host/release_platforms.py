@@ -110,6 +110,15 @@ def _usable_run(slug: str, sha: str) -> str:
                  and (r.get("status") != "completed" or r.get("conclusion") == "success")), "")
 
 
+def _ended(slug: str, run_id: str) -> str:
+    """How a run ended (success, failure, cancelled), "" while it goes on or GitHub can't be asked."""
+    try:
+        run = json.loads(_out(["gh", "run", "view", run_id, "-R", slug, "--json", "status,conclusion"]))
+    except (subprocess.CalledProcessError, ValueError):
+        return ""
+    return str(run.get("conclusion") or "failure") if run.get("status") == "completed" else ""
+
+
 def github_run(slug: str, sha: str) -> str:
     """The run id of the plugin repo's passed release.yml run at ``sha``: the one already there,
     or one dispatched ONCE here, waited for."""
@@ -124,8 +133,16 @@ def github_run(slug: str, sha: str) -> str:
         run_id = _started_run(slug, title)
         if not run_id:
             raise SystemExit(f"the {slug} {RELEASE_WORKFLOW} run for {request} never showed up")
-    if subprocess.run(["gh", "run", "watch", run_id, "-R", slug, "--exit-status", "--interval", "30"]).returncode:
-        raise SystemExit(f"build failed: https://github.com/{slug}/actions/runs/{run_id} (is the commit pushed?)")
+    # The watch also ends on one answer GitHub did not give: only the run itself says it failed.
+    # The caller's own time limit ends a wait for a Mac that never comes.
+    while subprocess.run(["gh", "run", "watch", run_id, "-R", slug, "--exit-status", "--interval", "30"]).returncode:
+        ended = _ended(slug, run_id)
+        if ended == "success":
+            break
+        if ended:
+            raise SystemExit(f"build failed: https://github.com/{slug}/actions/runs/{run_id} (is the commit pushed?)")
+        print("the watch broke off, the build goes on: watching again")
+        time.sleep(30)
     return run_id
 
 

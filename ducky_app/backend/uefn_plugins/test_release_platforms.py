@@ -65,10 +65,12 @@ def plugin(tmp_path, monkeypatch):
     return root
 
 
-def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, earlier=(), sign="ok"):
+def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, earlier=(), sign="ok", drops=()):
     """Stands in for git + gh: a pushed plugin repo, its release.yml run and six artifacts.
     ``earlier``: the runs GitHub lists before this release dispatches one. ``sign``: how the
-    signing job in UEFN-Ducky ends (ok, fails, half: one zip only, refused: no right to start it)."""
+    signing job in UEFN-Ducky ends (ok, fails, half: one zip only, refused: no right to start it).
+    ``drops``: what GitHub says of the run each time a watch breaks off (None: no answer)."""
+    drops = list(drops)
     seen: dict = {"dispatch": [], "download": [], "watch": [], "sign": []}
 
     def signing(cmd):
@@ -110,6 +112,11 @@ def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, ear
             assert cmd[cmd.index("-R") + 1] == SLUG
             own = [{"databaseId": 7, "displayTitle": f"release {SHA} {seen['request']}", "status": "queued"}] if "request" in seen else []
             return json.dumps([*own, *earlier])
+        if cmd[:3] == ["gh", "run", "view"]:
+            said = ("completed", "failure") if fail_watch else drops.pop(0)
+            if said is None:
+                raise subprocess.CalledProcessError(1, cmd)
+            return json.dumps({"status": said[0], "conclusion": said[1]})
         if cmd[:3] == ["gh", "run", "download"]:
             assert cmd[cmd.index("-R") + 1] == SLUG
             artifact, dest = cmd[cmd.index("-n") + 1], Path(cmd[cmd.index("-D") + 1])
@@ -125,7 +132,7 @@ def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, ear
         if rp.SIGN_REPO in cmd:
             return type("R", (), {"returncode": int(sign == "fails")})()
         seen["watch"].append(cmd)
-        return type("R", (), {"returncode": int(fail_watch)})()
+        return type("R", (), {"returncode": int(fail_watch or bool(drops))})()
 
     monkeypatch.setattr(rp, "_out", out)
     monkeypatch.setattr(rp.time, "sleep", lambda s: None)
@@ -178,6 +185,14 @@ def test_a_build_of_this_commit_that_goes_on_or_passed_is_not_built_twice(plugin
     assert len(seen["dispatch"]) == (0 if used else 1)
     [watch] = seen["watch"]
     assert watch[3] == ("5" if used else "7")
+
+
+@pytest.mark.parametrize(("drops", "watched"), [([("queued", ""), None], 3), ([("completed", "success")], 1)])
+def test_a_watch_that_breaks_off_is_no_failed_build(plugin, monkeypatch, drops, watched):
+    # Jan 2 2027: two releases said "build failed" at the same minute, both builds waited for a Mac.
+    seen = fake_gh(monkeypatch, drops=drops)
+    assert len(rp.build(plugin)) == 6
+    assert len(seen["dispatch"]) == 1 and len(seen["watch"]) == watched
 
 
 def test_publish_sends_six_artifacts_in_one_release(plugin, monkeypatch, capsys):
