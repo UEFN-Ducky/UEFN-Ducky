@@ -51,14 +51,17 @@ def _fill(base: Path) -> None:
 
 
 def _tree(base: Path) -> list[str]:
-    """Every file and folder but the database's own and the running Rust backend's job journal
-    (it writes that one by itself, whenever a sandbox job of its own starts: Python has none)."""
+    """Every file and folder but the database's own and what the running Rust backend writes by
+    itself, whenever a sandbox job or look of its own starts (Python has none): its job journal
+    and ``vm``, where it notes its Linux machine's name."""
     out: list[str] = []
     for folder, dirs, files in os.walk(base):
         rel = Path(folder).relative_to(base).as_posix()
-        if rel == "snapshots":
+        if rel in ("snapshots", "vm"):
             dirs[:] = []
             continue
+        if rel == "." and "vm" in dirs:
+            dirs.remove("vm")
         out += [f"{rel}/{name}" for name in dirs + files if not name.startswith("ducky.db") and name != "sandbox-operations.jsonl"]
     return sorted(out)
 
@@ -106,20 +109,22 @@ def data(rust_store, python, tmp_path, monkeypatch):
 
 def _steady(answer: Any) -> Any:
     """An answer without what changes by itself: the sizes of the database's files, and the
-    running Rust backend's job journal (as in ``_tree``: it may appear in either half)."""
+    running Rust backend's own job journal and ``vm`` folder (as in ``_tree``: they may appear
+    in either half)."""
     answer = plain(answer)
     result = answer[1].get("result")
     if isinstance(result, dict) and "items" in result:
-        journal = [row for row in result["items"] if row["name"] == "sandbox-operations.jsonl"]
+        rust = [row for row in result["items"] if row["rel"] in ("sandbox-operations.jsonl", "vm")]
         own = [row for row in result["items"] if row["name"].startswith("ducky.db")]
-        result["items"] = [row for row in result["items"] if row not in own and row not in journal]
+        result["items"] = [row for row in result["items"] if row not in own and row not in rust]
         result["database"] = sorted(({**row, "bytes": 0} for row in own), key=lambda row: row["name"])
         if "bytes" in result:
-            result["bytes"] -= sum(row["bytes"] for row in own + journal)
-        if "files" in result:
-            result["files"] -= sum(row["files"] for row in journal)
+            result["bytes"] -= sum(row["bytes"] for row in own + rust)
+        for count in ("files", "dirs"):
+            if count in result:
+                result[count] -= sum(row[count] for row in rust)
         if "total" in result:
-            result["total"] -= len(journal)
+            result["total"] -= len(rust)
     return answer
 
 
