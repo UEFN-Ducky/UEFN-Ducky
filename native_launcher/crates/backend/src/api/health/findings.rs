@@ -469,6 +469,14 @@ pub fn findings(snap: &Value, now: f64) -> Vec<Value> {
             "With AMD graphics: update its driver, or switch the AMD graphics off in Device Manager when every monitor is on another card. Then restart the PC when it suits you: only that frees the memory.",
         ));
     }
+    if truthy(&snap["db_lock"]) {
+        out.push(finding(
+            "high",
+            format!("In the last hour {}", crate::api::reports::tools::db_lock_text(&snap["db_lock"])),
+            "One program writes to ducky.db at a time; while one holds it, every chat save and tool result waits.",
+            "The name is the code that held it: make that write shorter, or update the plugin it belongs to.",
+        ));
+    }
     out.extend(drift_findings(snap));
     if truthy(&snap["ducky_total"]) {
         out.extend(footprint_findings(&snap["ducky_total"], pc));
@@ -521,6 +529,17 @@ mod tests {
         assert!(with_fix(&fine, RESTART_HOST_FIX).is_none());
         let sockets = findings(&json!({"plugin_host": {"threads": 40, "tcp": 51}, "pc": {}}), 0.0);
         assert!(with_fix(&sockets, RESTART_HOST_FIX).is_some(), "connections alone count");
+    }
+
+    #[test]
+    fn a_held_database_is_high_and_names_the_holder() {
+        let lock = json!({"waits": 40, "longest_wait_ms": 7000.0, "holder": {"name": "space_vcs.py:1424 prune", "count": 55, "median_ms": 6500.0, "max_ms": 9000.0}});
+        let found = findings(&json!({"pc": {}, "db_lock": lock}), 0.0);
+        assert_eq!(found[0]["severity"], "high");
+        assert_eq!(
+            found[0]["what"],
+            "In the last hour 40 saves waited for the database, the longest 7.0 s. space_vcs.py:1424 prune held it over half a second 55 times, up to 9.0 s."
+        );
     }
 
     #[test]

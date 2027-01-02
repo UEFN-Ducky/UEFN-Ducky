@@ -385,6 +385,55 @@ fn editor_timings(report: &mut Map<String, Value>, health: &Value) {
     }
 }
 
+/// A save that waited this long on another process's lock, and a lock held this long.
+const LOCK_WAIT_MS: f64 = 1000.0;
+const LOCK_HELD_MS: f64 = 500.0;
+
+/// Saves that waited a second or more for another process's write lock, and who held it
+/// longest in all. Null without such waits. The stored rows, not this process's own: the
+/// holder is another process, which writes them too.
+fn db_lock(rows: &[Value]) -> Value {
+    let writes = || rows.iter().map(|row| &row["payload"]).filter(|entry| entry["kind"] == "db_write");
+    let waits: Vec<(f64, f64)> =
+        writes().map(|entry| (num(&entry["wait_sqlite_ms"]), num(&entry["jobs"]).max(1.0))).filter(|(ms, _)| *ms >= LOCK_WAIT_MS).collect();
+    if waits.is_empty() {
+        return Value::Null;
+    }
+    let mut holders: Vec<(String, Vec<f64>)> = Vec::new();
+    for entry in writes().filter(|entry| entry["thread"] != "rs-writer" && num(&entry["held_ms"]) >= LOCK_HELD_MS) {
+        let (name, ms) = (source_of(&json!({"name": entry["name"]})), num(&entry["held_ms"]));
+        match holders.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, all)) => all.push(ms),
+            None => holders.push((name, vec![ms])),
+        }
+    }
+    let holder = holders.iter().max_by(|a, b| a.1.iter().sum::<f64>().total_cmp(&b.1.iter().sum())).map_or(Value::Null, |(name, held)| {
+        json!({"name": name, "count": held.len(), "median_ms": p(held, 50.0), "max_ms": held.iter().copied().fold(0.0, f64::max)})
+    });
+    json!({
+        "waits": waits.iter().map(|(_, jobs)| jobs).sum::<f64>() as i64,
+        "longest_wait_ms": waits.iter().map(|(ms, _)| *ms).fold(0.0, f64::max),
+        "holder": holder,
+    })
+}
+
+/// [`db_lock`] of the last `hours`.
+pub(crate) async fn db_lock_since(store: &crate::store::Store, hours: f64) -> Value {
+    db_lock(&events::newest(store, "perf".into(), ROW_CAP, Some(now() - hours * 3600.0)).await.unwrap_or_default())
+}
+
+/// [`db_lock`] in one sentence.
+pub(crate) fn db_lock_text(lock: &Value) -> String {
+    let seconds = |value: &Value| format!("{:.1} s", num(value) / 1000.0);
+    let waits = lock["waits"].as_i64().unwrap_or_default();
+    let waited = format!("{waits} {} waited for the database, the longest {}", if waits == 1 { "save" } else { "saves" }, seconds(&lock["longest_wait_ms"]));
+    let holder = &lock["holder"];
+    if holder.is_null() {
+        return format!("{waited}; no log row says who held it.");
+    }
+    format!("{waited}. {} held it over half a second {} times, up to {}.", pystr(&holder["name"]), holder["count"], seconds(&holder["max_ms"]))
+}
+
 pub async fn ducky_perf_report(args: Value, _who: Value) -> Value {
     let clear = arg_bool(&args, "clear");
     if clear {
@@ -409,6 +458,16 @@ pub async fn ducky_perf_report(args: Value, _who: Value) -> Value {
         None => json!({"ok": false, "error": "The app's database isn't open"}),
     };
     report.insert("per_process".into(), per_process);
+    let lock = match store {
+        Some(store) => db_lock_since(store, 2.0).await,
+        None => Value::Null,
+    };
+    if !lock.is_null() {
+        let mut hints = report.get("hints").and_then(Value::as_array).cloned().unwrap_or_default();
+        hints.insert(0, json!(format!("Last 2 hours: {}", db_lock_text(&lock))));
+        report.insert("hints".into(), json!(hints));
+        report.insert("db_lock".into(), lock);
+    }
     answer(Value::Object(report), &args)
 }
 
@@ -479,6 +538,26 @@ mod tests {
              With the Map panel on screen: 1. Drawn without the graphics card: 1."
         );
         assert_eq!(freeze_cause(&[]), "");
+    }
+
+    #[test]
+    fn the_lock_holder_is_named_from_another_processs_rows() {
+        let row = |name: &str, thread: &str, wait: i64, held: i64, jobs: Option<i64>| {
+            let mut payload = json!({"kind": "db_write", "name": name, "wait_sqlite_ms": wait, "held_ms": held, "thread": thread});
+            if let Some(jobs) = jobs {
+                payload["jobs"] = json!(jobs);
+            }
+            json!({"payload": payload})
+        };
+        let mut rows = vec![row("chats::save", "rs-writer", 6100, 900, Some(20)), row("events::insert", "rs-writer", 1500, 2, None), row("quick", "rs-writer", 400, 600, Some(3))];
+        let nobody = db_lock(&rows);
+        assert_eq!(nobody, json!({"waits": 21, "longest_wait_ms": 6100.0, "holder": null}));
+        assert_eq!(db_lock_text(&nobody), "21 saves waited for the database, the longest 6.1 s; no log row says who held it.");
+        rows.extend([row("space_vcs.py:1424 prune", "w", 0, 6500, None), row("space_vcs.py:1424 prune", "w", 0, 5500, None), row("other.py:1 f", "w", 0, 7000, None)]);
+        let lock = db_lock(&rows);
+        assert_eq!(lock["holder"], json!({"name": "space_vcs.py:1424 prune", "count": 2, "median_ms": 6000.0, "max_ms": 6500.0}));
+        assert_eq!(db_lock_text(&lock), "21 saves waited for the database, the longest 6.1 s. space_vcs.py:1424 prune held it over half a second 2 times, up to 6.5 s.");
+        assert_eq!(db_lock(&rows[2..]), Value::Null, "long holds nobody waited on are no lock trouble");
     }
 
     #[tokio::test]

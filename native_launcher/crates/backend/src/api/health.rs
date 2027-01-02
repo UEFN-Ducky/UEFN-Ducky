@@ -29,7 +29,7 @@ mod memory;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -96,9 +96,7 @@ fn mb(bytes: f64) -> f64 {
     round_to(bytes / MB, 1)
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 fn ducky_named(proc: &Proc) -> bool {
     proc.name.to_lowercase().starts_with(DUCKY_NAME)
@@ -959,6 +957,12 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     }
     let vm = probe(VM_LIMIT, crate::sandbox::vm::idle::health_snapshot).await;
     out["sandbox_idle"] = tokio::task::spawn_blocking(move || sandbox_idle(vm)).await.unwrap_or(Value::Null);
+    if let Ok(store) = api.repos.store().await {
+        let lock = super::reports::tools::db_lock_since(store, 1.0).await;
+        if !lock.is_null() {
+            out["db_lock"] = lock;
+        }
+    }
     let found = findings::findings(&out, now());
     out["findings"] = found.into();
     Ok(out)

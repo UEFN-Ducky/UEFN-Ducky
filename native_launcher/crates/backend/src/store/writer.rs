@@ -41,6 +41,9 @@ pub struct SlowWrite {
     pub wait_sqlite_ms: u64,
     /// Its own statements plus its transaction's COMMIT.
     pub held_ms: u64,
+    /// How many writes of its transaction were slow. One stall makes every write waiting
+    /// behind it slow, so they share one report: this one, the slowest.
+    pub jobs: usize,
 }
 
 pub struct Options {
@@ -59,7 +62,7 @@ impl Default for Options {
             on_slow: Box::new(|w| {
                 let total = (w.wait_local_ms + w.wait_sqlite_ms + w.held_ms) as f64;
                 let meta = serde_json::json!({
-                    "wait_local_ms": w.wait_local_ms, "wait_sqlite_ms": w.wait_sqlite_ms, "held_ms": w.held_ms, "thread": "rs-writer",
+                    "wait_local_ms": w.wait_local_ms, "wait_sqlite_ms": w.wait_sqlite_ms, "held_ms": w.held_ms, "jobs": w.jobs, "thread": "rs-writer",
                 });
                 crate::perf::trace("db_write", w.caller, total, meta);
             }),
@@ -71,6 +74,9 @@ impl Default for Options {
 type Done = Box<dyn FnOnce(Result<()>) + Send>;
 /// Runs a write on the connection, or takes the reason it never ran.
 type Run = Box<dyn FnOnce(Result<&Connection>) -> Done + Send>;
+
+/// A write that ran: its caller, how long it waited, how long it took, its answer.
+type Ran = (&'static str, Duration, Duration, Done);
 
 struct Job {
     caller: &'static str,
@@ -181,7 +187,7 @@ fn run(conn: &Connection, mut queue: queue::Receiver<Job>, opts: &Options, commi
             continue;
         }
         let wait_sqlite = asked.elapsed();
-        let mut ran = Vec::with_capacity(batch.len());
+        let mut ran: Vec<Ran> = Vec::with_capacity(batch.len());
         for job in batch {
             let started = Instant::now();
             let done = (job.run)(Ok(conn));
@@ -196,16 +202,23 @@ fn run(conn: &Connection, mut queue: queue::Receiver<Job>, opts: &Options, commi
             let _ = checkpoint.try_send(()); // full = one is already due
         }
         let commit_took = committing.elapsed();
-        for (caller, waited, took, done) in ran {
-            // Reported after the lock is released and before the caller hears back.
-            if waited + took + commit_took >= opts.trace_limit {
+        // Reported after the lock is released and before a caller hears back.
+        let slow = |(_, waited, took, _): &&Ran| *waited + *took + commit_took >= opts.trace_limit;
+        let jobs = ran.iter().filter(slow).count();
+        let slowest = ran.iter().enumerate().filter(|(_, job)| slow(job)).max_by_key(|(_, (_, waited, took, _))| *waited + *took).map(|(at, _)| at);
+        for (at, (caller, waited, took, _)) in ran.iter().enumerate() {
+            // One that was slow by its own work made the others wait: named too.
+            if Some(at) == slowest || *took >= opts.trace_limit {
                 (opts.on_slow)(&SlowWrite {
-                    caller,
+                    caller: *caller,
                     wait_local_ms: ms(waited.saturating_sub(wait_sqlite)),
                     wait_sqlite_ms: ms(wait_sqlite),
-                    held_ms: ms(took + commit_took),
+                    held_ms: ms(*took + commit_took),
+                    jobs,
                 });
             }
+        }
+        for (.., done) in ran {
             done(commit.clone());
         }
     }

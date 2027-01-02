@@ -240,6 +240,30 @@ async fn another_writer_holding_the_lock_delays_a_write_and_does_not_fail_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn twenty_writes_waiting_on_one_lock_are_one_report() {
+    let db = Db::new("one-report");
+    let (store, seen) = traced(&db, Duration::from_secs(5));
+    let holder = tokio::spawn({
+        let writer = store.writer.clone();
+        async move { writer.write("holder", |_| slow(300)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await; // the holder is running, not batched with them
+    let mut writes = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let writer = store.writer.clone();
+        writes.spawn(async move { writer.write("waiter", |_| Ok(())).await });
+    }
+    while let Some(done) = writes.join_next().await {
+        done.unwrap().unwrap();
+    }
+    holder.await.unwrap().unwrap();
+    let seen = seen.lock().unwrap();
+    let waited: Vec<_> = seen.iter().filter(|w| w.caller == "waiter").collect();
+    assert!(waited.len() == 1 && waited[0].jobs == 20, "{seen:?}");
+    assert!(seen.iter().any(|w| w.caller == "holder" && w.jobs == 1 && w.held_ms >= 280), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn commits_are_checkpointed_into_the_database_file() {
     let db = Db::new("checkpoint");
     let store = Store::open(&db.0).unwrap();
