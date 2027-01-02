@@ -97,7 +97,8 @@ mod tests {
 
     #[test]
     fn keys_never_reach_the_card_and_long_text_is_cut() {
-        let got = card(&json!({"title": "x".repeat(500), "message": format!("it said api_key=abcdef123456 {}", "y".repeat(9000))})).unwrap();
+        // Put together here, never a literal: a whole `name=key` reads as a real key to gitleaks.
+        let got = card(&json!({"title": "x".repeat(500), "message": format!("it said api_key={} {}", "abcdef123456", "y".repeat(9000))})).unwrap();
         assert_eq!(got["feedback"]["title"].as_str().unwrap().chars().count(), MAX_TITLE);
         let message = got["feedback"]["message"].as_str().unwrap();
         assert!(message.starts_with("it said [redacted]") && message.chars().count() == MAX_MESSAGE, "{message}");
