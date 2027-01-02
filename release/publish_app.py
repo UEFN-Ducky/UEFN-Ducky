@@ -732,7 +732,7 @@ def find_setup_exe(version: str, override: Path | None) -> Path:
 
 
 # The Store's app-release upload limit (duckyos-core files/app_release.rs MAX_APP_RELEASE_BYTES).
-MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 
 
 def upload_update_pack(base: str, api_key: str, version: str) -> dict | None:
