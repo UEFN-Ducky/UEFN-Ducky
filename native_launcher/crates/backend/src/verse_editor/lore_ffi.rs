@@ -1,4 +1,4 @@
-//! Lore's own library (`urc/lore_ffi.py`): `lore_file_unstage`, `lore_file_reset`,
+//! Lore's own library: `lore_file_unstage`, `lore_file_reset`,
 //! `lore_repository_status` and `lore_revision_revert`. The library is taken out of
 //! the `URC.vsix` UEFN installs (it is never shipped with Ducky). Never a check-in.
 //!
@@ -6,11 +6,17 @@
 //! answers "Repository not found".
 //! ponytail: the library is Windows x64 only, as UEFN is; elsewhere every call says the
 //! `URC.vsix` is not there. One call at a time: the events of a call are kept in one list.
+//!
+//! The library keeps what it read of an island until its process ends (760 MB for one of
+//! 40,000 files), has no time limit and can't be stopped. So Ducky never loads it into a
+//! process that stays: [`Helper`] starts this program once per call (`lore-library`, [`child`]).
 
 use std::ffi::c_void;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -19,6 +25,12 @@ use super::urc::{shown, DRIVES};
 use crate::store::pyjson::{pystr, truthy};
 
 type Fields = Map<String, Value>;
+
+/// The backend's word for the helper (`cli::COMMANDS`).
+pub const WORD: &str = "lore-library";
+/// Longest wait for one call: its status hashes the whole island.
+const LIMIT: Duration = Duration::from_secs(15 * 60);
+const NO_ANSWER: &str = "Lore's library gave no answer";
 
 const VSIX_MEMBER: &str = "extension/node_modules/@lore-vcs/sdk-amd64-unknown-windows/lorelib-amd64-unknown-windows.dll";
 const NO_VSIX: &str = "URC.vsix not found — install UEFN";
@@ -280,9 +292,85 @@ fn function(data_dir: &Path, _name: &[u8]) -> Result<*mut c_void, String> {
     ensure_lorelib(data_dir).and(Err(NO_VSIX.into()))
 }
 
-/// Lore's library, loaded from Ducky's data folder.
-pub struct Ffi {
-    pub data_dir: PathBuf,
+/// `lore-library <status|drop|revert> <island>`: the helper's whole life. `drop` reads its
+/// paths as a JSON list on stdin; the answer is one JSON line on stdout.
+#[allow(clippy::disallowed_methods)] // the helper's own process: blocking stdin by design
+pub fn child(args: &[String]) -> u8 {
+    let [what, root] = args else {
+        eprintln!("usage: {WORD} <status|drop|revert> <island>");
+        return crate::cli::EXIT_USAGE;
+    };
+    let library = Ffi { data_dir: crate::app_data_dir() };
+    let told = match what.as_str() {
+        "status" => library.status(root),
+        "drop" => serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string()).and_then(|paths: Vec<String>| library.drop_paths(root, &paths)),
+        "revert" => library.revert_local(root),
+        _ => Err(format!("no such call: {what}")),
+    };
+    let line = told.unwrap_or_else(|error| json!({"ok": false, "error": error}));
+    u8::from(writeln!(std::io::stdout().lock(), "{line}").is_err())
+}
+
+/// What the helper said: its last line, which the library's own output may stand before.
+fn answer(said: &[u8]) -> Result<Value, String> {
+    let text = String::from_utf8_lossy(said);
+    let told: Value = text.lines().rev().find(|line| line.starts_with('{')).and_then(|line| serde_json::from_str(line).ok()).ok_or(NO_ANSWER)?;
+    match told.get("error").and_then(Value::as_str) {
+        Some(error) => Err(error.to_string()),
+        None => Ok(told),
+    }
+}
+
+/// Lore's library in a process of its own, one per call: its memory goes back with it.
+pub struct Helper;
+
+impl Helper {
+    #[allow(clippy::disallowed_methods)] // every caller is on a thread that may block (`lore_host`)
+    fn ask(&self, what: &str, root: &str, paths: &[String]) -> Result<Value, String> {
+        let failed = |e: std::io::Error| e.to_string();
+        let mut command = Command::new(std::env::current_exe().map_err(failed)?);
+        command.args([WORD, what, root]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        let mut child = command.spawn().map_err(failed)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // A helper that has ended takes no more: its answer says why.
+            let _ = stdin.write_all(json!(paths).to_string().as_bytes());
+        }
+        let (tell, told) = mpsc::channel();
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut said = Vec::new();
+                let _ = stdout.read_to_end(&mut said);
+                let _ = tell.send(said);
+            });
+        }
+        let said = told.recv_timeout(LIMIT);
+        if said.is_err() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        answer(&said.map_err(|_| NO_ANSWER)?)
+    }
+}
+
+impl Backend for Helper {
+    fn status(&self, root: &str) -> Result<Value, String> {
+        self.ask("status", root, &[])
+    }
+
+    fn drop_paths(&self, root: &str, paths: &[String]) -> Result<Value, String> {
+        self.ask("drop", root, paths)
+    }
+
+    fn revert_local(&self, root: &str) -> Result<Value, String> {
+        self.ask("revert", root, &[])
+    }
+}
+
+/// Lore's library, loaded from Ducky's data folder into this process.
+struct Ffi {
+    data_dir: PathBuf,
 }
 
 impl Ffi {
@@ -378,6 +466,15 @@ mod tests {
         assert!(std::fs::read_dir(dll.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
         assert_eq!(lorelib_from(&dir, None).unwrap(), dll, "no vsix: the copy here still serves");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_helpers_answer_is_its_last_json_line() {
+        let said = b"lore: opened store\r\n{\"ok\": true, \"untracked\": [\"Content/A.uasset\"]}\r\nbye\n";
+        assert_eq!(answer(said).unwrap()["untracked"][0], "Content/A.uasset");
+        assert_eq!(answer(b"{\"ok\": false, \"error\": \"URC.vsix not found\"}\n").unwrap_err(), "URC.vsix not found");
+        assert_eq!(answer(b"").unwrap_err(), NO_ANSWER, "a helper that crashed");
+        assert_eq!(child(&["status".to_string()]), crate::cli::EXIT_USAGE);
     }
 
     #[cfg(target_pointer_width = "64")]

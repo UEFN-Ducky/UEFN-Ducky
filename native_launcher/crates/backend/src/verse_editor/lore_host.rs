@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::store::pyjson::pystr;
 
-/// What reads and changes the changelist: Lore's library ([`super::lore_ffi::Ffi`]),
+/// What reads and changes the changelist: Lore's library ([`super::lore_ffi::Helper`]),
 /// or a test's stand-in.
 pub trait Backend {
     /// `{ok, paths, staged, untracked, ...}`.

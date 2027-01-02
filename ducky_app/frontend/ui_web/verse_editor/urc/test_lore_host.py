@@ -141,6 +141,29 @@ def test_pending_delete_is_not_reset(tmp_path: Path) -> None:
         lore_host.set_backend(None)
 
 
+def test_lores_library_runs_in_a_process_of_its_own(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import subprocess
+
+    from backend.store import db
+
+    (tmp_path / ".lore").mkdir()
+    asked = []
+
+    def run(command, **kw):
+        asked.append((command[1:], json.loads(kw["input"])))
+        return subprocess.CompletedProcess(command, 0, stdout='noise\n{"ok": true, "dropped": ["Content/A.uasset"]}\n')
+
+    monkeypatch.setattr(db, "rust_migrator", lambda: Path("Ducky-Backend"))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert lore_host.drop_paths(str(tmp_path), ["Content/A.uasset"])["dropped"] == ["Content/A.uasset"]
+    assert asked == [(["lore-library", "drop", str(tmp_path)], ["Content/A.uasset"])]
+    monkeypatch.setattr(subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 3, stdout=""))
+    assert lore_host.lore_status(str(tmp_path))["ok"] is False
+    monkeypatch.setattr(db, "rust_migrator", lambda: None)
+    assert lore_host.pending_adds(str(tmp_path)) == []
+
+
 def test_content_rel_from_asset_path() -> None:
     assert (
         lore_host.content_rel_from_asset_path(

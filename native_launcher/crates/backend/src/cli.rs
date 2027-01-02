@@ -30,6 +30,9 @@
 //! `dictate-offline <model>`: the offline speech engine in a process of its own, one phrase a
 //! line on stdin and stdout (`voice::parakeet` starts it). No port, no database.
 //!
+//! `lore-library <status|drop|revert> <island>`: one call of Lore's library in a process of
+//! its own, whose memory ends with it (`verse_editor::lore_ffi` and the plugin host start it).
+//!
 //! `sandbox <command> …`: the person's command line for sandboxes (`sandbox::cli`), and
 //! `sandbox-connect <chat>`: what `ssh` starts to reach a Linux sandbox (`sandbox::ssh_door`).
 //! Both ask the running Ducky and start no server of their own.
@@ -61,6 +64,7 @@ use tokio::sync::oneshot;
 
 use crate::terminals::plain_keys::{self, COMMAND as PLAIN_KEYS};
 use crate::tools_web::pdf::{self, WORD as READ_PDF};
+use crate::verse_editor::lore_ffi::{self, WORD as LORE_LIBRARY};
 use crate::voice::parakeet::{self, WORD as DICTATE_OFFLINE};
 
 /// `heap-profile` builds: every allocation goes through dhat, so `serve` can report who made it.
@@ -70,7 +74,7 @@ use crate::voice::parakeet::{self, WORD as DICTATE_OFFLINE};
 static HEAP: dhat::Alloc = dhat::Alloc;
 
 /// The first word of each command this answers, `--backend`'s own arguments aside.
-pub const COMMANDS: [&str; 12] = ["mcp", "bridge", "migrate", PLAIN_KEYS, READ_PDF, DICTATE_OFFLINE, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, SANDBOX];
+pub const COMMANDS: [&str; 13] = ["mcp", "bridge", "migrate", PLAIN_KEYS, READ_PDF, DICTATE_OFFLINE, LORE_LIBRARY, "--browser-relock", "--update-probe", "--verify-panel", "--ensure-panel", REMOVE_SANDBOX_VM, SANDBOX];
 
 /// The person's command line for sandboxes; its words follow (`sandbox list`).
 pub const SANDBOX: &str = "sandbox";
@@ -1044,6 +1048,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
     if first == Some(DICTATE_OFFLINE) {
         return ExitCode::from(args.get(1).map_or(EXIT_USAGE, |model| parakeet::child(model)));
+    }
+    if first == Some(LORE_LIBRARY) {
+        return ExitCode::from(lore_ffi::child(&args[1..]));
     }
     if first == Some("migrate") {
         let (ok, line) = crate::store::migrate::cli(&args[1..]);

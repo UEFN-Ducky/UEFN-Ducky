@@ -100,7 +100,7 @@ pub fn drop_lore_orphans_with(root: &Path, prefixes: &[String], lore: Option<Lor
             return true; // the running clean-up takes these next
         }
     }
-    let lore = lore.unwrap_or_else(|| Arc::new(crate::verse_editor::lore_ffi::Ffi { data_dir: crate::app_data_dir() }));
+    let lore = lore.unwrap_or_else(|| Arc::new(crate::verse_editor::lore_ffi::Helper));
     let spawned = std::thread::Builder::new().name("lore-tidy".into()).spawn({
         let key = key.clone();
         move || tidy(&key, &root, lore.as_ref())

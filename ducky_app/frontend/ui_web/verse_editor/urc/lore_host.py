@@ -7,8 +7,12 @@ Tests inject ``backend``.
 
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 from typing import Any, Protocol
+
+_LIMIT_S = 900.0  # one call hashes the whole island
 
 
 class LoreBackend(Protocol):
@@ -130,7 +134,35 @@ def after_asset_gone(project_root: str, asset_path: str) -> dict[str, Any]:
     return drop_paths(project_root, adds)
 
 
-def _default_backend() -> LoreBackend:
-    from frontend.ui_web.verse_editor.urc.lore_ffi import LoreFfiBackend
+class _Helper:
+    """Lore's library, run by ``Ducky-Backend lore-library`` in a process of its own: loaded
+    here it kept 760 MB of a big island until Ducky restarted."""
 
-    return LoreFfiBackend()
+    def _ask(self, what: str, project_root: str, paths: list[str] | None = None) -> dict[str, Any]:
+        from backend.store.db import rust_migrator
+
+        exe = rust_migrator()
+        if exe is None:
+            return {"ok": False, "error": "Ducky-Backend is not beside this app"}
+        try:
+            ran = subprocess.run(
+                [str(exe), "lore-library", what, str(Path(project_root))],
+                input=json.dumps(paths or []), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=_LIMIT_S, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )  # fmt: skip
+            return json.loads(ran.stdout.strip().splitlines()[-1])
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
+            return {"ok": False, "error": f"Lore's library gave no answer: {exc}"}
+
+    def status(self, project_root: str) -> dict[str, Any]:
+        return self._ask("status", project_root)
+
+    def drop(self, project_root: str, paths: list[str]) -> dict[str, Any]:
+        return self._ask("drop", project_root, paths)
+
+    def revert_local(self, project_root: str) -> dict[str, Any]:
+        return self._ask("revert", project_root)
+
+
+def _default_backend() -> LoreBackend:
+    return _Helper()
