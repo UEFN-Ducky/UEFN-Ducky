@@ -155,6 +155,8 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552
         if args[0] == "api":
             if "/check-runs/7/" in args[1]:
                 return "The job was not acquired by Runner of type hosted even after multiple attempts\n"
+            if "/check-runs/70/" in args[1]:
+                return "The hosted runner lost communication with the server. Anything in your workflow\n"
             if "/compare/" in args[1]:
                 return (compare or {}).get(args[1].rsplit("/", 1)[1], "diverged\nother.py\n")
             return "new\n" if args[1].endswith("/commits/main") else ""
@@ -211,7 +213,7 @@ def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path,
     by_hand = {**job("walls · native-x64", conclusion="cancelled"), "databaseId": 5, "steps": []}
 
     assert start_after(monkeypatch, tmp_path, [passed, running, starved]) == []
-    assert "no free machine for walls · native-arm64. Run 9 runs it again once these end: walls · lib-arm64" in capsys.readouterr().out
+    assert "no machine or lost it for walls · native-arm64. Run 9 runs it again once these end: walls · lib-arm64" in capsys.readouterr().out
     for version in ("1.2.552", "1.2.553"):  # the workflow started again asks for the next version
         assert start_after(monkeypatch, tmp_path, [passed, starved, summary], version) == ["cancel", "rerun 9 --failed"]
         assert gb.last_release_run("macos-x64") == ("9", "old", "1.2.552")
@@ -222,7 +224,7 @@ def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path,
         gb.release_run_file("macos-x64").write_text("9 old 1.2.552\n", encoding="utf-8")
         capsys.readouterr()
         gb.release_status("1.2.552", "macos-x64")
-        assert ("NO_FIX|GitHub had no free machine for walls · native-arm64" in capsys.readouterr().out.splitlines()) is told
+        assert ("NO_FIX|GitHub had no machine or lost it for walls · native-arm64" in capsys.readouterr().out.splitlines()) is told
     # "All tests passed" and the publish job say no then, and that is nothing to fix either.
     judges = [{**job(name, conclusion="failure"), "databaseId": 8, "steps": [{}]} for name in (gb.TESTS_JOB, gb.PUBLISH_JOB)]
     assert start_after(monkeypatch, tmp_path, [passed, starved, summary, *judges]) == ["cancel", "rerun 9 --failed"]
@@ -231,6 +233,11 @@ def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path,
     assert start_after(monkeypatch, tmp_path, [passed, starved, broken]) == ["cancel", "dispatch"]
     assert start_after(monkeypatch, tmp_path, [passed, by_hand]) == ["cancel", "dispatch"]
     assert "nothing to fix" in gb.job_failure_lines(starved)
+    # A machine lost halfway: its steps ran, and it is still nothing to fix.
+    lost = {**job("walls · soak-x64", conclusion="failure"), "databaseId": 70, "steps": [{}]}
+    assert start_after(monkeypatch, tmp_path, [passed, running, lost]) == []
+    assert start_after(monkeypatch, tmp_path, [passed, lost, summary, *judges]) == ["cancel", "rerun 9 --failed"]
+    assert start_after(monkeypatch, tmp_path, [passed, lost, broken]) == ["cancel", "dispatch"]
 
 
 def test_a_release_still_going_is_followed_never_replaced(monkeypatch, tmp_path) -> None:

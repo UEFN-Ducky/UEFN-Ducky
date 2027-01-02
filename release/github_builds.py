@@ -165,7 +165,7 @@ def failure_lines(run: str, platform: str) -> str:
 
 def job_failure_lines(job: dict) -> str:
     if no_machine(job):
-        return (f"--- {job['name']} ({job['conclusion']}) ---\nGitHub had no free machine for this job and it never ran: "
+        return (f"--- {job['name']} ({job['conclusion']}) ---\nGitHub had no machine for this job or lost it: "
                 "nothing to fix, release-start runs it again on the same commit")
     # The job's own log: `gh run view --log-failed` gives nothing until every other job of the
     # run has ended, and the fix starts while they still build.
@@ -297,12 +297,13 @@ def bad_jobs(jobs: list[dict]) -> list[dict]:
 
 
 def no_machine(job: dict) -> bool:
-    """GitHub gave up finding a machine for this job (it marks the job cancelled, hours later):
-    no step ran, so no commit can fix it."""
-    if job.get("steps") or not ended_badly(job) or not job.get("databaseId"):
+    """GitHub gave up finding a machine for this job (it marks the job cancelled, hours later), or
+    lost the one it ran on halfway: no commit can fix it. Dec 30 2026 and Jan 2 2027: a lost one
+    counted as a failure, and the release started over past all its green jobs."""
+    if not ended_badly(job) or not job.get("databaseId"):
         return False
     notes = gh("api", f"repos/{{owner}}/{{repo}}/check-runs/{job['databaseId']}/annotations", "--jq", ".[].message")
-    return "not acquired by Runner" in notes
+    return "lost communication with the server" in notes or not job.get("steps") and "not acquired by Runner" in notes
 
 
 def no_fix_reason(jobs: list[dict]) -> str:
@@ -314,7 +315,7 @@ def no_fix_reason(jobs: list[dict]) -> str:
     waits = [j["name"] for j in bad if j["name"] == INTEL_JOB]
     if not bad or len(lacked) + len(waits) != len(bad):
         return ""
-    return NO_INTEL_TESTS if waits else f"GitHub had no free machine for {', '.join(lacked)}"
+    return NO_INTEL_TESTS if waits else f"GitHub had no machine or lost it for {', '.join(lacked)}"
 
 
 NO_INTEL_TESTS = "the Intel release of this commit has not passed its tests"
