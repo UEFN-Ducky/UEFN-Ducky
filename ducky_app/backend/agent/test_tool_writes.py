@@ -95,11 +95,12 @@ def test_stop_still_ends_the_call_within_300_ms() -> None:
         finally:
             ended.set()
 
-    threading.Timer(0.2, stop._ev.set).start()
-    started = time.monotonic()
+    # From the moment of the stop: a busy Mac runner's timer fires late by itself.
+    stopped: list[float] = []
+    threading.Timer(0.2, lambda: (stopped.append(time.monotonic()), stop._ev.set())).start()
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(tool_writes.await_cancellable(long_call(), cancel_event=stop, timeout=60))
-    assert time.monotonic() - started < 0.2 + 0.3
+    assert time.monotonic() - stopped[0] < 0.3
     assert ended.is_set()  # the call itself was stopped
     assert not tool_writes._stops  # nothing left watched
     # Already set: the call is stopped before it waits.
