@@ -2,7 +2,8 @@
   "build_exes": {
     "defaults": {
       "dev": false,
-      "no_bump": false
+      "no_bump": false,
+      "rust_only": null
     },
     "options": [
       "--dev",
