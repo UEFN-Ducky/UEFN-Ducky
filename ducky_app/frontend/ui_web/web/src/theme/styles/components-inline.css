@@ -5608,11 +5608,6 @@ html.window-maximized .window-resize-grip {
   -webkit-app-region: no-drag;
 }
 
-/* macOS: the system's buttons sit in the bar's left corner. */
-.remote-ducky-bar.has-system-buttons {
-  padding-left: 78px;
-}
-
 .remote-ducky-bar__status {
   display: inline-flex;
   align-items: center;

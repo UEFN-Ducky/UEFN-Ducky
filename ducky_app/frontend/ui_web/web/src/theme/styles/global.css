@@ -769,7 +769,7 @@ body.native-caption-input-ready .app-header .drag-region {
   --app-header-height: 34px;
 }
 /* macOS: the native traffic lights sit in the header's left corner; Cocoa resizes the window. */
-.app-header.app-header--mac { padding-left: 78px; }
+.app-header.app-header--mac, .remote-ducky-bar.has-system-buttons { padding-left: 78px; }
 [data-platform="mac"] .window-resize-grip { display: none; }
 .app-header {
   height: var(--app-header-height);
