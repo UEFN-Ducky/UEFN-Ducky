@@ -192,9 +192,15 @@ pub fn checkpoint_message(agent_id: &str, run_id: &str, blocks: &[Value], reply:
 
 /// The chat's in-flight row for `run_id` becomes `msg` (fail-soft: a lost checkpoint only
 /// loses what the final row writes anyway).
-pub async fn save_in_flight(api: &Api, conv_id: &str, run_id: &str, msg: Value) {
+async fn save_in_flight(api: &Api, conv_id: &str, run_id: &str, msg: Value) {
     let (Ok(chats), Ok(who)) = (api.repos.chats().await, api.repos.who().await) else { return };
-    let _ = chats.upsert_run_message(who, conv_id.to_string(), run_id.to_string(), msg, crate::store::now(), None).await;
+    let (conv, run) = (conv_id.to_string(), run_id.to_string());
+    let _ = if truthy(&msg["error"]) {
+        // The turn failed: no row comes after this one.
+        chats.upsert_run_message(who, conv, run, msg, crate::store::now(), None).await
+    } else {
+        chats.upsert_running_reply(who, conv, run, msg).await
+    };
 }
 
 struct State {
@@ -425,7 +431,10 @@ pub async fn emit_assistant(api: &Api, f: &Final, images_since: f64, push: &(dyn
     for ev in &ended.before {
         push(ev.clone());
     }
-    save_in_flight(api, &f.conv_id, &f.run_id, ended.message.clone()).await;
+    if let (Ok(chats), Ok(who)) = (api.repos.chats().await, api.repos.who().await) {
+        // A row that did not save still shows: the panel keeps the turn's pushes.
+        let _ = chats.upsert_run_message(who, f.conv_id.clone(), f.run_id.clone(), ended.message.clone(), crate::store::now(), None).await;
+    }
     for ev in &ended.after {
         push(ev.clone());
     }

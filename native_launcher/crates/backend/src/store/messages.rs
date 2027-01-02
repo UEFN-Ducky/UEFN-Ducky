@@ -106,7 +106,7 @@ pub(super) fn sealed(text: &str, who: &Who) -> Result<String> {
     if text.is_empty() {
         Ok(String::new())
     } else {
-        seal::seal_text(text, &who.entropy)
+        seal::seal_long_text(text, &who.entropy)
     }
 }
 
@@ -405,6 +405,15 @@ pub struct Prep {
 }
 
 pub fn prep_row(source: &Value, body: &str, hash: String, who: &Who, key: &Key) -> Result<Prep> {
+    let mut prep = prep_running(source, body, hash, who, key)?;
+    prep.blind = source.as_object().map(|message| blind_text(&search_text(message), key)).unwrap_or_default();
+    Ok(prep)
+}
+
+/// [`prep_row`] for a reply that still runs: search does not find it yet. It is saved about
+/// once a second, and each word of it is hashed for the index; the row that ends the turn (or
+/// the boot heal's, after a crash) replaces it and has the search text.
+pub fn prep_running(source: &Value, body: &str, hash: String, who: &Who, key: &Key) -> Result<Prep> {
     let (stored, fmt, parts) = compact(source, body, key);
     let field = |name: &str| source.as_object().and_then(|message| message.get(name)).filter(|value| truthy(value));
     Ok(Prep {
@@ -412,7 +421,7 @@ pub fn prep_row(source: &Value, body: &str, hash: String, who: &Who, key: &Key) 
         role: field("role").map(pystr).unwrap_or_default(),
         ts: field("ts").and_then(float).unwrap_or(0.0),
         run_id: field("run_id").map(pystr).unwrap_or_default(),
-        blind: source.as_object().map(|message| blind_text(&search_text(message), key)).unwrap_or_default(),
+        blind: String::new(),
         body: sealed(&stored, who)?,
         fmt,
         parts,

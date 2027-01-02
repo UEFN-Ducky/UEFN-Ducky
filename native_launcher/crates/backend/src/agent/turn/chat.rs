@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
@@ -36,9 +36,7 @@ use crate::store::pyjson::{pystr, truthy};
 /// What each event of the turn becomes: the event, and its push (None: the panel shows nothing).
 pub type Sink<'a> = &'a (dyn Fn(&AgentEvent, Option<&Value>) + Send + Sync);
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use crate::clock::now;
 
 fn text_of(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
@@ -600,7 +598,7 @@ async fn turn_body(
                         // The reply so far is saved after each call, so a crash keeps the turn's calls.
                         let mut row = live.after_tool(rec);
                         row["run_id"] = json!(run_id);
-                        let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), row, now(), None).await;
+                        let _ = chats.upsert_running_reply(who.clone(), conv_id.to_string(), run_id.to_string(), row).await;
                         tools.file_edit(&rec.name, &rec.arguments, &rec.result).await
                     }
                     ("text_delta", _) => {

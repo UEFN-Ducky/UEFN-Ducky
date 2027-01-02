@@ -29,9 +29,9 @@ use serde_json::{json, Map, Value};
 
 use super::chats::{msg_rev, owned, row_count, text, was_deleted, Chats, COLUMNS};
 use super::duckies::Who;
-use super::messages::{self, dirty_span, encode_rows, opened, prep_row, seal_new_parts, sealed, write_row, Chat, Encoded, PartReader};
+use super::messages::{self, dirty_span, encode_rows, opened, prep_row, prep_running, seal_new_parts, sealed, write_row, Chat, Encoded, PartReader, Prep};
 use super::pyjson::{dumps, float, int, pystr, truthy};
-use super::tokens::{blind_query, split, strip, words};
+use super::tokens::{blind_query, split, strip, words, Key};
 use super::{now, seal, Error, Result};
 
 const STATE_EXCLUDED: [&str; 3] = ["id", "messages", "skill_snapshot"];
@@ -251,6 +251,26 @@ impl Chats {
         updated: f64,
         stats: Option<Map<String, Value>>,
     ) -> Result<Value> {
+        self.upsert(who, conv_id, run_id, message, updated, stats, prep_row).await
+    }
+
+    /// [`Chats::upsert_run_message`] for a turn that goes on: search finds the reply once
+    /// the turn's last row is saved ([`prep_running`]).
+    pub async fn upsert_running_reply(&self, who: Who, conv_id: String, run_id: String, message: Value) -> Result<Value> {
+        self.upsert(who, conv_id, run_id, message, now(), None, prep_running).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert(
+        &self,
+        who: Who,
+        conv_id: String,
+        run_id: String,
+        message: Value,
+        updated: f64,
+        stats: Option<Map<String, Value>>,
+        prepare: fn(&Value, &str, String, &Who, &Key) -> Result<Prep>,
+    ) -> Result<Value> {
         let key = self.chat_key(&who).await?;
         // Everything but SQL runs before the lock: encode, hash, seal, compress parts.
         let (prep, parts) = {
@@ -259,7 +279,7 @@ impl Chats {
                 .readers
                 .read(move |conn| {
                     let body = dumps(&message);
-                    let prep = prep_row(&message, &body, messages::hash(&body), &who, &key)?;
+                    let prep = prepare(&message, &body, messages::hash(&body), &who, &key)?;
                     let parts = seal_new_parts(conn, &prep.parts, &who)?;
                     Ok((prep, parts))
                 })
@@ -570,6 +590,46 @@ mod tests {
         assert_eq!(mode("r2", who.clone()).await, None, "only the person wrote in it");
         assert_eq!(mode("r9", who.clone()).await, None);
         assert_eq!(mode("r1", Who { id: "someone-else".into(), entropy: b"x".to_vec() }).await, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn search_finds_a_reply_once_its_turn_ended_stopped_or_was_healed() {
+        let dir = std::env::temp_dir().join(format!("ducky-running-reply-{}", crate::api::uuid4()));
+        let repos = crate::store::http::Repos::new(dir.clone());
+        let (who, chats) = (repos.who().await.unwrap(), repos.chats().await.unwrap());
+        let doc = json!({"id": "c", "title": "c", "folder_id": "", "created": 1.0, "updated": 1.0});
+        let asked = vec![json!({"role": "user", "content": "go", "ts": 1.0})];
+        let save = Save { project_id: "p".into(), doc: doc.as_object().cloned().unwrap(), messages: Some(asked), dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+        chats.conv_save(who.clone(), save).await.unwrap();
+        let found = || async { chats.search_messages(who.clone(), "p".into(), "pelican".into(), 9).await.unwrap().len() };
+        let running = |run: &str| json!({"role": "assistant", "content": "a pelican", "run_id": run, "ts": 2.0, "incomplete": true});
+
+        // Done: the last row has no mark.
+        for _ in 0..2 {
+            chats.upsert_running_reply(who.clone(), "c".into(), "r1".into(), running("r1")).await.unwrap();
+            assert_eq!(found().await, 0, "still running");
+        }
+        let kept = chats.run_reply(who.clone(), "c".into(), "r1".into()).await.unwrap();
+        assert_eq!(kept, Some(running("r1")), "the chat itself shows it");
+        let mut done = running("r1");
+        done.as_object_mut().unwrap().remove("incomplete");
+        chats.upsert_run_message(who.clone(), "c".into(), "r1".into(), done, 3.0, None).await.unwrap();
+        assert_eq!(found().await, 1);
+
+        // Stopped: the last row is still marked incomplete.
+        chats.upsert_running_reply(who.clone(), "c".into(), "r2".into(), running("r2")).await.unwrap();
+        assert_eq!(found().await, 1);
+        let mut stopped = running("r2");
+        stopped["ts"] = json!(3.0);
+        chats.upsert_run_message(who.clone(), "c".into(), "r2".into(), stopped, 3.0, None).await.unwrap();
+        assert_eq!(found().await, 2);
+
+        // The app died: the boot heal's row.
+        chats.upsert_running_reply(who.clone(), "c".into(), "r3".into(), running("r3")).await.unwrap();
+        assert_eq!(found().await, 2);
+        let healed = crate::panel_chats::saves::heal_at_boot(chats, &who, 0.0, &|_| false).await.unwrap();
+        assert_eq!((healed, found().await), (vec!["c".to_string()], 3));
         let _ = std::fs::remove_dir_all(dir);
     }
 
