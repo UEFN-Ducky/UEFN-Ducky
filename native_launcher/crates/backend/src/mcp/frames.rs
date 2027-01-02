@@ -127,14 +127,21 @@ mod tests {
 
     /// An app whose calls do what their `name` says.
     fn open() -> Open {
-        Arc::new(|identity, notify| {
+        let three = Arc::new(tokio::sync::Barrier::new(3));
+        Arc::new(move |identity, notify| {
+            let three = Arc::clone(&three);
             async move {
                 let handle: Handle = Arc::new(move |msg: Value| {
-                    let (identity, notify) = (identity.clone(), notify.clone());
+                    let (identity, notify, three) = (identity.clone(), notify.clone(), Arc::clone(&three));
                     async move {
                         let id = msg.get("id")?.clone();
                         let result = match msg["params"]["name"].as_str().unwrap_or_default() {
                             "who" => identity,
+                            // Answers once three of these run at the same time.
+                            "meet" => {
+                                three.wait().await;
+                                json!("met")
+                            }
                             "slow" => {
                                 tokio::time::sleep(Duration::from_millis(400)).await;
                                 json!("slow")
@@ -170,15 +177,16 @@ mod tests {
         let (port, _held) = listen(known, open(), MAX).await.unwrap();
         let link = Upstream::join("127.0.0.1", port, hello("right"), MAX).await.unwrap();
         assert_eq!(call(&link, 1, "who").await["result"], json!({"conv_id": "c1"}));
-        let started = std::time::Instant::now();
-        let (one, two, quick) = tokio::join!(call(&link, 2, "slow"), call(&link, 3, "slow"), async {
-            let answer = call(&link, 4, "quick").await;
-            (answer, started.elapsed())
-        });
-        assert_eq!((&one["id"], &two["id"]), (&json!(2), &json!(3)));
-        assert_eq!(quick.0["result"], "quick");
-        assert!(quick.1 < Duration::from_millis(400), "not behind the slow ones: {:?}", quick.1);
-        assert!(started.elapsed() < Duration::from_millis(780), "side by side: {:?}", started.elapsed());
+        // No clock: a busy machine is slow, not wrong. One after the other, none of these ends.
+        let all = async {
+            tokio::join!(call(&link, 2, "meet"), call(&link, 3, "meet"), async {
+                let quick = call(&link, 4, "quick").await;
+                (quick, call(&link, 5, "meet").await)
+            })
+        };
+        let (one, two, (quick, three)) = tokio::time::timeout(Duration::from_secs(60), all).await.expect("side by side, the quick one not behind the others");
+        assert_eq!((&one["id"], &two["id"], &three["id"]), (&json!(2), &json!(3), &json!(5)));
+        assert_eq!((&one["result"], &quick["result"]), (&json!("met"), &json!("quick")));
     }
 
     #[tokio::test]
