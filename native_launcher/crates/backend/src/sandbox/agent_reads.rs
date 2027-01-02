@@ -14,7 +14,6 @@
 //! so a page stays right when records come and go between calls.
 
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -124,9 +123,7 @@ impl Caller {
     }
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
+pub use crate::clock::now_ms;
 
 pub fn failed(why: &str, code: &str) -> Value {
     json!({"ok": false, "error": why, "code": code, "as_of_ms": now_ms()})

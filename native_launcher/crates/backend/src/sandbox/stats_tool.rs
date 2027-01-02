@@ -133,8 +133,7 @@ impl Log {
     fn rewrite(&mut self, lines: &[Line]) {
         self.added = 0;
         let text: String = lines.iter().filter_map(|l| serde_json::to_string(l).ok()).map(|l| l + "\n").collect();
-        let fresh = self.path.with_extension("tmp");
-        if let Err(error) = std::fs::write(&fresh, text).and_then(|()| std::fs::rename(&fresh, &self.path)) {
+        if let Err(error) = crate::save_file::save(&self.path, text) {
             tracing::warn!("sandbox usage history not saved: {error}");
         }
     }

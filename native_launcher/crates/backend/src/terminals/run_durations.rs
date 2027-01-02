@@ -71,18 +71,10 @@ pub fn expected_in(data: &Map<String, Value>, key: &str, expect_minutes: f64) ->
 
 /// Blocking (a small file): call from `spawn_blocking`. Written through a temp file beside
 /// it; a progress estimate is never worth failing a run, so a failed write is let go.
-#[allow(clippy::disallowed_methods)] // called in spawn_blocking
 pub fn record(tool: &str, command: &str, seconds: f64) {
     let _held = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let data = recorded(load(), &key(tool, command), seconds);
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_file_name(format!("run_durations.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, Value::Object(data).to_string()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::save_file::save(&path(), Value::Object(data).to_string());
 }
 
 /// Blocking (a small file): call from `spawn_blocking`.

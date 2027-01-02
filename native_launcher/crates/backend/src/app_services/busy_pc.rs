@@ -25,7 +25,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -240,9 +240,7 @@ fn write_note(data: &Path, note: &Value) -> std::io::Result<()> {
     std::fs::write(dir.join("gpu.json"), note.to_string())
 }
 
-fn unix_now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now as unix_now;
 
 /// The busy-PC loop, started once per app start; its own timer.
 pub fn start(api: Arc<Api>) {

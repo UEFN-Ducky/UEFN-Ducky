@@ -1058,7 +1058,7 @@ pub fn is_box_repo(name: &str) -> bool {
 /// before it was started by an earlier run, so no live owner in this run holds it.
 pub fn born() -> u64 {
     static BORN: OnceLock<u64> = OnceLock::new();
-    *BORN.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    *BORN.get_or_init(crate::clock::now_secs)
 }
 
 /// Container ids of an earlier run that a chat of this run took back (Recovery's adopt).

@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -80,12 +79,8 @@ fn load(path: &Path) -> BTreeMap<String, Measured> {
 
 fn write(path: &Path, all: &BTreeMap<String, Measured>) -> Result<(), String> {
     let chats: serde_json::Map<String, Value> = all.iter().map(|(c, m)| (c.clone(), json!({"layers": m.layers, "at": m.at}))).collect();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&json!({"version": VERSION, "chats": chats})).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let text = serde_json::to_vec_pretty(&json!({"version": VERSION, "chats": chats})).map_err(|e| e.to_string())?;
+    crate::save_file::save(path, text).map_err(|e| e.to_string())
 }
 
 /// Save one chat's measurement (write-then-rename).
@@ -130,9 +125,7 @@ pub fn fields(path: &Path, chat: &str, work_bytes: u64) -> Value {
 
 // ---------------------------------------------------------------- S7.17 inventory
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Piece {

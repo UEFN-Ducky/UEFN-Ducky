@@ -15,7 +15,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -29,9 +28,7 @@ pub fn pending_path() -> PathBuf {
     crate::app_data_dir().join("sandbox-cleanup.json")
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 /// Kinds a clear removes, in removal order (users before what they use). Volumes,
 /// kube objects and clusters hold data and are kept.
@@ -101,13 +98,9 @@ fn load(path: &Path) -> Result<Vec<Pending>, String> {
 }
 
 fn save(path: &Path, rows: &[Pending]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let body = json!({"version": VERSION, "pending": rows.iter().map(Pending::to_json).collect::<Vec<_>>()});
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let text = serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?;
+    crate::save_file::save(path, text).map_err(|e| e.to_string())
 }
 
 fn locked() -> std::sync::MutexGuard<'static, ()> {

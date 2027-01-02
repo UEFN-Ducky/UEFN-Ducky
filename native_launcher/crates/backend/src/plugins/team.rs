@@ -24,7 +24,7 @@ pub async fn device_id(store: &Store) -> Result<String, String> {
         return Ok(id);
     }
     let fresh = crate::api::uuid4().replace('-', "");
-    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    let at = crate::clock::now();
     store
         .writer
         .write("team::device_id", move |conn| {

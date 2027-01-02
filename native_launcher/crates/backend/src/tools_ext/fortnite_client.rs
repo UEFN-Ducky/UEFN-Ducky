@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -71,9 +71,7 @@ fn conv_of(identity: &Value) -> String {
     identity["conv_id"].as_str().unwrap_or_default().to_string()
 }
 
-fn now_s() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now as now_s;
 
 // ------------------------------------------------------------------ the client's log
 

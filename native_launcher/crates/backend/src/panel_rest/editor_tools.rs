@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -115,9 +115,7 @@ fn arg_f64(args: &Value, name: &str, default: f64) -> f64 {
     }
 }
 
-fn now_s() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now as now_s;
 
 async fn settings_of(api: &Api) -> Fields {
     match api.repos.settings().await {

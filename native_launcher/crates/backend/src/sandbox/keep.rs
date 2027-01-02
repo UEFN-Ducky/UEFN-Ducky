@@ -102,8 +102,7 @@ pub fn write(sandbox: &Path, chat: &str, reason: &str, hours: f64, now_s: f64) -
     let hours = if hours.is_finite() && hours > 0.0 { hours.min(MAX_KEEP_HOURS) } else { DEFAULT_KEEP_HOURS };
     let reason: String = reason.chars().take(MAX_REASON).collect();
     let note = json!({"reason": reason, "chat": chat, "set_s": now_s.floor(), "until_s": (now_s + hours * 3600.0).floor()});
-    let part = sandbox.join(format!("{NOTE}.tmp"));
-    std::fs::write(&part, note.to_string()).and_then(|()| std::fs::rename(&part, sandbox.join(NOTE))).map_err(|error| error.to_string())?;
+    crate::save_file::save(&sandbox.join(NOTE), note.to_string()).map_err(|error| error.to_string())?;
     Ok(note)
 }
 
@@ -439,7 +438,6 @@ mod tests {
         }
         write(&dir, "c1", "a guard", 1.0, now).unwrap();
         assert_eq!(note(&dir, now).unwrap()["reason"], "a guard");
-        assert!(!dir.join(format!("{NOTE}.tmp")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

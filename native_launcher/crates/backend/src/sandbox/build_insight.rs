@@ -896,13 +896,7 @@ fn insight_dir(conv_id: &str) -> Result<PathBuf, String> {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|error| error.to_string())
+    crate::save_file::save(path, bytes).map_err(|error| error.to_string())
 }
 
 fn load(conv_id: &str, id: u64) -> Option<Insight> {

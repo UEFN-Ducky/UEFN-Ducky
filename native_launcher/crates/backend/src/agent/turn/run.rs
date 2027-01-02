@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -253,9 +253,7 @@ pub struct TurnInput {
     pub resume: bool,
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use crate::clock::now;
 
 fn zero_usage() -> Map<String, Value> {
     ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"].iter().map(|k| (k.to_string(), json!(0))).collect()

@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -54,9 +53,7 @@ async fn work(name: &str, args: &Value, who: &Value) -> Result<Value, String> {
     }
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 /// `uuid.uuid4().hex[:n]`.
 fn short_id(n: usize) -> String {

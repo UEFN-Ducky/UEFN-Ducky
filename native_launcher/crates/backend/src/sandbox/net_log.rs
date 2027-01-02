@@ -113,9 +113,7 @@ impl Book {
             return;
         }
         self.saved_at = Some(Instant::now());
-        let tmp = file.with_extension("json.tmp");
-        let written = serde_json::to_vec(&self.rows).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| e.to_string()));
-        if written.is_ok() {
+        if serde_json::to_vec(&self.rows).is_ok_and(|rows| crate::save_file::save(file, rows).is_ok()) {
             (self.kept, self.open) = (true, false);
         }
     }

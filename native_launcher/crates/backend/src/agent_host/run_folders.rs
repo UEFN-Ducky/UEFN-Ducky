@@ -13,7 +13,6 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -22,9 +21,7 @@ use crate::store::pyjson::{dumps_ascii, pystr, truthy};
 pub const FILE: &str = "run_folders.json";
 static LOCK: Mutex<()> = Mutex::new(());
 
-pub fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+pub use crate::clock::now;
 
 /// `os.path.normcase`.
 fn normcase(path: &str) -> String {
@@ -179,10 +176,7 @@ fn load(data_dir: &Path) -> Map<String, Value> {
 }
 
 fn save(data_dir: &Path, data: &Map<String, Value>) -> Result<(), String> {
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    let file = data_dir.join(FILE);
-    let tmp = data_dir.join(format!("{FILE}.{}.tmp", &crate::api::uuid4().replace('-', "")[..8]));
-    std::fs::write(&tmp, dumps_ascii(&Value::Object(data.clone()))).and_then(|_| std::fs::rename(&tmp, &file)).map_err(|e| e.to_string())
+    crate::save_file::save(&data_dir.join(FILE), dumps_ascii(&Value::Object(data.clone()))).map_err(|e| e.to_string())
 }
 
 fn until(row: &Value) -> f64 {

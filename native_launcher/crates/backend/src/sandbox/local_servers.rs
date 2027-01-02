@@ -47,15 +47,8 @@ fn read(path: &Path) -> BTreeSet<String> {
 
 /// Replace `path` with `allowed`: a temp file beside it, then a rename.
 fn write(path: &Path, allowed: &BTreeSet<String>) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("could not save local servers: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json!({"v": 1, "allowed": allowed}).to_string()).map_err(|e| format!("could not save local servers: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("could not save local servers: {e}")
-    })
+    let text = json!({"v": 1, "allowed": allowed}).to_string();
+    crate::save_file::save(path, text).map_err(|e| format!("could not save local servers: {e}"))
 }
 
 fn guard() -> std::sync::MutexGuard<'static, ()> {
@@ -232,7 +225,6 @@ mod tests {
         forget_at(&path, "x").unwrap();
         assert_eq!(read(&path), BTreeSet::from(["y".to_string()]));
         forget_at(&path, "nope").unwrap();
-        assert!(!path.with_extension("json.tmp").exists(), "no temp file left");
     }
 
     use super::super::relay::Walls;

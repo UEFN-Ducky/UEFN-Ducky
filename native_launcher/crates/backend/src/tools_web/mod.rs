@@ -20,7 +20,6 @@ pub mod video;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
 use axum::routing::post;
@@ -198,9 +197,7 @@ async fn asking_first(request: &Request, ctx: &mut Ctx) -> Value {
     }
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use crate::clock::now;
 
 /// The calling chat and the setting. Never its messages: this is held until the page is read, or
 /// until the person answered, and a long chat's are 50 MB and more.

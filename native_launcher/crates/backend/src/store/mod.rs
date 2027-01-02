@@ -87,10 +87,7 @@ impl From<Error> for rusqlite::Error {
     }
 }
 
-/// Seconds since 1970, as Python's `time.time()` stamps rows.
-pub(crate) fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+pub(crate) use crate::clock::now;
 
 /// A row as Python's `dict(row)`: every selected column by name (a blob is null).
 pub(crate) fn record(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, serde_json::Value>> {

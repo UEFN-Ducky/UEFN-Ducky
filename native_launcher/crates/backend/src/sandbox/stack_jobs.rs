@@ -49,9 +49,7 @@ fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn now_s() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
+use crate::clock::now_secs as now_s;
 
 fn strings(value: &Value) -> Vec<String> {
     value.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
@@ -659,11 +657,8 @@ impl Clock {
         let out = change(&mut next);
         if next != *rows {
             let said = |why: &dyn std::fmt::Display| format!("the jobs could not be saved: {why}");
-            if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir).map_err(|why| said(&why))?;
-            }
-            let tmp = self.path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(&next).map_err(|why| said(&why))?).and_then(|()| std::fs::rename(&tmp, &self.path)).map_err(|why| said(&why))?;
+            let text = serde_json::to_vec_pretty(&next).map_err(|why| said(&why))?;
+            crate::save_file::save(&self.path, text).map_err(|why| said(&why))?;
             *rows = next;
         }
         Ok(out)

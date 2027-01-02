@@ -276,12 +276,7 @@ fn save(path: &Path, before: &Value, after: &Value) -> Result<(), String> {
     if before == after {
         return Ok(());
     }
-    let failed = |error: std::io::Error| format!("The GPU choice could not be saved: {error}");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
-    }
-    let part = path.with_extension("json.tmp");
-    std::fs::write(&part, after.to_string()).and_then(|()| std::fs::rename(&part, path)).map_err(failed)
+    crate::save_file::save(path, after.to_string()).map_err(|error| format!("The GPU choice could not be saved: {error}"))
 }
 
 /// When the person said yes for `chat`; None = never.
@@ -434,7 +429,7 @@ pub async fn tab(_api: Arc<Api>, _name: &'static str, args: Fields) -> Value {
     if let Some(off) = super::platform_notice::later_here("gpu") {
         return off;
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let now = crate::clock::now_secs();
     // Podman and the saved choice block: off the async threads.
     let work = move || {
         let said = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim();

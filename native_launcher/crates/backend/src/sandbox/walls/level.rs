@@ -450,13 +450,9 @@ fn choose_in(file: &Path, chat: &str, id: &str) -> Result<(), String> {
     }
     if let Some(dir) = file.parent() {
         crate::sandbox::paths::private_base_first(dir)?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the sandbox's OS choice: {e}"))?;
     }
-    let part = file.with_extension("json.part");
     let text = serde_json::to_string_pretty(&Value::Object(choices)).map_err(|e| e.to_string())?;
-    std::fs::write(&part, text)
-        .and_then(|_| std::fs::rename(&part, file))
-        .map_err(|e| format!("Could not save the sandbox's OS choice in {}: {e}", file.display()))
+    crate::save_file::save(file, text).map_err(|e| format!("Could not save the sandbox's OS choice in {}: {e}", file.display()))
 }
 
 /// [`level`] off the async runtime.
@@ -629,7 +625,6 @@ mod tests {
         choose_in(&file, "chat-1", "").unwrap();
         assert_eq!(chosen_in(&file, "chat-1"), "");
         assert_eq!(chosen_in(&file, "chat-2"), "debian", "clearing one chat keeps the others");
-        assert!(!file.with_extension("json.part").exists(), "the temp file is renamed away");
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 

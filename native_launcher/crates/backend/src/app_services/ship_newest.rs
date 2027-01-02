@@ -9,7 +9,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -26,9 +25,7 @@ const MIN_SHIP_INTERVAL_S: f64 = 5.0;
 /// When this process last shipped (`_last_ship_at`).
 static LAST_SHIP: Mutex<f64> = Mutex::new(0.0);
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use crate::clock::now;
 
 fn exe() -> String {
     std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()

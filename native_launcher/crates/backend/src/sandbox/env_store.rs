@@ -242,14 +242,11 @@ fn read(file: &Path) -> Result<Fields, String> {
 
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn write(file: &Path, all: Fields) -> Result<(), String> {
-    let failed = |error: std::io::Error| format!("The variables could not be saved: {error}");
     if let Some(dir) = file.parent() {
         paths::private_base_first(dir)?;
-        std::fs::create_dir_all(dir).map_err(failed)?;
     }
-    let part = file.with_extension("json.part");
     let text = serde_json::to_string_pretty(&Value::Object(all)).map_err(|error| error.to_string())?;
-    std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file)).map_err(failed)
+    crate::save_file::save(file, text).map_err(|error| format!("The variables could not be saved: {error}"))
 }
 
 // ── a file of variables inside the sandbox ──────────────────────────────────

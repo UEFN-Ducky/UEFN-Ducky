@@ -554,7 +554,7 @@ fn save(engine: &dyn Engine, t: &Target, tag: &str, given: &Value, secrets: &[St
 /// The saved image among the chat's builds: that list says which `ducky-<chat>/…` images are
 /// its own (`containers::run_name`).
 fn as_own(chat: &str, from: &str, image: &str, id: &str) -> Result<(), String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let now = crate::clock::now();
     super::builds::update(chat, |hist| {
         hist.last_id += 1;
         hist.records.push(super::builds::Record {

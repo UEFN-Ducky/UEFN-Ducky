@@ -566,7 +566,7 @@ async fn auto_reload(dest: &Path) -> bool {
     let disk = tokio::task::spawn_blocking(move || tree_stamp(&dir)).await.unwrap_or_default();
     let Ok(pong) = client.send("", "ping", &json!({}), 4.0).await else { return false };
     let running = pong["source_stamp"].as_str().unwrap_or_default().to_string();
-    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let at = crate::clock::now();
     if !should_auto_reload(&running, &disk, at) {
         return false;
     }

@@ -150,9 +150,7 @@ pub fn result(preview: &Preview) -> Value {
     serde_json::to_value(preview).unwrap_or(Value::Null)
 }
 
-pub fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
+pub use crate::clock::now_secs;
 
 fn hex(digest: impl AsRef<[u8]>) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()

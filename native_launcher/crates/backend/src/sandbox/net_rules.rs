@@ -188,16 +188,8 @@ fn read(path: &Path) -> Result<Saved, String> {
 
 /// Replace `path`: a temp file beside it, then a rename.
 fn write(path: &Path, saved: &Saved) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("The network rule could not be saved: {e}");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json!({"v": 1, "rules": saved}).to_string()).map_err(failed)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        failed(e)
-    })
+    let text = json!({"v": 1, "rules": saved}).to_string();
+    crate::save_file::save(path, text).map_err(|e| format!("The network rule could not be saved: {e}"))
 }
 
 fn rules_at(path: &Path, chat: &str) -> Result<Rules, String> {

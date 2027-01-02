@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -119,7 +119,7 @@ pub fn start(api: Arc<Api>) -> bool {
             if asked {
                 status::refresh(Arc::clone(&api), EPIC_MCP_DEFAULT_URL);
             }
-            let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            let wall = crate::clock::now();
             let due = seen.is_some_and(|seen| auto.lock().unwrap_or_else(PoisonError::into_inner).observe(&seen, wall));
             if due {
                 let (api, auto) = (Arc::clone(&api), Arc::clone(&auto));

@@ -2049,9 +2049,7 @@ fn recovery_book() -> &'static RecoveryBook {
     BOOK.get_or_init(RecoveryBook::default)
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
+use crate::clock::now_secs as unix_now;
 
 /// When this run of Ducky first reached for the VM (unix seconds). A row started before it
 /// was started by an earlier run, so no live owner in this run holds it.

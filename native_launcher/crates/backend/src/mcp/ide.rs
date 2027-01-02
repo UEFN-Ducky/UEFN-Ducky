@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::api::{Api, Method, Reach};
+use crate::save_file::save;
 use crate::store::pyjson::{pystr, truthy};
 
 pub const KINDS: &[&str] = &["cursor", "claude", "antigravity", "codex", "opencode"];
@@ -165,20 +166,6 @@ pub fn server_block(settings: &Map<String, Value>, command: &str) -> Value {
 
 // ---- files ----
 
-/// A file written through a temp file beside it, then moved over it.
-#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
-}
-
 /// `20261223101500`: a time in UTC as `time.strftime("%Y%m%d%H%M%S", time.gmtime())`.
 fn backup_stamp(seconds: f64) -> String {
     let second = (seconds as i64).rem_euclid(86_400);
@@ -279,7 +266,7 @@ pub fn merge_uefn_into_config(path: &Path, block: &Value) -> std::io::Result<boo
     servers.insert("uefn".into(), block.clone());
     root.insert("mcpServers".into(), Value::Object(servers));
     back_up(path)?;
-    write_atomic(path, &(pretty(&Value::Object(root), false) + "\n"))?;
+    save(path, pretty(&Value::Object(root), false) + "\n")?;
     Ok(true)
 }
 
@@ -554,7 +541,7 @@ pub fn merge_opencode_config(path: &Path, block: &Value) -> Result<bool, String>
     }
     mcp.insert("uefn".into(), entry);
     data.insert("mcp".into(), Value::Object(mcp));
-    write_atomic(path, &(pretty(&Value::Object(data), true) + "\n")).map_err(|e| e.to_string())?;
+    save(path, pretty(&Value::Object(data), true) + "\n").map_err(|e| e.to_string())?;
     Ok(true)
 }
 

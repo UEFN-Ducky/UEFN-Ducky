@@ -75,14 +75,10 @@ impl Terms {
     pub fn agree_in(&self, file: &Path) -> Result<(), String> {
         static ONE_WRITER: Mutex<()> = Mutex::new(());
         let _one = ONE_WRITER.lock().unwrap_or_else(|poison| poison.into_inner());
-        let failed = |error: std::io::Error| format!("Your yes could not be saved: {error}");
         let mut agreed = agreed_all(file);
         agreed.insert(self.id.into(), json!(crate::store::now()));
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).map_err(failed)?;
-        }
-        let part = file.with_extension("json.part");
-        std::fs::write(&part, json!({"v": 1, "agreed": agreed}).to_string()).and_then(|()| std::fs::rename(&part, file)).map_err(failed)
+        let text = json!({"v": 1, "agreed": agreed}).to_string();
+        crate::save_file::save(file, text).map_err(|error| format!("Your yes could not be saved: {error}"))
     }
 
     pub async fn agreed(&'static self) -> bool {

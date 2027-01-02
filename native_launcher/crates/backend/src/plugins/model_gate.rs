@@ -59,11 +59,7 @@ pub fn set_allowed_models(data_dir: &Path, plugin_id: &str, models: &[Value]) ->
     } else {
         data.insert(pid, json!(clean));
     }
-    let target = path(data_dir);
-    let temp = target.with_extension("json.tmp");
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    std::fs::write(&temp, dumps(&Value::Object(data))).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, &target).map_err(|e| e.to_string())?;
+    crate::save_file::save(&path(data_dir), dumps(&Value::Object(data))).map_err(|e| e.to_string())?;
     Ok(clean)
 }
 

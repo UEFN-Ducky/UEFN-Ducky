@@ -94,7 +94,7 @@ pub fn stuck_row(inner: &str, seconds: f64, identity: &Value) -> (String, Value,
 async fn report(api: &Api, inner: &str, seconds: f64, identity: &Value) -> bool {
     let (message, payload, counts) = stuck_row(inner, seconds, identity);
     let Ok(store) = api.repos.store().await else { return false };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    let now = crate::clock::now();
     if crate::store::events::insert(store, "tool_stuck".into(), now, inner.into(), message, payload).await.is_err() {
         return false;
     }

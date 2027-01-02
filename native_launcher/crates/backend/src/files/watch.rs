@@ -36,9 +36,7 @@ const RESCAN: Duration = Duration::from_secs(60);
 const STABLE_POLLS: u32 = 2;
 const RECENT_WINDOW_S: f64 = 60.0;
 
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use crate::clock::now;
 
 /// One watched file as a scan saw it.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -440,22 +440,11 @@ fn rules_file() -> PathBuf {
     crate::app_data_dir().join("sandbox-image-rules.json")
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
+use crate::clock::now_secs as now;
 
-/// Replace `path`: a temp file beside it, then a rename.
 fn write(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("The choice could not be saved: {e}");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(value).map_err(|e| e.to_string())?).map_err(failed)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        failed(e)
-    })
+    let text = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    crate::save_file::save(path, text).map_err(|e| format!("The choice could not be saved: {e}"))
 }
 
 /// Answers by `scope@digest`. A damaged file is an empty one: the images are checked again.

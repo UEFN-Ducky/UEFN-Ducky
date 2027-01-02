@@ -48,10 +48,7 @@ pub fn save(data_dir: &Path, prefs: &Map<String, Value>) -> Result<Map<String, V
         return Err("Editor settings are too large".into());
     }
     if merged != current {
-        let file = path(data_dir);
-        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-        let tmp = file.with_file_name(format!("workflow_editor.json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &file)).map_err(|e| e.to_string())?;
+        crate::save_file::save(&path(data_dir), text).map_err(|e| e.to_string())?;
     }
     Ok(merged)
 }

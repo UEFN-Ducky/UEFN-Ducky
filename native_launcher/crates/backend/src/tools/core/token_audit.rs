@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use serde_json::{json, Map, Value};
 
@@ -259,7 +259,7 @@ pub async fn ducky_token_audit(args: Value, identity: Value) -> Value {
             Err(err) => return error(TOOL, err),
         }
     }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let now = crate::clock::now();
     let pretty = arg_bool(&args, "pretty");
     match tokio::task::spawn_blocking(move || audit_project(&root, days, &home(), now)).await {
         Ok(out) => text(tool_json(&out, pretty)),
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(folder.file_name().unwrap(), "C--Users-me-Documents-Fortnite-Projects-MovieTheater");
         std::fs::create_dir_all(&folder).unwrap();
         log(&folder, &[plain("m1", "r1", 10, json!([]))]);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let now = crate::clock::now();
         // The row is from TS; the window has to reach back to it.
         let days = ((now - NOW) / 86_400.0) as i64 + 2;
         let out = audit_project(root, days, &d.0, now);

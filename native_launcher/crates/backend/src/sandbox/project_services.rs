@@ -846,7 +846,7 @@ fn ready_build(build: &ServiceBuild, owner: &OwnerKey, built: &dyn Fn(&str) -> O
 /// build has no number in the chat's history, so it counts from the clock: never one of those.
 fn next_marker(owner: &OwnerKey) -> String {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let now = crate::clock::now_ms();
     let last = LAST.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
     let number = if last < now { now } else { LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 };
     super::vm::build::marker(owner, number)

@@ -156,9 +156,7 @@ fn home_network() -> Result<Net, String> {
     Err("Ducky can't read this system's network, so no port opens to it.".into())
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
+use crate::clock::now_ms;
 
 /// One port open to the home network; dropping it closes it with its connections.
 struct Door {
@@ -466,16 +464,9 @@ fn read_saved(file: &Path) -> Vec<Saved> {
         .collect()
 }
 
-/// A temp file beside it, then a rename.
-#[allow(clippy::disallowed_methods)] // one small file, on a click only
 fn write_saved(file: &Path, list: &[Saved]) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let ports: Vec<Value> = list.iter().map(|s| json!({"chat": s.chat, "container": s.container, "port": s.port, "pc_port": s.pc, "how": s.how})).collect();
-    let part = file.with_extension("json.tmp");
-    std::fs::write(&part, json!({"v": 1, "ports": ports}).to_string())?;
-    std::fs::rename(&part, file)
+    crate::save_file::save(file, json!({"v": 1, "ports": ports}).to_string())
 }
 
 impl Ports {

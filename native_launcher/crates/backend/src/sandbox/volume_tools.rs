@@ -1025,7 +1025,7 @@ fn work(name: &str, args: &Fields, chat: &str, rt: &tokio::runtime::Handle, job:
     }
     let data = crate::app_data_dir();
     let (staging, backups) = (data.join("sandbox-volume-staging"), data.join("sandbox-backups").join(chat));
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = crate::clock::now_secs();
     let ctx = Ctx { store, engine: &engine, chat, staging: &staging, backups: &backups, free: &super::image_archive::disk_free, now, cancel: &job.cancel, done: &job.done };
     match name {
         "sandbox_volume_clone" => clone(&ctx, id, text("name")),

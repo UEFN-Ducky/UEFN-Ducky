@@ -177,16 +177,8 @@ fn read(path: &Path) -> Allowed {
 
 /// Replace `path` with `allowed`: a temp file beside it, then a rename.
 fn write(path: &Path, allowed: &Allowed) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("The cache choice could not be saved: {e}");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json!({"v": 1, "write": allowed}).to_string()).map_err(failed)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        failed(e)
-    })
+    let text = json!({"v": 1, "write": allowed}).to_string();
+    crate::save_file::save(path, text).map_err(|e| format!("The cache choice could not be saved: {e}"))
 }
 
 /// The repositories `chat` may write; none without a chat.

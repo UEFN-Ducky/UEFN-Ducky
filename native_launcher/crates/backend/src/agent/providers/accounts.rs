@@ -36,13 +36,8 @@ fn load(root: &Path) -> Value {
     serde_json::from_str::<Value>(&text).ok().filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
-#[allow(clippy::disallowed_methods)] // on a blocking thread
 fn save(root: &Path, data: &Value) -> Result<()> {
-    std::fs::create_dir_all(root)?;
-    let tmp = root.join(format!("accounts.json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(data).unwrap_or_default())?;
-    std::fs::rename(&tmp, state_path(root))?;
-    Ok(())
+    Ok(crate::save_file::save(&state_path(root), serde_json::to_string_pretty(data).unwrap_or_default())?)
 }
 
 fn obj(value: &mut Value) -> &mut Map<String, Value> {

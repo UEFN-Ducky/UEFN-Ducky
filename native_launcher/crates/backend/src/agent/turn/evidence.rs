@@ -92,17 +92,9 @@ fn remove(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Write `text` to `path` through a temp file and an atomic rename.
-#[allow(clippy::disallowed_methods)]
+/// Best effort: a note that can't be saved never stops the turn.
 fn replace(path: &Path, text: &str) {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = path.with_file_name(format!("{name}.{}.tmp", crate::api::uuid4().replace('-', "")));
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if std::fs::write(&temporary, text).is_err() || std::fs::rename(&temporary, path).is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
+    let _ = crate::save_file::save(path, text);
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -340,7 +332,7 @@ pub fn prune(dir: &Path, max_age: Duration) -> usize {
         .filter(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff);
-            (name.ends_with(".json") || name.ends_with(".tmp")) && old && std::fs::remove_file(e.path()).is_ok()
+            (name.ends_with(".json") || name.ends_with("tmp")) && old && std::fs::remove_file(e.path()).is_ok()
         })
         .count()
 }

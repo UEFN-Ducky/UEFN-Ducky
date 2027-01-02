@@ -332,9 +332,7 @@ pub async fn apply(writer: Arc<Writer>, change: Change) -> Result<WriteResult, W
     crate::bridge::stuck_watch::blocking(move || writer.apply_now(change)).await.map_err(|stopped| WriteError::Refused(stopped.to_string()))?
 }
 
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use crate::clock::now;
 
 impl Writer {
     pub fn for_root(root: &Path) -> Self {

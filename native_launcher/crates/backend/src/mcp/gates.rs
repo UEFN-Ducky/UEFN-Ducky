@@ -197,7 +197,7 @@ pub fn safe_tool_refusal(strict: bool, name: &str) -> Option<&'static str> {
 
 /// The refusal a write gets when the chat's question has waited past `bound`.
 fn question_open(asked_at: f64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let now = crate::clock::now();
     let minutes = ((now - asked_at).max(0.0) / 60.0).round() as u64;
     format!("Your question to the person is still open (asked {minutes} minutes ago). Reads work; writes wait for the answer. End your turn.")
 }

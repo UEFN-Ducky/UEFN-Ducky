@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -114,7 +114,7 @@ async fn save_mcp_images_to(content: &Value, prefix: &str, dir: &std::path::Path
             created_dir = true;
         }
         let ext = image_ext_for_mime(block["mimeType"].as_str().unwrap_or("image/png"));
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+        let ts = crate::clock::now_secs();
         let uid: String = crate::api::uuid4().chars().take(8).collect();
         let path = dir.join(format!("{safe}_{ts}_{uid}{ext}"));
         if tokio::fs::write(&path, &raw).await.is_err() {

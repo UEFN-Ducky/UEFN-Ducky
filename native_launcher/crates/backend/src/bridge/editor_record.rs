@@ -231,7 +231,7 @@ pub fn write_record(change: &EditorChange, writer: Map<String, Value>, ctx: Opti
         tool: change.command.clone(),
         writer,
         ctx,
-        ts: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default(),
+        ts: crate::clock::now(),
         lines_added: 0,
         lines_removed: 0,
         decision: Decision::allow(),

@@ -702,11 +702,8 @@ impl Stacks {
     }
 
     fn save(&self, ledger: &Ledger) -> Result<(), String> {
-        std::fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
         let text = serde_json::to_string_pretty(ledger).map_err(|error| error.to_string())?;
-        let path = self.root.join("stacks.json");
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|error| format!("stack ledger: {error}"))
+        crate::save_file::save(&self.root.join("stacks.json"), text).map_err(|error| format!("stack ledger: {error}"))
     }
 
     fn checked_path(&self, digest: &str) -> PathBuf {
@@ -722,10 +719,7 @@ impl Stacks {
             self.read_checked(&digest)?;
             return Ok(digest);
         }
-        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|error| format!("checked copy: {error}"))?;
+        crate::save_file::save(&path, text).map_err(|error| format!("checked copy: {error}"))?;
         if let Ok(meta) = std::fs::metadata(&path) {
             let mut permissions = meta.permissions();
             permissions.set_readonly(true);

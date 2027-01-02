@@ -47,7 +47,7 @@ fn spill(tool: &str, text: &str, dir: &Path) -> String {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let stamp = crate::clock::now_secs();
     let name = format!("{}_{stamp}_{}.txt", safe_tool(tool), &crate::api::uuid4()[..8]);
     let path = dir.join(&name);
     let _ = std::fs::create_dir_all(dir);

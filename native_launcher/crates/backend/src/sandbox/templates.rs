@@ -215,11 +215,7 @@ impl Store {
 
     fn write<T: Serialize>(&self, file: &Path, value: &T) -> Result<(), String> {
         let text = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-        let part = file.with_extension("json.part");
-        fs::create_dir_all(file.parent().unwrap_or(&self.dir))
-            .and_then(|()| fs::write(&part, text))
-            .and_then(|()| fs::rename(&part, file))
-            .map_err(|e| format!("Could not save the template's record: {e}"))
+        crate::save_file::save(file, text).map_err(|e| format!("Could not save the template's record: {e}"))
     }
 
     pub fn pins(&self) -> BTreeMap<String, Pin> {

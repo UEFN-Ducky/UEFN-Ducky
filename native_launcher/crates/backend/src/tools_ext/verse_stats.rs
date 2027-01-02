@@ -22,7 +22,7 @@ pub fn compile_entry(codes: &Value, files: &Value, ts: f64) -> Value {
 /// `record_compile(codes, files)`: never breaks the build that calls it.
 pub async fn record_compile(codes: &Value, files: &Value) {
     let Ok(store) = crate::tools::core::REPOS.store().await else { return };
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    let ts = crate::clock::now();
     let entry = compile_entry(codes, files, ts);
     let _ = crate::store::events::insert(store, "verse_stat".into(), ts, "compile".into(), String::new(), entry).await;
 }

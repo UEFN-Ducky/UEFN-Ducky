@@ -650,9 +650,7 @@ impl Drop for Restoring {
     }
 }
 
-fn now_s() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
+use crate::clock::now_secs as now_s;
 
 /// The id of the backup [`restore_in_place`] keeps: `<volume>-<seconds>-<tag>-before`, the tag
 /// from the engine name, so two chats' volumes of one name never share one.

@@ -1516,8 +1516,7 @@ fn save_spec(sync: &Synced) -> Result<(), String> {
     };
     let spec = &sync.spec;
     let text = json!({"chat": spec.chat, "folder": spec.root.to_string_lossy(), "name": spec.name, "volume": spec.volume, "paused": paused, "filled": filled}).to_string();
-    let (file, fresh) = (folder().join(format!("{}.json", spec.id)), folder().join(format!("{}.json.new", spec.id)));
-    fs::create_dir_all(folder()).and_then(|()| fs::write(&fresh, text)).and_then(|()| fs::rename(&fresh, &file)).map_err(|error| format!("The synced folder can't be saved: {error}"))
+    crate::save_file::save(&folder().join(format!("{}.json", spec.id)), text).map_err(|error| format!("The synced folder can't be saved: {error}"))
 }
 
 fn load_specs() -> Vec<Arc<Synced>> {

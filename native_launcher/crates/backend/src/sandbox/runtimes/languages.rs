@@ -140,9 +140,8 @@ pub fn remember(sandbox: &Path, id: &str, version: &str) -> Result<(), String> {
     }
     let mut all = chosen(sandbox);
     all.insert(id.into(), version.into());
-    let (file, part) = (sandbox.join(CHOICES), sandbox.join(format!("{CHOICES}.part")));
     let text = serde_json::to_vec_pretty(&all).map_err(|error| error.to_string())?;
-    std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &file)).map_err(|error| format!("could not save the choice: {error}"))
+    crate::save_file::save(&sandbox.join(CHOICES), text).map_err(|error| format!("could not save the choice: {error}"))
 }
 
 /// What a sandbox's languages add to its environment.

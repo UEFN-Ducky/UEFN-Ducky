@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
@@ -198,9 +198,7 @@ fn enter(shell: &str) -> &'static str {
     }
 }
 
-pub fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
-}
+pub use crate::clock::now;
 
 /// Eight hex characters, as Python's `uuid4().hex[:8]`.
 pub fn hex_id(n: usize) -> String {

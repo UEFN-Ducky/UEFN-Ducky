@@ -18,9 +18,7 @@ fn key(plugin_id: &str) -> String {
     format!("{PREFIX}{plugin_id}")
 }
 
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 /// `plugin:<plugin_id>:<panel_id>` (an editor tab id) -> (plugin_id, panel_id).
 fn parse_tab(tab_id: &str) -> (String, String) {

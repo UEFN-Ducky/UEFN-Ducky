@@ -209,11 +209,7 @@ impl Journal for FileJournal {
     }
     fn rewrite(&self, lines: &[String]) -> io::Result<()> {
         let _one = self.write.lock().unwrap_or_else(|p| p.into_inner());
-        let tmp = self.path.with_extension("tmp");
-        let mut text = lines.join("\n");
-        text.push('\n');
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &self.path)
+        crate::save_file::save(&self.path, lines.join("\n") + "\n")
     }
 }
 

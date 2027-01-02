@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
@@ -22,9 +22,7 @@ pub const PARENTS_MAX: usize = 4096;
 pub const HELD_FOR_MODEL: &str = "held_for_model";
 pub const BUSY_QUEUED: &str = "That chat is still working on its own turn, so your message waits and runs right after it. Don't send it again.";
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use crate::clock::now;
 
 struct Session {
     run_id: String,

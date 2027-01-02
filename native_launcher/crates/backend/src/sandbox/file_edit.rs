@@ -1199,7 +1199,7 @@ fn raw_header(name: &[u8], flag: u8, link: &[u8], h: &Head, size: u64) -> [u8; B
     put_num(&mut b[108..116], h.uid);
     put_num(&mut b[116..124], h.gid);
     put_num(&mut b[124..136], size);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = crate::clock::now_secs();
     put_num(&mut b[136..148], now);
     b[156] = flag;
     b[157..157 + l].copy_from_slice(&link[..l]);

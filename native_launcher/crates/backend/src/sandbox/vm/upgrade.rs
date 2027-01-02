@@ -48,15 +48,9 @@ pub fn read_record(path: &Path) -> Option<Record> {
     Some(Record { current: client_from(&v["current"])?, rollback: client_from(&v["rollback"]) })
 }
 
-/// Writes the record through `<path>.part` and a rename, so a crash never leaves half of it.
 pub fn write_record(path: &Path, r: &Record) -> std::io::Result<()> {
     let v = json!({"current": client_json(&r.current), "rollback": r.rollback.as_ref().map(client_json)});
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let part = path.with_extension("json.part");
-    std::fs::write(&part, serde_json::to_vec_pretty(&v).unwrap_or_default())?;
-    std::fs::rename(&part, path)
+    crate::save_file::save(path, serde_json::to_vec_pretty(&v)?)
 }
 
 /// What [`switch`] needs from the machine.
@@ -251,7 +245,6 @@ mod tests {
         let r = Record { current: client(&dir, "5.5.1"), rollback: Some(client(&dir, "5.4.0")) };
         write_record(&path, &r).unwrap();
         assert_eq!(read_record(&path), Some(r));
-        assert!(!path.with_extension("json.part").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

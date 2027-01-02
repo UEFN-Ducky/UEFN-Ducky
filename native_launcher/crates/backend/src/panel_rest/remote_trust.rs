@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -48,9 +48,7 @@ static SEEN: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::de
 /// The writes to the viewers / pinned rows, one at a time (Python's `_LOCK`).
 static WRITE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
-fn now_s() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use crate::clock::now as now_s;
 
 // ------------------------------------------------------------------ this PC
 

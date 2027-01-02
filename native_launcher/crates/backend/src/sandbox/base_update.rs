@@ -257,12 +257,8 @@ fn load(path: &Path) -> Kept {
 }
 
 fn save(path: &Path, kept: &Kept) -> Result<(), String> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-    }
-    let part = path.with_extension("json.tmp");
-    std::fs::write(&part, serde_json::to_vec(kept).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
-    std::fs::rename(&part, path).map_err(|error| error.to_string())
+    let text = serde_json::to_vec(kept).map_err(|error| error.to_string())?;
+    crate::save_file::save(path, text).map_err(|error| error.to_string())
 }
 
 /// An empty login file for the lookups.

@@ -183,12 +183,8 @@ impl Desk {
         let mut inner = self.lock();
         let out = change(&mut inner.saved);
         if let Some(path) = &self.path {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            let part = path.with_extension("json.part");
             let text = serde_json::to_vec_pretty(&inner.saved).map_err(|e| e.to_string())?;
-            std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path)).map_err(|e| format!("Could not save the list of models: {e}"))?;
+            crate::save_file::save(path, text).map_err(|e| format!("Could not save the list of models: {e}"))?;
         }
         Ok(out)
     }

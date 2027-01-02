@@ -2,7 +2,6 @@
 //! project's `tasks` rows, the same ones `ducky_list_tasks` reads.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -20,7 +19,7 @@ pub(super) async fn list_tasks(api: Arc<Api>, _args: Fields) -> Out {
 pub(super) async fn create_task(api: Arc<Api>, args: Fields) -> Out {
     let store = api.repos.store().await.map_err(|e| e.0)?;
     let slug = project_slug(&project_root(&api).await);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    let now = crate::clock::now();
     let title = Some(text(&args, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled task".into());
     let conv_ids = args.get("conv_ids").and_then(Value::as_array).cloned().unwrap_or_default();
     let task = json!({

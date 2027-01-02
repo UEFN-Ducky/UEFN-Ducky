@@ -566,7 +566,7 @@ static CONTAINER_STOPS: LazyLock<Mutex<HashMap<String, (u64, String)>>> = LazyLo
 /// only the containers `snap` measured: one that had ended before was not stopped by this.
 fn remember_stop(row: &Watched, snap: &Snapshot, said: &str) {
     let Measure::Containers(names) = &row.target.measure else { return remember(&row.target.name, said) };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = crate::clock::now_secs();
     let mut stops = CONTAINER_STOPS.lock().unwrap_or_else(|p| p.into_inner());
     for name in names.iter().filter(|name| snap.parts.contains_key(*name)) {
         // ponytail: a removed container's sentence stays until 200 newer ones came.

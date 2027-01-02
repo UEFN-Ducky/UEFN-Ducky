@@ -21,7 +21,7 @@ pub mod words;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
@@ -60,9 +60,7 @@ static LIST: LazyLock<Value> =
 static WAKE: Notify = Notify::const_new();
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 /// The label of the first step `value` fits in (`usage_events.bucket`).
 /// ponytail: Python's `float()` also reads digits grouped with `_` in a text ("1_000");

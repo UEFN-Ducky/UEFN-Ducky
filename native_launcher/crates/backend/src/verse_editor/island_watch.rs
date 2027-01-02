@@ -23,7 +23,7 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify};
@@ -96,9 +96,7 @@ pub struct Watch {
 /// The one watch of this process.
 pub static WATCH: LazyLock<Watch> = LazyLock::new(Watch::default);
 
-fn now_s() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
-}
+use crate::clock::now as now_s;
 
 async fn read(api: &Api, key: &str) -> Option<Value> {
     kv::get_doc(api.repos.store().await.ok()?, TABLE, key.into()).await.ok()?.filter(Value::is_object)

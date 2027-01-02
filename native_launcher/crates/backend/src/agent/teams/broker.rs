@@ -456,9 +456,7 @@ fn replay(path: &std::path::Path) -> std::io::Result<State> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(state),
         Err(err) => return Err(err),
     }
-    let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, lines(&state.snapshot()))?;
-    std::fs::rename(&tmp, path)?;
+    crate::save_file::save(path, lines(&state.snapshot()))?;
     Ok(state)
 }
 

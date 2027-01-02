@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::api::uuid4;
 use crate::store::now;
 
 const DAY_S: f64 = 86400.0;
@@ -45,18 +44,10 @@ fn path(data_dir: &Path, workflow_id: &str, run_id: &str, suffix: &str) -> PathB
     directory(data_dir).join(key + suffix)
 }
 
-#[allow(clippy::disallowed_methods)] // the run's blocking thread
 fn write(path: &Path, data: &Value) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let temporary = path.with_file_name(format!("{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), uuid4().replace('-', "")));
     // Never answered from what was read before this write, whatever the disk's clock says.
     RUN_FILES.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
-    if std::fs::write(&temporary, serde_json::to_vec(data).unwrap_or_default()).is_ok() && std::fs::rename(&temporary, path).is_ok() {
-        return;
-    }
-    let _ = std::fs::remove_file(&temporary);
+    let _ = crate::save_file::save(path, serde_json::to_vec(data).unwrap_or_default());
 }
 
 #[cfg(test)]
@@ -334,6 +325,7 @@ pub fn dismissed(data_dir: &Path) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::uuid4;
 
     #[test]
     fn a_stop_file_reaches_the_run() {

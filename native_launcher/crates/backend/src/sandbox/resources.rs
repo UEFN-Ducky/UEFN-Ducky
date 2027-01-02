@@ -29,9 +29,7 @@ pub const INVENTORY_LIMIT: usize = 2000;
 pub const RESERVED_LABEL: &str = "ducky.";
 const SHORT: usize = 8;
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 /// The index file: one per Ducky install, never inside a sandbox.
 pub fn index_path() -> PathBuf {
@@ -259,12 +257,8 @@ impl Index {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let body = json!({"version": VERSION, "instance": self.instance,
                           "records": self.records.iter().map(Record::to_json).collect::<Vec<_>>()});
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        let text = serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?;
+        crate::save_file::save(path, text).map_err(|e| e.to_string())
     }
 
     /// The caller's owner, resolved on the backend from the signed-in chat and project.

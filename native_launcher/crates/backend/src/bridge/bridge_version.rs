@@ -55,9 +55,7 @@ pub fn registry_dir() -> PathBuf {
     }
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 /// When `pid` started (seconds since 1970); 0 when it does not run.
 fn create_time(pid: i64) -> f64 {
@@ -81,12 +79,7 @@ fn alive(record: &Value) -> bool {
 }
 
 fn write(path: &Path, record: &Value) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let part = path.with_file_name(format!("{}.{}.part", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    std::fs::write(&part, record.to_string())?;
-    std::fs::rename(&part, path)
+    crate::save_file::save(path, record.to_string())
 }
 
 fn read(path: &Path) -> Option<Value> {

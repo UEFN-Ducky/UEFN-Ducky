@@ -65,12 +65,8 @@ fn read(path: &Path) -> Result<Vec<Chosen>, String> {
 }
 
 fn write(path: &Path, projects: Vec<Chosen>) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&Saved { projects }).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let text = serde_json::to_vec_pretty(&Saved { projects }).map_err(|e| e.to_string())?;
+    crate::save_file::save(path, text).map_err(|e| e.to_string())
 }
 
 /// The chosen projects that still exist; the others are taken off the saved list.

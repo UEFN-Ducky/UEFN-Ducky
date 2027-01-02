@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -303,9 +303,8 @@ impl Saved {
         let mut rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
         with(&mut rows);
         let Some(path) = &self.path else { return Ok(()) };
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&*rows).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        let text = serde_json::to_vec_pretty(&*rows).map_err(|e| e.to_string())?;
+        crate::save_file::save(path, text).map_err(|e| e.to_string())
     }
 }
 
@@ -1439,9 +1438,7 @@ pub fn volume_owner(engine: &str) -> Option<String> {
     vols.chats().into_iter().find(|chat| vols.list(chat).iter().any(|v| v.engine == engine))
 }
 
-fn now_s() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
+use crate::clock::now_secs as now_s;
 
 /// Run `f` with the production context: the engine of `chat`'s machine, the shared registry, this PC's
 /// loopback ports and the saved-container and volume files. No VM: `Err(NO_ENGINE)` and

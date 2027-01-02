@@ -71,9 +71,7 @@ fn write_json<T: Serialize>(dir: &Path, id: &str, value: &T) -> Result<(), Strin
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     private(dir);
     let body = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::save_file::save(&path, body).map_err(|e| e.to_string())
 }
 
 fn read_json<T: DeserializeOwned>(dir: &Path, id: &str) -> Result<T, String> {

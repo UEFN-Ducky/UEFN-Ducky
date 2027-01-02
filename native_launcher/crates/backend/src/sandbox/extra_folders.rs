@@ -65,16 +65,8 @@ fn read(path: &Path) -> Saved {
 }
 
 fn write(path: &Path, saved: &Saved) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("The folder choice could not be saved: {e}");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json!({"v": 1, "folders": saved}).to_string()).map_err(failed)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        failed(e)
-    })
+    let text = json!({"v": 1, "folders": saved}).to_string();
+    crate::save_file::save(path, text).map_err(|e| format!("The folder choice could not be saved: {e}"))
 }
 
 /// The user folder and the places nothing in a sandbox may read.

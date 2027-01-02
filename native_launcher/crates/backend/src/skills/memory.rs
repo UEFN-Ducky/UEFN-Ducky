@@ -5,7 +5,6 @@
 //! is what its importer moves into the database; read those files here if a PC still
 //! runs with `DUCKY_STORE_BACKEND_MEMORY` off.
 
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -103,7 +102,7 @@ fn stamp_at(secs: i64) -> String {
 }
 
 fn now_secs() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    crate::clock::now_secs() as i64
 }
 
 fn now_stamp() -> String {

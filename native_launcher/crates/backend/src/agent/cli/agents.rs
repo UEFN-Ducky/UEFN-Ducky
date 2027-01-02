@@ -361,16 +361,9 @@ pub fn read_saved_detect(app_data: &Path) -> Option<Value> {
 }
 
 /// Saved whole or not at all; no saved answers only means the next start probes.
-#[allow(clippy::disallowed_methods)] // on a blocking thread
 pub fn save_detect(app_data: &Path, payload: &Value) {
-    if !payload.is_object() {
-        return;
-    }
-    let path = detect_saved_path(app_data);
-    let tmp = path.with_file_name(format!("coding_agents_detect.json.{}.tmp", std::process::id()));
-    let wrote = std::fs::create_dir_all(app_data).and_then(|()| std::fs::write(&tmp, crate::store::pyjson::dumps_ascii(payload))).and_then(|()| std::fs::rename(&tmp, &path));
-    if wrote.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if payload.is_object() {
+        let _ = crate::save_file::save(&detect_saved_path(app_data), crate::store::pyjson::dumps_ascii(payload));
     }
 }
 

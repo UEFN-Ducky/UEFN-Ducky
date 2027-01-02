@@ -18,6 +18,7 @@ use super::media;
 use super::net;
 use super::text::{cut, fence, query_value, quote, sanitize, split};
 use super::Ctx;
+use crate::save_file::save;
 use crate::store::pyjson::{float, pystr, truthy};
 
 const HOSTS: [&str; 4] = ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com"];
@@ -602,14 +603,6 @@ enum SegmentFail {
     Failed(String),
 }
 
-#[allow(clippy::disallowed_methods)] // called in spawn_blocking
-fn write_atomic(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
-    let tmp = path.with_file_name(format!("{}.part", path.file_name().unwrap_or_default().to_string_lossy()));
-    let result = std::fs::write(&tmp, parts.concat()).and_then(|()| std::fs::rename(&tmp, path));
-    let _ = std::fs::remove_file(&tmp);
-    result
-}
-
 /// `segment_file`: init + one segment as a small playable MP4 in the cache.
 async fn segment_file(fmt: &Value, init: &[u8], seg: &Segment, index: usize, vid: &str, ua: &str) -> Result<PathBuf, SegmentFail> {
     let path = media::cache_dir().join(format!("{vid}_{}_s{index:05}.mp4", pystr(&fmt["itag"])));
@@ -625,7 +618,7 @@ async fn segment_file(fmt: &Value, init: &[u8], seg: &Segment, index: usize, vid
         return Err(SegmentFail::Failed(format!("YouTube sent part of a video segment (http {}).", resp.status)));
     }
     let (target, init) = (path.clone(), init.to_vec());
-    media::blocking(move || write_atomic(&target, &[init.as_slice(), resp.body.as_slice()])).await.map_err(SegmentFail::Failed)?.map_err(|e| SegmentFail::Failed(e.to_string()))?;
+    media::blocking(move || save(&target, [init.as_slice(), resp.body.as_slice()].concat())).await.map_err(SegmentFail::Failed)?.map_err(|e| SegmentFail::Failed(e.to_string()))?;
     Ok(path)
 }
 
@@ -671,7 +664,7 @@ async fn download_stream(fmt: &Value, dest: &Path, ua: &str, partial_ok: bool) -
         got.extend_from_slice(&resp.body);
     }
     let target = dest.to_path_buf();
-    media::blocking(move || write_atomic(&target, &[got.as_slice()])).await?.map_err(|e| format!("Download failed: {e}"))?;
+    media::blocking(move || save(&target, got)).await?.map_err(|e| format!("Download failed: {e}"))?;
     Ok((dest.to_path_buf(), complete))
 }
 

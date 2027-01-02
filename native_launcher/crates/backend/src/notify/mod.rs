@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::routing::post;
@@ -179,9 +179,7 @@ pub fn clicked(api: &Api, kind: &Value, id: &Value) {
     }
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
+use crate::clock::now_secs as unix_now;
 
 /// Nobody used this PC's keyboard or mouse for a while, or there is no way to tell.
 fn is_away(idle: Option<f64>) -> bool {

@@ -59,7 +59,7 @@ pub const KINDS: &[&str] = &["service", "stack", "volume", "image", "network", "
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub fn system_clock() -> Clock {
-    Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
+    Arc::new(crate::clock::now_ms)
 }
 
 /// One resource as the engine lists it.
@@ -368,15 +368,8 @@ fn read_ran(file: &std::path::Path) -> Option<Vec<(String, String)>> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
-/// A temp file beside it, then a rename.
-#[allow(clippy::disallowed_methods)] // one small file; callers are on blocking threads
 fn write_ran(file: &std::path::Path, ran: &[(String, String)]) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let part = file.with_extension("json.tmp");
-    std::fs::write(&part, serde_json::to_vec(ran)?)?;
-    std::fs::rename(&part, file)
+    crate::save_file::save(file, serde_json::to_vec(ran)?)
 }
 
 /// What the chats' build histories say, for a Ducky that kept no list yet.

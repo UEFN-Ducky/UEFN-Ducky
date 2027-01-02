@@ -210,15 +210,9 @@ fn load_inventory(server: &str, manifest: &Value) -> Option<Vec<Value>> {
 }
 
 /// `_save_inventory`. Writes a file.
-#[allow(clippy::disallowed_methods)]
 fn save_inventory(server: &str, manifest: &Value, tools: &[Value]) {
     let Some((path, digest)) = inventory_file(server, manifest) else { return };
-    let Some(folder) = path.parent() else { return };
-    let tmp = path.with_file_name(format!("{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let text = dumps_ascii(&json!({"settings": digest, "tools": tools}));
-    if std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&tmp, text)).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::save_file::save(&path, dumps_ascii(&json!({"settings": digest, "tools": tools})));
 }
 
 pub struct StdioPool {

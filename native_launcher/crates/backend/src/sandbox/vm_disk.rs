@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 
@@ -103,9 +103,7 @@ impl Reading {
     }
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 /// `(size, used)` in bytes from `df -B1 -P /`: the row after the header.
 fn parse_df(said: &str) -> Option<(u64, u64)> {
@@ -811,8 +809,7 @@ fn note_stage(journal: &Path, disk: &WslDisk, stage: Stage) -> Result<(), String
         Stage::Swapped => "swapped",
     };
     let text = json!({"stage": name, "distro": disk.distro, "base": disk.base, "work": disk.work}).to_string();
-    let half = journal.with_extension("tmp");
-    std::fs::write(&half, text).and_then(|()| std::fs::rename(&half, journal)).map_err(|e| format!("The step could not be written down: {e}"))
+    crate::save_file::save(journal, text).map_err(|e| format!("The step could not be written down: {e}"))
 }
 
 fn noted(journal: &Path) -> Option<(Stage, String, PathBuf, PathBuf)> {

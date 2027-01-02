@@ -54,9 +54,7 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-fn now() -> f64 {
-    crate::store::now()
-}
+use crate::clock::now;
 
 /// An older `app-<version>` folder's version.
 fn dashed(name: &str) -> Option<&str> {

@@ -341,9 +341,7 @@ fn lock(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
     queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn now() -> f64 {
-    crate::store::now()
-}
+use crate::clock::now;
 
 /// What the line does with an answer: start a seat's turn, and call back after a wait.
 trait Hands {

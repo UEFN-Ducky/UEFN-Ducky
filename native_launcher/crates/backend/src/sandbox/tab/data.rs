@@ -58,7 +58,7 @@ pub async fn answer(api: Arc<Api>, name: &'static str, args: Fields) -> Value {
                 use crate::sandbox::{containers, paths, vm};
                 let rows: Vec<Row> = inv.as_deref().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
                 let ids: Vec<String> = args.get("row_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let now = crate::clock::now_secs();
                 clear_rows(&rows, &asking_chat(&args), &ids, args.get("generation").and_then(Value::as_u64), rows_generation(inv.as_deref()), |chat, project| {
                     let root = match paths::sandbox_dir(chat, false) {
                         Ok(dir) => dir,
@@ -555,7 +555,7 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
         Ok(dir) => dir,
         Err(error) => return refusal("invalid", error, None),
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = crate::clock::now_secs();
     // The one store: the one `with_live` hands over.
     let answer = containers::with_live(&first, &first, &root, |ctx| {
         let vols = listed(ctx.volumes, &chats);
@@ -957,7 +957,7 @@ fn adopt_for_tab(store: &Volumes, asking: &str, engine: impl FnOnce() -> Result<
 fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     use crate::sandbox::{containers, paths};
     let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = crate::clock::now_secs();
     let online = PodmanVolumes.available();
     if online {
         if let Ok(store) = containers::live_volumes() {

@@ -362,7 +362,7 @@ pub async fn tab(_api: Arc<Api>, name: &'static str, args: Map<String, Value>) -
         if super::vm::engine::every_started().is_empty() {
             return refusal("disconnected", "The container engine is not running; nothing was made.".into(), Some("Start it in the Sandbox tab, then try again."));
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = crate::clock::now_secs();
         // The new volume's name comes last, and says whose it is.
         create_answer(store, &args, &|podman| podman_text(&super::vm::machine_with(podman.last().unwrap_or(&"")), podman, 60).map(|_| ()), now)
     })
@@ -492,11 +492,7 @@ impl Volumes {
     fn save(&self, ix: &Index) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
         let text = serde_json::to_string_pretty(ix).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("tmp");
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| format!("volume index {}: {e}", path.display()))?;
+        crate::save_file::save(path, text).map_err(|e| format!("volume index {}: {e}", path.display()))?;
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = (modified(path), std::fs::metadata(path).map(|m| m.len()).ok());
         Ok(())
     }

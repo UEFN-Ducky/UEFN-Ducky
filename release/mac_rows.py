@@ -34,8 +34,8 @@ _CRATE = "native_launcher/crates/backend"
 PATHS = (
     f"{_CRATE}/src/sandbox/", f"{_CRATE}/src/mcp/", f"{_CRATE}/src/terminals/",
     *(f"{_CRATE}/src/{name}" for name in (
-        "main.rs", "console_main.rs", "cli.rs", "lib.rs", "proc.rs", "api/mod.rs", "api/router.rs", "api/health.rs",
-        "api/health/", "api/privacy.rs", "api/settings.rs", "api/socket_watch.rs", "store/os_keyring.rs", "store/pyjson.rs",
+        "main.rs", "console_main.rs", "cli.rs", "lib.rs", "proc.rs", "clock.rs", "save_file.rs", "api/mod.rs", "api/router.rs",
+        "api/health.rs", "api/health/", "api/privacy.rs", "api/settings.rs", "api/socket_watch.rs", "store/os_keyring.rs", "store/pyjson.rs",
         "store/seal.rs", "tools/mod.rs", "tools/core/mod.rs", "tools/panel/ask.rs", "tools/panel/permission.rs",
         "workflows/grants.rs")),
     f"{_CRATE}/tests/walls_live.rs", f"{_CRATE}/tests/walls_live/", f"{_CRATE}/tests/desktop_cases.rs",

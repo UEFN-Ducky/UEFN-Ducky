@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
@@ -41,9 +41,7 @@ struct Book {
 // ponytail: one lock for every chat's questions; asks are rare and each holds it for one save.
 static BOOK: LazyLock<Mutex<Book>> = LazyLock::new(Mutex::default);
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use crate::clock::now;
 
 fn slot(rid: String, params: Map<String, Value>, asked_at: f64) -> Slot {
     let conv_id = params.get("conv_id").filter(|v| truthy(v)).map(pystr).unwrap_or_default().trim().to_string();

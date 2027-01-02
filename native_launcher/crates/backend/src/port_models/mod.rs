@@ -230,10 +230,7 @@ fn remove_row(root: &std::path::Path, provider: &str, id: &str) -> Result<String
             !map.is_empty()
         });
     }
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let tmp = root.join(format!("accounts.json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&data).unwrap_or_default()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    crate::save_file::save(&path, serde_json::to_string_pretty(&data).unwrap_or_default()).map_err(|e| e.to_string())?;
     Ok(pystr(&row["kind"]))
 }
 

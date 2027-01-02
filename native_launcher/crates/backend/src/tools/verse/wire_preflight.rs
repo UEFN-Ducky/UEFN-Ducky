@@ -434,7 +434,7 @@ impl Host for Editor {
     /// `verse_stats.record_tool_failure`: a `verse_stat` row; never breaks the tool.
     async fn record_failure(&self, tool: &str, message: &str) {
         let Ok(store) = crate::tools::core::REPOS.store().await else { return };
-        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+        let ts = crate::clock::now();
         let message: String = crate::api::privacy::scrub(message).chars().take(500).collect();
         let entry = json!({"ts": ts, "kind": "tool_failure", "tool": tool, "message": message});
         let _ = crate::store::events::insert(store, "verse_stat".into(), ts, "tool_failure".into(), tool.into(), entry).await;

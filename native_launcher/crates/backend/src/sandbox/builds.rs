@@ -529,12 +529,8 @@ pub fn update<T>(conv_id: &str, change: impl FnOnce(&mut History) -> T) -> Resul
     // A build its backend left behind keeps what it had said.
     show_lines(conv_id, &mut hist, &["interrupted"]);
     let out = change(&mut hist);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&hist).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
+    let text = serde_json::to_vec(&hist).map_err(|error| error.to_string())?;
+    crate::save_file::save(&path, text).map_err(|error| error.to_string())?;
     Ok(out)
 }
 
@@ -623,13 +619,11 @@ fn save_log(log: &Mutex<Log>, file: &Path) -> std::io::Result<()> {
         log.unsaved = 0;
         (text, anew)
     };
+    if anew {
+        return crate::save_file::save(file, text);
+    }
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
-    }
-    if anew {
-        let tmp = file.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        return std::fs::rename(&tmp, file);
     }
     std::fs::OpenOptions::new().append(true).create(true).open(file)?.write_all(text.as_bytes())
 }

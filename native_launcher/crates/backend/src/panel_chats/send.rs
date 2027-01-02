@@ -44,9 +44,7 @@ static FAKE_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
 /// to the turn as a steer; the ones it did not take run as the next turn.
 static QUEUED: LazyLock<Mutex<HashMap<String, Vec<(String, String)>>>> = LazyLock::new(Mutex::default);
 
-fn now() -> f64 {
-    crate::store::now()
-}
+use crate::clock::now;
 
 fn s(args: &Map<String, Value>, name: &str) -> String {
     args.get(name).filter(|v| truthy(v)).map(pystr).unwrap_or_default()

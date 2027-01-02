@@ -298,12 +298,8 @@ impl Store {
         let _one = held();
         let mut book = self.book();
         change(&mut book);
-        let part = self.file.with_extension("json.part");
         let text = serde_json::to_vec_pretty(&book).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(self.file.parent().unwrap_or(Path::new(".")))
-            .and_then(|()| std::fs::write(&part, text))
-            .and_then(|()| std::fs::rename(&part, &self.file))
-            .map_err(|e| format!("Could not save the answer: {e}"))
+        crate::save_file::save(&self.file, text).map_err(|e| format!("Could not save the answer: {e}"))
     }
 
     pub fn approve(&self, project: &str, hash: &str) -> Result<(), String> {

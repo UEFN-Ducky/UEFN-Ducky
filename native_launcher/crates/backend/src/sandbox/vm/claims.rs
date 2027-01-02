@@ -115,12 +115,7 @@ impl Claims {
             .iter()
             .map(|c| json!({"chat": c.owner.chat, "sandbox": c.owner.sandbox, "image": c.image, "generation": c.generation}))
             .collect();
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, json!({"last": rows.last, "claims": claims}).to_string()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+        crate::save_file::save(file, json!({"last": rows.last, "claims": claims}).to_string()).map_err(|e| e.to_string())
     }
 
     fn with<T>(&self, work: impl FnOnce(&mut Rows) -> VmResult<T>) -> VmResult<T> {

@@ -30,7 +30,7 @@ macro_rules! modules {
     )*};
 }
 
-modules!(api cli guard perf proc store verse_editor);
+modules!(api cli clock guard perf proc save_file store verse_editor);
 // The areas: each folder gives `methods()` (merged by `api::methods`) and
 // `routes(Arc<api::Api>) -> Router` (its test routes, merged under the parity tests).
 modules!(
@@ -140,9 +140,7 @@ pub fn log_panics() {
     }));
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
+use clock::now_secs as unix_now;
 
 /// Every route, under the no-freeze guard. `data_dir` holds `ducky.db`.
 pub fn router(data_dir: PathBuf) -> Router {
@@ -460,7 +458,7 @@ async fn panel_rpc_leg(headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>
 async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<String, Value>) -> Option<(StatusCode, Json<Value>)> {
     use panel_chats::steer::STEER;
     let text = |name: &str| params.get(name).map(store::pyjson::pystr).unwrap_or_default().trim().to_string();
-    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let now = clock::now;
     let ok = |result: Value| Some(rpc_reply(StatusCode::OK, json!({"result": result})));
     let conv_id = text("conv_id");
     match method {

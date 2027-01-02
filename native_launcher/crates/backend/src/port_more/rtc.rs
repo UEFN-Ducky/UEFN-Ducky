@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
@@ -136,7 +136,7 @@ async fn dial(api: &Api, raw: &Fields) -> Value {
         }
     };
     if owner {
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+        let ts = crate::clock::now();
         api.publish(vec![json!({"type": "direct_rtc", "session": session, "offer": offer, "ice": clean_ice(raw.get("ice")), "ts": ts})]);
     }
     let ok = tokio::time::timeout(ANSWER_WAIT, ready.wait_for(|answered| *answered)).await.is_ok_and(|r| r.is_ok());

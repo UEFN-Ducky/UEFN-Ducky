@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -30,9 +30,7 @@ const ACTIVE_FILES: usize = 8;
 
 pub const HANDOFF_PROMPT: &str = "HANDOFF REQUIRED. Write a complete handoff for a fresh replacement of yourself (same specialist, new chat). Include: goal; what was done; files/assets/devices touched (paths and labels); key decisions; remaining work; exact next steps; blockers; and anything a new you must know to continue without redoing work. Be exhaustive and concrete. Do not start new work — only the handoff.";
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use crate::clock::now;
 
 /// `_truncate_text`: at most `limit` characters, the last one "…".
 pub fn truncate_text(text: &str, limit: usize) -> String {

@@ -107,8 +107,7 @@ impl Ledger {
 
     fn write(&self, seats: &Seats) -> Result<(), String> {
         let text = serde_json::to_vec_pretty(seats).map_err(|e| e.to_string())?;
-        let part = self.path.with_extension("json.part");
-        std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, &self.path)).map_err(|e| format!("Could not save the network list: {e}"))
+        crate::save_file::save(&self.path, text).map_err(|e| format!("Could not save the network list: {e}"))
     }
 
     /// Read, change and save under one lock: two chats joining at once both land.
@@ -512,8 +511,7 @@ impl Ledger {
         let mut book = self.book()?;
         let out = change(&mut book)?;
         let text = serde_json::to_vec_pretty(&book).map_err(|e| e.to_string())?;
-        let part = self.book_path().with_extension("json.part");
-        std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, self.book_path())).map_err(|e| format!("Could not save the network: {e}"))?;
+        crate::save_file::save(&self.book_path(), text).map_err(|e| format!("Could not save the network: {e}"))?;
         Ok(out)
     }
 }

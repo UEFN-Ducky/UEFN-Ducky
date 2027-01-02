@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -30,9 +30,7 @@ const RENEW_EVERY: Duration = Duration::from_secs(20);
 /// Takes and renews of the lease in this process, one at a time (`_lease_lock`).
 static LEASE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 fn lease_path() -> PathBuf {
     crate::app_data_dir().join(LEASE_FILE)
@@ -321,11 +319,7 @@ fn baseline_for(dir: &Path, pid: i64, started: f64, private: u64) -> u64 {
     if saved["pid"].as_i64() == Some(pid) && same_start {
         return saved["private"].as_u64().filter(|bytes| *bytes > 0).unwrap_or(private);
     }
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = path.with_file_name(format!("{BASELINE_FILE}.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, json!({"pid": pid, "started": started, "private": private}).to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = crate::save_file::save(&path, json!({"pid": pid, "started": started, "private": private}).to_string());
     private
 }
 

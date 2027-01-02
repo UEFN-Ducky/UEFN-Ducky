@@ -126,12 +126,8 @@ fn update(path: &Path, change: impl FnOnce(&mut Saved)) -> Result<Saved, String>
     let _held = locked();
     let mut saved = read(path)?;
     change(&mut saved);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    let text = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
+    crate::save_file::save(path, text).map_err(|e| e.to_string())?;
     Ok(saved)
 }
 

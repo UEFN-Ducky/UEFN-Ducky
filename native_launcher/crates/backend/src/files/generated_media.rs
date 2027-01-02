@@ -5,7 +5,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use regex::{Regex, RegexBuilder};
@@ -68,9 +67,7 @@ fn mime_for(path: &Path) -> String {
     crate::api::file_kinds::mime_for_path(&path.file_name().unwrap_or_default().to_string_lossy()).to_string()
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
+use crate::clock::now;
 
 fn hex8() -> String {
     crate::api::uuid4().replace('-', "").chars().take(8).collect()

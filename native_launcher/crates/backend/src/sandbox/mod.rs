@@ -1766,7 +1766,7 @@ fn clear_containers(conv_id: &str) -> Value {
     let Some(engine) = vm::production_for(conv_id) else { return json!({"removed": [], "failed": []}) };
     let (mut removed, mut failed) = (Vec::<Value>::new(), Vec::<Value>::new());
     let root = paths::sandbox_dir(conv_id, false).unwrap_or_default();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = crate::clock::now_secs();
     match containers::with_live(conv_id, "", &root, |ctx| vm::stacks::clear_live(conv_id, ctx.volumes, now)) {
         Ok(stacks) => {
             removed.extend(stacks["removed"].as_array().cloned().unwrap_or_default());

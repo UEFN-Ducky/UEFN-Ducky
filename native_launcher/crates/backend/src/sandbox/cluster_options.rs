@@ -182,11 +182,7 @@ fn change_store(file: &Path, change: impl FnOnce(&mut Value)) -> Result<(), Stri
     let _held = STORE.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut all = read_store(file);
     change(&mut all);
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
-    let part = file.with_extension("json.part");
-    std::fs::write(&part, all.to_string()).and_then(|()| std::fs::rename(&part, file)).map_err(|error| format!("The cluster's options could not be saved: {error}"))
+    crate::save_file::save(file, all.to_string()).map_err(|error| format!("The cluster's options could not be saved: {error}"))
 }
 
 fn saved(all: &Value, key: &str) -> Option<Choice> {

@@ -159,16 +159,8 @@ fn read(path: &Path) -> Vec<Key> {
 }
 
 fn write(path: &Path, keys: &[Key]) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("The key could not be saved: {e}");
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json!({"v": 1, "keys": keys}).to_string()).map_err(failed)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        failed(e)
-    })
+    let text = json!({"v": 1, "keys": keys}).to_string();
+    crate::save_file::save(path, text).map_err(|e| format!("The key could not be saved: {e}"))
 }
 
 fn name_ok(name: &str) -> bool {

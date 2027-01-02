@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -32,9 +32,7 @@ pub const SIZE_WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const TOUCH: &str = ".last_used";
 pub const NO_CHAT: &str = "A sandbox belongs to a chat, and no chat is open for this call.";
 
-pub fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default()
-}
+pub use crate::clock::now;
 
 /// Every chat's sandbox lies here: in the folder the person chose (`place`), else today's.
 pub fn root() -> PathBuf {
@@ -809,10 +807,7 @@ pub fn record(sandbox: &Path, kind: &str, fields: Value) {
     let mut text = Vec::new();
     let mut writer = serde_json::Serializer::with_formatter(&mut text, serde_json::ser::PrettyFormatter::with_indent(b" "));
     if serde::Serialize::serialize(&data, &mut writer).is_ok() {
-        let (file, part) = (sandbox.join("manifest.json"), sandbox.join("manifest.json.part"));
-        if std::fs::write(&part, &text).is_ok() {
-            let _ = std::fs::rename(&part, &file);
-        }
+        let _ = crate::save_file::save(&sandbox.join("manifest.json"), text);
     }
 }
 
@@ -1299,11 +1294,11 @@ pub(super) mod tests {
         assert!(!is_gone(&dir), "the chat used its sandbox again");
         // A power cut emptied the mark: used when it was written, not when the folder was made.
         std::fs::write(dir.join(TOUCH), "").unwrap();
-        let week = SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+        let week = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
         let mark = std::fs::OpenOptions::new().write(true).open(dir.join(TOUCH)).unwrap();
         mark.set_modified(week).unwrap();
         assert!(now() - last_used(&dir) < 60.0, "the folder is newer");
-        mark.set_modified(SystemTime::now() + Duration::from_secs(600)).unwrap();
+        mark.set_modified(std::time::SystemTime::now() + Duration::from_secs(600)).unwrap();
         assert!(last_used(&dir) > now() + 500.0, "the mark is newer");
         drop(mark);
         let _ = std::fs::remove_dir_all(dir);
