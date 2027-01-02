@@ -442,6 +442,23 @@ const HISTORY_PRUNE_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// A pass that freed more than this asks the next start to rebuild ducky.db.
 const VACUUM_AFTER_FREED_BYTES: i64 = 100 * 1024 * 1024;
 
+/// File texts from before they were compressed, compressed now, a small batch at a time with a
+/// pause between, so a chat's save never waits for it. Nothing left: one quick look a day.
+async fn pack_old_texts(api: &Weak<Api>) {
+    let mut after = String::new();
+    loop {
+        let Some(alive) = api.upgrade() else { return };
+        let Ok(store) = alive.repos.store().await else { return };
+        // A batch that errs is tried again tomorrow.
+        match crate::store::ledger::pack_old_blobs(store, after).await {
+            Ok((last, _)) if !last.is_empty() => after = last,
+            _ => return,
+        }
+        drop(alive);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Every project's change journal pruned and its stored file text capped
 /// (`Ledger::prune_all`), a minute after start and then daily; while this API lives.
 async fn file_history_housekeeping(api: Weak<Api>) {
@@ -461,6 +478,7 @@ async fn file_history_housekeeping(api: Weak<Api>) {
             .await;
         }
         drop(alive);
+        pack_old_texts(&api).await;
         tokio::time::sleep(HISTORY_PRUNE_EVERY).await;
     }
 }

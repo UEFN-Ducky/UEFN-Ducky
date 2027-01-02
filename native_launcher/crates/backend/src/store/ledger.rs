@@ -6,6 +6,7 @@
 //! its first ledger use; this backend does it only when asked (`close_stale_runs`),
 //! until it is the one that starts runs.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::LazyLock;
 
@@ -57,17 +58,23 @@ fn parse(text: &str) -> rusqlite::Result<Value> {
 const DOC_INLINE_MAX: usize = 16 * 1024;
 const BLOB_REF: &str = "$blob";
 
-fn spill_big_strings(conn: &Connection, value: &mut Value) -> rusqlite::Result<()> {
+/// Texts on their way into `blobs`, by name, each with its compressed form once made.
+type BigTexts = HashMap<String, (String, Option<Vec<u8>>)>;
+
+/// Swaps the big strings of `value` for stubs; `names` hears which blobs it now needs.
+fn spill_big_strings(value: &mut Value, texts: &mut BigTexts, names: &mut Vec<String>) {
     match value {
         Value::String(text) if text.len() > DOC_INLINE_MAX => {
-            let digest = put_blob(conn, text, None)?;
-            *value = json!({(BLOB_REF): digest});
+            let name = hash(text);
+            let text = std::mem::take(text);
+            texts.entry(name.clone()).or_insert((text, None));
+            *value = json!({(BLOB_REF): name});
+            names.push(name);
         }
-        Value::Array(items) => items.iter_mut().try_for_each(|item| spill_big_strings(conn, item))?,
-        Value::Object(fields) => fields.values_mut().try_for_each(|item| spill_big_strings(conn, item))?,
+        Value::Array(items) => items.iter_mut().for_each(|item| spill_big_strings(item, texts, names)),
+        Value::Object(fields) => fields.values_mut().for_each(|item| spill_big_strings(item, texts, names)),
         _ => {}
     }
-    Ok(())
 }
 
 fn fill_big_strings(conn: &Connection, value: &mut Value) -> rusqlite::Result<()> {
@@ -83,14 +90,16 @@ fn fill_big_strings(conn: &Connection, value: &mut Value) -> rusqlite::Result<()
     }
 }
 
-/// An entry doc as stored: `body`, or `entry` with its big strings moved to blobs.
-fn stored_doc(conn: &Connection, entry: &Value, body: &str) -> rusqlite::Result<String> {
+/// An entry doc as stored: `body`, or `entry` with its big strings moved to `texts`, and
+/// the names of those.
+fn stored_doc(entry: &Value, body: String, texts: &mut BigTexts) -> (String, Vec<String>) {
+    let mut names = Vec::new();
     if body.len() <= DOC_INLINE_MAX {
-        return Ok(body.to_string());
+        return (body, names);
     }
     let mut slim = entry.clone();
-    spill_big_strings(conn, &mut slim)?;
-    Ok(dumps(&slim))
+    spill_big_strings(&mut slim, texts, &mut names);
+    (dumps(&slim), names)
 }
 
 /// An entry doc read back, its big strings filled in from their blobs.
@@ -299,12 +308,68 @@ pub async fn blob_bytes(store: &Store) -> Result<i64> {
     store.readers.read(|conn| conn.query_row("SELECT coalesce(SUM(size), 0) FROM blobs", [], |r| r.get(0))).await
 }
 
-/// Upsert the run row; sync entries by content hash; replace the seen map.
+/// Bytes of stored file text that only runs keep: what dropping runs can free. A text a file
+/// version holds too stays however many runs go.
+pub async fn run_blob_bytes(store: &Store) -> Result<i64> {
+    let sql = "SELECT coalesce(SUM(size), 0) FROM blobs WHERE hash NOT IN (SELECT content_hash FROM file_versions)";
+    store.readers.read(move |conn| conn.query_row(sql, [], |r| r.get(0))).await
+}
+
+fn entry_hashes(conn: &Connection, run_id: &str) -> rusqlite::Result<HashMap<i64, String>> {
+    conn.prepare_cached("SELECT seq, hash FROM run_entries WHERE run_id=?1")?.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+/// What [`run_put`] stores, made before the write lock is taken.
+struct ReadyRun {
+    doc: String,
+    /// Per entry its number, its hash, and its stored doc with the blobs that needs: none
+    /// for a row that looked unchanged.
+    entries: Vec<(i64, String, Option<(String, Vec<String>)>)>,
+    texts: BigTexts,
+    seen: HashMap<String, String>,
+}
+
+fn ready_run(conn: &Connection, run_id: &str, run: &Value) -> rusqlite::Result<ReadyRun> {
+    let doc: Map<String, Value> = run
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !matches!(key.as_str(), "entries" | "seen"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let before = entry_hashes(conn, run_id)?;
+    let mut texts = BigTexts::new();
+    let mut entries = Vec::new();
+    for entry in run["entries"].as_array().into_iter().flatten() {
+        let (seq, body) = (int(&entry["seq"]), dumps(entry));
+        let h = hash(&body);
+        let stored = (before.get(&seq) != Some(&h)).then(|| stored_doc(entry, body, &mut texts));
+        entries.push((seq, h, stored));
+    }
+    for (name, (text, packed)) in &mut texts {
+        if !has_blob(conn, name)? {
+            *packed = Some(zlib(text));
+        }
+    }
+    let seen = run["seen"].as_object().into_iter().flatten().map(|(path, stamp)| (path.clone(), dumps(stamp))).collect();
+    Ok(ReadyRun { doc: dumps(&Value::Object(doc)), entries, texts, seen })
+}
+
+/// Upsert the run row; sync entries and the seen map, touching only rows that changed.
+/// JSON, hashes and compression are made on a reader first: every other write in every
+/// process waits while the write lock is held.
 pub async fn run_put(store: &Store, project_id: String, run: Value) -> Result<()> {
     let Value::String(run_id) = &run["run_id"] else {
         return Err(Error("a run needs its run_id".into()));
     };
     let run_id = run_id.clone();
+    let (run_id, run, mut ready) = store
+        .readers
+        .read(move |conn| {
+            let ready = ready_run(conn, &run_id, &run)?;
+            Ok((run_id, run, ready))
+        })
+        .await?;
     store
         .writer
         .write("ledger::run_put", move |conn| {
@@ -312,13 +377,6 @@ pub async fn run_put(store: &Store, project_id: String, run: Value) -> Result<()
             if owner.is_some_and(|owner| owner != project_id) {
                 return Err(Error("Changeset run belongs to another project.".into()).into());
             }
-            let doc: Map<String, Value> = run
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| !matches!(key.as_str(), "entries" | "seen"))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
             conn.execute(
                 "INSERT INTO runs(run_id, project_id, conv_id, group_id, started, ended, status, archived, doc) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(run_id) DO UPDATE SET project_id=excluded.project_id, \
@@ -333,21 +391,19 @@ pub async fn run_put(store: &Store, project_id: String, run: Value) -> Result<()
                     sql(&run["ended"]),
                     text_or(&run["status"], "running"),
                     i64::from(truthy(&run["archived"])),
-                    dumps(&Value::Object(doc)),
+                    ready.doc,
                 ],
             )?;
-            let existing: Vec<(i64, String)> = conn
-                .prepare_cached("SELECT seq, hash FROM run_entries WHERE run_id=?1")?
-                .query_map([&run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut wanted = Vec::new();
-            for entry in run["entries"].as_array().into_iter().flatten() {
-                let seq = int(&entry["seq"]);
-                wanted.push(seq);
-                let body = dumps(entry);
-                let h = hash(&body);
-                if existing.iter().any(|(at, old)| *at == seq && *old == h) {
+            let mut existing = entry_hashes(conn, &run_id)?;
+            let entries = run["entries"].as_array().into_iter().flatten();
+            for (entry, (seq, h, stored)) in entries.zip(&ready.entries) {
+                if existing.get(seq) == Some(h) {
                     continue;
+                }
+                // None: another process changed this row since the reader looked.
+                let (doc, names) = stored.clone().unwrap_or_else(|| stored_doc(entry, dumps(entry), &mut ready.texts));
+                for (name, (text, packed)) in names.iter().filter_map(|name| ready.texts.get_key_value(name)) {
+                    insert_blob(conn, name, text, packed.as_deref())?;
                 }
                 conn.prepare_cached(
                     "INSERT INTO run_entries(run_id, seq, path, ts, outcome, before_blob, after_blob, hash, doc) \
@@ -364,15 +420,23 @@ pub async fn run_put(store: &Store, project_id: String, run: Value) -> Result<()
                     text_or(&entry["before_blob"], ""),
                     text_or(&entry["after_blob"], ""),
                     h,
-                    stored_doc(conn, entry, &body)?,
+                    doc,
                 ])?;
             }
-            for (seq, _) in existing.iter().filter(|(seq, _)| !wanted.contains(seq)) {
+            for (seq, ..) in &ready.entries {
+                existing.remove(seq);
+            }
+            for seq in existing.keys() {
                 conn.execute("DELETE FROM run_entries WHERE run_id=?1 AND seq=?2", params![run_id, seq])?;
             }
-            conn.execute("DELETE FROM run_seen WHERE run_id=?1", [&run_id])?;
-            for (path, stamp) in run["seen"].as_object().into_iter().flatten() {
-                conn.prepare_cached("INSERT INTO run_seen(run_id, path, doc) VALUES (?1, ?2, ?3)")?.execute(params![run_id, path, dumps(stamp)])?;
+            let old: HashMap<String, String> =
+                conn.prepare_cached("SELECT path, doc FROM run_seen WHERE run_id=?1")?.query_map([&run_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            for path in old.keys().filter(|path| !ready.seen.contains_key(*path)) {
+                conn.prepare_cached("DELETE FROM run_seen WHERE run_id=?1 AND path=?2")?.execute(params![run_id, path])?;
+            }
+            for (path, doc) in ready.seen.iter().filter(|(path, doc)| old.get(*path) != Some(*doc)) {
+                conn.prepare_cached("INSERT INTO run_seen(run_id, path, doc) VALUES (?1, ?2, ?3) ON CONFLICT(run_id, path) DO UPDATE SET doc=excluded.doc")?
+                    .execute(params![run_id, path, doc])?;
             }
             Ok(())
         })
@@ -499,17 +563,42 @@ fn read_blob(conn: &Connection, digest: &str) -> rusqlite::Result<Option<String>
 /// Inside a write: store a text, zlib-compressed, under its content hash (or `digest`),
 /// the name it is read back by. A blob already there stays. `size` is the stored bytes.
 pub(super) fn put_blob(conn: &Connection, text: &str, digest: Option<&str>) -> rusqlite::Result<String> {
-    let name = digest.filter(|digest| !digest.is_empty()).map_or_else(|| hash(text), str::to_string);
-    if !conn.prepare_cached("SELECT 1 FROM blobs WHERE hash=?1")?.exists([&name])? {
-        let packed = zlib(text);
-        conn.prepare_cached("INSERT OR IGNORE INTO blobs(hash, text, size, created, codec) VALUES (?1, ?2, ?3, ?4, ?5)")?
-            .execute(params![name, packed, packed.len() as i64, now(), CODEC_ZLIB])?;
-    }
+    let name = blob_name(text, digest);
+    insert_blob(conn, &name, text, None)?;
     Ok(name)
 }
 
+fn blob_name(text: &str, digest: Option<&str>) -> String {
+    digest.filter(|digest| !digest.is_empty()).map_or_else(|| hash(text), str::to_string)
+}
+
+fn has_blob(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM blobs WHERE hash=?1")?.exists([name])
+}
+
+/// `packed`: the compressed text, when it was made before the write lock was taken.
+fn insert_blob(conn: &Connection, name: &str, text: &str, packed: Option<&[u8]>) -> rusqlite::Result<()> {
+    if !has_blob(conn, name)? {
+        let packed = packed.map_or_else(|| zlib(text), <[u8]>::to_vec);
+        conn.prepare_cached("INSERT OR IGNORE INTO blobs(hash, text, size, created, codec) VALUES (?1, ?2, ?3, ?4, ?5)")?
+            .execute(params![name, packed, packed.len() as i64, now(), CODEC_ZLIB])?;
+    }
+    Ok(())
+}
+
 pub async fn blob_put(store: &Store, text: String, digest: Option<String>) -> Result<String> {
-    store.writer.write("ledger::blob_put", move |conn| put_blob(conn, &text, digest.as_deref())).await
+    let (name, text, packed) = store
+        .readers
+        .read(move |conn| {
+            let name = blob_name(&text, digest.as_deref());
+            let packed = if has_blob(conn, &name)? { None } else { Some(zlib(&text)) };
+            Ok((name, text, packed))
+        })
+        .await?;
+    if packed.is_none() {
+        return Ok(name);
+    }
+    store.writer.write("ledger::blob_put", move |conn| insert_blob(conn, &name, &text, packed.as_deref()).map(|()| name)).await
 }
 
 pub async fn blob_get(store: &Store, digest: String) -> Result<Option<String>> {
@@ -520,7 +609,46 @@ pub async fn blob_get(store: &Store, digest: String) -> Result<Option<String>> {
 }
 
 pub async fn blob_exists(store: &Store, digest: String) -> Result<bool> {
-    store.readers.read(move |conn| conn.prepare_cached("SELECT 1 FROM blobs WHERE hash=?1")?.exists([digest])).await
+    store.readers.read(move |conn| has_blob(conn, &digest)).await
+}
+
+/// One batch of texts stored before `codec` existed, compressed: `(after, how many)`, where
+/// `after` is the last hash looked at ("" at the start and when none is left). A text that
+/// does not get smaller stays as it is.
+pub async fn pack_old_blobs(store: &Store, after: String) -> Result<(String, usize)> {
+    let (last, packed) = store
+        .readers
+        .read(move |conn| {
+            let plain: Vec<(String, Sql)> = conn
+                .prepare_cached("SELECT hash, text FROM blobs WHERE codec=0 AND hash>?1 ORDER BY hash LIMIT 64")?
+                .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let last = plain.last().map(|(name, _)| name.clone()).unwrap_or_default();
+            let mut packed = Vec::new();
+            for (name, stored) in plain {
+                let text = blob_text(stored, 0)?;
+                let small = zlib(&text);
+                if small.len() < text.len() {
+                    packed.push((name, small));
+                }
+            }
+            Ok((last, packed))
+        })
+        .await?;
+    let count = packed.len();
+    if count > 0 {
+        store
+            .writer
+            .write("ledger::pack_old_blobs", move |conn| {
+                let mut update = conn.prepare_cached("UPDATE blobs SET text=?1, size=?2, codec=?3 WHERE hash=?4 AND codec=0")?;
+                for (name, small) in &packed {
+                    update.execute(params![small, small.len() as i64, CODEC_ZLIB, name])?;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    Ok((last, count))
 }
 
 /// Drop blobs no run entry or file version references.
@@ -577,6 +705,37 @@ pub async fn watch_replace(store: &Store, project_id: String, seen: Map<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn old_plain_texts_are_packed_once_and_read_the_same() {
+        let dir = std::env::temp_dir().join(format!("ducky-blob-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        super::super::migrate::ensure(&db).unwrap();
+        let store = Store::open(&db).unwrap();
+        let text = "class a_device:\n".repeat(500);
+        let old = text.clone();
+        store
+            .writer
+            .write("test", move |conn| {
+                let mut put = conn.prepare("INSERT INTO blobs(hash, text, size, created) VALUES (?1, ?2, ?3, 0)")?;
+                put.execute(params!["big", old, old.len() as i64])?;
+                put.execute(params!["tiny", "x", 1])
+            })
+            .await
+            .unwrap();
+        let (last, packed) = pack_old_blobs(&store, String::new()).await.unwrap();
+        assert_eq!((last.as_str(), packed), ("tiny", 1), "one letter does not get smaller");
+        assert_eq!(pack_old_blobs(&store, last).await.unwrap(), (String::new(), 0));
+        assert_eq!(pack_old_blobs(&store, String::new()).await.unwrap().1, 0, "a second pass finds nothing");
+        assert_eq!(blob_get(&store, "big".into()).await.unwrap(), Some(text));
+        assert_eq!(blob_get(&store, "tiny".into()).await.unwrap().as_deref(), Some("x"));
+        assert!(blob_bytes(&store).await.unwrap() < 200);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     #[allow(clippy::disallowed_methods)]

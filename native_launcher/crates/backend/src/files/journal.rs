@@ -57,9 +57,7 @@ const MERGING_TOOLS: [&str; 2] = ["workspace_edit_file", "workspace_multi_edit"]
 const CONCURRENT_WINDOW_S: f64 = 600.0;
 const WRITER_KEYS: [&str; 9] = ["source", "run_id", "conv_id", "profile_id", "ducky_name", "model", "group_id", "coding_agent", "tool"];
 
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use crate::clock::now;
 
 /// Python's `str(value or "")`.
 fn s(value: &Value) -> String {
@@ -1232,7 +1230,9 @@ impl Ledger {
         runs.sort_by(|a, b| started(b).total_cmp(&started(a)));
         let mut removed_runs = 0;
         for (i, run) in runs.iter().enumerate() {
-            if truthy(&run["archived"]) || run["status"] == STATUS_RUNNING || !(i >= keep_runs || started(run) < cutoff) {
+            // A run still open after that long lost its agent (a crash): only its age counts.
+            let old = started(run) < cutoff;
+            if truthy(&run["archived"]) || !(old || (i >= keep_runs && run["status"] != STATUS_RUNNING)) {
                 continue;
             }
             self.wait(ledger::run_delete(&self.store, pid.into(), s(&run["run_id"])))?;
@@ -1281,8 +1281,10 @@ impl Ledger {
         Ok(dropped)
     }
 
-    /// While stored file text is over `cap` bytes, drop the oldest finished, unarchived
-    /// runs of any project and sweep. Answers (runs dropped, blobs swept).
+    /// While the file text only runs keep is over `cap` bytes, drop the oldest finished,
+    /// unarchived runs of any project and sweep. Answers (runs dropped, blobs swept).
+    /// File versions don't count: Dec 2026, 1.2 GB of them held the total over the cap, so
+    /// every daily pass dropped every finished run.
     /// Each batch is as many runs as the excess needs at the average run's size (at most
     /// `batch`), so a pass lands just under the cap instead of emptying the history.
     /// ponytail: a sweep per batch, each a full blobs scan; size runs by their own blobs
@@ -1290,7 +1292,7 @@ impl Ledger {
     fn cap_blobs(&self, cap: i64, batch: usize) -> Result<(usize, usize), String> {
         let (mut evicted, mut swept) = (0, 0);
         loop {
-            let bytes = self.wait(ledger::blob_bytes(&self.store))?;
+            let bytes = self.wait(ledger::run_blob_bytes(&self.store))?;
             if bytes <= cap {
                 break;
             }
@@ -1298,7 +1300,7 @@ impl Ledger {
             let wanted = ((bytes - cap) as f64 / (bytes as f64 / runs as f64)).ceil() as usize;
             let oldest = self.wait(ledger::oldest_evictable(&self.store, wanted.clamp(1, batch)))?;
             if oldest.is_empty() {
-                break; // the rest is archived, running or a file version: kept
+                break; // the rest is archived or running: kept
             }
             {
                 let _held = self.guard();
@@ -1313,7 +1315,7 @@ impl Ledger {
     }
 }
 
-/// Stored file text above this is trimmed, oldest unarchived runs first.
+/// Runs' stored file text above this is trimmed, oldest unarchived runs first.
 pub const BLOB_CAP_BYTES: i64 = 512 * 1024 * 1024;
 const CAP_BATCH: usize = 50;
 /// A single file text above this is not kept: the entry has its hash and size only.
@@ -1679,6 +1681,27 @@ mod tests {
             ["archived", "oldest", "newest"].map(|rid| ledger.load_run("isle", rid).unwrap().is_some())
         });
         assert_eq!(alive, [true, false, true]);
+    }
+
+    #[test]
+    fn file_versions_over_the_cap_cost_no_run_and_a_run_left_open_goes_with_age() {
+        let fx = fixture("blob-cap-versions");
+        let ledger = fx.ledger.clone();
+        let alive = fx.blocking(move || {
+            let content: String = (0..400).map(|i| ledger::hash(&format!("v{i}"))).collect();
+            let version = crate::store::history::Version {
+                entry_id: "1".into(), content, preview: String::new(), saved_at: 1, attribution: json!({}), schema_version: 1, content_hash: None,
+            };
+            let file = crate::store::history::File { project_id: "isle".into(), path: "a.verse".into() };
+            ledger.wait(crate::store::history::put(&ledger.store, file, version)).unwrap();
+            old_run(&ledger, "isle", "finished", now() - 100.0, false, "kept");
+            for (rid, days) in [("open", 1.0), ("stuck", 40.0)] {
+                ledger.save_run("isle", &json!({"run_id": rid, "conv_id": "c", "status": "running", "started": now() - days * 86400.0, "entries": []})).unwrap();
+            }
+            ledger.prune_all_capped(30, 300, 1000, 1).unwrap();
+            ["finished", "open", "stuck"].map(|rid| ledger.load_run("isle", rid).unwrap().is_some())
+        });
+        assert_eq!(alive, [true, true, false]);
     }
 
     /// A finished run in `pid` whose one write landed at `abs_path` (a sandbox copy's: `copy`).
