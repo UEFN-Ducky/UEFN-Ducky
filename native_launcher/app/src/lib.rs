@@ -9,6 +9,8 @@ pub mod dialog;
 pub mod exit;
 #[cfg(unix)]
 pub mod linux;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 pub mod page;
 pub mod repoint;
 pub mod rollback;

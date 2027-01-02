@@ -475,6 +475,8 @@ class _FakeBackendCargo:
             out = Path(cmd[cmd.index("--target-dir") + 1]) / target / "backend"
             out.mkdir(parents=True, exist_ok=True)
             (out / be.BACKEND_EXE).write_bytes(b"backend")
+            for name in be.MAC_PROGRAMS if "ducky-launcher" in cmd else ():
+                (out / name).write_bytes(name.encode())
 
         class _P:
             returncode = self.rc
@@ -500,17 +502,26 @@ def test_backend_builds_once_per_source_and_migration(tmp_path: Path) -> None:
     assert "backend-x86_64-unknown-linux-gnu" in linux.parts and run.calls[-1][-2:] == ["--target", "x86_64-unknown-linux-gnu"]
 
 
-@pytest.mark.parametrize("system", ["darwin", "win32", "linux"])
-def test_only_a_mac_builds_the_backend_with_the_quicker_settings(tmp_path: Path, monkeypatch, system: str) -> None:
+def test_a_mac_gets_its_window_and_backend_from_one_cargo_run(tmp_path: Path) -> None:
+    src, run = _launcher_src(tmp_path), _FakeBackendCargo()
+    kw = dict(cache_root=tmp_path / "c", cargo="cargo", run=run)
+    made = be.build_mac_programs(src, app_version="1.2.3", **kw)
+    assert sorted(p.name for p in made.iterdir()) == ["Ducky-Backend", "Ducky-Launcher"]
+    assert [run.calls[0][i + 1] for i, word in enumerate(run.calls[0]) if word == "--bin"] == list(be.MAC_PROGRAMS)
+    assert be.build_mac_programs(src, app_version="1.2.3", **kw) == made and len(run.calls) == 1
+    assert be.build_mac_programs(src, app_version="1.2.4", **kw) != made and len(run.calls) == 2
+    assert "rc=101" in _fails(be.build_mac_programs, src, app_version="1", cache_root=tmp_path / "d", cargo="cargo",
+                              run=_FakeBackendCargo(rc=101))
+
+
+def test_only_a_mac_builds_the_backend_with_the_quicker_settings(tmp_path: Path) -> None:
     import tomllib
 
-    monkeypatch.setattr(be.sys, "platform", system)
     run = _FakeBackendCargo()
     be.build_backend(_launcher_src(tmp_path), cache_root=tmp_path / "c", cargo="cargo", run=run)
-    said = [run.calls[0][i + 1] for i, word in enumerate(run.calls[0]) if word == "--config"]
-    if system != "darwin":
-        assert said == []
-        return
+    assert "--config" not in run.calls[0]
+    be.build_mac_programs(tmp_path / "native_launcher", app_version="1", cache_root=tmp_path / "c", cargo="cargo", run=run)
+    said = [run.calls[1][i + 1] for i, word in enumerate(run.calls[1]) if word == "--config"]
     # As cargo reads them: one table over Cargo.toml's, which keeps the rest (strip, panic, opt-level).
     profile = tomllib.loads("\n".join(said))["profile"]["backend"]
     assert profile == {"lto": "off", "package": {"backend": {"codegen-units": 2}}}
@@ -524,7 +535,7 @@ def test_backend_failure_stops_the_build(tmp_path: Path) -> None:
     assert "rc=101" in _fails(be.build_backend, src, cache_root=tmp_path / "c", cargo="cargo", run=_FakeBackendCargo(rc=101))
     app = tmp_path / "app"
     app.mkdir()
-    _fails(be.place_backend, None, app)
+    _fails(be.place_program, None, app)
     assert list(app.iterdir()) == []
 
 
@@ -563,12 +574,12 @@ def test_backend_is_placed_beside_the_app_on_every_platform() -> None:
     win = text[text.index("def main() -> int:"):]
     linux = text[text.index("def main_linux("): text.index("def mac_names(")]
     mac = text[text.index("def main_macos("): text.index("def main() -> int:")]
-    for body in (linux, mac):
-        assert "build_backend(" in body and "place_backend(" in body
+    assert "place_program(launcher, out)" in linux and "place_program(backend, out)" in linux
     # Windows: Ducky-Backend.exe is the forwarder place_launcher writes, not a 55 MB copy.
-    assert "build_backend(" not in win and "place_backend(" not in win
+    assert "build_backend(" not in win and "place_program(" not in win
     assert 'place_launcher(launcher_exe, wrote, f"{exe_stem}.exe")' in win
-    assert 'place_backend(backend, out / "Contents" / "MacOS")' in mac
+    # 1.2.534 to 1.2.556 had no Ducky-Launcher in the Mac app: a start opened no window.
+    assert 'for name in MAC_PROGRAMS:\n        place_program(programs / name, out / "Contents" / "MacOS")' in mac
 
 
 def test_backend_is_copied_into_the_app_folder(tmp_path: Path) -> None:
@@ -577,7 +588,7 @@ def test_backend_is_copied_into_the_app_folder(tmp_path: Path) -> None:
     exe.write_bytes(b"backend")
     app = tmp_path / "app"
     app.mkdir()
-    assert be.place_backend(exe, app).read_bytes() == b"backend"
+    assert be.place_program(exe, app).read_bytes() == b"backend"
 
 
 # --- Linux build ---------------------------------------------------------------------
@@ -796,7 +807,8 @@ def test_mac_names_keep_the_bridge_stem() -> None:
 def test_macos_app_check(tmp_path: Path) -> None:
     app = tmp_path / be.MAC_APP
     assert "Contents/MacOS/UEFN-Ducky" in be.missing_macos_files(app)
-    names = ["Contents/MacOS/UEFN-Ducky", "Contents/MacOS/UEFN-Ducky-Bridge", f"Contents/MacOS/{be.BACKEND_EXE}",
+    assert "Contents/MacOS/Ducky-Launcher" in be.missing_macos_files(app)
+    names = ["Contents/MacOS/UEFN-Ducky", "Contents/MacOS/UEFN-Ducky-Bridge", *(f"Contents/MacOS/{n}" for n in be.MAC_PROGRAMS),
              "Contents/Info.plist",
              "Contents/Frameworks/tools/ffmpeg/ffmpeg", "Contents/Frameworks/tools/ffmpeg/ffprobe",
              f"Contents/Frameworks/{be.PICTURES_LIB}",
@@ -822,7 +834,7 @@ def test_main_sends_macos_to_its_own_build() -> None:
                  "pyinstaller==6.22.3", "UEFN_DUCKY_APP_VERSION", "missing_macos_files(", "plutil", "_run_runtime_smoke("):
         assert name in mac, name
     assert mac.index("_bump_package_version") < mac.index('"PyInstaller"')
-    assert "build_launcher(" not in mac  # the Rust launcher is phase 2 on Mac
+    assert mac.index("_bump_package_version") < mac.index("build_mac_programs(")
 
 
 def test_portaudio_hook_finds_the_bundled_library(tmp_path: Path, monkeypatch) -> None:

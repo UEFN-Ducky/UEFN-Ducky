@@ -39,8 +39,10 @@ modules!(
     sandbox search signing skills sources team_sync terminals tools tools_ext tools_uefn tools_web tools_window
     voice workflows
 );
+mod folders;
 mod secret;
 
+pub use folders::{app_data_dir, bundle_dir, HOST_DIR};
 pub use secret::{echo_protocol, local_secret, offered_secret_protocol, send_secret};
 
 use std::future::Future;
@@ -76,41 +78,6 @@ fn main() -> std::process::ExitCode {
 
 /// The supervisor contract version this backend speaks.
 pub const PROTOCOL: i64 = 1;
-
-/// The folder the Python app (`UEFN-Ducky.exe --plugin-host`) and its payload live in, under
-/// an install that names the launcher `UEFN-Ducky.exe` (one image name for every process).
-pub const HOST_DIR: &str = "host";
-
-/// The PyInstaller payload of the install in `exe_dir`: `host/_internal`, else `_internal`
-/// (the layout before the Python app moved into `host/`).
-pub fn bundle_dir(exe_dir: &std::path::Path) -> PathBuf {
-    let host = exe_dir.join(HOST_DIR).join("_internal");
-    if host.is_dir() {
-        host
-    } else {
-        exe_dir.join("_internal")
-    }
-}
-
-/// Ducky's data folder, where the Python backend looks for it (`frontend/app_paths.py`):
-/// `%LOCALAPPDATA%\UEFN-Ducky`, `$XDG_DATA_HOME/UEFN-Ducky`, or
-/// `~/Library/Application Support/UEFN-Ducky`.
-pub fn app_data_dir() -> PathBuf {
-    let dir = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let home = || dir("HOME").or_else(|| dir("USERPROFILE")).unwrap_or_default();
-    // The Python tests' own redirect, followed on every OS as they follow it.
-    let test_dir = || dir("LOCALAPPDATA").filter(|_| std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some());
-    let base = if cfg!(windows) {
-        dir("LOCALAPPDATA").or_else(|| dir("APPDATA")).unwrap_or_else(|| home().join("AppData").join("Local"))
-    } else if let Some(test) = test_dir() {
-        test
-    } else if cfg!(target_os = "macos") {
-        home().join("Library").join("Application Support")
-    } else {
-        dir("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local").join("share"))
-    };
-    base.join("UEFN-Ducky")
-}
 
 /// What a panic said (its `&str` / `String` payload), for the caller's error.
 pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {

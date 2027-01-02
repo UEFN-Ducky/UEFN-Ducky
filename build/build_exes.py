@@ -568,6 +568,9 @@ HOST_DIR = "host"
 # build ships it beside the app's EXE; a build without it stops like one without the launcher.
 BACKEND_EXE = "Ducky-Backend" + (".exe" if sys.platform == "win32" else "")
 
+# The Mac app's Rust programs: the window and the server behind it.
+MAC_PROGRAMS = ("Ducky-Launcher", "Ducky-Backend")
+
 # On a Mac the backend builds without link-time optimization and in two parts. Measured on GitHub's
 # M chip Mac: 43 min 35 s instead of 63 min 41 s, the program 7.7 % bigger; on Linux at most 5 %
 # slower over all calls. Windows and Linux keep Cargo.toml's settings.
@@ -604,8 +607,6 @@ def build_backend(
     target_dir = cache_root / "target-backend"
     cmd = [cargo, "build", "--profile", "backend", "-p", "backend", "--bin", Path(BACKEND_EXE).stem,
            "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
-    if sys.platform == "darwin":
-        cmd += MAC_BACKEND_SETTINGS
     if target:
         cmd += ["--target", target]
     print(f"{BACKEND_EXE}: cache miss {digest}")
@@ -623,6 +624,41 @@ def build_backend(
     shutil.copy2(built, tmp)
     os.replace(tmp, cached)
     print(f"{BACKEND_EXE}: cached {cached}")
+    return cached
+
+
+def build_mac_programs(src: Path, *, app_version: str, cache_root: Path | None = None, cargo: str | None = None, run=subprocess.run) -> Path:
+    """The folder with this Mac's ``Ducky-Launcher`` (the window) and ``Ducky-Backend`` for ``src``,
+    running cargo only on a miss. One cargo run: the window links the backend too, which is then
+    compiled once for both."""
+    if not (src / "Cargo.toml").is_file():
+        raise launcher_missing(f"no {src / 'Cargo.toml'}")
+    cache_root = cache_root or launcher_cache_root()
+    digest = launcher_source_hash(src, app_version)
+    cached = cache_root / "mac" / digest
+    if all((cached / name).is_file() for name in MAC_PROGRAMS):
+        print(f"{', '.join(MAC_PROGRAMS)}: cache hit {digest} ({cached})")
+        return cached
+    cargo = cargo or shutil.which("cargo")
+    if not cargo:
+        raise launcher_missing("cargo not found on PATH")
+    target_dir = cache_root / "target-backend"
+    cmd = [cargo, "build", "--profile", "backend", "-p", "ducky-launcher", "-p", "backend",
+           *(arg for name in MAC_PROGRAMS for arg in ("--bin", name)),
+           "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir), *MAC_BACKEND_SETTINGS]
+    print(">", " ".join(cmd))
+    try:
+        proc = run(cmd, cwd=str(src), env={**os.environ, "DUCKY_APP_VERSION": app_version})
+    except OSError as exc:
+        raise launcher_missing(f"cargo could not start ({exc})") from exc
+    built = target_dir / "backend"
+    if getattr(proc, "returncode", 1) != 0 or not all((built / name).is_file() for name in MAC_PROGRAMS):
+        raise launcher_missing(f"cargo build of {', '.join(MAC_PROGRAMS)} failed (rc={getattr(proc, 'returncode', '?')})")
+    cached.mkdir(parents=True, exist_ok=True)
+    for name in MAC_PROGRAMS:
+        tmp = cached / f"{name}.tmp"
+        shutil.copy2(built / name, tmp)
+        os.replace(tmp, cached / name)
     return cached
 
 
@@ -664,12 +700,12 @@ def write_rust_notices(app_dir: Path) -> None:
     rust_notices.write(app_dir)
 
 
-def place_backend(backend: Path | None, app_dir: Path) -> Path:
-    """Copy ``Ducky-Backend`` into ``app_dir`` (beside ``UEFN-Ducky``), executable."""
-    if backend is None or not backend.is_file():
-        raise launcher_missing(f"{backend or BACKEND_EXE} missing")
-    dest = app_dir / BACKEND_EXE
-    shutil.copy2(backend, dest)
+def place_program(program: Path | None, app_dir: Path) -> Path:
+    """Copy a built program into ``app_dir`` (beside ``UEFN-Ducky``), executable."""
+    if program is None or not program.is_file():
+        raise launcher_missing(f"{program or BACKEND_EXE} missing")
+    dest = app_dir / program.name
+    shutil.copy2(program, dest)
     dest.chmod(0o755)
     print(f"Placed {dest}")
     return dest
@@ -870,9 +906,8 @@ def main_linux(args: argparse.Namespace) -> int:
     if out.exists():
         shutil.rmtree(out)
     shutil.copytree(dist_stage / app_name, out, symlinks=True)
-    shutil.copy2(launcher, out / LINUX_LAUNCHER)
-    (out / LINUX_LAUNCHER).chmod(0o755)
-    place_backend(backend, out)
+    place_program(launcher, out)
+    place_program(backend, out)
     write_rust_notices(out)
     shutil.rmtree(dist_stage, ignore_errors=True)
 
@@ -894,10 +929,9 @@ def main_linux(args: argparse.Namespace) -> int:
 
 
 # --- macOS (macos-26 = arm64, macos-15-intel = x86_64: each runner freezes its own arch) ---
-# dist/UEFN Ducky.app: Contents/MacOS/{UEFN-Ducky, UEFN-Ducky-Bridge}. PyInstaller 6 puts
-# binaries in Contents/Frameworks (= sys._MEIPASS) and data in Contents/Resources, linked
-# into each other, so every bundled path is checked under Frameworks.
-# ponytail: no Rust launcher on Mac yet (phase 2); the app opens its own Cocoa window.
+# dist/UEFN Ducky.app: Contents/MacOS/{UEFN-Ducky, UEFN-Ducky-Bridge, Ducky-Launcher (the window),
+# Ducky-Backend}. PyInstaller 6 puts binaries in Contents/Frameworks (= sys._MEIPASS) and data in
+# Contents/Resources, linked into each other, so every bundled path is checked under Frameworks.
 MAC_APP = "UEFN Ducky.app"
 
 
@@ -908,9 +942,9 @@ def mac_names(*, dev_build: bool) -> tuple[str, str]:
 
 
 def missing_macos_files(app: Path, exe: str = "UEFN-Ducky", bridge: str = "UEFN-Ducky-Bridge") -> list[str]:
-    """What the .app must hold to start: both executables, Info.plist, PyObjC (the Cocoa
-    window), ffmpeg, the picture library and the search model."""
-    need = [f"Contents/MacOS/{exe}", f"Contents/MacOS/{bridge}", f"Contents/MacOS/{BACKEND_EXE}", "Contents/Info.plist",
+    """What the .app must hold to start: both executables, the window and its backend, Info.plist,
+    PyObjC, ffmpeg, the picture library and the search model."""
+    need = [*(f"Contents/MacOS/{name}" for name in (exe, bridge, *MAC_PROGRAMS)), "Contents/Info.plist",
             "Contents/Frameworks/tools/ffmpeg/ffmpeg", "Contents/Frameworks/tools/ffmpeg/ffprobe",
             f"Contents/Frameworks/{PICTURES_LIB}",
             *(f"Contents/Frameworks/models/search/{n}" for n in SEARCH_MODEL_FILES)]
@@ -954,7 +988,7 @@ def main_macos(args: argparse.Namespace, run=subprocess.run) -> int:
     os.environ["UEFN_DUCKY_PANEL_DIST"] = str(panel_snap)
 
     app_version = _read_package_version(init_py) if args.no_bump else _bump_package_version(init_py)
-    backend = build_backend(root / "native_launcher", app_version=app_version, run=run)
+    programs = build_mac_programs(root / "native_launcher", app_version=app_version, run=run)
 
     pip = [sys.executable, "-m", "pip", "install", "--upgrade", "pyinstaller==6.22.3", "-r", str(req)]
     stamp = pip_stamp([req, here / "build_exes.py"])
@@ -1001,7 +1035,8 @@ def main_macos(args: argparse.Namespace, run=subprocess.run) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(dist_stage / MAC_APP), str(out))  # a move keeps the bundle's symlinks
     shutil.rmtree(dist_stage, ignore_errors=True)
-    place_backend(backend, out / "Contents" / "MacOS")
+    for name in MAC_PROGRAMS:
+        place_program(programs / name, out / "Contents" / "MacOS")
     write_rust_notices(out / "Contents" / "Resources")
 
     missing = missing_macos_files(out, app_name, bridge_name)

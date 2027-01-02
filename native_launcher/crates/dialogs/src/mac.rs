@@ -107,10 +107,34 @@ pub fn show(req: &DialogRequest) -> Result<Option<Vec<String>>, String> {
     parse_answer(req.kind, out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 
+/// A message box's `osascript` arguments: the text, then the title, as argv. `ask`: Yes and No.
+pub fn message_args(title: &str, text: &str, ask: bool) -> Vec<String> {
+    let show = if ask {
+        "display dialog (item 1 of argv) with title (item 2 of argv) buttons {\"No\", \"Yes\"} default button 2"
+    } else {
+        "display dialog (item 1 of argv) with title (item 2 of argv) buttons {\"OK\"} default button 1"
+    };
+    ["-e", "on run argv", "-e", "activate", "-e", show, "-e", "end run", text, title].map(String::from).to_vec()
+}
+
+/// Show `text` and wait for the person; true when they chose Yes.
+pub fn message(title: &str, text: &str, ask: bool) -> bool {
+    let out = Command::new("osascript").args(message_args(title, text, ask)).stdin(Stdio::null()).output();
+    out.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("button returned:Yes"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_message_goes_in_as_arguments_never_as_script() {
+        let args = message_args("UEFN Ducky", "it's \"gone\"", false);
+        assert_eq!(args[8..], ["it's \"gone\"", "UEFN Ducky"]);
+        assert!(args[..8].iter().all(|word| !word.contains("gone")) && !args[5].contains("Yes"));
+        assert!(message_args("t", "q", true)[5].contains("\"Yes\""));
+    }
 
     const FOLDER: &str = "/Users/me/Projects/Café \"Q\" it's";
 

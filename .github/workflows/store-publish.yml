@@ -508,6 +508,10 @@ jobs:
             codesign --verify --deep --strict "$app"
             echo "::notice::unsigned macOS build (no Apple secrets)"
           fi
+      # As it ships, signed: --runtime-smoke passed for a month on apps that opened no window.
+      - name: Opens its window (a plain start)
+        env: { DUCKY_SANDBOX: "1" }
+        run: bash build/macos/starts.sh "dist/UEFN Ducky.app"
       - name: Notarize
         if: env.MACOS_SIGNED == '1'
         run: python release/sign_macos.py notarize "dist/UEFN Ducky.app"

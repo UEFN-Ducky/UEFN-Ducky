@@ -40,6 +40,15 @@ def test_install_check_jobs_on_both_chips():
     assert inputs["channel"]["options"] == ["stable", "beta"]
 
 
+def test_no_mac_app_ships_without_opening_its_window():
+    """1.2.534 to 1.2.556 passed --runtime-smoke and opened no window: each build starts it plainly."""
+    for name, job in (("store-publish.yml", "macos-build"), ("macos-app.yml", "build"), ("macos-install-check.yml", "install")):
+        runs = [str(s.get("run", "")) for s in _load(name)["jobs"][job]["steps"]]
+        assert any("build/macos/starts.sh" in run for run in runs), name
+    steps = [s.get("name") for s in _load("store-publish.yml")["jobs"]["macos-build"]["steps"]]
+    assert steps.index("Opens its window (a plain start)") < steps.index("DMG + update zip")
+
+
 def test_look_never_sends_usage():
     doc = _load("macos-look.yml")
     inputs = doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]

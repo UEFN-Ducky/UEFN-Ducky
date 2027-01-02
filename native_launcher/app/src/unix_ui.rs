@@ -209,11 +209,13 @@ fn error_box(text: &str) {
     #[cfg(target_os = "linux")]
     dialogs::portal::message(TITLE, text, false);
     #[cfg(not(target_os = "linux"))]
-    crate::console::print_line(text);
+    {
+        crate::console::print_line(text);
+        dialogs::mac::message(TITLE, text, false);
+    }
 }
 
 /// The same dialog as a question: true when the person chose Yes.
-/// ponytail: no message box of its own on macOS yet: it is not asked there.
 fn ask_box(text: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -221,8 +223,7 @@ fn ask_box(text: &str) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        crate::console::print_line(text);
-        false
+        dialogs::mac::message(TITLE, text, true)
     }
 }
 
@@ -830,6 +831,8 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     let plan = autostart::plan(&argv, hidden.as_deref());
 
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    crate::mac_menu::install();
     let window = WindowBuilder::new()
         .with_title(TITLE)
         .with_visible(plan.show_window)

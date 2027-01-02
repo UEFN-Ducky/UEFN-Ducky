@@ -124,10 +124,7 @@ jobs:
           # ponytail: the Store's published app (1.2.533) predates the plugin_host key; make it
           # required (r['plugin_host']) once a release built after bf593e2d is published.
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); print(r); assert r['ok'] and r.get('plugin_host', True), r" out/smoke.json
-          "$bin" > out/stdout.log 2>&1 &
-          sleep 25
-          screencapture -x "out/install-${ARCH}.png" || true
-          kill $! 2>/dev/null || true
+          bash build/macos/starts.sh "/Applications/UEFN Ducky.app" "out/install-${ARCH}.png"
           echo "install ok ($MODE) $VERSION"
       - name: Logs
         if: ${{ always() }}

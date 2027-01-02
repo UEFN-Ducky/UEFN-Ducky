@@ -16,10 +16,12 @@ use serde_json::Value;
 pub const LAUNCHER_EXE: &str = "Ducky-Launcher.exe";
 #[cfg(windows)]
 pub const STUB_EXE: &str = "UEFN-Ducky.exe";
-/// Linux has no `.exe`: the bundle (S23) ships `uefn-ducky` beside `Ducky-Launcher`.
+/// Linux and macOS have no `.exe`: the app's own program sits beside `Ducky-Launcher`.
 #[cfg(not(windows))]
 pub const LAUNCHER_EXE: &str = "Ducky-Launcher";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub const STUB_EXE: &str = "UEFN-Ducky";
+#[cfg(not(any(windows, target_os = "macos")))]
 pub const STUB_EXE: &str = "uefn-ducky";
 /// Set by `native_switch.run_native`: Python decided and handles any fallback itself.
 pub const NATIVE_CHILD_ENV: &str = "UEFN_DUCKY_NATIVE_CHILD";

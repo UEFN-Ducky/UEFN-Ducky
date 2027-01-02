@@ -22,9 +22,7 @@ heap-profile = ["backend/heap-profile"]
 backend = { path = "../crates/backend" }
 ducky-instance = { path = "../crates/instance" }
 autostart = { path = "../crates/autostart" }
-bounds = { path = "../crates/bounds" }
 dialogs = { path = "../crates/dialogs" }
-report = { path = "../crates/report" }
 server = { path = "../crates/server" }
 shim = { path = "../crates/shim" }
 splash = { path = "../crates/splash" }
@@ -40,8 +38,16 @@ png = "0.18"
 tao = "0.34"
 wry = { version = "0.53", features = ["devtools"] }
 
+# The Mac app's menu bar (`mac_menu.rs`): the same bindings tao and wry link.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
 # The same versions as crates/window, so the EXE links one `windows` crate.
 [target.'cfg(windows)'.dependencies]
+bounds = { path = "../crates/bounds" }
+report = { path = "../crates/report" }
 regex = "1"
 # An extension from the Chrome Web Store (`browser_crx.rs`): its signature and its zip.
 p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
